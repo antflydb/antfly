@@ -1388,76 +1388,42 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .origin = .{ .identity = origin }, .pending_batches = @intCast(count) };
     }
     fn attachOriginRetirement(raw: *anyopaque, outputs: []const CT, nodes: []retirement.Node, payload: retirement.Payload) !void {
-        const runtime: *metal_runtime.RawMetalDecodeRuntime = @ptrCast(@alignCast(raw));
         const allocator = @import("antfly_platform").allocator.processAllocator(@import("antfly_platform").allocator.concurrentFallback());
-        const handles = try allocator.alloc(*anyopaque, try std.math.mul(usize, outputs.len, 3));
-        defer allocator.free(handles);
-        var count: usize = 0;
-        for (outputs) |value| {
-            for (try outputRetirementTensors(value)) |maybe_tensor| {
-                const tensor = maybe_tensor orelse continue;
-                const backing = tensor.retirementBacking() orelse continue;
-                if (backing.runtime != raw) continue;
-                var duplicate = false;
-                for (handles[0..count]) |old| if (old == backing.handle) {
-                    duplicate = true;
-                    break;
-                };
-                if (!duplicate) {
-                    handles[count] = backing.handle;
-                    count += 1;
-                }
-            }
-        }
-        // All fallible witness construction precedes batch publication. Unarmed
-        // prepared witnesses own only temporary Metal retains and safe metadata.
-        const witnesses = metal_runtime.antfly_metal_prepare_retirement_witnesses_with_frames(runtime, handles.ptr, count, payload) orelse return error.OutOfMemory;
-        defer metal_runtime.antfly_metal_discard_retirement_witnesses(witnesses);
-        if (metal_runtime.antfly_metal_output_retirement_attach(runtime, nodes.ptr, nodes.len, witnesses) != 0)
-            return error.InvalidResourceRetirement;
-        // The charged exported allocation must not be recycled into an unrelated
-        // request before its complete charge retires. This atomic changes only
-        // these successfully witnessed Ref owners; ordinary intermediates pool.
-        for (outputs) |value| {
-            for (try outputRetirementTensors(value)) |maybe_tensor| {
-                const tensor = maybe_tensor orelse continue;
-                const backing = tensor.retirementBacking() orelse continue;
-                if (backing.runtime == raw) tensor.noteRetirementWitnessed();
-            }
-        }
+        var inline_handles: [24]*anyopaque = undefined;
+        const capacity = try std.math.mul(usize, outputs.len, 3);
+        const handles = if (capacity <= inline_handles.len) inline_handles[0..capacity] else try allocator.alloc(*anyopaque, capacity);
+        defer if (capacity > inline_handles.len) allocator.free(handles);
+        try attachOriginRetirementWithHandles(raw, outputs, nodes, payload, handles, null);
     }
+
     fn attachOriginRetirementPrepared(raw: *anyopaque, outputs: []const CT, nodes: []retirement.Node, payload: retirement.Payload, prepared: *retirement.BackendPreparation) !void {
-        const runtime: *metal_runtime.RawMetalDecodeRuntime = @ptrCast(@alignCast(raw));
         const handles = try prepared.handles(try std.math.mul(usize, outputs.len, 3));
         defer @memset(handles, undefined);
+        try attachOriginRetirementWithHandles(raw, outputs, nodes, payload, handles, prepared);
+    }
+
+    fn attachOriginRetirementWithHandles(raw: *anyopaque, outputs: []const CT, nodes: []retirement.Node, payload: retirement.Payload, handles: []*anyopaque, prepared: ?*retirement.BackendPreparation) !void {
+        const runtime: *metal_runtime.RawMetalDecodeRuntime = @ptrCast(@alignCast(raw));
         var count: usize = 0;
         for (outputs) |value| {
             for (try outputRetirementTensors(value)) |maybe_tensor| {
                 const tensor = maybe_tensor orelse continue;
                 const backing = tensor.retirementBacking() orelse continue;
-                if (backing.runtime != raw) continue;
-                var duplicate = false;
-                for (handles[0..count]) |old| if (old == backing.handle) {
-                    duplicate = true;
-                    break;
-                };
-                if (!duplicate) {
-                    handles[count] = backing.handle;
-                    count += 1;
-                }
+                if (backing.runtime != raw or std.mem.indexOfScalar(*anyopaque, handles[0..count], backing.handle) != null) continue;
+                handles[count] = backing.handle;
+                count += 1;
             }
         }
-        // All fallible witness construction precedes batch publication. Unarmed
-        // prepared witnesses own only temporary Metal retains and safe metadata.
-        const witnesses = try prepared.armMetal(runtime, handles[0..count], payload);
+        const witnesses = if (prepared) |storage|
+            try storage.armMetal(runtime, handles[0..count], payload)
+        else
+            metal_runtime.antfly_metal_prepare_retirement_witnesses_with_frames(runtime, handles.ptr, count, payload) orelse return error.OutOfMemory;
         defer metal_runtime.antfly_metal_discard_retirement_witnesses(witnesses);
         if (metal_runtime.antfly_metal_output_retirement_attach(runtime, nodes.ptr, nodes.len, witnesses) != 0)
             return error.InvalidResourceRetirement;
-        // The charged exported allocation must not be recycled into an unrelated
-        // request before its complete charge retires. This atomic changes only
-        // these successfully witnessed Ref owners; ordinary intermediates pool.
+        // The same live outputs were checked before the attachment committed.
         for (outputs) |value| {
-            for (try outputRetirementTensors(value)) |maybe_tensor| {
+            for (outputRetirementTensors(value) catch unreachable) |maybe_tensor| {
                 const tensor = maybe_tensor orelse continue;
                 const backing = tensor.retirementBacking() orelse continue;
                 if (backing.runtime == raw) tensor.noteRetirementWitnessed();
