@@ -179,10 +179,8 @@ test "lite pipelined lease handoff waits for appends, not seals" {
     }
 }
 
-// A write transaction stages while other groups commit. Its reads stay at
-// the overlay mark captured with its checkpoint: a mark derived per read
-// followed the later commit, whose value pages lie past this transaction's
-// checkpoint (`InvalidPageId`).
+// A write transaction stages while other groups commit: its reads stay at
+// the snapshot it opened, whatever commits after.
 test "lite write transaction reads stay at the mark captured at open" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
