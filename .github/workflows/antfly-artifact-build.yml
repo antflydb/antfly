@@ -45,9 +45,11 @@ jobs:
     outputs:
       matrix: ${{ steps.platforms.outputs.matrix }}
       build_contract_schema: ${{ steps.source-contract.outputs.build_contract_schema }}
-      embedded_zig_source: ${{ steps.source-contract.outputs.embedded_zig_source }}
-      runtime_products: ${{ steps.source-contract.outputs.runtime_products }}
+      embedded_zig_source: ${{ steps.profile.outputs.embedded_zig_source }}
+      runtime_products: ${{ steps.profile.outputs.runtime_products }}
       apple_provider_bundle: ${{ steps.source-contract.outputs.apple_provider_bundle }}
+      build_profile: ${{ steps.profile.outputs.build_profile }}
+      build_cli_snapshot: ${{ steps.profile.outputs.build_cli_snapshot }}
       channel: ${{ steps.channel.outputs.channel }}
       build_controller_commit: ${{ steps.controller.outputs.commit }}
       python_build: ${{ steps.toolchain.outputs.python_build }}
@@ -115,10 +117,21 @@ jobs:
             --tag "$RELEASE_TAG" \
             --channel "$REQUESTED_CHANNEL" \
             --github-output "$GITHUB_OUTPUT"
+      - name: Resolve release build profile
+        id: profile
+        env:
+          RELEASE_CHANNEL: ${{ steps.channel.outputs.channel }}
+          BUILD_CONTRACT_SCHEMA: ${{ steps.source-contract.outputs.build_contract_schema }}
+        run: |
+          python scripts/release/release_profiles.py \
+            --channel "$RELEASE_CHANNEL" --build-contract-schema "$BUILD_CONTRACT_SCHEMA" \
+            --github-output "$GITHUB_OUTPUT"
       - name: Validate and export release platforms
         id: platforms
+        env:
+          BUILD_PROFILE: ${{ steps.profile.outputs.build_profile }}
         run: |
-          matrix="$(python scripts/release/release_platforms.py github-matrix)"
+          matrix="$(python scripts/release/release_platforms.py github-matrix --build-profile "$BUILD_PROFILE")"
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   build-zig-runtime-archives:
@@ -320,6 +333,7 @@ jobs:
           if-no-files-found: warn
 
   package-cli-artifacts:
+    if: ${{ needs.release-plan.outputs.build_cli_snapshot == 'true' }}
     name: Build immutable CLI package snapshot
     needs:
       - release-plan
@@ -337,7 +351,7 @@ jobs:
       zig_x86_64_linux_sha256: ${{ needs.release-plan.outputs.zig_x86_64_linux_sha256 }}
 
   package-embedded-artifacts:
-    if: ${{ needs.release-plan.outputs.build_contract_schema != '1' }}
+    if: ${{ needs.release-plan.outputs.build_contract_schema != '1' && needs.release-plan.outputs.build_profile != 'prerelease' }}
     name: Build Apache Embedded packages
     needs:
       - release-plan
@@ -428,6 +442,7 @@ jobs:
           BUILD_CONTROLLER_COMMIT: ${{ needs.release-plan.outputs.build_controller_commit }}
           RELEASE_CHANNEL: ${{ needs.release-plan.outputs.channel }}
           BUILD_CONTRACT_SCHEMA: ${{ needs.release-plan.outputs.build_contract_schema }}
+          BUILD_PROFILE: ${{ needs.release-plan.outputs.build_profile }}
         run: |
           mkdir -p dist/release-request
           python scripts/release/release_channels.py spec \
@@ -439,6 +454,7 @@ jobs:
             --source-ref-head "$SOURCE_REF_HEAD" \
             --build-controller-commit "$BUILD_CONTROLLER_COMMIT" \
             --build-contract-schema "$BUILD_CONTRACT_SCHEMA" \
+            --build-profile "$BUILD_PROFILE" \
             > dist/release-request/release-request.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
