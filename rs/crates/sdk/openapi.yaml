@@ -15571,7 +15571,15 @@ paths:
 
         window as document byte ranges, the raw answer and stage timings).
 
-        Other profile kinds reject both fields with 400.
+        Hybrid span bundles optionally reuse document_embeddings for the soft
+
+        reader. Span reads also require aligned document_texts for per-token
+
+        encoding and citations. With read_mode none, supplied embeddings can
+
+        be used on their own. Other profile kinds reject the hybrid read and
+
+        diagnostic options with 400.
       requestBody:
         required: true
         content:
@@ -71142,11 +71150,11 @@ components:
 
         hybrid_research instead take document_texts in latent mode and encode
 
-        them server-side (the hybrid computes the pooled document and question
+        them server-side and reject source_verified. Hybrid span profiles can
 
-        vectors itself as well); they reject document_embeddings and
+        reuse caller-supplied document_embeddings for the soft reader. The
 
-        source_verified.
+        server still encodes the question and the text tokens used by the span head.
       properties:
         model:
           type: string
@@ -71171,9 +71179,20 @@ components:
             items:
               type: number
               format: float
-          description: Required for released profiles (reader_kind=released), which read stored features;
-            omitted and rejected for encoder_lora_research profiles, which encode document_texts themselves.
-            Values must be numeric tokens.
+          description: >
+            Required for released profiles. Optional for hybrid_research span
+
+            bundles to reuse stored soft-memory vectors. Send one vector for
+
+            each passage, with matching text and vector order. For read_mode
+
+            none, the texts may be omitted if vectors are supplied. Vectors
+
+            must be finite, normalized, and produced by the configured encoder
+
+            identity. Encoder-LoRA-only and copy17 hybrid profiles reject
+
+            this field.
         encoder_execution_identity:
           type: string
           pattern: ^[0-9a-f]{64}$
@@ -71226,21 +71245,21 @@ components:
 
             each text with the merged research encoder.
 
-            hybrid_research profiles: the same rules; the server pools each
+            hybrid_research profiles: required for span reads. With a cascade,
 
-            text with the stock encoder (texts over its 256-token pooled limit
+            send ranked passages, best first. The span encoder processes the
 
-            are split into sentence-greedy chunks of at most 128 tokens, one
+            selected source text with run-time encoder LoRA. The soft reader
 
-            soft-memory vector each, at most 64 vectors) and encodes the
+            uses aligned document_embeddings when supplied or pools each text
 
-            per-token record batch with the run-time encoder LoRA (padded
+            with the stock encoder. Without vectors, long texts are split into
 
-            batch rows of at most 1024 tokens). With a span read cascade the
+            sentence-greedy chunks of at most 128 tokens once they exceed the
 
-            texts are the ranked candidate list, best first: the soft half
+            256-token pooled limit, with at most 64 vectors. With read_mode none
 
-            pools every text and the span reads take leading texts.
+            and supplied vectors, document_texts may be omitted.
         read_mode:
           type: string
           enum:
@@ -71629,8 +71648,8 @@ components:
             - supplied_embeddings
             - supplied_embeddings_and_documents
             - supplied_documents
-          description: supplied_documents is reported by encoder_lora_research and hybrid_research profiles,
-            which encoded caller-supplied texts server-side.
+          description: Inputs used to answer. Hybrid span reads with indexed vectors report supplied_embeddings_and_documents.
+            Soft-only reads using indexed vectors report supplied_embeddings.
         candidate_sha256:
           type: string
           pattern: ^[0-9a-f]{64}$

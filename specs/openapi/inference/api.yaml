@@ -628,7 +628,11 @@ paths:
         Memorilla over the same pooled vectors) and include_diagnostics, which
         adds a diagnostics object (cascade margins and decision, gate, span and
         window as document byte ranges, the raw answer and stage timings).
-        Other profile kinds reject both fields with 400.
+        Hybrid span bundles optionally reuse document_embeddings for the soft
+        reader. Span reads also require aligned document_texts for per-token
+        encoding and citations. With read_mode none, supplied embeddings can
+        be used on their own. Other profile kinds reject the hybrid read and
+        diagnostic options with 400.
       requestBody:
         required: true
         content:

@@ -478,8 +478,9 @@ verified against and its candidate the same. Any mismatch returns 409
 `InvalidMemorillaEncoderLora`).
 
 Requests have the research shape: `document_texts` (1 to 64, the same
-per-text and total limits), no `document_embeddings` (400) and no
-`source_verified` (409). `encoder_execution_identity` must be the stock
+per-text and total limits) in latent mode. Copy17 hybrid profiles reject
+`document_embeddings` (400). Span-window hybrid profiles can reuse stored
+vectors as described below. `encoder_execution_identity` must be the stock
 encoder's identity (`executionIdentity(qwen3_encoder_f32_v1)`), because both
 passes run on it; the research encoder identity returns 409. The server
 computes the pooled document vectors and the question vector itself.
@@ -632,6 +633,24 @@ capacity for its workload. The released reader's exact latent-only operational
 QA remains unqualified. Serving stays disabled by default; database collection
 integration and Gemma training remain [separate work](../../plans/memorilla-native-memory.md).
 
+
+## Reuse indexed embeddings with a span-window profile
+
+Retrieve passages from your index, then send their normalized 2,560-component
+vectors in `document_embeddings` and their original passage texts in
+`document_texts`. Keep both arrays in the same ranked order and preserve the
+configured encoder's `model_identity` as `encoder_execution_identity`.
+The server pools the question and feeds the stored document vectors directly
+to the soft reader. Each vector must correspond to the passage at the same
+index. The caller is responsible for that correspondence.
+
+The span head still needs the original text. It reads token-level features
+from the leading passages and produces citation offsets into the supplied
+texts. A pooled document vector cannot supply those features or offsets.
+An upstream NER step can help filter or rank passages before this request.
+To extract entities or relations from the text, use [the extraction API](../../../specs/openapi/inference/api.yaml).
+With `read_mode: "none"`, you can omit `document_texts` and generate from
+the indexed vectors alone.
 
 ## Metal hybrid span-window serving
 

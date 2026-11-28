@@ -148,7 +148,11 @@ def sync_detailed(
     Memorilla over the same pooled vectors) and include_diagnostics, which
     adds a diagnostics object (cascade margins and decision, gate, span and
     window as document byte ranges, the raw answer and stage timings).
-    Other profile kinds reject both fields with 400.
+    Hybrid span bundles optionally reuse document_embeddings for the soft
+    reader. Span reads also require aligned document_texts for per-token
+    encoding and citations. With read_mode none, supplied embeddings can
+    be used on their own. Other profile kinds reject the hybrid read and
+    diagnostic options with 400.
 
     Args:
         body (InferenceMemorillaGenerateRequest): Generate a buffered answer over caller-supplied
@@ -165,9 +169,9 @@ def sync_detailed(
             source truth, authorization, or text/vector association cryptographically.
             Profiles configured with reader_kind=encoder_lora_research or
             hybrid_research instead take document_texts in latent mode and encode
-            them server-side (the hybrid computes the pooled document and question
-            vectors itself as well); they reject document_embeddings and
-            source_verified.
+            them server-side and reject source_verified. Hybrid span profiles can
+            reuse caller-supplied document_embeddings for the soft reader. The
+            server still encodes the question and the text tokens used by the span head.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -231,7 +235,11 @@ def sync(
     Memorilla over the same pooled vectors) and include_diagnostics, which
     adds a diagnostics object (cascade margins and decision, gate, span and
     window as document byte ranges, the raw answer and stage timings).
-    Other profile kinds reject both fields with 400.
+    Hybrid span bundles optionally reuse document_embeddings for the soft
+    reader. Span reads also require aligned document_texts for per-token
+    encoding and citations. With read_mode none, supplied embeddings can
+    be used on their own. Other profile kinds reject the hybrid read and
+    diagnostic options with 400.
 
     Args:
         body (InferenceMemorillaGenerateRequest): Generate a buffered answer over caller-supplied
@@ -248,9 +256,9 @@ def sync(
             source truth, authorization, or text/vector association cryptographically.
             Profiles configured with reader_kind=encoder_lora_research or
             hybrid_research instead take document_texts in latent mode and encode
-            them server-side (the hybrid computes the pooled document and question
-            vectors itself as well); they reject document_embeddings and
-            source_verified.
+            them server-side and reject source_verified. Hybrid span profiles can
+            reuse caller-supplied document_embeddings for the soft reader. The
+            server still encodes the question and the text tokens used by the span head.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -309,7 +317,11 @@ async def asyncio_detailed(
     Memorilla over the same pooled vectors) and include_diagnostics, which
     adds a diagnostics object (cascade margins and decision, gate, span and
     window as document byte ranges, the raw answer and stage timings).
-    Other profile kinds reject both fields with 400.
+    Hybrid span bundles optionally reuse document_embeddings for the soft
+    reader. Span reads also require aligned document_texts for per-token
+    encoding and citations. With read_mode none, supplied embeddings can
+    be used on their own. Other profile kinds reject the hybrid read and
+    diagnostic options with 400.
 
     Args:
         body (InferenceMemorillaGenerateRequest): Generate a buffered answer over caller-supplied
@@ -326,9 +338,9 @@ async def asyncio_detailed(
             source truth, authorization, or text/vector association cryptographically.
             Profiles configured with reader_kind=encoder_lora_research or
             hybrid_research instead take document_texts in latent mode and encode
-            them server-side (the hybrid computes the pooled document and question
-            vectors itself as well); they reject document_embeddings and
-            source_verified.
+            them server-side and reject source_verified. Hybrid span profiles can
+            reuse caller-supplied document_embeddings for the soft reader. The
+            server still encodes the question and the text tokens used by the span head.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.
@@ -390,7 +402,11 @@ async def asyncio(
     Memorilla over the same pooled vectors) and include_diagnostics, which
     adds a diagnostics object (cascade margins and decision, gate, span and
     window as document byte ranges, the raw answer and stage timings).
-    Other profile kinds reject both fields with 400.
+    Hybrid span bundles optionally reuse document_embeddings for the soft
+    reader. Span reads also require aligned document_texts for per-token
+    encoding and citations. With read_mode none, supplied embeddings can
+    be used on their own. Other profile kinds reject the hybrid read and
+    diagnostic options with 400.
 
     Args:
         body (InferenceMemorillaGenerateRequest): Generate a buffered answer over caller-supplied
@@ -407,9 +423,9 @@ async def asyncio(
             source truth, authorization, or text/vector association cryptographically.
             Profiles configured with reader_kind=encoder_lora_research or
             hybrid_research instead take document_texts in latent mode and encode
-            them server-side (the hybrid computes the pooled document and question
-            vectors itself as well); they reject document_embeddings and
-            source_verified.
+            them server-side and reject source_verified. Hybrid span profiles can
+            reuse caller-supplied document_embeddings for the soft reader. The
+            server still encodes the question and the text tokens used by the span head.
 
     Raises:
         errors.UnexpectedStatus: If the server returns an undocumented status code and Client.raise_on_unexpected_status is True.

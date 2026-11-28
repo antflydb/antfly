@@ -176,7 +176,7 @@ pub const Options = struct {
     stored_question: ?[]const f32 = null,
     /// Hybrid only: the collection's stored chunk vectors for the soft half
     /// (as the native service reads them) instead of pooling the span
-    /// documents at request time. Internal; not decoded from HTTP.
+    /// documents at request time.
     stored_documents: ?[]const []const f32 = null,
     /// Hybrid span-window bundles only (research parity with
     /// `qwen_hybrid_eval.py paper-run --arms hybrid-bench`): the benchmark
@@ -199,16 +199,26 @@ pub fn storedRows(a: A, rows: []const []const f32, max_rows: usize) ![]f32 {
     if (rows.len > max_rows) return error.MemorillaCollectionBudgetExceeded;
     const flat = try a.alloc(f32, rows.len * qualified.width);
     errdefer a.free(flat);
-    for (rows, 0..) |row, i| {
-        if (row.len != qualified.width) return error.InvalidMemorillaFeatureWidth;
-        var norm: f64 = 0;
-        for (row, flat[i * qualified.width ..][0..qualified.width]) |value, *out| {
-            out.* = (try encoder.storedValue(value)).memory;
-            norm += @as(f64, value) * value;
-        }
-        if (@abs(@sqrt(norm) - 1) > 0.01) return error.UnnormalizedMemorillaFeature;
-    }
+    for (rows, 0..) |row, i| try processStoredRow(row, flat[i * qualified.width ..][0..qualified.width]);
     return flat;
+}
+
+pub fn validateStoredRows(rows: []const []const f32, max_rows: usize) !void {
+    if (rows.len == 0) return error.EmptyMemorillaCollection;
+    if (rows.len > max_rows) return error.MemorillaCollectionBudgetExceeded;
+    for (rows) |row| try processStoredRow(row, null);
+}
+
+fn processStoredRow(row: []const f32, output: ?[]f32) !void {
+    if (row.len != qualified.width) return error.InvalidMemorillaFeatureWidth;
+    var norm: f64 = 0;
+    for (row, 0..) |value, i| {
+        const converted = try encoder.storedValue(value);
+        if (output) |out| out[i] = converted.memory;
+        norm += @as(f64, value) * value;
+    }
+    // Allow small storage drift without renormalizing inputs.
+    if (@abs(@sqrt(norm) - 1) > 0.01) return error.UnnormalizedMemorillaFeature;
 }
 
 pub const OwnedResult = struct {
@@ -234,19 +244,7 @@ pub fn validateInputs(profile: Profile, question: []const u8, documents: []const
     _ = try qualified.canonicalQuestion(question);
     if (!std.mem.eql(u8, identity, &qualified.executionIdentity(.qwen3_encoder_f32_v1))) return error.IncompatibleMemorillaProducer;
     if (max_new_tokens == 0 or max_new_tokens > profile.max_new_tokens) return error.MemorillaGenerationLimitExceeded;
-    if (documents.len == 0) return error.EmptyMemorillaCollection;
-    if (documents.len > profile.max_documents) return error.MemorillaCollectionBudgetExceeded;
-    for (documents) |row| {
-        if (row.len != qualified.width) return error.InvalidMemorillaFeatureWidth;
-        var norm: f64 = 0;
-        for (row) |value| {
-            _ = try encoder.storedValue(value);
-            norm += @as(f64, value) * value;
-        }
-        // FP16 stored vectors and BF16 inputs have a small norm drift. This
-        // check rejects arbitrary/rescaled vectors without renormalizing them.
-        if (@abs(@sqrt(norm) - 1) > 0.01) return error.UnnormalizedMemorillaFeature;
-    }
+    try validateStoredRows(documents, profile.max_documents);
 }
 
 pub fn validateRequestLimits(limits: platform.resource_policy.InferenceRequestLimits, document_count: usize, max_new_tokens: usize) !void {

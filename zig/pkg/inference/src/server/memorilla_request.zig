@@ -63,8 +63,7 @@ fn StrictEnum(comptime E: type) type {
 pub const Request = struct {
     model: []const u8,
     question: []const u8,
-    /// Required for released profiles, rejected for research profiles. The
-    /// wrapper distinguishes an absent field from an explicit empty array.
+    /// Required for released profiles and optional for hybrid span profiles.
     document_embeddings: Embeddings = .{},
     encoder_execution_identity: []const u8,
     max_new_tokens: JsonNumber(i64) = .{ .value = 64 },
@@ -97,11 +96,7 @@ pub const Request = struct {
         }
     }
 
-    /// Profile-kind shape rules, checked before any lane, slot or model work.
-    /// Released readers consume caller-supplied embeddings; the research
-    /// encoder-LoRA candidate encodes caller-supplied texts itself and never
-    /// accepts vectors, and its source-verified mode is not implemented. The
-    /// hybrid profile takes the same texts (the server also pools them).
+    /// Check profile-kind shape rules before acquiring a lane or model.
     pub fn validateShape(self: @This(), kind: ReaderKind) !void {
         // The read mode and the span diagnostics exist only on the hybrid.
         if (kind != .hybrid_research) {
@@ -114,12 +109,17 @@ pub const Request = struct {
                 try self.validateSourceContext();
             },
             .encoder_lora_research, .hybrid_research => {
-                if (self.document_embeddings.value != null) return error.UnexpectedMemorillaEmbeddings;
+                const stored = self.document_embeddings.value;
+                if (stored != null and kind == .encoder_lora_research) return error.UnexpectedMemorillaEmbeddings;
                 if (self.context_mode == .source_verified) return error.UnsupportedMemorillaProfile;
-                const texts = self.document_texts.value orelse return error.MemorillaSourceContextRequired;
+                if (stored) |rows| if (rows.len == 0) return error.EmptyMemorillaCollection;
+                const texts = self.document_texts.value orelse {
+                    if (stored != null and self.read_mode.value == .none) return;
+                    return error.MemorillaSourceContextRequired;
+                };
                 if (texts.len == 0) return error.EmptyMemorillaCollection;
                 if (texts.len > grounding.max_documents) return error.MemorillaCollectionBudgetExceeded;
-                try grounding.validateSources(texts, texts.len);
+                try grounding.validateSources(texts, if (stored) |rows| rows.len else texts.len);
             },
         }
     }
@@ -227,13 +227,22 @@ test "Memorilla request shape separates released embeddings from research texts"
         , .kind = .hybrid_research, .failure = error.MemorillaSourceContextRequired },
         .{ .body =
         \\{"model":"m","question":"q","document_embeddings":[[1]],"encoder_execution_identity":"id","document_texts":["A fact."]}
-        , .kind = .hybrid_research, .failure = error.UnexpectedMemorillaEmbeddings },
+        , .kind = .hybrid_research, .failure = null },
         .{ .body =
         \\{"model":"m","question":"q","encoder_execution_identity":"id","context_mode":"source_verified","document_texts":["A fact."]}
         , .kind = .hybrid_research, .failure = error.UnsupportedMemorillaProfile },
         .{ .body =
         \\{"model":"m","question":"q","encoder_execution_identity":"id","document_texts":[" \n\t"]}
         , .kind = .hybrid_research, .failure = error.InvalidMemorillaSourceText },
+        .{ .body =
+        \\{"model":"m","question":"q","document_embeddings":[[1]],"encoder_execution_identity":"id","read_mode":"none"}
+        , .kind = .hybrid_research, .failure = null },
+        .{ .body =
+        \\{"model":"m","question":"q","document_embeddings":[[1]],"encoder_execution_identity":"id","read_mode":"wide"}
+        , .kind = .hybrid_research, .failure = error.MemorillaSourceContextRequired },
+        .{ .body =
+        \\{"model":"m","question":"q","document_embeddings":[[1]],"encoder_execution_identity":"id","document_texts":["A","B"]}
+        , .kind = .hybrid_research, .failure = error.InvalidMemorillaSourceCount },
     };
     for (cases) |case| {
         var parsed = try std.json.parseFromSlice(Request, a, case.body, .{});

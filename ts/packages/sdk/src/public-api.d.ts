@@ -5307,7 +5307,11 @@ export interface paths {
          *     Memorilla over the same pooled vectors) and include_diagnostics, which
          *     adds a diagnostics object (cascade margins and decision, gate, span and
          *     window as document byte ranges, the raw answer and stage timings).
-         *     Other profile kinds reject both fields with 400.
+         *     Hybrid span bundles optionally reuse document_embeddings for the soft
+         *     reader. Span reads also require aligned document_texts for per-token
+         *     encoding and citations. With read_mode none, supplied embeddings can
+         *     be used on their own. Other profile kinds reject the hybrid read and
+         *     diagnostic options with 400.
          */
         post: operations["generateMemorilla"];
         delete?: never;
@@ -31302,16 +31306,24 @@ export interface components {
          *     source truth, authorization, or text/vector association cryptographically.
          *     Profiles configured with reader_kind=encoder_lora_research or
          *     hybrid_research instead take document_texts in latent mode and encode
-         *     them server-side (the hybrid computes the pooled document and question
-         *     vectors itself as well); they reject document_embeddings and
-         *     source_verified.
+         *     them server-side and reject source_verified. Hybrid span profiles can
+         *     reuse caller-supplied document_embeddings for the soft reader. The
+         *     server still encodes the question and the text tokens used by the span head.
          */
         MemorillaGenerateRequest: {
             /** @description Name from inference.memorilla.profiles. Requests cannot override the bound model assets or memory module. */
             model: string;
             /** @description A nonempty question admitted to the configured encoder's 256-token limit after canonical whitespace normalization. */
             question: string;
-            /** @description Required for released profiles (reader_kind=released), which read stored features; omitted and rejected for encoder_lora_research profiles, which encode document_texts themselves. Values must be numeric tokens. */
+            /**
+             * @description Required for released profiles. Optional for hybrid_research span
+             *     bundles to reuse stored soft-memory vectors. Send one vector for
+             *     each passage, with matching text and vector order. For read_mode
+             *     none, the texts may be omitted if vectors are supplied. Vectors
+             *     must be finite, normalized, and produced by the configured encoder
+             *     identity. Encoder-LoRA-only and copy17 hybrid profiles reject
+             *     this field.
+             */
             document_embeddings?: number[][];
             /** @description Exact model_identity returned by the configured encoder. For released profiles this is the qualified encoder identity; for encoder_lora_research profiles it is the fixed research encoder identity; for hybrid_research profiles it is the qualified (stock) encoder identity, because both passes run on the stock encoder. Ordinary mixed-precision encoder identities are incompatible. */
             encoder_execution_identity: string;
@@ -31336,14 +31348,14 @@ export interface components {
              *     encoder_lora_research profiles: required in latent mode (1 to 64
              *     texts, same per-text and total byte limits); the server encodes
              *     each text with the merged research encoder.
-             *     hybrid_research profiles: the same rules; the server pools each
-             *     text with the stock encoder (texts over its 256-token pooled limit
-             *     are split into sentence-greedy chunks of at most 128 tokens, one
-             *     soft-memory vector each, at most 64 vectors) and encodes the
-             *     per-token record batch with the run-time encoder LoRA (padded
-             *     batch rows of at most 1024 tokens). With a span read cascade the
-             *     texts are the ranked candidate list, best first: the soft half
-             *     pools every text and the span reads take leading texts.
+             *     hybrid_research profiles: required for span reads. With a cascade,
+             *     send ranked passages, best first. The span encoder processes the
+             *     selected source text with run-time encoder LoRA. The soft reader
+             *     uses aligned document_embeddings when supplied or pools each text
+             *     with the stock encoder. Without vectors, long texts are split into
+             *     sentence-greedy chunks of at most 128 tokens once they exceed the
+             *     256-token pooled limit, with at most 64 vectors. With read_mode none
+             *     and supplied vectors, document_texts may be omitted.
              */
             document_texts?: string[];
             /**
@@ -31518,7 +31530,7 @@ export interface components {
              */
             memory_tokens: 0 | 16 | 32 | 48 | 80;
             /**
-             * @description supplied_documents is reported by encoder_lora_research and hybrid_research profiles, which encoded caller-supplied texts server-side.
+             * @description Inputs used to answer. Hybrid span reads with indexed vectors report supplied_embeddings_and_documents. Soft-only reads using indexed vectors report supplied_embeddings.
              * @enum {string}
              */
             context_source: "supplied_embeddings" | "supplied_embeddings_and_documents" | "supplied_documents";

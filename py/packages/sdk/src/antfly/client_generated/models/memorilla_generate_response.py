@@ -42,8 +42,9 @@ class MemorillaGenerateResponse:
             rows then 16 record rows) and 16 when it closed (soft rows only); span-window bundles report 16 plus the
             evidence window rows when it opened (48 for a 32-row window, 80 for the cascade's 64-row wide window) and 16
             when it closed or read_mode is none.
-        context_source (MemorillaGenerateResponseContextSource): supplied_documents is reported by encoder_lora_research
-            and hybrid_research profiles, which encoded caller-supplied texts server-side.
+        context_source (MemorillaGenerateResponseContextSource): Inputs used to answer. Hybrid span reads with indexed
+            vectors report supplied_embeddings_and_documents. Soft-only reads using indexed vectors report
+            supplied_embeddings.
         encoder_execution_identity (str):
         decoder_execution_identity (str):
         memory_module_sha256 (str):

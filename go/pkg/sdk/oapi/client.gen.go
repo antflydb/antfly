@@ -31982,9 +31982,9 @@ type InferenceMediaContentPart = MediaContentPart
 // source truth, authorization, or text/vector association cryptographically.
 // Profiles configured with reader_kind=encoder_lora_research or
 // hybrid_research instead take document_texts in latent mode and encode
-// them server-side (the hybrid computes the pooled document and question
-// vectors itself as well); they reject document_embeddings and
-// source_verified.
+// them server-side and reject source_verified. Hybrid span profiles can
+// reuse caller-supplied document_embeddings for the soft reader. The
+// server still encodes the question and the text tokens used by the span head.
 type InferenceMemorillaGenerateRequest = MemorillaGenerateRequest
 
 // InferenceMemorillaGenerateResponse defines model for InferenceMemorillaGenerateResponse.
@@ -34000,14 +34000,20 @@ type MemorillaDiagnosticsReadPass string
 // source truth, authorization, or text/vector association cryptographically.
 // Profiles configured with reader_kind=encoder_lora_research or
 // hybrid_research instead take document_texts in latent mode and encode
-// them server-side (the hybrid computes the pooled document and question
-// vectors itself as well); they reject document_embeddings and
-// source_verified.
+// them server-side and reject source_verified. Hybrid span profiles can
+// reuse caller-supplied document_embeddings for the soft reader. The
+// server still encodes the question and the text tokens used by the span head.
 type MemorillaGenerateRequest struct {
 	// ContextMode Latent uses stored features alone. Source-verified mode requires document_texts and explicitly checks or replaces the memory candidate using their contents.
 	ContextMode MemorillaGenerateRequestContextMode `json:"context_mode,omitempty,omitzero"`
 
-	// DocumentEmbeddings Required for released profiles (reader_kind=released), which read stored features; omitted and rejected for encoder_lora_research profiles, which encode document_texts themselves. Values must be numeric tokens.
+	// DocumentEmbeddings Required for released profiles. Optional for hybrid_research span
+	// bundles to reuse stored soft-memory vectors. Send one vector for
+	// each passage, with matching text and vector order. For read_mode
+	// none, the texts may be omitted if vectors are supplied. Vectors
+	// must be finite, normalized, and produced by the configured encoder
+	// identity. Encoder-LoRA-only and copy17 hybrid profiles reject
+	// this field.
 	DocumentEmbeddings [][]float32 `json:"document_embeddings,omitempty,omitzero"`
 
 	// DocumentTexts Released profiles: required only for source_verified and rejected in
@@ -34019,14 +34025,14 @@ type MemorillaGenerateRequest struct {
 	// encoder_lora_research profiles: required in latent mode (1 to 64
 	// texts, same per-text and total byte limits); the server encodes
 	// each text with the merged research encoder.
-	// hybrid_research profiles: the same rules; the server pools each
-	// text with the stock encoder (texts over its 256-token pooled limit
-	// are split into sentence-greedy chunks of at most 128 tokens, one
-	// soft-memory vector each, at most 64 vectors) and encodes the
-	// per-token record batch with the run-time encoder LoRA (padded
-	// batch rows of at most 1024 tokens). With a span read cascade the
-	// texts are the ranked candidate list, best first: the soft half
-	// pools every text and the span reads take leading texts.
+	// hybrid_research profiles: required for span reads. With a cascade,
+	// send ranked passages, best first. The span encoder processes the
+	// selected source text with run-time encoder LoRA. The soft reader
+	// uses aligned document_embeddings when supplied or pools each text
+	// with the stock encoder. Without vectors, long texts are split into
+	// sentence-greedy chunks of at most 128 tokens once they exceed the
+	// 256-token pooled limit, with at most 64 vectors. With read_mode none
+	// and supplied vectors, document_texts may be omitted.
 	DocumentTexts []string `json:"document_texts,omitempty,omitzero"`
 
 	// EncoderExecutionIdentity Exact model_identity returned by the configured encoder. For released profiles this is the qualified encoder identity; for encoder_lora_research profiles it is the fixed research encoder identity; for hybrid_research profiles it is the qualified (stock) encoder identity, because both passes run on the stock encoder. Ordinary mixed-precision encoder identities are incompatible.
@@ -34098,7 +34104,7 @@ type MemorillaGenerateResponse struct {
 	// CitationsUnavailable encoder_lora_research and hybrid_research profiles only. True when the encoder tokenizer's pieces did not reproduce the supplied texts byte for byte (for example Unicode normalization changed them), so copied tokens could not be mapped back to byte ranges; citations is then empty and the answer is unaffected.
 	CitationsUnavailable bool `json:"citations_unavailable,omitempty,omitzero"`
 
-	// ContextSource supplied_documents is reported by encoder_lora_research and hybrid_research profiles, which encoded caller-supplied texts server-side.
+	// ContextSource Inputs used to answer. Hybrid span reads with indexed vectors report supplied_embeddings_and_documents. Soft-only reads using indexed vectors report supplied_embeddings.
 	ContextSource            MemorillaGenerateResponseContextSource `json:"context_source"`
 	DecoderExecutionIdentity string                                 `json:"decoder_execution_identity"`
 
@@ -34145,7 +34151,7 @@ type MemorillaGenerateResponseAnswerGuard string
 // MemorillaGenerateResponseAnswerPath Present in source-verified mode and identifies the actual published answer path.
 type MemorillaGenerateResponseAnswerPath string
 
-// MemorillaGenerateResponseContextSource supplied_documents is reported by encoder_lora_research and hybrid_research profiles, which encoded caller-supplied texts server-side.
+// MemorillaGenerateResponseContextSource Inputs used to answer. Hybrid span reads with indexed vectors report supplied_embeddings_and_documents. Soft-only reads using indexed vectors report supplied_embeddings.
 type MemorillaGenerateResponseContextSource string
 
 // MemorillaGenerateResponseFinishReason Abstained is a policy-produced UNKNOWN answer. In source-verified mode it has empty token_ids and zero final completion tokens, and that mode never publishes a truncated factual answer. On encoder_lora_research and hybrid_research profiles it is produced by the answer guard (see answer_guard) and token_ids keep the decoder's output.
@@ -61383,7 +61389,11 @@ type ClientInterface interface {
 	// Memorilla over the same pooled vectors) and include_diagnostics, which
 	// adds a diagnostics object (cascade margins and decision, gate, span and
 	// window as document byte ranges, the raw answer and stage timings).
-	// Other profile kinds reject both fields with 400.
+	// Hybrid span bundles optionally reuse document_embeddings for the soft
+	// reader. Span reads also require aligned document_texts for per-token
+	// encoding and citations. With read_mode none, supplied embeddings can
+	// be used on their own. Other profile kinds reject the hybrid read and
+	// diagnostic options with 400.
 	//
 	// Takes any type of body and a specified content type.
 	//
@@ -61428,7 +61438,11 @@ type ClientInterface interface {
 	// Memorilla over the same pooled vectors) and include_diagnostics, which
 	// adds a diagnostics object (cascade margins and decision, gate, span and
 	// window as document byte ranges, the raw answer and stage timings).
-	// Other profile kinds reject both fields with 400.
+	// Hybrid span bundles optionally reuse document_embeddings for the soft
+	// reader. Span reads also require aligned document_texts for per-token
+	// encoding and citations. With read_mode none, supplied embeddings can
+	// be used on their own. Other profile kinds reject the hybrid read and
+	// diagnostic options with 400.
 	//
 	// Takes a body of the `application/json` content type.
 	//
@@ -67312,7 +67326,11 @@ func (c *Client) ResumeNativeKvCheckpointWithBody(ctx context.Context, contentTy
 // Memorilla over the same pooled vectors) and include_diagnostics, which
 // adds a diagnostics object (cascade margins and decision, gate, span and
 // window as document byte ranges, the raw answer and stage timings).
-// Other profile kinds reject both fields with 400.
+// Hybrid span bundles optionally reuse document_embeddings for the soft
+// reader. Span reads also require aligned document_texts for per-token
+// encoding and citations. With read_mode none, supplied embeddings can
+// be used on their own. Other profile kinds reject the hybrid read and
+// diagnostic options with 400.
 //
 // Takes any type of body and a specified content type.
 //
@@ -67367,7 +67385,11 @@ func (c *Client) GenerateMemorillaWithBody(ctx context.Context, contentType stri
 // Memorilla over the same pooled vectors) and include_diagnostics, which
 // adds a diagnostics object (cascade margins and decision, gate, span and
 // window as document byte ranges, the raw answer and stage timings).
-// Other profile kinds reject both fields with 400.
+// Hybrid span bundles optionally reuse document_embeddings for the soft
+// reader. Span reads also require aligned document_texts for per-token
+// encoding and citations. With read_mode none, supplied embeddings can
+// be used on their own. Other profile kinds reject the hybrid read and
+// diagnostic options with 400.
 //
 // Takes a body of the `application/json` content type.
 //
@@ -99293,7 +99315,11 @@ type ClientWithResponsesInterface interface {
 	// Memorilla over the same pooled vectors) and include_diagnostics, which
 	// adds a diagnostics object (cascade margins and decision, gate, span and
 	// window as document byte ranges, the raw answer and stage timings).
-	// Other profile kinds reject both fields with 400.
+	// Hybrid span bundles optionally reuse document_embeddings for the soft
+	// reader. Span reads also require aligned document_texts for per-token
+	// encoding and citations. With read_mode none, supplied embeddings can
+	// be used on their own. Other profile kinds reject the hybrid read and
+	// diagnostic options with 400.
 	//
 	// Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -99338,7 +99364,11 @@ type ClientWithResponsesInterface interface {
 	// Memorilla over the same pooled vectors) and include_diagnostics, which
 	// adds a diagnostics object (cascade margins and decision, gate, span and
 	// window as document byte ranges, the raw answer and stage timings).
-	// Other profile kinds reject both fields with 400.
+	// Hybrid span bundles optionally reuse document_embeddings for the soft
+	// reader. Span reads also require aligned document_texts for per-token
+	// encoding and citations. With read_mode none, supplied embeddings can
+	// be used on their own. Other profile kinds reject the hybrid read and
+	// diagnostic options with 400.
 	//
 	// Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 	//
@@ -132599,7 +132629,11 @@ func (c *ClientWithResponses) ResumeNativeKvCheckpointWithBodyWithResponse(ctx c
 // Memorilla over the same pooled vectors) and include_diagnostics, which
 // adds a diagnostics object (cascade margins and decision, gate, span and
 // window as document byte ranges, the raw answer and stage timings).
-// Other profile kinds reject both fields with 400.
+// Hybrid span bundles optionally reuse document_embeddings for the soft
+// reader. Span reads also require aligned document_texts for per-token
+// encoding and citations. With read_mode none, supplied embeddings can
+// be used on their own. Other profile kinds reject the hybrid read and
+// diagnostic options with 400.
 //
 // Takes any type of body and a specified content type, and returns a wrapper object for the known response body format(s).
 //
@@ -132650,7 +132684,11 @@ func (c *ClientWithResponses) GenerateMemorillaWithBodyWithResponse(ctx context.
 // Memorilla over the same pooled vectors) and include_diagnostics, which
 // adds a diagnostics object (cascade margins and decision, gate, span and
 // window as document byte ranges, the raw answer and stage timings).
-// Other profile kinds reject both fields with 400.
+// Hybrid span bundles optionally reuse document_embeddings for the soft
+// reader. Span reads also require aligned document_texts for per-token
+// encoding and citations. With read_mode none, supplied embeddings can
+// be used on their own. Other profile kinds reject the hybrid read and
+// diagnostic options with 400.
 //
 // Takes a body of the `application/json` content type, and returns a wrapper object for the known response body format(s).
 //

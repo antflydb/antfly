@@ -15847,13 +15847,12 @@ pub const Node = struct {
             else => inferenceFailureResponse(ctx, err),
         };
         const max_new_tokens: usize = @intCast(request.max_new_tokens.value);
-        // Released readers consume caller-supplied vectors; the research
-        // encoder-LoRA candidate and the hybrid composition encode
-        // caller-supplied texts themselves.
+        // Check the item budget before copying vector values into scratch.
         const embedding_rows = request.embeddingRows();
         const research = profile.reader_kind == .encoder_lora_research;
         const hybrid = profile.reader_kind == .hybrid_research;
-        const item_count = if (research or hybrid) (if (request.document_texts.value) |texts| texts.len else 0) else embedding_rows.len;
+        const source_texts = request.document_texts.value orelse &.{};
+        const item_count = if (research or hybrid) @max(source_texts.len, embedding_rows.len) else embedding_rows.len;
         self.config.request_limits.validateItemCount(item_count) catch |err| return memorillaFailureResponse(ctx, err, true);
         if (self.config.request_limits.max_output_tokens_per_item) |limit| if (max_new_tokens > limit)
             return memorillaFailureResponse(ctx, error.InferenceOutputTokensExceeded, true);
@@ -15866,8 +15865,10 @@ pub const Node = struct {
         }
         if (hybrid) {
             request.validateShape(profile.reader_kind) catch |err| return memorillaFailureResponse(ctx, err, true);
-            memorilla_hybrid_service.validateInputs(profile, request.question, request.document_texts.value.?, request.encoder_execution_identity, max_new_tokens) catch |err|
+            memorilla_hybrid_service.validateInputsWithCount(profile, request.question, source_texts, item_count, request.encoder_execution_identity, max_new_tokens) catch |err|
                 return memorillaFailureResponse(ctx, err, true);
+            if (request.document_embeddings.value != null)
+                memorilla_service.validateStoredRows(documents, profile.max_documents) catch |err| return memorillaFailureResponse(ctx, err, true);
         } else if (research) {
             request.validateShape(profile.reader_kind) catch |err| return memorillaFailureResponse(ctx, err, true);
             memorilla_research_service.validateInputs(profile, request.question, request.document_texts.value.?, request.encoder_execution_identity, max_new_tokens) catch |err|
@@ -15893,14 +15894,17 @@ pub const Node = struct {
             // One resident encoder serves both the pooled and the per-token
             // (run-time LoRA) passes. `read_mode` picks the span cascade's
             // read, or (`none`) the soft rows alone.
-            var options: memorilla_hybrid_service.Options = .{ .request_limits = self.config.request_limits };
+            var options: memorilla_hybrid_service.Options = .{
+                .request_limits = self.config.request_limits,
+                .stored_documents = if (request.document_embeddings.value != null) documents else null,
+            };
             if (request.read_mode.value) |mode| switch (mode) {
                 .auto => options.span_read_mode = .auto,
                 .narrow => options.span_read_mode = .narrow,
                 .wide => options.span_read_mode = .wide,
                 .none => options.span_soft_only = true,
             };
-            var result = memorilla_hybrid_service.generate(ctx.allocator, ctx.io, &self.model_manager, profile, .{ .encoder = encoder, .decoder = decoder }, request.question, request.document_texts.value.?, request.encoder_execution_identity, max_new_tokens, limits, self.config.request_limits, control, options) catch |err|
+            var result = memorilla_hybrid_service.generate(ctx.allocator, ctx.io, &self.model_manager, profile, .{ .encoder = encoder, .decoder = decoder }, request.question, source_texts, request.encoder_execution_identity, max_new_tokens, limits, self.config.request_limits, control, options) catch |err|
                 return memorillaFailureResponse(ctx, err, false);
             defer result.deinit();
             control.check() catch |err| return inferenceFailureResponse(ctx, err);
@@ -31700,7 +31704,7 @@ fn memorillaFailureResponse(ctx: *httpx.Context, err: anyerror, input_preflight:
         err == error.InvalidMemorillaEncoderLora or err == error.UnsupportedEncoderLora or err == error.InvalidEncoderLora)
         return ctx.status(409).json(.{ .@"error" = "INCOMPATIBLE_MEMORILLA_PROFILE", .message = @errorName(err) });
     if (err == error.UnexpectedMemorillaEmbeddings)
-        return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "document_embeddings is not accepted by an encoder_lora_research or hybrid_research profile; supply document_texts" });
+        return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "document_embeddings is not accepted by an encoder_lora_research profile; supply document_texts" });
     // Request options the profile cannot take: read modes need a hybrid
     // span bundle (auto, narrow and wide also a span cascade), diagnostics a
     // hybrid profile. Found at preflight or once the bundle protocol is read.
@@ -33016,8 +33020,10 @@ test "Memorilla HTTP hybrid profile validates text shape and the stock identity 
         // latent without texts
         .{ .texts = null, .identity = &identity, .status = 400 },
         .{ .texts = &.{}, .identity = &identity, .status = 400 },
-        // the server pools the texts itself; client vectors are rejected
-        .{ .texts = &.{"A fact."}, .embeddings = &rows, .identity = &identity, .status = 400 },
+        // Span reads need aligned source texts and compatible vectors.
+        .{ .texts = &.{ "A fact.", "Another fact." }, .embeddings = &rows, .identity = &identity, .status = 400 },
+        .{ .texts = &.{"A fact."}, .embeddings = &.{&.{1}}, .identity = &identity, .status = 400 },
+        .{ .texts = &.{"A fact."}, .embeddings = &.{}, .identity = &identity, .status = 400 },
         .{ .texts = null, .embeddings = &rows, .identity = &identity, .status = 400 },
         // source_verified is unsupported for hybrid readers
         .{ .mode = "source_verified", .texts = &.{"A fact."}, .identity = &identity, .status = 409 },
@@ -33350,7 +33356,7 @@ fn memorillaHybridResponse(ctx: *httpx.Context, scratch: std.mem.Allocator, mode
         .finish_reason = researchFinishReason(result.generation.finish_reason),
         .input_documents = result.document_count,
         .memory_tokens = result.memory_tokens,
-        .context_source = "supplied_documents",
+        .context_source = @tagName(result.context_source),
         .answer_guard = @tagName(result.answer_guard),
         .record_gate = @tagName(result.record_gate),
         .canonicalized = result.canonicalized,
@@ -33643,6 +33649,7 @@ test "Memorilla HTTP hybrid diagnostics report the cascade, gate, span, window a
     result.span_regions = null;
     result.window_regions = null;
     result.soft_only = true;
+    result.context_source = .supplied_embeddings;
     result.memory_tokens = 16;
     result.canonicalized = false;
     result.record_text = &.{};
@@ -33652,6 +33659,7 @@ test "Memorilla HTTP hybrid diagnostics report the cascade, gate, span, window a
         var parsed = try Body.get(a, &result, arena.allocator());
         defer parsed.deinit();
         const top = parsed.value.object;
+        try std.testing.expectEqualStrings("supplied_embeddings", top.get("context_source").?.string);
         try std.testing.expectEqualStrings("closed", top.get("record_gate").?.string);
         try std.testing.expectEqual(@as(i64, 16), top.get("memory_tokens").?.integer);
         const d = top.get("diagnostics").?.object;
