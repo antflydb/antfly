@@ -49,7 +49,7 @@ class SourceArtifactHandoffTests(unittest.TestCase):
             producer,
         )
         self.assertIn(
-            "embedded_zig_source: ${{ steps.source-contract.outputs.embedded_zig_source }}",
+            "embedded_zig_source: ${{ steps.profile.outputs.embedded_zig_source }}",
             BUILD,
         )
         download = step(PROMOTION, "Download independently fetchable Apache Zig source")
@@ -89,6 +89,8 @@ class SourceArtifactHandoffTests(unittest.TestCase):
                     env = {
                         **os.environ,
                         "BUILD_CONTRACT_SCHEMA": str(schema),
+                        "BUILD_PROFILE": "full",
+                        "BUILD_CLI_SNAPSHOT": "true",
                         "GITHUB_OUTPUT": str(output),
                         "PATH": str(interpreter) + os.pathsep + os.environ["PATH"],
                     }
