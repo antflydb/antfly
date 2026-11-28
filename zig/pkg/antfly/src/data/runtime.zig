@@ -16413,6 +16413,9 @@ pub const DataServer = struct {
     fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
         if (req.prepared_enrichments_json != null or req.commit_requires == .direct_enrichments) return false;
         if (req.writes.len == 0 and req.transforms.len == 0) return false;
+        // The trigger proof signs the encoded body, packet included
+        // (`trigger_native_admission.scope`): nothing may join it afterwards.
+        if (req.trigger_receipts.len != 0) return false;
         if (req.transaction) |control| switch (control) {
             // Source-pipeline and publication-capture votes bind digests of
             // their exact intent; they keep apply-time acceptance.

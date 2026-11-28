@@ -4955,7 +4955,8 @@ pub fn completionPrepareInput(a: std.mem.Allocator, request: db_types.BatchReque
         input.trigger_preparation_command_digest = null;
         input.trigger_preparation_admitted_at_seconds = 0;
     }
-    if (input.commit_requires == .direct_enrichments) input.prepared_enrichments_json = null;
+    // Both packet kinds: direct preparation and seed preparation (#1791).
+    input.prepared_enrichments_json = null;
     return encodeBatchRequest(a, input);
 }
 
