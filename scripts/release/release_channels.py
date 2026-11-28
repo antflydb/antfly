@@ -108,7 +108,10 @@ class ReleaseSpec:
                 }
             )
         if self.build_profile is not None:
+            from release_profiles import platform_inventory
+
             document["build_profile"] = self.build_profile
+            document["platforms"] = platform_inventory(self.build_profile)
         return document
 
 

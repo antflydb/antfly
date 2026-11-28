@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 
 from validate_source_contract import requires_embedded_zig_source, runtime_products
@@ -32,7 +33,7 @@ def products_for_profile(schema: int, profile: str | None) -> tuple[str, ...]:
     products = runtime_products(schema)
     if profile not in (None, *PROFILES):
         raise SystemExit(f"unknown release build profile: {profile}")
-    return ("server",) if profile == "prerelease" else products
+    return products
 
 
 def profile_outputs(schema: int, profile: str) -> dict[str, str]:
@@ -47,15 +48,69 @@ def profile_outputs(schema: int, profile: str) -> dict[str, str]:
     }
 
 
-def expected_runtime_names(version: str, schema: int, profile: str) -> set[str]:
+def platform_inventory(profile: str) -> list[dict[str, str]]:
     from release_platforms import load_policy, select_profile
 
-    platforms = select_profile(load_policy(), profile)["platforms"]
+    fields = ("id", "archive_os", "archive_arch", "archive_suffix")
+    return [
+        {field: platform[field] for field in fields}
+        for platform in select_profile(load_policy(), profile)["platforms"]
+    ]
+
+
+def expected_runtime_names(
+    version: str,
+    schema: int,
+    profile: str,
+    inventory: list[dict[str, str]] | None = None,
+) -> set[str]:
+    products = products_for_profile(schema, profile)
+    platforms = platform_inventory(profile) if inventory is None else inventory
+    if not isinstance(platforms, list) or not platforms:
+        raise SystemExit("release profile has no platform inventory")
+    ids = set()
+    targets = set()
+    for platform in platforms:
+        if not isinstance(platform, dict) or set(platform) != {
+            "id",
+            "archive_os",
+            "archive_arch",
+            "archive_suffix",
+        }:
+            raise SystemExit("invalid release platform inventory")
+        for field in ("id", "archive_os", "archive_arch"):
+            if not isinstance(platform[field], str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]+", platform[field]
+            ):
+                raise SystemExit("invalid release platform inventory")
+        if platform["archive_suffix"] not in ("", "_gnu"):
+            raise SystemExit("invalid release platform inventory")
+        target = (
+            platform["archive_os"],
+            platform["archive_arch"],
+            platform["archive_suffix"],
+        )
+        if platform["id"] in ids or target in targets:
+            raise SystemExit("duplicate release platform inventory")
+        ids.add(platform["id"])
+        targets.add(target)
+    if profile == "prerelease" and (
+        ids != PRERELEASE_PLATFORMS
+        or targets
+        != {
+            ("Linux", "x86_64", "_gnu"),
+            ("Linux", "arm64", "_gnu"),
+            ("Darwin", "arm64", ""),
+        }
+    ):
+        raise SystemExit(
+            "prerelease platform inventory must contain both GNU targets and macOS arm64"
+        )
     names = {
         f"{('antfly' if product == 'server' else 'antfly-' + product)}_{version}_"
         f"{platform['archive_os']}_{platform['archive_arch']}{platform['archive_suffix']}.tar.gz"
         for platform in platforms
-        for product in products_for_profile(schema, profile)
+        for product in products
     }
     if profile != "prerelease" and requires_embedded_zig_source(schema):
         names.add(f"antfly-embedded-source_{version}.tar.gz")

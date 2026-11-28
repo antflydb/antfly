@@ -132,8 +132,13 @@ def verify_payload(
         _, channel = resolve_channel(tag, allow_legacy=True)
         if profile == "prerelease" and channel["tag_kind"] != "prerelease":
             raise SystemExit("prerelease build profile requires a prerelease channel")
+        if not isinstance(ledger.get("platforms"), list):
+            raise SystemExit("release ledger is missing its platform inventory")
         expected_runtime = expected_runtime_names(
-            tag.removeprefix("v"), ledger.get("build_contract_schema"), profile
+            tag.removeprefix("v"),
+            ledger.get("build_contract_schema"),
+            profile,
+            ledger["platforms"],
         )
         actual_runtime = {
             name

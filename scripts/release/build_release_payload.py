@@ -440,7 +440,7 @@ def main() -> int:
         metadata.update(
             {
                 key: release_spec[key]
-                for key in ("build_profile", "build_contract_schema")
+                for key in ("build_profile", "build_contract_schema", "platforms")
             }
         )
 
@@ -482,7 +482,7 @@ def main() -> int:
         ledger.update(
             {
                 key: release_spec[key]
-                for key in ("build_profile", "build_contract_schema")
+                for key in ("build_profile", "build_contract_schema", "platforms")
             }
         )
     artifacts_path.write_text(

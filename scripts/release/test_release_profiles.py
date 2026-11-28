@@ -71,7 +71,7 @@ class ReleaseProfileTests(unittest.TestCase):
                 "darwin-arm64",
             },
         )
-        self.assertEqual(products_for_profile(7, "prerelease"), ("server",))
+        self.assertEqual(products_for_profile(7, "prerelease"), ("server", "embedded"))
         self.assertEqual(products_for_profile(7, None), ("server", "embedded"))
         with self.assertRaises(SystemExit):
             select_profile({**policy, "platforms": selected[:-1]}, "prerelease")
@@ -84,7 +84,7 @@ class ReleaseProfileTests(unittest.TestCase):
             profile_outputs(7, "prerelease"),
             {
                 "build_profile": "prerelease",
-                "runtime_products": '["server"]',
+                "runtime_products": '["server", "embedded"]',
                 "build_cli_snapshot": "false",
                 "embedded_zig_source": "false",
             },
@@ -97,6 +97,14 @@ class ReleaseProfileTests(unittest.TestCase):
                 str(channel["tag_kind"] != "prerelease").lower(),
             )
         self.assertEqual(len(expected_runtime_names(VERSION, 7, "full")), 11)
+        self.assertEqual(
+            expected_runtime_names(VERSION, 7, "prerelease"),
+            {
+                f"{product}_{VERSION}_{target}.tar.gz"
+                for product in ("antfly", "antfly-embedded")
+                for target in ("Linux_x86_64_gnu", "Linux_arm64_gnu", "Darwin_arm64")
+            },
+        )
 
     def test_specs_record_profile_without_reinterpreting_historical_rcs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -115,14 +123,15 @@ class ReleaseProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "prerelease channel"):
             self.spec("prerelease", tag="v0.3.8")
 
-    def fixture(self, root):
+    def fixture(self, root, profile="prerelease"):
         archives, source, output = (
             root / p for p in ("archives", "source", "dist/release-payload")
         )
         archives.mkdir()
         source.mkdir()
-        for name in expected_runtime_names(VERSION, 7, "prerelease"):
-            (archives / name).write_bytes(name.encode())
+        for name in expected_runtime_names(VERSION, 7, profile):
+            if not name.startswith("antfly-embedded-source_"):
+                (archives / name).write_bytes(name.encode())
         artifacts = []
         for name in ("install.sh", "openapi.yaml"):
             path = source / name
@@ -144,7 +153,7 @@ class ReleaseProfileTests(unittest.TestCase):
             )
         )
         spec = root / "request.json"
-        spec.write_text(json.dumps(self.spec()))
+        spec.write_text(json.dumps(self.spec(profile)))
         args = [
             "build_release_payload.py",
             "--tag",
@@ -162,6 +171,43 @@ class ReleaseProfileTests(unittest.TestCase):
             "--out-dir",
             str(output),
         ]
+        if profile == "full":
+            cli = root / "cli"
+            cli.mkdir()
+            (cli / "fixture.tgz").write_bytes(b"CLI fixture")
+            (cli / "cli-snapshot.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 2,
+                        "version": VERSION,
+                        "commit": COMMIT,
+                        "registry_versions": {"npm": VERSION},
+                    }
+                )
+            )
+            embedded_source = root / "embedded-source"
+            embedded_source.mkdir()
+            archive_name = f"antfly-embedded-source_{VERSION}.tar.gz"
+            archive = embedded_source / archive_name
+            archive.write_bytes(b"Apache source fixture")
+            zig_hash = f"antfly_embedded-{VERSION}-fixture"
+            (embedded_source / (archive_name + ".zig-hash")).write_text(zig_hash)
+            (embedded_source / "embedded-zig-source.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "version": VERSION,
+                        "commit": COMMIT,
+                        "working_tree": False,
+                        "archive": archive_name,
+                        "sha256": payload.sha256(archive),
+                        "zig_hash": zig_hash,
+                    }
+                )
+            )
+            args.extend(
+                ["--extra-dir", str(cli), "--embedded-source-dir", str(embedded_source)]
+            )
         with (
             mock.patch.object(sys, "argv", args),
             mock.patch.dict(os.environ, SOURCE_DATE_EPOCH="1234567890"),
@@ -216,8 +262,13 @@ class ReleaseProfileTests(unittest.TestCase):
                 (restored / "artifacts.json").read_bytes(), ledger.read_bytes()
             )
 
-    def test_profile_rejects_missing_extra_and_embedded_archives(self):
-        for corruption in ("missing", "musl", "embedded"):
+    def test_profile_requires_both_products_and_rejects_extra_archives(self):
+        for corruption in (
+            "missing-server",
+            "missing-library",
+            "musl",
+            "unexpected-product",
+        ):
             with (
                 self.subTest(corruption=corruption),
                 tempfile.TemporaryDirectory() as directory,
@@ -225,20 +276,25 @@ class ReleaseProfileTests(unittest.TestCase):
                 root = Path(directory)
                 source, ledger = self.fixture(root)
                 archives = root / "archives"
-                if corruption == "missing":
-                    name = next(iter(expected_runtime_names(VERSION, 7, "prerelease")))
+                if corruption.startswith("missing-"):
+                    product = (
+                        "antfly-embedded"
+                        if corruption == "missing-library"
+                        else "antfly"
+                    )
+                    name = f"{product}_{VERSION}_Linux_x86_64_gnu.tar.gz"
                     (archives / name).unlink()
                 else:
                     name = (
                         f"antfly_{VERSION}_Linux_x86_64.tar.gz"
                         if corruption == "musl"
-                        else f"antfly-embedded_{VERSION}_Darwin_arm64.tar.gz"
+                        else f"antfly-inference_{VERSION}_Darwin_arm64.tar.gz"
                     )
                     (archives / name).write_bytes(b"unexpected")
                 with self.assertRaisesRegex(SystemExit, "archive set mismatch"):
                     payload.collect_runtime_archives(archives, 7, "prerelease", VERSION)
                 document = json.loads(ledger.read_text())
-                if corruption == "missing":
+                if corruption.startswith("missing-"):
                     document["artifacts"] = [
                         a for a in document["artifacts"] if a["name"] != name
                     ]
@@ -277,6 +333,53 @@ class ReleaseProfileTests(unittest.TestCase):
                     self.assertRaisesRegex(SystemExit, "invalid build profile"),
                 ):
                     verify_payload(ledger, source, TAG, COMMIT, payload.sha256(ledger))
+
+    def test_recovery_uses_sealed_platform_inventory(self):
+        import release_profiles
+
+        with tempfile.TemporaryDirectory() as directory:
+            source, ledger = self.fixture(Path(directory))
+            document = json.loads(ledger.read_text())
+            self.assertEqual(len(document["platforms"]), 3)
+            with mock.patch.object(
+                release_profiles,
+                "platform_inventory",
+                side_effect=AssertionError(
+                    "current policy must not affect historical bundles"
+                ),
+            ):
+                verify_payload(ledger, source, TAG, COMMIT, payload.sha256(ledger))
+            for inventory in (
+                None,
+                [],
+                document["platforms"][:-1],
+                document["platforms"] * 2,
+            ):
+                document["platforms"] = inventory
+                ledger.write_text(json.dumps(document))
+                with self.subTest(inventory=inventory), self.assertRaises(SystemExit):
+                    verify_payload(ledger, source, TAG, COMMIT, payload.sha256(ledger))
+
+    def test_full_profile_includes_libraries_musl_packages_and_embedded_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, ledger = self.fixture(Path(directory), profile="full")
+            document = json.loads(ledger.read_text())
+            self.assertEqual(len(document["platforms"]), 5)
+            runtime_names = {
+                entry["name"]
+                for entry in document["artifacts"]
+                if entry["kind"] == "runtime-archive"
+            }
+            self.assertEqual(runtime_names, expected_runtime_names(VERSION, 7, "full"))
+            self.assertEqual(len(runtime_names), 11)
+            self.assertTrue(
+                any(entry["scope"] == "cli" for entry in document["artifacts"])
+            )
+            with mock.patch(
+                "release_profiles.platform_inventory",
+                side_effect=AssertionError("must use sealed platforms"),
+            ):
+                verify_payload(ledger, source, TAG, COMMIT, payload.sha256(ledger))
 
     def test_real_payload_handoff_omits_package_snapshot_inputs(self):
         from test_source_artifact_handoffs import PROMOTION, script, step

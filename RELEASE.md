@@ -186,19 +186,21 @@ in [registry publishing setup](docs/reference/registry-publishing.md).
 ### Prerelease build profile
 
 New alpha, beta, and RC builds use the explicit `prerelease` build profile.
-They build only the Antfly executable archives for GNU Linux x86-64 and ARM64
-(glibc 2.28+) and macOS ARM64. The Linux archives feed the two-architecture
-container image; all three archives remain available for direct installation.
-Prereleases skip portable musl targets, native libantfly archives, embedded Zig
-source assembly, CLI npm snapshots, and embedded registry package assembly.
+They build Antfly executable and libantfly native library archives for GNU
+Linux x86-64 and ARM64 (glibc 2.28+) and macOS ARM64: six native archives across
+three targets. The Linux Antfly archives feed the two-architecture container
+image; libantfly archives remain available for embedded-consumer qualification.
+Prereleases skip portable musl targets, embedded Zig source assembly, CLI npm
+snapshots, and embedded registry package assembly.
 
 Stable releases (including maintenance patches) and nightlies use `full`: all
 five native targets, the source-declared runtime products, and their existing
 package qualification. Stable qualification must complete for that full set at
 the final stable source commit, even when an RC at the same commit passed.
 
-The build controller records the profile in `release-spec.json`, metadata, and
-the immutable ledger. Payload assembly and verification require the exact
+The build controller records the profile and selected platform inventory in
+`release-spec.json`, metadata, and the immutable ledger. Recovery uses that
+sealed inventory rather than recalculating it from the current platform policy. Payload assembly and verification require the exact
 profile archive set and reject missing GNU/Mac archives or unexpected package
 snapshots. Promotion and recovery omit the CLI scope only for a recorded
 `prerelease` profile. Historical specs and ledgers without a profile keep their
