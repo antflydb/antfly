@@ -10735,6 +10735,29 @@ test "embeddinggemma2 Metal audio frontend windows PCM and fuses magnitudes and 
 test "embeddinggemma2 CUDA audio frontend windows PCM and fuses magnitudes and masks" {
     try @import("../ops/media_residency_test.zig").onCuda(@import("../ops/media_residency_test.zig").noWeights, checkAudioFrontend);
 }
+fn checkSegmentedDepthwiseRounding(cb: ComputeBackend, _: ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const above_one = 1.0 + 0x1p-23;
+    const below_one = 1.0 - 0x1p-23;
+    const input = try deviceResidentFromFloat32(&cb, &.{ -1.0, above_one, -1.0, above_one }, &.{ 4, 1 });
+    defer cb.free(input);
+    const weight = try deviceResidentFromFloat32(&cb, &.{ 1.0, below_one }, &.{ 2, 1 });
+    defer cb.free(weight);
+    const starts = try deviceResidentFromFloat32(&cb, &.{ 0, 0, 2, 2 }, &.{4});
+    defer cb.free(starts);
+    const output = (try cb.vtable.depthwiseCausalConv1dSegmented.?(cb.ptr, input, weight, starts, 4, 1, 2)).?;
+    defer cb.free(output);
+    const actual = try cb.toFloat32(output, a);
+    defer a.free(actual);
+    // The second row of each clip cancels only when the product rounds first.
+    try std.testing.expectEqualSlices(f32, &.{ -below_one, 0, -below_one, 0 }, actual);
+}
+
+test "CUDA segmented audio depthwise convolution preserves source product rounding" {
+    const fixture = @import("../ops/media_residency_test.zig");
+    try fixture.onCuda(fixture.noWeights, checkSegmentedDepthwiseRounding);
+}
+
 fn checkSubsampleBatch(cb: ComputeBackend, reference: ComputeBackend) !void {
     // 12/13 changes compacted row counts; 14/15 requires zeroing the
     // artificial first-stage row before it reaches the second convolution.

@@ -391192,7 +391192,7 @@ $L__BB481_49:
 )
 {
 	.reg .pred 	%p<13>;
-	.reg .f32 	%f<41>;
+	.reg .f32 	%f<46>;
 	.reg .b32 	%r<45>;
 	.reg .b64 	%rd<79>;
 
@@ -391238,7 +391238,7 @@ $L__BB482_3:
 $L__BB482_4:
 	cvt.u32.u64 	%r1, %rd77;
 	setp.eq.s32 	%p3, %r21, 0;
-	mov.f32 	%f32, 0f00000000;
+	mov.f32 	%f37, 0f00000000;
 	@%p3 bra 	$L__BB482_20;
 
 	cvta.to.global.u64 	%rd20, %rd12;
@@ -391251,12 +391251,12 @@ $L__BB482_4:
 	add.s32 	%r3, %r33, %r2;
 	and.b32  	%r44, %r21, 3;
 	setp.lt.u32 	%p4, %r2, 3;
-	mov.f32 	%f32, 0f00000000;
+	mov.f32 	%f37, 0f00000000;
 	mov.u32 	%r42, 0;
 	@%p4 bra 	$L__BB482_16;
 
 	sub.s32 	%r5, %r44, %r21;
-	mov.f32 	%f32, 0f00000000;
+	mov.f32 	%f37, 0f00000000;
 	mov.u32 	%r42, 0;
 
 $L__BB482_7:
@@ -391277,7 +391277,8 @@ $L__BB482_7:
 	add.s64 	%rd33, %rd1, %rd32;
 	ld.global.f32 	%f21, [%rd33];
 	ld.global.f32 	%f22, [%rd28];
-	fma.rn.f32 	%f32, %f22, %f21, %f32;
+	mul.rn.f32 	%f23, %f22, %f21;
+	add.rn.f32 	%f37, %f37, %f23;
 
 $L__BB482_9:
 	add.s32 	%r8, %r42, 1;
@@ -391296,9 +391297,10 @@ $L__BB482_9:
 	add.s64 	%rd41, %rd40, %rd78;
 	shl.b64 	%rd42, %rd41, 2;
 	add.s64 	%rd43, %rd1, %rd42;
-	ld.global.f32 	%f23, [%rd43];
-	ld.global.f32 	%f24, [%rd38];
-	fma.rn.f32 	%f32, %f24, %f23, %f32;
+	ld.global.f32 	%f24, [%rd43];
+	ld.global.f32 	%f25, [%rd38];
+	mul.rn.f32 	%f26, %f25, %f24;
+	add.rn.f32 	%f37, %f37, %f26;
 
 $L__BB482_11:
 	add.s32 	%r10, %r42, 2;
@@ -391317,9 +391319,10 @@ $L__BB482_11:
 	add.s64 	%rd51, %rd50, %rd78;
 	shl.b64 	%rd52, %rd51, 2;
 	add.s64 	%rd53, %rd1, %rd52;
-	ld.global.f32 	%f25, [%rd53];
-	ld.global.f32 	%f26, [%rd48];
-	fma.rn.f32 	%f32, %f26, %f25, %f32;
+	ld.global.f32 	%f27, [%rd53];
+	ld.global.f32 	%f28, [%rd48];
+	mul.rn.f32 	%f29, %f28, %f27;
+	add.rn.f32 	%f37, %f37, %f29;
 
 $L__BB482_13:
 	add.s32 	%r12, %r42, 3;
@@ -391338,9 +391341,10 @@ $L__BB482_13:
 	add.s64 	%rd61, %rd60, %rd78;
 	shl.b64 	%rd62, %rd61, 2;
 	add.s64 	%rd63, %rd1, %rd62;
-	ld.global.f32 	%f27, [%rd63];
-	ld.global.f32 	%f28, [%rd58];
-	fma.rn.f32 	%f32, %f28, %f27, %f32;
+	ld.global.f32 	%f30, [%rd63];
+	ld.global.f32 	%f31, [%rd58];
+	mul.rn.f32 	%f32, %f31, %f30;
+	add.rn.f32 	%f37, %f37, %f32;
 
 $L__BB482_15:
 	add.s32 	%r42, %r42, 4;
@@ -391369,9 +391373,10 @@ $L__BB482_17:
 	add.s64 	%rd71, %rd70, %rd78;
 	shl.b64 	%rd72, %rd71, 2;
 	add.s64 	%rd73, %rd1, %rd72;
-	ld.global.f32 	%f29, [%rd73];
-	ld.global.f32 	%f30, [%rd68];
-	fma.rn.f32 	%f32, %f30, %f29, %f32;
+	ld.global.f32 	%f33, [%rd73];
+	ld.global.f32 	%f34, [%rd68];
+	mul.rn.f32 	%f35, %f34, %f33;
+	add.rn.f32 	%f37, %f37, %f35;
 
 $L__BB482_19:
 	add.s32 	%r42, %r42, 1;
@@ -391383,7 +391388,7 @@ $L__BB482_20:
 	cvta.to.global.u64 	%rd74, %rd11;
 	shl.b64 	%rd75, %rd3, 2;
 	add.s64 	%rd76, %rd74, %rd75;
-	st.global.f32 	[%rd76], %f32;
+	st.global.f32 	[%rd76], %f37;
 
 $L__BB482_21:
 	ret;

@@ -98,7 +98,7 @@ extern "C" __global__ void termite_embedding_gemma2_audio_segment_conv_f32(
     size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t)rows * dim) return;
     unsigned row = i / dim, col = i % dim, start = (unsigned)starts[row];
-    out[i] = antfly_causal_depthwise<false,false,false,false,0,unsigned,size_t>(
+    out[i] = antfly_causal_depthwise<false,false,false,true,0,unsigned,size_t>(
         input, weight, nullptr, row, col, dim, kernel_size, 0, start);
 }
 
