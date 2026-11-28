@@ -16,6 +16,7 @@
 const std = @import("std");
 pub const RotaryProducts = @import("../kernel_geometry.zig").RotaryProducts;
 const launch_abi = @import("launch_abi.zig");
+const source_ops = @import("../ops.zig");
 const row_schedules = @import("../../tile/q4_q8_schedule.zig");
 const build_options = @import("build_options");
 const cuda_identity = if (build_options.enable_cuda) @import("cuda_jit_identity") else struct {
@@ -4822,6 +4823,7 @@ pub const KernelModule = struct {
         input_bf16: bool,
         column_major: bool,
         repeat_row: bool,
+        bounds: source_ops.SourceClampBounds,
     ) driver_mod.Error!void {
         const count = try checkedTensorElements(rows, columns);
         var rows_u32 = try toU32(rows);
@@ -4834,15 +4836,17 @@ pub const KernelModule = struct {
         var dst_ptr = dst.ptr;
         var input_ptr = input.ptr;
         var source_dtype: u32 = @intFromBool(input_bf16);
-        var flags: u32 = @as(u32, @intFromBool(column_major)) | (@as(u32, @intFromBool(repeat_row)) << 1);
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &rows_u32, &columns_u32, &source_dtype, &flags });
+        var flags: u32 = @as(u32, @intFromBool(column_major)) | (@as(u32, @intFromBool(repeat_row)) << 1) | (sourceClampFlags(bounds.min, bounds.max) << 2);
+        var low = bounds.min orelse 0;
+        var high = bounds.max orelse 0;
+        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &rows_u32, &columns_u32, &source_dtype, &flags, &low, &high });
         try launch1d(function, ctx, count, &params);
     }
 
     pub const batched_bf16_matrix_limit = 8;
     pub const batched_bf16_pointer_bytes = 3 * batched_bf16_matrix_limit * @sizeOf(driver_mod.CUdeviceptr);
 
-    pub fn launchPackBatchedBf16Matrices(self: *KernelModule, ctx: *context_mod.CudaContext, packed_input: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, packed_output: buffer_mod.DeviceBuffer, addresses: buffer_mod.DeviceBuffer, spans: []const usize, rows: usize, width: usize, columns: usize, input_bf16: bool) driver_mod.Error!void {
+    pub fn launchPackBatchedBf16Matrices(self: *KernelModule, ctx: *context_mod.CudaContext, packed_input: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, packed_output: buffer_mod.DeviceBuffer, addresses: buffer_mod.DeviceBuffer, spans: []const usize, rows: usize, width: usize, columns: usize, input_bf16: bool, bounds: source_ops.SourceClampBounds) driver_mod.Error!void {
         if (spans.len == 0 or spans.len > batched_bf16_matrix_limit or width == 0 or columns == 0) return error.InvalidCudaState;
         const count = try checkedTensorElements(rows, width);
         _ = try toU32(count);
@@ -4871,7 +4875,10 @@ pub const KernelModule = struct {
         var columns_u32 = try toU32(columns);
         var count_u32 = try toU32(spans.len);
         var source_dtype: u32 = @intFromBool(input_bf16);
-        var params = launch_abi.addresses(.{ &packed_input_ptr, &input_ptr, &rows_u32, &width_u32, &source_dtype, &address_ptr, &weight_ptr, &packed_output_ptr, &columns_u32, &count_u32, &offsets });
+        var flags = sourceClampFlags(bounds.min, bounds.max) << 2;
+        var low = bounds.min orelse 0;
+        var high = bounds.max orelse 0;
+        var params = launch_abi.addresses(.{ &packed_input_ptr, &input_ptr, &rows_u32, &width_u32, &source_dtype, &address_ptr, &weight_ptr, &packed_output_ptr, &columns_u32, &count_u32, &offsets, &flags, &low, &high });
         try launch1d(function, ctx, count, &params);
     }
 
@@ -4882,6 +4889,17 @@ pub const KernelModule = struct {
         input: buffer_mod.DeviceBuffer,
         count: usize,
     ) driver_mod.Error!void {
+        try self.launchSourceProjectionEpilogue(ctx, dst, input, count, .{});
+    }
+
+    pub fn launchSourceProjectionEpilogue(
+        self: *KernelModule,
+        ctx: *context_mod.CudaContext,
+        dst: buffer_mod.DeviceBuffer,
+        input: buffer_mod.DeviceBuffer,
+        count: usize,
+        epilogue: source_ops.SourceProjectionEpilogue,
+    ) driver_mod.Error!void {
         var count_u32 = try toU32(count);
         try checkSourceSpan(dst, try checkedTensorElements(count, 4), 4);
         try checkSourceSpan(input, try checkedTensorElements(count, 2), 2);
@@ -4889,7 +4907,10 @@ pub const KernelModule = struct {
         const function = self.source_widen_bf16 orelse return error.CudaKernelUnavailable;
         var dst_ptr = dst.ptr;
         var input_ptr = input.ptr;
-        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &count_u32 });
+        var flags = sourceClampFlags(epilogue.bounds.min, epilogue.bounds.max) | (@as(u32, @intFromBool(epilogue.silu)) << 2);
+        var low = epilogue.bounds.min orelse 0;
+        var high = epilogue.bounds.max orelse 0;
+        var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &count_u32, &flags, &low, &high });
         try launch1d(function, ctx, count, &params);
     }
 
@@ -4937,6 +4958,10 @@ pub const KernelModule = struct {
         try launch1d(function, ctx, count, &params);
     }
 
+    fn sourceClampFlags(low: ?f32, high: ?f32) u32 {
+        return @as(u32, @intFromBool(low != null)) | (@as(u32, @intFromBool(high != null)) << 1);
+    }
+
     pub fn launchSourceClampBf16ValuesF32(
         self: *KernelModule,
         ctx: *context_mod.CudaContext,
@@ -4953,7 +4978,7 @@ pub const KernelModule = struct {
         const function = self.source_clamp_bf16_values_f32 orelse return error.CudaKernelUnavailable;
         var dst_ptr = dst.ptr;
         var input_ptr = input.ptr;
-        var flags: u32 = @as(u32, @intFromBool(low != null)) | (@as(u32, @intFromBool(high != null)) << 1);
+        var flags = sourceClampFlags(low, high);
         var lo = low orelse 0;
         var hi = high orelse 0;
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &count_u32, &flags, &lo, &hi });
@@ -23979,14 +24004,14 @@ test "source layout packing and normalization reject malformed spans before opaq
     var module: KernelModule = undefined;
     var ctx: context_mod.CudaContext = undefined;
     const valid = buffer_mod.DeviceBuffer{ .ptr = 0x1000, .len = 1024 };
-    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0, .len = 1024 }, 2, 4, false, true, false));
-    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0x1002, .len = 1024 }, 2, 4, false, true, false));
-    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0x1000, .len = 12 }, 2, 4, false, true, false));
-    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, valid, std.math.maxInt(usize), 4, false, true, false));
+    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0, .len = 1024 }, 2, 4, false, true, false, .{}));
+    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0x1002, .len = 1024 }, 2, 4, false, true, false, .{}));
+    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, .{ .ptr = 0x1000, .len = 12 }, 2, 4, false, true, false, .{}));
+    try std.testing.expectError(error.InvalidCudaState, module.launchSourcePackBf16(&ctx, valid, valid, std.math.maxInt(usize), 4, false, true, false, .{}));
     try std.testing.expectError(error.InvalidCudaState, module.launchSourceWidenBf16(&ctx, valid, .{ .ptr = 0x1001, .len = 1024 }, 4));
     try std.testing.expectError(error.InvalidCudaState, module.launchSourceLayerNormRelu(&ctx, valid, valid, valid, 1, 3, 1e-6, true, true));
     try std.testing.expectError(error.InvalidCudaState, module.launchSourceLayerNormRelu(&ctx, valid, valid, valid, 1, 128, 0, true, true));
-    try module.launchSourcePackBf16(&ctx, .{}, .{}, 0, 4, false, false, false);
+    try module.launchSourcePackBf16(&ctx, .{}, .{}, 0, 4, false, false, false, .{});
     try module.launchSourceWidenBf16(&ctx, .{}, .{}, 0);
 }
 

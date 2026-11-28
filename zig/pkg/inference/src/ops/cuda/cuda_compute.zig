@@ -8313,7 +8313,7 @@ pub const CudaCompute = struct {
         const inputs = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
         const execution_key = recipe.key(segments[0..recipe.count], 0, recipe.blocks);
         const plan_key = if (recipe.workspace) |workspace| workspace.cacheKey(execution_key) else execution_key;
-        const base = try self.audioCacheBase(plan_key, inputs[0..recipe.cudaExecutionInputCount()], null);
+        const base = try self.audioCacheBase(plan_key, inputs[0..Inputs.cuda_count], null);
         const existing = self.audioPlanFor(base);
         if (existing) |entry| if (entry.executableFor(base)) |plan| {
             if (!entry.owner.?.managed) try builder.add(.{ .audio_learning = .{ .key = base.key } });
@@ -21805,7 +21805,7 @@ fn groupedAudioWorkspaceChoice(ctx: *anyopaque, recipe: CudaCompute.CacheFunding
     const Inputs = schedule.ExecutionInputs;
     var shapes: [Inputs.count][2]i64 = undefined;
     const metadata = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-    const inputs = metadata[0..recipe.cudaExecutionInputCount()];
+    const inputs = metadata[0..Inputs.cuda_count];
     const key = recipe.key(partition, 0, recipe.blocks);
     for (&self.audio_plans.entries) |*entry| {
         const snapshot = entry.declaration orelse continue;
@@ -23278,12 +23278,7 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const whole = [_]usize{rows.physical};
     const segments = if (request.segments.len == 0) &whole else partition: {
         if (request.source_rows != null) return error.UnsupportedSourceArithmeticGeometry;
-        var remaining = rows.physical;
-        for (request.segments) |span| {
-            if (span == 0 or span > remaining) return error.InvalidShape;
-            remaining -= span;
-        }
-        if (remaining != 0) return error.InvalidShape;
+        try kernel_geometry.validateRowPartition(request.segments, rows.physical);
         break :partition if (self.embedding_gemma2_policy.source_grouped_gemm) request.segments else &whole;
     };
     const output_count = geometry.output_count;
@@ -23324,18 +23319,18 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const packed_input = temporary.span(layout.input);
     const weight_buffer = if (weight.dtype == .bf16) weight.buffer else value: {
         const packed_span = temporary.span(layout.weight);
-        try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, weight.buffer, request.columns, request.width, false, false, false);
+        try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, weight.buffer, request.columns, request.width, false, false, false, .{});
         break :value packed_span;
     };
     const packed_output = temporary.span(layout.output);
     if (grouped) {
         const addresses = temporary.span(layout.pointer_arrays);
-        try self.kernels.launchPackBatchedBf16Matrices(&self.ctx, packed_input, input.buffer, weight_buffer, packed_output, addresses, segments, rows.physical, request.width, request.columns, input.dtype == .bf16);
+        try self.kernels.launchPackBatchedBf16Matrices(&self.ctx, packed_input, input.buffer, weight_buffer, packed_output, addresses, segments, rows.physical, request.width, request.columns, input.dtype == .bf16, request.input_bounds);
         const plane = segments.len * @sizeOf(driver_mod.CUdeviceptr);
         var scope = try blas.beginBf16LinearWorkspace(self.ctx.stream, source_linear_arithmetic, @ptrFromInt(workspace.ptr), workspace.len, self.ctx.info.compute_major);
         defer scope.deinit();
         try scope.grouped(@ptrFromInt(addresses.ptr), @ptrFromInt(addresses.ptr + plane), @ptrFromInt(addresses.ptr + 2 * plane), segments, request.width, request.columns);
-        self.stats.source_grouped_bf16_calls += 1;
+        self.stats.source_grouped_bf16_calls += @intFromBool(segments.len > 1);
         self.stats.launch_linear += 1;
         self.stats.source_bf16_linear_calls += 1;
     } else {
@@ -23347,18 +23342,18 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
             for (segments) |span| {
                 const source = try input.buffer.borrowRange(offset * input_stride, span * input_stride);
                 const packed_clip = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
-                try self.kernels.launchSourcePackBf16(&self.ctx, packed_clip, source, span, request.width, input.dtype == .bf16, true, false);
+                try self.kernels.launchSourcePackBf16(&self.ctx, packed_clip, source, span, request.width, input.dtype == .bf16, true, false, request.input_bounds);
                 offset += span;
             }
-        } else try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false);
+        } else try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false, request.input_bounds);
         const bias_buffer = if (bias) |tensor| value: {
             if (!bias_epilogue) {
-                try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true);
+                try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true, .{});
                 break :value tensor.buffer;
             }
             if (tensor.dtype == .bf16) break :value tensor.buffer;
             const packed_span = temporary.span(layout.bias);
-            try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, tensor.buffer, 1, request.columns, false, false, false);
+            try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, tensor.buffer, 1, request.columns, false, false, false, .{});
             break :value packed_span;
         } else buffer_mod.DeviceBuffer{};
         // Each clip keeps its original M. Operand conversions, vendor workspace
@@ -23388,7 +23383,7 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
             offset += span;
         }
     }
-    try self.kernels.launchSourceWidenBf16(&self.ctx, if (destination) |target| target.buffer else output.?.buffer, packed_output, output_count);
+    try self.kernels.launchSourceProjectionEpilogue(&self.ctx, if (destination) |target| target.buffer else output.?.buffer, packed_output, output_count, request.epilogue);
     return request.output orelse output.?.intoTensor();
 }
 
@@ -23706,9 +23701,9 @@ fn sourceConvolutionF32(self: *CudaCompute, value: @FieldType(ops.Bf16SourceOper
     var queued = false;
     errdefer if (queued) synchronizeAndDrainDeferredDeviceFrees(self) catch {};
     queued = true; // A failed cast may already have consumed the bank.
-    try self.kernels.launchSourcePackBf16(&self.ctx, x, input.buffer, 1, input_count, input.dtype == .bf16, false, false);
-    try self.kernels.launchSourcePackBf16(&self.ctx, w, weight.buffer, 1, weight_count, weight.dtype == .bf16, false, false);
-    if (bias) |tensor| try self.kernels.launchSourcePackBf16(&self.ctx, b, tensor.buffer, 1, key.outputs, tensor.dtype == .bf16, false, false);
+    try self.kernels.launchSourcePackBf16(&self.ctx, x, input.buffer, 1, input_count, input.dtype == .bf16, false, false, .{});
+    try self.kernels.launchSourcePackBf16(&self.ctx, w, weight.buffer, 1, weight_count, weight.dtype == .bf16, false, false, .{});
+    if (bias) |tensor| try self.kernels.launchSourcePackBf16(&self.ctx, b, tensor.buffer, 1, key.outputs, tensor.dtype == .bf16, false, false, .{});
     try module.run(plan, bindings);
     try self.kernels.launchSourceWidenBf16(&self.ctx, output.buffer, y, count);
     self.stats.launch_other += 1;
@@ -27322,6 +27317,56 @@ fn trainingBlas(self: *CudaCompute) !*@import("libraries.zig").Cublas {
 
 fn linearNoBias(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize) anyerror!CT {
     return linearNoBiasWithPolicy(ctx, input, weight, rows, in_dim, out_dim, false);
+}
+
+fn partitionedLinearOp(ctx: *anyopaque, request: *const ops.PartitionedProjection) anyerror!?CT {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (self.capability_profile != .embedding_gemma2) return null;
+    if (request.in_dim == 0 or request.out_dim == 0) return error.InvalidShape;
+    try kernel_geometry.validateRowPartition(request.segments, request.rows);
+    const input = tensorFromCt(request.input);
+    const in_dim = std.math.cast(i64, request.in_dim) orelse return error.InvalidShape;
+    const out_dim = std.math.cast(i64, request.out_dim) orelse return error.InvalidShape;
+    var packed_shape = [2]i64{ out_dim, in_dim };
+    var prepared_weight: CudaTensor = undefined;
+    const weight = switch (request.weight) {
+        .tensor => |tensor| tensorFromCt(tensor),
+        .named => |names| prepared: {
+            if (!self.embedding_gemma2_policy.packed_projections) return null;
+            if (names.names.len < 2 or names.names.len > 3 or names.names.len != names.widths.len) return error.InvalidTensorShape;
+            var width: usize = 0;
+            for (names.widths) |columns| width = try checkedAdd(width, columns);
+            if (width != request.out_dim) return error.InvalidTensorShape;
+            const backing = (try preparePackedNamedWeights(self, names.names, names.widths, request.in_dim, width)) orelse return null;
+            prepared_weight = .{ .buffer = backing, .dtype = .bf16, .shape = &packed_shape, .elem_count = try checkedMul(width, request.in_dim), .owns_buffer = false, .owns_shape = false };
+            break :prepared &prepared_weight;
+        },
+    };
+    try validateProjectionOperands(input, weight, null, request.rows, request.in_dim, request.out_dim);
+    const count = try checkedMul(request.rows, request.out_dim);
+    var output = try OwnedF32Output.alloc2(self, request.rows, request.out_dim, count);
+    defer output.deinit();
+    const out_stride = try checkedMul(request.out_dim, @sizeOf(f32));
+    var first: usize = 0;
+    for (request.segments) |rows| {
+        const skip = try checkedMul(first, request.in_dim);
+        const elements = try checkedMul(rows, request.in_dim);
+        var shape = [2]i64{ std.math.cast(i64, rows) orelse return error.InvalidShape, in_dim };
+        const clip = CudaTensor{
+            .buffer = try input.buffer.borrowRange(try checkedMul(skip, @sizeOf(f32)), try checkedMul(elements, @sizeOf(f32))),
+            .dtype = .f32,
+            .shape = &shape,
+            .elem_count = elements,
+            .owns_buffer = false,
+            .owns_shape = false,
+            .bf16_mirror = if (input.bf16_mirror.ptr != 0) try input.bf16_mirror.borrowRange(try checkedMul(skip, @sizeOf(u16)), try checkedMul(elements, @sizeOf(u16))) else .{},
+        };
+        const destination = try output.buffer.borrowRange(try checkedMul(first, out_stride), try checkedMul(rows, out_stride));
+        try linearNoBiasInto(self, destination, &clip, weight, rows, request.in_dim, request.out_dim, false);
+        first += rows;
+    }
+    if (request.weight == .named) (try self.encoderMultimodalModule()).notePackedProjection();
+    return output.intoTensor();
 }
 
 fn linearNoBiasWithPolicy(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, primitive_training: bool) anyerror!CT {
@@ -39450,6 +39495,7 @@ const vtable: ops.ComputeBackend.VTable = .{
         },
 
         .sequence_projection = .{
+            .partitionedLinear = &partitionedLinearOp,
             .unfold1dReady = &conv1dIm2colReady,
             .reducedCrossKvElementBytes = &reducedCrossKvElementBytes,
             .prepareCrossKv = &prepareDenseCrossKv,
@@ -61595,7 +61641,7 @@ test "CUDA rejected audio declaration selects observed admission for its exact g
     const metadata = try schedule.ExecutionInputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
     const source_key = recipe.key(&segments, 0, recipe.blocks);
     const workspace = schedule.WorkspaceDeclaration.init(&.{.{ .allocate = rows * recipe.hidden * @sizeOf(f32) }}, 0);
-    const base = try compute.audioCacheBase(workspace.cacheKey(source_key), metadata[0..recipe.cudaExecutionInputCount()], null);
+    const base = try compute.audioCacheBase(workspace.cacheKey(source_key), metadata[0..schedule.ExecutionInputs.cuda_count], null);
     try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .compile);
     compute.audio_plans.entries[0] = .{
         .key = base.key,

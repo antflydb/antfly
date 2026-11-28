@@ -78,10 +78,8 @@ pub const ExecutionInputs = struct {
     pub const relative = scales + scale_count;
     pub const count = relative + 1;
 
-    /// CUDA borrows immutable scales and relative keys. Source BF16 uses
-    /// explicit clip spans, while packed F32 attention needs segment_valid.
-    pub const source_bf16_count = segment_valid;
-    pub const full_f32_count = scales;
+    /// CUDA borrows model constants and uses starts for depthwise convolution.
+    pub const cuda_count = segment_valid;
 
     pub const Metadata = struct {
         shape: []const i64,
@@ -188,10 +186,6 @@ pub const AudioRecipe = struct {
         for ([_]usize{ self.hidden, self.output_hidden, self.intermediate, self.conv_kernel, context, try self.rows() }) |extent|
             if (std.math.cast(i64, extent) == null) return error.InvalidPreparedAudioRecipe;
     }
-    pub fn cudaExecutionInputCount(self: AudioRecipe) usize {
-        return if (self.source_bf16) ExecutionInputs.source_bf16_count else ExecutionInputs.full_f32_count;
-    }
-
     pub fn rows(self: AudioRecipe) !usize {
         return self.rowsAndSegments(null);
     }

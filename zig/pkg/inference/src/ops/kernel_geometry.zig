@@ -1197,6 +1197,17 @@ test "grouped projection hints retain combined matrix geometry and reject invali
     try std.testing.expectError(error.InvalidTensorShape, validateProjectionGroups(&.{ 4294967295, 1 }, 2, 4294967295));
 }
 
+/// Validates exhaustive nonempty slices of a contiguous row bank.
+pub fn validateRowPartition(spans: []const usize, rows: usize) error{InvalidShape}!void {
+    if (spans.len == 0) return error.InvalidShape;
+    var remaining = rows;
+    for (spans) |span| {
+        if (span == 0 or span > remaining) return error.InvalidShape;
+        remaining -= span;
+    }
+    if (remaining != 0) return error.InvalidShape;
+}
+
 /// The source operator's actual GEMM M is independent of the valid row count.
 /// This descriptor never invents padding: its producer must materialize every
 /// physical input row, and the result keeps every physical row for later ops.

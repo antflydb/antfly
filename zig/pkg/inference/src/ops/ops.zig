@@ -145,12 +145,34 @@ pub const GraphDType = ml.graph.DType;
 pub const SourceScalarStorage = enum { full_f32, bf16 };
 /// Cold actual program availability selects an entire row phase, before its
 /// producer materializes input. This grants no allocation or execution credit.
+/// Project contiguous row ranges using their individual reduction geometry.
+/// The backend publishes one output in partition order.
+pub const PartitionedProjection = struct {
+    input: CT,
+    weight: union(enum) {
+        tensor: CT,
+        named: struct { names: []const []const u8, widths: []const usize },
+    },
+    rows: usize,
+    in_dim: usize,
+    out_dim: usize,
+    segments: []const usize,
+};
+
 pub const SourceVisionGeometry = enum { legacy_dense, source_padded };
 pub const SourceScalarProgram = enum { linear, audio };
 pub const SourceMatrixLayout = enum { row_major, column_major };
 pub const SourceRmsLayout = enum { contiguous, channel_major };
 pub const SourceConvReduction = enum { direct_fma, tensorcore, vendor_f32 };
 pub const SourceBiasAddition = enum { gemm_addend, lt_epilogue };
+pub const SourceClampBounds = struct {
+    min: ?f32 = null,
+    max: ?f32 = null,
+};
+pub const SourceProjectionEpilogue = struct {
+    bounds: SourceClampBounds = .{},
+    silu: bool = false,
+};
 pub const Bf16SourceOperation = union(enum) {
     clamp: struct {
         input: CT,
@@ -170,6 +192,8 @@ pub const Bf16SourceOperation = union(enum) {
         weight: CT,
         bias: ?CT = null,
         bias_addition: SourceBiasAddition = .lt_epilogue,
+        input_bounds: SourceClampBounds = .{},
+        epilogue: SourceProjectionEpilogue = .{},
         rows: usize,
         /// Full source-operator M. Null retains rows exactly. Every physical
         /// input row must already exist; all physical output rows remain owned.
@@ -2775,6 +2799,7 @@ pub const ComputeBackend = struct {
     pub const ProjectionInputRetention = enum { transient, provider_backing };
 
     pub const SequenceProjectionRegion = struct {
+        partitionedLinear: ?*const fn (ctx: *anyopaque, request: *const PartitionedProjection) anyerror!?CT = null,
         retireInput: ?*const fn (ctx: *anyopaque, tensor: CT, retention: ProjectionInputRetention) void = null,
         /// Null hook retains legacy unfold policy. A present false decision
         /// declines before dense-slot preparation or any numerical submission.
@@ -4399,6 +4424,11 @@ pub const ComputeBackend = struct {
             return self.observeBackendEntry(.linear_no_bias, run, .{ self, &request, &receipt, self.call_context.?.cleanup });
         }
         return self.observeBackendEntry(.linear_no_bias, self.vtable.linearNoBias, .{ self.ptr, input, weight, rows, in_dim, out_dim });
+    }
+
+    pub fn partitionedLinear(self: *const ComputeBackend, request: *const PartitionedProjection) !?CT {
+        const apply = self.vtable.regions.sequence_projection.partitionedLinear orelse return null;
+        return self.observeBackendEntry(.linear_no_bias, apply, .{ self.ptr, request });
     }
 
     /// Writes to caller-owned storage, preserving it across recyclable frames.

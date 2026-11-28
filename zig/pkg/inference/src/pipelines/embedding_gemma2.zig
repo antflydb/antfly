@@ -5608,17 +5608,56 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
         defer a.free(raw_singleton.vector);
         try std.testing.expectEqual(expected.input_tokens, raw_singleton.input_tokens);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.vector), std.mem.sliceAsBytes(raw_singleton.vector));
-        var dot: f64 = 0;
-        var x2: f64 = 0;
-        var y2: f64 = 0;
-        for (expected.vector, vector) |x, y| {
-            try std.testing.expectApproxEqAbs(x, y, 1e-3);
-            dot += @as(f64, x) * y;
-            x2 += @as(f64, x) * x;
-            y2 += @as(f64, y) * y;
-        }
-        try std.testing.expect(dot / @sqrt(x2 * y2) >= 0.9999);
+        try expectCudaMediaEmbeddingParity(expected.vector, vector);
     }
+}
+
+fn expectCudaMediaEmbeddingParity(expected: []const f32, actual: []const f32) !void {
+    try std.testing.expectEqual(expected.len, actual.len);
+    var dot: f64 = 0;
+    var expected_norm: f64 = 0;
+    var actual_norm: f64 = 0;
+    for (expected, actual) |x, y| {
+        try std.testing.expectApproxEqAbs(x, y, 1e-3);
+        dot += @as(f64, x) * y;
+        expected_norm += @as(f64, x) * x;
+        actual_norm += @as(f64, y) * y;
+    }
+    try std.testing.expect(dot / @sqrt(expected_norm * actual_norm) >= 0.9999);
+}
+
+fn expectCudaAudioProjectionParity(a: std.mem.Allocator, session: Session, control: Control, clips: []const @import("audio_preparation.zig").Clip) !void {
+    var prepared: [4]projector.PreparedAudio = undefined;
+    var references: [4]*const projector.PreparedAudio = undefined;
+    var count: usize = 0;
+    defer for (prepared[0..count]) |*item| item.deinit();
+    for (clips) |clip| {
+        prepared[count] = try projector.prepareEmbeddingGemma2AudioPcmWithPacking(a, clip.pcm.?, true);
+        references[count] = &prepared[count];
+        count += 1;
+    }
+    var waiter = Scheduler.Waiter{};
+    try session.enterExecutionCohort(session.execution_gate, control, &waiter);
+    defer session.leaveExecutionCohort(session.execution_gate, &waiter);
+    var managed = try compute_provider.acquire(session, a, null, control);
+    defer managed.deinit();
+    const cb = &managed.backend;
+    var group = try projector.encodePreparedEmbeddingGemma2AudioBatchResident(cb, a, references[0..count]);
+    defer group.deinit();
+    const combined = try cb.toFloat32(group.embeddings, a);
+    defer a.free(combined);
+    var at: usize = 0;
+    for (references[0..count], group.tokens_per_image) |item, rows| {
+        const reference = try projector.encodePreparedEmbeddingGemma2AudioResident(cb, a, item);
+        defer cb.free(reference.embeddings);
+        try std.testing.expectEqual(reference.tokens, rows);
+        const exact = try cb.toFloat32(reference.embeddings, a);
+        defer a.free(exact);
+        const size = rows * group.hidden_size;
+        try std.testing.expectEqualSlices(f32, exact, combined[at..][0..size]);
+        at += size;
+    }
+    try std.testing.expectEqual(at, combined.len);
 }
 
 test "embeddinggemma2 Metal media composition writes compact rows and preserves rectangular fallback" {
@@ -6701,6 +6740,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         replays: u64 = 0,
         declared_owners: usize = 0,
         max_planned_arena_bytes: usize = 0,
+        max_planned_events: usize = 0,
         max_declared_operation_scratch_intervals: usize = 0,
         max_captured_arena_bytes: usize = 0,
         max_repacked_scratch_savings_bytes: usize = 0,
@@ -6754,6 +6794,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
                 if (entry.owner.?.plan.origin == .declared) result.declared_owners += 1;
                 if (entry.owner.?.executable) |executable| {
                     result.max_planned_arena_bytes = @max(result.max_planned_arena_bytes, executable.storage.bytes);
+                    result.max_planned_events = @max(result.max_planned_events, executable.storage.events);
                     result.max_declared_operation_scratch_intervals = @max(result.max_declared_operation_scratch_intervals, entry.owner.?.plan.declared_operation_scratch_intervals);
                     if (executable.storage.external_output)
                         result.max_repacked_scratch_savings_bytes = @max(result.max_repacked_scratch_savings_bytes, entry.owner.?.plan.external_scratch_savings_bytes);
@@ -6771,6 +6812,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
+    const qualify_source_grouped = audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {
@@ -6802,7 +6844,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         try std.testing.expect(!probe.violation.load(.acquire) and scheduler.head == null);
     }
     const audio_after = try AudioWitness.read(session, control);
-    if (audio_after.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM")) {
+    if (qualify_source_grouped) {
         try std.testing.expect(audio_after.grouped_bf16_calls > audio_before.grouped_bf16_calls);
     }
     if (audio_optin) {
@@ -6859,6 +6901,10 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         for (changed_audio.vectors, eager_audio.vectors) |expected, actual| {
             try std.testing.expectEqualSlices(f32, expected, actual);
         }
+    }
+    if (qualify_source_grouped or !audio_before.source_bf16) {
+        stage = "compare ragged audio projections with singleton execution";
+        try expectCudaAudioProjectionParity(a, session, control, clips);
     }
     // Existing six-second closed.mp4 naturally selects six unique frames:
     // image_batch uses one full4 +one final2 flush, without changing cadence.
