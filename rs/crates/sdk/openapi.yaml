@@ -58932,6 +58932,20 @@ components:
           minimum: 1
           maximum: 8192
           example: 256
+        cache_dtype:
+          type: string
+          enum:
+            - f16
+            - polar4
+            - turbo3
+          description: >
+            Optional attention cache format for a native LightOnOCR-3 image reader.
+
+            The default is selected by the model and backend. The experimental
+
+            polar4 and turbo3 formats require supported CUDA attention geometry.
+
+            They reduce cache memory and can change the extracted text.
     InferenceTextRegion:
       type: object
       required:
@@ -60224,6 +60238,8 @@ components:
             - int8
             - fp8
             - int4
+            - polar4
+            - turbo3
           description: >
             inference-native KV cache quantization format. Lower precision reduces memory usage but may
 
@@ -74463,6 +74479,22 @@ components:
           description: Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs
             and documents. Reuses the immutable complete reading without downloading or running OCR again.
             Handles expire and are local to the serving process.
+        read_cache_dtype:
+          type: string
+          enum:
+            - f16
+            - polar4
+            - turbo3
+          description: >
+            Optional attention cache format for the native LightOnOCR-3 reader
+
+            used by the documents input. The experimental polar4 and turbo3
+
+            formats require supported CUDA attention geometry. Applies to OCR
+
+            performed for this request. Existing read artifacts reuse their
+
+            published text and do not accept this option.
         documents:
           type: array
           minItems: 1

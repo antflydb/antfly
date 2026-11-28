@@ -3508,6 +3508,16 @@ fn transientCapacityFailureResponse(
 }
 
 fn modelResourceBusyResponse(ctx: *httpx.Context) !httpx.Response {
+    if (ctx.response.headers.get("X-Request-ID")) |request_id| {
+        const observed = if (httpAdmissionFailure(ctx)) |failure| failure.snapshot() else null;
+        if (observed) |limit| {
+            std.log.info("inference capacity request_id={s} budget={s} required_bytes={d} limit_bytes={d}", .{
+                request_id, @tagName(limit.limit), limit.requested_bytes, limit.limit_bytes,
+            });
+        } else {
+            std.log.info("inference capacity request_id={s}", .{request_id});
+        }
+    }
     return transientCapacityFailureResponse(
         ctx,
         "MODEL_RESOURCE_BUSY",
@@ -3571,6 +3581,12 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType)
+        return ctx.status(400).json(.{
+            .@"error" = @errorName(err),
+            .message = "cache_dtype must be supported by the selected native image reader and backend",
+            .retryable = false,
+        });
     if (err == error.ResourceLimitExceeded) return modelResourceLimitResponse(ctx);
     if (isTransientInferenceCapacityError(err)) return modelResourceBusyResponse(ctx);
     if (isModelPublicationError(err)) return modelArtifactsChangingResponse(ctx);
@@ -4795,12 +4811,13 @@ pub const Node = struct {
         grammar: ?[]const u8 = null,
         enable_thinking: ?bool = null,
         expected_model_revision: ?[32]u8 = null,
+        cache_dtype: ?runtime.kv.pool.KvDType = null,
 
         fn kvDType(self: @This(), config: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind) runtime.kv.pool.KvDType {
             // Audio transcription keeps its source context at accelerator
             // precision, consistent with the Gemma 4 generation default.
             if (self.audio_transcription) return if (backend == .native) .f32 else .f16;
-            return session_factory.recommendedKvDTypeForGptConfig(config, backend);
+            return self.cache_dtype orelse session_factory.recommendedKvDTypeForGptConfig(config, backend);
         }
     };
 
@@ -10227,7 +10244,7 @@ pub const Node = struct {
                 (metal_runtime.appleSimdgroupDeviceDefault() and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_DEVICE_RECURRENT_STATE")));
         cfg.qwen35_metal_resident_vision = metal_runtime.appleSimdgroupDeviceDefault() and cfg.hasQwen35VisionArchitectureContract() and
             qwen3vl_projector.supportsResidentVisionBudget(cfg) and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET");
-        const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, backend);
+        const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         const messages = [_]generation.Message{.{ .role = "user", .content = prompt, .image_bytes = &.{image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } } }};
         const estimate = try self.countAdmittedPromptTokens(model_path, model, cfg, &messages, max_tokens, control);
         try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(max_tokens));
@@ -10237,7 +10254,13 @@ pub const Node = struct {
         const ceiling = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(&local_budget, &components, estimate.token_count, @intCast(max_tokens), estimate.token_count);
         if (ceiling != estimate.token_count) return error.MemoryBudgetExceeded;
         const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(max_tokens), ceiling);
-        const features = LightOnStreamContext.ExecutionFeatures.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows());
+        // Prepared and captured native paths have an f16 storage contract.
+        // Compressed layouts use the ordinary paged decoder on the same device.
+        const Features = LightOnStreamContext.ExecutionFeatures;
+        const features = if (kv_dtype == .f16)
+            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows())
+        else
+            Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
         const prepared_decode = features.prepared;
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
@@ -10285,6 +10308,7 @@ pub const Node = struct {
         // window and every GPU forward retain their existing independent caps.
         const epoch_page_limit: usize = if (extended_epoch) 256 else 64;
         var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities), .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .dynamic_vision_batch_items = if (backend == .cuda) features.vision_batch_items else 0, .features = features, .control = control };
+        factory.kv_dtype = kv_dtype;
         factory.creator_page = .{ .amounts = amounts, .peak = if (share_vision_peak) shared_vision_bytes else null, .host_peak = if (share_vision_peak) shared_vision_host_bytes else 0 };
         try factory.describeKv(estimate.token_count, @intCast(max_tokens), self.lightOnReaderWindow(), kv_dtype);
         defer factory.deinitKv();
@@ -10302,25 +10326,28 @@ pub const Node = struct {
         var registered = true;
         defer if (registered) ctx.unregister(index);
         const admission_wait_started = platform.time.monotonicNs();
-        // Wide CUDA cohorts may legitimately hold the KV envelope for longer
-        // than thirty seconds. Bound an admission stall while peers make
-        // forward progress; the request control still bounds total waiting.
-        const progress_aware_admission = model.session.backend() == .cuda and ctx.features.prepared_rows > 64;
-        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_steps = if (progress_aware_admission) ctx.coordinator.schedulerStats().step_batches_total else 0 };
+        // A long page can legitimately retain KV beyond the stall interval
+        // even in a small cohort. The request deadline still bounds total wait.
+        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_steps = ctx.coordinator.schedulerStats().step_batches_total };
+        const capacity = if (model.session.run_admission) |admission| admission.controller else null;
         var admission_progress_poll_ns = admission_wait_started;
         var logged_wait = false;
         const raw_admission = (try ctx.takeCreatorAdmission(&factory, index, if (share_vision_peak) shared_vision_bytes else null, if (share_vision_peak) shared_vision_host_bytes else 0, page_amounts)) orelse while (true) {
             try control.check();
+            const observed_capacity = if (capacity) |controller| controller.capacityEpoch() else 0;
             const admitted = ctx.admitRegisteredPage(&factory, index, if (share_vision_peak) shared_vision_bytes else null, if (share_vision_peak) shared_vision_host_bytes else 0, page_amounts) catch |err| {
                 // Live-memory pressure is transient as peers retire. Keep the
                 // page queued without its per-page lease; never bypass a cap.
                 if (err != error.ResourceTemporarilyUnavailable) return err;
                 const now = platform.time.monotonicNs();
-                const progress: ?u64 = if (progress_aware_admission and now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
+                const progress: ?u64 = if (now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
                     admission_progress_poll_ns = now;
                     break :blk ctx.coordinator.schedulerStats().step_batches_total;
                 } else null;
-                if (admission_wait.expired(now, progress)) return err;
+                // A known capacity refusal should reach the caller before
+                // the outer request turns it into an untyped timeout.
+                const time_left_ns = if (control.deadline_ns) |deadline| deadline -| now else std.math.maxInt(u64);
+                if (admission_wait.expired(now, progress) or time_left_ns <= 100 * std.time.ns_per_ms) return err;
                 if (!logged_wait and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                     std.debug.print("LIGHTONOCR3 stream_admission_wait=1 reason={s}\n", .{@errorName(err)});
                     const denial = self.model_manager.memoryAdmissionDiagnostic();
@@ -10334,6 +10361,15 @@ pub const Node = struct {
                         @tagName(domain.backend), domain.requested_bytes, domain.admitted_bytes, domain.limit_bytes,
                     });
                     logged_wait = true;
+                }
+                if (capacity) |controller| {
+                    if (control.io) |io| {
+                        // Also sample cancellation, execution progress, and
+                        // external host pressure that cannot signal this epoch.
+                        const wait_ns = @min(100 * std.time.ns_per_ms, time_left_ns - 100 * std.time.ns_per_ms);
+                        try controller.waitForCapacityChange(io, observed_capacity, wait_ns);
+                        continue;
+                    }
                 }
                 platform.time.sleepNs(admission_wait.nextRetryDelayNs());
                 continue;
@@ -10618,7 +10654,7 @@ pub const Node = struct {
             Qwen3VlReadResult,
             io,
             owner,
-            .{ .model = model_path, .generation = @intFromPtr(model), .task = .read, .prompt = prompt, .option_key = @intCast(max_tokens), .resource_class = .gpu },
+            .{ .model = model_path, .generation = @intFromPtr(model), .task = .read, .prompt = prompt, .option_key = readerCacheOptionKey(max_tokens, control.reader_cache_dtype), .resource_class = .gpu },
             .{ .mode = .native, .preferred_items = window, .max_items = window, .max_bytes = @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes), .max_pixels = contract.batch.max_decoded_pixels orelse std.math.maxInt(u64), .max_tokens = std.math.mul(usize, window, @intCast(max_tokens)) catch std.math.maxInt(usize), .max_wait_us = self.config.executor_microbatch_max_wait_us orelse @min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_WAIT_US") orelse 5000, 20000) },
             shapes,
             identities,
@@ -10757,7 +10793,7 @@ pub const Node = struct {
         // Charge CUDA histories and side weights to the device envelope, and
         // omit host matrices that this explicitly selected core cannot use.
         if (backend == .cuda) cfg.qwen35_device_only_state = true;
-        const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, backend);
+        const kv_dtype = first.control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         var group_control = executor_microbatch.ExecutionControl{ .items = items };
         const control = self.bindExecutionControl(items[0].control.io, .{ .ptr = &group_control, .check_fn = executor_microbatch.ExecutionControl.check });
         const io = items[0].control.io orelse return error.MissingIo;
@@ -10934,6 +10970,17 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
+        if (control.reader_cache_dtype) |dtype| {
+            const model = resident_model_handle.get();
+            if (!manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
+            const backend = model.session.backend();
+            if (backend != .cuda and (dtype != .f16 or backend != .metal)) return error.UnsupportedReadCacheDType;
+            if (dtype != .f16) {
+                const cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedReadCacheDType;
+                if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV") or
+                    !runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
+            }
+        }
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
         try validateInferenceExecutorInvocation(contract, .{ .item_count = image_datas.len, .output_tokens_per_item = @intCast(max_tokens), .has_image = true });
@@ -10964,7 +11011,8 @@ pub const Node = struct {
                 .image_bytes = &images,
                 .content_parts = &content_parts,
             }};
-            const preflight = try directGeneratePreflightForMessages(&messages);
+            var preflight = try directGeneratePreflightForMessages(&messages);
+            preflight.cache_dtype = control.reader_cache_dtype;
             const generation_units = estimateGenerateAdmissionUnitsFromShape(
                 preflight.text_bytes,
                 preflight.media_count,
@@ -11433,6 +11481,7 @@ pub const Node = struct {
         {
             var manifest = try self.loadBoundManifest(allocator, model_path, true, self.bindModelSelection(model_path_selection, execution_control));
             defer manifest.deinit();
+            if (execution_control.reader_cache_dtype != null and !manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
             if (isGenerativeReadModel(&manifest)) {
                 const prompt = try resolveGenerativeReadPrompt(&manifest, request.prompt);
                 const contract = try resolvedInferenceExecutorContract(self, "read", &manifest);
@@ -24599,6 +24648,10 @@ pub const Node = struct {
     }
 
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
+        var request_entropy: [16]u8 = undefined;
+        ctx.io.random(&request_entropy);
+        const request_id = std.fmt.bytesToHex(request_entropy, .lower);
+        try ctx.setHeader("X-Request-ID", &request_id);
         var admission_failure = AdmissionFailureScope{};
         try admission_failure.bind(ctx);
         defer admission_failure.unbind(ctx);
@@ -24672,6 +24725,7 @@ pub const Node = struct {
                 return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
         defer parsed.deinit();
         const body = parsed.value;
+        if (body.cache_dtype) |dtype| execution_control.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
         if ((body.images orelse @as([]const api.ImageURL, &.{})).len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "'images' must not be empty" });
         }
@@ -24721,6 +24775,8 @@ pub const Node = struct {
                 .message = "'max_tokens' must be between 1 and 8192",
             });
         const hosted_reader = self.hostedImageReader(body.model);
+        if (hosted_reader != null and execution_control.reader_cache_dtype != null)
+            return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
         if (hosted_reader) |cfg| {
             if (body.retain_artifact orelse false)
                 return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "configured image readers do not retain artifacts" });
@@ -24783,6 +24839,8 @@ pub const Node = struct {
             return modelLoadFailureResponse(ctx, err);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
+        if (execution_control.reader_cache_dtype != null and !admission_manifest.isLightOnOcr3())
+            return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
 
         const executor_contract = resolvedInferenceExecutorContract(self, "read", &admission_manifest) catch |err|
             return inferenceExecutorContractFailureResponse(ctx, err);
@@ -26870,6 +26928,7 @@ pub const Node = struct {
         }) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "body must be a valid extraction request" });
         defer parsed.deinit();
         const body = parsed.value;
+        if (body.read_cache_dtype != null) return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
         if (body.model.len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "model is required" });
         }
@@ -33209,8 +33268,41 @@ fn lightOnPhysicalRowCeiling() usize {
 /// Independent requests may share an internal CUDA cohort larger than the
 /// public endpoint's 64-image request ceiling. Explicit model limits still
 /// bound that internal execution; all ordinary profiles retain their contract.
-/// A stalled admission remains bounded. Only observed cohort work restarts
-/// its grace period; retrying a denied lease never counts as progress.
+fn readerCacheOptionKey(max_tokens: i32, dtype: ?runtime.kv.pool.KvDType) u64 {
+    const discriminator: u64 = @backingInt(dtype orelse .f16);
+    return (@as(u64, @intCast(max_tokens)) << 8) | discriminator;
+}
+
+test "reader cache dtype separates broker identities and keeps the default f16 identity" {
+    const parse = runtime.kv.pool.parseReaderKvDType;
+    try std.testing.expectEqual(runtime.kv.pool.KvDType.turbo3, try parse("turbo3"));
+    try std.testing.expectEqual(runtime.kv.pool.KvDType.polar4, try parse("polar4"));
+    try std.testing.expectError(error.InvalidReadCacheDType, parse("turboquant"));
+    try std.testing.expectError(error.InvalidReadCacheDType, parse("fp8"));
+    try std.testing.expectEqual(readerCacheOptionKey(8192, null), readerCacheOptionKey(8192, .f16));
+    try std.testing.expect(readerCacheOptionKey(8192, .turbo3) != readerCacheOptionKey(8192, .polar4));
+    try std.testing.expect(readerCacheOptionKey(4096, .turbo3) != readerCacheOptionKey(8192, .turbo3));
+}
+
+test "reader cache dtype is validated on HTTP ingress with a request id" {
+    const allocator = std.testing.allocator;
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    var request = try httpx.Request.init(allocator, .POST, "/ai/v1/read");
+    defer request.deinit();
+    try request.setJson(
+        \\{"model":"unused","images":[{"url":"unused"}],"cache_dtype":"invalid"}
+    );
+    var ctx = httpx.Context.init(allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.readImages(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expectEqual(@as(usize, 32), response.headers.get("X-Request-ID").?.len);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "InvalidReadCacheDType") != null);
+}
+
+/// Only observed cohort work restarts admission grace.
 const LightOnAdmissionWait = @import("../execution/reader_pool.zig").AdmissionWait;
 
 fn lightOnSoloBudgetDenialMessage(buf: []u8, denial: runtime.tier.memory.AdmissionAmounts.LimitExceeded) ![]const u8 {
@@ -50497,6 +50589,7 @@ test "audio read digital silence preserves quiet speech and rejects invalid samp
 }
 
 fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType) return inferenceFailureResponse(ctx, err);
     if (err == error.QueueFull) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "server at capacity for expanded request workload, try again later", "inference_admission");
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "The selected audio reader requires the local speaker embedding model for diarization" });

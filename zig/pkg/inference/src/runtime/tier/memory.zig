@@ -1407,6 +1407,8 @@ pub const AdmissionController = struct {
     /// complete lifetime. Raw controllers preserve requested allocation.
     metadata_allocator: ?std.mem.Allocator = null,
     mutex: std.atomic.Mutex = .unlocked,
+    capacity_epoch: std.atomic.Value(u32) = .init(0),
+    capacity_waiters: std.atomic.Value(u32) = .init(0),
     /// Serializes reservations against one sampled live-memory capacity. While
     /// any lease is pending, every concurrent admission consumes the same
     /// sample instead of independently spending MemAvailable.
@@ -1894,19 +1896,46 @@ pub const AdmissionController = struct {
         try resource_budget.retain(resource_budget.context, token, retained);
     }
 
+    /// Observe before attempting admission. A refund between the attempt and
+    /// the wait leaves a different epoch, so the waiter will not sleep on it.
+    pub fn capacityEpoch(self: *const AdmissionController) u32 {
+        return self.capacity_epoch.load(.seq_cst);
+    }
+
+    pub fn waitForCapacityChange(
+        self: *AdmissionController,
+        io: std.Io,
+        observed: u32,
+        max_wait_ns: u64,
+    ) std.Io.Cancelable!void {
+        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.capacity_waiters.fetchSub(1, .seq_cst);
+        if (self.capacityEpoch() != observed or max_wait_ns == 0) return;
+        try io.futexWaitTimeout(u32, &self.capacity_epoch.raw, observed, .{
+            .duration = .{ .raw = .fromNanoseconds(@intCast(max_wait_ns)), .clock = .awake },
+        });
+    }
+
     fn releaseLocal(
         self: *AdmissionController,
         amounts_by_backend: [backend_class_count]AdmissionAmounts,
         amounts: AdmissionAmounts,
     ) void {
         spinLockAdmission(&self.mutex);
-        defer self.mutex.unlock();
         subtractAdmissionAmountsInPlace(&self.admitted, amounts);
         for (0..backend_class_count) |index|
             subtractAdmissionAmountsInPlace(
                 &self.admitted_by_backend[index],
                 amounts_by_backend[index],
             );
+        self.mutex.unlock();
+        if (!std.meta.eql(amounts, AdmissionAmounts{})) {
+            _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
+            if (self.capacity_waiters.load(.seq_cst) != 0) {
+                const io = std.Io.Threaded.global_single_threaded.io();
+                io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+            }
+        }
     }
 
     /// Reserve physical capacity once, then materialize it in bounded pieces.
@@ -6456,4 +6485,22 @@ test "shared full window allowance admits Metal residency and preserves explicit
     try std.testing.expectEqual(@as(usize, 0), capped.backendTotalBytes());
     try std.testing.expectError(error.InvalidModelConfig, component.fullWindowBudgetFloor(4097, 512, residency, .{}));
     try std.testing.expectError(error.Overflow, component.fullWindowBudgetFloor(4096, 512, std.math.maxInt(usize), .{}));
+}
+
+test "capacity waiter observes a released admission lease" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .kv_limit_bytes = 32 };
+    var owner = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    defer owner.release();
+    const observed = controller.capacityEpoch();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 1 }, false));
+    try std.testing.expectEqual(observed, controller.capacityEpoch());
+    owner.release();
+    try std.testing.expect(controller.capacityEpoch() != observed);
+    // The release that occurred before registration still makes the wait
+    // complete immediately, and the registered waiter count stays balanced.
+    try controller.waitForCapacityChange(std.testing.io, observed, std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u32, 0), controller.capacity_waiters.load(.acquire));
+    var next = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    next.release();
 }

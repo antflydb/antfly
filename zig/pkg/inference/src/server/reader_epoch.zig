@@ -169,6 +169,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         worker_stop: std.atomic.Value(bool) = .init(false),
         worker_control: InferenceExecutionControl = .{},
         worker_kv_dtype: runtime.kv.pool.KvDType = undefined,
+        kv_dtype: runtime.kv.pool.KvDType = .f16,
         worker_steps: usize = 0,
         worker_tail_steps: usize = 0,
 
@@ -188,6 +189,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             dynamic_vision_batch_items: usize = 0,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
+            kv_dtype: runtime.kv.pool.KvDType = .f16,
             kv_target: ?cold_target.Retained = null,
             kv_descriptor: ?banks.Descriptor = null,
             kv_geometry: capacity.Geometry = .{},
@@ -263,7 +265,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         pub fn compatible(existing: *const anyopaque, requested: *const anyopaque) bool {
             const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
             const factory: *const Factory = @ptrCast(@alignCast(requested));
-            if (!std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
             if (ctx.bank_coverage) |available| return if (factory.kv_descriptor) |*request| available.covers(request.coverage()) else false;
             return factory.kv_descriptor == null;
         }
@@ -307,6 +309,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.* = .{ .allocator = a, .model = factory.model, .cfg = factory.cfg, .features = factory.features, .auxiliary_ready = .init(!factory.features.needsAuxiliary()), .budget = runtime.tier.memory.RunBudget.init(factory.limits), .lane = undefined, .coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a), .manager = runtime.kv.manager.KvManager.init(a), .vision_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_host_peak = .{ .max_increments = factory.epoch_page_limit }, .decoder_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_broker = executor_microbatch.Broker.init(a), .prefill_broker = executor_microbatch.Broker.init(a), .execution_id = lighton_stream_execution_id.fetchAdd(1, .monotonic) };
             errdefer ctx.destroyUnpublished();
             ctx.bank_coverage = coverage;
+            ctx.kv_dtype = factory.kv_dtype;
             if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
             if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
             ctx.coordinator.setPolicy(factory.node.lightOnOcrPolicy(factory.physical_rows_limit));
@@ -1139,7 +1142,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             var parked: ?AdmissionPark = if (!unpublished) try ctx.parkForAdmission(factory.control) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
             // Resource-bearing choices are immutable for a shared backend.
-            if (!std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
             const needs_peak = if (peak) |bytes| ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));

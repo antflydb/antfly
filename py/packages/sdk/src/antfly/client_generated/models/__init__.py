@@ -693,6 +693,7 @@ from .extraction_relation import ExtractionRelation
 from .extraction_relation_endpoint import ExtractionRelationEndpoint
 from .extraction_relation_schema import ExtractionRelationSchema
 from .extraction_request import ExtractionRequest
+from .extraction_request_read_cache_dtype import ExtractionRequestReadCacheDtype
 from .extraction_resolver_options import ExtractionResolverOptions
 from .extraction_response import ExtractionResponse
 from .extraction_response_object import ExtractionResponseObject
@@ -1264,6 +1265,7 @@ from .inference_provider_type import InferenceProviderType
 from .inference_read_object import InferenceReadObject
 from .inference_read_object_object import InferenceReadObjectObject
 from .inference_read_request import InferenceReadRequest
+from .inference_read_request_cache_dtype import InferenceReadRequestCacheDtype
 from .inference_read_response import InferenceReadResponse
 from .inference_read_response_document import InferenceReadResponseDocument
 from .inference_read_response_events_item import InferenceReadResponseEventsItem
@@ -3534,6 +3536,7 @@ __all__ = (
     "ExtractionRelationEndpoint",
     "ExtractionRelationSchema",
     "ExtractionRequest",
+    "ExtractionRequestReadCacheDtype",
     "ExtractionResolverOptions",
     "ExtractionResponse",
     "ExtractionResponseObject",
@@ -4105,6 +4108,7 @@ __all__ = (
     "InferenceReadObject",
     "InferenceReadObjectObject",
     "InferenceReadRequest",
+    "InferenceReadRequestCacheDtype",
     "InferenceReadResponse",
     "InferenceReadResponseDocument",
     "InferenceReadResponseEventsItem",

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.extraction_request_read_cache_dtype import ExtractionRequestReadCacheDtype
 from ..models.extraction_schema_version import ExtractionSchemaVersion
 from ..types import UNSET, Unset
 
@@ -42,6 +43,12 @@ class ExtractionRequest:
             read_artifact (str | Unset): Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs
                 and documents. Reuses the immutable complete reading without downloading or running OCR again. Handles expire
                 and are local to the serving process.
+            read_cache_dtype (ExtractionRequestReadCacheDtype | Unset): Optional attention cache format for the native
+                LightOnOCR-3 reader
+                used by the documents input. The experimental polar4 and turbo3
+                formats require supported CUDA attention geometry. Applies to OCR
+                performed for this request. Existing read artifacts reuse their
+                published text and do not accept this option.
             documents (list[DocumentSource] | Unset): Complete PDF/PPTX/image/audio sources. Mutually exclusive with inputs.
                 Reading and extraction share document adapters and preserve independent source grouping.
             inputs (list[ExtractionInput] | Unset):
@@ -53,6 +60,7 @@ class ExtractionRequest:
     audio_options: AudioReadOptions | Unset = UNSET
     schema_version: ExtractionSchemaVersion | Unset = UNSET
     read_artifact: str | Unset = UNSET
+    read_cache_dtype: ExtractionRequestReadCacheDtype | Unset = UNSET
     documents: list[DocumentSource] | Unset = UNSET
     inputs: list[ExtractionInput] | Unset = UNSET
     options: ExtractionOptions | Unset = UNSET
@@ -72,6 +80,10 @@ class ExtractionRequest:
             schema_version = self.schema_version.value
 
         read_artifact = self.read_artifact
+
+        read_cache_dtype: str | Unset = UNSET
+        if not isinstance(self.read_cache_dtype, Unset):
+            read_cache_dtype = self.read_cache_dtype.value
 
         documents: list[dict[str, Any]] | Unset = UNSET
         if not isinstance(self.documents, Unset):
@@ -105,6 +117,8 @@ class ExtractionRequest:
             field_dict["schema_version"] = schema_version
         if read_artifact is not UNSET:
             field_dict["read_artifact"] = read_artifact
+        if read_cache_dtype is not UNSET:
+            field_dict["read_cache_dtype"] = read_cache_dtype
         if documents is not UNSET:
             field_dict["documents"] = documents
         if inputs is not UNSET:
@@ -143,6 +157,13 @@ class ExtractionRequest:
 
         read_artifact = d.pop("read_artifact", UNSET)
 
+        _read_cache_dtype = d.pop("read_cache_dtype", UNSET)
+        read_cache_dtype: ExtractionRequestReadCacheDtype | Unset
+        if isinstance(_read_cache_dtype, Unset):
+            read_cache_dtype = UNSET
+        else:
+            read_cache_dtype = ExtractionRequestReadCacheDtype(_read_cache_dtype)
+
         _documents = d.pop("documents", UNSET)
         documents: list[DocumentSource] | Unset = UNSET
         if _documents is not UNSET:
@@ -174,6 +195,7 @@ class ExtractionRequest:
             audio_options=audio_options,
             schema_version=schema_version,
             read_artifact=read_artifact,
+            read_cache_dtype=read_cache_dtype,
             documents=documents,
             inputs=inputs,
             options=options,

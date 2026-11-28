@@ -26093,6 +26093,14 @@ export interface components {
              * @example 256
              */
             max_tokens?: number;
+            /**
+             * @description Optional attention cache format for a native LightOnOCR-3 image reader.
+             *     The default is selected by the model and backend. The experimental
+             *     polar4 and turbo3 formats require supported CUDA attention geometry.
+             *     They reduce cache memory and can change the extracted text.
+             * @enum {string}
+             */
+            cache_dtype?: "f16" | "polar4" | "turbo3";
         };
         InferenceTextRegion: {
             /** @description Region identity within its parent; nested regions use qualified paths. */
@@ -26848,7 +26856,7 @@ export interface components {
              *     affect generation quality. Default auto-selects based on backend (f16 for GPU, f32 for CPU).
              * @enum {string}
              */
-            cache_dtype?: "f16" | "f32" | "int8" | "fp8" | "int4";
+            cache_dtype?: "f16" | "f32" | "int8" | "fp8" | "int4" | "polar4" | "turbo3";
             /**
              * Format: float
              * @description inference-native KV cache compaction ratio applied after prefill via Attention Matching.
@@ -32734,6 +32742,15 @@ export interface components {
             schema_version?: components["schemas"]["ExtractionSchemaVersion"];
             /** @description Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs and documents. Reuses the immutable complete reading without downloading or running OCR again. Handles expire and are local to the serving process. */
             read_artifact?: string;
+            /**
+             * @description Optional attention cache format for the native LightOnOCR-3 reader
+             *     used by the documents input. The experimental polar4 and turbo3
+             *     formats require supported CUDA attention geometry. Applies to OCR
+             *     performed for this request. Existing read artifacts reuse their
+             *     published text and do not accept this option.
+             * @enum {string}
+             */
+            read_cache_dtype?: "f16" | "polar4" | "turbo3";
             /** @description Complete PDF/PPTX/image/audio sources. Mutually exclusive with inputs. Reading and extraction share document adapters and preserve independent source grouping. */
             documents?: components["schemas"]["DocumentSource"][];
             inputs?: components["schemas"]["ExtractionInput"][];

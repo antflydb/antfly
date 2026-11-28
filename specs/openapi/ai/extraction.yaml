@@ -588,6 +588,15 @@ components:
           type: string
           pattern: '^[0-9a-f]{64}$'
           description: Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs and documents. Reuses the immutable complete reading without downloading or running OCR again. Handles expire and are local to the serving process.
+        read_cache_dtype:
+          type: string
+          enum: [f16, polar4, turbo3]
+          description: |
+            Optional attention cache format for the native LightOnOCR-3 reader
+            used by the documents input. The experimental polar4 and turbo3
+            formats require supported CUDA attention geometry. Applies to OCR
+            performed for this request. Existing read artifacts reuse their
+            published text and do not accept this option.
         documents:
           type: array
           minItems: 1
