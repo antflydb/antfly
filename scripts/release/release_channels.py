@@ -74,8 +74,11 @@ class ReleaseSpec:
     source_ref: str | None = None
     source_ref_head: str | None = None
     build_contract_schema: int = 1
+    build_profile: str | None = None
 
-    def document(self) -> dict[str, object]:
+    def document(
+        self, *, platforms: list[dict[str, str]] | None = None
+    ) -> dict[str, object]:
         document: dict[str, object] = {
             "schema_version": 4,
             "tag": self.tag,
@@ -105,6 +108,15 @@ class ReleaseSpec:
                     "source_ref": self.source_ref,
                     "source_ref_head": self.source_ref_head,
                 }
+            )
+        if self.build_profile is not None:
+            from release_profiles import platform_inventory
+
+            document["build_profile"] = self.build_profile
+            document["platforms"] = (
+                platform_inventory(self.build_profile)
+                if platforms is None
+                else platforms
             )
         return document
 
@@ -194,6 +206,7 @@ def build_release_spec(
     source_ref: str | None = None,
     source_ref_head: str | None = None,
     build_contract_schema: int = 1,
+    build_profile: str | None = None,
 ) -> ReleaseSpec:
     from validate_source_contract import runtime_products
 
@@ -216,9 +229,14 @@ def build_release_spec(
             raise SystemExit(f"invalid release source ref: {source_ref}")
         if not re.fullmatch(r"[0-9a-f]{40}", str(source_ref_head)):
             raise SystemExit(f"invalid release source ref head: {source_ref_head}")
-    channel_name, _ = resolve_channel(
+    channel_name, channel = resolve_channel(
         tag, requested_channel, policy, allow_legacy=allow_legacy
     )
+    from release_profiles import products_for_profile
+
+    products_for_profile(build_contract_schema, build_profile)
+    if build_profile == "prerelease" and channel["tag_kind"] != "prerelease":
+        raise SystemExit("prerelease build profile requires a prerelease channel")
     registry = registry_identity(tag, allow_legacy=allow_legacy)
     return ReleaseSpec(
         tag=tag,
@@ -232,6 +250,7 @@ def build_release_spec(
         source_ref=source_ref,
         source_ref_head=source_ref_head,
         build_contract_schema=build_contract_schema,
+        build_profile=build_profile,
     )
 
 
@@ -521,6 +540,7 @@ def main() -> int:
     parser.add_argument("--source-ref-head")
     parser.add_argument("--allow-legacy", action="store_true")
     parser.add_argument("--build-contract-schema", type=int, default=1)
+    parser.add_argument("--build-profile", choices=("full", "prerelease"))
     args = parser.parse_args()
 
     policy = load_policy()
@@ -547,6 +567,7 @@ def main() -> int:
             source_ref=args.source_ref,
             source_ref_head=args.source_ref_head,
             build_contract_schema=args.build_contract_schema,
+            build_profile=args.build_profile,
         )
         print(json.dumps(spec.document(), indent=2, sort_keys=True))
         return 0
