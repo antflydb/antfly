@@ -5241,8 +5241,8 @@ const F32AudioDeclaration = struct {
         return grouped_audio_block.splitPackedQkv(self, packed_rows, width, specs);
     }
 
-    pub fn sliceQkv(self: *F32AudioDeclaration, _: Value, _: usize, width: usize) !Value {
-        return self.make(width);
+    pub fn sliceQkv(self: *F32AudioDeclaration, _: Value, width: usize) ![3]Value {
+        return .{ try self.make(width), try self.make(width), try self.make(width) };
     }
 
     pub fn clampQkv(self: *F32AudioDeclaration, _: Value, width: usize, _: ClampSpec) !Value {
@@ -5780,8 +5780,19 @@ fn splitAudioQkv(cb: *const ComputeBackend, a: std.mem.Allocator, packed_rows: C
             self.cb.free(value);
         }
 
-        pub fn sliceQkv(self: *const @This(), value: CT, offset: usize, columns: usize) !CT {
-            return self.cb.sliceLastDim(value, offset, offset + columns);
+        pub fn sliceQkv(self: *const @This(), value: CT, columns: usize) ![3]CT {
+            // CUDA provides a resident split. Metal's general triple split
+            // can materialize on the host, so keep its resident slice route.
+            if (self.cb.kind() == .cuda and self.cb.vtable.splitLastDim3 != null) {
+                const slices = try self.cb.splitLastDim3(self.allocator, value, self.rows, columns);
+                return .{ slices.first, slices.second, slices.third };
+            }
+            const q = try self.cb.sliceLastDim(value, 0, columns);
+            errdefer self.cb.free(q);
+            const k = try self.cb.sliceLastDim(value, columns, 2 * columns);
+            errdefer self.cb.free(k);
+            const v = try self.cb.sliceLastDim(value, 2 * columns, 3 * columns);
+            return .{ q, k, v };
         }
 
         pub fn clampQkv(self: *const @This(), value: CT, columns: usize, spec: ClampSpec) !CT {

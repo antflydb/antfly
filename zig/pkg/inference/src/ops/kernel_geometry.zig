@@ -1270,3 +1270,11 @@ test "unmasked attention tiles bound score storage and preserve tail geometry" {
     try std.testing.expectError(error.InvalidShape, UnmaskedAttentionTile.init(0, 513, 12, 64, 128, 1));
     try std.testing.expectError(error.Overflow, UnmaskedAttentionTile.init(2, std.math.maxInt(usize), 12, 64, 128, 64 * 1024 * 1024));
 }
+
+test "contiguous row partitions account for every row without summing unchecked lengths" {
+    try validateRowPartition(&.{ 3, 1, 5 }, 9);
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{}, 0));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ 3, 0, 6 }, 9));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ 3, 5 }, 9));
+    try std.testing.expectError(error.InvalidShape, validateRowPartition(&.{ std.math.maxInt(usize), 1 }, std.math.maxInt(usize)));
+}

@@ -31,13 +31,8 @@ pub const GroupedRows = struct {
 
     /// An existing compacted bank must be split into nonempty, exhaustive rows.
     pub fn validatePartition(spans: []const usize, rows: usize) error{InvalidAudioPartition}!void {
-        if (spans.len == 0 or spans.len > max_clips) return error.InvalidAudioPartition;
-        var remaining = rows;
-        for (spans) |span| {
-            if (span == 0 or span > remaining) return error.InvalidAudioPartition;
-            remaining -= span;
-        }
-        if (remaining != 0) return error.InvalidAudioPartition;
+        if (spans.len > max_clips) return error.InvalidAudioPartition;
+        @import("../ops/kernel_geometry.zig").validateRowPartition(spans, rows) catch return error.InvalidAudioPartition;
     }
 
     spans: [max_clips]usize = @splat(0),

@@ -71,16 +71,13 @@ fn feedForward(ctx: anytype, input: @TypeOf(ctx.*).Value, second: bool) !@TypeOf
 
 /// Each component owns its slice or the result of its output clamp.
 pub fn splitPackedQkv(ctx: anytype, packed_rows: @TypeOf(ctx.*).Value, width: usize, specs: anytype) ![3]@TypeOf(ctx.*).Value {
-    var results: [3]@TypeOf(ctx.*).Value = undefined;
-    var made: usize = 0;
-    errdefer for (results[0..made]) |value| ctx.release(value);
-    for (specs, &results, 0..) |spec, *result, index| {
-        const slice = try ctx.sliceQkv(packed_rows, index * width, width);
-        result.* = if (spec.clipsOutput()) clipped: {
-            defer ctx.release(slice);
-            break :clipped try ctx.clampQkv(slice, width, spec);
-        } else slice;
-        made += 1;
+    var results = try ctx.sliceQkv(packed_rows, width);
+    errdefer for (results) |value| ctx.release(value);
+    for (specs, &results) |spec, *result| {
+        if (!spec.clipsOutput()) continue;
+        const slice = result.*;
+        result.* = try ctx.clampQkv(slice, width, spec);
+        ctx.release(slice);
     }
     return results;
 }

@@ -27319,23 +27319,69 @@ fn linearNoBias(ctx: *anyopaque, input: CT, weight: CT, rows: usize, in_dim: usi
     return linearNoBiasWithPolicy(ctx, input, weight, rows, in_dim, out_dim, false);
 }
 
+fn partitionedActivationMirror(
+    self: *CudaCompute,
+    input: *const CudaTensor,
+    weight: *const CudaTensor,
+    request: *const ops.PartitionedProjection,
+    count: usize,
+) !buffer_mod.DeviceBuffer {
+    if (input.bf16_mirror.ptr != 0) return input.bf16_mirror;
+    // Each clip must retain the staging bank's 256-byte cuBLASLt input
+    // alignment, so its plan key matches the original per-clip conversion.
+    if (request.segments.len < 2 or request.in_dim % 128 != 0 or
+        self.cublaslt == null or !cudaCublasLtEnabled() or self.ctx.info.compute_major < 8 or
+        self.bounded_decode_graph.active or boundaryMixedWeight(self, weight) != null)
+        return .{};
+    if (!isBf16Weight(weight)) {
+        for (request.segments) |rows| if (weightBf16MirrorForRows(self, weight, rows) == null) return .{};
+    }
+    const bytes = try checkedMul(count, @sizeOf(u16));
+    const bank = self.bf16_activation_scratch.buffer;
+    // Retained audio graphs bind this model-owned bank in their cache key.
+    // Reuse its admitted capacity without growing it or adding a tape slot.
+    if (bank.ptr == 0 or bank.len < bytes or bank.ptr % 256 != 0) return .{};
+    const staged = try bank.borrowRange(0, bytes);
+    if (kernel_geometry.byteRangesOverlap(staged.ptr, staged.len, input.buffer.ptr, input.buffer.len) or
+        kernel_geometry.byteRangesOverlap(staged.ptr, staged.len, weight.buffer.ptr, weight.buffer.len) or
+        kernel_geometry.byteRangesOverlap(staged.ptr, staged.len, weight.bf16_mirror.ptr, weight.bf16_mirror.len)) return .{};
+    try convertBf16ActivationForCublasLt(self, input, .{ .buffer = staged, .cast = true, .count = count }, request.rows);
+    return staged;
+}
+
 fn partitionedLinearOp(ctx: *anyopaque, request: *const ops.PartitionedProjection) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.capability_profile != .embedding_gemma2) return null;
     if (request.in_dim == 0 or request.out_dim == 0) return error.InvalidShape;
     try kernel_geometry.validateRowPartition(request.segments, request.rows);
     const input = tensorFromCt(request.input);
+    try ensureF32(input);
+    const input_count = try checkedMul(request.rows, request.in_dim);
+    try ensureCount(input, input_count);
+    _ = try buffer_mod.validateRegion(input.buffer, try checkedMul(input_count, @sizeOf(f32)), @alignOf(f32));
+    if (input.bf16_mirror.ptr != 0)
+        _ = try buffer_mod.validateRegion(input.bf16_mirror, try checkedMul(input_count, @sizeOf(u16)), @alignOf(u16));
+    const row_count = std.math.cast(i64, request.rows) orelse return error.InvalidShape;
     const in_dim = std.math.cast(i64, request.in_dim) orelse return error.InvalidShape;
     const out_dim = std.math.cast(i64, request.out_dim) orelse return error.InvalidShape;
+    const count = try checkedMul(request.rows, request.out_dim);
+    const output_bytes = try checkedMul(count, @sizeOf(f32));
+    const out_stride = try checkedMul(request.out_dim, @sizeOf(f32));
+    const packed_module = if (request.weight == .named) module: {
+        if (!self.embedding_gemma2_policy.packed_projections) return null;
+        break :module try self.encoderMultimodalModule();
+    } else null;
     var packed_shape = [2]i64{ out_dim, in_dim };
     var prepared_weight: CudaTensor = undefined;
     const weight = switch (request.weight) {
         .tensor => |tensor| tensorFromCt(tensor),
         .named => |names| prepared: {
-            if (!self.embedding_gemma2_policy.packed_projections) return null;
             if (names.names.len < 2 or names.names.len > 3 or names.names.len != names.widths.len) return error.InvalidTensorShape;
             var width: usize = 0;
-            for (names.widths) |columns| width = try checkedAdd(width, columns);
+            for (names.widths) |columns| {
+                if (columns == 0) return error.InvalidTensorShape;
+                width = try checkedAdd(width, columns);
+            }
             if (width != request.out_dim) return error.InvalidTensorShape;
             const backing = (try preparePackedNamedWeights(self, names.names, names.widths, request.in_dim, width)) orelse return null;
             prepared_weight = .{ .buffer = backing, .dtype = .bf16, .shape = &packed_shape, .elem_count = try checkedMul(width, request.in_dim), .owns_buffer = false, .owns_shape = false };
@@ -27343,10 +27389,10 @@ fn partitionedLinearOp(ctx: *anyopaque, request: *const ops.PartitionedProjectio
         },
     };
     try validateProjectionOperands(input, weight, null, request.rows, request.in_dim, request.out_dim);
-    const count = try checkedMul(request.rows, request.out_dim);
-    var output = try OwnedF32Output.alloc2(self, request.rows, request.out_dim, count);
+    var output = try OwnedF32Output.fromOwnedShapeBytes(self, try dupeShape(self.allocator, &.{ row_count, out_dim }), count, output_bytes);
     defer output.deinit();
-    const out_stride = try checkedMul(request.out_dim, @sizeOf(f32));
+    const mirror = try partitionedActivationMirror(self, input, weight, request, input_count);
+    errdefer if (isF16Weight(weight)) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     var first: usize = 0;
     for (request.segments) |rows| {
         const skip = try checkedMul(first, request.in_dim);
@@ -27359,13 +27405,13 @@ fn partitionedLinearOp(ctx: *anyopaque, request: *const ops.PartitionedProjectio
             .elem_count = elements,
             .owns_buffer = false,
             .owns_shape = false,
-            .bf16_mirror = if (input.bf16_mirror.ptr != 0) try input.bf16_mirror.borrowRange(try checkedMul(skip, @sizeOf(u16)), try checkedMul(elements, @sizeOf(u16))) else .{},
+            .bf16_mirror = if (mirror.ptr != 0) try mirror.borrowRange(try checkedMul(skip, @sizeOf(u16)), try checkedMul(elements, @sizeOf(u16))) else .{},
         };
         const destination = try output.buffer.borrowRange(try checkedMul(first, out_stride), try checkedMul(rows, out_stride));
         try linearNoBiasInto(self, destination, &clip, weight, rows, request.in_dim, request.out_dim, false);
         first += rows;
     }
-    if (request.weight == .named) (try self.encoderMultimodalModule()).notePackedProjection();
+    if (packed_module) |module| module.notePackedProjection();
     return output.intoTensor();
 }
 
@@ -31004,38 +31050,12 @@ fn splitLastDim3(ctx: *anyopaque, input: CT, rows: usize, dim: usize) anyerror!o
     try ensureF32(input_tensor);
     const part_count = try checkedMul(rows, dim);
     try ensureCount(input_tensor, try checkedMul(part_count, 3));
-    const shape_first = try allocShape2(self.allocator, rows, dim);
-    var shape_first_owned = false;
-    errdefer if (!shape_first_owned) self.allocator.free(shape_first);
-    const shape_second = try allocShape2(self.allocator, rows, dim);
-    var shape_second_owned = false;
-    errdefer if (!shape_second_owned) self.allocator.free(shape_second);
-    const shape_third = try allocShape2(self.allocator, rows, dim);
-    var shape_third_owned = false;
-    errdefer if (!shape_third_owned) self.allocator.free(shape_third);
-    var first_device = try allocDeviceBuffer(self, part_count * @sizeOf(f32));
-    var first_device_owned = false;
-    errdefer if (!first_device_owned) first_device.free(&self.ctx);
-    var second_device = try allocDeviceBuffer(self, part_count * @sizeOf(f32));
-    var second_device_owned = false;
-    errdefer if (!second_device_owned) second_device.free(&self.ctx);
-    var third_device = try allocDeviceBuffer(self, part_count * @sizeOf(f32));
-    var third_device_owned = false;
-    errdefer if (!third_device_owned) third_device.free(&self.ctx);
-    try self.kernels.launchSplitLastDim3F32(&self.ctx, first_device, second_device, third_device, input_tensor.buffer, rows, dim);
+    _ = try checkedMul(part_count, @sizeOf(f32));
+    var output = try OwnedF32Outputs(3).alloc2(self, rows, @splat(dim), @splat(part_count));
+    defer output.deinit();
+    try self.kernels.launchSplitLastDim3F32(&self.ctx, output.buffers[0], output.buffers[1], output.buffers[2], input_tensor.buffer, rows, dim);
     self.stats.launch_other += 1;
-    const first = try createTensor(self, first_device, shape_first, part_count);
-    first_device_owned = true;
-    shape_first_owned = true;
-    errdefer freeTensor(ctx, first);
-    const second = try createTensor(self, second_device, shape_second, part_count);
-    second_device_owned = true;
-    shape_second_owned = true;
-    errdefer freeTensor(ctx, second);
-    const third = try createTensor(self, third_device, shape_third, part_count);
-    third_device_owned = true;
-    shape_third_owned = true;
-    return .{ .first = first, .second = second, .third = third };
+    return .{ .first = output.intoTensor(0), .second = output.intoTensor(1), .third = output.intoTensor(2) };
 }
 
 fn binaryElementwise(ctx: *anyopaque, a: CT, b: CT, op: kernels_mod.ElementwiseOp) anyerror!CT {
