@@ -6777,6 +6777,12 @@ pub const ReadView = struct {
         return .{ .file = file, .checkpoint = checkpoint, .mark = file.readMark(checkpoint), .owns_pin = false };
     }
 
+    /// `borrowed`, at a mark captured with `checkpoint` (a transaction's,
+    /// at open): the view stays at that point however many commits follow.
+    pub fn borrowedAt(file: *NativeFile, checkpoint: CheckpointSlot, mark: u64) ReadView {
+        return .{ .file = file, .checkpoint = checkpoint, .mark = mark, .owns_pin = false };
+    }
+
     /// Unpins, in reverse of `open`/`openAt`'s own order. A no-op for a
     /// `borrowed` view. Idempotent: safe to call more than once, or on
     /// a view that never owned a pin.
@@ -6789,24 +6795,31 @@ pub const ReadView = struct {
         if (self.file.redo) |*redo| redo.shared.unpin(io, self.mark);
     }
 
+    // Every read resolves the overlay at this view's own mark M, never
+    // one re-derived from C at read time: for the current generation that
+    // derivation follows the live committed sequence, so a view held
+    // across later commits saw their versions, and their value pages lie
+    // past C's page count (`InvalidPageId`).
     pub fn getDocumentAlloc(self: *const ReadView, allocator: Allocator, key: []const u8) !?[]u8 {
-        return self.file.getDocumentAtCheckpointAlloc(allocator, self.checkpoint, key);
+        return self.file.getDocumentAtMarkAlloc(allocator, self.checkpoint, self.mark, key);
     }
 
     pub fn documentReference(self: *const ReadView, key: []const u8) !?u64 {
-        return self.file.documentReferenceAtCheckpoint(self.checkpoint, key);
+        return self.file.documentReferenceAtMark(self.checkpoint, self.mark, key);
     }
 
     pub fn documentFingerprint(self: *const ReadView, key: []const u8) !?[32]u8 {
-        return self.file.documentFingerprintAtCheckpoint(self.checkpoint, key);
+        return self.file.documentFingerprintAtMark(self.checkpoint, self.mark, key);
     }
 
     pub fn getDocumentsAlloc(self: *const ReadView, allocator: Allocator, keys: []const []const u8, values: []?[]const u8) !void {
-        return self.file.getDocumentsAtCheckpointAlloc(allocator, self.checkpoint, keys, values);
+        var state: DocumentBatchReadState = .{};
+        defer state.deinit();
+        return self.file.readBatchAtCheckpoint(allocator, self.file.allocator, self.checkpoint, self.mark, keys, null, values, @as(?ScoreSink, null), &state, null, false);
     }
 
     pub fn getDocumentsWithState(self: *const ReadView, allocator: Allocator, temporary: Allocator, keys: []const []const u8, buffers: ?[]const []u8, values: []?[]const u8, state: *DocumentBatchReadState) !void {
-        return self.file.getDocumentsAtCheckpointWithState(allocator, temporary, self.checkpoint, keys, buffers, values, state);
+        return self.file.readBatchAtCheckpoint(allocator, temporary, self.checkpoint, self.mark, keys, buffers, values, @as(?ScoreSink, null), state, null, false);
     }
 
     pub fn openIndexValue(self: *const ReadView, allocator: Allocator, key: []const u8) !NativeFile.IndexValue {
@@ -17507,10 +17520,14 @@ pub const NativeFile = struct {
     /// Resolves a key against the ordered index root pinned by `checkpoint`.
     /// Referenced document pages are reclaimed only by vacuum.
     pub fn getDocumentAtCheckpointAlloc(self: *NativeFile, allocator: Allocator, checkpoint: CheckpointSlot, key: []const u8) !?[]u8 {
-        if (try self.redoOverlayEntry(.documents, checkpoint, key)) |entry| {
+        return self.getDocumentAtMarkAlloc(allocator, checkpoint, self.readMark(checkpoint), key);
+    }
+
+    pub fn getDocumentAtMarkAlloc(self: *NativeFile, allocator: Allocator, checkpoint: CheckpointSlot, mark: u64, key: []const u8) !?[]u8 {
+        if (try self.redoOverlayEntryAt(.documents, mark, checkpoint.redo_folded_through, key)) |entry| {
             defer self.allocator.free(entry.value);
             if (entry.is_delete) return null;
-            return if (entry.external_value_root_page != 0) try self.readValuePagesAtCheckpointAlloc(allocator, entry.external_value_root_page, entry.external_value_len, checkpoint) else try allocator.dupe(u8, entry.value);
+            return if (entry.external_value_root_page != 0) try self.readValuePagesAtCheckpointAlloc(allocator, entry.external_value_root_page, entry.external_value_len, self.overlayValueCheckpoint(checkpoint, mark, entry)) else try allocator.dupe(u8, entry.value);
         }
         const page_id = (try self.lookupDocumentIndexPage(checkpoint, key)) orelse return null;
         var reader: ValuePageReader = undefined;
@@ -17543,9 +17560,29 @@ pub const NativeFile = struct {
     /// convention) so it can never collide with a real, unpacked page id --
     /// still stable and comparable for exactly as long as the caller holds
     /// the pin this checkpoint/mark pair was captured under.
+    /// The checkpoint an overlay version's external value is read under. A
+    /// redo commit's page-shaped value can sit past the physical
+    /// checkpoint's page count: the commit's record carries the raised
+    /// bound, which the overlay keeps per page. A view's checkpoint names
+    /// only the physical slot (an in-process read generation never adopts
+    /// the bound the way a cross-process refresh does), so bound the read by
+    /// what the overlay holds through this view's mark. Only computed when
+    /// the value lies past the slot.
+    fn overlayValueCheckpoint(self: *NativeFile, checkpoint: CheckpointSlot, mark: u64, entry: CatalogEntry) CheckpointSlot {
+        if (entry.external_value_root_page < checkpoint.page_count) return checkpoint;
+        const redo = if (self.redo) |*r| r else return checkpoint;
+        var bounded = checkpoint;
+        bounded.page_count = @max(bounded.page_count, redo.shared.pageBoundThrough(self.runtimeIo(), mark));
+        return bounded;
+    }
+
     pub fn documentReferenceAtCheckpoint(self: *NativeFile, checkpoint: CheckpointSlot, key: []const u8) !?u64 {
+        return self.documentReferenceAtMark(checkpoint, self.readMark(checkpoint), key);
+    }
+
+    pub fn documentReferenceAtMark(self: *NativeFile, checkpoint: CheckpointSlot, mark: u64, key: []const u8) !?u64 {
         if (self.redo) |*redo| {
-            if (try redo.shared.resolveAlloc(self.allocator, self.runtimeIo(), @backingInt(TransactionWrites.Root.documents), key, self.readMark(checkpoint))) |resolved| {
+            if (try redo.shared.resolveAlloc(self.allocator, self.runtimeIo(), @backingInt(TransactionWrites.Root.documents), key, mark)) |resolved| {
                 defer self.allocator.free(resolved.value);
                 if (resolved.sequence > checkpoint.redo_folded_through) {
                     if (resolved.is_delete) return null;
@@ -17568,11 +17605,15 @@ pub const NativeFile = struct {
     /// carries no pre-computed digest (unlike an on-disk `DocumentEntry`), so
     /// an overlay hit always hashes its value/external bytes on demand.
     pub fn documentFingerprintAtCheckpoint(self: *NativeFile, checkpoint: CheckpointSlot, key: []const u8) !?[32]u8 {
-        if (try self.redoOverlayEntry(.documents, checkpoint, key)) |entry| {
+        return self.documentFingerprintAtMark(checkpoint, self.readMark(checkpoint), key);
+    }
+
+    pub fn documentFingerprintAtMark(self: *NativeFile, checkpoint: CheckpointSlot, mark: u64, key: []const u8) !?[32]u8 {
+        if (try self.redoOverlayEntryAt(.documents, mark, checkpoint.redo_folded_through, key)) |entry| {
             defer self.allocator.free(entry.value);
             if (entry.is_delete) return null;
             const bytes = if (entry.external_value_root_page != 0)
-                try self.readValuePagesAtCheckpointAlloc(self.allocator, entry.external_value_root_page, entry.external_value_len, checkpoint)
+                try self.readValuePagesAtCheckpointAlloc(self.allocator, entry.external_value_root_page, entry.external_value_len, self.overlayValueCheckpoint(checkpoint, mark, entry))
             else
                 null;
             defer if (bytes) |owned| self.allocator.free(owned);
@@ -17795,7 +17836,7 @@ pub const NativeFile = struct {
     /// batch/tree path) has moved down into the one place every batch
     /// read goes through.
     pub fn getDocumentsAtCheckpointWithState(self: *NativeFile, allocator: Allocator, temporary: Allocator, checkpoint: CheckpointSlot, keys: []const []const u8, buffers: ?[]const []u8, values: []?[]const u8, state: *DocumentBatchReadState) !void {
-        return self.readBatchAtCheckpoint(allocator, temporary, checkpoint, keys, buffers, values, @as(?ScoreSink, null), state, null, false);
+        return self.readBatchAtCheckpoint(allocator, temporary, checkpoint, self.readMark(checkpoint), keys, buffers, values, @as(?ScoreSink, null), state, null, false);
     }
 
     /// Fixed-width scores are decoded while the authenticated record is borrowed.
@@ -17815,7 +17856,7 @@ pub const NativeFile = struct {
     }
 
     pub fn visitScoresAtCheckpointWithState(self: *NativeFile, temporary: Allocator, checkpoint: CheckpointSlot, keys: []const []const u8, sink: ScoreSink, state: *DocumentBatchReadState) !void {
-        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, keys, null, &.{}, @as(?ScoreSink, sink), state, null, true);
+        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, self.readMark(checkpoint), keys, null, &.{}, @as(?ScoreSink, sink), state, null, true);
     }
 
     /// Arbitrary complete batches retain sorted-input validation.
@@ -17823,11 +17864,11 @@ pub const NativeFile = struct {
         if (keys.len != values.len) return error.InvalidBatch;
         @memset(values, std.math.nan(f64));
         errdefer @memset(values, std.math.nan(f64));
-        try self.readBatchAtCheckpoint(temporary, temporary, checkpoint, keys, null, &.{}, @as(?[]f64, values), state, null, true);
+        try self.readBatchAtCheckpoint(temporary, temporary, checkpoint, self.readMark(checkpoint), keys, null, &.{}, @as(?[]f64, values), state, null, true);
     }
 
     pub fn visitCompleteScoresAtCheckpointWithState(self: *NativeFile, temporary: Allocator, checkpoint: CheckpointSlot, keys: []const []const u8, sink: CompleteScoreSink, state: *DocumentBatchReadState) !void {
-        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, keys, null, &.{}, @as(?CompleteScoreSink, sink), state, null, true);
+        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, self.readMark(checkpoint), keys, null, &.{}, @as(?CompleteScoreSink, sink), state, null, true);
     }
 
     /// Canonical keys come from the owned plan; no caller-supplied validation
@@ -17882,7 +17923,7 @@ pub const NativeFile = struct {
                 return;
             }
         };
-        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, read_keys, null, &.{}, @as(?CompleteScoreSink, sink), state, identity, true);
+        return self.readBatchAtCheckpoint(temporary, temporary, checkpoint, self.readMark(checkpoint), read_keys, null, &.{}, @as(?CompleteScoreSink, sink), state, identity, true);
     }
 
     /// §9.7c (ReadView): decode an overlay entry's score the same way
@@ -17932,7 +17973,7 @@ pub const NativeFile = struct {
         } else if (value) |score| scores.?.write(scores.?.context, index, score);
     }
 
-    fn readBatchAtCheckpoint(self: *NativeFile, allocator: Allocator, temporary: Allocator, checkpoint: CheckpointSlot, keys: []const []const u8, buffers: ?[]const []u8, values: []?[]const u8, scores: anytype, state: *DocumentBatchReadState, prepared: ?ReadIdentity, comptime score_reads: bool) !void {
+    fn readBatchAtCheckpoint(self: *NativeFile, allocator: Allocator, temporary: Allocator, checkpoint: CheckpointSlot, mark: u64, keys: []const []const u8, buffers: ?[]const []u8, values: []?[]const u8, scores: anytype, state: *DocumentBatchReadState, prepared: ?ReadIdentity, comptime score_reads: bool) !void {
         const direct_span = comptime @TypeOf(scores) == ?[]f64;
         const complete = direct_span or @TypeOf(scores) == ?CompleteScoreSink;
         const namespace = if (prepared) |identity| identity.namespace else "";
@@ -18002,7 +18043,7 @@ pub const NativeFile = struct {
                     break :blk buf;
                 };
                 defer if (namespace.len != 0) temporary.free(full_key);
-                const entry = (try self.redoOverlayEntry(.documents, checkpoint, full_key)) orelse continue;
+                const entry = (try self.redoOverlayEntryAt(.documents, mark, checkpoint.redo_folded_through, full_key)) orelse continue;
                 defer self.allocator.free(entry.value);
                 skip[i] = true;
                 if (comptime score_reads) {
@@ -18016,12 +18057,12 @@ pub const NativeFile = struct {
                     const length = if (entry.external_value_root_page != 0) entry.external_value_len else entry.value.len;
                     if (length > out[i].len) return error.BufferTooSmall;
                     if (entry.external_value_root_page != 0) {
-                        try self.readValuePagesRangeInto(entry.external_value_root_page, length, 0, out[i][0..length], checkpoint);
+                        try self.readValuePagesRangeInto(entry.external_value_root_page, length, 0, out[i][0..length], self.overlayValueCheckpoint(checkpoint, mark, entry));
                     } else @memcpy(out[i][0..length], entry.value);
                     values[i] = out[i][0..length];
                 } else {
                     values[i] = if (entry.external_value_root_page != 0)
-                        try self.readValuePagesAtCheckpointAlloc(allocator, entry.external_value_root_page, entry.external_value_len, checkpoint)
+                        try self.readValuePagesAtCheckpointAlloc(allocator, entry.external_value_root_page, entry.external_value_len, self.overlayValueCheckpoint(checkpoint, mark, entry))
                     else
                         try allocator.dupe(u8, entry.value);
                 }

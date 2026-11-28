@@ -179,6 +179,40 @@ test "lite pipelined lease handoff waits for appends, not seals" {
     }
 }
 
+// A write transaction stages while other groups commit. Its reads stay at
+// the overlay mark captured with its checkpoint: a mark derived per read
+// followed the later commit, whose value pages lie past this transaction's
+// checkpoint (`InvalidPageId`).
+test "lite write transaction reads stay at the mark captured at open" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "write-txn-mark.aflite");
+    defer a.free(path);
+    // Page reuse gives the transaction its own read generation, whose
+    // physical checkpoint trails the commits it refreshes to.
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .reclamation = .{ .enabled = false, .page_reuse = true } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    {
+        var seed = try store.beginWrite();
+        try seed.put("seed", "value");
+        try seed.commit();
+    }
+    const large = try a.alloc(u8, 64 * 1024);
+    defer a.free(large);
+    @memset(large, 'x');
+    var earlier = try store.beginWrite();
+    try earlier.put("large", large);
+    const staged = try earlier.commitStaged();
+    // Opened before the staged group applies, then held across it.
+    var later = try store.beginWrite();
+    defer later.abort();
+    try staged.wait();
+    try std.testing.expectError(error.NotFound, later.get("large"));
+    try std.testing.expectEqualStrings("value", try later.get("seed"));
+}
+
 test "lite physical catalog change fences only the changed index scope" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -7949,6 +7983,11 @@ pub const Txn = struct {
     read_pin: ?*ReadPin = null,
     borrowed_read_generation: bool = false,
     checkpoint: native.CheckpointSlot = .{},
+    /// The overlay mark captured with `checkpoint`, or null to derive it
+    /// per read. A write transaction stages while other groups commit; a
+    /// mark derived later followed them, mixing newer versions (whose value
+    /// pages lie past `checkpoint`) into this transaction's reads.
+    read_mark: ?u64 = null,
     /// §9.7c (ReadView)/perf/lwa-restore-open-txn: set only by
     /// `openReadWithPrefix`'s `store.read_only` short-circuit, which --
     /// unlike the ordinary path below it, protected for its whole
@@ -7995,7 +8034,7 @@ pub const Txn = struct {
     /// immutable checkpoint and inode/reclamation pin.
     pub fn forkBorrowedRead(self: *Txn) !Txn {
         if (!self.read_only or self.pending_count != 0) return error.ReadSnapshotForkUnsupported;
-        return .{ .allocator = self.allocator, .store = self.store, .prefix = self.prefix, .checkpoint = self.checkpoint, .read_generation = self.read_generation, .borrowed_read_generation = true };
+        return .{ .allocator = self.allocator, .store = self.store, .prefix = self.prefix, .checkpoint = self.checkpoint, .read_mark = self.read_mark, .read_generation = self.read_generation, .borrowed_read_generation = true };
     }
     pub fn openRead(store: *Store) !Txn {
         return try openReadWithPrefix(store, "");
@@ -8124,6 +8163,7 @@ pub const Txn = struct {
             .read_generation = generation,
             .prefix = prefix,
             .checkpoint = checkpoint,
+            .read_mark = (if (generation) |owned| &owned.file else &store.file).readMark(checkpoint),
         };
     }
 
@@ -8153,6 +8193,7 @@ pub const Txn = struct {
             .read_generation = generation,
             .prefix = prefix,
             .checkpoint = checkpoint,
+            .read_mark = (if (generation) |owned| &owned.file else &store.file).readMark(checkpoint),
         };
     }
 
@@ -9375,7 +9416,9 @@ pub const Txn = struct {
     /// directly, so there is exactly one place that resolves `self.
     /// checkpoint` against the redo-log overlay.
     pub fn readView(self: *Txn) !native.ReadView {
-        return native.ReadView.borrowed(try self.readFile(), self.checkpoint);
+        const file = try self.readFile();
+        if (self.read_mark) |mark| return native.ReadView.borrowedAt(file, self.checkpoint, mark);
+        return native.ReadView.borrowed(file, self.checkpoint);
     }
 
     fn releaseGenerationReadLock(self: *Txn) void {
