@@ -47,17 +47,24 @@ REQUIRED_FIELDS = {
 
 
 def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
-    policy = json.loads(path.read_text(encoding="utf-8"))
+    return validate_policy(json.loads(path.read_text(encoding="utf-8")), str(path))
+
+
+def validate_policy(
+    policy: dict[str, Any], source: str = "release platform policy"
+) -> dict[str, Any]:
+    if not isinstance(policy, dict):
+        raise SystemExit(f"invalid release platform policy in {source}")
     if policy.get("schema_version") != 1:
-        raise SystemExit(f"unsupported release platform schema in {path}")
+        raise SystemExit(f"unsupported release platform schema in {source}")
     glibc_minimum = policy.get("glibc_minimum")
     if not isinstance(glibc_minimum, str) or not re.fullmatch(
         r"[0-9]+\.[0-9]+", glibc_minimum
     ):
-        raise SystemExit(f"invalid glibc_minimum in {path}")
+        raise SystemExit(f"invalid glibc_minimum in {source}")
     platforms = policy.get("platforms")
     if not isinstance(platforms, list) or not platforms:
-        raise SystemExit(f"release platform policy has no platforms: {path}")
+        raise SystemExit(f"release platform policy has no platforms: {source}")
 
     ids: set[str] = set()
     artifacts: set[str] = set()

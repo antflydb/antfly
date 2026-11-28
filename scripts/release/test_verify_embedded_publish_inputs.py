@@ -23,6 +23,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from release_channels import build_release_spec
 from verify_embedded_publish_inputs import (
@@ -205,7 +206,14 @@ class EmbeddedPublishTests(unittest.TestCase):
             git("config", "user.email", "release-tests@example.invalid")
             git("commit", "-q", "--allow-empty", "-m", "source")
             source = git("rev-parse", "HEAD")
-            git("commit", "-q", "--allow-empty", "-m", "controller")
+            policy_path = root / "scripts/release/platforms.json"
+            policy_path.parent.mkdir(parents=True)
+            policy = json.loads(
+                (Path(__file__).resolve().parent / "platforms.json").read_text()
+            )
+            policy_path.write_text(json.dumps(policy))
+            git("add", "scripts/release/platforms.json")
+            git("commit", "-q", "-m", "controller")
             controller = git("rev-parse", "HEAD")
             git("tag", "v0.3.0", source)
             git("remote", "add", "origin", str(root))
@@ -245,6 +253,31 @@ class EmbeddedPublishTests(unittest.TestCase):
                     "publish": "true",
                 },
             )
+            # Profiled recovery authenticates the original controller's policy,
+            # even after the current policy changes its supported targets.
+            profiled = build_release_spec(
+                "v0.3.0",
+                "stable",
+                source,
+                controller,
+                release_line="0.3",
+                source_ref="refs/heads/main",
+                source_ref_head=source,
+                build_contract_schema=7,
+                build_profile="full",
+            ).document()
+            changed_policy = copy.deepcopy(policy)
+            changed_policy["platforms"] = [
+                p for p in policy["platforms"] if p["libc"] != "musl"
+            ]
+            with mock.patch(
+                "release_platforms.load_policy", return_value=changed_policy
+            ):
+                self.assertEqual(verify(profiled)["publish"], "true")
+            profiled["platforms"] = profiled["platforms"][:-1]
+            with self.assertRaises(SystemExit):
+                verify(profiled)
+
             combined = copy.deepcopy(document)
             combined["build_contract_schema"] = 3
             self.assertEqual(verify(combined)["build_contract_schema"], "3")
