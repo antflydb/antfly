@@ -1384,6 +1384,7 @@ pub const RuntimeStats = struct {
     launch_embedding: usize = 0,
     launch_linear: usize = 0,
     source_bf16_linear_calls: usize = 0,
+    source_grouped_bf16_calls: usize = 0,
     source_bf16_bias_epilogues: usize = 0,
     source_rms_contiguous_calls: usize = 0,
     source_rms_channel_calls: usize = 0,
@@ -8700,7 +8701,7 @@ pub const CudaCompute = struct {
                     after.global_gemm_calls,
                 },
             );
-            std.log.info("embedding_gemma2_prep_stats audio_constant_hits_total={} model_constant_hits_total={} model_constant_live_bytes={} patch_rows_written_total={} audio_fft_launches_total={} audio_conv_tiled_launches_total={} audio_conv_bf16_launches_total={} audio_batch_layout_launches_total={} audio_frontend_fused_launches_total={} audio_arena_executes_total={} audio_graph_replays_total={} source_bf16_linear_calls_total={} source_bf16_bias_epilogues_total={} source_rms_contiguous_calls_total={} source_rms_channel_calls_total={} source_softplus_calls_total={} source_sinusoidal_calls_total={}", .{ self.embedding_gemma2_audio_constant_hits, self.embedding_gemma2_constant_hits, self.embedding_gemma2_constant_bytes.load(.acquire), self.embedding_gemma2_patch_rows_written, after.audio_fft_launches, after.audio_conv_tiled_launches, after.audio_conv_bf16_launches, after.audio_batch_layout_launches, after.audio_frontend_fused_launches, self.audio_arena_executes, self.audio_graph_replays, self.stats.source_bf16_linear_calls, self.stats.source_bf16_bias_epilogues, self.stats.source_rms_contiguous_calls, self.stats.source_rms_channel_calls, self.stats.source_softplus_calls, self.stats.source_sinusoidal_calls });
+            std.log.info("embedding_gemma2_prep_stats audio_constant_hits_total={} model_constant_hits_total={} model_constant_live_bytes={} patch_rows_written_total={} audio_fft_launches_total={} audio_conv_tiled_launches_total={} audio_conv_bf16_launches_total={} audio_batch_layout_launches_total={} audio_frontend_fused_launches_total={} audio_arena_executes_total={} audio_graph_replays_total={} source_bf16_linear_calls_total={} source_grouped_bf16_calls_total={} source_bf16_bias_epilogues_total={} source_rms_contiguous_calls_total={} source_rms_channel_calls_total={} source_softplus_calls_total={} source_sinusoidal_calls_total={}", .{ self.embedding_gemma2_audio_constant_hits, self.embedding_gemma2_constant_hits, self.embedding_gemma2_constant_bytes.load(.acquire), self.embedding_gemma2_patch_rows_written, after.audio_fft_launches, after.audio_conv_tiled_launches, after.audio_conv_bf16_launches, after.audio_batch_layout_launches, after.audio_frontend_fused_launches, self.audio_arena_executes, self.audio_graph_replays, self.stats.source_bf16_linear_calls, self.stats.source_grouped_bf16_calls, self.stats.source_bf16_bias_epilogues, self.stats.source_rms_contiguous_calls, self.stats.source_rms_channel_calls, self.stats.source_softplus_calls, self.stats.source_sinusoidal_calls });
             if (self.vendor_convolution) |*vendor| {
                 std.log.info("native_vendor_operation provider=cudnn operation=convolution successful_sdk_calls_total={} f16_calls_total={} bf16_calls_total={} backend_graph_calls_total={} bias_add_calls_total={} explicit_workspace_peak_bytes={} internal_workspace_bytes=unavailable gpu_kernel_count=unavailable", .{ vendor.calls, vendor.f16_calls, vendor.bf16_calls, vendor.graph_calls, vendor.bias_calls, vendor.workspace_peak_bytes });
             }
@@ -21870,7 +21871,11 @@ fn groupedAudioWorkspaceBytes(ctx: *anyopaque, physical: @import("../../executio
                 // when needed. No allocation belongs to the scoped operation.
                 return 0;
             }
-            return (try sourceLinearLayout(self.ctx.info.compute_major, geometry.rows, value.width, value.columns, weight.dtype != .bf16, false)).bytes;
+            const layout = try sourceLinearLayout(self.ctx.info.compute_major, geometry.rows, value.width, value.columns, weight.dtype != .bf16, false);
+            return if (!value.column_major and sourceGroupedBf16Available(self, value.width, value.columns))
+                (try layout.withPointerBank(kernels_mod.KernelModule.batched_bf16_pointer_bytes)).bytes
+            else
+                layout.bytes;
         },
         .norm => |value| {
             const weight = self.resident_weights.getPtr(value.name) orelse return null;
@@ -23261,9 +23266,26 @@ const SourceLinearGeometry = struct {
     }
 };
 
+fn sourceGroupedBf16Available(self: *const CudaCompute, width: usize, columns: usize) bool {
+    if (!self.embedding_gemma2_policy.source_grouped_gemm or width % 8 != 0 or columns % 8 != 0 or
+        self.kernels.pack_batched_bf16_matrices == null) return false;
+    return if (self.bf16_blas) |*blas| blas.hasGroupedBf16() else false;
+}
+
 fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation, "linear")) !CT {
     const geometry = try SourceLinearGeometry.resolve(request.rows, request.source_rows, request.width, request.columns);
     const rows = geometry.rows;
+    const whole = [_]usize{rows.physical};
+    const segments = if (request.segments.len == 0) &whole else partition: {
+        if (request.source_rows != null) return error.UnsupportedSourceArithmeticGeometry;
+        var remaining = rows.physical;
+        for (request.segments) |span| {
+            if (span == 0 or span > remaining) return error.InvalidShape;
+            remaining -= span;
+        }
+        if (remaining != 0) return error.InvalidShape;
+        break :partition if (self.embedding_gemma2_policy.source_grouped_gemm) request.segments else &whole;
+    };
     const output_count = geometry.output_count;
     const input = try sourceScalarTensor(request.input, geometry.input_count);
     const weight = try sourceScalarTensor(request.weight, geometry.weight_count);
@@ -23281,10 +23303,13 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     if (bias_epilogue and request.reference_input_layout != .row_major) return error.UnsupportedSourceArithmeticGeometry;
     if (bias_epilogue and self.cublaslt == null) return error.CudaLibrariesUnavailable;
     const blas = if (self.bf16_blas) |*value| value else return error.CublasBf16Unavailable;
-    const layout = try sourceLinearLayout(self.ctx.info.compute_major, rows, request.width, request.columns, weight.dtype != .bf16, bias_epilogue and bias.?.dtype != .bf16);
+    const grouped = request.reuse_projection != null and bias == null and request.reference_input_layout == .row_major and
+        segments.len <= kernels_mod.KernelModule.batched_bf16_matrix_limit and sourceGroupedBf16Available(self, request.width, request.columns);
+    const base_layout = try sourceLinearLayout(self.ctx.info.compute_major, rows, request.width, request.columns, weight.dtype != .bf16, bias_epilogue and bias.?.dtype != .bf16);
+    const layout = if (grouped) try base_layout.withPointerBank(kernels_mod.KernelModule.batched_bf16_pointer_bytes) else base_layout;
     const reuse_bytes = if (self.source_linear_scratch.active and (self.execution_scope == null or !self.execution_scope.?.isBound()))
         if (request.reuse_projection) |reuse|
-            (try sourceLinearLayout(self.ctx.info.compute_major, rows, reuse.width, reuse.columns, false, false)).bytes
+            @max(layout.bytes, (try sourceLinearLayout(self.ctx.info.compute_major, rows, reuse.width, reuse.columns, false, false)).bytes)
         else
             layout.bytes
     else
@@ -23297,35 +23322,72 @@ fn sourceLinear(self: *CudaCompute, request: @FieldType(ops.Bf16SourceOperation,
     const workspace = temporary.span(layout.workspace);
     const bias_workspace = if (bias_epilogue) try sourceBiasWorkspaceView(self.embedding_gemma2_policy.source_bias_workspace, workspace) else workspace;
     const packed_input = temporary.span(layout.input);
-    try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, request.reference_input_layout == .column_major, false);
     const weight_buffer = if (weight.dtype == .bf16) weight.buffer else value: {
         const packed_span = temporary.span(layout.weight);
         try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, weight.buffer, request.columns, request.width, false, false, false);
         break :value packed_span;
     };
     const packed_output = temporary.span(layout.output);
-    const bias_buffer = if (bias) |tensor| value: {
-        if (!bias_epilogue) {
-            try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true);
-            break :value tensor.buffer;
+    if (grouped) {
+        const addresses = temporary.span(layout.pointer_arrays);
+        try self.kernels.launchPackBatchedBf16Matrices(&self.ctx, packed_input, input.buffer, weight_buffer, packed_output, addresses, segments, rows.physical, request.width, request.columns, input.dtype == .bf16);
+        const plane = segments.len * @sizeOf(driver_mod.CUdeviceptr);
+        var scope = try blas.beginBf16LinearWorkspace(self.ctx.stream, source_linear_arithmetic, @ptrFromInt(workspace.ptr), workspace.len, self.ctx.info.compute_major);
+        defer scope.deinit();
+        try scope.grouped(@ptrFromInt(addresses.ptr), @ptrFromInt(addresses.ptr + plane), @ptrFromInt(addresses.ptr + 2 * plane), segments, request.width, request.columns);
+        self.stats.source_grouped_bf16_calls += 1;
+        self.stats.launch_linear += 1;
+        self.stats.source_bf16_linear_calls += 1;
+    } else {
+        const column_major = request.reference_input_layout == .column_major;
+        const input_stride = request.width * input.dtype.byteSize();
+        const packed_stride = request.width * @sizeOf(u16);
+        if (column_major and segments.len > 1) {
+            var offset: usize = 0;
+            for (segments) |span| {
+                const source = try input.buffer.borrowRange(offset * input_stride, span * input_stride);
+                const packed_clip = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
+                try self.kernels.launchSourcePackBf16(&self.ctx, packed_clip, source, span, request.width, input.dtype == .bf16, true, false);
+                offset += span;
+            }
+        } else try self.kernels.launchSourcePackBf16(&self.ctx, packed_input, input.buffer, rows.physical, request.width, input.dtype == .bf16, column_major, false);
+        const bias_buffer = if (bias) |tensor| value: {
+            if (!bias_epilogue) {
+                try self.kernels.launchSourcePackBf16(&self.ctx, packed_output, tensor.buffer, rows.physical, request.columns, tensor.dtype == .bf16, false, true);
+                break :value tensor.buffer;
+            }
+            if (tensor.dtype == .bf16) break :value tensor.buffer;
+            const packed_span = temporary.span(layout.bias);
+            try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, tensor.buffer, 1, request.columns, false, false, false);
+            break :value packed_span;
+        } else buffer_mod.DeviceBuffer{};
+        // Each clip keeps its original M. Operand conversions, vendor workspace
+        // and publication stay shared across the partition.
+        var gemm_workspace = if (!bias_epilogue)
+            try blas.beginBf16LinearWorkspace(self.ctx.stream, source_linear_arithmetic, @ptrFromInt(workspace.ptr), workspace.len, self.ctx.info.compute_major)
+        else
+            null;
+        defer if (gemm_workspace) |*scope| scope.deinit();
+        const output_stride = request.columns * @sizeOf(u16);
+        var offset: usize = 0;
+        for (segments) |span| {
+            const x = try packed_input.borrowRange(offset * packed_stride, span * packed_stride);
+            const y = try packed_output.borrowRange(offset * output_stride, span * output_stride);
+            if (bias_epilogue) {
+                // Preserve the BF16 bias epilogue rather than rounding a GEMM
+                // result before adding its bias.
+                try self.cublaslt.?.matmulBf16WeightBiasBf16Out(&self.ctx, y, x, weight_buffer, bias_buffer, bias_workspace, span, request.width, request.columns);
+                self.stats.source_bf16_bias_epilogues += 1;
+                self.stats.bf16_cublaslt_linear_calls += 1;
+            } else try gemm_workspace.?.linear(@ptrFromInt(y.ptr), @ptrFromInt(x.ptr), @ptrFromInt(weight_buffer.ptr), span, request.width, request.columns, .{
+                .input_layout = if (column_major) .column_major else .row_major,
+                .addend = if (bias != null) .output else .zero,
+            });
+            self.stats.launch_linear += 1;
+            self.stats.source_bf16_linear_calls += 1;
+            offset += span;
         }
-        if (tensor.dtype == .bf16) break :value tensor.buffer;
-        const packed_span = temporary.span(layout.bias);
-        try self.kernels.launchSourcePackBf16(&self.ctx, packed_span, tensor.buffer, 1, request.columns, false, false, false);
-        break :value packed_span;
-    } else buffer_mod.DeviceBuffer{};
-    if (bias_epilogue) {
-        // ATen's eligible addmm path uses a real BF16 bias epilogue, not a
-        // seeded-C classic reduction or post-rounded BF16 bias addition.
-        try self.cublaslt.?.matmulBf16WeightBiasBf16Out(&self.ctx, packed_output, packed_input, weight_buffer, bias_buffer, bias_workspace, rows.physical, request.width, request.columns);
-        self.stats.source_bf16_bias_epilogues += 1;
-        self.stats.bf16_cublaslt_linear_calls += 1;
-    } else try blas.linearBf16(self.ctx.stream, @ptrFromInt(packed_output.ptr), @ptrFromInt(packed_input.ptr), @ptrFromInt(weight_buffer.ptr), rows.physical, request.width, request.columns, source_linear_arithmetic, @ptrFromInt(workspace.ptr), workspace.len, self.ctx.info.compute_major, .{
-        .input_layout = if (request.reference_input_layout == .column_major) .column_major else .row_major,
-        .addend = if (bias != null) .output else .zero,
-    });
-    self.stats.launch_linear += 1;
-    self.stats.source_bf16_linear_calls += 1;
+    }
     try self.kernels.launchSourceWidenBf16(&self.ctx, if (destination) |target| target.buffer else output.?.buffer, packed_output, output_count);
     return request.output orelse output.?.intoTensor();
 }

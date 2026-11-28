@@ -174,6 +174,8 @@ pub const Bf16SourceOperation = union(enum) {
         /// Full source-operator M. Null retains rows exactly. Every physical
         /// input row must already exist; all physical output rows remain owned.
         source_rows: ?usize = null,
+        /// Preserve each logical matrix's GEMM geometry in a shared bank.
+        segments: []const usize = &.{},
         width: usize,
         columns: usize,
         /// Largest packed projection geometry expected in a shared scratch

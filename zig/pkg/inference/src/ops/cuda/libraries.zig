@@ -113,6 +113,7 @@ const CublasTable = struct {
     setMathMode: *const fn (CublasHandle, c_int) callconv(.c) CublasStatus,
     setWorkspace: ?SetWorkspaceFn = null,
     sgemmBatched: ?SgemmBatchedFn = null,
+    gemmGroupedBatchedEx: ?*const fn (CublasHandle, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const c_int, [*]const f32, *const anyopaque, c_int, [*]const c_int, *const anyopaque, c_int, [*]const c_int, [*]const f32, *anyopaque, c_int, [*]const c_int, c_int, [*]const c_int, c_int) callconv(.c) CublasStatus = null,
     gemmBatchedEx: ?GemmBatchedExFn = null,
     gemmEx: ?GemmExFn = null,
     sgemm: *const fn (CublasHandle, c_int, c_int, c_int, c_int, c_int, *const f32, *const anyopaque, c_int, *const anyopaque, c_int, *const f32, *anyopaque, c_int) callconv(.c) CublasStatus,
@@ -205,6 +206,7 @@ const CublasLibrary = struct {
                 .setMathMode = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).setMathMode), "cublasSetMathMode"),
                 .setWorkspace = lib.lookup(SetWorkspaceFn, "cublasSetWorkspace_v2"),
                 .sgemmBatched = lib.lookup(SgemmBatchedFn, "cublasSgemmBatched"),
+                .gemmGroupedBatchedEx = lib.lookup(@typeInfo(@FieldType(CublasTable, "gemmGroupedBatchedEx")).optional.child, "cublasGemmGroupedBatchedEx"),
                 .gemmBatchedEx = lib.lookup(GemmBatchedExFn, "cublasGemmBatchedEx"),
                 .gemmEx = lib.lookup(GemmExFn, "cublasGemmEx"),
                 .sgemm = try lookup(&lib, @TypeOf(@as(CublasTable, undefined).sgemm), "cublasSgemm_v2"),
@@ -233,6 +235,7 @@ pub const Bf16GemmProgram = struct {
         output: Span,
         bias: Span,
         workspace: Span,
+        pointer_arrays: Span = .{},
         bytes: usize,
         fn append(cursor: *usize, bytes: usize) !Span {
             if (bytes == 0) return .{};
@@ -241,6 +244,12 @@ pub const Bf16GemmProgram = struct {
             cursor.* = try std.math.add(usize, offset, bytes);
             return .{ .offset = offset, .bytes = bytes };
         }
+        pub fn withPointerBank(self: @This(), bytes: usize) !@This() {
+            var result = self;
+            result.pointer_arrays = try append(&result.bytes, bytes);
+            return result;
+        }
+
         pub fn resolveSourceRows(rows: @import("../kernel_geometry.zig").SourceGemmRows, input: usize, output: usize, pack_weight: bool, pack_bias: bool, workspace_bytes: usize) !@This() {
             try rows.validate();
             if (input == 0 or output == 0) return error.InvalidShape;
@@ -639,38 +648,101 @@ pub const Cublas = struct {
         self.calls +|= 1;
     }
 
+    pub fn hasGroupedBf16(self: *const Cublas) bool {
+        return self.library.fns.gemmGroupedBatchedEx != null;
+    }
+
     pub fn requireBf16(self: *const Cublas) !void {
         if (self.library.fns.setWorkspace == null or self.library.fns.gemmEx == null) return error.CublasBf16Unavailable;
     }
 
-    /// Row-major output = input * weight^T, BF16 inputs and output. The
-    /// external workspace remains caller-owned until actual stream retirement.
-    pub fn linearBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, rows: usize, width: usize, columns: usize, arithmetic: MatmulArithmetic, workspace: ?*anyopaque, workspace_bytes: usize, compute_major: i32, program: Bf16GemmProgram) !void {
-        const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
-        const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
-        const n = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
-        if (m <= 0 or k <= 0 or n <= 0) return error.InvalidCublasShape;
+    const Bf16LinearShape = struct {
+        m: c_int,
+        k: c_int,
+        n: c_int,
+
+        fn init(rows: usize, width: usize, columns: usize) !Bf16LinearShape {
+            const m = std.math.cast(c_int, rows) orelse return error.InvalidCublasShape;
+            const k = std.math.cast(c_int, width) orelse return error.InvalidCublasShape;
+            const n = std.math.cast(c_int, columns) orelse return error.InvalidCublasShape;
+            if (m == 0 or k == 0 or n == 0) return error.InvalidCublasShape;
+            return .{ .m = m, .k = k, .n = n };
+        }
+    };
+
+    pub const Bf16LinearWorkspace = struct {
+        blas: *Cublas,
+        strict: bool,
+        restore_workspace: bool = false,
+
+        pub fn deinit(self: *Bf16LinearWorkspace) void {
+            const blas = self.blas;
+            if (self.restore_workspace and blas.library.fns.setWorkspace.?(blas.handle, null, 0) != CUBLAS_STATUS_SUCCESS)
+                @import("antfly_platform").inference_process_supervisor.restartWorker();
+            if (self.strict and blas.library.fns.setMathMode(blas.handle, 0) != CUBLAS_STATUS_SUCCESS)
+                @import("antfly_platform").inference_process_supervisor.restartWorker();
+            self.* = undefined;
+        }
+
+        pub fn linear(self: *const Bf16LinearWorkspace, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, rows: usize, width: usize, columns: usize, program: Bf16GemmProgram) !void {
+            try self.submit(output, input, weight, try Bf16LinearShape.init(rows, width, columns), program);
+        }
+
+        pub fn grouped(self: *const Bf16LinearWorkspace, weights: *const anyopaque, inputs: *const anyopaque, outputs: *anyopaque, rows: []const usize, width: usize, columns: usize) !void {
+            const blas = self.blas;
+            const run = blas.library.fns.gemmGroupedBatchedEx orelse return error.CublasBf16Unavailable;
+            const capacity = 8;
+            if (rows.len == 0 or rows.len > capacity) return error.InvalidCublasShape;
+            const shape = try Bf16LinearShape.init(rows[0], width, columns);
+            const m: [capacity]c_int = @splat(shape.n);
+            var n: [capacity]c_int = @splat(0);
+            for (rows, n[0..rows.len]) |span, *value| {
+                if (span == 0) return error.InvalidCublasShape;
+                value.* = std.math.cast(c_int, span) orelse return error.InvalidCublasShape;
+            }
+            const k: [capacity]c_int = @splat(shape.k);
+            const transpose_a: [capacity]c_int = @splat(CUBLAS_OP_T);
+            const transpose_b: [capacity]c_int = @splat(CUBLAS_OP_N);
+            const group_sizes: [capacity]c_int = @splat(1);
+            const alpha: [capacity]f32 = @splat(1);
+            const beta: [capacity]f32 = @splat(0);
+            try check(run(blas.handle, &transpose_a, &transpose_b, &m, &n, &k, &alpha, weights, CUDA_R_16BF, &k, inputs, CUDA_R_16BF, &k, &beta, outputs, CUDA_R_16BF, &m, @intCast(rows.len), &group_sizes, CUBLAS_COMPUTE_32F));
+            blas.calls +|= 1;
+        }
+
+        fn submit(self: *const Bf16LinearWorkspace, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, shape: Bf16LinearShape, program: Bf16GemmProgram) !void {
+            const blas = self.blas;
+            const alpha: f32 = 1;
+            const beta: f32 = if (program.addend == .output) 1 else 0;
+            const column_major = program.input_layout == .column_major;
+            try check(blas.library.fns.gemmEx.?(blas.handle, CUBLAS_OP_T, if (column_major) CUBLAS_OP_T else CUBLAS_OP_N, shape.n, shape.m, shape.k, &alpha, weight, CUDA_R_16BF, shape.k, input, CUDA_R_16BF, if (column_major) shape.m else shape.k, &beta, output, CUDA_R_16BF, shape.n, CUBLAS_COMPUTE_32F, 99));
+            blas.calls +|= 1;
+        }
+    };
+
+    /// The caller holds the handle exclusively and retains the workspace
+    /// backing through stream or graph retirement.
+    pub fn beginBf16LinearWorkspace(self: *Cublas, stream: ?*anyopaque, arithmetic: MatmulArithmetic, workspace: ?*anyopaque, workspace_bytes: usize, compute_major: i32) !Bf16LinearWorkspace {
         if (arithmetic == .full_f32) return error.InvalidCublasArithmetic;
         const required = try arithmetic.workspaceBytes(compute_major);
         if (workspace == null or @intFromPtr(workspace.?) % 256 != 0 or workspace_bytes < required) return error.InvalidCublasWorkspace;
         try self.requireBf16();
-        try self.bindStream(stream); // setStream resets workspace, so bind FIRST.
-        // Register restoration before attempting a possibly partial SDK update.
-        // The ordinary reduced profile keeps its existing math-mode call path.
-        const strict = arithmetic == .bf16_f32_accumulate;
-        defer if (strict and self.library.fns.setMathMode(self.handle, 0) != CUBLAS_STATUS_SUCCESS) @import("antfly_platform").inference_process_supervisor.restartWorker();
-        if (strict) try check(self.library.fns.setMathMode(self.handle, 16)); // CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION
-        const set_workspace = self.library.fns.setWorkspace.?;
-        // Register cleanup BEFORE attempted SDK publication: even a rejected
-        // binding may have changed handle state before returning its error.
-        // Clear only handle metadata; queued/captured work retains the actual
-        // caller-owned device address until its ordinary stream/graph fence.
-        defer if (set_workspace(self.handle, null, 0) != CUBLAS_STATUS_SUCCESS) @import("antfly_platform").inference_process_supervisor.restartWorker();
-        try check(set_workspace(self.handle, workspace, required));
-        const alpha: f32 = 1;
-        const beta: f32 = if (program.addend == .output) 1 else 0;
-        try check(self.library.fns.gemmEx.?(self.handle, CUBLAS_OP_T, if (program.input_layout == .column_major) CUBLAS_OP_T else CUBLAS_OP_N, n, m, k, &alpha, weight, CUDA_R_16BF, k, input, CUDA_R_16BF, if (program.input_layout == .column_major) m else k, &beta, output, CUDA_R_16BF, n, CUBLAS_COMPUTE_32F, 99));
-        self.calls +|= 1;
+        try self.bindStream(stream);
+        var scope = Bf16LinearWorkspace{ .blas = self, .strict = arithmetic == .bf16_f32_accumulate };
+        errdefer scope.deinit();
+        if (scope.strict) try check(self.library.fns.setMathMode(self.handle, 16)); // CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION
+        // A failed SDK call may already have changed the handle.
+        scope.restore_workspace = true;
+        try check(self.library.fns.setWorkspace.?(self.handle, workspace, required));
+        return scope;
+    }
+
+    /// Row-major output = input * weight^T, BF16 inputs and output.
+    pub fn linearBf16(self: *Cublas, stream: ?*anyopaque, output: *anyopaque, input: *const anyopaque, weight: *const anyopaque, rows: usize, width: usize, columns: usize, arithmetic: MatmulArithmetic, workspace: ?*anyopaque, workspace_bytes: usize, compute_major: i32, program: Bf16GemmProgram) !void {
+        const shape = try Bf16LinearShape.init(rows, width, columns);
+        var scope = try self.beginBf16LinearWorkspace(stream, arithmetic, workspace, workspace_bytes, compute_major);
+        defer scope.deinit();
+        try scope.submit(output, input, weight, shape, program);
     }
 
     fn bindStream(self: *Cublas, stream: ?*anyopaque) !void {
@@ -947,6 +1019,20 @@ test "classic BF16 arithmetic requires explicit funded workspace and clears its 
     try std.testing.expectEqual(calls, Probe.calls);
     try std.testing.expectEqual(@as(usize, 6), Probe.math_calls);
     try std.testing.expectEqual(@as(c_int, 0), Probe.math_mode);
+    try std.testing.expect(Probe.bound == null and !Probe.bad);
+
+    Probe.fail_math = false;
+    Probe.strict_expected = false;
+    const binding_updates = Probe.sets;
+    {
+        var scope = try blas.beginBf16LinearWorkspace(null, .bf16_reduced, workspace, 32 * 1024 * 1024, 12);
+        defer scope.deinit();
+        try scope.linear(output, input, weight, 15, 2048, 512, .{});
+        try scope.linear(output, input, weight, 15, 2048, 512, .{});
+        try std.testing.expectEqual(binding_updates + 1, Probe.sets);
+        try std.testing.expectEqual(calls + 2, Probe.calls);
+    }
+    try std.testing.expectEqual(binding_updates + 2, Probe.sets);
     try std.testing.expect(Probe.bound == null and !Probe.bad);
 }
 

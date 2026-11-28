@@ -601,3 +601,21 @@ extern "C" __global__ void termite_bf16_to_f16_in_place(unsigned short* data, un
     unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) data[i] = __half_as_ushort(__float2half_rn(__uint_as_float((unsigned int)data[i] << 16)));
 }
+// native-program:entry termite_pack_batched_bf16_matrices
+#include "../kernels/source_scalar_programs.cuh"
+struct AntflyBatchMatrixRows {
+    unsigned offsets[8];
+};
+extern "C" __global__ void termite_pack_batched_bf16_matrices(
+    __nv_bfloat16* input_packed, const void* input, unsigned rows, unsigned width,
+    unsigned input_bf16, unsigned long long* addresses, const __nv_bfloat16* weight,
+    __nv_bfloat16* output, unsigned columns, unsigned count, AntflyBatchMatrixRows matrices) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        const size_t first = matrices.offsets[i];
+        addresses[i] = reinterpret_cast<unsigned long long>(weight);
+        addresses[count + i] = reinterpret_cast<unsigned long long>(input_packed + first * width);
+        addresses[2 * count + i] = reinterpret_cast<unsigned long long>(output + first * columns);
+    }
+    antfly_source_pack_bf16(input_packed, input, rows, width, input_bf16, 0);
+}

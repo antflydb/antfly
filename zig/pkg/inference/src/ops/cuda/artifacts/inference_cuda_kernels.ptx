@@ -414441,3 +414441,136 @@ $L__BB515_11:
 	ret;
 
 }
+	// .globl	termite_pack_batched_bf16_matrices
+.visible .entry termite_pack_batched_bf16_matrices(
+	.param .u64 termite_pack_batched_bf16_matrices_param_0,
+	.param .u64 termite_pack_batched_bf16_matrices_param_1,
+	.param .u32 termite_pack_batched_bf16_matrices_param_2,
+	.param .u32 termite_pack_batched_bf16_matrices_param_3,
+	.param .u32 termite_pack_batched_bf16_matrices_param_4,
+	.param .u64 termite_pack_batched_bf16_matrices_param_5,
+	.param .u64 termite_pack_batched_bf16_matrices_param_6,
+	.param .u64 termite_pack_batched_bf16_matrices_param_7,
+	.param .u32 termite_pack_batched_bf16_matrices_param_8,
+	.param .u32 termite_pack_batched_bf16_matrices_param_9,
+	.param .align 4 .b8 termite_pack_batched_bf16_matrices_param_10[32]
+)
+{
+	.local .align 4 .b8 	__local_depot517[32];
+	.reg .b64 	%SP;
+	.reg .b64 	%SPL;
+	.reg .pred 	%p<10>;
+	.reg .b16 	%rs<11>;
+	.reg .b32 	%r<27>;
+	.reg .b64 	%rd<33>;
+
+
+	mov.u64 	%SPL, __local_depot517;
+	ld.param.u64 	%rd4, [termite_pack_batched_bf16_matrices_param_0];
+	ld.param.u64 	%rd8, [termite_pack_batched_bf16_matrices_param_1];
+	ld.param.u32 	%r2, [termite_pack_batched_bf16_matrices_param_2];
+	ld.param.u32 	%r3, [termite_pack_batched_bf16_matrices_param_3];
+	ld.param.u32 	%r4, [termite_pack_batched_bf16_matrices_param_4];
+	ld.param.u64 	%rd5, [termite_pack_batched_bf16_matrices_param_5];
+	ld.param.u64 	%rd6, [termite_pack_batched_bf16_matrices_param_6];
+	ld.param.u64 	%rd7, [termite_pack_batched_bf16_matrices_param_7];
+	ld.param.u32 	%r5, [termite_pack_batched_bf16_matrices_param_8];
+	ld.param.u32 	%r6, [termite_pack_batched_bf16_matrices_param_9];
+	cvta.to.global.u64 	%rd1, %rd8;
+	add.u64 	%rd2, %SPL, 0;
+	ld.param.u32 	%r7, [termite_pack_batched_bf16_matrices_param_10+28];
+	ld.param.u32 	%r8, [termite_pack_batched_bf16_matrices_param_10+24];
+	ld.param.u32 	%r9, [termite_pack_batched_bf16_matrices_param_10+20];
+	ld.param.u32 	%r10, [termite_pack_batched_bf16_matrices_param_10+16];
+	ld.param.u32 	%r11, [termite_pack_batched_bf16_matrices_param_10+12];
+	ld.param.u32 	%r12, [termite_pack_batched_bf16_matrices_param_10+8];
+	ld.param.u32 	%r13, [termite_pack_batched_bf16_matrices_param_10+4];
+	ld.param.u32 	%r14, [termite_pack_batched_bf16_matrices_param_10];
+	st.local.u32 	[%rd2], %r14;
+	st.local.u32 	[%rd2+4], %r13;
+	st.local.u32 	[%rd2+8], %r12;
+	st.local.u32 	[%rd2+12], %r11;
+	st.local.u32 	[%rd2+16], %r10;
+	st.local.u32 	[%rd2+20], %r9;
+	st.local.u32 	[%rd2+24], %r8;
+	st.local.u32 	[%rd2+28], %r7;
+	mov.u32 	%r15, %ntid.x;
+	mov.u32 	%r16, %ctaid.x;
+	mov.u32 	%r17, %tid.x;
+	mad.lo.s32 	%r18, %r16, %r15, %r17;
+	setp.lt.u32 	%p1, %r18, %r6;
+	cvt.u64.u32 	%rd3, %r18;
+	@%p1 bra 	$L__BB517_1;
+	bra.uni 	$L__BB517_2;
+
+$L__BB517_1:
+	cvta.to.global.u64 	%rd10, %rd5;
+	cvt.u32.u64 	%r19, %rd3;
+	shl.b64 	%rd11, %rd3, 2;
+	add.s64 	%rd12, %rd2, %rd11;
+	ld.local.u32 	%r20, [%rd12];
+	shl.b64 	%rd13, %rd3, 3;
+	add.s64 	%rd14, %rd10, %rd13;
+	st.global.u64 	[%rd14], %rd6;
+	mul.wide.u32 	%rd15, %r20, %r3;
+	shl.b64 	%rd16, %rd15, 1;
+	add.s64 	%rd17, %rd4, %rd16;
+	add.s32 	%r21, %r19, %r6;
+	mul.wide.u32 	%rd18, %r21, 8;
+	add.s64 	%rd19, %rd10, %rd18;
+	st.global.u64 	[%rd19], %rd17;
+	mul.wide.u32 	%rd20, %r20, %r5;
+	shl.b64 	%rd21, %rd20, 1;
+	add.s64 	%rd22, %rd7, %rd21;
+	add.s32 	%r22, %r21, %r6;
+	mul.wide.u32 	%rd23, %r22, 8;
+	add.s64 	%rd24, %rd10, %rd23;
+	st.global.u64 	[%rd24], %rd22;
+
+$L__BB517_2:
+	mul.wide.u32 	%rd25, %r3, %r2;
+	setp.le.u64 	%p2, %rd25, %rd3;
+	@%p2 bra 	$L__BB517_9;
+
+	setp.eq.s32 	%p3, %r4, 0;
+	@%p3 bra 	$L__BB517_5;
+
+	shl.b64 	%rd26, %rd3, 1;
+	add.s64 	%rd27, %rd1, %rd26;
+	ld.global.u16 	%rs10, [%rd27];
+	bra.uni 	$L__BB517_8;
+
+$L__BB517_5:
+	shl.b64 	%rd28, %rd3, 2;
+	add.s64 	%rd29, %rd1, %rd28;
+	ld.global.u32 	%r23, [%rd29];
+	and.b32  	%r24, %r23, 2147483647;
+	setp.gt.u32 	%p4, %r24, 2139095040;
+	shl.b32 	%r25, %r23, 16;
+	shr.u32 	%r26, %r23, 16;
+	cvt.u16.u32 	%rs7, %r26;
+	selp.b32 	%r1, 0, %r25, %p4;
+	selp.b16 	%rs10, 32767, %rs7, %p4;
+	setp.gt.u32 	%p5, %r1, -2147483648;
+	@%p5 bra 	$L__BB517_7;
+
+	setp.ne.s32 	%p6, %r1, -2147483648;
+	and.b16  	%rs8, %rs10, 1;
+	setp.eq.b16 	%p7, %rs8, 1;
+	not.pred 	%p8, %p7;
+	or.pred  	%p9, %p6, %p8;
+	@%p9 bra 	$L__BB517_8;
+
+$L__BB517_7:
+	add.s16 	%rs10, %rs10, 1;
+
+$L__BB517_8:
+	cvta.to.global.u64 	%rd30, %rd4;
+	shl.b64 	%rd31, %rd3, 1;
+	add.s64 	%rd32, %rd30, %rd31;
+	st.global.u16 	[%rd32], %rs10;
+
+$L__BB517_9:
+	ret;
+
+}

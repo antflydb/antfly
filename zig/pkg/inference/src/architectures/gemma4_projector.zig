@@ -1684,6 +1684,7 @@ fn audioSourceLinear(
     cfg: AudioConfig,
     input: CT,
     prefix: []const u8,
+    segments: []const usize,
     rows: usize,
     width: usize,
     columns: usize,
@@ -1714,6 +1715,7 @@ fn audioSourceLinear(
             .input = clipped,
             .weight = weight,
             .bias = bias,
+            .segments = segments,
             .rows = rows,
             .width = width,
             .columns = columns,
@@ -2397,7 +2399,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
     if (cohort and cb.kind() == .metal and !cb.decoderRuntimeHasActiveFrame()) frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
     const projected = project: {
         const normed = normalize: {
-            const output = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.pre_encode.out", subsampled.seq_len, cfg.audio_hidden, cfg.output_hidden, .row_major, false, true);
+            const output = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.pre_encode.out", subsampled.segments, subsampled.seq_len, cfg.audio_hidden, cfg.output_hidden, .row_major, false, true);
             cb.free(hidden);
             hidden_live = false;
             defer cb.free(output);
@@ -2410,6 +2412,7 @@ fn encodeAudioFeatureCohortResidentWithinStorage(cb: *const ComputeBackend, allo
             (try cb.tryBf16SourceOperation(&.{ .linear = .{
                 .input = normed,
                 .weight = projection_w,
+                .segments = subsampled.segments,
                 .rows = subsampled.seq_len,
                 .width = cfg.output_hidden,
                 .columns = cfg.text_hidden,
@@ -3597,7 +3600,18 @@ fn audioSubsampleBatch(cb: *const ComputeBackend, a: std.mem.Allocator, store: *
         break :legacy try cb.primReshape(nhwc, &.{ @intCast(batch * height), @intCast(width * channels) });
     };
     defer cb.free(flat);
-    const projected = try audioSourceLinear(cb, a, store, cfg, flat, "a.input_projection", batch * height, width * channels, cfg.audio_hidden, .row_major, false, false);
+    var spans: [2 * audio_schedule.GroupedRows.max_clips]usize = undefined;
+    var span_count: usize = 0;
+    for (features) |feature| {
+        const rows = audio_schedule.subsampledRows(feature.frames);
+        spans[span_count] = rows;
+        span_count += 1;
+        if (rows < height) {
+            spans[span_count] = height - rows;
+            span_count += 1;
+        }
+    }
+    const projected = try audioSourceLinear(cb, a, store, cfg, flat, "a.input_projection", spans[0..span_count], batch * height, width * channels, cfg.audio_hidden, .row_major, false, false);
     cb.free(hidden);
     live = false;
     return projected;
@@ -3684,7 +3698,7 @@ fn audioSubsample(
     cb.free(hidden);
     hidden = flattened;
 
-    const projected = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.input_projection", height, width * channels, cfg.audio_hidden, .row_major, false, false);
+    const projected = try audioSourceLinear(cb, allocator, store, cfg, hidden, "a.input_projection", &.{}, height, width * channels, cfg.audio_hidden, .row_major, false, false);
     cb.free(hidden);
     hidden_live = false;
 
@@ -5098,12 +5112,12 @@ const GroupedAudioDeclaration = struct {
         } }));
     }
 
-    fn projectionScratch(self: *GroupedAudioDeclaration, logical: []const u8, geometry: AudioProjectionGeometry) !usize {
+    fn projectionScratch(self: *GroupedAudioDeclaration, logical: []const u8, geometry: AudioProjectionGeometry, column_major: bool) !usize {
         var name_buffer: [128]u8 = undefined;
         const logical_weight = try fmt(&name_buffer, "{s}.weight", .{logical});
         var resolved: [256]u8 = undefined;
         const name = try hf_weights.resolve(&resolved, logical_weight);
-        return self.scratch(.{ .linear = .{ .name = name, .rows = self.rows, .width = geometry.width, .columns = geometry.columns, .source_bf16 = self.recipe.source_bf16 } });
+        return self.scratch(.{ .linear = .{ .name = name, .rows = self.rows, .width = geometry.width, .columns = geometry.columns, .source_bf16 = self.recipe.source_bf16, .column_major = column_major } });
     }
 
     pub fn linear(self: *GroupedAudioDeclaration, kind: grouped_audio_block.Projection, second: bool, input: Value) !Value {
@@ -5114,7 +5128,7 @@ const GroupedAudioDeclaration = struct {
             .unsupported => return error.UnsupportedGroupedAudioWorkspace,
         };
         const geometry = groupedProjectionGeometry(self.recipe.hidden, self.recipe.intermediate, kind);
-        const bytes = try self.projectionScratch(logical, geometry);
+        const bytes = try self.projectionScratch(logical, geometry, kind == .convolution_out);
         const projected = project: {
             const clipped = if (spec.clipsInput()) try self.allocate(input.width, 0) else null;
             defer if (clipped) |value| self.release(value);
@@ -5223,7 +5237,7 @@ const F32AudioDeclaration = struct {
         const geometry = groupedProjectionGeometry(recipe.hidden, recipe.intermediate, kind);
         var logical: [128]u8 = undefined;
         const prefix = try groupedProjectionName(&logical, self.plan.layer, kind, second);
-        const scratch_bytes = try self.plan.projectionScratch(prefix, geometry);
+        const scratch_bytes = try self.plan.projectionScratch(prefix, geometry, false);
         const clipped_input = if (spec.clipsInput()) try self.make(input.width) else null;
         defer if (clipped_input) |value| self.release(value);
         const projected = try self.plan.allocate(geometry.columns, scratch_bytes);
@@ -5385,7 +5399,7 @@ const GroupedAudioBlock = struct {
         var buffer: [128]u8 = undefined;
         const name = try groupedProjectionName(&buffer, self.layer, kind, second);
         const geometry = groupedProjectionGeometry(self.cfg.audio_hidden, self.cfg.intermediate_size, kind);
-        return audioSourceLinear(self.cb, self.allocator, self.store, self.cfg, input, name, self.inputs.valid_mask.len, geometry.width, geometry.columns, if (kind == .convolution_out) .column_major else .row_major, kind == .ffn_up, false);
+        return audioSourceLinear(self.cb, self.allocator, self.store, self.cfg, input, name, self.inputs.segments, self.inputs.valid_mask.len, geometry.width, geometry.columns, if (kind == .convolution_out) .column_major else .row_major, kind == .ffn_up, false);
     }
 
     pub fn unary(self: *const GroupedAudioBlock, kind: grouped_audio_block.Unary, input: CT) !CT {
@@ -5554,7 +5568,7 @@ const AudioLayer = struct {
         const normed = preparation.normed;
         defer cb.free(normed);
         return if (cfg.source_scalar_storage == .bf16)
-            try audioSourceLinear(cb, allocator, store, cfg, normed, up_name, rows, cfg.audio_hidden, cfg.intermediate_size, .row_major, true, false)
+            try audioSourceLinear(cb, allocator, store, cfg, normed, up_name, self.inputs.segments, rows, cfg.audio_hidden, cfg.intermediate_size, .row_major, true, false)
         else if (preparation.spec) |spec| fused: {
             const name = try std.fmt.allocPrint(allocator, "{s}.weight", .{up_name});
             defer allocator.free(name);
@@ -5562,7 +5576,7 @@ const AudioLayer = struct {
         } else if (store.gguf == null)
             try linearNoBiasMaybeClippedInternal(cb, allocator, store, normed, up_name, rows, cfg.audio_hidden, cfg.intermediate_size, true)
         else blk: {
-            const up = try audioSourceLinear(cb, allocator, store, cfg, normed, up_name, rows, cfg.audio_hidden, cfg.intermediate_size, .row_major, false, false);
+            const up = try audioSourceLinear(cb, allocator, store, cfg, normed, up_name, self.inputs.segments, rows, cfg.audio_hidden, cfg.intermediate_size, .row_major, false, false);
             defer cb.free(up);
             break :blk try cb.silu(up);
         };
@@ -5810,7 +5824,7 @@ fn audioRelativeKey(cb: *const ComputeBackend, a: std.mem.Allocator, store: *Pro
         if (try cb.modelConstant(key, null)) |hit| return hit;
     } else if (require_cache) return null;
     var name: [128]u8 = undefined;
-    const source = try audioSourceLinear(cb, a, store, cfg, relative, try fmt(&name, "a.blk.{d}.attn_k_rel", .{layer}), cfg.attention_context_left, cfg.audio_hidden, cfg.audio_hidden, .row_major, false, false);
+    const source = try audioSourceLinear(cb, a, store, cfg, relative, try fmt(&name, "a.blk.{d}.attn_k_rel", .{layer}), &.{}, cfg.attention_context_left, cfg.audio_hidden, cfg.audio_hidden, .row_major, false, false);
     if (!require_cache) return try publishAudioConstant(cb, key, source, cache);
     defer cb.free(source);
     return try cb.modelConstant(key, source);

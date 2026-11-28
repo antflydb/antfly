@@ -6696,6 +6696,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         source_bf16: bool = false,
         owners: usize = 0,
         graphs: usize = 0,
+        grouped_bf16_calls: usize = 0,
         executions: u64 = 0,
         replays: u64 = 0,
         declared_owners: usize = 0,
@@ -6744,6 +6745,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
             const compute: *const cuda.CudaCompute = @ptrCast(@alignCast(cb.ptr));
             var result = @This(){
                 .source_bf16 = (try cb.sourceScalarStorage(.audio)) == .bf16,
+                .grouped_bf16_calls = compute.stats.source_grouped_bf16_calls,
                 .executions = compute.audio_arena_executes,
                 .replays = compute.audio_graph_replays,
             };
@@ -6800,6 +6802,9 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         try std.testing.expect(!probe.violation.load(.acquire) and scheduler.head == null);
     }
     const audio_after = try AudioWitness.read(session, control);
+    if (audio_after.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM")) {
+        try std.testing.expect(audio_after.grouped_bf16_calls > audio_before.grouped_bf16_calls);
+    }
     if (audio_optin) {
         stage = "verify captured audio ownership and replay";
         std.debug.print("embeddinggemma2 CUDA grouped audio before={any} after={any}\n", .{ audio_before, audio_after });

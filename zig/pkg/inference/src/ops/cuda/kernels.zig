@@ -2876,6 +2876,7 @@ pub const KernelModule = struct {
     // requiredness need metadata; loading and clearing consume the same fields.
     round_bf16_f32: driver_mod.CUfunction = null,
     source_pack_bf16: driver_mod.CUfunction = null,
+    pack_batched_bf16_matrices: driver_mod.CUfunction = null,
     source_clamp_bf16_values_f32: driver_mod.CUfunction = null,
     source_sinusoidal_bf16_values_f32: driver_mod.CUfunction = null,
     source_widen_bf16: driver_mod.CUfunction = null,
@@ -4835,6 +4836,42 @@ pub const KernelModule = struct {
         var source_dtype: u32 = @intFromBool(input_bf16);
         var flags: u32 = @as(u32, @intFromBool(column_major)) | (@as(u32, @intFromBool(repeat_row)) << 1);
         var params = launch_abi.addresses(.{ &dst_ptr, &input_ptr, &rows_u32, &columns_u32, &source_dtype, &flags });
+        try launch1d(function, ctx, count, &params);
+    }
+
+    pub const batched_bf16_matrix_limit = 8;
+    pub const batched_bf16_pointer_bytes = 3 * batched_bf16_matrix_limit * @sizeOf(driver_mod.CUdeviceptr);
+
+    pub fn launchPackBatchedBf16Matrices(self: *KernelModule, ctx: *context_mod.CudaContext, packed_input: buffer_mod.DeviceBuffer, input: buffer_mod.DeviceBuffer, weight: buffer_mod.DeviceBuffer, packed_output: buffer_mod.DeviceBuffer, addresses: buffer_mod.DeviceBuffer, spans: []const usize, rows: usize, width: usize, columns: usize, input_bf16: bool) driver_mod.Error!void {
+        if (spans.len == 0 or spans.len > batched_bf16_matrix_limit or width == 0 or columns == 0) return error.InvalidCudaState;
+        const count = try checkedTensorElements(rows, width);
+        _ = try toU32(count);
+        try checkSourceSpan(input, try checkedTensorElements(count, if (input_bf16) @as(usize, 2) else 4), if (input_bf16) 2 else 4);
+        try checkSourceSpan(packed_input, try checkedTensorElements(count, 2), 16);
+        try checkSourceSpan(weight, try checkedTensorElements(try checkedTensorElements(width, columns), 2), 16);
+        try checkSourceSpan(packed_output, try checkedTensorElements(try checkedTensorElements(rows, columns), 2), 16);
+        try checkSourceSpan(addresses, batched_bf16_pointer_bytes, 8);
+        if (width % 8 != 0 or columns % 8 != 0) return error.InvalidCudaState;
+        var offsets: [batched_bf16_matrix_limit]u32 = @splat(0);
+        var first: usize = 0;
+        for (spans, offsets[0..spans.len]) |span, *offset| {
+            if (span == 0 or span > rows - first) return error.InvalidCudaState;
+            offset.* = try toU32(first);
+            first += span;
+        }
+        if (first != rows) return error.InvalidCudaState;
+        const function = self.pack_batched_bf16_matrices orelse return error.CudaKernelUnavailable;
+        var packed_input_ptr = packed_input.ptr;
+        var input_ptr = input.ptr;
+        var weight_ptr = weight.ptr;
+        var packed_output_ptr = packed_output.ptr;
+        var address_ptr = addresses.ptr;
+        var rows_u32 = try toU32(rows);
+        var width_u32 = try toU32(width);
+        var columns_u32 = try toU32(columns);
+        var count_u32 = try toU32(spans.len);
+        var source_dtype: u32 = @intFromBool(input_bf16);
+        var params = launch_abi.addresses(.{ &packed_input_ptr, &input_ptr, &rows_u32, &width_u32, &source_dtype, &address_ptr, &weight_ptr, &packed_output_ptr, &columns_u32, &count_u32, &offsets });
         try launch1d(function, ctx, count, &params);
     }
 
