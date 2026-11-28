@@ -149,7 +149,9 @@ def verify_source_snapshot(source_dir: Path, commit: str) -> list[Path]:
     return [*verified, manifest_path]
 
 
-def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
+def verify_release_spec(
+    path: Path, tag: str, commit: str, repo_root: Path | None = None
+) -> dict[str, object]:
     if not path.is_file():
         raise SystemExit(f"missing release spec: {path}")
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -159,6 +161,15 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
     channel = document.get("channel")
     if not isinstance(build_controller_commit, str) or not isinstance(channel, str):
         raise SystemExit("release spec does not match the release identity")
+    platforms = None
+    if document.get("build_profile") is not None:
+        from release_profiles import controller_platform_inventory
+
+        platforms = controller_platform_inventory(
+            build_controller_commit,
+            document["build_profile"],
+            repo_root,
+        )
     build_contract_schema = document.get("build_contract_schema")
     schema_version = document.get("schema_version")
     if schema_version == 4:
@@ -169,7 +180,7 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
             build_controller_commit,
             build_contract_schema=build_contract_schema,
             build_profile=document.get("build_profile"),
-        ).document()
+        ).document(platforms=platforms)
     elif schema_version == 5:
         release_line = document.get("release_line")
         source_ref = document.get("source_ref")
@@ -189,7 +200,7 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
             source_ref_head=source_ref_head,
             build_contract_schema=build_contract_schema,
             build_profile=document.get("build_profile"),
-        ).document()
+        ).document(platforms=platforms)
     else:
         raise SystemExit("release spec uses an unsupported schema")
     if document != expected:
@@ -202,6 +213,7 @@ def collect_runtime_archives(
     schema: int,
     profile: str | None = None,
     version: str | None = None,
+    inventory: list[dict[str, str]] | None = None,
 ) -> list[Path]:
     from release_profiles import expected_runtime_names, products_for_profile
 
@@ -209,7 +221,7 @@ def collect_runtime_archives(
     if profile is not None:
         if version is None:
             raise SystemExit("explicit build profiles require a release version")
-        expected = expected_runtime_names(version, schema, profile)
+        expected = expected_runtime_names(version, schema, profile, inventory)
         expected.discard(f"antfly-embedded-source_{version}.tar.gz")
         actual = {path.name for path in archive_dir.glob("*.tar.gz")}
         if actual != expected:
@@ -326,6 +338,7 @@ def main() -> int:
         release_spec["build_contract_schema"],
         release_spec.get("build_profile"),
         version,
+        release_spec.get("platforms"),
     )
 
     for archive in archives:

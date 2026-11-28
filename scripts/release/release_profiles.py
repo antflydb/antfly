@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 from pathlib import Path
 
 from validate_source_contract import requires_embedded_zig_source, runtime_products
@@ -48,14 +49,44 @@ def profile_outputs(schema: int, profile: str) -> dict[str, str]:
     }
 
 
-def platform_inventory(profile: str) -> list[dict[str, str]]:
+def platform_inventory(
+    profile: str, policy: dict | None = None
+) -> list[dict[str, str]]:
     from release_platforms import load_policy, select_profile
 
     fields = ("id", "archive_os", "archive_arch", "archive_suffix")
     return [
         {field: platform[field] for field in fields}
-        for platform in select_profile(load_policy(), profile)["platforms"]
+        for platform in select_profile(
+            load_policy() if policy is None else policy, profile
+        )["platforms"]
     ]
+
+
+def controller_platform_inventory(
+    commit: str,
+    profile: str,
+    repo_root: Path | None = None,
+) -> list[dict[str, str]]:
+    """Authenticate the inventory against the producer's immutable policy blob."""
+    from release_platforms import validate_policy
+
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise SystemExit("invalid build controller commit")
+    repo_root = repo_root or Path(__file__).resolve().parents[2]
+    source = f"{commit}:scripts/release/platforms.json"
+    try:
+        raw = subprocess.check_output(
+            ["git", "-C", str(repo_root), "show", source],
+            text=True,
+            stderr=subprocess.PIPE,
+        )
+        policy = validate_policy(json.loads(raw), source)
+    except (subprocess.CalledProcessError, json.JSONDecodeError) as exc:
+        raise SystemExit(
+            f"cannot read build controller platform policy: {source}"
+        ) from exc
+    return platform_inventory(profile, policy)
 
 
 def expected_runtime_names(

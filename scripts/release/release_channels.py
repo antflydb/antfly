@@ -76,7 +76,9 @@ class ReleaseSpec:
     build_contract_schema: int = 1
     build_profile: str | None = None
 
-    def document(self) -> dict[str, object]:
+    def document(
+        self, *, platforms: list[dict[str, str]] | None = None
+    ) -> dict[str, object]:
         document: dict[str, object] = {
             "schema_version": 4,
             "tag": self.tag,
@@ -111,7 +113,11 @@ class ReleaseSpec:
             from release_profiles import platform_inventory
 
             document["build_profile"] = self.build_profile
-            document["platforms"] = platform_inventory(self.build_profile)
+            document["platforms"] = (
+                platform_inventory(self.build_profile)
+                if platforms is None
+                else platforms
+            )
         return document
 
 

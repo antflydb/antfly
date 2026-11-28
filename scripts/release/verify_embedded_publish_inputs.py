@@ -76,7 +76,7 @@ def verify_identity(
     line = resolve_tag(tag, allow_closed=True)
     git(root, "fetch", "--no-tags", "origin", f"refs/tags/{tag}:refs/tags/{tag}")
     commit = git(root, "rev-parse", f"{tag}^{{commit}}")
-    document = verify_release_spec(request, tag, commit)
+    document = verify_release_spec(request, tag, commit, repo_root=root)
     if (
         document.get("schema_version") != 5
         or document.get("build_contract_schema") not in {2, 3, 4, 5, 6, 7}

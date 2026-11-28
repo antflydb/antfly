@@ -42,7 +42,9 @@ ROOT = Path(__file__).resolve().parents[2]
 TAG = "v0.3.8-rc.1"
 VERSION = TAG.removeprefix("v")
 COMMIT = "a" * 40
-CONTROLLER = "b" * 40
+CONTROLLER = subprocess.check_output(
+    ["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True
+).strip()
 
 
 class ReleaseProfileTests(unittest.TestCase):
@@ -380,6 +382,64 @@ class ReleaseProfileTests(unittest.TestCase):
                 side_effect=AssertionError("must use sealed platforms"),
             ):
                 verify_payload(ledger, source, TAG, COMMIT, payload.sha256(ledger))
+
+    def test_spec_and_payload_use_the_pinned_controller_inventory(self):
+        for profile in ("full", "prerelease"):
+            with (
+                self.subTest(profile=profile),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                self.fixture(root, profile)
+                request = root / "request.json"
+                original = json.loads(request.read_text())
+                args = [
+                    "build_release_payload.py",
+                    "--tag",
+                    TAG,
+                    "--commit",
+                    COMMIT,
+                    "--archive-dir",
+                    str(root / "archives"),
+                    "--source-dir",
+                    str(root / "source"),
+                    "--release-spec",
+                    str(request),
+                    "--promotion-controller-commit",
+                    CONTROLLER,
+                    "--out-dir",
+                    str(root / "replayed"),
+                ]
+                if profile == "full":
+                    args += [
+                        "--extra-dir",
+                        str(root / "cli"),
+                        "--embedded-source-dir",
+                        str(root / "embedded-source"),
+                    ]
+                with mock.patch(
+                    "release_platforms.load_policy",
+                    side_effect=AssertionError("must read immutable controller policy"),
+                ):
+                    self.assertEqual(
+                        payload.verify_release_spec(request, TAG, COMMIT), original
+                    )
+                    with (
+                        mock.patch.object(sys, "argv", args),
+                        mock.patch.dict(os.environ, SOURCE_DATE_EPOCH="1234567890"),
+                    ):
+                        self.assertEqual(payload.main(), 0)
+                tampered = dict(original, platforms=original["platforms"][:-1])
+                request.write_text(json.dumps(tampered))
+                with self.assertRaisesRegex(SystemExit, "does not match"):
+                    payload.verify_release_spec(request, TAG, COMMIT)
+                request.write_text(
+                    json.dumps(dict(original, build_controller_commit="f" * 40))
+                )
+                with self.assertRaisesRegex(
+                    SystemExit, "cannot read build controller platform policy"
+                ):
+                    payload.verify_release_spec(request, TAG, COMMIT)
 
     def test_real_payload_handoff_omits_package_snapshot_inputs(self):
         from test_source_artifact_handoffs import PROMOTION, script, step
