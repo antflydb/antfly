@@ -5599,7 +5599,7 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
     try std.testing.expectEqual(single_expected.input_tokens, single.input_tokens[0]);
     try std.testing.expectEqualSlices(f32, single_expected.vector, single.vectors[0]);
 
-    for (groups, actual.vectors, actual.input_tokens, errors) |group, vector, count, err| {
+    for (groups, actual.vectors, actual.input_tokens, errors, 0..) |group, vector, count, err, index| {
         try std.testing.expectEqual(@as(?anyerror, null), err);
         const expected = try embed(a, session, hf.tokenizer(), group, .{}, null, .{ .native_call_policy = .in_process });
         defer a.free(expected.vector);
@@ -5608,22 +5608,33 @@ test "embeddinggemma2 CUDA prepared mixed cohorts preserve singleton vectors and
         defer a.free(raw_singleton.vector);
         try std.testing.expectEqual(expected.input_tokens, raw_singleton.input_tokens);
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected.vector), std.mem.sliceAsBytes(raw_singleton.vector));
-        try expectCudaMediaEmbeddingParity(expected.vector, vector);
+        try expectCudaMediaEmbeddingParity(index, expected.vector, vector);
     }
 }
 
-fn expectCudaMediaEmbeddingParity(expected: []const f32, actual: []const f32) !void {
+fn expectCudaMediaEmbeddingParity(index: usize, expected: []const f32, actual: []const f32) !void {
     try std.testing.expectEqual(expected.len, actual.len);
     var dot: f64 = 0;
     var expected_norm: f64 = 0;
     var actual_norm: f64 = 0;
-    for (expected, actual) |x, y| {
-        try std.testing.expectApproxEqAbs(x, y, 1e-3);
+    var max_error: f32 = 0;
+    var worst_coordinate: usize = 0;
+    for (expected, actual, 0..) |x, y, coordinate| {
+        try std.testing.expect(std.math.isFinite(x) and std.math.isFinite(y));
+        const absolute_error = @abs(x - y);
+        if (absolute_error > max_error) {
+            max_error = absolute_error;
+            worst_coordinate = coordinate;
+        }
         dot += @as(f64, x) * y;
         expected_norm += @as(f64, x) * x;
         actual_norm += @as(f64, y) * y;
     }
-    try std.testing.expect(dot / @sqrt(expected_norm * actual_norm) >= 0.9999);
+    const cosine = dot / @sqrt(expected_norm * actual_norm);
+    if (max_error > 1e-3 or !(cosine >= 0.9999)) {
+        std.debug.print("CUDA mixed cohort item {d}: max absolute error {d} at coordinate {d}, cosine {d}\n", .{ index, max_error, worst_coordinate, cosine });
+        return error.TestExpectedApproxEqAbs;
+    }
 }
 
 fn expectCudaAudioProjectionParity(a: std.mem.Allocator, session: Session, control: Control, clips: []const @import("audio_preparation.zig").Clip) !void {

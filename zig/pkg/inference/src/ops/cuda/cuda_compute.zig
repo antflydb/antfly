@@ -4019,7 +4019,7 @@ pub const CudaCompute = struct {
             const capture = phase == .capture;
             const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
             const check_declared_warmup = phase == .warm and layout.supportsDeclaredWarmup(self.head_destination != null) and
-                platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP");
+                platform.env.getenvBoolDefault("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP", true);
             var scope: ?WorkspaceScope = if (capture)
                 self.capture_scope orelse return error.InvalidExecutionPlan
             else if (phase == .learn or check_declared_warmup) WorkspaceScope.observe(plan) else null;
