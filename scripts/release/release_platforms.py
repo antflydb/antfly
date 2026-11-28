@@ -117,6 +117,21 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
     return policy
 
 
+def select_profile(policy: dict[str, Any], profile: str | None) -> dict[str, Any]:
+    from release_profiles import PROFILES, PRERELEASE_PLATFORMS
+
+    if profile not in (None, *PROFILES):
+        raise SystemExit(f"unknown release build profile: {profile}")
+    if profile != "prerelease":
+        return policy
+    platforms = [p for p in policy["platforms"] if p["id"] in PRERELEASE_PLATFORMS]
+    if {p["id"] for p in platforms} != PRERELEASE_PLATFORMS:
+        raise SystemExit(
+            "prerelease profile requires both GNU Linux targets and macOS arm64"
+        )
+    return {**policy, "platforms": platforms}
+
+
 def github_matrix(policy: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
     include: list[dict[str, Any]] = []
     for platform in policy["platforms"]:
@@ -187,8 +202,11 @@ def main() -> int:
         choices=("Linux", "Darwin"),
         help="select release targets for archive qualification",
     )
+    parser.add_argument(
+        "--build-profile", choices=("full", "prerelease"), default="full"
+    )
     args = parser.parse_args()
-    policy = load_policy()
+    policy = select_profile(load_policy(), args.build_profile)
     if args.archive_os:
         if args.command != "github-matrix":
             parser.error("--archive-os requires github-matrix")

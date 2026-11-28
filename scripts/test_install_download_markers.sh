@@ -81,7 +81,10 @@ while [ "$#" -gt 0 ]; do
 done
 case "$url" in
   */antfly_zig_checksums.txt)
-    printf '%s  antfly_1.2.3_Linux_x86_64.tar.gz\n' "$TEST_CHECKSUM" >"$output"
+    : >"$output"
+    if [ "${TEST_GNU_ONLY:-}" != 1 ]; then
+      printf '%s  antfly_1.2.3_Linux_x86_64.tar.gz\n' "$TEST_CHECKSUM" >>"$output"
+    fi
     printf '%s  antfly_1.2.3_Linux_x86_64_gnu.tar.gz\n' "$TEST_CHECKSUM" >>"$output"
     ;;
   *_gnu.tar.gz)
@@ -150,6 +153,7 @@ run_installer() {
     TEST_FAILURE_MARKER="${TEST_FAILURE_MARKER:-$test_root/unexpected-failure}" \
     TEST_ACTUAL_CHECKSUM="${TEST_ACTUAL_CHECKSUM:-$checksum}" \
     TEST_FAIL_ACTIVATION="${TEST_FAIL_ACTIVATION:-}" \
+    TEST_GNU_ONLY="${TEST_GNU_ONLY:-}" \
     TEST_FAIL_GNU_DOWNLOAD="${TEST_FAIL_GNU_DOWNLOAD:-}" \
     TEST_GLIBC_VERSION="$glibc_version" \
     ANTFLY_DOWNLOAD_CLASS="$class" \
@@ -365,6 +369,29 @@ TEST_FAIL_GNU_DOWNLOAD=1 run_installer external "$fallback_arguments" "$fallback
 assert_line "https://releases.antfly.io/antfly/v1.2.3/antfly_1.2.3_Linux_x86_64_gnu.tar.gz" "$fallback_arguments"
 assert_line "https://releases.antfly.io/antfly/v1.2.3/antfly_1.2.3_Linux_x86_64.tar.gz" "$fallback_arguments"
 grep -Fq "falling back to the portable musl build" "$fallback_stderr"
+
+# GNU-only profiles install on supported Linux and never fetch an absent musl archive.
+TEST_GNU_ONLY=1 run_installer external "$test_root/gnu-only.txt" "$test_root/gnu-only.err"
+for mode in musl old-glibc unavailable-gnu; do
+  arguments="$test_root/$mode.txt"
+  stderr_file="$test_root/$mode.err"
+  libc=auto
+  glibc=2.28
+  fail_gnu=0
+  case "$mode" in
+    musl) libc=musl ;;
+    old-glibc) glibc=2.17 ;;
+    unavailable-gnu) fail_gnu=1 ;;
+  esac
+  if TEST_GNU_ONLY=1 TEST_FAIL_GNU_DOWNLOAD="$fail_gnu" run_installer external "$arguments" "$stderr_file" "$libc" "$glibc"; then
+    echo "expected GNU-only installation to reject $mode" >&2
+    exit 1
+  fi
+  if grep -Fxq 'https://releases.antfly.io/antfly/v1.2.3/antfly_1.2.3_Linux_x86_64.tar.gz' "$arguments"; then
+    echo "GNU-only installation attempted an absent musl archive" >&2
+    exit 1
+  fi
+done
 
 invalid_files="$(run_case not-valid)"
 invalid_arguments="$(printf '%s\n' "$invalid_files" | sed -n '1p')"
