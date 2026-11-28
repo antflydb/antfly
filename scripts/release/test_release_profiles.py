@@ -28,6 +28,7 @@ from unittest import mock
 import build_release_payload as payload
 from recover_release_payload import recover_payload
 from release_channels import build_release_spec, load_policy
+from release_lines import resolve_tag
 from release_platforms import load_policy as platform_policy, select_profile
 from release_profiles import (
     expected_runtime_names,
@@ -52,7 +53,7 @@ class ReleaseProfileTests(unittest.TestCase):
             COMMIT,
             CONTROLLER,
             release_line="0.3",
-            source_ref="refs/heads/v0.3.x",
+            source_ref=resolve_tag(tag).source_ref,
             source_ref_head=COMMIT,
             build_contract_schema=7,
             build_profile=profile,
