@@ -4136,7 +4136,9 @@ fn pagedAttentionShape(request: anytype) ?[2]i32 {
     if (!q.isDevice() or q.dtype != .f32 or q.ndim() != 2 or q.dim(0) <= 0 or q.dim(1) <= 0) return null;
     if (request.kv_tokens == 0 or request.num_kv_heads == 0 or request.num_heads % request.num_kv_heads != 0) return null;
     const width = std.math.mul(usize, request.num_heads, request.head_dim) catch return null;
-    if (@as(usize, @intCast(q.dim(1))) != width) return null;
+    if (@as(usize, @intCast(q.dim(1))) != width or q.deviceByteOffset() % @sizeOf(f32) != 0) return null;
+    const elements = std.math.mul(usize, @intCast(q.dim(0)), width) catch return null;
+    if (elements > q.deviceByteLen() / @sizeOf(f32)) return null;
     return .{ q.dim(0), q.dim(1) };
 }
 
@@ -48817,6 +48819,9 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     var destination = try arena.retainedView(@sizeOf(f32), @sizeOf(f32), &.{1});
     defer destination.deinit();
     try std.testing.expectEqual(@as(f32, -1.0), (try destination.toHostSlice())[0]);
+    var truncated = try q.retainedView(0, @sizeOf(f32), &.{ 1, 2 });
+    defer truncated.deinit();
+    try std.testing.expect(pagedAttentionShape(.{ .q = truncated, .kv_tokens = @as(usize, 1), .num_kv_heads = @as(usize, 1), .num_heads = @as(usize, 1), .head_dim = @as(usize, 2) }) == null);
     var indices = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .i32, .private, &.{1});
     defer indices.deinit();
     try std.testing.expectError(error.InvalidAttentionShape, pagedAttentionOutput(runtime, indices, q, &.{ 1, 1 }));
