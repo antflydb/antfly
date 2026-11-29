@@ -3697,6 +3697,20 @@ pub fn openLiteHandleAllocWithSharedInference(
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
     inference_source: ?*Handle,
 ) !*Handle {
+    return @import("lite_connection.zig").callOnOpenStack(null, openLiteHandleOnOpenStack, .{
+        alloc, path, resolved, create, borrowed_io, backend_runtime, inference_source,
+    });
+}
+
+fn openLiteHandleOnOpenStack(
+    alloc: Allocator,
+    path: []const u8,
+    resolved: LiteResolvedOpenOptions,
+    create: bool,
+    borrowed_io: ?std.Io,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    inference_source: ?*Handle,
+) !*Handle {
     if (create and !liteOpenModeCanWrite(resolved.open_mode)) return error.InvalidArgument;
     var handle_owns_resources = false;
     @import("io_lifetime.zig").acquire();

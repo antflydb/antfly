@@ -41,6 +41,16 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// `<base>/indexes/<name>/index`, the fence scope of an index's files and
+/// definitions in the native catalog, or null outside one.
+pub fn indexFileScope(buffer: []u8, allocator: Allocator, path: []const u8) !?[]const u8 {
+    const marker = "/indexes/";
+    const at = std.mem.indexOf(u8, path, marker) orelse return null;
+    const name_start = at + marker.len;
+    const name_end = name_start + (std.mem.indexOfScalar(u8, path[name_start..], '/') orelse return null);
+    return std.fmt.bufPrint(buffer, "{s}/index", .{path[0..name_end]}) catch try std.mem.concat(allocator, u8, &.{ path[0..name_end], "/index" });
+}
+
 /// One logical mutation's value as of the `commit_sequence` that produced
 /// it. See this module's own doc comment for the full read-mark model.
 pub const VersionedOverlayEntry = struct {
@@ -684,23 +694,15 @@ pub const SharedRedoOverlay = struct {
         self.newest_version = @max(self.newest_version, sequence);
         if (root != index_root) return;
         var buffer: [512]u8 = undefined;
+        var scratch = std.heap.ArenaAllocator.init(owned_allocator);
+        defer scratch.deinit();
         const scope = if (std.mem.startsWith(u8, key, catalog_key_prefix)) sink: {
             const rest = key[catalog_key_prefix.len..];
             break :sink rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return];
-        } else definitions: {
-            // `<base>/indexes/<name>/...`: the index's definitions and files,
-            // fenced under the same `<base>/indexes/<name>/index` scope as its
-            // sink records. A redo-diverted write leaves the physical
-            // catalog root, which admission compares, in place.
-            const marker = "/indexes/";
-            const at = std.mem.indexOf(u8, key, marker) orelse return;
-            const name_start = at + marker.len;
-            const name_end = name_start + (std.mem.indexOfScalar(u8, key[name_start..], '/') orelse return);
-            break :definitions std.fmt.bufPrint(&buffer, "{s}/index", .{key[0..name_end]}) catch {
-                self.scope_untracked = @max(self.scope_untracked, sequence);
-                return;
-            };
-        };
+        } else (indexFileScope(&buffer, scratch.allocator(), key) catch {
+            self.scope_untracked = @max(self.scope_untracked, sequence);
+            return;
+        }) orelse return;
         const gop = self.scope_latest.getOrPut(owned_allocator, scope) catch {
             self.scope_untracked = @max(self.scope_untracked, sequence);
             return;
@@ -867,21 +869,20 @@ pub const SharedRedoOverlay = struct {
         _ = self.page_sequences.remove(page_id);
     }
 
-    /// Drop the abandoning writer's unpublished versions while it still
-    /// owns the inode's writer lease. A valid on-disk frontier can recover
-    /// them later. Until then a successor is free to reuse their sequences.
-    /// Records the region's seal state. Returns the first sequence to
-    /// discard when a cut happened since the last observation.
-    pub fn observeCut(self: *SharedRedoOverlay, io: std.Io, generation: u32, sealed: u64) ?u64 {
+    /// Sample under the overlay lock so two handles cannot install
+    /// observations out of order. Only an unacknowledged suffix can be
+    /// replaced: pinned readers retain every applied, durable version.
+    pub fn observeCut(self: *SharedRedoOverlay, io: std.Io, region: *const @import("shared_lock_region.zig").Region) u32 {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const seen = self.cut_seen orelse {
-            self.cut_seen = .{ .generation = generation, .sealed = sealed };
-            return null;
-        };
-        self.cut_seen = .{ .generation = generation, .sealed = @max(seen.sealed, sealed) };
-        if (seen.generation == generation or self.newest_version <= seen.sealed) return null;
-        return seen.sealed + 1;
+        const state = region.sealState();
+        if (self.cut_seen) |seen| {
+            const durable = @max(seen.sealed, self.appliedThrough());
+            if (seen.generation != state.cut_generation and self.newest_version > durable)
+                self.discardSuffixLocked(durable + 1);
+        }
+        self.cut_seen = .{ .generation = state.cut_generation, .sealed = state.sealed_sequence };
+        return state.cut_generation;
     }
 
     /// See `newest_version`.
@@ -894,8 +895,10 @@ pub const SharedRedoOverlay = struct {
     pub fn discardUnsealedSuffix(self: *SharedRedoOverlay, io: std.Io, from: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        self.newest_version = @min(self.newest_version, from -| 1);
+        self.discardSuffixLocked(from);
+    }
 
+    fn discardSuffixLocked(self: *SharedRedoOverlay, from: u64) void {
         const allocator = owned_allocator;
         for (&self.changes) |*history| {
             history.entries.items.len = if (from == 0) history.start else history.end(from - 1);

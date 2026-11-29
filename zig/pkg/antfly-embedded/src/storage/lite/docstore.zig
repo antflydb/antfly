@@ -66,11 +66,11 @@ test "lite writer slot leaves the admission it entered, not a later one" {
     store.maintenance_start_suppressed = true;
     var first: Admission = .{};
     var second: Admission = .{};
-    defer store.writer_admission = null;
+    defer store.setWriterAdmission(null);
     // A later turn installs a new callback while this write is in flight.
-    store.writer_admission = .{ .ptr = &first, .enter = Admission.enter, .leave = Admission.leave };
+    store.setWriterAdmission(.{ .ptr = &first, .enter = Admission.enter, .leave = Admission.leave });
     var write = try store.beginWrite();
-    store.writer_admission = .{ .ptr = &second, .enter = Admission.enter, .leave = Admission.leave };
+    store.setWriterAdmission(.{ .ptr = &second, .enter = Admission.enter, .leave = Admission.leave });
     try write.put("document", "value");
     try write.commit();
     // The group's own admission uses the current callback, balanced.
@@ -111,8 +111,8 @@ test "lite detached writer admission fences documents and index catalogs" {
     defer store.close();
     store.maintenance_start_suppressed = true;
     var admission: Admission = .{};
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     var write = try store.beginWrite();
     try write.put("document", "value");
     try write.commit();
@@ -169,10 +169,12 @@ test "lite pipelined lease handoff waits for appends, not seals" {
     var store = try Store.createWithOptions(a, path, .{ .io = io, .reclamation = .{ .enabled = false } });
     defer store.close();
     store.maintenance_start_suppressed = true;
+    // This scenario drives both stages explicitly.
+    store.ride_along_flush_unavailable.store(true, .release);
     try store.file.releaseWriterOwnership();
     var token: u8 = 0;
-    store.writer_admission = .{ .ptr = &token, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &token, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     const delay_ns: u64 = 400 * std.time.ns_per_ms;
 
     // Queued with no leader: the handoff appends it and returns; the seal
@@ -202,19 +204,44 @@ test "lite pipelined lease handoff waits for appends, not seals" {
         store.file.test_sync_delay_ns.store(delay_ns, .monotonic);
         try std.testing.expect(staged.become_leader);
         const thread = try std.Thread.spawn(.{}, Store.Staged.drive, .{staged});
+        var joined = false;
+        defer if (!joined) thread.join();
         const region = (try store.file.regionForInode()).?;
-        var waited: usize = 0;
-        while (!staged.request.appended and waited < 10_000) : (waited += 1) std.Io.sleep(io, .fromMilliseconds(1), .awake) catch {};
-        try std.testing.expect(staged.request.appended);
+        store.commit_mutex.lockUncancelable(io);
+        while (!staged.request.appended and !staged.request.done)
+            store.commit_ready.waitUncancelable(io, &store.commit_mutex);
+        const appended = staged.request.appended;
+        store.commit_mutex.unlock(io);
+        try std.testing.expect(appended);
         const started = std.Io.Clock.awake.now(io).nanoseconds;
         store.prepareLeaseHandoff();
         const took: u64 = @intCast(std.Io.Clock.awake.now(io).nanoseconds - started);
         lease.close();
         try std.testing.expect(took < delay_ns / 2);
         thread.join();
+        joined = true;
         try staged.ticket().wait();
         try std.testing.expect(region.sealState().sealed_sequence >= store.file.committedSequence());
         store.file.test_sync_delay_ns.store(0, .monotonic);
+    }
+    // Seal an earlier append independently, then fail the later barrier.
+    // Both requests still occupy the same completion list on this store.
+    {
+        var lease = try native.lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        var good: []const u8 = "proven";
+        var bad: []const u8 = "uncertain";
+        const first = try store.enqueueRequest(.{ .context = @ptrCast(&good), .apply = Put.apply }, true);
+        store.prepareLeaseHandoff();
+        const proven = first.request.batch_seal;
+        try proven.sealThrough();
+        const later = try store.enqueueRequest(.{ .context = @ptrCast(&bad), .apply = Put.apply }, true);
+        store.prepareLeaseHandoff();
+        store.file.test_fail_redo_sync = error.InputOutput;
+        store.sealAfterHandoff();
+        try std.testing.expectEqual(proven.pending.sequence, try first.ticket().waitSequence());
+        try std.testing.expectError(error.InputOutput, later.ticket().wait());
+        try std.testing.expectEqual(proven.pending.sequence, store.file.servingCheckpoint().commit_sequence);
     }
     var reopened = try native.NativeFile.openWithIo(a, io, path, .{ .read_only = true, .internal_reader = true });
     defer reopened.close();
@@ -328,7 +355,7 @@ test "lite index fence refuses a physically stale scope on a file without a redo
     // them; admission marked it stale.
     store.stale_index_scopes.put(a, try a.dupe(u8, busy), {}) catch unreachable;
     var admission_state: u8 = 0;
-    store.writer_admission = .{ .ptr = &admission_state, .enter = Admission.enter, .leave = Admission.leave };
+    store.setWriterAdmission(.{ .ptr = &admission_state, .enter = Admission.enter, .leave = Admission.leave });
     store.write_target = .{ .ptr = &admission_state, .resolve = Target.resolve };
     defer store.write_target = null;
     var ctx: Apply = .{};
@@ -366,8 +393,8 @@ test "lite empty write commits preserve checkpoints and release writer admission
         try write.commit();
     }
     var admission: Admission = .{};
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     const checkpoint = store.file.activeCheckpoint();
     const header = store.file.header;
     for (0..16) |_| {
@@ -3078,6 +3105,7 @@ const MutationRequest = struct {
     appended: bool = false,
     /// The next appended batch's head, on the seal stage's list.
     seal_next: ?*MutationRequest = null,
+    batch_seal: native.NativeFile.SealContext = undefined,
     durable: bool = true,
     index_only: bool = false,
     artifact_lease: bool = false,
@@ -3373,6 +3401,8 @@ pub const Store = struct {
     admission_refresh_size: u64 = 0,
     admission_artifact_revision: u64 = 0,
     disk_admission_limit: ?u64 = null,
+    /// The C API lane can park this store and later drain it after a runtime replacement.
+    handoff_pins: std.atomic.Value(u32) = .init(0),
     read_only: bool = false,
     /// Guarded by mutex. Secret publication failures fence every adapter until reopen.
     secret_store_uncertain: bool = false,
@@ -3415,12 +3445,10 @@ pub const Store = struct {
     commit_applying: bool = false,
     /// The seal stage (lite-cross-process-commit-sealing.md §5.3): appended
     /// batches awaiting a seal, oldest first, under `commit_mutex`. It runs
-    /// apart from the append stage, so a lease handoff waits for appends
-    /// only. `seal_context` is the newest batch's, with the oldest batch's
-    /// cut generation: a cut since any of them leaves all uncertain.
+    /// apart from the append stage. Each batch retains its checkpoint and
+    /// cut generation so a partial seal can complete the proven prefix.
     seal_head: ?*MutationRequest = null,
     seal_tail: ?*MutationRequest = null,
-    seal_context: ?native.NativeFile.SealContext = null,
     seal_running: bool = false,
     /// Batches on the seal list.
     seal_batches: usize = 0,
@@ -3651,6 +3679,8 @@ pub const Store = struct {
     test_groups_total: if (@import("builtin").is_test) std.atomic.Value(u64) else void = if (@import("builtin").is_test) .init(0) else {},
     test_group_members_total: if (@import("builtin").is_test) std.atomic.Value(u64) else void = if (@import("builtin").is_test) .init(0) else {},
     writer_admission: ?WriterAdmission = null,
+    admission_config_mutex: std.Io.Mutex = .init,
+    has_writer_admission: std.atomic.Value(bool) = .init(false),
     /// The admission the current writer-slot holder entered, if any.
     /// Guarded by `writer_mutex`.
     slot_admission: ?WriterAdmission = null,
@@ -4239,7 +4269,7 @@ pub const Store = struct {
         if (self.read_generation != null) return;
         const generation = try self.allocator.create(ReadGeneration);
         errdefer self.allocator.destroy(generation);
-        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.activeCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try native.NativeFile.openWithIo(self.allocator, io, self.file.path, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }) };
+        generation.* = .{ .owner_generation = self.assessment_generation, .checkpoint = self.file.servingCheckpoint(), .scoped_reader_lock = self.file.externally_locked, .file = try native.NativeFile.openWithIo(self.allocator, io, self.file.path, .{ .read_only = true, .internal_reader = self.file.header.indexed_reclamation or self.file.externally_locked, .reader_coordinator = self.file.reader_coordinator, .resource_manager = self.resource_manager }) };
         self.read_generation = generation;
         self.file.secondary_page_cache = &generation.file.page_cache;
         self.file.reader_frontier = &self.reader_frontier;
@@ -4260,7 +4290,7 @@ pub const Store = struct {
         const io = self.file.runtime();
         self.read_mutex.lockUncancelable(io);
         defer self.read_mutex.unlock(io);
-        if (self.read_generation) |generation| generation.checkpoint = self.file.activeCheckpoint();
+        if (self.read_generation) |generation| generation.checkpoint = self.file.servingCheckpoint();
         self.published_adoption_epoch.store(self.file.adoptionEpoch(), .release);
         self.read_outcome_unknown = self.file.checkpoint_publication_uncertain or self.secret_store_uncertain;
     }
@@ -4805,8 +4835,9 @@ pub const Store = struct {
         // Publish the completed proof under the same short owner fence as
         // lease metadata. Foreground readers may inherit this flag, so the
         // detached scan must never mutate it concurrently outside that fence.
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .artifact_lease);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| try admission.enter(admission.ptr, .artifact_lease);
+        defer if (configured) |admission| admission.leave(admission.ptr);
         try self.file.inheritAllocatorVerification(reader);
         if (!self.file.free_pages_verified) return error.EnrichmentWaitCanceled;
     }
@@ -4829,8 +4860,9 @@ pub const Store = struct {
     /// never-to-be-released hold deadlocked it).
     fn maintainOnceWithCancel(self: *Store, force: bool, cancel: ?*const maintenance.CancelToken, from_background_worker: bool) !void {
         if (self.forwardedWriter()) |writer| {
-            if (self.writer_admission) |admission| try admission.enter(admission.ptr, .allocator_service);
-            defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+            const configured = self.writerAdmission();
+            if (configured) |admission| try admission.enter(admission.ptr, .allocator_service);
+            defer if (configured) |admission| admission.leave(admission.ptr);
             try writer.maintainOnceWithCancel(force, cancel, from_background_worker);
             self.adoptWriterTip(writer);
             return;
@@ -4844,8 +4876,9 @@ pub const Store = struct {
             return;
         }
         {
-            if (self.writer_admission) |admission| try admission.enter(admission.ptr, .allocator_service);
-            defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+            const configured = self.writerAdmission();
+            if (configured) |admission| try admission.enter(admission.ptr, .allocator_service);
+            defer if (configured) |admission| admission.leave(admission.ptr);
             // Exclusive: this block reclaims/retires pages on self.file
             // (cleanupOrphans, the marker sweep, reclaimPagesForMaintenance),
             // which must never run during another commit's released sync
@@ -4891,8 +4924,9 @@ pub const Store = struct {
         var assessed_generation: u64 = undefined;
         var upgrade_redo = false;
         {
-            if (self.writer_admission) |admission| try admission.enter(admission.ptr, .reclamation);
-            defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+            const configured = self.writerAdmission();
+            if (configured) |admission| try admission.enter(admission.ptr, .reclamation);
+            defer if (configured) |admission| admission.leave(admission.ptr);
             lockStore(self);
             defer self.mutex.unlock();
             if (self.maintenance_running or self.generation_workspace_active or self.multi_commit_sequence_active or self.file.change_capture != null) return;
@@ -5332,8 +5366,9 @@ pub const Store = struct {
 
     pub fn vacuumWithCancel(self: *Store, cancel: ?*const @import("../maintenance.zig").CancelToken) !native.VacuumReport {
         if (self.forwardedWriter()) |writer| {
-            if (self.writer_admission) |admission| try admission.enter(admission.ptr, .reclamation);
-            defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+            const configured = self.writerAdmission();
+            if (configured) |admission| try admission.enter(admission.ptr, .reclamation);
+            defer if (configured) |admission| admission.leave(admission.ptr);
             const report = try writer.vacuumWithCancel(cancel);
             self.adoptWriterTip(writer);
             return report;
@@ -5410,8 +5445,9 @@ pub const Store = struct {
         var capture = native.ChangeCapture{};
         defer capture.deinit(self.allocator);
         var source = blk: {
-            if (self.writer_admission) |admission| try admission.enter(admission.ptr, .reclamation);
-            defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+            const configured = self.writerAdmission();
+            if (configured) |admission| try admission.enter(admission.ptr, .reclamation);
+            defer if (configured) |admission| admission.leave(admission.ptr);
             // Exclusive, not plain lockStore: `captureFullReadSnapshot`
             // compares `self.header` against a fresh reopen of the same
             // path and refuses (`EnrichmentWaitCanceled`) on any
@@ -5704,8 +5740,9 @@ pub const Store = struct {
     /// Open a read-only snapshot at the live header and move the captured
     /// changes out of `capture` into `changes`. Caller holds the store mutex.
     fn takeResidualVacuumChangesAssumeLocked(self: *Store, capture: *native.ChangeCapture, changes: *native.ChangeCapture) !native.NativeFile {
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .reclamation);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| try admission.enter(admission.ptr, .reclamation);
+        defer if (configured) |admission| admission.leave(admission.ptr);
         if (capture.overflow) {
             std.log.warn("lite vacuum gave up: change capture overflowed before catch-up captured={d} key_bytes={d}", .{ capture.count, capture.key_bytes });
             return error.FileBusy;
@@ -5979,7 +6016,7 @@ pub const Store = struct {
                 // its own or earlier ones, while the leader keeps appending.
                 if (!self.store.seal_running and self.store.seal_head != null) {
                     self.store.commit_mutex.unlock(io);
-                    self.store.runSealStage();
+                    self.store.runSealStageUntil(self.request);
                     self.store.commit_mutex.lockUncancelable(io);
                     continue;
                 }
@@ -6324,57 +6361,52 @@ pub const Store = struct {
     pub fn prepareLeaseHandoff(self: *Store) void {
         // Decided here, not by whether a group has pipelined yet: the
         // handoff may drive this store's first group.
-        if (!self.pipelineSeal()) {
+        lockStore(self);
+        const pipelined = self.pipelineSeal();
+        self.mutex.unlock();
+        if (!pipelined) {
             self.ensureDurableForReuse();
             self.sync() catch {};
             return;
         }
+        self.drainAdmittedAppends(false);
+    }
+
+    /// Admission is closed. A foreground leader can stop after its own
+    /// batch and leave queued ride-alongs behind. Elect a replacement under
+    /// the same lock that observed that work before giving up the lease.
+    fn drainAdmittedAppends(self: *Store, wait_for_leader: bool) void {
         const io = self.file.runtime();
         self.commit_mutex.lockUncancelable(io);
-        const become_leader = self.commit_head != null and !self.commit_draining;
-        if (become_leader) self.commit_draining = true;
-        self.commit_mutex.unlock(io);
-        // Append only: sealing after the lease goes is `sealAfterHandoff`.
-        if (become_leader) self.driveMutationStages(true, null, false);
-        self.commit_mutex.lockUncancelable(io);
-        // A leader elsewhere seals only after its appends, so this waits for
-        // the last admitted append, never a barrier.
-        while (self.commit_applying or (self.commit_head != null and self.commit_draining)) self.commit_ready.waitUncancelable(io, &self.commit_mutex);
-        self.commit_mutex.unlock(io);
+        defer self.commit_mutex.unlock(io);
+        while (self.commit_head != null or self.commit_applying or (wait_for_leader and self.commit_draining)) {
+            if (self.commit_draining) {
+                self.commit_ready.waitUncancelable(io, &self.commit_mutex);
+                continue;
+            }
+            self.commit_draining = true;
+            self.commit_mutex.unlock(io);
+            self.driveMutationStages(true, null, false);
+            self.commit_mutex.lockUncancelable(io);
+        }
     }
 
     pub fn ensureDurableForReuse(self: *Store) void {
-        self.forceDrainDurable();
-        // `forceDrainDurable` is a no-op when another thread is already
-        // draining the queue -- its own doc comment: "which will pick up
-        // anything currently queued just the same". That is true for an
-        // ordinary foreground caller, who shares this one commit queue
-        // with whoever is leading it regardless of who actually drives it.
-        // It is *not* true for this call's own two callers
-        // (`Owner.acquireMaintenancePathLeaseAssumeLocked`/
-        // `tryWriterLeaseAssumeLocked`, handing the writer-lane lease to a
-        // *different* `NativeFile` instance -- the detached maintenance
-        // snapshot): they are about to treat "nothing is pending on this
-        // Store" as proof that nothing is concurrently touching
-        // `self.file`, so a drive already in flight on another thread
-        // right now (`commit_draining` still true, someone else's
-        // `driveMutationCoordinator` actively running) must actually
-        // finish -- not just be "covered" -- before this call returns.
-        // Otherwise the lease handoff below proceeds while that drive's
-        // own `commitTransactionWithDurability`/`publishCheckpoint` is
-        // still executing, racing maintenance's own commits on the same
-        // inode (two `NativeFile` instances publishing concurrently --
-        // the stale-writer corruption `refreshIfWriterBaseStale`/
-        // `publishCheckpoint`'s backstop assertion exist to catch).
+        // Reuse by a different NativeFile also waits out an active leader
+        // and every queued seal, including a batch added while a peer seals.
+        self.drainAdmittedAppends(true);
         const io = self.file.runtime();
         self.commit_mutex.lockUncancelable(io);
-        while (self.commit_draining) self.commit_ready.waitUncancelable(io, &self.commit_mutex);
-        self.commit_mutex.unlock(io);
-        // Durable means sealed: finish the seal stage too.
-        self.runSealStage();
-        self.commit_mutex.lockUncancelable(io);
-        while (self.seal_running) self.commit_ready.waitUncancelable(io, &self.commit_mutex);
-        self.commit_mutex.unlock(io);
+        defer self.commit_mutex.unlock(io);
+        while (self.seal_running or self.seal_head != null) {
+            if (self.seal_running) {
+                self.commit_ready.waitUncancelable(io, &self.commit_mutex);
+            } else {
+                self.commit_mutex.unlock(io);
+                self.runSealStage();
+                self.commit_mutex.lockUncancelable(io);
+            }
+        }
     }
 
     /// Durability barrier (c): force any ride-along work through, then
@@ -6448,6 +6480,7 @@ pub const Store = struct {
             } }) catch {};
             self.ride_along_wake.reset();
             if (self.ride_along_flush_cancel.requested.load(.acquire)) break;
+            self.runSealStage();
             ride_along: {
                 self.commit_mutex.lockUncancelable(io);
                 const last_ns = self.ride_along_last_enqueue_ns;
@@ -6527,8 +6560,9 @@ pub const Store = struct {
     /// didn't happen" should retry on `error.FileBusy`, same as any other
     /// `performVacuum`-style busy signal in this file.
     pub fn checkpointRedoLog(self: *Store) !void {
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .allocator_service);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| try admission.enter(admission.ptr, .allocator_service);
+        defer if (configured) |admission| admission.leave(admission.ptr);
         try self.checkpointRedoLogAdmitted();
     }
 
@@ -6536,8 +6570,9 @@ pub const Store = struct {
     /// covers (§9.7f). True only if the reservation shrank, so a write the
     /// budget rejected is worth retrying.
     pub fn reclaimOversizedRedoReservation(self: *Store) !bool {
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .allocator_service);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| try admission.enter(admission.ptr, .allocator_service);
+        defer if (configured) |admission| admission.leave(admission.ptr);
         return try self.reclaimOversizedRedoReservationAdmitted();
     }
 
@@ -6616,8 +6651,9 @@ pub const Store = struct {
     pub fn foldIdleRedoLog(self: *Store) void {
         if (self.read_only) return;
         if (self.forwardedWriter() != null) return;
-        if (self.writer_admission) |admission| admission.enter(admission.ptr, .allocator_service) catch return;
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| admission.enter(admission.ptr, .allocator_service) catch return;
+        defer if (configured) |admission| admission.leave(admission.ptr);
         lockStoreExclusive(self);
         defer self.mutex.unlock();
         if (self.maintenance_running or self.generation_workspace_active or self.multi_commit_sequence_active or self.file.change_capture != null) return;
@@ -6892,7 +6928,7 @@ pub const Store = struct {
                 self.commit_ready.broadcast(io);
                 self.commit_mutex.unlock(io);
                 if (stop_here) break;
-                if (seal_now) self.runSealStage();
+                if (seal_now) self.ride_along_wake.set(io);
                 continue;
             }
             self.commit_ready.broadcast(io);
@@ -6942,7 +6978,7 @@ pub const Store = struct {
             }
             if (stop_here) break;
         }
-        if (seal) self.runSealStage();
+        if (seal) self.runSealStageUntil(own_request);
         // Start after publication, and only once -- after this leader's
         // entire queue (including anything staged while it was draining
         // earlier batches) is confirmed empty. Calling this per-batch,
@@ -7011,8 +7047,9 @@ pub const Store = struct {
     /// admission, retirement service, or synthetic mutation transaction.
     pub fn syncIndexContents(self: *Store) !void {
         if (self.read_only) return error.ReadOnly;
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .index);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const configured = self.writerAdmission();
+        if (configured) |admission| try admission.enter(admission.ptr, .index);
+        defer if (configured) |admission| admission.leave(admission.ptr);
         if (self.forwardedWriter()) |writer| return writer.syncIndexContents();
         // Exclusive: self.file.sync() below can itself publish a checkpoint
         // (when durable_header is pending), so it must never run during
@@ -7069,7 +7106,7 @@ pub const Store = struct {
 
     fn submitIndexPlanForScopes(self: *Store, scopes: []const []const u8, plan: MutationPlan) !void {
         if (self.write_target == null) return self.submitScopedMutation(plan);
-        const admission = self.writer_admission orelse return self.submitScopedMutation(plan);
+        const admission = self.writerAdmission() orelse return self.submitScopedMutation(plan);
         try admission.enter(admission.ptr, .index);
         defer admission.leave(admission.ptr);
         const io = self.file.runtime();
@@ -7184,7 +7221,7 @@ pub const Store = struct {
         // The configured target, not `forwardedWriter()`: resolving the
         // current writer reads the owner's serving root, which only the
         // admission below may do.
-        const forwarded_admission = if (self.write_target != null) self.writer_admission else null;
+        const forwarded_admission = if (self.write_target != null) self.writerAdmission() else null;
         if (forwarded_admission) |admission| try admission.enter(admission.ptr, if (plan.artifact_lease) .artifact_lease else if (plan.index_only) .index else .primary);
         defer if (forwarded_admission) |admission| admission.leave(admission.ptr);
         const ticket = try self.stage(plan);
@@ -7272,6 +7309,7 @@ pub const Store = struct {
         lockStore(self);
         defer self.mutex.unlock();
         if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
+        const pipeline = self.pipelineSeal();
         try self.refreshAdmissionAssumeLocked();
         try self.initializeReadGenerationAssumeLocked();
         errdefer self.publishReadCheckpointAssumeLocked();
@@ -7290,7 +7328,7 @@ pub const Store = struct {
                 .empty => if (head.scope_delete_only) {
                     // An earlier ride-along may be the reason this scope
                     // is empty. Honor the durable request even without edits.
-                    if (force_durable or head.durable or head.complete != null or self.writer_admission != null) try self.file.sync();
+                    if (force_durable or head.durable or head.complete != null or self.has_writer_admission.load(.acquire)) try self.file.sync();
                     head.committed_sequence = self.file.committedSequence();
                     return null;
                 },
@@ -7311,7 +7349,7 @@ pub const Store = struct {
         // Detached writers release their kernel lease after this group. The
         // next owner must see its allocator and index roots on disk; a volatile
         // durable_header cannot safely survive that ownership handoff.
-        var durable = force_durable or self.writer_admission != null;
+        var durable = force_durable or admission != null or pipeline;
         var admitted_any = false;
         while (current) |item| {
             durable = durable or item.durable or item.complete != null;
@@ -7368,7 +7406,7 @@ pub const Store = struct {
         // A lease holder on a protected file appends and publishes, and the
         // group completes once a seal covers it, whichever process seals
         // (lite-cross-process-commit-sealing.md).
-        const pipelined = durable and self.pipelineSeal();
+        const pipelined = durable and pipeline;
         try self.file.commitTransactionWithDurability(durable and !pipelined, .{ .context = &sync_gate, .release = releaseStoreMutexForSync, .reacquire = reacquireStoreMutexAfterSync });
         if (durable and !pipelined) self.noteGroupSync(commit_started);
         // Regression-B test hook: stamp every member with the sequence this
@@ -7385,12 +7423,12 @@ pub const Store = struct {
 
     /// Whether this group pipelines its seal; enables it on first use.
     fn pipelineSeal(self: *Store) bool {
-        if (!self.pipelined_seal_allowed or self.writer_admission == null) return false;
+        if (!self.pipelined_seal_allowed or (self.background_write_admission == null and !self.has_writer_admission.load(.acquire))) return false;
+        if (self.file.pipelined_seal) return true;
         if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value| if (std.mem.eql(u8, std.mem.span(value), "0")) {
             self.pipelined_seal_allowed = false;
             return false;
         };
-        if (self.file.pipelined_seal) return true;
         self.file.enablePipelinedSeal() catch {
             self.pipelined_seal_allowed = false;
             return false;
@@ -7408,9 +7446,7 @@ pub const Store = struct {
     fn queueForSealLocked(self: *Store, head: *MutationRequest, seal: native.NativeFile.SealContext) void {
         var item: ?*MutationRequest = head;
         while (item) |member| : (item = member.next) member.appended = true;
-        var context = seal;
-        if (self.seal_context) |queued| context.pending.cut_generation = queued.pending.cut_generation;
-        self.seal_context = context;
+        head.batch_seal = seal;
         head.seal_next = null;
         if (self.seal_tail) |tail| tail.seal_next = head else self.seal_head = head;
         self.seal_tail = head;
@@ -7420,6 +7456,10 @@ pub const Store = struct {
     /// then their members complete. One runner at a time; another caller
     /// returns at once, and its batches complete with the runner's.
     pub fn runSealStage(self: *Store) void {
+        self.runSealStageUntil(null);
+    }
+
+    fn runSealStageUntil(self: *Store, own_request: ?*MutationRequest) void {
         const io = self.file.runtime();
         while (true) {
             self.commit_mutex.lockUncancelable(io);
@@ -7429,19 +7469,44 @@ pub const Store = struct {
             }
             self.seal_running = true;
             const batches = self.seal_head;
-            const context = self.seal_context.?;
+            const context = self.seal_tail.?.batch_seal;
             self.seal_head = null;
             self.seal_tail = null;
-            self.seal_context = null;
             self.seal_batches = 0;
             self.commit_mutex.unlock(io);
 
             const result = self.sealGroup(context);
+            const failure_state = if (result) |_| null else |_| state: {
+                const region = (context.file.regionForInode() catch null) orelse break :state null;
+                const state = region.sealState();
+                // Another sealer may have proven an earlier batch. Publish
+                // that batch's checkpoint before completing its callers.
+                var covered: ?native.NativeFile.SealContext = null;
+                var entry = batches;
+                while (entry) |head| : (entry = head.seal_next) {
+                    const seal = head.batch_seal;
+                    if (seal.pending.cut_generation == state.cut_generation and seal.pending.sequence <= state.durableThrough())
+                        covered = seal;
+                }
+                if (covered) |seal| {
+                    lockStoreExclusive(self);
+                    defer self.mutex.unlock();
+                    self.file.settleSealContext(seal);
+                }
+                break :state state;
+            };
             var batch = batches;
             while (batch) |head| : (batch = head.seal_next) {
+                const pending = head.batch_seal.pending;
+                const outcome_for_batch: anyerror!void = if (result) |_|
+                    if (pending.cut_generation == context.pending.cut_generation) {} else error.OutcomeUnknown
+                else |err| if (failure_state) |state|
+                    if (pending.cut_generation != state.cut_generation) error.OutcomeUnknown else if (pending.sequence <= state.durableThrough()) {} else err
+                else
+                    err;
                 var item: ?*MutationRequest = head;
                 while (item) |member| : (item = member.next) {
-                    result catch |err| {
+                    outcome_for_batch catch |err| {
                         member.result = err;
                     };
                     if (member.complete) |complete| {
@@ -7457,8 +7522,17 @@ pub const Store = struct {
                 while (item) |member| : (item = member.next) member.done = true;
             }
             self.seal_running = false;
+            // A foreground helper whose ticket is complete should return even
+            // when other processes keep feeding the same file. Wake the
+            // independent worker for any work staged during this seal.
+            const handoff = if (own_request) |request| request.done and self.seal_head != null and
+                self.ride_along_flush_started.load(.acquire) and !self.ride_along_flush_cancel.requested.load(.acquire) else false;
             self.commit_ready.broadcast(io);
             self.commit_mutex.unlock(io);
+            if (handoff) {
+                self.ride_along_wake.set(io);
+                return;
+            }
         }
     }
 
@@ -7466,7 +7540,7 @@ pub const Store = struct {
     /// seal needs no lease, so a group whose waiters are gone, or never
     /// existed, still becomes durable with no later writer.
     pub fn sealAfterHandoff(self: *Store) void {
-        if (self.file.pipelined_seal) self.runSealStage();
+        self.runSealStage();
     }
 
     /// Seals a pipelined group without the store lock, then adopts the
@@ -7477,7 +7551,7 @@ pub const Store = struct {
         self.noteGroupSync(started);
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        self.file.settleSealed();
+        self.file.settleSealContext(seal);
     }
 
     /// Per-commit state threaded through one `commitTransactionWithDurability`
@@ -7561,11 +7635,27 @@ pub const Store = struct {
         self.slot_admission = admission;
     }
 
+    pub fn setWriterAdmission(self: *Store, admission: ?WriterAdmission) void {
+        const io = self.file.runtime();
+        self.admission_config_mutex.lockUncancelable(io);
+        defer self.admission_config_mutex.unlock(io);
+        self.writer_admission = admission;
+        self.has_writer_admission.store(admission != null, .release);
+    }
+
+    pub fn writerAdmission(self: *Store) ?WriterAdmission {
+        if (!self.has_writer_admission.load(.acquire)) return null;
+        const io = self.file.runtime();
+        self.admission_config_mutex.lockUncancelable(io);
+        defer self.admission_config_mutex.unlock(io);
+        return self.writer_admission;
+    }
+
     /// Enters the configured admission, if any, and returns the one entered:
     /// its holder leaves exactly that one, even after the store's field
     /// changes. One withdrawn after this writer read it admits nothing.
     pub fn enterWriterAdmission(self: *Store, scope: PublicationScope) !?WriterAdmission {
-        const admission = self.writer_admission orelse return null;
+        const admission = self.writerAdmission() orelse return null;
         admission.enter(admission.ptr, scope) catch |err| switch (err) {
             error.WriterAdmissionWithdrawn => return null,
             else => return err,
@@ -12737,8 +12827,8 @@ test "lite writer admission stays held until a commit is durable, unlike the wri
         try bootstrap.commit();
     }
     var admission: Admission = .{};
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
 
     var worker = Worker{ .store = &store };
     Gate.started.store(false, .release);
@@ -20576,8 +20666,8 @@ test "lite reclamation issue1431 canceled automatic rewrites retry without file 
     for (0..64) |_| try store.file.putDocument("doc", "retained value");
     store.maintenance_policy = try reclamation.Policy.init(.{ .page_reuse = false, .assessment_bytes = 4096, .minimum_reclaim_bytes = 128 * 1024 });
     var admission: Admission = .{};
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     const before = (try store.file.file.stat(std.testing.io)).size;
     try std.testing.expectError(error.EnrichmentWaitCanceled, store.maintainOnce(false));
     try std.testing.expectEqual(@as(u64, 1), store.maintenance_policy.status.assessment_count);

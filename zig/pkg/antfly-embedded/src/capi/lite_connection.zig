@@ -1398,8 +1398,24 @@ pub const WriterLane = struct {
     /// neither `Owner.deinit` nor `Owner.collectRetired` frees one while
     /// any runs.
     seal_activity: @import("maintenance_activity.zig").Activity = .{},
-    /// `seal_activity.count`, readable without the lane mutex.
-    seal_pins: std.atomic.Value(u32) = .init(0),
+    /// The caller holds a runtime reference while parking. Transfer this
+    /// exact store reference to whoever drains the lease, even if a different
+    /// runtime becomes current in the meantime.
+    fn parkStore(self: *WriterLane, store: ?*NativeStore) void {
+        std.debug.assert(self.parked_store == null);
+        if (store) |held| _ = held.handoff_pins.fetchAdd(1, .acq_rel);
+        self.parked_store = store;
+    }
+
+    fn takeParkedStore(self: *WriterLane) ?*NativeStore {
+        const held = self.parked_store;
+        self.parked_store = null;
+        return held;
+    }
+
+    fn unpinStore(store: ?*NativeStore) void {
+        if (store) |held| _ = held.handoff_pins.fetchSub(1, .acq_rel);
+    }
 
     /// How long `maintainParkedLease` waits before checking again while
     /// `local_reader_activity` is nonzero -- short because a synthetic
@@ -1524,20 +1540,21 @@ pub const WriterLane = struct {
             // local writer) rather than closing it.
             if (!self.reading and self.parked != null and self.foreign_release_due and self.local_reader_activity.count == 0) {
                 var overdue = self.parked.?;
-                const overdue_store = self.parked_store;
+                const overdue_store = self.takeParkedStore();
                 self.parked = null;
-                self.parked_store = null;
                 self.foreign_release_due = false;
                 self.mutex.unlock(io);
                 if (overdue_store) |held_store| held_store.prepareLeaseHandoff();
                 overdue.close();
                 // The seal needs no lease: never hold it across one.
                 if (overdue_store) |held_store| held_store.sealAfterHandoff();
+                unpinStore(overdue_store);
                 self.mutex.lockUncancelable(io);
                 continue;
             }
             if (if (self.reading) null else self.parked) |parked| {
                 self.parked = null;
+                unpinStore(self.takeParkedStore());
                 self.checked_out = true;
                 self.noteTaken(.lane_hold_writer);
                 self.holder = std.Thread.getCurrentId();
@@ -1729,7 +1746,7 @@ pub const WriterLane = struct {
         self.holder = std.Thread.getCurrentId();
         const lease = self.parked orelse return .fresh;
         self.parked = null;
-        self.parked_store = null;
+        unpinStore(self.takeParkedStore());
         // A same-process synthetic reader is relying on this exact
         // parked lease staying held -- see `local_reader_activity`'s own
         // doc comment. Defer the foreign release until it drains: hand
@@ -1875,8 +1892,9 @@ pub const WriterLane = struct {
     /// caller's own group may complete). Then it returns
     /// `error.AdmissionJoinable`, without the gate, instead of waiting for
     /// the gate behind that hold.
-    pub fn borrowLease(self: *WriterLane, owner: *Owner, gate: *QueuedMutex, deadline: i96, unconditional: bool, connection: ?*Connection, join: ?*h.Handle) !Borrowed {
+    pub fn borrowLease(self: *WriterLane, owner: *Owner, gate: *QueuedMutex, deadline: i96, unconditional: bool, connection: ?*Connection, admitting: ?*h.Handle) !Borrowed {
         const io = h.handleLockIo();
+        const join = if (@import("../storage/lite/docstore.zig").applying_group) admitting else null;
         var backoff_ns: i96 = poll_initial_ns;
         while (true) {
             if (gate.takeRetained()) |held| {
@@ -1898,13 +1916,13 @@ pub const WriterLane = struct {
                 .parked => |held| {
                     var lease = held;
                     self.lendLease(&lease);
-                    owner.drainForReuse();
+                    owner.drainForReuse(admitting);
                     return .{ .lease = lease, .source = .handoff };
                 },
                 .overdue => |held| {
                     var lease = held;
                     // Drain only; see `releaseBorrowed`.
-                    owner.drainForReuse();
+                    owner.drainForReuse(admitting);
                     lease.close();
                     break;
                 },
@@ -1940,7 +1958,7 @@ pub const WriterLane = struct {
             // only after a failed attempt with budget left.
             if (native.lockWriterPathWithIo(alloc, io, c.path)) |got| {
                 var lease = got;
-                owner.drainForReuse();
+                owner.drainForReuse(admitting);
                 self.lendLease(&lease);
                 return .{ .lease = lease, .source = .uncontended };
             } else |err| {
@@ -1955,7 +1973,7 @@ pub const WriterLane = struct {
             self.cancelCheckout();
             return err;
         };
-        owner.drainForReuse();
+        owner.drainForReuse(admitting);
         self.lendLease(&held);
         return .{ .lease = held, .source = if (held.contended) .queued else .uncontended };
     }
@@ -2013,7 +2031,7 @@ pub const WriterLane = struct {
         std.debug.assert(self.parked == null);
         self.parked = lease;
         self.parked_since_ns = now;
-        self.parked_store = if (owner.current) |current| current.owned_lite_backend.?.native_docstore else null;
+        self.parkStore(if (owner.current) |current| current.owned_lite_backend.?.native_docstore else null);
         // A borrower may have released and reacquired the lease, or written
         // through another instance: the next checkout must refresh.
         self.last_root = null;
@@ -2127,7 +2145,7 @@ pub const WriterLane = struct {
         if (self.waiting != 0) {
             self.parked = lease;
             self.parked_since_ns = now;
-            self.parked_store = store;
+            self.parkStore(store);
             self.checked_out = false;
             self.noteReleased();
             self.mutex.unlock(io);
@@ -2152,7 +2170,7 @@ pub const WriterLane = struct {
             if (foreign_overdue) self.foreign_release_due = true;
             self.parked = lease;
             self.parked_since_ns = now;
-            self.parked_store = store;
+            self.parkStore(store);
             self.checked_out = false;
             self.noteReleased();
             self.mutex.unlock(io);
@@ -2248,8 +2266,7 @@ pub const WriterLane = struct {
         self.noteTaken(.lane_hold_peer);
         self.holder = std.Thread.getCurrentId();
         self.local_reader_activity.begin();
-        const store = self.parked_store;
-        self.parked_store = null;
+        const store = self.takeParkedStore();
         return .{ .lane = self, .lease = lease, .store = store };
     }
 
@@ -2277,6 +2294,7 @@ pub const WriterLane = struct {
             pause.reached.set(io);
             pause.@"resume".waitUncancelable(io);
         };
+        unpinStore(release.store);
         // Last use of the lane: its owner may be freed once this unpins.
         self.mutex.lockUncancelable(io);
         self.local_reader_activity.finish(io);
@@ -2328,8 +2346,7 @@ pub const WriterLane = struct {
         self.checked_out = true;
         self.noteTaken(.lane_hold_parked);
         self.holder = std.Thread.getCurrentId();
-        const store = self.parked_store;
-        self.parked_store = null;
+        const store = self.takeParkedStore();
         self.mutex.unlock(io);
         // Commits staged under this lease (ride-along groups, or a group a
         // writer drives after checking the lane in) must finish before the
@@ -2350,7 +2367,6 @@ pub const WriterLane = struct {
         self.noteReleased();
         if (store != null) {
             self.seal_activity.begin();
-            _ = self.seal_pins.fetchAdd(1, .acq_rel);
         }
         self.mutex.unlock(io);
         self.signalReleased(io);
@@ -2359,7 +2375,7 @@ pub const WriterLane = struct {
         if (store) |held_store| {
             held_store.sealAfterHandoff();
             self.mutex.lockUncancelable(io);
-            _ = self.seal_pins.fetchSub(1, .acq_rel);
+            unpinStore(held_store);
             self.seal_activity.finish(io);
             self.mutex.unlock(io);
         }
@@ -2527,24 +2543,6 @@ pub const Owner = struct {
     /// genuinely different, still-active maintenance reference that must
     /// still force a reopen.
     maintenance_turn_root: ?*h.Handle = null,
-    /// Set by `enterMaintenanceWriter`, under `gate.mutex`, only while its
-    /// own nested `acquireMaintenancePathLeaseAssumeLocked`/
-    /// `tryWriterLeaseAssumeLocked` call is admitting a write for a root
-    /// that *is* `self.current` (hosted/non-independent `maintenanceTurn`,
-    /// where they are the same object, not a detached snapshot). That
-    /// nested call's own lease handoff would otherwise call
-    /// `ensureDurableForReuse` on `self.current`'s store to wait out a
-    /// drive "on another thread" (`ensureDurableForReuse`'s own doc
-    /// comment) -- but here the in-flight drive is THIS SAME call's own
-    /// outer frame, on this same thread, not a foreign one (e.g. a derived
-    /// index catch-up's `Store.applyMutationGroup`, itself mid-`commit_
-    /// draining`, reentering writer admission for the index artifacts it
-    /// is producing). Waiting on it is a self-deadlock, not a race to
-    /// guard against: there is only one `NativeFile` instance here, and
-    /// its own commit cannot be "concurrent" with the call it is nested
-    /// inside of. `WriterLane.borrowLease`/`tryWriterLeaseAssumeLocked`
-    /// check this to skip exactly (and only) that one redundant wait.
-    skip_reuse_drain: bool = false,
     maintenance_table_cursor: usize = 0,
     maintenance_round_pending: bool = false,
     /// A maintenance turn's writes landed on the current root's store
@@ -3461,7 +3459,7 @@ pub const Owner = struct {
                 // retired root alive until no turn is running.
                 if (self.maintenance_activity.count != 0) break :retained true;
                 // A lane release may be sealing a retired root's store.
-                if (self.writer_lane.seal_pins.load(.acquire) != 0) break :retained true;
+                if (retired.owned_lite_backend.?.native_docstore.?.handoff_pins.load(.acquire) != 0) break :retained true;
                 for (self.connections.items) |connection| {
                     // attach moves this connection's registry onto the current
                     // root. Inspect its actual owner during query resume too.
@@ -3676,11 +3674,11 @@ pub const Owner = struct {
 
     /// Finish the current store's staged commits before its lease serves
     /// another instance. Skipped for an admission on the current root itself
-    /// (`skip_reuse_drain`, hosted turns): the lease stays with the same
+    /// (hosted turns): the lease stays with the same
     /// instance, and that admission can be nested inside the very commit
     /// drive the drain would wait for.
-    fn drainForReuse(self: *Owner) void {
-        if (self.skip_reuse_drain) return;
+    fn drainForReuse(self: *Owner, admitting: ?*h.Handle) void {
+        if (admitting != null and admitting == self.current) return;
         if (self.currentStore()) |store| store.ensureDurableForReuse();
     }
 
@@ -3733,6 +3731,10 @@ pub const Owner = struct {
     /// thread or parked on the lane, otherwise refuses while another
     /// process is queued. Like `borrowLease`, the lease is lent by the lane.
     fn tryWriterLeaseAssumeLocked(self: *Owner) !native.PathWriterLock {
+        return self.tryWriterLeaseForAdmission(null);
+    }
+
+    fn tryWriterLeaseForAdmission(self: *Owner, admitting: ?*h.Handle) !native.PathWriterLock {
         const stats = &self.publication_stats.maintenance_lease;
         // lite-writer-authority.md W2: like the blocking acquisition, check
         // the lane out and lend its lease; never take a lease around it.
@@ -3754,7 +3756,7 @@ pub const Owner = struct {
             .parked => |held| blk: {
                 var parked = held;
                 self.writer_lane.lendLease(&parked);
-                self.drainForReuse();
+                self.drainForReuse(admitting);
                 stats.recordAcquired(.handoff, 0);
                 break :blk parked;
             },
@@ -3763,7 +3765,7 @@ pub const Owner = struct {
                 // of holding it for nonblocking reclamation.
                 var overdue = held;
                 // Drain only; see `WriterLane.releaseBorrowed`.
-                self.drainForReuse();
+                self.drainForReuse(admitting);
                 overdue.close();
                 self.writer_lane.cancelCheckout();
                 return error.FileBusy;
@@ -3773,7 +3775,7 @@ pub const Owner = struct {
                     self.writer_lane.cancelCheckout();
                     return err;
                 };
-                self.drainForReuse();
+                self.drainForReuse(admitting);
                 self.writer_lane.lendLease(&fresh);
                 stats.recordAcquired(.uncontended, 0);
                 break :blk fresh;
@@ -3846,6 +3848,8 @@ pub const Owner = struct {
     fn joinHeldAdmission(root: *h.Handle, self: *Owner, scope: PublicationScope) !bool {
         root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
         defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
+        if (root.maintenance_writer_references == 0) return false;
+        // An active reference keeps the owner gate held and the publication alive.
         // A resolver publication can change index inputs before its replay
         // watermark is saved. Fence subsequent immutable index work, while
         // allowing primary transactions to read the rebased checkpoint and
@@ -3857,7 +3861,6 @@ pub const Owner = struct {
             self.publication_stats.index_input_refusals +|= 1;
             return error.EnrichmentWaitCanceled;
         };
-        if (root.maintenance_writer_references == 0) return false;
         root.maintenance_writer_references += 1;
         return true;
     }
@@ -3875,6 +3878,10 @@ pub const Owner = struct {
         // The turn withdraws it under the gate. Its caller never entered,
         // and must not leave, an admission that is gone.
         if (root.maintenance_owner != self) return error.WriterAdmissionWithdrawn;
+        if (scope == .index) if (root.maintenance_publication) |publication| if (publication.index_inputs_changed.load(.acquire)) {
+            self.publication_stats.index_input_refusals +|= 1;
+            return error.EnrichmentWaitCanceled;
+        };
         if (self.stopping.load(.acquire)) return error.Canceled;
         // Bounded allocator service runs after detached publication/catalog
         // pins have been released and computes no document/index output.
@@ -3889,10 +3896,20 @@ pub const Owner = struct {
     }
 
     fn enterMaintenanceWriter(ptr: *anyopaque, scope: PublicationScope) anyerror!void {
+        while (true) {
+            enterMaintenanceWriterOnce(ptr, scope) catch |err| switch (err) {
+                error.AdmissionJoinable => continue,
+                else => return err,
+            };
+            return;
+        }
+    }
+
+    fn enterMaintenanceWriterOnce(ptr: *anyopaque, scope: PublicationScope) !void {
         const root: *h.Handle = @ptrCast(@alignCast(ptr));
         // A hosted turn installs this admission on the serving store. A
         // foreground writer can read it just before the turn withdraws it.
-        const self = root.maintenance_owner orelse return error.WriterAdmissionWithdrawn;
+        const self = @atomicLoad(?*Owner, &root.maintenance_owner, .acquire) orelse return error.WriterAdmissionWithdrawn;
         // Lock order: the gate, then the admission mutex. Nothing takes the
         // gate while holding the admission mutex, which guards only the
         // nested-hold bookkeeping and the input fence below.
@@ -3916,25 +3933,22 @@ pub const Owner = struct {
         std.debug.assert(root.maintenance_writer_references == 0);
         _ = try admissionState(root, self, scope);
         self.publication_stats.attempts +|= 1;
-        errdefer self.publication_stats.refused +|= 1;
-        // See `skip_reuse_drain`'s own doc comment: this admission is for
-        // `self.current` itself only in the hosted/non-independent case.
-        self.skip_reuse_drain = self.current == root;
-        defer self.skip_reuse_drain = false;
+        errdefer if (gate_held) {
+            self.publication_stats.refused +|= 1;
+        };
         // The lane wait releases the gate: a local writer that holds the lane
         // enters this admission before checking in. When that writer's hold
         // begins meanwhile, it can last until a group this caller leads
         // completes: join it rather than wait for the gate behind it.
         // Only a group leader may join: another caller's hold never depends
         // on it, and joining would skip this admission's own validation.
-        const join: ?*h.Handle = if (group_leader) root else null;
-        var lease = (if (scope == .reclamation) self.tryWriterLeaseAssumeLocked() else self.acquireMaintenancePathLeaseJoining(join)) catch |err| switch (err) {
+        var lease = (if (scope == .reclamation) self.tryWriterLeaseForAdmission(root) else self.acquireMaintenancePathLeaseJoining(root)) catch |err| switch (err) {
             error.FileBusy, error.WouldBlock => return error.EnrichmentWaitCanceled,
             error.AdmissionJoinable => {
                 gate_held = false;
                 if (try joinHeldAdmission(root, self, scope)) return;
                 // That hold ended meanwhile: start again.
-                return enterMaintenanceWriter(ptr, scope);
+                return error.AdmissionJoinable;
             },
             else => return err,
         };
@@ -4684,7 +4698,7 @@ pub const Owner = struct {
         // user's and force a needless reopen.
         self.maintenance_turn_root = root;
         self.maintenance_activity.begin();
-        root.maintenance_owner = self;
+        @atomicStore(?*Owner, &root.maintenance_owner, self, .release);
         root.maintenance_publication = &publication;
         const store = root.owned_lite_backend.?.native_docstore.?;
         const foreground_header = foreground.owned_lite_backend.?.native_docstore.?.file.header;
@@ -4696,7 +4710,7 @@ pub const Owner = struct {
         };
         database.borrowed_group_source_state = group_state;
         if (run_database) database.async_context.replay_publication = .{ .ptr = &publication, .publish = PreparedPublication.publishReplay };
-        store.writer_admission = .{ .ptr = root, .enter = enterMaintenanceWriter, .leave = leaveMaintenanceWriter };
+        store.setWriterAdmission(.{ .ptr = root, .enter = enterMaintenanceWriter, .leave = leaveMaintenanceWriter });
         // The detached work runs without the writer lease; release it so
         // other processes can write meanwhile (parking would hold it until
         // this turn ends, since this loop is what releases parked leases).
@@ -4748,7 +4762,9 @@ pub const Owner = struct {
             runtime.generated_publication = null;
         };
         if (run_database) database.async_context.replay_publication = null;
+        self.gate.mutex.lockUncancelable(io);
         root.maintenance_publication = null;
+        self.gate.mutex.unlock(io);
         if (source_read) |*read| read.abort();
         source_read = null;
         if (root_catalog_read) |*read| read.abort();
@@ -4796,8 +4812,8 @@ pub const Owner = struct {
             // detached. Reacquire its entry after taking the gate again.
             if (self.maintenance_schedules.getPtr(.{ .table_id = publication.identity.table_id, .incarnation = publication.incarnation })) |completed| completed.startup_replay_pending = false;
         }
-        store.writer_admission = null;
-        root.maintenance_owner = null;
+        store.setWriterAdmission(null);
+        @atomicStore(?*Owner, &root.maintenance_owner, null, .release);
         root.maintenance_references -= 1;
         if (self.maintenance_turn_root == root) self.maintenance_turn_root = null;
         self.maintenance_activity.finish(io);
@@ -4885,9 +4901,9 @@ pub const Owner = struct {
         const maintenance_entry_header = store.file.header;
         root.maintenance_references += 1;
         self.maintenance_activity.begin();
-        root.maintenance_owner = self;
+        @atomicStore(?*Owner, &root.maintenance_owner, self, .release);
         root.maintenance_publication = null;
-        store.writer_admission = .{ .ptr = root, .enter = enterMaintenanceWriter, .leave = leaveMaintenanceWriter };
+        store.setWriterAdmission(.{ .ptr = root, .enter = enterMaintenanceWriter, .leave = leaveMaintenanceWriter });
         // The detached work runs without the writer lease; release it so
         // other processes can write meanwhile (parking would hold it until
         // this turn ends, since this loop is what releases parked leases).
@@ -4899,8 +4915,8 @@ pub const Owner = struct {
         const result = store.maintainOnce(false);
         self.gate.mutex.lockUncancelable(io);
         gate_locked = true;
-        store.writer_admission = null;
-        root.maintenance_owner = null;
+        store.setWriterAdmission(null);
+        @atomicStore(?*Owner, &root.maintenance_owner, null, .release);
         root.maintenance_references -= 1;
         self.maintenance_activity.finish(io);
         inheritReclamationTelemetry(self.current.?.owned_lite_backend.?.native_docstore.?, store);
@@ -5326,6 +5342,7 @@ pub const Owner = struct {
         self.writer_lane.mutex.unlock(h.handleLockIo());
         if (self.writer_lane.parked) |*lease| lease.close();
         self.writer_lane.parked = null;
+        WriterLane.unpinStore(self.writer_lane.takeParkedStore());
         if (self.writer_lane.held_lease) |*lease| lease.close();
         self.writer_lane.held_lease = null;
         self.certifyAllocatorOnClose() catch |err| {
@@ -8927,6 +8944,13 @@ test "capi native refresh during a lane-pinned write does not mark that generati
     try std.testing.expect(store.file.read_only);
     pinned_root.query_borrows -= 1;
     owner.collectRetired();
+    // The parked lease keeps exactly its store alive for the final drain,
+    // even though the retired runtime now refuses new writes.
+    try std.testing.expect(store.handoff_pins.load(.acquire) != 0);
+    try std.testing.expect(std.mem.indexOfScalar(*h.Handle, owner.retired.items, pinned_root) != null);
+    owner.writer_lane.releaseParkedForTest();
+    owner.collectRetired();
+    try std.testing.expect(std.mem.indexOfScalar(*h.Handle, owner.retired.items, pinned_root) == null);
 }
 
 // A slow write can go longer than the idle window without enqueueing. The
@@ -9826,24 +9850,30 @@ test "capi native separate writer processes keep full-text deletes at full_index
     const writes_per_worker = 10 * slots;
     const Child = struct {
         fn run(child_path: []const u8, worker: usize, result_fd: std.c.fd_t) noreturn {
-            const wrapper = open(child_path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false) catch xprocParkForever();
-            const id = api.publishHandle(wrapper) catch xprocParkForever();
+            const report: [1]u8 = .{writeAll(child_path, worker) catch |err| failed: {
+                std.debug.print("full-text writer {d} failed: {t}\n", .{ worker, err });
+                break :failed 255;
+            }};
+            _ = std.c.write(result_fd, &report, report.len);
+            std.c._exit(0);
+        }
+
+        fn writeAll(child_path: []const u8, worker: usize) !u8 {
+            const wrapper = try open(child_path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
+            const id = try api.publishHandle(wrapper);
             var request_buffer: [256]u8 = undefined;
             for (0..writes_per_worker) |sequence| {
-                const request = std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"worker-{d}-{d}\":{{\"text\":\"matchedworker{d}sequence{d}\"}}}},\"sync_level\":\"full_index\"}}", .{ worker, sequence % slots, worker, sequence }) catch xprocParkForever();
+                const request = try std.fmt.bufPrint(&request_buffer, "{{\"inserts\":{{\"worker-{d}-{d}\":{{\"text\":\"matchedworker{d}sequence{d}\"}}}},\"sync_level\":\"full_index\"}}", .{ worker, sequence % slots, worker, sequence });
                 var out: h.capi.Buffer = .{};
                 const code = api.antfly_db_batch_json(id, .fromSlice(request), &out);
                 api.antfly_buffer_free_zero(&out);
                 if (code != .ok) {
-                    const report: [1]u8 = .{@intCast(@min(@as(c_int, @backingInt(code)) + 1, 255))};
-                    _ = std.c.write(result_fd, &report, report.len);
-                    xprocParkForever();
+                    std.debug.print("full-text writer {d} at write {d}: {t}: {s}\n", .{ worker, sequence, code, std.mem.span(h.capi.lastErrorDetail()) });
+                    return @intCast(@min(@as(c_int, @backingInt(code)) + 1, 255));
                 }
             }
             api.antfly_db_close(id);
-            const report: [1]u8 = .{0};
-            _ = std.c.write(result_fd, &report, report.len);
-            xprocParkForever();
+            return 0;
         }
     };
 
@@ -9949,6 +9979,13 @@ test "capi native separate writer processes refresh full-text in place" {
             var out: h.capi.Buffer = .{};
             defer api.antfly_buffer_free_zero(&out);
             try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(child_id, .fromSlice(request), &out));
+        }
+        const disabled = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |v| std.mem.eql(u8, std.mem.span(v), "0") else false;
+        if (!disabled) {
+            const store = child_owner.currentStore().?;
+            try std.testing.expect(store.file.pipelined_seal);
+            const region = (try store.file.regionForInode()).?;
+            try std.testing.expect(region.sealState().sealed_sequence != 0);
         }
         xprocReleaseWithoutFold(child_owner);
         // Closing the owner can fold the very suffix the parent must adopt.
@@ -11021,8 +11058,8 @@ test "capi path gate peer handoff survives maintenance admission on the parked s
             gate.mutex.unlock(h.handleLockIo());
         }
     };
-    parked_store.writer_admission = .{ .ptr = connection.gate, .enter = GateAdmission.enter, .leave = GateAdmission.leave };
-    defer parked_store.writer_admission = null;
+    parked_store.setWriterAdmission(.{ .ptr = connection.gate, .enter = GateAdmission.enter, .leave = GateAdmission.leave });
+    defer parked_store.setWriterAdmission(null);
 
     const peer = try api.publishHandle(try open(path, .{ .profile = .hosted, .no_sync = true, .busy_timeout_ms = 10_000 }, false));
     defer api.antfly_db_close(peer);
@@ -11305,9 +11342,9 @@ test "capi native writer authority W6 plain reads take no writer lease and run w
         const lane = &owner.writer_lane;
         lane.mutex.lockUncancelable(io);
         var parked = lane.parked;
-        const store = lane.parked_store;
+        const store = lane.takeParkedStore();
+        defer WriterLane.unpinStore(store);
         lane.parked = null;
-        lane.parked_store = null;
         lane.mutex.unlock(io);
         if (parked) |*lease| {
             if (store) |held| held.ensureDurableForReuse();

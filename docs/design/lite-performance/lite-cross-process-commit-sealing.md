@@ -151,6 +151,8 @@ reuses a sequence. Only a cut does (5.5), and every cut bumps
   - acquired: seal (5.2);
   - busy: park on `seal_epoch` with a bounded timeout, then retry.
 
+The published tail carries the strongest outstanding sync policy. Both barriers, including barriers run by dead-writer recovery, honor a pending full device flush. After that prefix is sealed, ordinary writers resume their configured barrier.
+
 The first waiter to get the lock seals for everyone published so far. Later
 waiters find themselves covered, or seal the next batch, which is
 cross-process group commit. When nobody else arrives, the waiter seals its
@@ -164,7 +166,7 @@ The append stage and the seal stage are scheduled independently.
 - A handoff waits only until admission is closed and the last admitted append is published. When no leader is running, it drives the append stage itself, without sealing.
 - After the lease goes, the releasing lane runs the seal stage (`sealAfterHandoff`), so a group with no waiters still becomes durable with no later writer. It checks the lane back in first, and keeps the store alive with its own pin, so a same-process checkout never waits behind the seal.
 - Waiters whose batch is appended help run the seal stage too.
-- A leader that keeps appending seals once it has queued a few batches (`max_unsealed_batches`), so sustained appends cannot defer the first seal indefinitely.
+- After `max_unsealed_batches` queued batches the append leader wakes the idle-flush worker to seal while appends continue. A group waiter can also drive the seal directly.
 - Group sync timing is shared by append and seal leaders, so it is an atomic.
 
 A lease release no longer needs durability. It needs every drained member's
@@ -188,8 +190,7 @@ A new holder's resync:
      valid record. Bump `cut_generation` and `seal_epoch` first (waiters
      from before the cut get `OutcomeUnknown`), then publish the shortened
      `A`, and only then zero the next header and sync.
-     - A crash after the bump leaves the long tail, which the next holder
-       cuts again. No holder ever adopts the shortened tail, and reuses a
+     - The selector marks the cut in progress before the generation bump. A crash leaves the long tail available for verification, and sealers refuse it until the verified boundary is published. No holder ever adopts the shortened tail, and reuses a
        cut sequence, under the old generation.
      - A crash after the publication leaves the discarded bytes intact
        behind the boundary, but never sealed.

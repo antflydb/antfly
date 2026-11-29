@@ -4900,6 +4900,11 @@ const RedoCommitState = struct {
     /// `writer.tail` only while it is still current.
     log_reset_generation: u32 = 0,
     tail_reset_generation: ?u32 = null,
+    /// Generation in which this handle validated its provisional checkpoint and cursor.
+    tail_cut_generation: ?u32 = null,
+    /// A synchronous writer can also inherit a peer's pipelined prefix.
+    /// Its provisional roots stay private until the next durable publication.
+    adopted_unsealed: bool = false,
     /// The first sequence this handle committed without a durability barrier
     /// (a deferred append or reclaim), or null when everything through
     /// `durable_sequence` is durable. The next barrier clears it. Caps the
@@ -8439,25 +8444,25 @@ pub const NativeFile = struct {
     /// the log geometry from disk, which only a fold under the seal lock
     /// changes. A failed barrier poisons the file for every process.
     pub fn sealAppendedTail(self: *NativeFile) !SealProgress {
-        return self.sealAppendedTailWithHeader(self.header);
+        return self.sealAppendedTailAtCheckpoint(self.activeCheckpoint());
     }
 
     /// `header` is a copy taken under the store lock: a sealing group
     /// holds no lock while another group commits on this handle.
-    fn sealAppendedTailWithHeader(self: *NativeFile, known: Header) !SealProgress {
+    fn sealAppendedTailAtCheckpoint(self: *NativeFile, known: CheckpointSlot) !SealProgress {
         const region = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         if (!region.tryLockFrontierBarrier()) return .busy;
         defer region.unlockFrontierBarrier();
         const state = region.sealState();
-        if (state.poisoned()) return error.OutcomeUnknown;
+        if (state.poisoned() or region.cutPending()) return error.OutcomeUnknown;
         const tail = region.readAppendedTail() orelse return .sealed;
         if (tail.sequence <= state.sealed_sequence) return .sealed;
+        const policy = if (tail.require_full_sync) .full_fsync else self.durability_policy;
         const io = self.runtimeIo();
         var header_bytes: [header_size]u8 = undefined;
         try readHeaderExactAt(self.file, io, &header_bytes);
         var header = try decodeHeader(&header_bytes);
-        header.checkpoints = known.checkpoints;
-        header.active_checkpoint = known.active_checkpoint;
+        header.checkpoints[header.active_checkpoint] = known;
         const previous = (try readDurableFrontier(self.allocator, self.file, io, header)) orelse return error.NativeRedoLogCorrupt;
         const own_claim = ownSidecarWriterClaim(io, if (self.sidecar_registration) |token| token.identity else if (self.redo) |*redo| redo.sidecar_identity else null);
         // A takeover, a fold or a sealer that died sealed it first. A dead
@@ -8466,11 +8471,11 @@ pub const NativeFile = struct {
         // before anyone is acknowledged.
         if (previous.frontier.sequence >= tail.sequence) {
             const frontier = previous.frontier;
-            if (!region.hasSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, self.durability_policy == .full_fsync)) {
+            if (!region.hasSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, policy == .full_fsync)) {
                 errdefer region.poisonSeal(state.sealed_sequence);
-                try self.syncRedoData();
-                if (builtin.is_test) test_seal_barrier_completions += 1;
-                self.noteSyncedRedoFrontier(region, frontier);
+                try self.syncRedoDataWithPolicy(policy);
+                if (builtin.is_test) _ = test_seal_barrier_completions.fetchAdd(1, .monotonic);
+                region.noteSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, policy == .full_fsync);
             }
             publishSealedLogState(region, .{ .salt = frontier.generation, .reset_generation = tail.reset_generation, .segment = frontier.segment, .sequence = frontier.sequence, .end_offset = frontier.end_offset }, own_claim);
             region.noteSealed(frontier.sequence);
@@ -8479,7 +8484,7 @@ pub const NativeFile = struct {
         // A failure acknowledges only what is proven durable. A readable
         // frontier a dead sealer never synced is not, until this barrier.
         var prefix = state.sealed_sequence;
-        if (region.hasSyncedFrontier(previous.frontier.sequence, previous.frontier.generation, previous.frontier.end_offset, self.durability_policy == .full_fsync))
+        if (region.hasSyncedFrontier(previous.frontier.sequence, previous.frontier.generation, previous.frontier.end_offset, policy == .full_fsync))
             prefix = @max(prefix, previous.frontier.sequence);
         errdefer region.poisonSeal(prefix);
         if (builtin.is_test) if (self.test_fail_redo_sync) |err| {
@@ -8487,7 +8492,7 @@ pub const NativeFile = struct {
             return err;
         };
         self.applyTestSyncDelay();
-        try self.syncRedoData();
+        try self.syncRedoDataWithPolicy(policy);
         prefix = @max(prefix, previous.frontier.sequence);
         self.sealCrashPoint(.after_data_sync);
         const publication = try redoFrontierSlots(header).writeNext(self.file, io, previous, .{
@@ -8501,10 +8506,10 @@ pub const NativeFile = struct {
             self.test_fail_redo_frontier_sync = null;
             return err;
         };
-        try self.syncRedoData();
+        try self.syncRedoDataWithPolicy(policy);
         self.sealCrashPoint(.after_frontier_sync);
-        if (builtin.is_test) test_seal_count += 1;
-        self.noteSyncedRedoFrontier(region, publication.frontier);
+        if (builtin.is_test) _ = test_seal_count.fetchAdd(1, .monotonic);
+        region.noteSyncedFrontier(publication.frontier.sequence, publication.frontier.generation, publication.frontier.end_offset, policy == .full_fsync);
         publishSealedLogState(region, tail, own_claim);
         region.noteSealed(tail.sequence);
         return .sealed;
@@ -8516,10 +8521,10 @@ pub const NativeFile = struct {
     /// prefix, or a cut since `cut_generation` may have removed the
     /// commit.
     pub fn sealThrough(self: *NativeFile, sequence: u64, cut_generation: u32) !void {
-        return self.sealThroughWithHeader(sequence, cut_generation, self.header);
+        return self.sealThroughAtCheckpoint(sequence, cut_generation, self.activeCheckpoint());
     }
 
-    fn sealThroughWithHeader(self: *NativeFile, sequence: u64, cut_generation: u32, known: Header) !void {
+    fn sealThroughAtCheckpoint(self: *NativeFile, sequence: u64, cut_generation: u32, known: CheckpointSlot) !void {
         const region = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         while (true) {
             const state = region.sealState();
@@ -8529,7 +8534,7 @@ pub const NativeFile = struct {
                 return error.OutcomeUnknown;
             }
             if (state.sealed_sequence >= sequence) return;
-            switch (try self.sealAppendedTailWithHeader(known)) {
+            switch (try self.sealAppendedTailAtCheckpoint(known)) {
                 .sealed => {
                     const after = region.sealState();
                     // The tail the seal covered stops short of this commit:
@@ -8548,6 +8553,7 @@ pub const NativeFile = struct {
         const region = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         self.sealCrashPoint(.before_tail_publish);
         region.publishAppendedTail(.{
+            .require_full_sync = self.durability_policy == .full_fsync,
             .salt = redo.writer.salt orelse 0,
             .reset_generation = redo.log_reset_generation,
             .segment = self.activeRedoSegment(),
@@ -8591,17 +8597,37 @@ pub const NativeFile = struct {
     /// A group's seal, captured under the store lock and run without it.
     pub const SealContext = struct {
         file: *NativeFile,
-        header: Header,
+        checkpoint: CheckpointSlot,
         pending: PendingSeal,
 
         pub fn sealThrough(self: SealContext) !void {
-            return self.file.sealThroughWithHeader(self.pending.sequence, self.pending.cut_generation, self.header);
+            return self.file.sealThroughAtCheckpoint(self.pending.sequence, self.pending.cut_generation, self.checkpoint);
         }
     };
 
+    /// A later group may already be staged locally. Publish the exact sealed
+    /// checkpoint for readers while retaining that group's private writer tip.
+    pub fn settleSealContext(self: *NativeFile, context: SealContext) void {
+        const redo = if (self.redo) |*r| r else return;
+        if (redo.unsynced_from == null or redo.tail_cut_generation != context.pending.cut_generation) return;
+        const region = (self.regionForInode() catch null) orelse return;
+        const state = region.sealState();
+        if (state.cut_generation != context.pending.cut_generation) return;
+        if (state.durableThrough() >= (redo.writer.last_sequence orelse return)) return self.settleSealed();
+        if (context.pending.sequence < redo.unsynced_from.? or state.durableThrough() < context.pending.sequence) return;
+        var header = self.durable_header orelse self.header;
+        header.checkpoints[header.active_checkpoint] = context.checkpoint;
+        self.durable_header = header;
+        redo.unsynced_from = context.pending.sequence + 1;
+        redo.durable_sequence = context.pending.sequence;
+        redo.shared.noteApplied(context.pending.sequence);
+        if (self.inode_lock_ref.load(.acquire)) |entry| inode_lock.publishCommittedSequence(entry, context.pending.sequence);
+        self.notifyPublication();
+    }
+
     pub fn sealContext(self: *NativeFile) !?SealContext {
         const pending = (try self.pendingSeal()) orelse return null;
-        return .{ .file = self, .header = self.header, .pending = pending };
+        return .{ .file = self, .checkpoint = self.activeCheckpoint(), .pending = pending };
     }
 
     /// What `sealThrough` must cover for this handle's appended commits,
@@ -8612,8 +8638,7 @@ pub const NativeFile = struct {
         if (!self.pipelined_seal) return null;
         const redo = if (self.redo) |*r| r else return null;
         if (redo.unsynced_from == null) return null;
-        const region = (try self.regionForInode()) orelse return null;
-        return .{ .sequence = redo.writer.last_sequence orelse return null, .cut_generation = region.sealState().cut_generation };
+        return .{ .sequence = redo.writer.last_sequence orelse return null, .cut_generation = redo.tail_cut_generation orelse return error.InvalidTransactionState };
     }
 
     /// After `sealThrough`: adopts a seal covering this handle's appended
@@ -8626,12 +8651,14 @@ pub const NativeFile = struct {
         if (redo.unsynced_from == null or self.transaction_header != null) return;
         const region = (self.regionForInode() catch null) orelse return;
         const appended = redo.writer.last_sequence orelse return;
-        if (region.sealState().sealed_sequence < appended) return;
+        const seal = region.sealState();
+        if (redo.tail_cut_generation != seal.cut_generation or seal.durableThrough() < appended) return;
         if (appended > redo.durable_sequence) redo.durable_sequence = appended;
         redo.unsynced_from = null;
         redo.shared.noteApplied(appended);
         self.durable_header = null;
-        self.publishRedoLogState();
+        // The sealer already published the exact frontier under the barrier.
+        // This handle can settle after a peer has rotated to another extent.
         wal_trace.recordCommit();
         self.last_synced_header = self.header;
         if (self.ledger) |state| {
@@ -8641,6 +8668,7 @@ pub const NativeFile = struct {
             state.retired_inline_bytes = 0;
         }
         self.publishCommittedSequenceToInode();
+        self.notifyPublication();
     }
 
     fn persistRedoFrontier(self: *NativeFile, writer: *redo_log.Writer) !void {
@@ -8677,7 +8705,19 @@ pub const NativeFile = struct {
             null;
         if (sealing_region) |region| try region.lockFrontierBarrier();
         defer if (sealing_region) |region| region.unlockFrontierBarrier();
-        if (sealing_region) |region| if (region.sealState().poisoned()) return error.OutcomeUnknown;
+        var policy = self.durability_policy;
+        if (sealing_region) |region| {
+            const state = region.sealState();
+            if (state.poisoned() or region.cutPending()) return error.OutcomeUnknown;
+            if (policy != .full_fsync) if (region.readAppendedTail()) |tail| {
+                if (tail.require_full_sync and tail.sequence > state.sealed_sequence) {
+                    // This synchronous writer inherited a stricter append.
+                    // Upgrade the preceding data barrier before writing its frontier.
+                    policy = .full_fsync;
+                    try self.syncRedoDataWithPolicy(policy);
+                }
+            };
+        }
         if (sealing_region != null) redo.frontier_cache = null;
         // Lifetime writer authority excludes another process. The inode
         // publication guards against reuse after another local handle commits.
@@ -8710,11 +8750,11 @@ pub const NativeFile = struct {
             break :same previous;
         };
         if (builtin.is_test) if (self.test_fail_redo_frontier_sync) |err| return err;
-        try self.syncRedoData();
+        try self.syncRedoDataWithPolicy(policy);
         redo.frontier_cache = publication;
-        if (sealing_region) |region| region.noteSealed(publication.frontier.sequence);
         if (self.regionForInode() catch null) |region| {
-            self.noteSyncedRedoFrontier(region, publication.frontier);
+            region.noteSyncedFrontier(publication.frontier.sequence, publication.frontier.generation, publication.frontier.end_offset, policy == .full_fsync);
+            if (sealing_region != null) region.noteSealed(publication.frontier.sequence);
         } else {
             self.releaseLifetimeWriterRegion();
             try slots.noteSyncedWithoutRegion(self.file, io, publication.frontier);
@@ -8722,8 +8762,12 @@ pub const NativeFile = struct {
     }
 
     fn syncRedoData(self: *NativeFile) !void {
+        try self.syncRedoDataWithPolicy(self.durability_policy);
+    }
+
+    fn syncRedoDataWithPolicy(self: *NativeFile, effective: ?antfly_platform.filesystem.DurabilityPolicy) !void {
         if (self.skip_barriers) return;
-        if (self.durability_policy) |policy|
+        if (effective) |policy|
             try antfly_platform.filesystem.syncData(self.file.handle, policy)
         else
             try self.file.sync(self.runtimeIo());
@@ -8983,7 +9027,9 @@ pub const NativeFile = struct {
         // also syncs before publishing the watermark, which advertises
         // durability.
         const needs_barrier = !self.no_sync and (!self.read_only or !holds_authority);
+        var cut_generation: ?u32 = null;
         cold_scan: while (true) {
+            if (scan_region) |r| cut_generation = inode_lock.observeRedoCut(entry, io, r);
             var torn_protected_watermark = false;
             var segment_mismatch = false;
             var live_watermark = false;
@@ -9488,6 +9534,7 @@ pub const NativeFile = struct {
             .tail_source = if (skip_scan) .unknown else if (replay_ceiling != null) .published else .own,
             .tail_fold_boundary = if (skip_scan) null else folded_through,
             .log_reset_generation = published_reset_generation,
+            .tail_cut_generation = cut_generation,
             .tail_reset_generation = if (skip_scan) null else published_reset_generation,
         };
         self.redo.?.writer.salt = outcome.generation;
@@ -10808,6 +10855,7 @@ pub const NativeFile = struct {
         if (self.cross_process_redo_reader_slot) |pin| {
             if (region != pin.region) self.releaseCrossProcessRedoReaderSlot();
         }
+        if (region) |mapped| if (self.redo) |*redo| try self.reconcileObservedCut(redo, mapped, io);
         if (self.read_only and self.header.protected_redo and
             (region == null or !region.?.hasReadyLogWriter()) and try self.refreshFencedRedoFromDisk(io))
         {
@@ -10818,8 +10866,6 @@ pub const NativeFile = struct {
         }
         const mapped = region orelse return;
         const redo: *RedoCommitState = if (self.redo) |*r| r else return error.InvalidTransactionState;
-        // Its own resume position may sit past records the cut removed.
-        if (forgetCutOverlaySuffix(redo, mapped, io)) redo.tail_source = .unknown;
 
         var extent_fence: ?inode_lock.Handle = null;
         defer if (extent_fence) |fence| fence.release(io);
@@ -11664,11 +11710,30 @@ pub const NativeFile = struct {
     /// versions this process's overlay still holds, and a peer may have
     /// reused their sequences. Drop the unsealed suffix before replay
     /// decides what it can skip; replay restores whatever survived.
-    fn forgetCutOverlaySuffix(redo: *RedoCommitState, region: *shared_lock_region.Region, io: std.Io) bool {
-        const state = region.sealState();
-        const from = redo.shared.observeCut(io, state.cut_generation, state.sealed_sequence) orelse return false;
-        redo.shared.discardUnsealedSuffix(io, from);
-        return true;
+    fn reconcileObservedCut(self: *NativeFile, redo: *RedoCommitState, region: *shared_lock_region.Region, io: std.Io) !void {
+        const generation = redo.shared.observeCut(io, region);
+        if (redo.tail_cut_generation) |seen| if (seen != generation) {
+            if (self.transaction_header != null) return error.EnrichmentWaitCanceled;
+            // A replacement can have the same sequence and entirely different
+            // roots. Restart at the physical checkpoint before applying its WAL.
+            const previous = self.durable_header;
+            self.durable_header = null;
+            self.adoptOnDiskCheckpoint(io) catch |err| {
+                self.durable_header = previous;
+                return err;
+            };
+            const slot = self.activeCheckpoint();
+            redo.unsynced_from = null;
+            redo.durable_sequence = slot.commit_sequence;
+            redo.checkpoint_sequence = slot.redo_folded_through;
+            redo.tail_source = .unknown;
+            redo.adopted_unsealed = false;
+            redo.tail_fold_boundary = null;
+            redo.frontier_cache = null;
+            self.last_synced_header = null;
+            _ = self.adoption_epoch.fetchAdd(1, .acq_rel);
+        };
+        redo.tail_cut_generation = generation;
     }
 
     fn resyncRedoTailUnderAuthority(self: *NativeFile) anyerror!void {
@@ -11708,9 +11773,7 @@ pub const NativeFile = struct {
         const region = self.regionForInode() catch null;
         const torn = if (region) |r| r.readLogStateChecked() == null else false;
         if (torn) redo.tail_source = .unknown;
-        if (region) |r| if (forgetCutOverlaySuffix(redo, r, self.runtimeIo())) {
-            redo.tail_source = .unknown;
-        };
+        if (region) |r| try self.reconcileObservedCut(redo, r, self.runtimeIo());
         if (redo.tail_source == .own) return;
         const io = self.runtimeIo();
         const entry = self.inode_lock_ref.load(.acquire) orelse return error.InvalidTransactionState;
@@ -11827,6 +11890,8 @@ pub const NativeFile = struct {
             allocator: Allocator,
             have_through: u64,
             compact: ?CompactCheckpoint = null,
+            sealed_compact: ?CompactCheckpoint = null,
+            sealed_sequence: u64,
             last_record_offset: ?u64 = null,
             first_missing: ?struct { offset: u64, sequence: u64 } = null,
             staged: std.ArrayList(u8) = .empty,
@@ -11837,6 +11902,7 @@ pub const NativeFile = struct {
                 const ctx: *@This() = @ptrCast(@alignCast(ptr.?));
                 if (record.payload.len < CompactCheckpoint.encoded_size) return error.InvalidNativeRedoRecord;
                 ctx.compact = CompactCheckpoint.decode(record.payload[0..CompactCheckpoint.encoded_size]);
+                if (record.commit_sequence == ctx.sealed_sequence) ctx.sealed_compact = ctx.compact;
                 ctx.last_record_offset = record.offset;
                 if (record.commit_sequence <= ctx.have_through or ctx.first_missing != null) return;
                 if (record.payload.len > staging_limit - ctx.staged.items.len) {
@@ -11847,7 +11913,7 @@ pub const NativeFile = struct {
                 try ctx.records.append(ctx.allocator, .{ .sequence = record.commit_sequence, .end = ctx.staged.items.len });
             }
         };
-        var scan_ctx: Scan = .{ .allocator = self.allocator, .have_through = @max(redo.shared.appliedThrough(), redo.shared.decodedThrough()) };
+        var scan_ctx: Scan = .{ .allocator = self.allocator, .sealed_sequence = if (persisted) |seal| seal.frontier.sequence else 0, .have_through = @max(redo.shared.appliedThrough(), redo.shared.decodedThrough()) };
         defer scan_ctx.staged.deinit(self.allocator);
         defer scan_ctx.records.deinit(self.allocator);
         const base = self.header.redoOffset();
@@ -11875,6 +11941,8 @@ pub const NativeFile = struct {
                     // A handle in this process may have appended the cut
                     // records: their sequences go to the next commits.
                     redo.shared.discardUnsealedSuffix(io, kept + 1);
+                    // Restart from the verified disk checkpoint after our own cut.
+                    return self.resyncRedoTailUnderAuthority();
                 } else {
                     // Another process may have published this cut and died.
                     // A handle here can still hold the versions it removed.
@@ -11955,6 +12023,7 @@ pub const NativeFile = struct {
         // keeping the physical fold boundary. Without them the next
         // transaction would build on older roots and allocator bounds while
         // claiming the recovered sequence.
+        const sealed_base = self.durable_header orelse self.header;
         if (scan.valid_count != 0) if (scan_ctx.compact) |compact| {
             const active = self.header.active_checkpoint;
             if (compact.commit_sequence > self.header.checkpoints[active].commit_sequence) {
@@ -11968,15 +12037,25 @@ pub const NativeFile = struct {
         const last = @max(scan.last_sequence orelse 0, floor, covered);
         redo.writer = redo_log.Writer.initAt(self.file, io, self.header.redoOffset(), capacity, scan.valid_bytes, if (last == 0) null else last);
         redo.writer.last_record_start = if (scan_ctx.last_record_offset) |offset| start_offset + offset else null;
-        if (scan.valid_count != 0) redo.shared.noteApplied(last);
+
         // Rebuilding a cursor can rescan the already-visible prefix. Only
         // advancing the visible sequence invalidates logical runtime state.
         // Adopted unsealed records are this handle's to seal like its own
         // appends: durable only through the frontier.
         const durable_last = if (adopted_unsealed) @max(persisted.?.frontier.sequence, covered) else last;
+        if (scan.valid_count != 0) redo.shared.noteApplied(durable_last);
+        redo.adopted_unsealed = adopted_unsealed;
         if (adopted_unsealed) {
-            if (redo.unsynced_from == null) redo.unsynced_from = durable_last + 1;
-            if (self.durable_header == null) self.durable_header = self.header;
+            redo.unsynced_from = durable_last + 1;
+            var sealed_header = sealed_base;
+            if (scan_ctx.sealed_compact) |compact| {
+                const old = sealed_header.checkpoints[sealed_header.active_checkpoint];
+                var slot = compact.toCheckpointSlot();
+                slot.redo_folded_through = old.redo_folded_through;
+                slot.redo_rotation = old.redo_rotation;
+                sealed_header.checkpoints[sealed_header.active_checkpoint] = slot;
+            }
+            self.durable_header = sealed_header;
         }
         if (durable_last > redo.durable_sequence) {
             redo.durable_sequence = durable_last;
@@ -12000,7 +12079,10 @@ pub const NativeFile = struct {
         redo.tail_fold_boundary = redo.checkpoint_sequence;
         if (promised) |state| redo.log_reset_generation = @max(redo.log_reset_generation, state.reset_generation);
         redo.tail_reset_generation = redo.log_reset_generation;
-        if (needs_publication and !already_published) self.publishRedoLogState();
+        if (needs_publication and !already_published) {
+            const durable_end = if (adopted_unsealed) persisted.?.frontier.end_offset else redo.writer.tail;
+            self.publishRedoLogStateAt(durable_end);
+        }
     }
 
     /// The real fix for the stale-writer corruption (`UnexpectedNativePageKind`
@@ -13066,13 +13148,18 @@ pub const NativeFile = struct {
 
     fn publishRedoLogState(self: *NativeFile) void {
         const redo = if (self.redo) |*r| r else return;
+        self.publishRedoLogStateAt(redo.writer.tail);
+    }
+
+    fn publishRedoLogStateAt(self: *NativeFile, durable_end: u64) void {
+        const redo = if (self.redo) |*r| r else return;
         const region = (self.regionForInode() catch null) orelse return;
         self.claimLifetimeWriterRegion(region);
         if (self.inode_lock_ref.load(.acquire)) |entry| _ = entry.self_published_durable_sequence.fetchMax(redo.durable_sequence, .acq_rel);
         region.publishReadyLogStateForClaim(.{
             .checkpoint_sequence = redo.checkpoint_sequence,
             .durable_sequence = redo.syncedSequence(),
-            .durable_offset = redo.writer.tail,
+            .durable_offset = durable_end,
             .fold_start_offset = redo.fold_start_offset,
             .segment = if (self.activeCheckpoint().redo_rotation) |rotation| rotation.active else 0,
             .reset_generation = redo.log_reset_generation,
@@ -21538,7 +21625,12 @@ pub const NativeFile = struct {
     /// whole point: every reader is pinned to a (C, M) pair captured
     /// together, not forced to derive M from C itself on every read.
     pub fn readMark(self: *const NativeFile, checkpoint: CheckpointSlot) u64 {
-        if (checkpoint.commit_sequence == self.activeCheckpoint().commit_sequence) return self.committedSequence();
+        if (checkpoint.commit_sequence == self.activeCheckpoint().commit_sequence) {
+            // A writer reads the verified append prefix it is extending.
+            // Serving readers pin their published checkpoint separately.
+            if (self.transaction_header != null and self.hasPipelinedRoots()) return checkpoint.commit_sequence;
+            return self.committedSequence();
+        }
         return checkpoint.commit_sequence;
     }
 
@@ -24283,8 +24375,17 @@ pub const NativeFile = struct {
         self.publishCommittedSequenceToInode();
     }
 
+    fn hasPipelinedRoots(self: *const NativeFile) bool {
+        return self.pipelined_seal or (if (self.redo) |*redo| redo.adopted_unsealed and redo.unsynced_from != null else false);
+    }
+
+    pub fn servingCheckpoint(self: *const NativeFile) CheckpointSlot {
+        if (self.hasPipelinedRoots()) if (self.durable_header) |header| return header.checkpoints[header.active_checkpoint];
+        return self.activeCheckpoint();
+    }
+
     fn notifyPublication(self: *NativeFile) void {
-        if (self.publication_observer) |observer| observer.notify(observer.context, self.activeCheckpoint(), self.checkpoint_publication_uncertain);
+        if (self.publication_observer) |observer| observer.notify(observer.context, self.servingCheckpoint(), self.checkpoint_publication_uncertain);
     }
 
     /// Opts this handle's durability barriers into the raw `syncData`
@@ -25088,7 +25189,7 @@ fn publishSealedLogState(region: *shared_lock_region.Region, tail: shared_lock_r
 /// A dead lease holder may leave pipelined appends published but unsealed,
 /// its own or ones it adopted, with their writers still waiting. Seal what
 /// verifies past the frontier and cut the rest, under the seal lock.
-fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
+fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, caller_policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     if (!header.protected_redo) return;
     if (region.readAppendedTail() == null) return;
     try region.lockFrontierBarrier();
@@ -25096,6 +25197,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     const state = region.sealState();
     if (state.poisoned()) return error.OutcomeUnknown;
     const tail = region.readAppendedTail() orelse return;
+    const policy = if (tail.require_full_sync) .full_fsync else caller_policy;
     const previous = (try NativeFile.readDurableFrontier(allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
     const sealed_through = @max(previous.frontier.sequence, checkpoint.redo_folded_through);
     if (tail.sequence <= @max(sealed_through, state.sealed_sequence)) return;
@@ -39041,8 +39143,8 @@ test "lite redo log cold open tolerates a corrupt-looking record at or past the 
 
 /// Full-log rescans by a stale same-process writer's refresh.
 var test_stale_writer_full_scans: u32 = 0;
-var test_seal_count: u32 = 0;
-var test_seal_barrier_completions: u32 = 0;
+var test_seal_count: std.atomic.Value(u32) = .init(0);
+var test_seal_barrier_completions: std.atomic.Value(u32) = .init(0);
 pub var test_page_bound_raises: u32 = 0;
 /// Fork tests: dead-writer recovery exits after publishing a cut and
 /// before erasing the cut bytes.
@@ -42949,16 +43051,16 @@ test "lite commit sealing: an idle pipelined append is sealed by its own waiter"
     try std.testing.expect(region.sealState().sealed_sequence < pending.sequence);
     try std.testing.expect((try sealedFrontierForTest(&file)).sequence < pending.sequence);
 
-    const seals = test_seal_count;
+    const seals = test_seal_count.load(.monotonic);
     try file.sealThrough(pending.sequence, pending.cut_generation);
-    try std.testing.expectEqual(seals + 1, test_seal_count);
+    try std.testing.expectEqual(seals + 1, test_seal_count.load(.monotonic));
     try std.testing.expectEqual(pending.sequence, (try sealedFrontierForTest(&file)).sequence);
     // Other processes' readers see it once acknowledged, though no lease
     // holder published it.
     try std.testing.expectEqual(pending.sequence, region.readLogStateChecked().?.durable_sequence);
     // Covered already: no second barrier.
     try file.sealThrough(pending.sequence, pending.cut_generation);
-    try std.testing.expectEqual(seals + 1, test_seal_count);
+    try std.testing.expectEqual(seals + 1, test_seal_count.load(.monotonic));
     file.settleSealed();
     try std.testing.expect(try file.pendingSeal() == null);
     try expectRedoDocument(&file, "idle", "one");
@@ -42967,6 +43069,35 @@ test "lite commit sealing: an idle pipelined append is sealed by its own waiter"
     defer reopened.close();
     try expectRedoDocument(&reopened, "idle", "one");
     try expectRedoDocument(&reopened, "before", "zero");
+}
+
+test "lite commit sealing: an ordinary sealer honors the strongest pending writer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "mixed-seal.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, std.testing.io, path, .{}, 64 * 1024);
+        defer setup.close();
+    }
+    var file = try openPipelinedForTest(path);
+    defer file.close();
+    const region = (try file.regionForInode()).?;
+    file.durability_policy = .full_fsync;
+    _ = try appendPipelinedForTest(&file, path, "strict", "one");
+    file.durability_policy = .default;
+    const later = try appendPipelinedForTest(&file, path, "ordinary", "two");
+    try std.testing.expect(region.readAppendedTail().?.require_full_sync);
+    try file.sealThrough(later.sequence, later.cut_generation);
+    const frontier = try sealedFrontierForTest(&file);
+    try std.testing.expect(region.hasSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, true));
+    file.settleSealed();
+    const next = try appendPipelinedForTest(&file, path, "ordinary", "three");
+    try std.testing.expect(!region.readAppendedTail().?.require_full_sync);
+    try file.sealThrough(next.sequence, next.cut_generation);
+    file.settleSealed();
 }
 
 // §5.5: the next holder adopts a peer's published, unsealed tail without a
@@ -43002,13 +43133,24 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
     const foreign = region.readAppendedTail().?;
     try std.testing.expect(region.sealState().sealed_sequence < foreign.sequence);
 
-    const seals = test_seal_count;
-    const pending = try appendPipelinedForTest(&file, path, "own", "two");
+    const seals = test_seal_count.load(.monotonic);
+    const pending = pending: {
+        var lease = try lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        try file.beginTransaction();
+        errdefer file.abortTransaction();
+        try expectRedoDocument(&file, "foreign", "one");
+        try std.testing.expectEqual((try sealedFrontierForTest(&file)).end_offset, region.readLogStateChecked().?.durable_offset);
+        try std.testing.expect(file.servingCheckpoint().commit_sequence < foreign.sequence);
+        try file.putDocument("own", "two");
+        try file.commitTransactionWithDurability(false, null);
+        break :pending (try file.pendingSeal()).?;
+    };
     try std.testing.expectEqual(foreign.sequence + 1, pending.sequence);
     // Adopting cost no barrier.
-    try std.testing.expectEqual(seals, test_seal_count);
+    try std.testing.expectEqual(seals, test_seal_count.load(.monotonic));
     try file.sealThrough(pending.sequence, pending.cut_generation);
-    try std.testing.expectEqual(seals + 1, test_seal_count);
+    try std.testing.expectEqual(seals + 1, test_seal_count.load(.monotonic));
     try std.testing.expectEqual(pending.sequence, (try sealedFrontierForTest(&file)).sequence);
 
     var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
@@ -43067,6 +43209,10 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
         const left = if (point == .cut_invalidated) lost.sequence else lost.sequence - 1;
         try std.testing.expectEqual(left, region.readAppendedTail().?.sequence);
         try std.testing.expect(region.sealState().cut_generation != lost.cut_generation);
+        if (point == .cut_invalidated) {
+            try std.testing.expectError(error.OutcomeUnknown, writer.sealAppendedTail());
+            try std.testing.expect(region.sealState().sealed_sequence < lost.sequence);
+        }
         try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
         var next = try openPipelinedForTest(path);
         defer next.close();
@@ -43119,14 +43265,16 @@ test "lite commit sealing: a warm process drops a version a peer cut and replace
     try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
 
     try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
+    writer.settleSealed();
+    try std.testing.expect(writer.committedSequence() < lost.sequence);
     // The tail is back at the cut sequence: nothing above it to evict.
     try std.testing.expectEqual(lost.sequence, (try writer.regionForInode()).?.readAppendedTail().?.sequence);
-    try writer.refreshCrossProcessRedoOverlay();
-    try expectRedoDocument(&writer, "swap", "replacement");
     var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
     defer reader.close();
     try expectRedoDocument(&reader, "swap", "replacement");
     try expectRedoDocument(&reader, "kept", "one");
+    try writer.refreshCrossProcessRedoOverlay();
+    try expectRedoDocument(&writer, "swap", "replacement");
 }
 
 test "lite commit sealing: a torn published tail is cut and its waiter gets an unknown outcome" {
@@ -43395,9 +43543,9 @@ test "lite commit sealing: a writer killed at each boundary keeps every acknowle
         // barrier, with a matching proof and the watermark, may acknowledge it.
         if (boundary == .after_seal_frontier_write or boundary == .after_seal_frontier_sync) {
             const tail = region.readAppendedTail().?;
-            const completions = test_seal_barrier_completions;
+            const completions = test_seal_barrier_completions.load(.monotonic);
             try std.testing.expectEqual(NativeFile.SealProgress.sealed, try file.sealAppendedTail());
-            try std.testing.expectEqual(completions + 1, test_seal_barrier_completions);
+            try std.testing.expectEqual(completions + 1, test_seal_barrier_completions.load(.monotonic));
             const frontier = try sealedFrontierForTest(&file);
             try std.testing.expectEqual(tail.sequence, frontier.sequence);
             try std.testing.expect(region.hasSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, file.durability_policy == .full_fsync));

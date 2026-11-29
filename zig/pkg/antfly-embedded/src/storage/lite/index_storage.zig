@@ -306,24 +306,28 @@ const CatalogWrite = struct {
     }
 };
 
-/// `<base>/indexes/<name>/index`, the fence scope of an index's files and
-/// definitions (`Store.submitIndexPlanForScopes`), or null outside one.
-fn indexScope(buffer: []u8, path: []const u8) ?[]const u8 {
-    const marker = "/indexes/";
-    const at = std.mem.indexOf(u8, path, marker) orelse return null;
-    const name_start = at + marker.len;
-    const name_end = name_start + (std.mem.indexOfScalar(u8, path[name_start..], '/') orelse return null);
-    return std.fmt.bufPrint(buffer, "{s}/index", .{path[0..name_end]}) catch null;
+const indexScope = @import("redo_overlay.zig").indexFileScope;
+
+test "lite detached index scope preserves long catalog names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const name: [512]u8 = @splat('q');
+    const base = "__antfly_lite/indexes/" ++ name;
+    var short: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(base ++ "/index", (try indexScope(&short, arena.allocator(), base ++ "/segments/1")).?);
 }
 
 /// A detached writer's file write must not land over a newer owner's
 /// version of that index (redo-diverted writes leave the catalog root that
 /// admission compares in place); the per-index fence refuses it.
 fn submitCatalogWrite(self: *Store, mutation: *CatalogWrite, durable: bool) !void {
+    if (self.docs.write_target == null) return self.docs.submitIndexMutation(mutation, CatalogWrite.apply, durable);
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
     var first: [512]u8 = undefined;
     var second: [512]u8 = undefined;
-    const scope = indexScope(&first, mutation.path);
-    const target = if (mutation.kind == .rename) indexScope(&second, mutation.value) else null;
+    const scope = try indexScope(&first, arena.allocator(), mutation.path);
+    const target = if (mutation.kind == .rename) try indexScope(&second, arena.allocator(), mutation.value) else null;
     if (scope != null and target != null and !std.mem.eql(u8, scope.?, target.?))
         return self.docs.submitIndexMutationForScopes(&.{ scope.?, target.? }, mutation, CatalogWrite.apply);
     if (scope orelse target) |only| return self.docs.submitIndexMutationForScope(only, mutation, CatalogWrite.apply, durable);
@@ -2589,9 +2593,9 @@ test "lite artifact leases close without reentering writer admission" {
     var source = try docs.openArtifactSource("/segment");
     defer source.close();
     var admission: Admission = .{};
-    docs.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
+    docs.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
     source.close();
-    docs.writer_admission = null;
+    docs.setWriterAdmission(null);
     try std.testing.expectEqual(@as(usize, 0), admission.calls);
     try docs.maintainOnce(false);
     var cursor = try docs.file.metadataCatalogCursor(docs.file.activeCheckpoint(), native.NativeFile.artifact_lease_key_prefix);

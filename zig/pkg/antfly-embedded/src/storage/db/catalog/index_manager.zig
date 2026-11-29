@@ -28025,6 +28025,9 @@ pub const IndexManager = struct {
                 entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
                 return .deferred;
             }
+            // A change refresh can enqueue a whole segment for routing.
+            // Finish it after releasing both publication locks.
+            defer entry.persistent.settleVersionLocations();
             defer entry.apply_mutex.unlock();
             entry.merge_delta_mutex.lockUncancelable(entry.io);
             defer entry.merge_delta_mutex.unlock(entry.io);

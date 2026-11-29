@@ -298,6 +298,7 @@ comptime {
 /// The redo a lease holder appended and published without syncing: its
 /// run (log salt, reset generation, active segment) and its end.
 pub const AppendedTail = struct {
+    require_full_sync: bool = false,
     salt: u64,
     reset_generation: u32,
     segment: u32,
@@ -314,6 +315,10 @@ pub const SealState = struct {
     cut_generation: u32,
     /// 0, or 1 + the last sealed sequence once a barrier failed.
     poison_sequence: u64,
+
+    pub fn durableThrough(self: SealState) u64 {
+        return if (self.poison_sequence != 0) self.poison_sequence - 1 else self.sealed_sequence;
+    }
 
     pub fn poisoned(self: SealState) bool {
         return self.poison_sequence != 0;
@@ -1337,9 +1342,26 @@ pub const Region = struct {
     /// returned and before anything syncs it. Lease holder only (a cut runs
     /// under the lease too). A writer that dies anywhere in here leaves the
     /// previous publication current and whole.
+    const cut_in_progress: u64 = 1 << 63;
+    const full_sync_pending: u64 = 1 << 62;
+    const publication_mask = full_sync_pending - 1;
+
+    /// Set before invalidating waiters and cleared by the publication of the
+    /// verified prefix. A dead cutter leaves the old slot readable for the
+    /// next verifier, but no sealer may promote it to a durable frontier.
+    pub fn cutPending(self: *const Region) bool {
+        return self.sealBlock().tail_published.load(.acquire) & cut_in_progress != 0;
+    }
+
     pub fn publishAppendedTail(self: *Region, tail: AppendedTail) void {
         const block = self.sealBlock();
-        const next = block.tail_published.load(.acquire) +% 1;
+        const previous = block.tail_published.load(.acquire);
+        const number = previous & publication_mask;
+        const next = if (number == publication_mask) 2 else number + 1;
+        // The next sealer covers the whole prefix. Keep its strongest
+        // outstanding barrier request through every intervening append.
+        const full_sync = tail.require_full_sync or (previous & full_sync_pending != 0 and
+            block.slots[@intCast(number & 1)].sequence.load(.monotonic) > block.sealed_sequence.load(.acquire));
         const slot = &block.slots[@intCast(next & 1)];
         slot.salt.store(tail.salt, .monotonic);
         slot.sequence.store(tail.sequence, .monotonic);
@@ -1349,7 +1371,7 @@ pub const Region = struct {
         slot.stamp.store(next, .monotonic);
         slot.check.store(TailSlot.checksum(tail.salt, tail.sequence, tail.end_offset, tail.reset_generation, tail.segment, next), .release);
         if (builtin.is_test) if (test_tail_publish_crash) std.c._exit(0);
-        block.tail_published.store(next, .release);
+        block.tail_published.store(next | (if (full_sync) full_sync_pending else 0), .release);
     }
 
     /// Fork tests: the process exits after filling the next tail slot and
@@ -1361,11 +1383,13 @@ pub const Region = struct {
     pub fn readAppendedTail(self: *const Region) ?AppendedTail {
         const block = self.sealBlock();
         while (true) {
-            const published = block.tail_published.load(.acquire);
+            const selector = block.tail_published.load(.acquire);
+            const published = selector & publication_mask;
             if (published == 0) return null;
             const slot = &block.slots[@intCast(published & 1)];
             const check = slot.check.load(.acquire);
             const tail: AppendedTail = .{
+                .require_full_sync = selector & full_sync_pending != 0,
                 .salt = slot.salt.load(.monotonic),
                 .reset_generation = slot.reset_generation.load(.monotonic),
                 .segment = slot.segment.load(.monotonic),
@@ -1374,7 +1398,7 @@ pub const Region = struct {
             };
             const stamp = slot.stamp.load(.monotonic);
             if (stamp == published and check == TailSlot.checksum(tail.salt, tail.sequence, tail.end_offset, tail.reset_generation, tail.segment, stamp) and
-                block.tail_published.load(.acquire) == published)
+                block.tail_published.load(.acquire) == selector)
                 return if (tail.sequence == 0) null else tail;
             std.atomic.spinLoopHint();
         }
@@ -1409,6 +1433,7 @@ pub const Region = struct {
     /// cannot know whether their records survived.
     pub fn noteCut(self: *Region) void {
         const block = self.sealBlock();
+        _ = block.tail_published.fetchOr(cut_in_progress, .acq_rel);
         _ = block.cut_generation.fetchAdd(1, .acq_rel);
         announceSeal(block);
     }
