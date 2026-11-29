@@ -50118,6 +50118,38 @@ test "planned attention helpers reject stale command records" {
     try std.testing.expect(!plannedContractAllowsPagedAttention(stale_linear));
 }
 
+test "metal host attention blocks reuse staged residuals and planned F32 FFN scratch" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+    const width = 64;
+    const hidden = 16;
+    const intermediate = 32;
+    const zeros: [width * hidden]f32 = @splat(0);
+    for ([_][2]usize{ .{ width, hidden }, .{ hidden, intermediate }, .{ hidden, intermediate }, .{ intermediate, hidden }, .{ hidden, width } }, 0..) |shape, slot| {
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_prepare_linear(runtime, slot, &zeros, &zeros, shape[0], shape[1]));
+    }
+    const disabled = std.math.maxInt(usize);
+    const key_bytes = CompressedKeyFormat.polar4.keyRowBytes(1, width);
+    const key: [key_bytes]u8 = @splat(0);
+    const qkv: [width]f32 = @splat(0);
+    var residual: [hidden]f32 = undefined;
+    var output: [hidden]f32 = undefined;
+    var warm_allocations: u64 = 0;
+    for (0..2) |iteration| {
+        for (&residual, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + iteration)) - 6;
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, width, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output));
+        try std.testing.expectEqualSlices(f32, &residual, &output);
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block(runtime, 0, &qkv, &qkv, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, width, hidden, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
+        try std.testing.expectEqualSlices(f32, &residual, &output);
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block_q_slot(runtime, 0, &residual, 4, &qkv, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, hidden, width, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
+        try std.testing.expectEqualSlices(f32, &residual, &output);
+        const allocations = runtimeMemorySnapshot(runtime).graph_plan_allocations;
+        if (iteration == 0) warm_allocations = allocations else try std.testing.expectEqual(warm_allocations, allocations);
+    }
+    try std.testing.expect(antfly_metal_dense_prefill_output(runtime, 6, width * @sizeOf(f32)) != null);
+}
+
 test "metal native graph planner adopts existing eager projection storage" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
