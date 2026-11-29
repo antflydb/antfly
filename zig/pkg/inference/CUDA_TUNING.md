@@ -200,10 +200,15 @@ Graph replay reconstructs the captured allocation interval from that learned
 shape and validates the complete iteration, including uncaptured prefix and
 tail work. A phase/count mismatch invalidates the graph before launch.
 
-CUDA packs the replay operands into a single allocation with 256-byte aligned
-starts. Admission uses the full footprint including padding. The allocation
-must fit the request's scratch, backend and combined memory limits. With no request budget, the
-ceiling defaults to 512 MiB. `ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB` may
+CUDA packs the replay operands into one allocation with 256-byte aligned
+starts. Automatic plans can share a region when the eager iteration reused
+the same address for equal-size operands and returned it to the idle pool
+at the iteration boundary. Values that survive the boundary have independent
+regions. An outstanding lease prevents
+dispatch or replay from claiming that region again. Admission uses the
+physical footprint including padding and honors the request's scratch, backend
+and combined memory limits. Without a request budget the ceiling is 512 MiB.
+`ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB` may
 narrow this ceiling but cannot widen request-level policy. An oversized or
 overflowed plan is disabled before any new pinned allocation: automatic graph
 mode remains eager, while required graph mode fails through its normal
