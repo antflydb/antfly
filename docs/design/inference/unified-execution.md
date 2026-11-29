@@ -3872,3 +3872,30 @@ Candidate-only p95 was 9.92/9.90 ms and baseline-only p95 was
 10.01/12.50 ms. Baseline timing remains too variable for a qualified
 latency claim. The receipt is
 `7f3145d83769e09c85d8119ec008ee7cd7d5e09b533b8482297ab05308774fa8`.
+
+### Tier-one Native CPU HTTP comparison at `dc5b5f8072`
+
+The Native CPU run used the same optimized baseline and candidate server
+binaries as the Metal comparison above. The frozen baseline was
+`9e4af7f847`. AA, ABBA, and BB each used 16 measured requests per side
+per workload. All nine workloads matched responses, with zero request
+failures. The official Google Gemma 4 E4B QAT checkpoint was shared.
+
+| Workload | Baseline p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Whisper Small | 672.76 / 682.34 | 672.00 / 726.95 |
+| EmbeddingGemma 2 text | 17.60 / 17.75 | 17.58 / 17.83 |
+| LightOnOCR-3-0.8B | 6931.17 / 6985.12 | 6865.42 / 6973.89 |
+| GLiNER 2.5 | 15.51 / 15.72 | 15.51 / 23.83 |
+| Qwen3 | 1479.85 / 1495.88 | 1468.12 / 1475.97 |
+| Gemma 4 E4B text | 7958.33 / 8133.16 | 3046.08 / 3089.79 |
+| Gemma 4 E4B image | 5498.84 / 5541.51 | 3606.50 / 3626.45 |
+| Gemma 4 E4B audio | 1282.23 / 1312.87 | 954.06 / 982.12 |
+| Gemma 4 E4B video | 5123.91 / 5177.11 | 2978.31 / 2987.67 |
+
+Whisper and GLiNER missed tail parity in ABBA, even though their
+candidate-only p95 measurements were 676.94/677.83 ms and 15.72/15.73
+ms respectively. Baseline-only Gemma 4 image p95 varied from 5545.26 ms
+to 6022.20 ms. The affected tail gates remain open. This receipt covers
+the named revision and fixtures. Its SHA-256 is
+`2998d99cfe960faa031a02178c22e9aca9c8be3e5a063c095b0f20f95a4437e2`.
