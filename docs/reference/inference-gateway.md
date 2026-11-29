@@ -753,3 +753,37 @@ Once SSE headers commit, a timeout or disconnect terminates the stream; a second
 JSON response would corrupt it. Retain the initial `X-Request-ID` for correlation
 and treat an incomplete stream as an unknown outcome. Stalled streams consume the
 same total invocation budget as streams that keep producing output.
+
+### Moving an existing provider API to equivalent ingress
+
+A database operator can keep the logical provider URL in existing recipes and
+configure a different HTTPS ingress for future inference. Set the following
+environment variable on each database worker that executes the affected work
+and restart those workers:
+
+```sh
+ANTFLY_PROVIDER_EQUIVALENT_ROUTE="https://public.example/ai/v1 https://private.example/ai/v1"
+```
+
+Both bases must refer to the same logical deployment, including authorization
+audience, tenant isolation, available model revisions, and inference behavior.
+The operator attests that equivalence for **every** caller of the logical base
+in the process. The transport forwards the request's provider credentials.
+Keep separate deployments, mutable aliases pointing to different weights, and
+credentials selecting different tenants outside this mapping. Presigned URLs
+and providers that sign the original HTTP host require their own adapter support.
+
+Use the exact logical base spelling from the existing configuration. The pair
+accepts HTTPS DNS names with an optional port and an explicit API path without
+a trailing slash. The client preserves the operation path and query, verifies
+TLS for the destination, and disables redirects and ambient cookies for mapped
+requests. The mapping applies to provider HTTP clients, including named
+inference connections. It does not change endpoint selection for unrelated bases.
+
+For a legacy corpus, **keep its producer and index declarations intact**.
+The stored URL remains the logical identity on both sides of the upgrade.
+Switch the transport and retry a failed item. Confirm the request at the new
+ingress and compare a previously accepted artifact generation or vector before
+and after. Editing a declaration to remove the URL is a different migration
+and can invalidate artifacts. Prompt, model, and index edits retain their
+existing invalidation behavior.

@@ -1,0 +1,62 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+const std = @import("std");
+const builtin = @import("builtin");
+const Route = @import("httpx").EquivalentRoute;
+
+// Read the node operator's assertion once. Stable storage also keeps pooled
+// transports independent of the lifetime of an embedding entry or reload.
+const State = enum(u8) { unread, invalid, ready };
+var state = std.atomic.Value(State).init(.unread);
+var mutex: std.atomic.Mutex = .unlocked;
+var storage: [4096]u8 = undefined;
+var route: ?Route = null;
+
+pub fn configured() !?Route {
+    if (comptime !builtin.link_libc or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) return null;
+    switch (state.load(.acquire)) {
+        .ready => return route,
+        .invalid => return error.InvalidEquivalentRoute,
+        .unread => {},
+    }
+    while (!mutex.tryLock()) std.atomic.spinLoopHint();
+    defer mutex.unlock();
+    if (state.load(.monotonic) == .unread) {
+        errdefer state.store(.invalid, .release);
+        if (std.c.getenv("ANTFLY_PROVIDER_EQUIVALENT_ROUTE")) |raw| {
+            const value = std.mem.span(raw);
+            if (value.len > storage.len) return error.InvalidEquivalentRoute;
+            @memcpy(storage[0..value.len], value);
+            var fields = std.mem.tokenizeAny(u8, storage[0..value.len], " \t");
+            const logical = fields.next() orelse return error.InvalidEquivalentRoute;
+            const transport = fields.next() orelse return error.InvalidEquivalentRoute;
+            if (fields.next() != null) return error.InvalidEquivalentRoute;
+            route = try Route.init(logical, transport);
+        }
+        state.store(.ready, .release);
+    }
+    if (state.load(.monotonic) == .invalid) return error.InvalidEquivalentRoute;
+    return route;
+}
+
+test "provider clients share the same operator route over their lifetimes" {
+    const first = try configured();
+    const next = try configured();
+    if (first) |binding| {
+        try std.testing.expectEqualStrings(binding.logical, next.?.logical);
+        try std.testing.expectEqualStrings(binding.transport, next.?.transport);
+    } else try std.testing.expect(next == null);
+}
