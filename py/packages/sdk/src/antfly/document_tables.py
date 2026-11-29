@@ -1,8 +1,8 @@
 """Map a document unit's extracted cells into records for AntflyClient.batch."""
 
-from collections.abc import Callable, Iterator, Mapping
 import hashlib
 import json
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 
 

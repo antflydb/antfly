@@ -120,6 +120,8 @@ const Styles = struct {
             2 => "0.00",
             3 => "#,##0",
             4 => "#,##0.00",
+            5, 6 => "$#,##0;($#,##0)",
+            7, 8 => "$#,##0.00;($#,##0.00)",
             9 => "0%",
             10 => "0.00%",
             14 => "m/d/yy",
@@ -131,6 +133,8 @@ const Styles = struct {
             20 => "h:mm",
             21 => "h:mm:ss",
             22 => "m/d/yy h:mm",
+            37, 38 => "#,##0;(#,##0)",
+            39, 40 => "#,##0.00;(#,##0.00)",
             45 => "mm:ss",
             else => {
                 unresolved.* = true;
@@ -148,28 +152,7 @@ const Styles = struct {
         if (std.mem.indexOfAny(u8, fmt, "ymdhsYMDHS") != null) {
             if (try @import("workbook_datetime.zig").display(a, fmt, try std.fmt.parseFloat(f64, raw), self.date1904)) |formatted| return formatted;
         }
-        const percent = std.mem.endsWith(u8, fmt, "%");
-        const number_pattern = if (percent) fmt[0 .. fmt.len - 1] else fmt;
-        const grouped = std.mem.startsWith(u8, number_pattern, "#,##");
-        const pattern = if (grouped) number_pattern[4..] else number_pattern;
-        if (eql(u8, pattern, "0") or (std.mem.startsWith(u8, pattern, "0.") and std.mem.allEqual(u8, pattern[2..], '0') and pattern.len <= 17)) {
-            const num = try std.fmt.parseFloat(f64, raw);
-            const precision = pattern.len -| 2;
-            var out: std.Io.Writer.Allocating = .init(a);
-            try out.writer.printFloat(num * (if (percent) @as(f64, 100) else 1), .{ .mode = .decimal, .precision = precision });
-            if (grouped) {
-                const digits = out.written();
-                const point = std.mem.indexOfScalar(u8, digits, '.') orelse digits.len;
-                var separated: std.Io.Writer.Allocating = .init(a);
-                for (digits, 0..) |digit, i| {
-                    if (i > 0 and i < point and (point - i) % 3 == 0 and std.ascii.isDigit(digits[i - 1])) try separated.writer.writeByte(',');
-                    try separated.writer.writeByte(digit);
-                }
-                out = separated;
-            }
-            if (percent) try out.writer.writeByte('%');
-            return out.written();
-        }
+        if (try @import("workbook_number.zig").display(a, fmt, try std.fmt.parseFloat(f64, raw))) |formatted| return formatted;
         unresolved.* = true;
         return raw;
     }
@@ -233,6 +216,7 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
                 rows = @max(rows, row + 1);
                 if (tag.closing or tag.empty) row += 1;
             }
+            if (active and !tag.closing and eql(u8, local, "v") and eql(u8, kind, "str")) raw_value = "";
             if (!eql(u8, local, "c")) continue;
             if (!tag.closing) {
                 if (active) return error.InvalidWorkbook;
