@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.extraction_request_read_cache_dtype import ExtractionRequestReadCacheDtype
 from ..models.extraction_schema_version import ExtractionSchemaVersion
 from ..types import UNSET, Unset
 
@@ -46,6 +47,12 @@ class ExtractionRequest:
                 Reading and extraction share document adapters and preserve independent source grouping.
             inputs (list[ExtractionInput] | Unset):
             options (ExtractionOptions | Unset):
+            read_cache_dtype (ExtractionRequestReadCacheDtype | Unset): Optional attention cache format for the native
+                LightOnOCR-3 reader
+                used by the documents input. The experimental polar4 and turbo3
+                formats require supported CUDA attention geometry. Applies to OCR
+                performed for this request. Existing read artifacts reuse their
+                published text and do not accept this option.
     """
 
     model: str
@@ -56,6 +63,7 @@ class ExtractionRequest:
     documents: list[DocumentSource] | Unset = UNSET
     inputs: list[ExtractionInput] | Unset = UNSET
     options: ExtractionOptions | Unset = UNSET
+    read_cache_dtype: ExtractionRequestReadCacheDtype | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -91,6 +99,10 @@ class ExtractionRequest:
         if not isinstance(self.options, Unset):
             options = self.options.to_dict()
 
+        read_cache_dtype: str | Unset = UNSET
+        if not isinstance(self.read_cache_dtype, Unset):
+            read_cache_dtype = self.read_cache_dtype.value
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -111,6 +123,8 @@ class ExtractionRequest:
             field_dict["inputs"] = inputs
         if options is not UNSET:
             field_dict["options"] = options
+        if read_cache_dtype is not UNSET:
+            field_dict["read_cache_dtype"] = read_cache_dtype
 
         return field_dict
 
@@ -168,6 +182,13 @@ class ExtractionRequest:
         else:
             options = ExtractionOptions.from_dict(_options)
 
+        _read_cache_dtype = d.pop("read_cache_dtype", UNSET)
+        read_cache_dtype: ExtractionRequestReadCacheDtype | Unset
+        if isinstance(_read_cache_dtype, Unset):
+            read_cache_dtype = UNSET
+        else:
+            read_cache_dtype = ExtractionRequestReadCacheDtype(_read_cache_dtype)
+
         extraction_request = cls(
             model=model,
             schema=schema,
@@ -177,6 +198,7 @@ class ExtractionRequest:
             documents=documents,
             inputs=inputs,
             options=options,
+            read_cache_dtype=read_cache_dtype,
         )
 
         extraction_request.additional_properties = d

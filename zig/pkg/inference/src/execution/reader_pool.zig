@@ -25,11 +25,45 @@ pub const AdmissionWait = struct {
     last_progress_ns: u64,
     observed_steps: u64 = 0,
     retry_delay_ns: u64 = std.time.ns_per_ms,
+    retried_changed_epoch: bool = false,
 
     pub fn nextRetryDelayNs(self: *AdmissionWait) u64 {
         const delay = self.retry_delay_ns;
         self.retry_delay_ns = @min(delay * 2, 10 * std.time.ns_per_ms);
         return delay;
+    }
+
+    /// External pressure and progress can change without a ledger refund.
+    const watchdog_ns = 100 * std.time.ns_per_ms;
+
+    pub fn canRetry(self: *AdmissionWait, now: u64, steps: ?u64, deadline: ?u64) bool {
+        if (self.expired(now, steps)) return false;
+        return if (deadline) |end| end -| now > watchdog_ns else true;
+    }
+
+    pub fn waitForRetry(
+        self: *AdmissionWait,
+        control: Control,
+        controller: ?*@import("../runtime/tier/memory.zig").AdmissionController,
+        observed_capacity: u32,
+        now: u64,
+    ) !void {
+        if (controller) |capacity| {
+            if (control.io) |io| {
+                const remaining = if (control.deadline_ns) |end| end -| now else std.math.maxInt(u64);
+                const current = capacity.capacityEpoch();
+                if (current != observed_capacity and !self.retried_changed_epoch) {
+                    self.retried_changed_epoch = true;
+                    return;
+                }
+                // A failed compound reservation can refund its own charge.
+                // Repeated self-refunds must not turn the wait into a spin.
+                self.retried_changed_epoch = false;
+                try capacity.waitForCapacityChange(io, current, @min(watchdog_ns, remaining -| watchdog_ns));
+                return;
+            }
+        }
+        platform.time.sleepNs(self.nextRetryDelayNs());
     }
 
     pub fn expired(self: *AdmissionWait, now: u64, steps: ?u64) bool {

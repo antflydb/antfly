@@ -18,6 +18,7 @@
 //! this owner selects artifacts, constructs/prepares a session, and transfers
 //! its retained lease only after all post-construction checks have succeeded.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 pub const ModelSource = @import("model_source.zig").ModelSource;
 pub const PublishedArtifacts = @import("../registry/published_artifacts.zig").PublishedArtifacts;
@@ -420,7 +421,8 @@ fn loadPreferredWithArtifactsImpl(
             defer loaded.deinit();
             if (control) |active| try active.check();
             if (managed_admission) {
-                if (loaded.session.executionCapabilities().measured_resident_weights) |weight_bytes| {
+                const measured = loaded.session.executionCapabilities().measured_resident_weights orelse session_factory.getEagerCudaMediaResidentBytes(loaded.session);
+                if (measured) |weight_bytes| {
                     const construction_bytes = resident_amounts.backend_weight_bytes;
                     resident_amounts.backend_weight_bytes = switch (backend) {
                         .cuda => try session_factory.retainedCudaMirrorWeightBytes(construction_bytes, weight_bytes),
@@ -429,8 +431,8 @@ fn loadPreferredWithArtifactsImpl(
                         else
                             return error.ResourceLimitExceeded,
                     };
-                    std.log.info("model_weight_residency backend={s} construction_bytes={d} measured_weight_bytes={d} retained_weight_bytes={d}", .{
-                        @tagName(backend), construction_bytes, weight_bytes, resident_amounts.backend_weight_bytes,
+                    std.log.info("model_weight_residency model_key={x} backend={s} construction_bytes={d} measured_weight_bytes={d} retained_weight_bytes={d}", .{
+                        std.hash.Wyhash.hash(0, model_dir), @tagName(backend), construction_bytes, weight_bytes, resident_amounts.backend_weight_bytes,
                     });
                 }
                 if (serving_floor) |floor| session_factory.configureReservedGenerationWorkspace(
@@ -453,6 +455,8 @@ fn loadPreferredWithArtifactsImpl(
                 model_resident.host_weight_bytes = try std.math.sub(usize, model_resident.host_weight_bytes, mapped_host_bytes);
                 try lease.retain(model_resident);
             }
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                session_factory.traceCudaMemoryPhase(loaded.session, std.hash.Wyhash.hash(0, model_dir), .load, .{});
             return loaded.take();
         } else |err| {
             std.log.warn("loadModel({s}) backend {s} failed: {s}", .{ model_dir, @tagName(backend), @errorName(err) });
