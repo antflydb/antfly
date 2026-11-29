@@ -50118,6 +50118,28 @@ test "planned attention helpers reject stale command records" {
     try std.testing.expect(!plannedContractAllowsPagedAttention(stale_linear));
 }
 
+test "metal native graph planner adopts existing eager projection storage" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+
+    const bytes = 4096;
+    var storage: ?*anyopaque = null;
+    {
+        try beginFrame(runtime);
+        defer cancelFrame(runtime) catch unreachable;
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_borrow_active_layer_projection_scratch_device(runtime, 0, bytes, &storage));
+        try std.testing.expect(storage != null);
+    }
+    const eager = runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(@as(u64, 1), eager.graph_plan_allocations);
+    try beginGraphPlan(runtime);
+    try reserveGraphPlanSlot(runtime, 0, bytes);
+    try commitGraphPlan(runtime);
+    try std.testing.expectEqual(storage, antfly_metal_dense_prefill_projection_output(runtime, 0, bytes));
+    try std.testing.expectEqual(eager.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
+}
+
 test "metal native graph planner preserves published slots after failed growth" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
