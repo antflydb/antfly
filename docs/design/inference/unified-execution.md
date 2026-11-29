@@ -4021,3 +4021,17 @@ in milliseconds was 730.25/740.13 → 730.24/740.57 for image,
 baseline-only tails varied, so the result covers observed parity for
 this isolated cohort. The receipt SHA-256 is
 `ba259dbebad8fe8670d970c419421529ff30b4c07fb2ff53207b675c9a3e6048`.
+
+With the Metal generation embedding pin acquired before the request
+peak, the original nine-workload HTTP comparison matched outputs and
+completed every arm without capacity errors. Gemma 4 audio ABBA
+median/p95 against the frozen issue baseline was 282.76/284.87 ms
+versus 313.00/316.03 ms. The isolated audio comparison against the
+immediate pre-reorder executable gave 285.02/289.85 ms versus
+287.53/289.69 ms with 24 measurements per side and no failures. That
+isolated result did not reproduce the mixed-model audio slowdown.
+The mixed-model latency gate remains open.
+
+The mixed-model and isolated-audio receipt hashes are
+`ea80837bef2123cac5f5c4d496a8cf1235a21bb5f7f2dbe114775306ce6207d1`
+and `747b7828fe2662689ffcf7d4df5ec46a15462943989d3234be0e047aaef781ed`.

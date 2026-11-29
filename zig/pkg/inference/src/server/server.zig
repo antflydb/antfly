@@ -18775,11 +18775,9 @@ pub const Node = struct {
             // execution fit. Include it without charging its lease again.
             admission_requests[0].resources.required_residency = try admission_requests[0].resources.required_residency.merge(transfer.requiredResidency());
         }
-        var admission_lease = self.model_manager.acquireGenerationResources(
-            admission_requests[0..admission_request_count],
-        ) catch |err| return inferenceFailureResponse(ctx, err);
-        defer admission_lease.release();
-
+        // The model-owned embedding may need a cold cache reservation. Pin it
+        // before taking the request peak so it can reclaim capacity outside
+        // the generation reservation and remain resident through admission.
         const embedding_pin = blk: {
             if (backend_kind != .metal or !gpt_config.hasPle()) break :blk null;
             while (true) {
@@ -18791,6 +18789,11 @@ pub const Node = struct {
             }
         };
         defer if (embedding_pin) |pin| pin.release();
+
+        var admission_lease = self.model_manager.acquireGenerationResources(
+            admission_requests[0..admission_request_count],
+        ) catch |err| return inferenceFailureResponse(ctx, err);
+        defer admission_lease.release();
 
         // Exact Native host histories are an additive part of this SAME
         // primary. Prepare process-reclaiming state before either Model lane;
