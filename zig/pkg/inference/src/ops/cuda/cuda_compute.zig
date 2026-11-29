@@ -34406,6 +34406,26 @@ test "CUDA packed attention borrows exact packet rows without taking input owner
     try std.testing.expectError(error.InvalidShape, attentionPacketView(&source, 7, 2, 4, &packet_shape));
 }
 
+fn validateAttentionWorkspaceAliases(output: buffer_mod.DeviceBuffer, scratch: buffer_mod.DeviceBuffer, reads: []const buffer_mod.DeviceBuffer) !void {
+    if (kernel_geometry.byteRangesOverlap(output.ptr, output.len, scratch.ptr, scratch.len)) return error.InvalidAssignedAlias;
+    for (reads) |source| {
+        if (kernel_geometry.byteRangesOverlap(output.ptr, output.len, source.ptr, source.len) or
+            kernel_geometry.byteRangesOverlap(scratch.ptr, scratch.len, source.ptr, source.len)) return error.InvalidAssignedAlias;
+    }
+}
+
+test "CUDA decoder attention assigned scratch cannot alias its inputs or output" {
+    const Buffer = buffer_mod.DeviceBuffer;
+    const q: Buffer = .{ .ptr = 0x1000, .len = 256 };
+    const kv: Buffer = .{ .ptr = 0x2000, .len = 512 };
+    const output: Buffer = .{ .ptr = 0x3000, .len = 256 };
+    const scratch: Buffer = .{ .ptr = 0x3100, .len = 256 };
+    try validateAttentionWorkspaceAliases(output, scratch, &.{ q, kv, kv });
+    try std.testing.expectError(error.InvalidAssignedAlias, validateAttentionWorkspaceAliases(output, .{ .ptr = 0x10f0, .len = 32 }, &.{q}));
+    try std.testing.expectError(error.InvalidAssignedAlias, validateAttentionWorkspaceAliases(output, .{ .ptr = 0x2100, .len = 64 }, &.{kv}));
+    try std.testing.expectError(error.InvalidAssignedAlias, validateAttentionWorkspaceAliases(output, output, &.{q}));
+}
+
 fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, assigned: ?PackedAttentionDestination) !?CT {
     const module = @import("paged_attention_bf16.zig");
     if (!self.lighton_attention_enabled or self.capability_profile != .lightonocr3 or
@@ -34485,14 +34505,10 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
     params.statistics = scratch.ptr + scratch_layout.statistics_offset;
     const shared_key = try device_storage.layerKey(views[0].kv_cache.sequence_id, attention.layer_index);
     if (assigned != null or captured) {
-        for ([_]buffer_mod.DeviceBuffer{ qt.buffer, kt.buffer, vt.buffer }) |source| {
-            if (kernel_geometry.byteRangesOverlap(output.ptr, output.len, source.ptr, source.len)) return error.InvalidAssignedAlias;
-        }
-        if (kernel_geometry.byteRangesOverlap(output.ptr, output.len, scratch.ptr, scratch.len)) return error.InvalidAssignedAlias;
+        // Validate both write spans before the suffix can mutate KV state.
+        try validateAttentionWorkspaceAliases(output, scratch, &.{ qt.buffer, kt.buffer, vt.buffer });
         if (device_storage.layers.getPtr(shared_key)) |layer| {
-            for ([_]buffer_mod.DeviceBuffer{ layer.k, layer.v }) |source| {
-                if (kernel_geometry.byteRangesOverlap(output.ptr, output.len, source.ptr, source.len)) return error.InvalidAssignedAlias;
-            }
+            try validateAttentionWorkspaceAliases(output, scratch, &.{ layer.k, layer.v });
         }
     }
     // An existing physical allocation covers most decode steps. Retain the
