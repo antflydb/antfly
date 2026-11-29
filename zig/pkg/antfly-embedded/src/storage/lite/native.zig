@@ -17572,7 +17572,7 @@ pub const NativeFile = struct {
         if (entry.external_value_root_page < checkpoint.page_count) return checkpoint;
         const redo = if (self.redo) |*r| r else return checkpoint;
         var bounded = checkpoint;
-        bounded.page_count = @max(bounded.page_count, redo.shared.pageBoundThrough(self.runtimeIo(), mark));
+        bounded.page_count = @max(bounded.page_count, redo.shared.pageBoundThrough(self.runtimeIo(), mark), redo.shared.page_bound.load(.acquire));
         return bounded;
     }
 
@@ -21400,6 +21400,17 @@ pub const NativeFile = struct {
         if (self.transaction_writes) |writes| return writes;
         const writes = try self.allocator.create(TransactionWrites);
         errdefer self.allocator.destroy(writes);
+        // Allocate past every page another instance on this inode has
+        // handed out (`SharedRedoOverlay.page_bound`), not just this
+        // instance's own count.
+        if (self.redo) |*redo| {
+            const bound = redo.shared.page_bound.load(.acquire);
+            const active = &self.header.checkpoints[self.header.active_checkpoint];
+            if (bound > active.page_count) {
+                if (builtin.is_test) test_page_bound_raises += 1;
+                active.page_count = bound;
+            }
+        }
         const checkpoint = self.activeCheckpoint();
         // §9 (redo + indexed reclamation): the same `diverting` condition
         // `flushTransactionWrites` computes later for this same
@@ -22122,6 +22133,7 @@ pub const NativeFile = struct {
         // page was built this commit.
         if (!diverting) next.free_map_root_page = try writes.pages.allocate();
         next.page_count = writes.pages.next_page_id;
+        if (self.redo) |*redo| redo.shared.notePageBound(next.page_count);
         try writes.pages.flush();
         // Reserve a page for a possible commit manifest before
         // persistAllocator finalizes page_count, so -- if this commit turns
@@ -38969,6 +38981,7 @@ test "lite redo log cold open tolerates a corrupt-looking record at or past the 
 var test_stale_writer_full_scans: u32 = 0;
 var test_seal_count: u32 = 0;
 var test_seal_barrier_completions: u32 = 0;
+pub var test_page_bound_raises: u32 = 0;
 var test_redo_resync_start: u64 = 0;
 var test_redo_recovery_start: u64 = 0;
 
@@ -43191,6 +43204,64 @@ test "lite commit sealing: a writer killed at each boundary keeps every acknowle
         if (boundary == .after_seal_frontier_write or boundary == .after_seal_frontier_sync) try expectRedoDocument(&reopened, "child", "unacknowledged");
         // Never published, so never sealed.
         if (boundary == .before_tail_publish or boundary == .during_tail_publish) try expectRedoDocument(&reopened, "child", null);
+    }
+}
+
+// Two instances on one inode in this process each allocate from their own
+// checkpoint's page count. Without the shared page bound, the second hands
+// out the page ids the first just used, and overwrites its value pages.
+test "lite instances on one inode never hand out the same pages" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "shared-page-bound.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 256 * 1024);
+        defer setup.close();
+        try setup.putDocument("before", "zero");
+    }
+    var first = try openPipelinedForTest(path);
+    defer first.close();
+    var second = try openPipelinedForTest(path);
+    defer second.close();
+    const one = try a.alloc(u8, 9000);
+    defer a.free(one);
+    @memset(one, '1');
+    const two = try a.alloc(u8, 9000);
+    defer a.free(two);
+    @memset(two, '2');
+    {
+        // One lease lent to both, as a lane lends it within a process.
+        var lease = try lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        for (0..4) |round| {
+            var key: [16]u8 = undefined;
+            try second.beginTransaction();
+            second.abortTransaction();
+            // As seen in a C API process: this instance adopts the other's
+            // commit without its page count.
+            const stale = second.activeCheckpoint().page_count;
+            try first.beginTransaction();
+            try first.putDocument(try std.fmt.bufPrint(&key, "one-{d}", .{round}), one);
+            try first.commitTransaction();
+            try second.beginTransaction();
+            second.abortTransaction();
+            second.header.checkpoints[second.header.active_checkpoint].page_count = @min(stale, second.activeCheckpoint().page_count);
+            try second.beginTransaction();
+            try second.putDocument(try std.fmt.bufPrint(&key, "two-{d}", .{round}), two);
+            try second.commitTransaction();
+        }
+    }
+    var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    defer reopened.close();
+    for (0..4) |round| {
+        var key_one: [16]u8 = undefined;
+        var key_two: [16]u8 = undefined;
+        try expectRedoDocument(&reopened, try std.fmt.bufPrint(&key_one, "one-{d}", .{round}), one);
+        try expectRedoDocument(&reopened, try std.fmt.bufPrint(&key_two, "two-{d}", .{round}), two);
     }
 }
 

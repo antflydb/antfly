@@ -297,6 +297,12 @@ pub const SharedRedoOverlay = struct {
     /// instance sharing this overlay reads them, so it is part of each
     /// instance's `NativeFile.adoptionEpoch`.
     replay_epoch: std.atomic.Value(u64) = .init(0),
+    /// One past the highest page any commit on this inode in this process
+    /// has allocated. Each `NativeFile` instance allocates from its own
+    /// checkpoint's page count, which knows nothing of another instance's
+    /// commits: without this, two instances hand out the same page ids,
+    /// and the later commit overwrites the earlier one's value pages.
+    page_bound: std.atomic.Value(u64) = .init(0),
     /// The last checkpoint `checkpointRedoLog` durably published: any
     /// version with `sequence <= durable_checkpoint_sequence` is also
     /// already reflected in real, physical pages, so it survives in this
@@ -643,6 +649,10 @@ pub const SharedRedoOverlay = struct {
 
     pub fn decodedThrough(self: *const SharedRedoOverlay) u64 {
         return self.decoded_through.load(.acquire);
+    }
+
+    pub fn notePageBound(self: *SharedRedoOverlay, page_count: u64) void {
+        _ = self.page_bound.fetchMax(page_count, .acq_rel);
     }
 
     pub fn noteApplied(self: *SharedRedoOverlay, sequence: u64) void {
