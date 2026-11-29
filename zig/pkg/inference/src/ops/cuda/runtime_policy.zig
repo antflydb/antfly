@@ -75,17 +75,11 @@ pub const Policy = struct {
         const workspace_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_CUBLASLT_WORKSPACE_MB") orelse
             env.getenvUsize("ANTFLY_CUDA_CUBLASLT_WORKSPACE_MB") orelse
             env.getenvUsize("TERMITE_CUDA_CUBLASLT_WORKSPACE_MB") orelse 0;
+        var seq2seq: Seq2seq = if (seq2seq_f16) .reduced() else .{};
+        seq2seq.im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq.im2col);
+        seq2seq.vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", seq2seq.vendor_attention);
         return .{
-            .seq2seq = .{
-                .im2col = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_IM2COL", seq2seq_f16),
-                .residual_sum = seq2seq_f16,
-                .projection_schedule = if (seq2seq_f16) .rowpair_epilogue else .legacy,
-                .projections = if (seq2seq_f16) .f16 else .f32,
-                .cross_kv = if (seq2seq_f16) .f16 else .f32,
-                .cross_schedule = if (seq2seq_f16) .split_kv_128 else .legacy,
-                .encoder_attention = if (seq2seq_f16) .f16 else .f32,
-                .vendor_attention = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_SEQ2SEQ_CUDNN", true),
-            },
+            .seq2seq = seq2seq,
             .temp_cache_mb = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MB"),
             .max_temp_buffers = env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_CACHE_MAX_BUFFERS"),
             .stable_temp_reuse = env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_TEMP_STABLE_REUSE", false),

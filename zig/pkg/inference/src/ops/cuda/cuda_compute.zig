@@ -42161,17 +42161,18 @@ const PhysicalReplay = struct {
 
 fn cudaDenseDecoderAvailableOp(ctx: *anyopaque) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    return cudaDenseDecoderDispatchSupported(self) and self.runtime_policy.seq2seq.cross_kv == .f32 and
+    return cudaAuthoredF32DecoderPolicy(self) and cudaDenseDecoderDispatchSupported(self) and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active;
 }
 
-fn cudaDenseDecoderDispatchSupported(self: *const CudaCompute) bool {
+fn cudaAuthoredF32DecoderPolicy(self: *const CudaCompute) bool {
     const policy = self.runtime_policy.seq2seq;
-    // Callback presence alone does not describe the selected eager program.
-    // Reduced/fused schedules and allocating dispatch tracing keep compatibility.
-    return self.capability_profile == .transformer_seq2seq and
-        policy.projections == .f32 and !policy.residual_sum and
-        self.training_blas == null and !self.resident_training_cache and !self.dispatch_stats.enabled;
+    return policy.projections == .f32 and policy.cross_kv == .f32 and !policy.residual_sum;
+}
+
+fn cudaDenseDecoderDispatchSupported(self: *const CudaCompute) bool {
+    return self.capability_profile == .transformer_seq2seq and self.training_blas == null and
+        !self.resident_training_cache and !self.dispatch_stats.enabled;
 }
 
 fn cudaDenseDecoderHeldWeightF32Op(ctx: *anyopaque, expected_model: *const anyopaque, value: CT, expected_name: ?[]const u8) !@import("../../execution/storage_ownership.zig").Plane {
@@ -43262,7 +43263,7 @@ const DenseAssignedAttention = struct {
         if (!cudaDenseDecoderDispatchSupported(self)) return null;
         const reduced = result.kv_dtype == .f16;
         if (reduced and (self.runtime_policy.seq2seq.cross_kv != .f16 or self.runtime_policy.seq2seq.cross_schedule != .split_kv_128)) return null;
-        if (!reduced and self.runtime_policy.seq2seq.cross_kv != .f32) return null;
+        if (!reduced and !cudaAuthoredF32DecoderPolicy(self)) return null;
         if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and
             (!self.debug_cuda_graph_capture_active or descriptor.operation != .dense_attention_rows or result.mask_bytes != 0)) return null;
         if (result.causal) return if (self.kernels.attention_f32 != null) result else null;
@@ -63704,7 +63705,12 @@ fn testAssignedStaticCrossAttention(comptime dtype: ops.GraphDType, comptime key
     defer compute.deinit();
     compute.capability_profile = .transformer_seq2seq;
     compute.dispatch_stats.enabled = false;
-    try compute.configureSeq2seqPolicy(.{ .cross_kv = if (dtype == .f16) .f16 else .f32, .cross_schedule = .split_kv_128 });
+    const policy: @import("runtime_policy.zig").Seq2seq = if (dtype == .f16)
+        .reduced()
+    else
+        .{ .cross_schedule = .split_kv_128 };
+    try compute.configureSeq2seqPolicy(policy);
+    try std.testing.expectEqual(dtype == .f32, cudaDenseDecoderAvailableOp(&compute));
     var cb = compute.computeBackend();
     const q_shape = Shape.init(.f32, &.{ 1, 64 });
     const kv_shape = Shape.init(dtype, &.{ keys, 64 });
