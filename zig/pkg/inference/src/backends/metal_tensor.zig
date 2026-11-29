@@ -1441,9 +1441,15 @@ pub const MetalTensor = struct {
         return if (allocation_owned or lease != null) .complete else .unknown;
     }
 
+    /// A writer borrowing this view can invalidate all cached reads without
+    /// taking ownership of any wrapper's host mirror.
+    pub fn noteDeviceWrite(self: *const MetalTensor) void {
+        if (self.device) |d| d.ref.noteMutation();
+    }
+
     pub fn invalidateHostMirror(self: *MetalTensor) void {
         if (self.device) |*d| {
-            d.ref.noteMutation();
+            self.noteDeviceWrite();
             if (d.mirror_owned and self.owned_by_c_allocator) {
                 noteHostMirrorFree(self.len * @sizeOf(f32));
                 std.heap.c_allocator.free(self.data[0..self.len]);

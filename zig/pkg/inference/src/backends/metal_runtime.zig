@@ -66,6 +66,37 @@ pub const MetalTensor = metal_tensor.MetalTensor;
 /// Preserve the optional-fallback contract while releasing a newly allocated
 /// device output when the Metal runtime rejects an operation. `errdefer` alone
 /// is insufficient because `return null` is a successful optional return.
+/// Planned destinations are borrowed through submission. Only a destination
+/// allocated for this dispatch may be retired if encoding declines.
+const F32DeviceOutput = struct {
+    tensor: MetalTensor,
+    owned: bool,
+
+    fn bind(runtime: *anyopaque, assigned: ?MetalTensor, elements: usize, shape: []const i32, allocator: ?std.mem.Allocator) !?F32DeviceOutput {
+        const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return null;
+        if (assigned) |tensor| {
+            const device = tensor.device orelse return null;
+            if (device.ref.runtime != runtime or tensor.dtype != .f32 or tensor.isReadOnlyPhysical() or
+                tensor.elemCount() != elements or device.byte_len < bytes) return null;
+            return .{ .tensor = tensor, .owned = false };
+        }
+        const tensor = if (allocator) |owner|
+            try MetalTensor.deviceAllocateWithAllocator(owner, runtime, bytes, .private, shape)
+        else
+            try MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
+        return .{ .tensor = tensor, .owned = true };
+    }
+
+    fn finish(self: *F32DeviceOutput, rc: c_int) ?MetalTensor {
+        if (rc == 0) {
+            if (!self.owned) self.tensor.noteDeviceWrite();
+            return self.tensor;
+        }
+        if (self.owned) self.tensor.deinit();
+        return null;
+    }
+};
+
 fn finishDeviceOutput(output: *MetalTensor, rc: c_int) ?MetalTensor {
     if (rc != 0) {
         output.deinit();
@@ -6830,26 +6861,10 @@ pub fn decoderRuntimeApplyPrimitiveUnaryInto(self: anytype, input: MetalTensor, 
 fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, activation_kind: u32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
     const dim = input.elemCount();
     if (dim == 0) return null;
-    if (output_override) |override| {
-        if (!override.isDevice() or override.elemCount() != dim) return null;
-        const rc = termite_metal_decode_runtime_apply_activation_device(
-            runtime,
-            activation_kind,
-            input.deviceHandle(),
-            input.deviceByteOffset(),
-            1,
-            dim,
-            override.deviceHandle(),
-            override.deviceByteOffset(),
-        );
-        if (rc != 0) return null;
-        return override;
-    }
-    var output_device = try MetalTensor.deviceAllocate(runtime, dim * @sizeOf(f32), .private, input.shape());
-    errdefer output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, dim, input.shape(), null)) orelse return null;
     const rc = termite_metal_decode_runtime_apply_activation_device(
         runtime,
         activation_kind,
@@ -6857,10 +6872,10 @@ fn decoderRuntimeApplyPrimitiveUnaryImpl(self: anytype, input: MetalTensor, acti
         input.deviceByteOffset(),
         1,
         dim,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeApplySoftmaxDeviceInto(self: anytype, input: MetalTensor, rows: usize, dim: usize, log_softmax: bool, output: MetalTensor) !bool {
@@ -7335,27 +7350,11 @@ pub fn decoderRuntimeReduceLastDimDeviceInto(self: anytype, input: MetalTensor, 
 fn decoderRuntimeReduceLastDimDeviceImpl(self: anytype, input: MetalTensor, rows: usize, dim: usize, kind: u32, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
     if (rows == 0 or dim == 0 or kind > 2) return null;
     if (rows > std.math.maxInt(usize) / dim) return null;
     if (input.elemCount() != rows * dim) return null;
-    if (output_override) |override| {
-        if (!override.isDevice() or override.elemCount() != rows) return null;
-        const rc = termite_metal_decode_runtime_reduce_last_dim_device(
-            runtime,
-            input.deviceHandle(),
-            input.deviceByteOffset(),
-            rows,
-            dim,
-            kind,
-            override.deviceHandle(),
-            override.deviceByteOffset(),
-        );
-        if (rc != 0) return null;
-        return override;
-    }
-    var output_device = try MetalTensor.deviceAllocate(runtime, rows * @sizeOf(f32), .private, output_shape);
-    errdefer output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, rows, output_shape, null)) orelse return null;
     const rc = termite_metal_decode_runtime_reduce_last_dim_device(
         runtime,
         input.deviceHandle(),
@@ -7363,10 +7362,10 @@ fn decoderRuntimeReduceLastDimDeviceImpl(self: anytype, input: MetalTensor, rows
         rows,
         dim,
         kind,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeMultiplyReduceLastDimDevice(self: anytype, lhs: MetalTensor, rhs: MetalTensor, rows: usize, dim: usize, output_shape: []const i32) !?MetalTensor {
@@ -7441,15 +7440,11 @@ fn decoderRuntimeReduceAxisF32DeviceImpl(
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
     if (rank == 0 or rank > metal_tensor.max_dims or out_strides.len < rank or input_strides_for_out.len < rank) return null;
     if (input_elems == 0 or output_elems == 0 or reduce_dim == 0 or reduce_stride == 0 or kind > 2) return null;
     if (input.elemCount() != input_elems) return null;
-    if (output_override) |output| {
-        if (!output.isDevice() or output.elemCount() != output_elems) return null;
-    }
-    var output_device = output_override orelse try MetalTensor.deviceAllocate(runtime, output_elems * @sizeOf(f32), .private, output_shape);
-    errdefer if (output_override == null) output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, output_elems, output_shape, null)) orelse return null;
     const rc = termite_metal_decode_runtime_reduce_axis_f32_device(
         runtime,
         input.deviceHandle(),
@@ -7462,11 +7457,10 @@ fn decoderRuntimeReduceAxisF32DeviceImpl(
         reduce_dim,
         reduce_stride,
         kind,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    if (output_override != null) return if (rc == 0) output_device else null;
-    return finishDeviceOutput(&output_device, rc);
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeBroadcastLastDimDevice(self: anytype, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output_shape: []const i32) !?MetalTensor {
@@ -7480,28 +7474,12 @@ pub fn decoderRuntimeBroadcastLastDimDeviceInto(self: anytype, input: MetalTenso
 fn decoderRuntimeBroadcastLastDimDeviceImpl(self: anytype, input: MetalTensor, rows: usize, in_dim: usize, out_dim: usize, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
     if (rows == 0 or in_dim == 0 or out_dim == 0) return null;
     if (in_dim != 1 and in_dim != out_dim) return null;
     if (rows > std.math.maxInt(usize) / in_dim or rows > std.math.maxInt(usize) / out_dim) return null;
     if (input.elemCount() != rows * in_dim) return null;
-    if (output_override) |override| {
-        if (!override.isDevice() or override.elemCount() != rows * out_dim) return null;
-        const rc = termite_metal_decode_runtime_broadcast_last_dim_device(
-            runtime,
-            input.deviceHandle(),
-            input.deviceByteOffset(),
-            rows,
-            in_dim,
-            out_dim,
-            override.deviceHandle(),
-            override.deviceByteOffset(),
-        );
-        if (rc != 0) return null;
-        return override;
-    }
-    var output_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, output_shape);
-    errdefer output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, rows * out_dim, output_shape, null)) orelse return null;
     const rc = termite_metal_decode_runtime_broadcast_last_dim_device(
         runtime,
         input.deviceHandle(),
@@ -7509,10 +7487,10 @@ fn decoderRuntimeBroadcastLastDimDeviceImpl(self: anytype, input: MetalTensor, r
         rows,
         in_dim,
         out_dim,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeBroadcastF32Device(
@@ -7557,13 +7535,11 @@ pub fn decoderRuntimeGatherAxis0F32_2DDeviceInto(self: anytype, input: MetalTens
 inline fn decoderRuntimeGatherAxis0F32_2DDeviceImpl(self: anytype, input: MetalTensor, indices: MetalTensor, rows: usize, cols: usize, index_count: usize, output_shape: []const i32, output_override: ?MetalTensor) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice() or !indices.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32 or !indices.isDevice()) return null;
     if (rows == 0 or cols == 0 or index_count == 0) return null;
     if (rows > std.math.maxInt(usize) / cols or index_count > std.math.maxInt(usize) / cols) return null;
     if (input.elemCount() != rows * cols or indices.elemCount() != index_count) return null;
-    if (output_override) |override| if (!override.isDevice() or override.dtype != .f32 or override.elemCount() != index_count * cols) return null;
-    var output_device = output_override orelse try MetalTensor.deviceAllocate(runtime, index_count * cols * @sizeOf(f32), .private, output_shape);
-    errdefer if (output_override == null) output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, index_count * cols, output_shape, null)) orelse return null;
     const rc = termite_metal_decode_runtime_gather_axis0_f32_2d_device(
         runtime,
         input.deviceHandle(),
@@ -7573,16 +7549,10 @@ inline fn decoderRuntimeGatherAxis0F32_2DDeviceImpl(self: anytype, input: MetalT
         rows,
         cols,
         index_count,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    if (rc != 0) {
-        // return null is not an error return, so the errdefer above
-        // does not run; release the fresh device buffer explicitly.
-        if (output_override == null) output_device.deinit();
-        return null;
-    }
-    return output_device;
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeGatherAxis0AddBiasF32_2DDevice(
@@ -8865,7 +8835,7 @@ fn decoderRuntimeTransposeF32DeviceImpl(
 ) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice()) return null;
+    if (!input.isDevice() or input.dtype != .f32) return null;
     const rank = input_shape.len;
     if (rank == 0 or rank > 8 or perm_u8.len != rank or output_shape.len != rank) return null;
     var dims: [8]u32 = @as([8]u32, @splat(1));
@@ -8916,26 +8886,7 @@ fn decoderRuntimeTransposeF32DeviceImpl(
         if (output_shape[idx] != @as(i32, @intCast(dims[p]))) return null;
     }
 
-    if (output_override) |override| {
-        if (!override.isDevice() or override.elemCount() != total) return null;
-        const rc = termite_metal_decode_runtime_transpose_f32_device(
-            runtime,
-            input.deviceHandle(),
-            input.deviceByteOffset(),
-            &dims,
-            &in_strides,
-            &out_strides,
-            &perm,
-            rank,
-            total,
-            override.deviceHandle(),
-            override.deviceByteOffset(),
-        );
-        if (rc != 0) return null;
-        return override;
-    }
-    var output_device = try MetalTensor.deviceAllocate(runtime, total * @sizeOf(f32), .private, output_shape);
-    errdefer output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, total, output_shape, null)) orelse return null;
     const rc = termite_metal_decode_runtime_transpose_f32_device(
         runtime,
         input.deviceHandle(),
@@ -8946,10 +8897,10 @@ fn decoderRuntimeTransposeF32DeviceImpl(
         &perm,
         rank,
         total,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeDotGeneral2DF32Device(
@@ -9057,30 +9008,7 @@ fn decoderRuntimeDotGeneral2DF32DeviceImpl(
     const elements = std.math.mul(usize, m, n) catch return null;
     if (elements > std.math.maxInt(u32) or lhs.elemCount() != m * k or rhs.elemCount() != n * k) return null;
     const out_shape = [_]i32{ rows, columns };
-    if (output_override) |override| {
-        if (!override.isDevice() or override.dtype != .f32 or override.elemCount() != elements) return null;
-        const rc = termite_metal_decode_runtime_dot_general_2d_f32_device(
-            runtime,
-            lhs.deviceHandle(),
-            lhs.deviceByteOffset(),
-            rhs.deviceHandle(),
-            rhs.deviceByteOffset(),
-            m,
-            n,
-            k,
-            rhs_contract_axis,
-            override.deviceHandle(),
-            override.deviceByteOffset(),
-        );
-        if (rc == -2) return null;
-        if (rc != 0) return error.CommandBufferFailed;
-        return override;
-    }
-    var output_device = if (allocator) |owner|
-        try MetalTensor.deviceAllocateWithAllocator(owner, runtime, m * n * @sizeOf(f32), .private, &out_shape)
-    else
-        try MetalTensor.deviceAllocate(runtime, m * n * @sizeOf(f32), .private, &out_shape);
-    errdefer output_device.deinit();
+    var output = (try F32DeviceOutput.bind(runtime, output_override, elements, &out_shape, allocator)) orelse return null;
     const rc = termite_metal_decode_runtime_dot_general_2d_f32_device(
         runtime,
         lhs.deviceHandle(),
@@ -9091,10 +9019,11 @@ fn decoderRuntimeDotGeneral2DF32DeviceImpl(
         n,
         k,
         rhs_contract_axis,
-        output_device.deviceHandle(),
-        output_device.deviceByteOffset(),
+        output.tensor.deviceHandle(),
+        output.tensor.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    if (output_override != null and rc != 0 and rc != -2) return error.CommandBufferFailed;
+    return output.finish(rc);
 }
 
 pub fn decoderRuntimeDotGeneral2DManyF32DeviceInto(
@@ -52533,6 +52462,32 @@ test "Metal SDK custody cell delays actual displaced cache death and old A quota
     try std.testing.expect(!probe.under_gate);
 }
 
+test "Metal F32 dispatch destination retains caller ownership across declines" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metalDeviceAvailable()) return error.SkipZigTest;
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+    var owner = try testDeviceTensorFromSlice(runtime, &.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    defer owner.deinit();
+    const handle = owner.deviceHandle();
+    var binding = (try F32DeviceOutput.bind(runtime, owner, 4, &.{ 2, 2 }, null)).?;
+    try std.testing.expect(binding.finish(-2) == null);
+    try std.testing.expectEqual(handle, owner.deviceHandle());
+    const actual = try owner.toHostSlice();
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4 }, actual);
+    try std.testing.expect(try F32DeviceOutput.bind(runtime, owner, 3, &.{3}, null) == null);
+    var foreign: u8 = 0;
+    try std.testing.expect(try F32DeviceOutput.bind(&foreign, owner, 4, &.{ 2, 2 }, null) == null);
+    var wrong_type = owner;
+    wrong_type.dtype = .i32;
+    try std.testing.expect(try F32DeviceOutput.bind(runtime, wrong_type, 4, &.{ 2, 2 }, null) == null);
+    const provider = .{ .raw_decode_runtime = @as(?*RawMetalDecodeRuntime, runtime) };
+    var input = try testDeviceTensorFromSlice(runtime, &.{ 1, 2, 3, 4 }, &.{ 2, 2 });
+    defer input.deinit();
+    const out = (try decoderRuntimeTransposeF32DeviceInto(&provider, input, &.{ 2, 2 }, &.{ 1, 0 }, &.{ 2, 2 }, owner)) orelse return error.ExpectedAssignedTranspose;
+    try std.testing.expectEqual(handle, out.deviceHandle());
+    try std.testing.expectEqualSlices(f32, &.{ 1, 3, 2, 4 }, try owner.toHostSlice());
+}
 test "metal dense causal attention reuses exact reserved output with original kernels and rejects live aliases" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

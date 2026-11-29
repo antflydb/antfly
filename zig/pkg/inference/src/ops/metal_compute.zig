@@ -5077,10 +5077,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
         defer out_mt.deinit();
         if (!lhs_mt.isDevice() or !rhs_mt.isDevice() or !out_mt.isDevice()) return null;
-        if (lhs_mt.elemCount() != m * k or rhs_mt.elemCount() != n * k or out_mt.elemCount() != m * n) return null;
         const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
         defer self.endActivePlannedComputeScope(scope);
-        const res = metal_runtime.decoderRuntimeDotGeneral2DF32DeviceInto(self.provider_impl, lhs_mt, rhs_mt, m, n, k, rhs_contract_axis, out_mt) catch return null;
+        const res = try metal_runtime.decoderRuntimeDotGeneral2DF32DeviceInto(self.provider_impl, lhs_mt, rhs_mt, m, n, k, rhs_contract_axis, out_mt);
         if (res != null) return out_ct;
         return null;
     }

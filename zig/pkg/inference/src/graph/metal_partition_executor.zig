@@ -9176,7 +9176,7 @@ fn executeFfnGeluBackwardPattern(
         .dot_general => |attrs| attrs,
         else => return false,
     };
-    const first = (try executeRuntimeDotGeneral(graph, cb, values, first_dot_node.getInputs(), first_attrs, operatorPlanForRegionNode(partition_plan, pattern.first_dot_id))) orelse return false;
+    const first = (try executeRuntimeDotGeneral(graph, cb, values, first_dot_node.getInputs(), first_attrs, operatorPlanForRegionNode(partition_plan, pattern.first_dot_id), null)) orelse return false;
 
     values[@intCast(pattern.first_dot_id)] = first;
     value_device[@intCast(pattern.first_dot_id)] = device_id;
@@ -9186,7 +9186,7 @@ fn executeFfnGeluBackwardPattern(
         .dot_general => |attrs| attrs,
         else => return false,
     };
-    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id))) orelse {
+    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id), null)) orelse {
         values[@intCast(pattern.first_dot_id)] = null;
         cb.free(first);
         return false;
@@ -9223,7 +9223,7 @@ fn executeFfnGeluBackwardPattern(
         .dot_general => |attrs| attrs,
         else => return false,
     };
-    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id))) orelse {
+    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id), null)) orelse {
         values[@intCast(pattern.gelu_backward_id)] = null;
         values[@intCast(pattern.upstream_add_id)] = null;
         values[@intCast(pattern.second_branch_dot_id)] = null;
@@ -14457,7 +14457,7 @@ fn tryExecuteMetalCommand(
         },
         .fused_sdpa => |attrs| try executeRuntimeSdpa(cb, values, inputs, attrs, op_plan, exec_state),
         .fused_gqa_causal_attention => |attrs| try executeRuntimeGqaCausalAttention(cb, values, inputs, attrs, n.num_inputs, exec_state),
-        .dot_general => |attrs| try executeRuntimeDotGeneralHinted(graph, cb, values, inputs, attrs, op_plan, output_hint),
+        .dot_general => |attrs| try executeRuntimeDotGeneral(graph, cb, values, inputs, attrs, op_plan, output_hint),
         .conv_general => |attrs| try executeRuntimeConvGeneral(graph, cb, values, inputs, attrs),
         .fused_conv1d => |attrs| try executeRuntimeConv1d(graph, cb, values, inputs, attrs),
         .fused_conv2d => |attrs| try executeRuntimeConv2d(graph, cb, values, inputs, attrs),
@@ -15127,40 +15127,8 @@ fn executeRuntimeLinearNoBiasGrouped(
     };
 }
 
-/// Command-path wrapper: try the slot-bound 2D matmul-into for the simple
-/// (single-contracting, no-batch, 2D, device-resident) case before falling
-/// back to the general dot_general path. Region executors call
-/// `executeRuntimeDotGeneral` directly (no hint).
-fn executeRuntimeDotGeneralHinted(
-    graph: *const Graph,
-    cb: *const ComputeBackend,
-    values: []?CT,
-    inputs: []const NodeId,
-    attrs: anytype,
-    op_plan: ?OperatorPlan,
-    output_hint: ?CT,
-) !?CT {
-    if (output_hint) |hint| try_hint: {
-        if (attrs.num_contracting != 1 or attrs.num_batch != 0) break :try_hint;
-        const lhs = valueFor(values, inputs[0]) orelse break :try_hint;
-        const rhs = valueFor(values, inputs[1]) orelse break :try_hint;
-        if (!isMetalDeviceResident(cb, lhs) or !isMetalDeviceResident(cb, rhs)) break :try_hint;
-        const lhs_shape = graph.node(inputs[0]).output_shape;
-        const rhs_shape = graph.node(inputs[1]).output_shape;
-        if (lhs_shape.rank() != 2 or rhs_shape.rank() != 2) break :try_hint;
-        const lc = attrs.lhs_contracting[0];
-        const rc = attrs.rhs_contracting[0];
-        if (lc != 1 or rc > 1) break :try_hint;
-        const m = positiveI64ToUsize(lhs_shape.dim(0)) orelse break :try_hint;
-        const k = positiveI64ToUsize(lhs_shape.dim(1)) orelse break :try_hint;
-        const rhs_k = positiveI64ToUsize(rhs_shape.dim(@intCast(rc))) orelse break :try_hint;
-        const n = positiveI64ToUsize(rhs_shape.dim(@intCast(1 - @as(usize, rc)))) orelse break :try_hint;
-        if (k != rhs_k) break :try_hint;
-        if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, lhs, rhs, m, n, k, rc, hint)) |out| return out;
-    }
-    return executeRuntimeDotGeneral(graph, cb, values, inputs, attrs, op_plan);
-}
-
+/// Eligible 2D commands write into the assigned result. Region executors
+/// can request an independently allocated result by omitting the destination.
 fn executeRuntimeDotGeneral(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -15168,6 +15136,7 @@ fn executeRuntimeDotGeneral(
     inputs: []const NodeId,
     attrs: anytype,
     op_plan: ?OperatorPlan,
+    output_hint: ?CT,
 ) !?CT {
     const lhs = valueFor(values, inputs[0]) orelse return null;
     var lhs_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
@@ -15178,7 +15147,18 @@ fn executeRuntimeDotGeneral(
     const rhs_contracting = attrs.rhs_contracting[0..attrs.num_contracting];
     const lhs_batch = attrs.lhs_batch[0..attrs.num_batch];
     const rhs_batch = attrs.rhs_batch[0..attrs.num_batch];
-    if (try executeRuntimeLinearDotFromDeferredTranspose(graph, cb, values, inputs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch, op_plan)) |linear_output| {
+    if (output_hint) |dest| direct: {
+        if (lhs_shape.len != 2 or rhs_shape.len != 2 or lhs_batch.len != 0 or
+            lhs_contracting.len != 1 or lhs_contracting[0] != 1 or rhs_contracting[0] > 1) break :direct;
+        const rhs = valueFor(values, inputs[1]) orelse break :direct;
+        const axis = rhs_contracting[0];
+        if (lhs_shape[1] != rhs_shape[axis] or !isMetalDeviceResident(cb, lhs) or !isMetalDeviceResident(cb, rhs)) break :direct;
+        const m = positiveI64ToUsize(lhs_shape[0]) orelse break :direct;
+        const k = positiveI64ToUsize(lhs_shape[1]) orelse break :direct;
+        const n = positiveI64ToUsize(rhs_shape[1 - axis]) orelse break :direct;
+        if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, lhs, rhs, m, n, k, axis, dest)) |out| return out;
+    }
+    if (try executeRuntimeLinearDotFromDeferredTranspose(graph, cb, values, inputs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch, op_plan, output_hint)) |linear_output| {
         return linear_output;
     }
     const rhs = valueFor(values, inputs[1]) orelse return null;
@@ -15209,6 +15189,7 @@ fn executeRuntimeLinearDotFromDeferredTranspose(
     lhs_batch: []const u8,
     rhs_batch: []const u8,
     op_plan: ?OperatorPlan,
+    output_hint: ?CT,
 ) !?CT {
     if (inputs.len < 2) return null;
     if (lhs_batch.len != 0 or rhs_batch.len != 0) return null;
@@ -15262,6 +15243,11 @@ fn executeRuntimeLinearDotFromDeferredTranspose(
     // as do host-resident inputs (the host sgemm linear route is exact and
     // avoids demoting the whole product to the naive host dot fallback).
     if (op_plan == null and isMetalDeviceResident(cb, input) and !weightRequiresPlannedLinear(cb, weight)) {
+        if (output_hint) |dest| {
+            if (isMetalDeviceResident(cb, weight)) {
+                if (try metal_compute_mod.MetalCompute.dotGeneral2DInto(cb, input, weight, rows, out_dim, in_dim, 1, dest)) |out| return out;
+            }
+        }
         var weight_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
         const source_weight_shape = try fillShapeDims(weight_shape, &weight_shape_buf);
         const dot_output = cb.primDotGeneral(input, weight, lhs_shape, source_weight_shape, lhs_contracting, &.{1}, lhs_batch, rhs_batch) catch |err| switch (err) {
@@ -18329,6 +18315,43 @@ test "metal partition executor recognizes raw transposed linear dot plus bias gr
         else => return error.ExpectedRawLinearBiasRegion,
     }
     try std.testing.expectEqual(RuntimeRegion{ .none = {} }, plan.regionAt(@intCast(biased), biased, node_ids));
+}
+
+test "Metal deferred transpose writes the unplanned dot into the assigned result" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var graph = Graph.init(allocator);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const x = try builder.parameter("input", ml.graph.Shape.init(.f32, &.{ 2, 3 }));
+    const w = try builder.parameter("weight", ml.graph.Shape.init(.f32, &.{ 2, 3 }));
+    const transpose = try builder.transpose(w, &.{ 1, 0 });
+    const id = try builder.matmul(x, transpose);
+    const dot = graph.node(id);
+    var store = initEmptyMetalWeightStore(allocator);
+    defer deinitEmptyMetalWeightStore(&store, allocator);
+    var compute = try metal_compute_mod.MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const values = try allocator.alloc(?CT, graph.nodeCount());
+    defer allocator.free(values);
+    @memset(values, null);
+    const lhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 }));
+    defer cb.free(lhs);
+    const weight = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 0, -1, 2, 3, 4 }, &.{ 2, 3 }));
+    defer cb.free(weight);
+    values[x] = lhs;
+    values[w] = weight;
+    const dest = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 0, 0, 0, 0 }, &.{ 2, 2 }));
+    defer cb.free(dest);
+    const result = (try executeRuntimeDotGeneral(&graph, &cb, values, dot.getInputs(), dot.op.dot_general, null, dest)) orelse return error.ExpectedAssignedDot;
+    defer if (result != dest) cb.free(result);
+    try std.testing.expectEqual(dest, result);
+    const actual = try cb.toFloat32(result, allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ -2, 20, -2, 47 }, actual);
 }
 
 test "metal partition executor transposed linear dot with multi-use transpose matches host reference" {
