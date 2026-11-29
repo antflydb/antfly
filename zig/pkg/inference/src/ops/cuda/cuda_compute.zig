@@ -18260,7 +18260,7 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
         );
         return false;
     }
-    invalidateDebugFinalHiddenGraph(self);
+    invalidatePeriodicDecodeGraphs(self);
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
 
@@ -18285,7 +18285,7 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
 }
 
 fn discardLearnedTempArenaSlots(self: *CudaCompute) !void {
-    invalidateDebugFinalHiddenGraph(self);
+    invalidatePeriodicDecodeGraphs(self);
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
     try recycleTempPinnedSlotsUnlocked(self, .none);
@@ -18311,8 +18311,7 @@ fn noteLearnedTempArenaBoundary(self: *CudaCompute) !void {
             );
         },
         .invalidated => {
-            // `discardLearnedTempArenaSlots` destroys every graph before it
-            // recycles the addresses those graph execs may still reference.
+            // Retire dependent graph execs before recycling their addresses.
             try discardLearnedTempArenaSlots(self);
             if (cudaDebugGraphCaptureProbeTraceEnabled()) {
                 std.log.warn("cuda_temp_arena_plan: invalidated observations={d} invalidations={d}", .{
@@ -19898,6 +19897,25 @@ fn deinitCudaGraphReplaySlot(self: *CudaCompute, slot: *CudaGraphReplaySlot, cur
     }
 }
 
+/// Periodic rebinding occurs within a request. Only graphs that captured
+/// its slots depend on their generation. Request retirement still clears all
+/// captures and validates their independent storage leases.
+fn invalidatePeriodicDecodeGraphs(self: *CudaCompute) void {
+    const cleanup = physicalScopeCleanup(self);
+    for (&self.debug_cuda_graph_slots) |*slot| {
+        if (slot.captured_temp_allocation_count != 0)
+            slot.physical_storage.validateCleanup(cleanup) catch platform.inference_process_supervisor.restartWorker();
+    }
+    for (&self.debug_cuda_graph_slots, 0..) |*slot, index| {
+        if (slot.captured_temp_allocation_count == 0) continue;
+        resetCudaGraphReplaySlotMetadataWithCleanup(self, slot, cleanup);
+        if (self.debug_cuda_graph_prepared_slot == index) {
+            self.debug_cuda_graph_prepared_slot = null;
+            self.debug_cuda_graph_prepared_output_kind = .tensor;
+        }
+    }
+}
+
 fn invalidateDebugFinalHiddenGraph(self: *CudaCompute) void {
     invalidateDebugFinalHiddenGraphWithCleanup(self, physicalScopeCleanup(self));
 }
@@ -20497,7 +20515,7 @@ fn findExistingCudaGraphReplaySlotForByteLen(self: *CudaCompute, replay_key: u64
             slot.replay_key == replay_key and
             slot.valid and
             slot.exec != null and
-            slot.temp_arena_generation == self.temp_arena_generation)
+            decodeGraphScratchGenerationMatches(self, slot))
         {
             if (slot.reusable()) return idx;
             held = held or !slot.outputAvailable();
@@ -20578,11 +20596,10 @@ fn debugCudaGraphPrepareReplayInput(
     // selects the ordinary eager input, while graph-required callers retain
     // their existing `CudaGraphReplayRequired` failure at the architecture
     // boundary.
-    if (self.temp_slot_config.autoplan_enabled and self.temp_arena_planner.disabled) return null;
-
-    const capture_possible = self.temp_slot_config.configured_period != 0 or
+    const planner_disabled = self.temp_slot_config.autoplan_enabled and self.temp_arena_planner.disabled;
+    const capture_possible = !planner_disabled and (self.temp_slot_config.configured_period != 0 or
         self.temp_slot_config.autoplan_enabled or
-        cudaDebugGraphCaptureAllowUnpinned(self);
+        cudaDebugGraphCaptureAllowUnpinned(self));
     // CUDA graph execs encode launch topology. Generated split schedules and
     // score-prework routes can each cross thresholds as KV grows. Use the same
     // observation for selection and the metadata later published by capture.
@@ -20593,7 +20610,7 @@ fn debugCudaGraphPrepareReplayInput(
     else
         findExistingCudaGraphReplaySlotForByteLen(self, replay_key, byte_len) orelse return null;
     const slot = &self.debug_cuda_graph_slots[slot_idx];
-    if (slot.exec != null and (slot.temp_arena_generation != self.temp_arena_generation or
+    if (slot.exec != null and (!decodeGraphScratchGenerationMatches(self, slot) or
         !std.mem.eql(i64, slot.input_shape orelse &.{}, input_tensor.shape)))
     {
         resetCudaGraphReplaySlotMetadata(self, slot);
@@ -20787,8 +20804,13 @@ fn cudaGraphReplayArenaStatus(self: *CudaCompute, slot: *const CudaGraphReplaySl
     return cudaGraphReplayArenaStatusUnlocked(self, slot, true);
 }
 
+fn decodeGraphScratchGenerationMatches(self: *const CudaCompute, slot: *const CudaGraphReplaySlot) bool {
+    return slot.captured_temp_allocation_count == 0 or
+        (slot.temp_arena_generation != 0 and slot.temp_arena_generation == self.temp_arena_generation);
+}
+
 fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraphReplaySlot, comptime check_trace: bool) ReplayArenaStatus {
-    if (slot.temp_arena_generation == 0 or slot.temp_arena_generation != self.temp_arena_generation) return .stale;
+    if (!decodeGraphScratchGenerationMatches(self, slot)) return .stale;
 
     // Matching lengths do not imply matching addresses. Check the captured
     // physical ordinal and the live occupants of that interval.
@@ -20816,6 +20838,8 @@ test "CUDA decoder replay with no periodic allocations needs no learned trace" {
     try std.testing.expectEqual(.stale, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
     slot.captured_temp_allocation_count = 0;
     slot.temp_arena_generation = 1;
+    try std.testing.expectEqual(.ready, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
+    slot.captured_temp_allocation_count = 1;
     try std.testing.expectEqual(.stale, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
 }
 
@@ -20874,7 +20898,12 @@ test "CUDA replay retains input storage while retiring an exec at its addressabl
     slot.kv_replay_capacity_tokens = try cudaKvReplayAddressableCapacity(64, 2, 16, null);
     compute.debug_cuda_graph_decode_kv_seq_len = 32;
     try std.testing.expect(cudaGraphReplayCapacityReady(&compute, 0));
-    try compute.ctx.launchGraph(slot.exec);
+    compute.debug_cuda_graph_prepared_slot = 0;
+    invalidatePeriodicDecodeGraphs(&compute);
+    compute.temp_arena_generation +%= 1;
+    try std.testing.expectEqual(@as(?usize, 0), compute.debug_cuda_graph_prepared_slot);
+    try std.testing.expect(slot.exec != null and slot.valid);
+    try launchPersistentDecodeGraph(&compute, slot, slot.exec);
     compute.debug_cuda_graph_decode_kv_seq_len = 33;
     try std.testing.expect(!cudaGraphReplayCapacityReady(&compute, 0));
     try std.testing.expect(slot.exec == null and slot.shape == null and !slot.valid and !slot.kv_replay_capacity_valid);
@@ -20890,6 +20919,7 @@ test "CUDA replay retains input storage while retiring an exec at its addressabl
     slot.exec = try compute.ctx.instantiateGraph(graph);
     slot.valid = true;
     slot.temp_arena_generation = compute.temp_arena_generation;
+    slot.captured_temp_allocation_count = 1;
     compute.temp_slot_config.autoplan_enabled = true;
     const successful_replays = compute.stats.cuda_graph_capture_persistent_replays;
     try std.testing.expectError(error.InvalidCudaState, launchPersistentDecodeGraph(&compute, slot, slot.exec));
