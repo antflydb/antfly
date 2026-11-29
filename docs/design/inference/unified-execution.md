@@ -3922,3 +3922,37 @@ CUDA context was present at both occupancy checks.
 This covers the reduced serving route and its cache lifetime for this
 HTTP request. The receipt SHA-256 is
 `3afd8a281289591ae63f062dba3a70af77431775bd897dfaab10499ec1659c50`.
+
+### Spark default CUDA HTTP comparison at `77dae93978`
+
+All ten default-policy workloads matched outputs against the frozen
+`9e4af7f847` baseline, with zero request failures. AA, ABBA, and BB used
+16 measured requests per side per workload. A separate 184 MiB CUDA
+context was present at both occupancy checks.
+
+| Workload | Baseline p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Whisper Small | 383.22 / 385.71 | 384.16 / 385.56 |
+| EmbeddingGemma 2 text | 7.94 / 8.60 | 7.94 / 8.55 |
+| EmbeddingGemma 2 two-clip audio | 31.74 / 32.07 | 31.18 / 31.88 |
+| LightOnOCR-3-0.8B | 315.23 / 317.21 | 316.79 / 319.08 |
+| GLiNER 2.5 | 12.95 / 13.48 | 10.36 / 12.04 |
+| Qwen3 | 82.97 / 85.36 | 83.09 / 84.32 |
+| Gemma 4 E4B text | 215.67 / 218.30 | 215.83 / 217.96 |
+| Gemma 4 E4B image | 273.73 / 275.32 | 273.27 / 274.63 |
+| Gemma 4 E4B audio | 210.36 / 213.57 | 207.82 / 213.61 |
+| Gemma 4 E4B video | 248.13 / 250.28 | 243.82 / 247.14 |
+
+The baseline-only tails varied for EmbeddingGemma 2 text, LightOnOCR,
+Qwen3 and Gemma 4 text. Candidate-only EmbeddingGemma 2 text and
+GLiNER tails also varied. Those mixed-cohort tail gates remain open.
+Candidate-only DECIDE also matched outputs, with p50/p95 at
+40.03/41.58 ms and 40.09/40.79 ms on its two sides.
+
+The default and DECIDE receipts are
+`2dc35dc70b2fc08aa4ae59bf0be311a112f1d0cf2b15bce496bc50469b241819`
+and `d53c87998f9d10bf382eb8ff077b2b96a625c60e3bc2dbaf723366c226524573`.
+
+The mixed Metal run at the same source revision returned five retryable
+inference-capacity responses each for Gemma 4 E4B image and audio. Its
+receipt is `de3c14c40fb8afc4e879bf8f7e1f08cc696ca18f52568e0a0316eac04b9a2405`.
