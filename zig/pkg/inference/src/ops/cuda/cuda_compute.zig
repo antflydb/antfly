@@ -33159,7 +33159,7 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
         try ensureCount(input, plan.elements);
         if (input.buffer.ptr == 0 or input.buffer.len < try checkedMul(plan.elements, 4)) return error.InvalidShape;
     }
-    var scores = try allocDeviceBuffer(self, plan.score_bytes);
+    var scores = try allocOperationScratch(self, plan.score_bytes);
     defer releaseDeviceBuffer(self, &scores);
     var output = try OwnedF32Output.alloc(self, q.shape, plan.elements);
     defer output.deinit();
@@ -34928,26 +34928,32 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
         break :masked if (allOnesI64(live)) buffer_mod.DeviceBuffer{} else try uploadCachedAttentionMaskI64(self, live);
     } else buffer_mod.DeviceBuffer{};
     const bytes = try checkedMul(partial_count, 4);
-    if (self.run_budget) |budget| {
-        const limit = budget.limits.scratch_limit_bytes;
-        const growth = bytes -| self.cross_attention_split_scratch.buffer.len;
-        if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
-    }
-    // Dedicated backing has an exact workspace birth purpose. KV outputs
-    // continue through the existing assigned/temp custody allocator; their
-    // backing purpose must not be retroactively relabeled on a cache hit.
-    if (self.cross_attention_split_scratch.buffer.len < bytes) {
-        try self.ctx.synchronize();
-        self.cross_attention_split_scratch.buffer.free(&self.ctx);
-        self.cross_attention_split_scratch.buffer = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace);
-    }
-    const partial = buffer_mod.DeviceBuffer{ .ptr = self.cross_attention_split_scratch.buffer.ptr, .len = bytes };
+    const scoped = self.execution_scope != null;
+    var partial = if (scoped)
+        try allocOperationScratch(self, bytes)
+    else
+        try cachedDenseCrossWorkspace(self, bytes);
+    defer if (scoped) releaseDeviceBuffer(self, &partial);
     var output = try OwnedF32Output.alloc(self, q.shape, q_count);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     try self.kernels.launchCrossSplitHd64(&self.ctx, expected, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, partial, batch, queries, keys, heads);
     self.stats.launch_attention += 2;
     return output.intoTensor();
+}
+
+fn cachedDenseCrossWorkspace(self: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
+    const owner = &self.cross_attention_split_scratch.buffer;
+    if (owner.len < bytes) {
+        if (self.run_budget) |budget| {
+            const limit = budget.limits.scratch_limit_bytes;
+            if (limit != 0 and bytes - owner.len > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
+        }
+        try self.ctx.synchronize();
+        _ = try owner.freeChecked(&self.ctx);
+        owner.* = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace);
+    }
+    return owner.borrowRange(0, bytes);
 }
 
 fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]const i64, batch: usize, dec_seq: usize, enc_seq: usize, num_heads: usize, head_dim: usize) anyerror!CT {
@@ -58268,6 +58274,37 @@ test "CUDA split cross static dtype cache survives source release and matches in
             try expectSplitCrossOracle(precision == .f16, &q, &k, &v, &mask, actual, batch, queries, keys, heads);
             if (capacity) |bytes| try std.testing.expectEqual(bytes, compute.cross_attention_split_scratch.buffer.len);
             capacity = compute.cross_attention_split_scratch.buffer.len;
+        }
+        {
+            const workspace = @import("../../execution/stream_workspace.zig");
+            var recipe: workspace.Plan = .{};
+            var observing = workspace.Scope.observe(&recipe);
+            const backing = compute.cross_attention_split_scratch.buffer;
+            compute.execution_scope = &observing;
+            defer compute.execution_scope = null;
+            const output = try cb.crossAttention(qt, selected_k, selected_v, &mask, batch, queries, keys, heads, dim);
+            compute.execution_scope = null;
+            defer cb.free(output);
+            try std.testing.expect(recipe.finish(tensorFromCt(output).buffer.ptr));
+            try std.testing.expectEqual(@as(usize, 1), recipe.declared_operation_scratch_intervals);
+            try std.testing.expectEqual(backing.ptr, compute.cross_attention_split_scratch.buffer.ptr);
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            try expectSplitCrossOracle(precision == .f16, &q, &k, &v, &mask, actual, batch, queries, keys, heads);
+            const layout = try recipe.layout(0);
+            var arena = try buffer_mod.DeviceBuffer.allocWithPurpose(&compute.ctx, layout.bytes, .command_workspace);
+            defer arena.free(&compute.ctx);
+            var bound = try workspace.Scope.bind(&recipe, layout, arena.ptr, arena.len);
+            const allocations = compute.stats.device_alloc_calls;
+            compute.execution_scope = &bound;
+            const assigned = try cb.crossAttention(qt, selected_k, selected_v, &mask, batch, queries, keys, heads, dim);
+            compute.execution_scope = null;
+            defer cb.free(assigned);
+            try std.testing.expect(bound.complete());
+            try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
+            const assigned_values = try cb.toFloat32(assigned, a);
+            defer a.free(assigned_values);
+            try std.testing.expectEqualSlices(f32, actual, assigned_values);
         }
         compute.debug_cuda_graph_capture_active = true;
         const before = compute.ctx.device_allocations.snapshot();
