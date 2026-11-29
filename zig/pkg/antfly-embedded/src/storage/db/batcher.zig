@@ -145,7 +145,7 @@ const TextReplayAccumulator = struct {
             const position = try positions.of(self.alloc, doc);
             if (!documentHasAnyTargetKind(doc, .full_text)) continue;
             var source = doc;
-            source.text_position = position;
+            source.setTextPosition(position);
             try self.recordDocument(source, key_sequence);
         }
         self.source_records += 1;

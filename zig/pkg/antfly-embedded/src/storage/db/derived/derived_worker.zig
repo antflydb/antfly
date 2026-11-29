@@ -1110,7 +1110,8 @@ const ReplayChunkBuilder = struct {
             const source = self.last_sequences.get(key) orelse try Source.init(self.base_sequence, ordinal + 1);
             // A later record retired this key without writing another copy.
             if (source.text_position == 0) continue;
-            self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = source.sequence, .text_position = source.text_position };
+            self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = source.sequence };
+            self.documents[doc_count].setTextPosition(source.text_position);
             doc_count += 1;
         }
         if (self.last_sequences.count() != 0) {
@@ -2056,7 +2057,8 @@ test "inline and chunked text replay use the same source positions after filteri
     try std.testing.expectEqual(try persistent_mod.DocVersion.of(sequence, 2), version_b);
     try std.testing.expect(version_a != version_b);
 
-    const sources = [_]derived_types.DerivedDocument{.{ .key = "a", .sequence = sequence, .text_position = 4 }};
+    var sources = [_]derived_types.DerivedDocument{.{ .key = "a", .sequence = sequence }};
+    sources[0].setTextPosition(4);
     var replay = try TextReplayVersions.init(a, .{ .sequence = 9, .documents = &sources, .overwritten_doc_keys = &.{"b"}, .delete_sequences = &.{sequence} }, docs[0..1], null);
     defer replay.deinit();
     try std.testing.expectEqual(version_a, docs[0].doc_version.?);
@@ -2108,7 +2110,7 @@ test "catchUpIndex subchunks one oversized full text record before advancing its
     try std.testing.expectEqual(@as(usize, 3), capture.call_count);
     try std.testing.expectEqual(@as(usize, 5), capture.applied_documents);
     try std.testing.expectEqualSlices(u64, &.{ 1, 1, 1 }, capture.sequences.items);
-    try std.testing.expectEqual(@as(u32, 5), capture.last_batch.?.documents[0].text_position);
+    try std.testing.expectEqual(@as(u32, 5), capture.last_batch.?.documents[0].textPosition());
 }
 
 const TestPartialStore = struct {

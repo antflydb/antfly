@@ -55,7 +55,17 @@ pub const DerivedDocument = struct {
     sequence: u64 = 0,
     /// One-based position in the originating journal record before filtering,
     /// coalescing or splitting. Zero means the original batch is still intact.
-    text_position: u32 = 0,
+    // Three bytes fit alongside the action tag in existing padding. A u24
+    // field would still take four bytes and grow every replay descriptor.
+    text_position: [3]u8 = .{ 0, 0, 0 },
+
+    pub fn textPosition(self: *const DerivedDocument) u24 {
+        return std.mem.readInt(u24, &self.text_position, .little);
+    }
+
+    pub fn setTextPosition(self: *DerivedDocument, position: u24) void {
+        std.mem.writeInt(u24, &self.text_position, position, .little);
+    }
 };
 
 /// Reconstructs the journal's unique-upsert order only for materialized
@@ -63,10 +73,11 @@ pub const DerivedDocument = struct {
 pub const TextSourcePositions = struct {
     keys: std.StringArrayHashMapUnmanaged(void) = .empty,
 
-    pub fn of(self: *@This(), alloc: Allocator, doc: DerivedDocument) !u32 {
-        if (doc.text_position != 0 or doc.action != .upsert) return doc.text_position;
+    pub fn of(self: *@This(), alloc: Allocator, doc: DerivedDocument) !u24 {
+        const position = doc.textPosition();
+        if (position != 0 or doc.action != .upsert) return position;
         const slot = try self.keys.getOrPut(alloc, doc.key);
-        return std.math.cast(u32, slot.index + 1) orelse error.InvalidDocVersion;
+        return std.math.cast(u24, slot.index + 1) orelse error.InvalidDocVersion;
     }
 
     pub fn deinit(self: *@This(), alloc: Allocator) void {
