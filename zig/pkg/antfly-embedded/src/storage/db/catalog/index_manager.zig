@@ -1371,7 +1371,7 @@ pub const DenseSplitHandoff = struct {
 const source_payload_store_mod = @import("../../vector_payload_store.zig");
 const source_payload_mod = @import("../../artifact_payload.zig");
 
-const SharedVectorBlockGeneration = struct {
+pub const SharedVectorBlockGeneration = struct {
     alloc: Allocator,
     opened: vector_block_store_mod.Opened,
     source_snapshot: ?vector_block_store_mod.Opened = null,
@@ -1391,7 +1391,7 @@ const SharedVectorBlockGeneration = struct {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *SharedVectorBlockGeneration) void {
+    pub fn release(self: *SharedVectorBlockGeneration) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const alloc = self.alloc;
         if (self.member_bindings) |bindings| bindings.deinit();
@@ -4367,15 +4367,21 @@ pub const IndexManager = struct {
     }
 
     pub fn refreshSourcePayloadGeneration(self: *IndexManager) !void {
-        if (self.source_payload_store == null) return;
+        if (try self.replaceSourcePayloadGeneration()) |previous| previous.release();
+    }
+
+    /// The caller can retire the displaced source cut after releasing DB.apply.
+    pub fn replaceSourcePayloadGeneration(self: *IndexManager) !?*SharedVectorBlockGeneration {
+        if (self.source_payload_store == null) return null;
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         defer self.vector_block_build_mu.unlock();
-        const current = self.acquireVectorBlockGeneration() orelse return;
-        defer current.release();
+        const current = self.acquireVectorBlockGeneration() orelse return null;
+        errdefer current.release();
         var opened = try current.opened.clone(self.alloc);
         errdefer opened.deinit();
         const successor = try self.createVectorBlockGeneration(opened);
         self.installVectorBlockGeneration(successor);
+        return current;
     }
 
     fn vectorBlockStorageEncoding(self: *const IndexManager) vector_block_store_mod.Encoding {
@@ -5380,13 +5386,20 @@ pub const IndexManager = struct {
         // Recover optional work lost between publishing the ANN base and
         // running its source consolidation. Observe the same pinned snapshots
         // used by serving, and leave read-only opens side-effect free.
-        if (!read_only and (opened.baseVectorCount() orelse 0) != 0) {
-            if (generation.source_snapshot) |*source_cut| {
-                if (source_cut.baseVectorCount() == 0 and (source_cut.readers.len != 0 or source_cut.store.wal_has_mutations))
-                    self.source_payload_store.?.requestConsolidation();
-            }
-        }
+        if (!read_only) self.requestInitialSourceConsolidation(generation);
         self.installVectorBlockGeneration(generation);
+    }
+
+    fn requestInitialSourceConsolidation(self: *IndexManager, generation: *const SharedVectorBlockGeneration) void {
+        const source = self.source_payload_store orelse return;
+        const cut = if (generation.source_snapshot) |*snapshot| snapshot else return;
+        if (!source.append_only and cut.baseVectorCount() == 0 and
+            (cut.readers.len != 0 or cut.store.wal_has_mutations) and
+            generation.opened.usesBaseEncoding(.artifact_reference) and
+            (generation.opened.baseVectorCount() orelse 0) != 0)
+        {
+            source.requestConsolidation();
+        }
     }
 
     pub fn ensureVectorBlockBaseAtAppliedSequence(self: *IndexManager, name: []const u8, applied_sequence: u64) !void {
@@ -5751,6 +5764,7 @@ pub const IndexManager = struct {
         build.disarmCleanup();
         self.installVectorBlockGeneration(shared);
         installed = true;
+        self.requestInitialSourceConsolidation(shared);
         self.vector_block_projection_dirty.store(false, .release);
         self.vector_block_build_mu.unlock();
         build_mu_locked = false;
