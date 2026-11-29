@@ -692,7 +692,6 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
     var node = try InferenceNode.init(alloc, .{
         .audio_readers = audio_readers,
         .image_readers = image_readers,
-        .generated_extractors = generated_extractors.items,
         .models_dir = models_dir,
         .ml_dir = ml_dir,
         .max_loaded_models = model_settings.max_loaded_models,
