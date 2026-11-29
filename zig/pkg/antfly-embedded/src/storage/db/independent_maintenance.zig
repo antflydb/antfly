@@ -20,7 +20,7 @@ const runtime_mod = @import("../background_runtime.zig");
 /// data preparation and publication fences; server upload policy is already
 /// supplied through its separate dispatcher.
 pub const Owner = struct {
-    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority };
+    pub const Work = enum { upload, baseline, producer, footprint, repair, column, index, authority, source_consolidation };
     pub const Activity = struct {
         artifacts: bool = false,
         producers: bool = false,
@@ -43,6 +43,7 @@ pub const Owner = struct {
     future: ?runtime_mod.MaintenanceScheduler.Handle = null,
     stopping: std.atomic.Value(bool) = .init(false),
     repair_retry_after_ns: u64 = 0,
+    source_consolidation_retry_after_ns: u64 = 0,
     pub const idle_poll_ns: u64 = 5 * std.time.ns_per_s;
     pub const active_poll_ns: u64 = 100 * std.time.ns_per_ms;
 
@@ -132,6 +133,18 @@ pub const Owner = struct {
             }
             break :blk false;
         };
+        // A failed optional rewrite has its own retry deadline. The repair
+        // lane must still be able to advance source replay and collection.
+        if (port.now(port.ptr) >= self.source_consolidation_retry_after_ns) {
+            _ = port.run(port.ptr, .source_consolidation) catch |err| failed: {
+                self.source_consolidation_retry_after_ns = port.now(port.ptr) +| idle_poll_ns;
+                switch (err) {
+                    error.Canceled, error.PortableRuntimeActivationPending => {},
+                    else => std.log.warn("source vector consolidation failed: {s}", .{@errorName(err)}),
+                }
+                break :failed false;
+            };
+        }
         if (port.now(port.ptr) >= self.repair_retry_after_ns) {
             _ = port.run(port.ptr, .repair) catch |err| failed: {
                 if (err == error.PortableRuntimeActivationPending) return;
@@ -176,7 +189,7 @@ test "independent maintenance gates all work and yields activation contention" {
         fn run(ptr: *anyopaque, work: Owner.Work) !bool {
             const self: *@This() = @ptrCast(@alignCast(ptr));
             try self.calls.append(std.testing.allocator, work);
-            if (work == .repair) return error.PortableRuntimeActivationPending;
+            if (work == .source_consolidation or work == .repair) return error.PortableRuntimeActivationPending;
             return false;
         }
         fn failed(_: *anyopaque, _: Owner.Work) void {}
@@ -192,8 +205,12 @@ test "independent maintenance gates all work and yields activation contention" {
     try std.testing.expectEqual(@as(usize, 0), fixture.calls.items.len);
     fixture.admitted = true;
     owner.run(port);
-    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .baseline, .producer, .footprint, .repair }, fixture.calls.items);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .baseline, .producer, .footprint, .source_consolidation, .repair }, fixture.calls.items);
+    try std.testing.expectEqual(@as(u64, 10) + Owner.idle_poll_ns, owner.source_consolidation_retry_after_ns);
     try std.testing.expectEqual(@as(u64, 0), owner.repair_retry_after_ns);
+    fixture.calls.clearRetainingCapacity();
+    owner.run(port);
+    try std.testing.expectEqualSlices(Owner.Work, &.{ .upload, .authority, .baseline, .producer, .footprint, .repair }, fixture.calls.items);
 }
 
 test "independent maintenance joins callbacks outside its lifecycle lock" {

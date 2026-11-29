@@ -36,6 +36,7 @@ const wal_view = @import("vector_wal_view.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const internal_keys = @import("internal_keys.zig");
 const artifact_codec = @import("db/enrichment/artifact_codec.zig");
+const CancellationToken = @import("antfly_cancellation").CancellationToken;
 
 pub const Encoding = vector_block.Encoding;
 
@@ -2562,14 +2563,24 @@ pub const Opened = struct {
         target_shard_count: u32,
         spool_buffer_bytes: usize,
     ) !?StagedBaseBuild {
+        return self.stageDeltasToBaseCancellable(target_shard_count, spool_buffer_bytes, .none);
+    }
+
+    pub fn stageDeltasToBaseCancellable(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+    ) !?StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (target_shard_count == 0 or target_shard_count > vector_manifest.max_shards or
             !std.math.isPowerOfTwo(target_shard_count) or spool_buffer_bytes == 0)
         {
             return error.InvalidVectorBlockBuildOptions;
         }
+        try cancellation.check();
         if (target_shard_count != manifest.shard_count) {
-            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes);
+            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation);
         }
         const shard_count: usize = @intCast(manifest.shard_count);
         if (!self.store.wal_has_mutations and manifest.segments.len == baseSegmentCount(manifest)) return null;
@@ -2603,6 +2614,7 @@ pub const Opened = struct {
         if (flattened_wal != null) try self.collectLatestWalByShard(wal_by_shard);
 
         for (0..shard_count) |shard| {
+            try cancellation.check();
             var merge = try CompactionMerge.init(self, shard, wal_by_shard[shard].items, generation);
             defer merge.deinit();
 
@@ -2614,7 +2626,9 @@ pub const Opened = struct {
                 encoding,
             );
             defer output.deinit();
-            while (try merge.next()) |latest| {
+            var records: usize = 0;
+            while (try merge.next()) |latest| : (records += 1) {
+                if (records % 1024 == 0) try cancellation.check();
                 if (latest.isLive()) noteCoverage(coverages, latest.key, latest.dimensions());
                 switch (latest.payload) {
                     .wal_vector => try latest.appendTo(&output.writer.page, self.store.alloc, &scratch),
@@ -2647,6 +2661,7 @@ pub const Opened = struct {
         self: *Opened,
         target_shard_count: u32,
         spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
     ) !StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (builtin.is_test) _ = test_native_base_build_attempts.fetchAdd(1, .monotonic);
@@ -2813,9 +2828,12 @@ pub const Opened = struct {
         defer for (wal_by_shard) |*items| items.deinit(self.store.alloc);
         if (flattened_wal != null) try self.collectLatestWalByShard(wal_by_shard);
         for (0..source_shard_count) |source_shard| {
+            try cancellation.check();
             var merge = try CompactionMerge.init(self, source_shard, wal_by_shard[source_shard].items, generation);
             defer merge.deinit();
-            while (try merge.next()) |latest| {
+            var records: usize = 0;
+            while (try merge.next()) |latest| : (records += 1) {
+                if (records % 1024 == 0) try cancellation.check();
                 if (latest.isLive()) {
                     noteCoverage(coverages, latest.key, latest.dimensions());
                     try spool.append(latest);
@@ -2824,6 +2842,7 @@ pub const Opened = struct {
             self.discardShardResidentPages(source_shard, true);
         }
         for (0..destination_count) |shard| {
+            try cancellation.check();
             try spool.flush(shard);
             if (spool_initialized[shard]) try self.store.storage.syncFileContentsAbsolute(spool_paths[shard]);
             buffers[shard].deinit(self.store.alloc);
@@ -2835,6 +2854,7 @@ pub const Opened = struct {
         var staged_count: usize = 0;
         errdefer self.store.discardStagedBlocks(staged[0..staged_count]);
         for (0..destination_count) |shard| {
+            try cancellation.check();
             const spool_bytes = if (spool_initialized[shard])
                 try self.store.storage.readFileAlloc(self.store.alloc, spool_paths[shard], boundedReadLimit(max_block_bytes))
             else
@@ -2852,7 +2872,8 @@ pub const Opened = struct {
             );
             defer output.deinit();
             const writer = &output.writer.page;
-            for (entries.items) |entry| {
+            for (entries.items, 0..) |entry, i| {
+                if (i % 1024 == 0) try cancellation.check();
                 if (entry.exact_residual) |residual| {
                     try writer.appendEncodedVectorWithStatsAndResidual(
                         entry.key,
