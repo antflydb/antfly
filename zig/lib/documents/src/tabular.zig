@@ -24,14 +24,7 @@ const trim = std.mem.trim;
 const ws = " \t\r\n";
 const max_cells = 1_000_000;
 
-pub const Block = struct {
-    kind: enum { heading, paragraph, list, table, code },
-    start: usize,
-    end: usize,
-    table_id: ?usize = null,
-    grounding_label: ?[]const u8 = null,
-    bbox_1000: ?[4]u16 = null,
-};
+pub const Block = types.MarkupBlock;
 
 pub const Structure = struct {
     tables: []const Table = &.{},
@@ -228,7 +221,7 @@ fn lineEnd(bytes: []const u8, start: usize) usize {
 
 fn markdownRow(a: A, line: []const u8) ![]const []const u8 {
     var body = trim(u8, line, ws);
-    if (body.len == 0 or std.mem.indexOfScalar(u8, body, '|') == null) return &.{};
+    if (body.len == 0) return &.{};
     if (body[0] == '|') body = body[1..];
     if (std.mem.endsWith(u8, body, "|") and !std.mem.endsWith(u8, body, "\\|")) body = body[0 .. body.len - 1];
     var fields: std.ArrayList([]const u8) = .empty;
@@ -247,6 +240,23 @@ fn markdownRow(a: A, line: []const u8) ![]const []const u8 {
     return fields.items;
 }
 
+// A pipe-less line is a one-cell body row until a new block begins.
+fn endsMarkdownTable(line: []const u8) bool {
+    if (line.len == 0 or line[0] == '>' or Grounding.parse(line) != null) return true;
+    if (std.ascii.findIgnoreCase(line, "<table") != null or std.mem.startsWith(u8, line, "\x60\x60\x60") or std.mem.startsWith(u8, line, "~~~")) return true;
+    if (line[0] == '#') {
+        const tail = std.mem.trimStart(u8, line, "#");
+        if (line.len - tail.len <= 6 and (tail.len == 0 or std.ascii.isWhitespace(tail[0]))) return true;
+    }
+    if (line[0] == '-' or line[0] == '*' or line[0] == '+') {
+        if (line.len == 1 or std.ascii.isWhitespace(line[1])) return true;
+    }
+    if (line.len >= 3 and (line[0] == '-' or line[0] == '*' or line[0] == '_') and std.mem.allEqual(u8, line, line[0])) return true;
+    var digits: usize = 0;
+    while (digits < line.len and std.ascii.isDigit(line[digits])) digits += 1;
+    return digits > 0 and digits <= 9 and digits + 1 < line.len and (line[digits] == '.' or line[digits] == ')') and std.ascii.isWhitespace(line[digits + 1]);
+}
+
 fn separator(fields: []const []const u8) bool {
     if (fields.len == 0) return false;
     for (fields) |field| {
@@ -256,9 +266,9 @@ fn separator(fields: []const []const u8) bool {
     return true;
 }
 
-fn appendRow(a: A, cells: *std.ArrayList(Cell), fields: []const []const u8, row: usize) !void {
-    if (fields.len > max_cells - cells.items.len) return error.DocumentRegionLimitExceeded;
-    for (fields, 0..) |field, col| try cells.append(a, .{ .row = row, .column = col, .text = field, .header = if (row == 0) true else null });
+fn appendRow(a: A, cells: *std.ArrayList(Cell), fields: []const []const u8, width: usize, row: usize) !void {
+    if (width > max_cells - cells.items.len) return error.DocumentRegionLimitExceeded;
+    for (0..width) |col| try cells.append(a, .{ .row = row, .column = col, .text = if (col < fields.len) fields[col] else "", .header = if (row == 0) true else null });
 }
 
 const Grounding = struct {
@@ -332,17 +342,17 @@ pub fn transcription(a: A, bytes: []const u8) !Structure {
         } else if (pos < bytes.len and std.mem.indexOfScalar(u8, line, '|') != null and separator(try markdownRow(a, bytes[pos..lineEnd(bytes, pos)]))) {
             const header = try markdownRow(a, line);
             const divider = try markdownRow(a, bytes[pos..lineEnd(bytes, pos)]);
-            var valid = divider.len == header.len;
+            const valid = divider.len == header.len;
             pos = lineEnd(bytes, pos);
             var cells: std.ArrayList(Cell) = .empty;
-            try appendRow(a, &cells, header, 0);
+            try appendRow(a, &cells, header, header.len, 0);
             var rows: usize = 1;
             while (pos < bytes.len) {
                 const next = lineEnd(bytes, pos);
-                const fields = try markdownRow(a, bytes[pos..next]);
-                if (fields.len == 0) break;
-                valid = valid and fields.len == header.len;
-                try appendRow(a, &cells, fields, rows);
+                const body_line = trim(u8, bytes[pos..next], ws);
+                if (endsMarkdownTable(body_line)) break;
+                const fields = try markdownRow(a, body_line);
+                try appendRow(a, &cells, fields, header.len, rows);
                 rows += 1;
                 pos = next;
             }
@@ -410,4 +420,19 @@ test "plain markup preserves paragraphs, list and grounded region without invent
     try std.testing.expectEqual(.heading, report.blocks[0].kind);
     try std.testing.expectEqual([4]u16{ 1, 2, 300, 40 }, report.blocks[0].bbox_1000.?);
     try std.testing.expectEqual(.list, report.blocks[2].kind);
+}
+
+test "Markdown table body rows use header width and preserve the source" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "|SKU|Qty|\n|---|---|\n|0012|\n|0013|4|surplus|\n0014\n";
+    const result = try transcription(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), result.findings.len);
+    const grid = result.tables[0];
+    try std.testing.expectEqual(@as(usize, 8), grid.cells.len);
+    try std.testing.expectEqualStrings("", grid.cells[3].text);
+    try std.testing.expectEqualStrings("4", grid.cells[5].text);
+    try std.testing.expectEqualStrings("0014", grid.cells[6].text);
+    try std.testing.expectEqualStrings("", grid.cells[7].text);
+    try std.testing.expectEqualStrings(source, source[result.blocks[0].start..result.blocks[0].end]);
 }

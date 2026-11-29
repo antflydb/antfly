@@ -3171,7 +3171,7 @@ components:
           description: Native worksheet scalar or cached formula result.
           oneOf:
             - {type: string}
-            - {type: number}
+            - {type: number, format: double}
             - {type: boolean}
         bbox:
           type: array
@@ -3190,7 +3190,7 @@ components:
           type: array
           items: {$ref: '#/components/schemas/DocumentTableCell'}
         origin: {type: string, enum: [native, transcription, interpretation, derived, estimated]}
-        region_id: {type: integer, minimum: 0, nullable: true}
+        region_id: {type: integer, minimum: 0, nullable: true, x-go-type-skip-optional-pointer: false}
         projection: {type: boolean}
     DocumentMarkupBlock:
       type: object
@@ -3199,7 +3199,7 @@ components:
         kind: {type: string, enum: [heading, paragraph, list, table, code]}
         start: {type: integer, minimum: 0, description: Inclusive UTF-8 byte offset in text.}
         end: {type: integer, minimum: 0, description: Exclusive UTF-8 byte offset in text.}
-        table_id: {type: integer, minimum: 0}
+        table_id: {type: integer, minimum: 0, x-go-type-skip-optional-pointer: false}
         grounding_label: {type: string, description: Original reader-supplied region label.}
         bbox_1000:
           type: array

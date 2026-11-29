@@ -163,8 +163,20 @@ def test_stored_ocr_table_matches_live_reader(stateful_api):
     assert page["status"] == "complete"
     (grid,) = page["tables"]
     assert (grid["rows"], grid["columns"], grid["origin"]) == (5, 3, "transcription")
+    doc_response = api.s.post(
+        api.url.removesuffix("/db/v1") + "/ai/v1/read",
+        json={
+            "model": reader["model"],
+            "documents": [{"id": "scan", "url": url, "media_type": "image/png"}],
+            "max_tokens": 512,
+        },
+        timeout=180,
+    )
+    doc_response.raise_for_status()
+    (doc_page,) = doc_response.json()["data"]
+    assert doc_page["status"] == "complete"
     for key in ("text", "tables", "blocks", "findings"):
-        assert unit[key] == page[key]
+        assert unit[key] == page[key] == doc_page[key]
 
 
 @pytest.mark.e2e_resource("antfly_process")

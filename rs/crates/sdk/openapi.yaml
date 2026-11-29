@@ -59052,6 +59052,7 @@ components:
           oneOf:
             - type: string
             - type: number
+              format: double
             - type: boolean
         bbox:
           type: array
@@ -59093,6 +59094,7 @@ components:
           type: integer
           minimum: 0
           nullable: true
+          x-go-type-skip-optional-pointer: false
         projection:
           type: boolean
     InferenceDocumentMarkupBlock:
@@ -59121,6 +59123,7 @@ components:
         table_id:
           type: integer
           minimum: 0
+          x-go-type-skip-optional-pointer: false
         grounding_label:
           type: string
           description: Original reader-supplied region label.

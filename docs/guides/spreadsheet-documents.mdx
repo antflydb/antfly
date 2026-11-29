@@ -19,7 +19,6 @@ example workbook. From the repository root, install them with
 ```python
 import base64
 import json
-import time
 from io import BytesIO
 
 from antfly import AntflyClient, TableColumn, project_table_rows
@@ -50,8 +49,10 @@ def source(filename, mime, data):
 book = Workbook()
 sheet = book.active
 sheet.title = "Items"
+book.create_sheet("Notes", 0).append(["Inventory count"])
 sheet.append(["SKU", "Qty", "Active"])
 sheet.append([12, 4, False])
+sheet.append(["0024", 7, True])
 sheet["A2"].number_format = "0000"
 buffer = BytesIO()
 book.save(buffer)
@@ -65,33 +66,22 @@ client.batch(files, inserts={
 
 ## Retrieve the grid
 
-Extraction runs asynchronously. Select the source's child units and ask for
-`tables` explicitly. This example waits for one sheet. For a larger workbook,
-page through the units in hierarchy order and use `source_path` to select a sheet.
+Extraction runs asynchronously. The SDK can wait for the named artifact to
+finish and page through its units in workbook order. Use the worksheet name in
+`source_path` to select a sheet.
 
 ```python
-def first_unit(document):
-    deadline = time.monotonic() + 60
-    while time.monotonic() < deadline:
-        result = client.query(
-            files,
-            hierarchy={"children": {"parent": {"level": "source", "id": document},
-                                    "level": "unit"}},
-            fields=["unit_id", "source_path", "text", "tables", "findings"],
-            order_by=[{"field": "_hierarchy.position"}],
-            limit=1,
-        ).to_dict()
-        hits = result["responses"][0]["hits"]["hits"]
-        if hits:
-            return hits[0]["_source"]
-        time.sleep(0.2)
-    raise TimeoutError(f"Extraction did not publish a unit for {document}")
+def items_sheet(**options):
+    units = client.document_units(files, "stock-xlsx", artifact=artifact,
+                                  wait_timeout=60, page_size=1, **options)
+    return next(unit for unit in units if unit["source_path"] == "Items")
 
-unit = first_unit("stock-xlsx")
+unit = items_sheet()
 grid = unit["tables"][0]
 sku = next(c for c in grid["cells"] if (c["row"], c["column"]) == (1, 0))
 print(unit["source_path"], sku["text"], sku["value"])  # Items 0012 12
-csv_grid = first_unit("stock-csv")["tables"][0]
+csv_unit, = client.document_units(files, "stock-csv", artifact=artifact, wait_timeout=60)
+csv_grid = csv_unit["tables"][0]
 assert csv_grid["cells"][0]["header"]
 ```
 
@@ -122,12 +112,24 @@ client.create_table(lines, num_shards=1, schema={
         },
     }}},
 })
-rows = dict(project_table_rows(
-    unit, source_table=files, document="stock-xlsx", artifact=artifact, header_row=0,
-    columns={"sku": TableColumn("SKU"), "quantity": TableColumn("Qty", source="value"),
-             "active": TableColumn("Active", source="value")},
-))
-client.batch(lines, inserts=rows, sync_level="write")
+published_keys = {}
+scope = (files, "stock-xlsx", artifact, "Items", lines)
+
+def replace_items(unit):
+    rows = dict(project_table_rows(
+        unit, source_table=files, document="stock-xlsx", artifact=artifact, header_row=0,
+        columns={"sku": TableColumn("SKU"), "quantity": TableColumn("Qty", source="value"),
+                 "active": TableColumn("Active", source="value")},
+    ))
+    old_keys = published_keys.get(scope, set())
+    removed = old_keys - rows.keys()
+    outcome = client.batch(lines, inserts=rows, deletes=sorted(removed), sync_level="write")
+    if outcome.status != "committed":
+        raise RuntimeError(f"Check batch outcome before advancing the import: {outcome.status}")
+    published_keys[scope] = set(rows)
+    return rows, removed
+
+rows, _ = replace_items(unit)
 row = next(iter(rows.values()))
 assert (row["sku"], row["quantity"], row["active"]) == ("0012", 4, False)
 ```
@@ -146,3 +148,35 @@ available. The `shared_formula_reference` finding signals that followers refer
 to the anchor. A missing group ID or anchor produces an
 `unresolved_shared_formula` finding. Formula evaluation stays with the workbook
 application.
+
+## Replace rows after a workbook edit
+
+Capture the current artifact generation before overwriting the file. Waiting
+for a newer publication ensures the import reads the edited workbook. This
+edit removes the second inventory item. The same batch updates the surviving
+row and deletes the removed row from the destination table.
+
+```python
+from antfly.exceptions import AntflyNotFoundError
+
+generation = client.get_document_artifact(files, "stock-xlsx", artifact, detail="summary")["generation"]
+sheet.delete_rows(3)
+updated = BytesIO()
+book.save(updated)
+client.batch(files, inserts={"stock-xlsx": source("stock.xlsx", xlsx, updated.getvalue())},
+             sync_level="write")
+rows, removed = replace_items(items_sheet(after_generation=generation))
+removed_key, = removed
+try:
+    client.get(lines, removed_key)
+except AntflyNotFoundError:
+    pass
+else:
+    raise AssertionError("Removed inventory row still exists")
+assert len(rows) == 1
+```
+
+For recurring imports, persist the last successful key set per source,
+worksheet, and destination, and serialize imports for that scope. Build the
+complete replacement before writing. A missing worksheet, missing grid, or
+conversion error then leaves the previous rows available for inspection.

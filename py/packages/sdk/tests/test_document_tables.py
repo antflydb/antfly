@@ -1,6 +1,8 @@
+from unittest.mock import Mock
+
 import pytest
 
-from antfly import TableColumn, project_table_rows
+from antfly import AntflyClient, TableColumn, project_table_rows
 
 
 def test_position_and_label_mapping_preserves_identity_and_sparse_source():
@@ -75,11 +77,61 @@ def test_project_native_false_percentage_and_missing_formula_cache():
         project("tenant_a", {"uncached": TableColumn(3, source="value")})
 
 
-def test_projection_identifies_unit_without_a_grid():
-    unit = {"unit_id": "document:000001", "tables": [], "findings": ["csv_cell_limit_exceeded"]}
+@pytest.mark.parametrize("grid", [{}, {"tables": []}, {"tables": None}])
+def test_projection_identifies_unit_without_a_grid(grid):
+    unit = {"unit_id": "document:000001", **grid, "findings": ["csv_cell_limit_exceeded"]}
     with pytest.raises(ValueError, match="unit 'document:000001' has no table with id 0"):
         list(
             project_table_rows(
                 unit, source_table="files", document="stock", artifact="units", columns={"sku": TableColumn(0)}
             )
         )
+
+
+def test_document_units_selects_named_artifact_across_ordered_pages(monkeypatch):
+    client = AntflyClient("http://localhost")
+
+    def page(*items):
+        hits = [
+            {"_source": {"unit_id": key}, "_sort": [str(key)], "hierarchy": {"artifact": {"name": artifact}}}
+            for key, artifact in items
+        ]
+        return Mock(to_dict=lambda: {"responses": [{"status": 200, "hits": {"hits": hits}}]})
+
+    query = Mock(side_effect=[page((1, "units"), (2, "other")), page((3, "units"))])
+    monkeypatch.setattr(client, "query", query)
+    manifest = Mock(
+        side_effect=[
+            {"generation": 1, "merge_status": "converged"},
+            {"generation": 2, "merge_status": "converged"},
+        ]
+    )
+    monkeypatch.setattr(client, "get_document_artifact", manifest)
+    monkeypatch.setattr("antfly.client.time.sleep", lambda _: None)
+    assert list(
+        client.document_units(
+            "files", "book", artifact="units", fields=["unit_id"], page_size=2, wait_timeout=5, after_generation=1
+        )
+    ) == [
+        {"unit_id": 1},
+        {"unit_id": 3},
+    ]
+    assert manifest.call_count == 2
+    first, second = query.call_args_list
+    assert first.kwargs["search_after"] is None and second.kwargs["search_after"] == ["2"]
+    assert first.kwargs["fields"] == ["unit_id"]
+    assert first.kwargs["order_by"] == [{"field": "_hierarchy.position"}]
+
+
+def test_document_units_reports_missing_or_failed_publication(monkeypatch):
+    from antfly.exceptions import AntflyException, AntflyNotFoundError
+
+    client = AntflyClient("http://localhost")
+    manifest = Mock(
+        side_effect=[AntflyNotFoundError(404, "pending"), {"generation": 2, "last_error_code": "bad_workbook"}]
+    )
+    monkeypatch.setattr(client, "get_document_artifact", manifest)
+    with pytest.raises(TimeoutError):
+        list(client.document_units("files", "book", artifact="units", wait_timeout=0))
+    with pytest.raises(AntflyException, match="bad_workbook"):
+        list(client.document_units("files", "book", artifact="units", wait_timeout=0))

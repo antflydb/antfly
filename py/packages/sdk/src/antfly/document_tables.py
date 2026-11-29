@@ -47,7 +47,7 @@ def project_table_rows(
         raise ValueError("row positions must be nonnegative")
     if first_row is not None and last_row is not None and first_row > last_row:
         raise ValueError("invalid row range")
-    table = next((t for t in unit.get("tables", ()) if t["id"] == table_id), None)
+    table = next((t for t in (unit.get("tables") or ()) if t["id"] == table_id), None)
     if table is None:
         raise ValueError(f"unit {unit['unit_id']!r} has no table with id {table_id}")
     rows: dict[int, dict[int, Mapping[str, Any]]] = {}

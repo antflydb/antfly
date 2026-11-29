@@ -3,6 +3,7 @@
 import base64
 import json
 import math
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -1928,6 +1929,84 @@ class AntflyClient:
             "DELETE",
             f"/db/v1/tables/{quote(table, safe='')}/artifacts/{quote(artifact, safe='')}/enrichment",
         )
+
+    def document_units(
+        self,
+        table: str,
+        document: str,
+        *,
+        artifact: str,
+        fields: list[str] | None = None,
+        page_size: int = 32,
+        wait_timeout: float | None = None,
+        after_generation: int | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield one extraction artifact's unit sources in hierarchy order.
+
+        With wait_timeout (seconds), wait for a converged publication before
+        browsing. Set after_generation when replacing a source to wait for a
+        strictly newer generation. A stale cursor raises the server error so
+        callers can discard a partial traversal and retry from the beginning.
+        """
+        if not artifact or page_size < 1:
+            raise ValueError("artifact must be nonempty and page_size must be positive")
+        if wait_timeout is not None and (not math.isfinite(wait_timeout) or wait_timeout < 0):
+            raise ValueError("wait_timeout must be finite and nonnegative")
+        if after_generation is not None and after_generation < 0:
+            raise ValueError("after_generation must be nonnegative")
+        if wait_timeout is not None or after_generation is not None:
+            deadline = time.monotonic() + (wait_timeout or 0)
+            while True:
+                try:
+                    manifest = self.get_document_artifact(table, document, artifact, detail="summary")
+                except AntflyNotFoundError:
+                    manifest = {}
+                if manifest.get("generation", 0) > (after_generation or 0):
+                    if manifest.get("last_error_code"):
+                        raise AntflyException(f"{artifact} extraction failed: {manifest['last_error_code']}")
+                    if manifest.get("merge_status") == "converged":
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for {table}/{document} artifact {artifact!r}")
+                time.sleep(min(remaining, 0.2))
+
+        projection = (
+            fields
+            if fields is not None
+            else [
+                "unit_id",
+                "unit_type",
+                "source_path",
+                "text",
+                "tables",
+                "blocks",
+                "findings",
+                "extraction_status",
+            ]
+        )
+        cursor = None
+        while True:
+            result = self.query(
+                table,
+                hierarchy={"children": {"parent": {"level": "source", "id": document}, "level": "unit"}},
+                fields=projection,
+                order_by=[{"field": "_hierarchy.position"}],
+                search_after=cursor,
+                limit=page_size,
+            ).to_dict()["responses"][0]
+            if result.get("status") != 200:
+                raise AntflyResponseError(f"Document unit query failed: {result}")
+            hits = result["hits"]["hits"]
+            for hit in hits:
+                if hit["hierarchy"]["artifact"]["name"] == artifact:
+                    yield hit.get("_source", {})
+            if len(hits) < page_size:
+                return
+            next_cursor = hits[-1].get("_sort")
+            if not next_cursor or next_cursor == cursor:
+                raise AntflyResponseError("Document unit query returned an invalid continuation cursor")
+            cursor = next_cursor
 
     def list_document_artifacts(
         self,

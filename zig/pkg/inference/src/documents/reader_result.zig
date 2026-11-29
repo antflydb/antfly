@@ -63,9 +63,7 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     if (!root.object.contains("regions")) if (result.regions_json) |json| try root.object.put(a, "regions", try parse(a, json));
     if (!root.object.contains("fields")) if (result.fields_json) |json| try root.object.put(a, "fields", try parse(a, json));
     _ = try output.measure(root, byte_limit);
-    var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
-    try budget.checkRegions(present(field(root, "regions")), 0);
-    try budget.checkTables(present(field(root, "tables")));
+    try validateStructures(root, limit);
     const content = try text(field(root, "text").?);
     if (!std.mem.eql(u8, content, result.text)) return error.InvalidDocumentModelResult;
     const parent_origin = try origin(a, root, binding.output_origin);
@@ -80,6 +78,8 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
         .origin = parent_origin,
         .regions = regions,
         .tables = tables,
+        .blocks = if (present(field(root, "blocks"))) |items| try typed([]const @import("antfly_documents").tabular.Block, a, items) else &.{},
+        .findings = if (present(field(root, "findings"))) |items| try typed([]const []const u8, a, items) else &.{},
         .fields = present(field(root, "fields")),
         // Neither a flattened completion nor a structured status may upgrade
         // an incomplete report supplied by the other representation.
@@ -93,6 +93,10 @@ pub fn validateStructures(root: V, limit: usize) !void {
     var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
     try budget.checkRegions(present(field(root, "regions")), 0);
     try budget.checkTables(present(field(root, "tables")));
+    for ([_][]const u8{ "blocks", "findings" }) |key| if (present(field(root, key))) |items| {
+        if (items != .array) return error.InvalidDocumentModelResult;
+        if (items.array.items.len > limit) return error.DocumentRegionLimitExceeded;
+    };
 }
 
 const Budget = struct {
