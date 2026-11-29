@@ -5570,7 +5570,7 @@ pub const CudaCompute = struct {
         try ensureCount(bt, channels);
         try self.florence_fused.init(&self.ctx);
         var device = try allocDeviceBuffer(self, try checkedMul(count, 4));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         const shape = try allocShape2(self.allocator, batch * height * width, channels);
         errdefer self.allocator.free(shape);
         try self.florence_fused.runDepthwise(&self.ctx, .{ device.ptr, it.buffer.ptr, wt.buffer.ptr, bt.buffer.ptr }, @intCast(count), @intCast(height), @intCast(width), @intCast(channels));
@@ -7392,8 +7392,8 @@ pub const CudaCompute = struct {
         for (self.temp_pinned_slots.items) |slot| if (stageBufferOverlap(plane, slot.buffer)) return false;
         for (self.embedding_gemma2_execution.arenas) |arena| for (arena.buffers) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
         for (self.embedding_gemma2_resize.plans) |entry| if (entry) |plan| for (plan.device) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
-        inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| {
-            if (stageBufferOverlap(plane, @field(self.decoder_replay_scratch, field.name).buffer)) return false;
+        inline for (DecoderReplayScratch.names) |name| {
+            if (stageBufferOverlap(plane, @field(self.decoder_replay_scratch, name).buffer)) return false;
         }
         for (self.debug_cuda_graph_slots) |slot| {
             const spans = [_]buffer_mod.DeviceBuffer{ slot.inputStorage(), slot.auxInputStorage(), slot.outputStorage() };
@@ -10469,7 +10469,7 @@ pub const CudaCompute = struct {
     ) !void {
         for (plan.sources.items) |source| {
             var device = try allocDeviceBuffer(self, source.raw_bytes.len);
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             if (source.mmap_offset != null) {
                 c_file.MmapRegion.adviseBytesSequential(source.raw_bytes);
             }
@@ -10496,7 +10496,7 @@ pub const CudaCompute = struct {
         try sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
         for (plan.sources.items) |source| {
             var device = try allocDeviceBuffer(self, source.raw_bytes.len);
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             const owned_name = try self.allocator.dupe(u8, source.name);
             sources.appendAssumeCapacity(.{ .name = owned_name, .buffer = device });
         }
@@ -10886,7 +10886,7 @@ pub const CudaCompute = struct {
         const shape = try self.allocator.dupe(i64, storage.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
         try self.resident_weights.put(self.allocator, owned_key, .{
@@ -10925,7 +10925,7 @@ pub const CudaCompute = struct {
                 const shape = try self.allocator.dupe(i64, storage.shape);
                 errdefer self.allocator.free(shape);
                 var device = try allocDeviceBuffer(self, data.len * @sizeOf(f32));
-                errdefer device.free(&self.ctx);
+                errdefer discardUnpublishedDeviceBuffer(self, &device);
                 try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
                 try synchronizeAndDrainDeferredDeviceFrees(self);
                 try self.resident_weights.put(self.allocator, owned_key, .{
@@ -10943,7 +10943,7 @@ pub const CudaCompute = struct {
             const shape = try self.allocator.dupe(i64, storage.shape);
             errdefer self.allocator.free(shape);
             var device = try allocDeviceBuffer(self, storage.raw_bytes.len);
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             try copyMappedWeightFromHostTracked(self, device, storage.raw_bytes, if (storage.raw_mmap_backed) storage.raw_mmap_source_bytes else null);
             const gliner_f16 = self.gliner_q8_f16_mirrors and canUseF16TensorCoreWeights(self) and
                 (structured_encoder_binding.ettinQ8ProjectionWeight(self.gliner_encoder_attention, owned_key, loaded) or
@@ -11120,10 +11120,10 @@ pub const CudaCompute = struct {
             const packed_bytes = try checkedMul(block_count, Q8_0_BLOCK_BYTES);
             if (raw_bytes.len != packed_bytes) return error.InvalidShape;
             var device = try allocDeviceBuffer(self, packed_bytes);
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             self.kernels.launchPackQ8_0TensorCore(&self.ctx, device, raw_device, block_count) catch |err| switch (err) {
                 error.CudaKernelUnavailable => {
-                    device.free(&self.ctx);
+                    discardUnpublishedDeviceBuffer(self, &device);
                     break :device_pack;
                 },
                 else => return err,
@@ -11163,7 +11163,7 @@ pub const CudaCompute = struct {
         defer self.allocator.free(packed_quant.bytes);
 
         var device = try allocDeviceBuffer(self, packed_quant.bytes.len);
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, packed_quant.bytes);
         self.dispatch_stats.note(
             self.allocator,
@@ -11204,7 +11204,7 @@ pub const CudaCompute = struct {
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, tensor.data.len);
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         errdefer if (upload_pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         try copyFromHostTracked(self, device, tensor.data);
@@ -11249,7 +11249,7 @@ pub const CudaCompute = struct {
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, tensor.data.len);
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         // The caller may own temporary host bytes. A failed copy/wait must
         // prove completion before device or caller-host cleanup can run.
@@ -11337,7 +11337,7 @@ pub const CudaCompute = struct {
         var compact = try allocDeviceBuffer(self, tensor.data.len);
         defer releaseDeviceBuffer(self, &compact);
         var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, compact, tensor.data);
         // Finish the host copy before its borrowed backing bytes may disappear.
         try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -11364,7 +11364,7 @@ pub const CudaCompute = struct {
             if (!std.math.isFinite(reduced.*)) return error.UnsupportedGlinerCudaPrecision;
         }
         var device = try allocDeviceBuffer(self, std.mem.sliceAsBytes(half).len);
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(half));
         try synchronizeAndDrainDeferredDeviceFrees(self);
         try self.gliner_boundary_f16_mirrors.put(self.allocator, weight.buffer.ptr, device);
@@ -11381,7 +11381,7 @@ pub const CudaCompute = struct {
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
         try self.resident_weights.put(self.allocator, owned_key, .{
@@ -11408,7 +11408,7 @@ pub const CudaCompute = struct {
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, data.len * @sizeOf(f32));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
         var bf16_mirror = buffer_mod.DeviceBuffer{};
         errdefer bf16_mirror.free(&self.ctx);
@@ -14067,7 +14067,7 @@ fn uploadDenseWeightFromHost(
     const shape = try self.allocator.dupe(i64, shape_src);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, host.len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     const h2d_start = platform.time.monotonicNs();
     try copyFromHostTracked(self, device, host);
     try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -17220,7 +17220,7 @@ fn tryFusedGateUpBf16(
     const shape = try allocShape2(self.allocator, rows, ffn);
     errdefer self.allocator.free(shape);
     var dst = try allocDeviceBuffer(self, try checkedMul(out_count, @sizeOf(f32)));
-    errdefer dst.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &dst);
     try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, dst, combined_out, rows, ffn, @backingInt(activation));
     self.stats.launch_elementwise += 1;
     if (self.stats.fused_gate_up_bf16_hits == 0) {
@@ -18878,7 +18878,7 @@ fn recycleLightOnStateBufferWithCleanup(context: *anyopaque, buffer: *buffer_mod
         (self.ctx.video_cache_budget.admission == null or self.ocr_retained_cache_quota.hasLease()))
     {
         _ = self.lighton_state_pool_releases.fetchAdd(1, .monotonic);
-        try releaseDeviceBufferUsing(self, buffer, true);
+        try releaseDeviceBufferUsing(self, buffer, true, .recycle);
     } else _ = try buffer.freeChecked(&self.ctx);
 }
 
@@ -18901,9 +18901,14 @@ fn recycleLightOnStateBufferAfterInvalidation(self: *CudaCompute, buffer: *buffe
 }
 
 fn releaseDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
-    releaseDeviceBufferUsing(self, buffer, false) catch unreachable;
+    releaseDeviceBufferUsing(self, buffer, false, .recycle) catch unreachable;
 }
-fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer, comptime checked: bool) !void {
+// A declined operation may discard its ordinary allocation. The slot or
+// declared workspace still owns a leased address, even on the error path.
+fn discardUnpublishedDeviceBuffer(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) void {
+    releaseDeviceBufferUsing(self, buffer, false, .discard_unpublished) catch unreachable;
+}
+fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer, comptime checked: bool, comptime disposition: enum { recycle, discard_unpublished }) !void {
     if (buffer.ptr == 0) return;
     if (self.execution_scope) |scope| {
         if (!scope.isBound()) scope.release(buffer.ptr) else if (scope.owns(buffer.ptr)) {
@@ -18920,6 +18925,13 @@ fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer
     if (releasePinnedTempSlot(self, buffer)) return;
     if (buffer.borrowed) {
         buffer.* = .{};
+        return;
+    }
+    if (disposition == .discard_unpublished and self.execution_scope == null and
+        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active)
+    {
+        self.stats.device_free_calls += 1;
+        buffer.free(&self.ctx);
         return;
     }
     if (buffer.allocation_bytes != 0) buffer.len = buffer.allocation_bytes;
@@ -21449,7 +21461,7 @@ fn fromConstantBytesOp(ctx: *anyopaque, data: []const u8, dtype: ops.GraphDType,
     errdefer self.allocator.free(owned_shape);
     if (data.len == 0) return try createTensorWithDType(self, .{}, owned_shape, 0, tensor_dtype);
     var device = try allocDeviceBuffer(self, data.len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     const tried_pinned_scalar_upload = pinnedScalarUploadEligible(self, data);
     const copied_from_pinned = (try copyFromPinnedScalarUploadRing(self, device, data)) or
         (try copyFromPinnedUploadArena(self, device, data)) or
@@ -22820,7 +22832,7 @@ fn copyTensorFromBackendOp(ctx: *anyopaque, src_ctx: *anyopaque, src_kind: ops.B
     const shape = try dupeShape(self.allocator, src_tensor.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, src_tensor.buffer.len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     if (src_self == self) {
         try copyFromDeviceTracked(self, device, src_tensor.buffer, src_tensor.buffer.len);
     } else {
@@ -22896,14 +22908,6 @@ fn debugCudaDeviceWarmup(ctx: *anyopaque, bytes: usize, iterations: usize) !bool
 }
 
 /// Retire an unpublished temporary in the authority that issued its address.
-inline fn retireUnpublishedF32Buffer(compute: *CudaCompute, storage: *buffer_mod.DeviceBuffer) void {
-    if (compute.execution_scope != null) {
-        releaseDeviceBuffer(compute, storage);
-    } else {
-        storage.free(&compute.ctx);
-    }
-}
-
 /// Ordinary F32 result storage. Allocation and failed-launch cleanup keep the
 /// same cache, pinned-slot and audio-arena policies as the individual adapters.
 const OwnedF32Output = struct {
@@ -22938,7 +22942,7 @@ const OwnedF32Output = struct {
     }
     inline fn deinit(output: *@This()) void {
         if (output.shape) |shape| {
-            if (output.owns_buffer) retireUnpublishedF32Buffer(output.compute, &output.buffer);
+            if (output.owns_buffer) discardUnpublishedDeviceBuffer(output.compute, &output.buffer);
             output.compute.allocator.free(shape);
             output.compute.allocator.destroy(output.header);
             output.shape = null;
@@ -22972,7 +22976,7 @@ fn OwnedF32Outputs(comptime n: usize) type {
         }
 
         inline fn deinit(self: *@This()) void {
-            inline for (0..n) |reverse| retireUnpublishedF32Buffer(self.compute, &self.buffers[n - 1 - reverse]);
+            inline for (0..n) |reverse| discardUnpublishedDeviceBuffer(self.compute, &self.buffers[n - 1 - reverse]);
             inline for (0..n) |reverse| {
                 const i = n - 1 - reverse;
                 if (self.shapes[i]) |shape| self.compute.allocator.free(shape);
@@ -22984,7 +22988,7 @@ fn OwnedF32Outputs(comptime n: usize) type {
 
         /// Explicit fallback keeps its historical forward retirement order.
         inline fn discard(self: *@This()) void {
-            inline for (&self.buffers) |*buffer| retireUnpublishedF32Buffer(self.compute, buffer);
+            inline for (&self.buffers) |*buffer| discardUnpublishedDeviceBuffer(self.compute, buffer);
             inline for (&self.shapes) |*shape| {
                 if (shape.*) |value| self.compute.allocator.free(value);
                 shape.* = null;
@@ -23909,7 +23913,7 @@ fn convertDTypeOp(ctx: *anyopaque, tensor_ct: CT, target: ops.GraphDType) anyerr
         const byte_len = try checkedMul(tensor.elem_count, @sizeOf(i32));
         if (byte_len > tensor.buffer.len) return error.InvalidShape;
         var device = try allocDeviceBuffer(self, byte_len);
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromDeviceTracked(self, device, tensor.buffer, byte_len);
         return createTensorWithDType(self, device, shape, tensor.elem_count, .i32);
     }
@@ -23925,7 +23929,7 @@ fn convertDTypeOp(ctx: *anyopaque, tensor_ct: CT, target: ops.GraphDType) anyerr
     switch (target) {
         .i32 => {
             var device = try allocDeviceBuffer(self, try checkedMul(tensor.elem_count, @sizeOf(i32)));
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             try self.kernels.launchF32ToI32(&self.ctx, device, tensor.buffer, tensor.elem_count);
             return createTensorWithDType(self, device, shape, tensor.elem_count, .i32);
         },
@@ -23933,7 +23937,7 @@ fn convertDTypeOp(ctx: *anyopaque, tensor_ct: CT, target: ops.GraphDType) anyerr
         // integer-like graph dtypes: rounded values in an f32 device buffer.
         .i64, .u8, .bool_ => {
             var device = try allocDeviceBuffer(self, try checkedMul(tensor.elem_count, @sizeOf(f32)));
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             try self.kernels.launchRoundF32(&self.ctx, device, tensor.buffer, tensor.elem_count);
             return createTensor(self, device, shape, tensor.elem_count);
         },
@@ -23994,7 +23998,7 @@ fn trainingZeroF32Op(ctx: *anyopaque, elem_count: usize, shape_i32: []const i32)
     }
     if (shape_count != elem_count) return error.InvalidShape;
     var device = try allocDeviceBuffer(self, elem_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchFillF32(&self.ctx, device, elem_count, 0.0);
     return createTensor(self, device, shape, elem_count);
 }
@@ -24205,7 +24209,7 @@ fn maskedBceWithLogitsLossOp(ctx: *anyopaque, request: *const ops.MaskedBceWithL
     const shape = try self.allocator.dupe(i64, request.output_shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, 2 * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchFillF32(&self.ctx, device, 2, 0.0);
     try self.kernels.launchMaskedBceAccumulateF32(
         &self.ctx,
@@ -24250,7 +24254,7 @@ fn maskedBceWithLogitsBackwardOp(ctx: *anyopaque, request: *const ops.MaskedBceW
         );
     }
     var device = try allocDeviceBuffer(self, logits.elem_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchMaskedBceBackwardF32(
         &self.ctx,
         device,
@@ -24347,7 +24351,7 @@ fn primBroadcastInDimOp(ctx: *anyopaque, input_ct: CT, target_shape: []const i64
     }
 
     var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchPrimitiveBroadcastF32(
         &self.ctx,
         device,
@@ -24448,7 +24452,7 @@ fn primDotGeneralOp(
         output_shape[output_shape.len - 2] = @intCast(plan.m);
         output_shape[output_shape.len - 1] = @intCast(plan.n);
         var output_device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-        errdefer output_device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &output_device);
         try launchBatchedDotInto(self, output_device, lhs.buffer, rhs.buffer, plan);
         self.stats.launch_linear += 1;
         return createTensor(self, output_device, output_shape, output_count);
@@ -24477,7 +24481,7 @@ fn primDotGeneralOp(
             const shape = try dupeShape(self.allocator, &.{ rows_i64, columns_i64 });
             errdefer self.allocator.free(shape);
             var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
-            errdefer device.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &device);
             try self.ctx.makeCurrent();
             try blas.matrix(self.ctx.stream, @ptrFromInt(device.ptr), @ptrFromInt(lhs.buffer.ptr), @ptrFromInt(rhs.buffer.ptr), rows, width, columns, lc == 0, rc == 1, false);
             self.stats.launch_linear += 1;
@@ -24510,7 +24514,7 @@ fn primDotGeneralOp(
         const output_shape = try self.allocator.dupe(i64, &.{ m_i64, n_i64 });
         errdefer self.allocator.free(output_shape);
         var output_device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-        errdefer output_device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &output_device);
         try self.kernels.launchPrimitiveBatchedDotF32(
             &self.ctx,
             output_device,
@@ -24541,7 +24545,7 @@ fn primDotGeneralOp(
         for (lhs.shape[0..lhs_axis], 0..) |dim, idx| output_shape[idx] = dim;
         output_shape[lhs_axis] = n_i64;
         var output_device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-        errdefer output_device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &output_device);
         if (!try tryCublasLtBf16InputGradient(
             self,
             output_device,
@@ -24641,7 +24645,7 @@ fn selectedTokenLogprobsOp(
     errdefer self.allocator.free(shape);
     shape[0] = @intCast(row_indices.len);
     var device = try allocDeviceBuffer(self, row_indices.len * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchSelectedTokenLogprobsF32(
         &self.ctx,
         device,
@@ -24737,7 +24741,7 @@ fn reshapeOp(ctx: *anyopaque, input: CT, new_shape: []const i64) anyerror!CT {
     if (input_tensor.owned_by_tensor or input_tensor.physical_lease != null)
         return makeRetainedTensorView(self, input_tensor, input_tensor.buffer, shape, input_tensor.elem_count);
     var device = try allocDeviceBuffer(self, byte_len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try copyFromDeviceTracked(self, device, input_tensor.buffer, byte_len);
     return createTensorWithDType(self, device, shape, input_tensor.elem_count, input_tensor.dtype);
 }
@@ -24942,7 +24946,7 @@ fn concatRows2DOp(
     const byte_len_b = try checkedMul(count_b, @sizeOf(f32));
     const out_byte_len = try checkedAdd(byte_len_a, byte_len_b);
     var device = try allocDeviceBuffer(self, out_byte_len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
 
     if (byte_len_a > 0) try copyFromDeviceTracked(self, device, a_tensor.buffer, byte_len_a);
     if (byte_len_b > 0) {
@@ -25091,7 +25095,7 @@ fn florenceVisionTailSourcesOp(
     const out_count = try checkedMul(out_rows, dim);
     const out_byte_len = try checkedMul(out_count, @sizeOf(f32));
     var device = try allocDeviceBuffer(self, out_byte_len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
 
     self.kernels.launchFlorenceVisionTailSourcesF32(
         &self.ctx,
@@ -25110,7 +25114,7 @@ fn florenceVisionTailSourcesOp(
         temporal_dtype,
     ) catch |err| switch (err) {
         error.CudaKernelUnavailable => {
-            device.free(&self.ctx);
+            discardUnpublishedDeviceBuffer(self, &device);
             return null;
         },
         else => return err,
@@ -25216,7 +25220,7 @@ fn cloneTensorShapeOp(ctx: *anyopaque, input: CT, shape_i32: []const i32) anyerr
 
     const byte_len = input_tensor.elem_count * @sizeOf(f32);
     var device = try allocDeviceBuffer(self, byte_len);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try copyFromDeviceTracked(self, device, input_tensor.buffer, byte_len);
     return try createTensor(self, device, shape, input_tensor.elem_count);
 }
@@ -25250,7 +25254,7 @@ fn transposeOp(ctx: *anyopaque, input: CT, perm: []const u8, input_shape: []cons
     const output_shape = try self.allocator.dupe(i64, out_shape_i64[0..input_shape.len]);
     errdefer self.allocator.free(output_shape);
     var device = try allocDeviceBuffer(self, numel * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchPrimitiveTransposeF32(&self.ctx, device, input_tensor.buffer, numel, dims, perm_u32, input_shape.len);
     return createTensor(self, device, output_shape, numel);
 }
@@ -25299,7 +25303,7 @@ fn primGatherOp(ctx: *anyopaque, input_ct: CT, indices_ct: CT, axis: u8, input_s
 
     const output_count = try geometry.count(indices.elem_count);
     var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchPrimitiveGather(input.dtype, indices.dtype, &self.ctx, device, input.buffer, indices.buffer, output_count, input.elem_count, indices.elem_count, axis_extent, suffix_size);
     // Primitive graph activations and all gather/scatter VJPs are F32 even
     // when a frozen resident table is stored as BF16. The BF16 kernel widens
@@ -25328,7 +25332,7 @@ fn primScatterAddOp(ctx: *anyopaque, input_ct: CT, indices_ct: CT, input_shape: 
     const output_shape = try self.allocator.dupe(i64, output_shape_declared);
     errdefer self.allocator.free(output_shape);
     var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchFillF32(&self.ctx, device, output_count, 0.0);
     try self.kernels.launchPrimitiveScatterAddAxis0(indices.dtype, &self.ctx, device, input.buffer, indices.buffer, rows, cols, output_rows);
     return createTensor(self, device, output_shape, output_count);
@@ -25350,7 +25354,7 @@ fn primConcatPrimOp(ctx: *anyopaque, a_ct: CT, b_ct: CT, axis: u8, a_shape: []co
     const output_shape = try dupeShape(self.allocator, resolved_output[0..rank]);
     errdefer self.allocator.free(output_shape);
     var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchPrimitiveConcatF32(
         &self.ctx,
         device,
@@ -25408,7 +25412,7 @@ fn primSliceOp(ctx: *anyopaque, input_ct: CT, starts_raw: []const i64, limits_ra
         return makeRetainedTensorView(self, input, .{ .ptr = ptr, .len = bytes, .borrowed = true }, output_shape, output_count);
     }
     var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchPrimitiveSliceF32(
         &self.ctx,
         device,
@@ -26150,7 +26154,7 @@ fn glinerWordEmbeddings(ctx: *anyopaque, request: *const ops.GlinerWordEmbedding
     const shape = try allocShape2(self.allocator, out_rows, request.hidden_size);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     if (out_count == 0) return try createTensor(self, device, shape, out_count);
 
     const mask_device = try uploadTempI64(self, request.words_mask[0..token_count]);
@@ -26189,7 +26193,7 @@ fn glinerLabelGruCombined(ctx: *anyopaque, request: *const ops.GlinerLabelGruCom
         errdefer if (!pos_shape_owned) self.allocator.free(pos_shape);
         var pos_device = try allocDeviceBuffer(self, label_count * @sizeOf(f32));
         var pos_device_owned = false;
-        errdefer if (!pos_device_owned) pos_device.free(&self.ctx);
+        errdefer if (!pos_device_owned) discardUnpublishedDeviceBuffer(self, &pos_device);
         try self.kernels.launchRepeatFirstRowF32(&self.ctx, pos_device, pos_tensor.buffer, request.num_labels, request.hidden_size);
         self.stats.launch_other += 1;
         const repeated = try createTensor(self, pos_device, pos_shape, label_count);
@@ -26221,7 +26225,7 @@ fn glinerLabelGruCombined(ctx: *anyopaque, request: *const ops.GlinerLabelGruCom
     const shape = try allocShape2(self.allocator, request.num_labels, request.hidden_size);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, label_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchGlinerGruCombineF32(
         &self.ctx,
         device,
@@ -28178,13 +28182,15 @@ fn decoderReplayScratchBudgetAvailable(self: *const CudaCompute, required: usize
 }
 
 const DecoderReplayScratch = struct {
+    const names = @typeInfo(@This()).@"struct".field_names;
+
     projection_argmax: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
     split_attention: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
     quantized_input: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
 
     fn physicalBytes(self: *const DecoderReplayScratch) usize {
         var bytes: usize = 0;
-        inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| bytes +|= pinnedWorkspaceBytes(@field(self, field.name).buffer);
+        inline for (DecoderReplayScratch.names) |name| bytes +|= pinnedWorkspaceBytes(@field(self, name).buffer);
         return bytes;
     }
 };
@@ -28192,8 +28198,8 @@ const DecoderReplayScratch = struct {
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| {
-        if (try @field(self.decoder_replay_scratch, field.name).buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
+    inline for (DecoderReplayScratch.names) |name| {
+        if (try @field(self.decoder_replay_scratch, name).buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
 }
 
@@ -30131,7 +30137,7 @@ fn linearNoBiasPairActivationQ4_0(
     errdefer if (!shape_owned) self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
     var device_owned = false;
-    errdefer if (!device_owned) device.free(&self.ctx);
+    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
 
     var used_q8_1_dp4a = false;
     var used_q8_1_tile8 = false;
@@ -30224,7 +30230,7 @@ fn linearNoBiasPairActivationQ4_0(
         @backingInt(activation),
     ) catch |err| switch (err) {
         error.CudaKernelUnavailable, error.InvalidCudaState => {
-            device.free(&self.ctx);
+            discardUnpublishedDeviceBuffer(self, &device);
             device_owned = true;
             self.allocator.free(shape);
             shape_owned = true;
@@ -30972,7 +30978,7 @@ fn rmsNormAddTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: u
     const shape = try dupeShape(self.allocator, input_tensor.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     var norm_profile_scope = beginPrefillProfile(self, .norm, input_tensor.elem_count / dim);
     defer if (norm_profile_scope) |*scope| scope.end();
     if (try tryRmsQ8Mirror(self, .add, device, shape, input_tensor, weight_tensor, residual_tensor, null, dim, eps)) |result| return result;
@@ -30981,7 +30987,7 @@ fn rmsNormAddTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: u
         if (bf16_mirror.ptr != 0) {
             const launched_mirror = blk: {
                 self.kernels.launchRmsNormAddF32Bf16(&self.ctx, device, bf16_mirror, input_tensor.buffer, weight_tensor.buffer, residual_tensor.buffer, input_tensor.elem_count / dim, dim, eps) catch |err| {
-                    bf16_mirror.free(&self.ctx);
+                    discardUnpublishedDeviceBuffer(self, &bf16_mirror);
                     switch (err) {
                         error.CudaKernelUnavailable => break :blk false,
                         else => return err,
@@ -30994,7 +31000,7 @@ fn rmsNormAddTensor(ctx: *anyopaque, input: CT, weight: CT, residual: CT, dim: u
                 self.stats.launch_norm_rms_add += 1;
                 self.stats.rms_norm_add_fused += 1;
                 self.stats.rms_norm_bf16_mirror_hits += 1;
-                errdefer bf16_mirror.free(&self.ctx);
+                errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
                 return createTensorWithDTypeAndBf16Mirror(self, device, bf16_mirror, shape, input_tensor.elem_count, .f32);
             }
         }
@@ -31062,13 +31068,13 @@ fn rmsNormTripleOp(
     errdefer if (!third_shape_owned) self.allocator.free(third_shape);
     var first_device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
     var first_device_owned = false;
-    errdefer if (!first_device_owned) first_device.free(&self.ctx);
+    errdefer if (!first_device_owned) discardUnpublishedDeviceBuffer(self, &first_device);
     var second_device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
     var second_device_owned = false;
-    errdefer if (!second_device_owned) second_device.free(&self.ctx);
+    errdefer if (!second_device_owned) discardUnpublishedDeviceBuffer(self, &second_device);
     var third_device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
     var third_device_owned = false;
-    errdefer if (!third_device_owned) third_device.free(&self.ctx);
+    errdefer if (!third_device_owned) discardUnpublishedDeviceBuffer(self, &third_device);
     try self.kernels.launchGemma4A4BRmsNormTripleF32(
         &self.ctx,
         first_device,
@@ -31264,7 +31270,7 @@ fn binaryElementwise(ctx: *anyopaque, a: CT, b: CT, op: kernels_mod.ElementwiseO
         const shape = try dupeShape(self.allocator, output_shape_source);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, input_tensor.elem_count * @sizeOf(f32));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try self.kernels.launchBinaryScalarF32(&self.ctx, device, input_tensor.buffer, scalar_tensor.buffer, input_tensor.elem_count, op, scalar_on_left);
         self.stats.launch_scalar += 1;
         self.stats.launch_scalar_device_broadcast += 1;
@@ -31303,7 +31309,7 @@ fn binaryElementwise(ctx: *anyopaque, a: CT, b: CT, op: kernels_mod.ElementwiseO
             output_count = try checkedMul(output_count, out_dim);
         }
         var device = try allocDeviceBuffer(self, output_count * @sizeOf(f32));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         try self.kernels.launchElementwiseBroadcastF32(
             &self.ctx,
             device,
@@ -31328,7 +31334,7 @@ fn binaryElementwise(ctx: *anyopaque, a: CT, b: CT, op: kernels_mod.ElementwiseO
     const shape = try dupeShape(self.allocator, a_tensor.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, a_tensor.elem_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     // Same-shape elementwise binary op (residual add / multiply). Leading dim of
     // the 2-D residual-stream tensor is the token count (>1 at prefill).
     const bin_rows: usize = if (a_tensor.shape.len == 2 and a_tensor.shape[0] > 1) @intCast(a_tensor.shape[0]) else 1;
@@ -31729,7 +31735,7 @@ fn linearNoBiasActivationSliceLastDim(
     errdefer if (!shape_owned) self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
     var device_owned = false;
-    errdefer if (!device_owned) device.free(&self.ctx);
+    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
 
     var used_q8_1_dp4a = false;
     if (cudaQ4_0ActivationSliceQ8_1Dp4aEnabled(self)) q8_1_blk: {
@@ -31789,7 +31795,7 @@ fn linearNoBiasActivationSliceLastDim(
             @backingInt(activation),
         ) catch |tile4_w4_err| switch (tile4_w4_err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
-                device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &device);
                 device_owned = true;
                 self.allocator.free(shape);
                 shape_owned = true;
@@ -31875,7 +31881,7 @@ fn linearNoBiasGatedDown(
     errdefer if (!shape_owned) self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
     var device_owned = false;
-    errdefer if (!device_owned) device.free(&self.ctx);
+    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
 
     if (use_q8) {
         self.kernels.launchLinearQ8_0GatedDownTile4F32(
@@ -31891,7 +31897,7 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &device);
                 self.allocator.free(shape);
                 return null;
             },
@@ -31967,7 +31973,7 @@ fn linearNoBiasGatedDown(
             ) catch |err| switch (err) {
                 error.CudaKernelUnavailable, error.InvalidCudaState => {
                     self.stats.gated_down_fallbacks += 1;
-                    device.free(&self.ctx);
+                    discardUnpublishedDeviceBuffer(self, &device);
                     self.allocator.free(shape);
                     return null;
                 },
@@ -31994,7 +32000,7 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &device);
                 self.allocator.free(shape);
                 return null;
             },
@@ -32016,7 +32022,7 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &device);
                 self.allocator.free(shape);
                 return null;
             },
@@ -32103,7 +32109,7 @@ fn splitQkvRope(ctx: *anyopaque, input: CT, batch: usize, seq: usize, heads: usi
         const shape = try allocShape2(self.allocator, rows, width);
         errdefer self.allocator.free(shape);
         var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
-        errdefer device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &device);
         part.* = try createTensor(self, device, shape, count);
         initialized += 1;
     }
@@ -32122,7 +32128,7 @@ fn packedGegluExact(ctx: *anyopaque, input: CT, rows: usize, width: usize) anyer
     const shape = try allocShape2(self.allocator, rows, width);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     // Later tile failures may occur after earlier work references `device`.
     // Drain the stream before the error path releases that request buffer.
     errdefer self.ctx.synchronize() catch {};
@@ -32287,7 +32293,7 @@ fn sdpaLaunch(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, mask: ?[]const i64,
     const shape = try dupeShape(self.allocator, q_tensor.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     var prefill_profile_scope = beginPrefillProfile(self, .attention, token_count);
     defer if (prefill_profile_scope) |*scope| scope.end();
     // Mixed candidates retain F32 softmax/output accumulation and use F16
@@ -33191,7 +33197,7 @@ fn sdpaQwen3VlVision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize
     errdefer if (shape_owned) self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, count * @sizeOf(f32));
     var device_owned = true;
-    errdefer if (device_owned) device.free(&self.ctx);
+    errdefer if (device_owned) discardUnpublishedDeviceBuffer(self, &device);
     const launched = try self.kernels.launchQwen3VlVisionAttentionTcBf16M32N16(
         &self.ctx,
         device,
@@ -33206,7 +33212,7 @@ fn sdpaQwen3VlVision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batch: usize
     if (!launched) {
         device_owned = false;
         shape_owned = false;
-        device.free(&self.ctx);
+        discardUnpublishedDeviceBuffer(self, &device);
         self.allocator.free(shape);
         return sdpaLaunch(ctx, q_ct, k_ct, v_ct, null, null, batch, seq_len, num_heads, head_dim);
     }
@@ -34439,7 +34445,7 @@ fn gqaAttentionMatch(self: *CudaCompute, owner: *CudaKvDeviceStorage, binding: *
     const shape = try dupeShape(self.allocator, q.shape);
     errdefer self.allocator.free(shape);
     var output = try allocDeviceBuffer(self, try checkedMul(q_count, 4));
-    errdefer output.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &output);
     if (!attention.skip_kv_write) {
         if (owner.revision == std.math.maxInt(u64)) return error.StaleKvCompaction;
         const k = tensorFromCt(k_ct);
@@ -35545,7 +35551,7 @@ fn debertaDisentangledAttentionCompact(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct
     const shape = try dupeShape(self.allocator, q.shape);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, count * 4);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     const buffers = [7]buffer_mod.DeviceBuffer{ q.buffer, k.buffer, v.buffer, qr.buffer, kr.buffer, ids_device, mask_device };
     const launched = if (native_bf16) try tryGliner25Bf16Attention(self, device, buffers, batch, sequence, heads, relative, false, true) else try tryGliner25GemmAttention(self, device, buffers, batch, sequence, heads, relative, false);
     if (!launched) {
@@ -35817,7 +35823,7 @@ fn debertaDisentangledAttentionBackward(
     var d_scores = try allocDeviceBuffer(self, pair_count * @sizeOf(f32));
     defer releaseDeviceBuffer(self, &d_scores);
     var device = try allocDeviceBuffer(self, packed_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchDebertaAttentionBackwardScoresF32(
         &self.ctx,
         probabilities,
@@ -35893,7 +35899,7 @@ fn debertaDisentangledAttentionPacked(
     const shape = try allocShape2(self.allocator, token_rows, hidden);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, token_bytes);
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchDebertaAttentionBiasF32(
         &self.ctx,
         device,
@@ -35963,7 +35969,7 @@ fn debertaDisentangledAttentionBackwardPacked(
     var d_scores = try allocDeviceBuffer(self, try checkedMul(pair_count, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &d_scores);
     var device = try allocDeviceBuffer(self, try checkedMul(packed_count, @sizeOf(f32)));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchDebertaAttentionBackwardScoresBiasF32(
         &self.ctx,
         probabilities,
@@ -36050,7 +36056,7 @@ fn layerNormBackwardOp(ctx: *anyopaque, input_ct: CT, gamma_ct: CT, beta_ct: CT,
     const shape = try allocShape2(self.allocator, packed_rows, dim);
     errdefer self.allocator.free(shape);
     var device = try allocDeviceBuffer(self, packed_count * @sizeOf(f32));
-    errdefer device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     try self.kernels.launchFillF32(&self.ctx, device, packed_count, 0.0);
     try self.kernels.launchLayerNormBackwardF32(&self.ctx, device, input.buffer, gamma.buffer, d_y.buffer, rows, dim, eps);
     return createTensor(self, device, shape, packed_count);
@@ -36145,7 +36151,7 @@ fn windowedSelfAttention(
 
         var packed_device = try allocDeviceBuffer(self, packed_count * @sizeOf(f32));
         var packed_device_owned = false;
-        errdefer if (!packed_device_owned) packed_device.free(&self.ctx);
+        errdefer if (!packed_device_owned) discardUnpublishedDeviceBuffer(self, &packed_device);
         try self.kernels.launchPackWindowsF32(&self.ctx, packed_device, normed_tensor.buffer, batch, height, width, dim, window_size, padded_h, padded_w);
         self.stats.launch_other += 1;
         const packed_shape = try allocShape2(self.allocator, rows, dim);
@@ -36183,7 +36189,7 @@ fn windowedSelfAttention(
         const attn_shape = try allocShape2(self.allocator, rows, dim);
         errdefer self.allocator.free(attn_shape);
         var attn_device = try allocDeviceBuffer(self, packed_count * @sizeOf(f32));
-        errdefer attn_device.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &attn_device);
         try self.kernels.launchAttentionF32(
             &self.ctx,
             attn_device,
@@ -36212,7 +36218,7 @@ fn windowedSelfAttention(
 
     const out_count = try checkedMul(try checkedMul(batch, height * width), dim);
     var out_device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    errdefer out_device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &out_device);
     try self.kernels.launchUnpadWindowsF32(&self.ctx, out_device, projected_tensor.buffer, batch, height, width, dim, window_size, padded_h, padded_w);
     self.stats.launch_other += 1;
     const out_shape = try allocShape2(self.allocator, batch * height * width, dim);
@@ -36353,7 +36359,7 @@ fn channelSelfAttention(
     const attended_shape = try allocShape2(self.allocator, total_rows, dim);
     errdefer self.allocator.free(attended_shape);
     var attended_device = try allocDeviceBuffer(self, total_count * @sizeOf(f32));
-    errdefer attended_device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &attended_device);
     op_start = monotonicNowNs();
     try self.kernels.launchChannelApplyF32(&self.ctx, attended_device, qkv_tensor.buffer, score_device, batch, seq_len, dim, groups);
     if (profile) logCudaFlorenceProfile("channel_apply", op_start);
@@ -36392,7 +36398,7 @@ fn tokenGridConv2d(
     const image_count = try checkedMul(try checkedMul(batch, in_channels), height * width);
     var image_device = try allocDeviceBuffer(self, image_count * @sizeOf(f32));
     var image_device_owned = false;
-    errdefer if (!image_device_owned) image_device.free(&self.ctx);
+    errdefer if (!image_device_owned) discardUnpublishedDeviceBuffer(self, &image_device);
     try self.kernels.launchTokenToNchwF32(&self.ctx, image_device, input_tensor.buffer, batch, in_channels, height, width);
     self.stats.launch_other += 1;
     const image_shape = try self.allocator.dupe(i64, &.{
@@ -36415,7 +36421,7 @@ fn tokenGridConv2d(
     const out_w = (width + 2 * padding_w - kernel_w) / stride_w + 1;
     const out_count = try checkedMul(try checkedMul(batch, out_h * out_w), out_channels);
     var out_device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    errdefer out_device.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &out_device);
     try self.kernels.launchNchwToTokenF32(&self.ctx, out_device, out_tensor.buffer, batch, out_channels, out_h, out_w);
     self.stats.launch_other += 1;
     const out_shape = try allocShape2(self.allocator, batch * out_h * out_w, out_channels);
@@ -38020,7 +38026,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
     errdefer if (!shape_owned) self.allocator.free(shape);
     var projected_device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
     var projected_owned = false;
-    errdefer if (!projected_owned) projected_device.free(&self.ctx);
+    errdefer if (!projected_owned) discardUnpublishedDeviceBuffer(self, &projected_device);
 
     var q8_hidden = allocDeviceBuffer(self, hidden_q8_bytes) catch |err| switch (err) {
         error.CudaGraphCaptureUnsafeTempAlloc => {
@@ -38049,7 +38055,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
     {
         self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, q8_hidden, input_tensor.buffer, rows, request.hidden_size) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
-                projected_device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &projected_device);
                 projected_owned = true;
                 self.allocator.free(shape);
                 shape_owned = true;
@@ -38076,7 +38082,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
                 error.CudaKernelUnavailable, error.InvalidCudaState => {
                     if (pair_profile_scope) |*scope| scope.end();
                     self.stats.q4_0_generated_e2b_pair_only_fallbacks += 1;
-                    projected_device.free(&self.ctx);
+                    discardUnpublishedDeviceBuffer(self, &projected_device);
                     projected_owned = true;
                     self.allocator.free(shape);
                     shape_owned = true;
@@ -38193,7 +38199,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 if (pair_profile_scope) |*scope| scope.end();
-                projected_device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &projected_device);
                 projected_owned = true;
                 self.allocator.free(shape);
                 shape_owned = true;
@@ -38301,7 +38307,7 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         self.kernels.launchLinearQ4_0Q8_1Tile4W8F32(&self.ctx, projected_device, q8_activated, down_slot.weight.buffer, rows, request.intermediate_size, request.hidden_size) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 if (down_profile_scope) |*scope| scope.end();
-                projected_device.free(&self.ctx);
+                discardUnpublishedDeviceBuffer(self, &projected_device);
                 projected_owned = true;
                 self.allocator.free(shape);
                 shape_owned = true;
@@ -39116,7 +39122,7 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     const shape = try allocShape2(self.allocator, request.total, request.hidden_size);
     errdefer self.allocator.free(shape);
     var output_buffer = try allocDeviceBuffer(self, try checkedMul(try checkedMul(request.total, request.hidden_size), @sizeOf(f32)));
-    errdefer output_buffer.free(&self.ctx);
+    errdefer discardUnpublishedDeviceBuffer(self, &output_buffer);
     try self.kernels.launchGemma4A4BCombineRowsF32(
         &self.ctx,
         output_buffer,
@@ -45471,6 +45477,26 @@ test "CUDA unpublished F32 outputs retire through their declared workspace" {
     try std.testing.expectEqual(@as(usize, 1), scope.cursor);
     owned.deinit();
     try std.testing.expect(scope.complete());
+}
+
+test "CUDA unpublished outputs return their live replay slot before physical retirement" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = try CudaCompute.testing.init(std.testing.allocator);
+    defer compute.deinit();
+    compute.temp_slot_config = .{ .configured_period = 1 };
+    var output = try OwnedF32Output.alloc2(&compute, 1, 8, 8);
+    const address = output.buffer.ptr;
+    const frees = compute.stats.device_free_calls;
+    output.deinit();
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots_in_use);
+    try std.testing.expectEqual(frees, compute.stats.device_free_calls);
+    var next = try OwnedF32Output.alloc2(&compute, 1, 8, 8);
+    defer next.deinit();
+    try std.testing.expectEqual(address, next.buffer.ptr);
+    try compute.kernels.launchFillF32(&compute.ctx, next.buffer, 8, 7);
+    var values: [8]f32 = undefined;
+    try copyToHostTrackedAndSync(&compute, next.buffer, std.mem.sliceAsBytes(&values));
+    try std.testing.expectEqualSlices(f32, &@as([8]f32, @splat(7)), &values);
 }
 
 test "CUDA projection argmax binds declared scratch without advancing rejected events" {
@@ -60598,7 +60624,7 @@ test "CUDA typed recurrent SDK failure retains original allocating root and PAGE
     defer _ = deferred.freeChecked(&compute.ctx) catch platform.inference_process_supervisor.restartWorker();
     const deferred_root = deferred.ptr;
     compute.ctx.driver.fns.cuMemFree = Free.fail;
-    try std.testing.expectError(error.CudaDriverError, releaseDeviceBufferUsing(&compute, &deferred, true));
+    try std.testing.expectError(error.CudaDriverError, releaseDeviceBufferUsing(&compute, &deferred, true, .recycle));
     var retained = deferred.ptr == deferred_root;
     for (compute.deferred_device_frees.items) |value| if (value.ptr == deferred_root) {
         retained = true;
