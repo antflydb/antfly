@@ -231,8 +231,17 @@ pub const TempArenaPlanner = struct {
     /// capture readiness as warmup. A disabled planner is excluded: that state
     /// already fails closed through the required-mode capture path.
     pub fn captureWarmupExhausted(self: *const TempArenaPlanner) bool {
-        return !self.disabled and !self.ready_for_capture and
+        return !self.disabled and !self.ready_for_capture and !self.hasEmptyWorkspace() and
             self.capture_warmup_boundaries >= max_capture_warmup_boundaries;
+    }
+
+    /// Two complete iterations can establish that there are no legacy
+    /// addresses to pin. An allocation in the current iteration revokes
+    /// that evidence before capture begins.
+    pub fn hasEmptyWorkspace(self: *const TempArenaPlanner) bool {
+        return self.observing and !self.disabled and !self.active and
+            self.candidate_lengths.items.len == 0 and self.current_lengths.items.len == 0 and
+            self.matching_iterations >= required_matching_iterations;
     }
 
     /// Return whether a graph that skips `allocation_count` host allocations
@@ -298,7 +307,7 @@ pub const TempArenaPlanner = struct {
             self.replay_validation_failed = false;
             self.pinned_validation_failed = false;
             self.invalidations += 1;
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
+            self.matching_iterations = 1;
             self.clearTrace();
             return .invalidated;
         }
@@ -316,15 +325,12 @@ pub const TempArenaPlanner = struct {
             return .invalidated;
         }
 
-        if (self.candidate_lengths.items.len == 0) {
-            self.replaceCandidate();
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
-        } else if (matches) {
+        if (matches) {
             if (self.matching_iterations < std.math.maxInt(u8)) self.matching_iterations += 1;
         } else {
-            self.invalidations += 1;
+            self.invalidations += @intFromBool(self.candidate_lengths.items.len != 0);
             self.replaceCandidate();
-            self.matching_iterations = if (self.candidate_lengths.items.len == 0) 0 else 1;
+            self.matching_iterations = 1;
         }
 
         self.clearTrace();
@@ -344,6 +350,7 @@ pub const TempArenaPlanner = struct {
             self.activations += 1;
             return .activated;
         }
+        if (self.hasEmptyWorkspace()) self.capture_warmup_boundaries = 0;
         return .observing;
     }
 
@@ -743,6 +750,29 @@ test "CUDA temp arena planner exhausts the capture warmup budget on an unstable 
     planner.resetForRequest();
     try std.testing.expect(!planner.captureWarmupExhausted());
     try std.testing.expectEqual(@as(usize, 0), planner.capture_warmup_boundaries);
+}
+
+test "CUDA temp arena planner verifies an empty workspace and revokes it on drift" {
+    var planner: TempArenaPlanner = .{};
+    defer planner.deinit(std.testing.allocator);
+
+    _ = planner.beginDecodeIteration(0);
+    _ = planner.beginDecodeIteration(0);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(0);
+    try std.testing.expect(planner.hasEmptyWorkspace());
+    try std.testing.expectEqual(@as(usize, 0), planner.period());
+
+    try planner.noteAllocation(std.testing.allocator, 64, 16);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(!planner.hasEmptyWorkspace());
+    _ = planner.beginDecodeIteration(1);
+    try std.testing.expect(planner.hasEmptyWorkspace());
+    planner.resetForRequest();
+    try std.testing.expect(!planner.hasEmptyWorkspace());
 }
 
 test "CUDA temp arena planner keeps capture reachable within the warmup budget" {

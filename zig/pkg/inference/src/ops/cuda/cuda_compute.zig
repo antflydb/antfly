@@ -19585,7 +19585,9 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
         if (cudaRequestDecodeGraphReplayMode(self) == .required) return error.CudaGraphReplayRequired;
         return false;
     }
-    if (cudaEffectiveTempSlotPeriod(self) == 0 and !cudaDebugGraphCaptureAllowUnpinned(self)) {
+    const checked_empty_workspace = self.temp_slot_config.configured_period == 0 and
+        self.temp_slot_config.autoplan_enabled and self.temp_arena_planner.hasEmptyWorkspace();
+    if (cudaEffectiveTempSlotPeriod(self) == 0 and !checked_empty_workspace and !cudaDebugGraphCaptureAllowUnpinned(self)) {
         if (self.temp_slot_config.autoplan_enabled and !self.temp_arena_planner.disabled) {
             if (self.temp_arena_planner.captureWarmupExhausted() and cudaRequestDecodeGraphReplayMode(self) == .required) {
                 return error.CudaGraphReplayRequired;
@@ -19595,7 +19597,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
         if (cudaRequestDecodeGraphReplayMode(self) == .required) return error.CudaGraphReplayRequired;
         return false;
     }
-    if (self.temp_slot_config.autoplan_enabled and !self.temp_arena_planner.ready_for_capture) {
+    if (self.temp_slot_config.autoplan_enabled and !checked_empty_workspace and !self.temp_arena_planner.ready_for_capture) {
         if (self.temp_arena_planner.captureWarmupExhausted() and cudaRequestDecodeGraphReplayMode(self) == .required) {
             return error.CudaGraphReplayRequired;
         }
@@ -19607,7 +19609,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     // its per-request observation budget is exhausted without a stable trace,
     // the autoplan branches above fail closed with CudaGraphReplayRequired.
     if (self.temp_trace_seq < min_alloc_seq) return false;
-    if (self.temp_slot_config.configured_period == 0 and self.temp_slot_config.autoplan_enabled and
+    if (self.temp_slot_config.configured_period == 0 and self.temp_slot_config.autoplan_enabled and !checked_empty_workspace and
         (self.temp_arena_planner.pinned_validation_failed or self.temp_arena_planner.replay_validation_failed or
             !hasBoundLearnedTempWorkspace(self)))
     {
