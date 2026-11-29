@@ -40857,11 +40857,12 @@ int termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
     }
 }
 
-static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
+static int termite_metal_decode_runtime_prepare_attention_span_buffers(
     termite_metal_decode_runtime *runtime,
     size_t slot,
     size_t encoded_bytes,
-    size_t v_bytes
+    size_t v_bytes,
+    bool preserve_rows
 ) {
     if (runtime == NULL || slot >= TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY) return -1;
     if (encoded_bytes == 0 || v_bytes == 0) return -2;
@@ -40881,7 +40882,7 @@ static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
                 new_buffers[plane] = antfly_observe_metal_buffer([runtime->device newBufferWithLength:requested[plane] options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
                 if (new_buffers[plane] == nil) return plane == 0 ? -5 : -6;
                 new_sizes[plane] = requested[plane];
-                if (old_buffers[plane] != nil) copy_bytes[plane] = old_sizes[plane];
+                if (preserve_rows && old_buffers[plane] != nil) copy_bytes[plane] = old_sizes[plane];
             }
             for (size_t plane = 0; plane < 2; ++plane) {
                 if (old_buffers[plane] != new_buffers[plane] &&
@@ -40952,6 +40953,12 @@ static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
         }
         return 0;
     }
+}
+
+static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
+    termite_metal_decode_runtime *runtime, size_t slot, size_t encoded_bytes, size_t v_bytes
+) {
+    return termite_metal_decode_runtime_prepare_attention_span_buffers(runtime, slot, encoded_bytes, v_bytes, true);
 }
 
 int termite_metal_decode_runtime_reserve_greedy_tail_scratch(
@@ -63329,6 +63336,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
         int rc = termite_metal_decode_runtime_encode_replace_attention_span(
             runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset, 0
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime, command_buffer, format, q_buffer, 0, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes, query_position, kv_position_offset, sliding_window, attention_output_buffer, 0
@@ -63347,6 +63355,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
         // newBufferWithBytes (the non-page-aligned fallback) snapshots the caller's
         // buffer instead of aliasing it, so results must be copied back after the wait.
         if (rc == 0 && output_buffer.contents != (void *)output) memcpy(output, output_buffer.contents, hidden_bytes);
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }
@@ -63397,6 +63406,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
         int rc = termite_metal_decode_runtime_encode_replace_attention_span(
             runtime, command_buffer, encoded_key, v, kv_tokens, key_row_bytes, v_row_stride, kv_position_offset, 0
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime, command_buffer, format, q_buffer, 0, kv_tokens, num_heads, num_kv_heads, head_dim, key_row_bytes, base_key_row_bytes, query_position, kv_position_offset, sliding_window, attention_output_buffer, 0
@@ -63415,6 +63425,7 @@ int termite_metal_decode_runtime_apply_attention_span_residual_i2_s_slot(
         // newBufferWithBytes (the non-page-aligned fallback) snapshots the caller's
         // buffer instead of aliasing it, so results must be copied back after the wait.
         if (rc == 0 && output_buffer.contents != (void *)output) memcpy(output, output_buffer.contents, hidden_bytes);
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }
@@ -66790,7 +66801,6 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_slot(
     size_t encoded_bytes, v_bytes;
     if (!termite_metal_size_mul(kv_tokens, key_row_bytes, &encoded_bytes) ||
         !termite_metal_size_mul3(kv_tokens, v_row_stride, sizeof(float), &v_bytes)) return -4;
-    if (termite_metal_decode_runtime_ensure_attention_span_slot_buffers(runtime, slot, encoded_bytes, v_bytes) != 0) return -4;
     termite_metal_host_staging_slice staging = { nil, 0 };
     size_t value_offset;
     if (termite_metal_stage_attention_span_upload(runtime, command_buffer, staging_offset,
@@ -66798,6 +66808,10 @@ static int termite_metal_decode_runtime_encode_replace_attention_span_slot(
     termite_metal_record_active_frame_blit_source(command_buffer, TERMITE_METAL_BLIT_SOURCE_ATTENTION_SPAN);
     id<MTLBlitCommandEncoder> blit = termite_metal_tracked_blit_command_encoder(command_buffer);
     if (blit == nil) return -7;
+    if (termite_metal_decode_runtime_prepare_attention_span_buffers(runtime, slot, encoded_bytes, v_bytes, false) != 0) {
+        [blit endEncoding];
+        return -4;
+    }
     [blit copyFromBuffer:staging.buffer sourceOffset:staging.offset toBuffer:runtime->attention_span_encoded_key_buffers[slot] destinationOffset:0 size:encoded_bytes];
     [blit copyFromBuffer:staging.buffer sourceOffset:value_offset toBuffer:runtime->attention_span_v_buffers[slot] destinationOffset:0 size:v_bytes];
     [blit endEncoding];
@@ -68505,6 +68519,7 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
             v_row_stride,
             kv_position_offset, output_offset + hidden_bytes
         );
+        const bool span_encoded = rc == 0;
         if (rc == 0) {
             rc = termite_metal_decode_runtime_encode_attention_span(
                 runtime,
@@ -68568,6 +68583,7 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
             rc = command_buffer.status == MTLCommandBufferStatusCompleted ? 0 : -4;
             if (rc == 0) memcpy(output, (uint8_t *)output_buffer.contents + output_offset, hidden_bytes);
         }
+        if (span_encoded && rc != 0) runtime->attention_span_slot_tokens[0] = 0;
         return rc;
     }
 }

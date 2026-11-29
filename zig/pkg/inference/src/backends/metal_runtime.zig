@@ -50366,6 +50366,12 @@ test "metal compressed attention span preserves live rows when a later reservati
         try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output));
         try std.testing.expectEqualSlices(f32, &value, &output);
     }
+    const replacement_rows = 16;
+    const replacement_keys: [replacement_rows * key_bytes]u8 = @splat(0);
+    const replacement_values: [replacement_rows * width]f32 = @splat(5);
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_span(runtime, &replacement_keys, &replacement_values, replacement_rows, key_bytes, width, 0));
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &query, replacement_rows, 1, 1, width, key_bytes, key_bytes, replacement_rows - 1, 0, 0, &output));
+    try std.testing.expectEqualSlices(f32, replacement_values[0..width], &output);
     try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_state(runtime));
     try std.testing.expect(termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output) != 0);
 }
