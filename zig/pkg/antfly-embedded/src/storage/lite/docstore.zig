@@ -6711,11 +6711,16 @@ pub const Store = struct {
         // costs that write and the next ones commits of their own. Idleness
         // counts from the end of the last request.
         const now = std.Io.Clock.awake.now(io).nanoseconds;
-        const foreground_active = self.foreground_requests.load(.acquire) != 0;
-        const last_activity_ns = @max(@max(self.last_mutation_enqueue_ns, self.last_redo_fold_ns), @as(i96, self.foreground_last_end_ns.load(.acquire)));
-        const max_idle_pace_ns: i96 = 30 * std.time.ns_per_s;
-        const idle_window_ns = @max(@as(i96, @intCast(self.redo_idle_checkpoint_ns)), @min(self.foreground_enqueue_interval_ns * 2, max_idle_pace_ns));
-        const idle_long_enough = !foreground_active and now -| last_activity_ns >= idle_window_ns;
+        const idle_long_enough = idle: {
+            // Enqueues update the activity and pace together under the queue
+            // lock. A busy queue can defer an idle fold for this turn.
+            if (self.foreground_requests.load(.acquire) != 0 or !self.commit_mutex.tryLock()) break :idle false;
+            defer self.commit_mutex.unlock(io);
+            const last_activity_ns = @max(@max(self.last_mutation_enqueue_ns, self.last_redo_fold_ns), @as(i96, self.foreground_last_end_ns.load(.acquire)));
+            const max_idle_pace_ns: i96 = 30 * std.time.ns_per_s;
+            const idle_window_ns = @max(@as(i96, @intCast(self.redo_idle_checkpoint_ns)), @min(self.foreground_enqueue_interval_ns * 2, max_idle_pace_ns));
+            break :idle now -| last_activity_ns >= idle_window_ns;
+        };
         // Safety valve: a store that is never idle for a full
         // `redo_idle_checkpoint_ns` (a continuous trickle of writes, each
         // comfortably under the byte-capacity `threshold_due` trigger
@@ -13255,6 +13260,29 @@ test "lite ride-along idle-flush timer alone makes N ride-alongs durable with ex
     defer read.abort();
     try std.testing.expectEqualStrings("rode along", try read.get("idle-ride1"));
     try std.testing.expectEqualStrings("rode along", try read.get("idle-ride2"));
+}
+
+test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "redo-fold-queue-busy.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .redo_idle_checkpoint_ns = 0, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.ride_along_flush_unavailable.store(true, .release);
+    var write = try store.beginWrite();
+    try write.put("doc", "value");
+    try write.commit();
+
+    const io = store.file.runtime();
+    store.commit_mutex.lockUncancelable(io);
+    defer store.commit_mutex.unlock(io);
+    store.foldIdleRedoLog();
+    try std.testing.expectEqual(@as(i96, 0), store.last_redo_fold_ns);
+    store.redo_idle_overlay_entry_ceiling = 1;
+    store.foldIdleRedoLog();
+    try std.testing.expect(store.last_redo_fold_ns > 0);
 }
 
 test "lite redo-log idle-flush timer checkpoints an uncheckpointed overlay without a foreground checkpoint call" {
