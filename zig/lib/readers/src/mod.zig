@@ -56,9 +56,13 @@ fn readAntflyHttpError(alloc: Allocator, status: u16, capability_stale: bool, bo
     return readHttpStatusError(status, capability_stale);
 }
 
-fn readAntflyResponseError(alloc: Allocator, response: httpx.Response) anyerror {
+fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
     const cause = readAntflyHttpError(alloc, response.status.code, responseCapabilityStale(response), response.body orelse "");
     if (cause == error.InferenceCapacityUnavailable) {
+        if (retry_after_ms) |out| if (response.headers.get("Retry-After")) |header| {
+            const now_ms: u64 = @intCast(@max(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms), 0));
+            if (@import("antfly_scraping").retryAfterMs(header, now_ms)) |delay| out.* = @max(out.* orelse 0, delay);
+        };
         if (response.headers.get("X-Request-ID")) |request_id| {
             if (request_id.len != 32) return cause;
             for (request_id) |byte| if (!std.ascii.isHex(byte)) return cause;
@@ -546,6 +550,8 @@ fn deinitConfigValue(alloc: Allocator, cfg: Config) void {
 }
 
 pub const RemoteOptions = struct {
+    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    retry_after_ms: ?*?u64 = null,
     image_first: bool = false,
     json_size_hint: ?usize = null,
     max_request_bytes: ?usize = null,
@@ -746,6 +752,8 @@ fn encodeReadRequestSized(alloc: Allocator, request: inference_api.ReadRequest, 
 }
 
 const AntflyReaderState = struct {
+    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    retry_after_ms: ?*?u64 = null,
     alloc: Allocator,
     http: *httpx.Client,
     api_url: []const u8,
@@ -793,6 +801,7 @@ const AntflyReaderState = struct {
             .capability_revision = capability_revision,
             .source_table = source_table,
             .timeout_ms = options.timeout_ms,
+            .retry_after_ms = options.retry_after_ms,
             .max_request_bytes = options.max_request_bytes,
             .json_size_hint = options.json_size_hint,
             .max_attachments = options.max_attachments,
@@ -864,7 +873,7 @@ const AntflyReaderState = struct {
             defer wire_timer.finish();
             var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
             defer response.deinit();
-            if (!response.ok()) return readAntflyResponseError(alloc, response);
+            if (!response.ok()) return readAntflyResponseError(alloc, response, self.http.io, self.retry_after_ms);
             const response_body = response.body orelse return error.InvalidReadResultCount;
             var batch = try documentBatchResult(alloc, response_body);
             batch.response_body_bytes = response_body.len;
@@ -918,7 +927,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyResponseError(alloc, resp);
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);
@@ -998,7 +1007,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyResponseError(alloc, resp);
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);
@@ -2212,4 +2221,19 @@ test "reader cold start is admission refusal while execution errors remain budge
     try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, 503, false, body));
     try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 403, false, body));
     try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
+}
+
+test "weighted HTTP admission preserves Retry-After only for the refused invocation" {
+    const a = std.testing.allocator;
+    var response = httpx.Response.init(a, 503);
+    defer response.deinit();
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true,\"reason\":\"inference_admission\"}";
+    try response.headers.set("Retry-After", "12");
+    var delay: ?u64 = null;
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true}";
+    delay = null;
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, null), delay);
 }

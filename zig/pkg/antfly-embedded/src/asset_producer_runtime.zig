@@ -602,6 +602,7 @@ pub const Runtime = struct {
     borrowed_google_credentials: ?*transcribing.CredentialManager = null,
     execution: execution_context.Context = .{},
     request_progress: ?execution_context.ProgressSink = null,
+    retry_after_ms: ?*?u64 = null,
     model_execution_identity: ?*ModelExecutionIdentity = null,
     owned_provider_runtime: ?*managed_embedder.ProviderRuntime = null,
     owned_default_endpoint: ?[]u8 = null,
@@ -1649,6 +1650,7 @@ pub const Runtime = struct {
             if (self.execution.max_response_bytes) |configured| @min(requested, configured) else requested
         else
             self.execution.max_response_bytes;
+        scoped.retry_after_ms = context.retry_after_ms;
         scoped.request_progress = context.progress orelse self.request_progress;
         scoped.document_checkpoints = context.document_checkpoints orelse self.document_checkpoints;
         return scoped;
@@ -4707,6 +4709,7 @@ pub const Runtime = struct {
 
     fn dispatchReaderUris(self: *Runtime, capability_cache: *remote_capabilities.Cache, http: *httpx.Client, alloc: Allocator, execution_cfg: readers.Config, request: readers.Request, capability_auth_headers: []const [2][]const u8, caps: ?inference_work.InferenceCapabilities, json_size_hint: ?usize) !readers.BatchResult {
         return readers.readWithConfigReported(alloc, http, execution_cfg, request, .{
+            .retry_after_ms = self.retry_after_ms,
             .source_table = self.execution.routing.source_table,
             .max_request_bytes = if (caps) |value| value.remote_json_max_request_bytes else null,
             .json_size_hint = json_size_hint,
@@ -4902,6 +4905,7 @@ pub const Runtime = struct {
 
         if (use_framed_transport) {
             return readers.readEncodedWithConfigReported(alloc, http, execution_cfg, request, .{
+                .retry_after_ms = self.retry_after_ms,
                 .source_table = self.execution.routing.source_table,
                 .max_request_bytes = capabilities.?.remote_framed_max_request_bytes,
                 .max_attachments = capabilities.?.remote_framed_max_attachments,
