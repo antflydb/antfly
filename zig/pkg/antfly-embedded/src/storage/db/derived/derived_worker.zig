@@ -573,8 +573,8 @@ fn applyBatchBounded(
                 return .{ .applied = applied_any, .next_offset = base + start };
             const end = @min(start + max_items, part.len);
             const chunk: derived_types.DerivedBatch = switch (part.part) {
-                .deleted => .{ .sequence = batch.sequence, .deleted_keys = batch.deleted_keys[start..end] },
-                .overwritten => .{ .sequence = batch.sequence, .overwritten_doc_keys = batch.overwritten_doc_keys[start..end] },
+                .deleted => .{ .sequence = batch.sequence, .key_sequence = batch.key_sequence, .deleted_keys = batch.deleted_keys[start..end], .deleted_sequences = if (batch.deleted_sequences.len != 0) batch.deleted_sequences[start..end] else &.{} },
+                .overwritten => .{ .sequence = batch.sequence, .key_sequence = batch.key_sequence, .overwritten_doc_keys = batch.overwritten_doc_keys[start..end], .delete_sequences = if (batch.delete_sequences.len != 0) batch.delete_sequences[start..end] else &.{} },
                 .documents => .{ .sequence = batch.sequence, .documents = batch.documents[start..end] },
                 .artifacts => .{ .sequence = batch.sequence, .changed_artifact_keys = batch.changed_artifact_keys[start..end] },
             };
@@ -601,6 +601,19 @@ fn catchUpNowNs(clock: ?platform_clock.Clock) u64 {
 
 /// A key with no recorded sequence (never: every key comes from a record).
 const ReplayChunkBuilder = struct {
+    // A replay version has 39 sequence bits and 24 position bits. Keep
+    // per-key window accounting to one word, including delete-only sources.
+    const Source = packed struct(u64) {
+        sequence: u40,
+        text_position: u24,
+
+        fn init(sequence: u64, position: usize) !Source {
+            return .{
+                .sequence = std.math.cast(u40, sequence) orelse return error.InvalidDocVersion,
+                .text_position = std.math.cast(u24, position) orelse return error.InvalidDocVersion,
+            };
+        }
+    };
     const KeyBlock = struct { next: ?*KeyBlock, allocation_len: usize, used: usize };
     alloc: Allocator,
     index_ref: index_manager_mod.ManagedIndexRef,
@@ -634,7 +647,7 @@ const ReplayChunkBuilder = struct {
     /// only when a later record touches them, so a one-record window needs
     /// no map. Keys borrow the key blocks.
     base_sequence: u64 = 0,
-    last_sequences: std.StringHashMapUnmanaged(u64) = .empty,
+    last_sequences: std.StringHashMapUnmanaged(Source) = .empty,
     sequence_slices: [2][]u64 = .{ &.{}, &.{} },
     tracked_bytes: u64 = 0,
     tracked_dense_vector_bytes: u64 = 0,
@@ -692,22 +705,22 @@ const ReplayChunkBuilder = struct {
         if (record.changed_doc_keys.len == 0 and record.deleted_doc_keys.len == 0 and record.overwritten_doc_keys.len == 0) return;
         if (self.base_sequence == 0) {
             self.base_sequence = sequence;
-            return;
+            if (self.changed_doc_keys.items.len == record.changed_doc_keys.len) return;
         }
         const prior_capacity = self.last_sequences.capacity();
-        const maps = .{ &self.seen_changed_docs, &self.seen_deleted_docs, &self.seen_overwritten_docs };
-        inline for (.{ record.changed_doc_keys, record.deleted_doc_keys, record.overwritten_doc_keys }, maps) |keys, seen| {
-            for (keys) |key| {
-                // appendRecord already owns every key in its seen map; borrow
-                // that copy rather than copying the key again.
+        const maps = .{ &self.seen_deleted_docs, &self.seen_overwritten_docs, &self.seen_changed_docs };
+        inline for (.{ record.deleted_doc_keys, record.overwritten_doc_keys, record.changed_doc_keys }, maps, .{ false, false, true }) |keys, seen, has_copy| {
+            for (keys, 0..) |key, ordinal| {
                 const owned = seen.getKey(key) orelse continue;
                 const slot = try self.last_sequences.getOrPut(self.alloc, owned);
                 if (!slot.found_existing) slot.key_ptr.* = owned;
-                slot.value_ptr.* = sequence;
+                // Transferred keys may repeat a key already in this record.
+                if (has_copy and slot.found_existing and slot.value_ptr.sequence == sequence and slot.value_ptr.text_position != 0) continue;
+                slot.value_ptr.* = try Source.init(sequence, if (has_copy) ordinal + 1 else 0);
             }
         }
         const grown = self.last_sequences.capacity() - prior_capacity;
-        if (grown != 0) try self.observeTrackedBytes(self.tracked_bytes +| @as(u64, grown) * @sizeOf(std.StringHashMapUnmanaged(u64).KV));
+        if (grown != 0) try self.observeTrackedBytes(self.tracked_bytes +| @as(u64, grown) * @sizeOf(std.StringHashMapUnmanaged(Source).KV));
     }
 
     fn sequenceAdmissionBytes(self: *const @This(), record: change_journal_mod.Record) u64 {
@@ -717,7 +730,7 @@ const ReplayChunkBuilder = struct {
         const capacity = self.last_sequences.capacity();
         const upper = @max(@as(u64, capacity), @max(@as(u64, 8), (@as(u64, self.last_sequences.count()) +| count) *| 4));
         // Plus the deleted and overwritten sequence slices built at finish.
-        return (upper - capacity) *| @sizeOf(std.StringHashMapUnmanaged(u64).KV) +|
+        return (upper - capacity) *| @sizeOf(std.StringHashMapUnmanaged(Source).KV) +|
             (@as(u64, record.deleted_doc_keys.len) +| record.overwritten_doc_keys.len) *| @sizeOf(u64);
     }
 
@@ -1087,19 +1100,29 @@ const ReplayChunkBuilder = struct {
             },
             else => &.{},
         };
-        for (self.changed_doc_keys.items, self.documents) |key, *doc| {
-            doc.* = .{ .key = key, .action = .upsert, .targets = targets, .sequence = self.last_sequences.get(key) orelse self.base_sequence };
+        var doc_count: usize = 0;
+        for (self.changed_doc_keys.items, 0..) |key, ordinal| {
+            if (self.index_ref.kind != .full_text) {
+                self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets };
+                doc_count += 1;
+                continue;
+            }
+            const source = self.last_sequences.get(key) orelse try Source.init(self.base_sequence, ordinal + 1);
+            // A later record retired this key without writing another copy.
+            if (source.text_position == 0) continue;
+            self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = source.sequence, .text_position = source.text_position };
+            doc_count += 1;
         }
         if (self.last_sequences.count() != 0) {
             inline for (.{ self.deleted_doc_keys.items, self.overwritten_doc_keys.items }, 0..) |keys, i| {
                 if (keys.len != 0) {
                     try self.observeTrackedBytes(self.tracked_bytes +| @as(u64, keys.len) * @sizeOf(u64));
                     const sequences = try self.alloc.alloc(u64, keys.len);
-                    for (keys, sequences) |key, *slot| slot.* = self.last_sequences.get(key) orelse self.base_sequence;
+                    for (keys, sequences) |key, *slot| slot.* = if (self.last_sequences.get(key)) |source| source.sequence else self.base_sequence;
                     self.sequence_slices[i] = sequences;
                 }
             }
-            const map_bytes = @as(u64, self.last_sequences.capacity()) * @sizeOf(std.StringHashMapUnmanaged(u64).KV);
+            const map_bytes = @as(u64, self.last_sequences.capacity()) * @sizeOf(std.StringHashMapUnmanaged(Source).KV);
             self.last_sequences.deinit(self.alloc);
             self.last_sequences = .empty;
             try self.observeTrackedBytes(self.tracked_bytes - map_bytes);
@@ -1112,7 +1135,7 @@ const ReplayChunkBuilder = struct {
         try self.observeTrackedBytes(self.tracked_bytes - key_list_bytes);
         return .{
             .sequence = sequence,
-            .documents = self.documents,
+            .documents = self.documents[0..doc_count],
             .deleted_keys = self.deleted_doc_keys.items,
             .overwritten_doc_keys = self.overwritten_doc_keys.items,
             .changed_artifact_keys = self.changed_artifact_keys.items,
@@ -2018,6 +2041,32 @@ test "catchUpIndex chunks dense replay by item budget" {
     try std.testing.expectEqualSlices(u64, &.{ 1, 2 }, capture.sequences.items);
 }
 
+test "inline and chunked text replay use the same source positions after filtering and sorting" {
+    const mapper = @import("../document_mapper.zig");
+    const persistent_mod = @import("../../persistent.zig");
+    const TextReplayVersions = @import("text_replay_versions.zig").TextReplayVersions;
+    const a = std.testing.allocator;
+    const sequence = 5;
+    const keys = [_][]const u8{ "unindexed", "b", "another", "a", "b" };
+    var docs = [_]mapper.MapperDoc{ .{ .key = "a", .value = "{}" }, .{ .key = "b", .value = "{}" } };
+    var inline_versions = try TextReplayVersions.init(a, .{ .sequence = sequence }, &docs, &keys);
+    defer inline_versions.deinit();
+    const version_a = docs[0].doc_version.?;
+    const version_b = docs[1].doc_version.?;
+    try std.testing.expectEqual(try persistent_mod.DocVersion.of(sequence, 2), version_b);
+    try std.testing.expect(version_a != version_b);
+
+    const sources = [_]derived_types.DerivedDocument{.{ .key = "a", .sequence = sequence, .text_position = 4 }};
+    var replay = try TextReplayVersions.init(a, .{ .sequence = 9, .documents = &sources, .overwritten_doc_keys = &.{"b"}, .delete_sequences = &.{sequence} }, docs[0..1], null);
+    defer replay.deinit();
+    try std.testing.expectEqual(version_a, docs[0].doc_version.?);
+    var deletes = try replay.deletesAlloc(&.{ "b", "a" });
+    defer deletes.deinit(a);
+    try std.testing.expectEqualSlices(u64, &.{try persistent_mod.DocVersion.of(sequence, 0)}, deletes.versions);
+    try std.testing.expect(!persistent_mod.DocVersion.coversReplayCopy(persistent_mod.DocVersion.deletion(deletes.versions[0]), version_b));
+    try std.testing.expect(persistent_mod.DocVersion.coversReplayCopy(try persistent_mod.DocVersion.of(sequence, 0), version_a));
+}
+
 test "catchUpIndex subchunks one oversized full text record before advancing its sequence" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2059,6 +2108,7 @@ test "catchUpIndex subchunks one oversized full text record before advancing its
     try std.testing.expectEqual(@as(usize, 3), capture.call_count);
     try std.testing.expectEqual(@as(usize, 5), capture.applied_documents);
     try std.testing.expectEqualSlices(u64, &.{ 1, 1, 1 }, capture.sequences.items);
+    try std.testing.expectEqual(@as(u32, 5), capture.last_batch.?.documents[0].text_position);
 }
 
 const TestPartialStore = struct {

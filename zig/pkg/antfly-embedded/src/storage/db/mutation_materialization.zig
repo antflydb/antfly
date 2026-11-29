@@ -95,6 +95,7 @@ const template_remote = if (builtin.os.tag == .freestanding or builtin.os.tag ==
     @import("template_remote_stub.zig")
 else
     @import("../../template_remote.zig");
+const TextReplayVersions = @import("derived/text_replay_versions.zig").TextReplayVersions;
 const text_merge_runtime_mod = @import("maintenance/text_merge_runtime.zig");
 const transactions_mod = @import("../transactions.zig");
 const transform_mod = @import("transform.zig");
@@ -3604,6 +3605,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             store: *docstore_mod.DocStore,
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
+            journal_keys: []const []const u8,
             index_ref: index_manager_mod.ManagedIndexRef,
             merge_runtime: ?*text_merge_runtime_mod.TextMergeRuntime,
         ) !*InlineTextPublication {
@@ -3649,8 +3651,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             );
             defer collected.deinit();
             if (collected.missing_required != 0 or collected.docs.items.len == 0) return error.InlineTextPublicationUnsupported;
-            // Each copy's version: this write's sequence, then its position.
-            for (collected.docs.items, 0..) |*doc, position| doc.doc_version = try persistent_mod.DocVersion.of(batch.sequence, position);
+            var versions = try TextReplayVersions.init(alloc, batch, collected.docs.items, journal_keys);
+            defer versions.deinit();
+            // Multiple writes for one key need its final committed row. Let
+            // journal replay collect that row once, after the primary commit.
+            if (versions.indexed.count() != collected.docs.items.len) return error.InlineTextPublicationUnsupported;
 
             var publication_plan = try index_manager.planTextMapperDocsPublication(
                 index_ref.name,
@@ -3716,20 +3721,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const seal_value = try buildInlineProjectionSeal(index_manager, store, entry, batch.sequence);
             const prepared_seal = if (seal_value) |seal| try entry.persistent.prepareInlineProjectionSealMutation(seal) else null;
 
-            // A key this write indexes again needs no delete: its new copy
-            // supersedes the old one. The rest are deleted at versions after
-            // every copy's.
-            var indexed = std.StringHashMapUnmanaged(void).empty;
-            defer indexed.deinit(alloc);
-            for (collected.docs.items) |doc| try indexed.put(alloc, doc.key, {});
             var resolution = persistent_mod.PersistentIndex.VersionResolution.init(&entry.persistent);
             errdefer resolution.deinit();
             for (prepared_segments[0..prepared_segment_count]) |*seg| try resolution.addCopies(seg.copies);
-            var delete_position = collected.docs.items.len;
             for (delete_keys) |key| {
-                if (indexed.contains(key)) continue;
-                try resolution.addDelete(key, try persistent_mod.DocVersion.of(batch.sequence, delete_position));
-                delete_position += 1;
+                if (!versions.indexed.contains(key)) try resolution.addDelete(key, try persistent_mod.DocVersion.of(batch.sequence, 0));
             }
 
             const result = try alloc.create(InlineTextPublication);
@@ -4742,7 +4738,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 );
                 defer collected.deinit();
                 if (collected.missing_required != 0) return error.ReplayDocumentNotVisible;
-                var replay_versions = try TextReplayVersions.init(ctx.alloc, batch, collected.docs.items);
+                var replay_versions = try TextReplayVersions.init(ctx.alloc, batch, collected.docs.items, null);
                 defer replay_versions.deinit();
                 // Copies some process already published, or that a newer
                 // write superseded, would only be born dead, and a second
@@ -7131,7 +7127,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try entry.persistent.loadVersionsAtTip(ctx.alloc, keys[0..chunk.len], tip_versions[0..chunk.len]);
                 for (chunk, tip_versions[0..chunk.len]) |doc, tip| {
                     if (tip) |latest| if (doc.doc_version) |version| {
-                        if (persistent_mod.DocVersion.order(version) <= persistent_mod.DocVersion.order(latest)) continue;
+                        // A live copy from this very record is authoritative even
+                        // on indexes whose older writer numbered a filtered batch.
+                        if (persistent_mod.DocVersion.coversReplayCopy(latest, version)) continue;
                     };
                     collected.docs.items[kept] = doc;
                     kept += 1;
@@ -7140,77 +7138,6 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             collected.docs.shrinkRetainingCapacity(kept);
         }
-
-        pub const TextReplayVersions = struct {
-            alloc: Allocator,
-            batch: derived_types.DerivedBatch,
-            next_position: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-            indexed: std.StringHashMapUnmanaged(void) = .empty,
-
-            pub const Deletes = struct {
-                keys: []const []const u8,
-                versions: []const u64 = &.{},
-
-                pub fn deinit(self: *Deletes, alloc: Allocator) void {
-                    if (self.keys.len != 0) alloc.free(self.keys);
-                    if (self.versions.len != 0) alloc.free(self.versions);
-                }
-            };
-
-            /// Stamps `docs` with their versions.
-            pub fn init(alloc: Allocator, batch: derived_types.DerivedBatch, docs: []mapper.MapperDoc) !TextReplayVersions {
-                var self: TextReplayVersions = .{ .alloc = alloc, .batch = batch };
-                errdefer self.deinit();
-                var sequences = std.StringHashMapUnmanaged(u64).empty;
-                defer sequences.deinit(alloc);
-                for (batch.documents) |doc| try sequences.put(alloc, doc.key, if (doc.sequence != 0) doc.sequence else self.keySequence());
-                for (docs) |*doc| {
-                    doc.doc_version = try self.next(sequences.get(doc.key) orelse self.keySequence());
-                    try self.indexed.put(alloc, doc.key, {});
-                }
-                return self;
-            }
-
-            pub fn deinit(self: *TextReplayVersions) void {
-                self.next_position.deinit(self.alloc);
-                self.indexed.deinit(self.alloc);
-            }
-
-            fn keySequence(self: *const TextReplayVersions) u64 {
-                return if (self.batch.key_sequence != 0) self.batch.key_sequence else self.batch.sequence;
-            }
-
-            fn next(self: *TextReplayVersions, sequence: u64) !u64 {
-                const slot = try self.next_position.getOrPut(self.alloc, sequence);
-                if (!slot.found_existing) slot.value_ptr.* = 0;
-                defer slot.value_ptr.* += 1;
-                return try persistent_mod.DocVersion.of(sequence, slot.value_ptr.*);
-            }
-
-            /// The keys this batch deletes without indexing a new copy, at
-            /// their records' versions. A key indexed again needs no delete:
-            /// its new copy supersedes the old one.
-            pub fn deletesAlloc(self: *TextReplayVersions, delete_keys: []const []const u8) !Deletes {
-                var sequences = std.StringHashMapUnmanaged(u64).empty;
-                defer sequences.deinit(self.alloc);
-                if (self.batch.delete_sequences.len == self.batch.overwritten_doc_keys.len) {
-                    for (self.batch.overwritten_doc_keys, self.batch.delete_sequences) |key, sequence| if (sequence != 0) try sequences.put(self.alloc, key, sequence);
-                }
-                if (self.batch.deleted_sequences.len == self.batch.deleted_keys.len) {
-                    for (self.batch.deleted_keys, self.batch.deleted_sequences) |key, sequence| if (sequence != 0) try sequences.put(self.alloc, key, sequence);
-                }
-                var keys = std.ArrayListUnmanaged([]const u8).empty;
-                errdefer keys.deinit(self.alloc);
-                var versions = std.ArrayListUnmanaged(u64).empty;
-                errdefer versions.deinit(self.alloc);
-                for (delete_keys) |key| {
-                    if (self.indexed.contains(key)) continue;
-                    try versions.append(self.alloc, try self.next(sequences.get(key) orelse self.keySequence()));
-                    try keys.append(self.alloc, key);
-                }
-                return .{ .keys = try keys.toOwnedSlice(self.alloc), .versions = try versions.toOwnedSlice(self.alloc) };
-            }
-        };
 
         pub fn collectTextReplayDeleteKeys(
             alloc: Allocator,

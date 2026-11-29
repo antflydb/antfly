@@ -132,11 +132,21 @@ const TextReplayAccumulator = struct {
     }
 
     fn appendBatch(self: *TextReplayAccumulator, batch: derived_types.DerivedBatch, sequence: u64) !void {
-        for (batch.deleted_keys) |key| try self.recordDelete(key, sequence);
-        for (batch.overwritten_doc_keys) |key| try self.recordDelete(key, sequence);
+        const key_sequence = if (batch.key_sequence != 0) batch.key_sequence else sequence;
+        inline for (.{ batch.deleted_keys, batch.overwritten_doc_keys }, .{ batch.deleted_sequences, batch.delete_sequences }) |keys, sequences| {
+            for (keys, 0..) |key, i| {
+                const source = if (sequences.len == keys.len and sequences[i] != 0) sequences[i] else key_sequence;
+                try self.recordDelete(key, source);
+            }
+        }
+        var positions: derived_types.TextSourcePositions = .{};
+        defer positions.deinit(self.alloc);
         for (batch.documents) |doc| {
+            const position = try positions.of(self.alloc, doc);
             if (!documentHasAnyTargetKind(doc, .full_text)) continue;
-            try self.recordDocument(doc, sequence);
+            var source = doc;
+            source.text_position = position;
+            try self.recordDocument(source, key_sequence);
         }
         self.source_records += 1;
         self.last_sequence = sequence;
@@ -149,7 +159,10 @@ const TextReplayAccumulator = struct {
             self.document_count -= 1;
         }
         const gop = try self.pre_deletes.getOrPut(self.alloc, key);
-        if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        if (!gop.found_existing) {
+            errdefer self.pre_deletes.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        }
         gop.value_ptr.* = sequence;
     }
 
@@ -161,10 +174,8 @@ const TextReplayAccumulator = struct {
         const gop = try self.documents.getOrPut(self.alloc, doc.key);
         if (gop.found_existing) {
             deinitDerivedDocument(self.alloc, gop.value_ptr);
-        } else {
-            gop.key_ptr.* = owned.key;
-            self.document_count += 1;
-        }
+        } else self.document_count += 1;
+        gop.key_ptr.* = owned.key;
         gop.value_ptr.* = owned;
     }
 
@@ -302,7 +313,10 @@ const DenseReplayAccumulator = struct {
         }
         try self.removeDenseEmbeddingsForDoc(key);
         const gop = try self.pre_deletes.getOrPut(self.alloc, key);
-        if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        if (!gop.found_existing) {
+            errdefer self.pre_deletes.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        }
     }
 
     fn recordDocument(self: *DenseReplayAccumulator, doc: derived_types.DerivedDocument) !void {
@@ -310,11 +324,8 @@ const DenseReplayAccumulator = struct {
         errdefer deinitDerivedDocument(self.alloc, &owned);
 
         const gop = try self.documents.getOrPut(self.alloc, doc.key);
-        if (gop.found_existing) {
-            deinitDerivedDocument(self.alloc, gop.value_ptr);
-        } else {
-            gop.key_ptr.* = owned.key;
-        }
+        if (gop.found_existing) deinitDerivedDocument(self.alloc, gop.value_ptr);
+        gop.key_ptr.* = owned.key;
         gop.value_ptr.* = owned;
     }
 
@@ -529,7 +540,10 @@ const SparseReplayAccumulator = struct {
         }
         try self.removeSparseEmbeddingsForDoc(key);
         const gop = try self.pre_deletes.getOrPut(self.alloc, key);
-        if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        if (!gop.found_existing) {
+            errdefer self.pre_deletes.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        }
     }
 
     fn recordDocument(self: *SparseReplayAccumulator, doc: derived_types.DerivedDocument) !void {
@@ -537,11 +551,8 @@ const SparseReplayAccumulator = struct {
         errdefer deinitDerivedDocument(self.alloc, &owned);
 
         const gop = try self.documents.getOrPut(self.alloc, doc.key);
-        if (gop.found_existing) {
-            deinitDerivedDocument(self.alloc, gop.value_ptr);
-        } else {
-            gop.key_ptr.* = owned.key;
-        }
+        if (gop.found_existing) deinitDerivedDocument(self.alloc, gop.value_ptr);
+        gop.key_ptr.* = owned.key;
         gop.value_ptr.* = owned;
     }
 
@@ -740,14 +751,20 @@ const GraphReplayAccumulator = struct {
         if (self.doc_clears.fetchRemove(key)) |removed| self.alloc.free(removed.key);
         try self.removeGraphMutationsForDoc(key);
         const gop = try self.deleted_keys.getOrPut(self.alloc, key);
-        if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        if (!gop.found_existing) {
+            errdefer self.deleted_keys.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        }
     }
 
     fn recordDocClear(self: *GraphReplayAccumulator, key: []const u8) !void {
         if (self.deleted_keys.contains(key)) return;
         try self.removeGraphMutationsForDoc(key);
         const gop = try self.doc_clears.getOrPut(self.alloc, key);
-        if (!gop.found_existing) gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        if (!gop.found_existing) {
+            errdefer self.doc_clears.removeByPtr(gop.key_ptr);
+            gop.key_ptr.* = try self.alloc.dupe(u8, key);
+        }
     }
 
     fn recordGraphWrite(self: *GraphReplayAccumulator, write: types.GraphEdgeWrite) !void {
@@ -1005,28 +1022,7 @@ fn lessThanGraphDelete(_: void, lhs: types.GraphEdgeDelete, rhs: types.GraphEdge
     return std.mem.order(u8, lhs.owner, rhs.owner) == .lt;
 }
 
-fn cloneDerivedDocument(alloc: Allocator, doc: derived_types.DerivedDocument) !derived_types.DerivedDocument {
-    var targets = try alloc.alloc(derived_types.DerivedTargetRef, doc.targets.len);
-    errdefer alloc.free(targets);
-    var initialized_targets: usize = 0;
-    errdefer {
-        for (targets[0..initialized_targets]) |target| alloc.free(target.index_name);
-    }
-    for (doc.targets, 0..) |target, i| {
-        targets[i] = .{
-            .kind = target.kind,
-            .index_name = try alloc.dupe(u8, target.index_name),
-        };
-        initialized_targets += 1;
-    }
-    return .{
-        .key = try alloc.dupe(u8, doc.key),
-        .action = doc.action,
-        .cleaned_value = if (doc.cleaned_value) |value| try alloc.dupe(u8, value) else null,
-        .sequence = doc.sequence,
-        .targets = targets,
-    };
-}
+const cloneDerivedDocument = derived_types.cloneDerivedDocument;
 
 fn deinitDerivedDocument(alloc: Allocator, doc: *derived_types.DerivedDocument) void {
     alloc.free(doc.key);

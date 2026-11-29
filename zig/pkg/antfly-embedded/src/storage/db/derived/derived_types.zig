@@ -53,6 +53,25 @@ pub const DerivedDocument = struct {
     /// record this document came from when a batch folds several records
     /// (0: the batch's own `sequence`). Full-text versions derive from it.
     sequence: u64 = 0,
+    /// One-based position in the originating journal record before filtering,
+    /// coalescing or splitting. Zero means the original batch is still intact.
+    text_position: u32 = 0,
+};
+
+/// Reconstructs the journal's unique-upsert order only for materialized
+/// inputs that still lack explicit source positions.
+pub const TextSourcePositions = struct {
+    keys: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    pub fn of(self: *@This(), alloc: Allocator, doc: DerivedDocument) !u32 {
+        if (doc.text_position != 0 or doc.action != .upsert) return doc.text_position;
+        const slot = try self.keys.getOrPut(alloc, doc.key);
+        return std.math.cast(u32, slot.index + 1) orelse error.InvalidDocVersion;
+    }
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        self.keys.deinit(alloc);
+    }
 };
 
 pub const DerivedGraphDocClear = struct {
@@ -200,6 +219,7 @@ pub fn cloneDerivedDocument(alloc: Allocator, doc: DerivedDocument) !DerivedDocu
         .cleaned_value = cleaned_value,
         .targets = targets,
         .sequence = doc.sequence,
+        .text_position = doc.text_position,
     };
 }
 
@@ -470,8 +490,15 @@ pub fn cloneBatch(alloc: Allocator, batch: DerivedBatch) !DerivedBatch {
         initialized_graph_deletes += 1;
     }
 
+    const deleted_sequences = try alloc.dupe(u64, batch.deleted_sequences);
+    errdefer alloc.free(deleted_sequences);
+    const delete_sequences = try alloc.dupe(u64, batch.delete_sequences);
+
     return .{
         .sequence = batch.sequence,
+        .key_sequence = batch.key_sequence,
+        .deleted_sequences = deleted_sequences,
+        .delete_sequences = delete_sequences,
         .documents = docs,
         .deleted_keys = deleted,
         .overwritten_doc_keys = overwritten,

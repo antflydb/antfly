@@ -6161,6 +6161,12 @@ pub const DocVersion = struct {
         return value & ~delete_flag;
     }
 
+    pub fn coversReplayCopy(current: u64, copy: u64) bool {
+        const stored = order(current);
+        if (!isDeletion(current)) return (stored >> position_bits) >= (copy >> position_bits);
+        return stored >= copy;
+    }
+
     pub fn encode(value: u64) [8]u8 {
         var out: [8]u8 = undefined;
         std.mem.writeInt(u64, &out, value, .big);
