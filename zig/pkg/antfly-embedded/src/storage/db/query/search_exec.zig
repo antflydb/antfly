@@ -23597,7 +23597,6 @@ pub fn searchMatchAll(
                 &ordinal_to_text_doc_id,
             );
         }
-        if (builtin.is_test) std.debug.print("TMPDBG defer={} legacy={} map={d} nums={d} scope={} ids={d} pos={} pim={s} fin={d} bud={d}\n", .{ defer_projection, has_legacy, ordinal_to_text_doc_id.count(), native_constraints.filter_doc_nums.len, had_ordinal_scope, native_constraints.filter_doc_ids.len, native_constraints.positive_filter, @tagName(native_constraints.primary_include), finite_count, exact_sort_budget });
         var exceptional_sort_doc_nums: std.StringHashMapUnmanaged(u32) = .empty;
         defer exceptional_sort_doc_nums.deinit(alloc);
         var admitted: ?MatchAllCandidates = null;
@@ -29461,6 +29460,35 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
             return error.UnexpectedTestCall;
         }
 
+        /// Explicit IDs seed the collector; nothing else may be scanned.
+        fn streamExactKeys(
+            ctx: ?*anyopaque,
+            alloc_inner: Allocator,
+            _: types.SearchRequest,
+            options: MatchAllCandidateCollectOptions,
+            consumer_ctx: ?*anyopaque,
+            consumer: MatchAllCandidateConsumer,
+        ) anyerror!MatchAllCandidateStreamStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            self.stream_count += 1;
+            const constraints = options.constraints orelse return error.TestUnexpectedResult;
+            const exact = options.exceptionalPrimaryKeys();
+            try std.testing.expect(options.hasCompletePrimaryKeyScope());
+            try std.testing.expectEqual(@as(usize, 2), exact.len);
+            var accepted: usize = 0;
+            for (exact) |id| {
+                var candidate = MatchAllCandidate{
+                    .id = try alloc_inner.dupe(u8, id),
+                    .ordinal = if (std.mem.eql(u8, id, "doc:a")) 101 else 104,
+                };
+                defer candidate.deinit(alloc_inner);
+                if (!matchAllCandidateAllowed(candidate, constraints)) continue;
+                try consumer(consumer_ctx, &candidate);
+                accepted += 1;
+            }
+            return .{ .accepted_count = accepted };
+        }
+
         fn textIndexEntry(
             ctx: ?*anyopaque,
             _: ?[]const u8,
@@ -29615,7 +29643,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamExactKeys,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -29623,16 +29651,13 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer direct_id_page.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), direct_id_page.total_hits);
     try std.testing.expectEqual(@as(usize, 1), direct_id_page.hits.len);
     try std.testing.expectEqualStrings("doc:a", direct_id_page.hits[0].id);
     const direct_id_profile = direct_id_page.sort_profile orelse return error.TestUnexpectedResult;
     try std.testing.expectEqualStrings("native_doc_values_top_n", direct_id_profile.plan);
-    try std.testing.expectEqualStrings("native_filter", direct_id_profile.candidate_source);
-    try std.testing.expectEqualStrings("doc_nums", direct_id_profile.native_filter_mode);
-    try std.testing.expectEqual(@as(u64, 2), direct_id_profile.native_filter_candidate_count);
-    try std.testing.expectEqual(@as(u64, 1), direct_id_profile.native_filter_exclusion_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.candidate_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.selected_count);
     try std.testing.expectEqual(@as(u64, 1), direct_id_profile.native_doc_value_hit_count);

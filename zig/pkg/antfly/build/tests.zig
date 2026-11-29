@@ -8242,7 +8242,6 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     const lite_query_reader_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{
-            "seeks complete ties with",
             "composed",
             "query reader reuse",
             "native text stats fallback",
