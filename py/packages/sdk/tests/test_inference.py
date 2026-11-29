@@ -702,7 +702,14 @@ def test_direct_document_read_preserves_page_identity_and_artifact():
                         "text_end": 11,
                         "origin": "transcription",
                         "children": [{"id": 1, "text": "12.50", "text_start": 6, "text_end": 11}],
-                        "tables": [{"id": 1, "cells": [{"text": "12.50"}]}],
+                        "tables": [
+                            {
+                                "id": 1,
+                                "rows": 1,
+                                "columns": 1,
+                                "cells": [{"row": 0, "column": 0, "row_span": 1, "column_span": 1, "text": "12.50"}],
+                            }
+                        ],
                         "fields": {"total": "12.50"},
                     }
                 ],

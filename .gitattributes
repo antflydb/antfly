@@ -25,3 +25,6 @@ zig/lib/syntax/src/grammars/*.bin binary
 # CLI tooling and benchmark evidence are generated artifacts; keep source diffs readable.
 zig/pkg/antfly-grep/generated/** linguist-generated=true
 zig/pkg/antfly-grep/bench/results/** linguist-generated=true
+
+# Preserve quoted CRLFs and record endings in the CSV ingestion fixture.
+zig/lib/documents/src/testdata/inventory.csv -text whitespace=cr-at-eol
