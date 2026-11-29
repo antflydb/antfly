@@ -669,6 +669,7 @@ pub const Runtime = struct {
             .google_credentials = transcribing.CredentialManager.init(alloc, http.io),
             .execution = .{
                 .default_endpoint = options.inference_api_url,
+                .equivalent_route = @import("common/provider_transport_route.zig").configured() catch null,
                 .capability_cache = options.remote_capability_cache,
                 .http_client = http,
                 .io = http.io,
@@ -863,10 +864,11 @@ pub const Runtime = struct {
 
     fn routeGeneratorConfig(self: *const Runtime, alloc: Allocator, cfg: *generating_runtime.GeneratorConfig) !void {
         if (cfg.provider != .antfly) return;
-        if (cfg.url.len == 0) {
-            if (self.linkedGeneratorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).generatorEndpoint(cfg.url) orelse return;
+        if (!std.mem.eql(u8, cfg.url, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // Inherited or named explicitly, the effective URL decides: only the
         // default endpoint gets the default credential. The generation backend
@@ -978,10 +980,12 @@ pub const Runtime = struct {
             return;
         }
         if (cfg.provider != .antfly) return;
-        if (cfg.resolvedUrl() == null) {
-            if (self.linkedExtractorAvailable()) return;
-            const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(null) orelse return;
-            cfg.url = try alloc.dupe(u8, endpoint);
+        const original = cfg.resolvedUrl();
+        const endpoint = ProducerRouting.init(self.execution, self.antfly_provider).extractorEndpoint(original) orelse return;
+        if (original == null or !std.mem.eql(u8, original.?, endpoint)) {
+            const owned = try alloc.dupe(u8, endpoint);
+            if (cfg.url.len != 0) alloc.free(cfg.url);
+            cfg.url = owned;
         }
         // `extracting` sends `api_key` verbatim, so resolve the default
         // reference for this request-scoped config only, and only when the

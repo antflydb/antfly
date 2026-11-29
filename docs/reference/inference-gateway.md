@@ -955,10 +955,20 @@ TLS for the destination, and disables redirects and ambient cookies for mapped
 requests. The mapping applies to provider HTTP clients, including named
 inference connections. It does not change endpoint selection for unrelated bases.
 
-For a legacy corpus, **keep its producer and index declarations intact**.
-The stored URL remains the logical identity on both sides of the upgrade.
-Switch the transport and retry a failed item. Confirm the request at the new
-ingress and compare a previously accepted artifact generation or vector before
-and after. Editing a declaration to remove the URL is a different migration
-and can invalidate artifacts. Prompt, model, and index edits retain their
-existing invalidation behavior.
+For an existing corpus, install the binding on each node before changing a
+declaration. When the physical base is also the instance default, artifact
+admission can recognize a route-only edit to a pinned Antfly model. It compares
+the proposed adapter settings against the installed declaration of the same
+name and kind. On a match it retains the original logical recipe, byte for
+byte. Catalog identity, accepted generations and downstream consumers continue
+to use that recipe. Future requests use the bound transport. Keep the binding
+installed across restarts. Admission logs a successful match as
+`reuse=attested_ingress` with the artifact or index name.
+
+For example, an existing OCR reader with `provider: antfly`, a model pinned to
+a commit digest, and `url: https://public.example/ai/v1` can be submitted with
+the URL omitted when the instance default is `https://private.example/ai/v1`.
+Changing the prompt, auth reference, revision or another producer setting uses
+ordinary catalog admission. A mutable model alias or a different deployment
+cannot establish equivalence through its model name. Use the existing logical
+recipe when an adapter cannot prove that a change is confined to transport.

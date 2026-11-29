@@ -368,6 +368,16 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
+    return addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+}
+
+pub fn addEnrichmentWithProviderBinding(
+    alloc: std.mem.Allocator,
+    current_indexes_json: []const u8,
+    enrichment_name: []const u8,
+    enrichment_json: []const u8,
+    binding: ?@import("httpx").EquivalentRoute,
+) ![]u8 {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
@@ -386,6 +396,7 @@ pub fn addEnrichmentToTableIndexesJson(
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
     defer if (inherited_producer) |value| alloc.free(value);
     if (inherited_producer) |value| try config.value.object.put(config.arena.allocator(), "producer_json", .{ .string = value });
+    if (binding) |b| try @import("enrichment_catalog_update.zig").reuseProducer(config.arena.allocator(), root, enrichment_name, &config.value, .{ .logical = b.logical, .transport = b.transport });
     _ = @import("enrichment_catalog_update.zig").replaceInline(root, enrichment_name, config.value);
 
     var out = std.ArrayListUnmanaged(u8).empty;
@@ -8624,6 +8635,26 @@ fn consumerTests() type {
             defer std.testing.allocator.free(removed);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"memory_embed\"") == null);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"default\"") != null);
+        }
+
+        test "artifact migration retains exact legacy producer bytes in the persisted catalog" {
+            const a = std.testing.allocator;
+            const pinned = "reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const old = "{ \"type\":\"document_extraction\", \"config\":{\"ocr\":{\"reader\":{\"model\":\"" ++ pinned ++ "\",\"provider\":\"antfly\",\"url\":\"https://public.test/ai/v1\"}}}}";
+            const declaration = .{ .name = "units", .kind = "asset", .field = "url", .producer_json = old };
+            const catalog = try std.json.Stringify.valueAlloc(a, .{ .text = .{ .type = "full_text", .enrichments = .{declaration} } }, .{});
+            defer a.free(catalog);
+            const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
+            const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
+            defer a.free(replacement);
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            defer a.free(result);
+            var reopened = try std.json.parseFromSlice(std.json.Value, a, result, .{});
+            defer reopened.deinit();
+            const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
+            for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {
+                try std.testing.expectEqualStrings(old, defs.array.items[0].object.get("producer_json").?.string);
+            }
         }
 
         test "artifact replacement repairs obsolete inline extraction without dropping its index" {
