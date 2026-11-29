@@ -47,9 +47,9 @@ made it.
    `[F.end_offset, A.end_offset)` that verify. A record that fails
    verification is unacknowledged by construction (invariant 1), so it can be
    cut, and the cut is published before anyone appends after it.
-5. A fold, checkpoint, log reset or segment rotation runs under the lease
-   and the seal lock, after sealing through `A`. No sealer can write a
-   frontier for a run being erased.
+5. Before a fold or rotation replaces a run, the writer seals through `A`
+   under the seal lock. It retains the writer lease through the durable
+   checkpoint publication, so the old run cannot receive another append.
 6. A failed data or frontier barrier poisons the file for every process:
    - No new appends and no new frontiers.
    - The acknowledged prefix is the last sealed frontier.
@@ -128,6 +128,13 @@ readable, but not durable.
 The sealer does not need the appender's memory. A frontier needs only the run
 and `A`, and the bytes it covers carry their own record checksums, which
 recovery verifies against `F.end_offset`.
+
+The appended tail carries the strongest outstanding sync request. A holder
+opened with `no_sync` uses synchronous publication for its own writes and
+skips barriers when it has no syncing peer to cover. If it advances a
+frontier covering a pending syncing writer, it executes both barriers at
+that writer's required strength. Only an executed barrier can establish a
+shared synced-frontier proof.
 
 ### 5.3 Waiting and acknowledgement
 
@@ -222,9 +229,12 @@ applies 5.5 again.
 ### 5.7 Folds, rotation and reset
 
 Before it folds, erases a prefix, resets the log or rotates a segment, the
-lease holder takes the seal lock, seals through `A`, and keeps the lock until
-the new run is published. Waiters see their sequences sealed before the run
-changes. Sealers that wake afterwards find `A` in the new run already sealed.
+lease holder seals through `A` and settles that prefix locally, including
+when another process completed the seal. It keeps the writer lease through
+publication of the new physical checkpoint. An idle fold or allocator-only
+checkpoint has no queued WAL ticket, so a lease holder publishes its slot
+before handing off. A sealer that wakes during rotation can return as soon
+as it sees the old run covered.
 
 ### 5.8 Failure
 

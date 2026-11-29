@@ -3471,6 +3471,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // writer installs after its wait instead.
                 if (!self.apply_guard.tryRelockIndex()) return;
                 defer self.apply_guard.unlockIndex();
+                if (self.resolution.needsVersionColumns() catch true) return;
                 self.installBody() catch |err| {
                     self.install_error = err;
                     self.index_manager.index_publication_reopen_required.store(true, .release);
@@ -3497,6 +3498,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 }
                 errdefer self.index_manager.index_publication_reopen_required.store(true, .release);
                 if (!self.index_locked) {
+                    self.apply_guard.relockIndex();
+                    self.index_locked = true;
+                }
+                // Keep the catalog pin while decoding. The routing index
+                // validates each segment against the current snapshot before
+                // attaching it; a concurrent merge may have retired it.
+                if (try self.resolution.needsVersionColumns()) {
+                    self.releaseGuard();
+                    try self.resolution.prepareVersionColumns();
                     self.apply_guard.relockIndex();
                     self.index_locked = true;
                 }
@@ -3548,6 +3558,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (self.segments[0..self.segment_count]) |*seg| seg.abort(self.alloc);
                 self.segment_count = 0;
                 self.releaseGuard();
+                if (self.resolution.routing_queued) self.entry.persistent.settleVersionLocations();
                 self.apply_guard.unlockCatalog();
                 self.resolution.deinit();
                 if (self.merge_permit) |*permit| permit.release();

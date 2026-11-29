@@ -7447,8 +7447,8 @@ pub const NativeFile = struct {
     /// protocol stays the layout's (frontier slots, published watermarks),
     /// only the barrier syscalls are skipped, like SQLite's
     /// `synchronous=OFF`. A process crash loses nothing; an OS crash or
-    /// power loss can lose recent commits, and a frontier this file reports
-    /// as synced need not be.
+    /// power loss can lose its recent commits. It still performs barriers
+    /// when sealing another writer's outstanding durability request.
     skip_barriers: bool = false,
     /// When set, durability barriers (`syncIfRequired`) call
     /// `antfly_platform.filesystem.syncData` directly on the raw handle
@@ -8375,6 +8375,7 @@ pub const NativeFile = struct {
     }
 
     fn noteSyncedRedoFrontier(self: *NativeFile, region: ?*shared_lock_region.Region, frontier: redo_log.Frontier) void {
+        if (self.skip_barriers) return;
         if (region) |r| r.noteSyncedFrontier(frontier.sequence, frontier.generation, frontier.end_offset, self.durability_policy == .full_fsync);
     }
 
@@ -8425,7 +8426,7 @@ pub const NativeFile = struct {
     /// Turns on cross-process commit sealing. Only an externally locked
     /// protected-redo file that syncs, with a shared region, pipelines.
     pub fn enablePipelinedSeal(self: *NativeFile) !void {
-        if (self.redo == null or !self.header.protected_redo or !self.header.sealed_tail_required or self.no_sync or !self.externally_locked) return error.UnsupportedOperation;
+        if (self.redo == null or !self.header.protected_redo or !self.header.sealed_tail_required or self.syncsSkipped() or !self.externally_locked) return error.UnsupportedOperation;
         _ = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         self.pipelined_seal = true;
     }
@@ -8706,17 +8707,20 @@ pub const NativeFile = struct {
         if (sealing_region) |region| try region.lockFrontierBarrier();
         defer if (sealing_region) |region| region.unlockFrontierBarrier();
         var policy = self.durability_policy;
+        var needs_barrier = !self.skip_barriers;
         if (sealing_region) |region| {
             const state = region.sealState();
             if (state.poisoned() or region.cutPending()) return error.OutcomeUnknown;
-            if (policy != .full_fsync) if (region.readAppendedTail()) |tail| {
-                if (tail.require_full_sync and tail.sequence > state.sealed_sequence) {
-                    // This synchronous writer inherited a stricter append.
-                    // Upgrade the preceding data barrier before writing its frontier.
-                    policy = .full_fsync;
-                    try self.syncRedoDataWithPolicy(policy);
+            if (region.readAppendedTail()) |tail| {
+                if (tail.sequence > state.sealed_sequence) {
+                    // The pending writer requested real barriers. Its sealer
+                    // may itself have opened with no_sync or a weaker policy.
+                    const upgrade = tail.require_full_sync and policy != .full_fsync;
+                    if (upgrade) policy = .full_fsync;
+                    if (upgrade or !needs_barrier) try self.syncRedoDataWithPolicy(policy);
+                    needs_barrier = true;
                 }
-            };
+            }
         }
         if (sealing_region != null) redo.frontier_cache = null;
         // Lifetime writer authority excludes another process. The inode
@@ -8750,11 +8754,13 @@ pub const NativeFile = struct {
             break :same previous;
         };
         if (builtin.is_test) if (self.test_fail_redo_frontier_sync) |err| return err;
-        try self.syncRedoDataWithPolicy(policy);
+        if (needs_barrier) try self.syncRedoDataWithPolicy(policy);
         redo.frontier_cache = publication;
         if (self.regionForInode() catch null) |region| {
-            region.noteSyncedFrontier(publication.frontier.sequence, publication.frontier.generation, publication.frontier.end_offset, policy == .full_fsync);
-            if (sealing_region != null) region.noteSealed(publication.frontier.sequence);
+            if (needs_barrier) {
+                region.noteSyncedFrontier(publication.frontier.sequence, publication.frontier.generation, publication.frontier.end_offset, policy == .full_fsync);
+                if (sealing_region != null) region.noteSealed(publication.frontier.sequence);
+            }
         } else {
             self.releaseLifetimeWriterRegion();
             try slots.noteSyncedWithoutRegion(self.file, io, publication.frontier);
@@ -8762,11 +8768,10 @@ pub const NativeFile = struct {
     }
 
     fn syncRedoData(self: *NativeFile) !void {
-        try self.syncRedoDataWithPolicy(self.durability_policy);
+        if (!self.skip_barriers) try self.syncRedoDataWithPolicy(self.durability_policy);
     }
 
     fn syncRedoDataWithPolicy(self: *NativeFile, effective: ?antfly_platform.filesystem.DurabilityPolicy) !void {
-        if (self.skip_barriers) return;
         if (effective) |policy|
             try antfly_platform.filesystem.syncData(self.file.handle, policy)
         else
@@ -9755,8 +9760,15 @@ pub const NativeFile = struct {
         const fold_scope = wal_trace.scope(.redo_checkpoint_fold);
         defer fold_scope.end();
         const folded_before = self.activeCheckpoint().redo_folded_through;
-        try self.checkpointRedoLogWithDurabilityImpl(durable);
+        try self.checkpointRedoLogWithDurabilityImpl(self.physicalMaintenanceDurable(durable));
         if (self.activeCheckpoint().redo_folded_through != folded_before) self.allocator_work.redo_checkpoint_folds +|= 1;
+    }
+
+    /// Physical folds and allocator publications have no ticket or appended
+    /// WAL record a successor can seal. A writer that can hand off the lease
+    /// must publish their slot before handing off those roots.
+    fn physicalMaintenanceDurable(self: *const NativeFile, requested: bool) bool {
+        return requested or (self.header.protected_redo and (self.externally_locked or self.pipelined_seal));
     }
 
     fn checkpointRedoLogWithDurabilityImpl(self: *NativeFile, durable: bool) anyerror!void {
@@ -9776,8 +9788,9 @@ pub const NativeFile = struct {
             const state = region.sealState();
             if (tail.sequence > state.sealed_sequence) {
                 try self.sealThrough(tail.sequence, state.cut_generation);
-                self.settleSealed();
             }
+            // A peer can finish the barrier before this holder starts folding.
+            self.settleSealed();
         };
         const redo: *RedoCommitState = &self.redo.?;
         const io = self.runtimeIo();
@@ -11892,6 +11905,7 @@ pub const NativeFile = struct {
             compact: ?CompactCheckpoint = null,
             sealed_compact: ?CompactCheckpoint = null,
             sealed_sequence: u64,
+            sealed_end: ?u64 = null,
             last_record_offset: ?u64 = null,
             first_missing: ?struct { offset: u64, sequence: u64 } = null,
             staged: std.ArrayList(u8) = .empty,
@@ -11902,7 +11916,10 @@ pub const NativeFile = struct {
                 const ctx: *@This() = @ptrCast(@alignCast(ptr.?));
                 if (record.payload.len < CompactCheckpoint.encoded_size) return error.InvalidNativeRedoRecord;
                 ctx.compact = CompactCheckpoint.decode(record.payload[0..CompactCheckpoint.encoded_size]);
-                if (record.commit_sequence == ctx.sealed_sequence) ctx.sealed_compact = ctx.compact;
+                if (record.commit_sequence == ctx.sealed_sequence) {
+                    ctx.sealed_compact = ctx.compact;
+                    ctx.sealed_end = record.end_offset;
+                }
                 ctx.last_record_offset = record.offset;
                 if (record.commit_sequence <= ctx.have_through or ctx.first_missing != null) return;
                 if (record.payload.len > staging_limit - ctx.staged.items.len) {
@@ -11934,6 +11951,11 @@ pub const NativeFile = struct {
                 true;
             if (appended) |tail| {
                 if (!sealed_ok) return error.NativeRedoLogCorrupt;
+                if (seal.frontier.sequence > covered and floor < seal.frontier.sequence and
+                    (scan_ctx.sealed_end == null or start_offset + scan_ctx.sealed_end.? != seal.frontier.end_offset))
+                    return error.NativeRedoLogCorrupt;
+                if (scan.valid_count != 0 and scan.last_sequence.? > @max(seal.frontier.sequence, covered) and
+                    scan.generation != tail.salt) return error.NativeRedoLogCorrupt;
                 if (scan.valid_count != 0 and seal.frontier.sequence > covered and scan.generation != seal.frontier.generation) return error.NativeRedoLogCorrupt;
                 if (scan.last_sequence != tail.sequence or scan.valid_bytes != tail.end_offset) {
                     const kept = @max(scan.last_sequence orelse 0, floor, covered);
@@ -14539,7 +14561,7 @@ pub const NativeFile = struct {
     /// unreusable until then: page reuse is already gated on the durable
     /// epoch (`reuseFrontier`/`durable_header`), not on this commit alone.
     pub fn reclaimPagesForMaintenanceWithCancel(self: *NativeFile, budget: usize, cancel: ?*const maintenance.CancelToken, durable: bool) !usize {
-        return self.reclaimPagesImpl(budget, cancel, false, durable);
+        return self.reclaimPagesImpl(budget, cancel, false, self.physicalMaintenanceDurable(durable));
     }
 
     fn reclaimPagesImpl(self: *NativeFile, budget: usize, cancel: ?*const maintenance.CancelToken, require_reuse_proof: bool, durable: bool) !usize {
@@ -25190,10 +25212,7 @@ fn publishSealedLogState(region: *shared_lock_region.Region, tail: shared_lock_r
 /// its own or ones it adopted, with their writers still waiting. Seal what
 /// verifies past the frontier and cut the rest, under the seal lock.
 fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, caller_policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
-    if (!header.protected_redo) return;
-    if (region.readAppendedTail() == null) return;
-    try region.lockFrontierBarrier();
-    defer region.unlockFrontierBarrier();
+    // The caller verified the previous frontier under this same seal lock.
     const state = region.sealState();
     if (state.poisoned()) return error.OutcomeUnknown;
     const tail = region.readAppendedTail() orelse return;
@@ -25204,6 +25223,12 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     const start = if (previous.frontier.sequence > checkpoint.redo_folded_through) previous.frontier.end_offset else 0;
     if (tail.end_offset < start or tail.end_offset > header.redo_log_capacity) return error.NativeRedoLogCorrupt;
     const outcome = try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset() + start, tail.end_offset - start, sealed_through, tail.sequence, checkpoint.commit_sequence, null, null);
+    if (outcome.valid_count != 0 and (outcome.generation != tail.salt or
+        (previous.frontier.sequence > checkpoint.redo_folded_through and outcome.generation != previous.frontier.generation)))
+    {
+        region.poisonSeal(state.sealed_sequence);
+        return error.NativeRedoLogCorrupt;
+    }
     const valid_end = start + outcome.valid_bytes;
     const valid_sequence = outcome.last_sequence orelse sealed_through;
     if (valid_sequence != tail.sequence or valid_end != tail.end_offset) {
@@ -25245,7 +25270,20 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
 }
 
 fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
-    try sealOrCutDeadWriterTail(allocator, io, file, header, checkpoint, region, policy);
+    const has_tail = header.protected_redo and region.readAppendedTail() != null;
+    if (has_tail) try region.lockFrontierBarrier();
+    defer if (has_tail) region.unlockFrontierBarrier();
+    // A tail waiter can otherwise advance the frontier while its verified
+    // prefix is being replayed, or observe a seal before prefix validation fails.
+    if (has_tail and region.sealState().poisoned()) return error.OutcomeUnknown;
+    recoverCrashedWriterRedoPrefix(allocator, io, file, header, checkpoint, region, policy) catch |err| {
+        if (has_tail and err == error.NativeRedoLogCorrupt) region.poisonSeal(region.sealState().sealed_sequence);
+        return err;
+    };
+    if (has_tail) try sealOrCutDeadWriterTail(allocator, io, file, header, checkpoint, region, policy);
+}
+
+fn recoverCrashedWriterRedoPrefix(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     const folded_through = checkpoint.redo_folded_through;
     const persisted = if (header.protected_redo)
         (try NativeFile.readDurableFrontier(allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt
@@ -25292,6 +25330,7 @@ fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.
         .durable_sequence = durable_sequence,
         .durable_offset = outcome.valid_bytes,
         .segment = if (checkpoint.redo_rotation) |rotation| rotation.active else 0,
+        .reset_generation = promised.reset_generation,
     });
 }
 
@@ -43100,6 +43139,44 @@ test "lite commit sealing: an ordinary sealer honors the strongest pending write
     file.settleSealed();
 }
 
+test "lite commit sealing: a no-sync lease holder honors a pending durable writer" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "mixed-no-sync.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        setup.close();
+    }
+    var writer = try openPipelinedForTest(path);
+    defer writer.close();
+    var peer = try NativeFile.openWithIo(a, io, path, .{ .no_sync = true });
+    defer peer.close();
+    try peer.releaseWriterOwnership();
+    try std.testing.expectError(error.UnsupportedOperation, peer.enablePipelinedSeal());
+    const pending = try appendPipelinedForTest(&writer, path, "durable", "one");
+    var lease = try lockWriterPathWithIo(a, io, path);
+    defer lease.close();
+    try peer.beginTransaction();
+    try peer.putDocument("best-effort", "two");
+    const before = peer.test_sync_calls.load(.monotonic);
+    try peer.commitTransaction();
+    try std.testing.expect(peer.test_sync_calls.load(.monotonic) >= before + 2);
+    try writer.sealThrough(pending.sequence, pending.cut_generation);
+    const visible = try sealedFrontierForTest(&peer);
+    const region = (try peer.regionForInode()).?;
+    try std.testing.expect(region.hasSyncedFrontier(visible.sequence, visible.generation, visible.end_offset, false));
+    const synced = peer.test_sync_calls.load(.monotonic);
+    try peer.putDocument("alone", "three");
+    try std.testing.expectEqual(synced, peer.test_sync_calls.load(.monotonic));
+    const unproven = try sealedFrontierForTest(&peer);
+    try std.testing.expect(unproven.sequence > visible.sequence);
+    try std.testing.expect(!region.hasSyncedFrontier(unproven.sequence, unproven.generation, unproven.end_offset, false));
+}
+
 // §5.5: the next holder adopts a peer's published, unsealed tail without a
 // barrier; one seal then covers both processes' commits. The peer died
 // after releasing its lease, before sealing.
@@ -43329,6 +43406,41 @@ test "lite commit sealing: a torn published tail is cut and its waiter gets an u
 // §5.8: a failed seal barrier poisons the file for every handle. The
 // acknowledged prefix survives; nothing above it is acknowledged, and
 // nothing appends until a cold reopen.
+test "lite commit sealing: dead-writer recovery rejects damage before sealing a valid suffix" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "damaged-prefix.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        setup.close();
+    }
+    var writer = try openPipelinedForTest(path);
+    defer writer.close();
+    const acknowledged = try appendPipelinedForTest(&writer, path, "first", "sealed");
+    try writer.sealThrough(acknowledged.sequence, acknowledged.cut_generation);
+    writer.settleSealed();
+    const frontier = try sealedFrontierForTest(&writer);
+    const pending = try appendPipelinedForTest(&writer, path, "second", "pending");
+    var lease = try lockWriterPathWithIo(a, io, path);
+    defer lease.close();
+    var byte: [1]u8 = undefined;
+    const offset = writer.header.redoOffset() + frontier.end_offset - 1;
+    try std.testing.expectEqual(@as(usize, 1), try writer.file.readPositionalAll(io, &byte, offset));
+    byte[0] ^= 1;
+    try writer.file.writePositionalAll(io, &byte, offset);
+    const region = (try writer.regionForInode()).?;
+    // Recovery works from the physical checkpoint, just as a successor does.
+    const slots = loadCheckpointSlots(writer.file, io, writer.header.page_size, try writer.file.length(io));
+    const cp = if (slots[0].commit_sequence >= slots[1].commit_sequence) slots[0] else slots[1];
+    try std.testing.expectError(error.NativeRedoLogCorrupt, recoverCrashedWriterRedoState(a, io, writer.file, writer.header, cp, region, null));
+    try std.testing.expectEqual(frontier.sequence, (try sealedFrontierForTest(&writer)).sequence);
+    try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(pending.sequence, pending.cut_generation));
+}
+
 test "lite commit sealing: a failed seal barrier poisons every handle and keeps the acknowledged prefix" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -43442,6 +43554,40 @@ test "lite commit sealing: a fold seals an adopted tail before replacing the log
     var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
     defer reopened.close();
     try expectRedoDocument(&reopened, "folded", "one");
+}
+
+test "lite commit sealing: an idle physical fold publishes its slot before lease handoff" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "seal-idle-fold.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        setup.close();
+    }
+    var writer = try openPipelinedForTest(path);
+    defer writer.close();
+    const append = try appendPipelinedForTest(&writer, path, "before", "fold");
+    try writer.sealThrough(append.sequence, append.cut_generation);
+    {
+        var lease = try lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        // The barrier completed, but no local waiter has settled it yet.
+        try writer.checkpointRedoLogWithDurability(false);
+    }
+    const checkpoint = writer.activeCheckpoint();
+    try std.testing.expect(checkpoint.redo_folded_through > append.sequence);
+    try std.testing.expectEqual(checkpoint.commit_sequence, writer.durableSequence());
+    try std.testing.expect(writer.durable_header == null);
+    var next = try openPipelinedForTest(path);
+    defer next.close();
+    try std.testing.expectEqual(checkpoint, next.activeCheckpoint());
+    try expectRedoDocument(&next, "before", "fold");
+    const after = try appendPipelinedForTest(&next, path, "after", "handoff");
+    try next.sealThrough(after.sequence, after.cut_generation);
 }
 
 const SealBoundary = enum {

@@ -9370,7 +9370,8 @@ test "capi native replacement wait finishes a write at its replay sequence and s
             const self: *@This() = @ptrCast(@alignCast(ptr));
             self.physical_sequence = physical_sequence;
             if (continuation) |owed| self.continuation = owed.*;
-            self.replace() catch |err| {
+            // Simulate the independent replacement caller on its own open stack.
+            callOnOpenStack(null, @This().replace, .{self}) catch |err| {
                 self.failure = err;
             };
         }

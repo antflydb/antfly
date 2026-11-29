@@ -2416,7 +2416,8 @@ pub const PersistentIndex = struct {
     fn prepareKeptDeletions(self: *PersistentIndex, prepared: *PreparedPeerDelta, versions: []const u64) !void {
         const alloc = prepared.arena.allocator();
         const base = prepared.base;
-        const removed = prepared.removed;
+        var removed = std.AutoHashMapUnmanaged(u64, void).empty;
+        for (prepared.removed) |id| try removed.put(alloc, id, {});
         const locations = &self.version_locations;
         var by_segment = std.AutoArrayHashMapUnmanaged(u64, std.ArrayListUnmanaged(u32)).empty;
         var missing = std.AutoHashMapUnmanaged(u64, void).empty;
@@ -2426,7 +2427,7 @@ pub const PersistentIndex = struct {
             defer locations.mutex.unlock();
             locations.advanceLocked(self.alloc);
             for (versions) |version| {
-                if (try locations.lookupLocked(base, version, removed)) |location| {
+                if (try locations.lookupLocked(base, version, &removed)) |location| {
                     const slot = try by_segment.getOrPut(alloc, location.seg_id);
                     if (!slot.found_existing) slot.value_ptr.* = .empty;
                     try slot.value_ptr.append(alloc, location.local_id);
@@ -2435,7 +2436,7 @@ pub const PersistentIndex = struct {
                 try missing.put(alloc, version, {});
             }
             if (missing.count() != 0) for (base.segments) |*segment| {
-                if (locations.segments.contains(segment.id) or std.mem.indexOfScalar(u64, removed, segment.id) != null) continue;
+                if (locations.segments.contains(segment.id) or removed.contains(segment.id)) continue;
                 try unindexed.append(alloc, segment.id);
             };
         }
@@ -2446,16 +2447,17 @@ pub const PersistentIndex = struct {
             try prepared.columns.ensureUnusedCapacity(self.alloc, 1);
             const index = try VersionLocations.SegmentVersions.build(self.alloc, &base.segments[position], true);
             prepared.columns.appendAssumeCapacity(.{ .seg_id = seg_id, .index = index });
-            var missing_it = missing.keyIterator();
-            while (missing_it.next()) |version| {
-                const local = index.by_version.get(version.*) orelse continue;
+            // This column was just decoded. Joining its rows against the
+            // missing set visits each decoded row once across all segments.
+            for (index.column, 0..) |version, local| {
+                if (version == 0 or !missing.contains(version)) continue;
                 const slot = try by_segment.getOrPut(alloc, seg_id);
                 if (!slot.found_existing) slot.value_ptr.* = .empty;
-                try slot.value_ptr.append(alloc, local);
+                try slot.value_ptr.append(alloc, @intCast(local));
             }
         }
         for (base.segments) |*segment| {
-            if (std.mem.indexOfScalar(u64, removed, segment.id) != null) continue;
+            if (removed.contains(segment.id)) continue;
             const locals = by_segment.get(segment.id) orelse continue;
             try prepared.kept.ensureUnusedCapacity(self.alloc, 1);
             try prepared.deletion_counts.ensureUnusedCapacity(self.alloc, 1);
@@ -5063,6 +5065,7 @@ pub const PersistentIndex = struct {
         changes: std.ArrayListUnmanaged(VersionedChange) = .empty,
         extra_dead: std.ArrayListUnmanaged(u64) = .empty,
         newly_dead: std.ArrayListUnmanaged(u64) = .empty,
+        routing_queued: bool = false,
         result_arena: std.heap.ArenaAllocator,
         resolver: ?native_catalog_backend.Resolver = null,
 
@@ -5153,9 +5156,43 @@ pub const PersistentIndex = struct {
             self.index.installDeadVersions(self.newly_dead.items);
         }
 
+        /// The group completion never decodes old segments under the apply
+        /// guard. A miss that needs a column is prepared by the ticket waiter.
+        pub fn needsVersionColumns(self: *VersionResolution) !bool {
+            if (self.newly_dead.items.len == 0) return false;
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            const locations = &self.index.version_locations;
+            @import("antfly_platform").sync.lockYielding(&locations.mutex);
+            defer locations.mutex.unlock();
+            for (self.newly_dead.items) |version| {
+                if (try locations.lookupLocked(snap, version, &.empty) != null) continue;
+                for (snap.segments) |*segment| if (!locations.segments.contains(segment.id)) return true;
+                break;
+            }
+            return false;
+        }
+
+        pub fn prepareVersionColumns(self: *VersionResolution) !void {
+            const snap = self.index.writer.acquireSnapshot();
+            defer snap.release();
+            const locations = &self.index.version_locations;
+            var ids = std.ArrayListUnmanaged(u64).empty;
+            defer ids.deinit(self.index.alloc);
+            {
+                @import("antfly_platform").sync.lockYielding(&locations.mutex);
+                defer locations.mutex.unlock();
+                for (snap.segments) |*segment| {
+                    if (!locations.segments.contains(segment.id)) try ids.append(self.index.alloc, segment.id);
+                }
+            }
+            try self.index.installMissingVersionColumns(snap, ids.items);
+            self.index.settleVersionLocations();
+        }
+
         pub fn installChecked(self: *VersionResolution) !void {
             if (self.newly_dead.items.len == 0) return;
-            try self.index.installDeadVersionsOrError(self.newly_dead.items);
+            try self.index.installDeadVersionsOrError(self.newly_dead.items, &self.routing_queued);
         }
     };
 
@@ -5551,15 +5588,15 @@ pub const PersistentIndex = struct {
         /// `excluded`. A merge carries versions into its output, so a route
         /// may name a retired input; the output is then pending or routed.
         /// A miss probes each pending segment, which `settle` keeps few.
-        fn lookupLocked(self: *const VersionLocations, snap: *const index_mod.IndexSnapshot, version: u64, excluded: []const u64) !?Location {
+        fn lookupLocked(self: *const VersionLocations, snap: *const index_mod.IndexSnapshot, version: u64, excluded: *const std.AutoHashMapUnmanaged(u64, void)) !?Location {
             if (self.route.get(version)) |location| {
-                if ((try snap.segmentIndex(location.seg_id)) != null and std.mem.indexOfScalar(u64, excluded, location.seg_id) == null) return location;
+                if ((try snap.segmentIndex(location.seg_id)) != null and !excluded.contains(location.seg_id)) return location;
             }
             var node = self.pending.first;
             while (node) |n| : (node = n.next) {
                 const index = SegmentVersions.of(n);
                 const local = index.by_version.get(version) orelse continue;
-                if ((try snap.segmentIndex(index.seg_id)) != null and std.mem.indexOfScalar(u64, excluded, index.seg_id) == null) return .{ .seg_id = index.seg_id, .local_id = local };
+                if ((try snap.segmentIndex(index.seg_id)) != null and !excluded.contains(index.seg_id)) return .{ .seg_id = index.seg_id, .local_id = local };
             }
             return null;
         }
@@ -5777,12 +5814,14 @@ pub const PersistentIndex = struct {
     /// skipped: its segment derives the bit when loaded.
     pub fn installDeadVersions(self: *PersistentIndex, versions: []const u64) void {
         if (versions.len == 0) return;
-        self.installDeadVersionsOrError(versions) catch |err| {
+        var routing_queued = false;
+        defer if (routing_queued) self.settleVersionLocations();
+        self.installDeadVersionsOrError(versions, &routing_queued) catch |err| {
             std.log.err("full-text dead versions could not be applied in memory err={s}", .{@errorName(err)});
         };
     }
 
-    fn installDeadVersionsOrError(self: *PersistentIndex, versions: []const u64) !void {
+    fn installDeadVersionsOrError(self: *PersistentIndex, versions: []const u64, routing_queued: *bool) !void {
         const locations = &self.version_locations;
         const snap = self.writer.acquireSnapshot();
         defer snap.release();
@@ -5800,7 +5839,7 @@ pub const PersistentIndex = struct {
             for (versions) |version| {
                 // A dead version keeps its route: marking it again changes
                 // nothing.
-                const found = (try locations.lookupLocked(snap, version, &.{})) orelse {
+                const found = (try locations.lookupLocked(snap, version, &.empty)) orelse {
                     try missed.append(self.alloc, version);
                     continue;
                 };
@@ -5811,23 +5850,30 @@ pub const PersistentIndex = struct {
                 if (!locations.segments.contains(segment.id)) try unindexed.append(self.alloc, segment.id);
             }
         }
-        // Runs once the lock below is released.
-        defer locations.settle(self.alloc);
-        var built = try self.buildVersionLocations(snap, unindexed.items);
-        defer {
-            for (built.items) |index| if (index) |owned| owned.destroy(self.alloc);
-            built.deinit(self.alloc);
+        if (unindexed.items.len != 0) {
+            routing_queued.* = true;
+            try self.installMissingVersionColumns(snap, unindexed.items);
         }
         @import("antfly_platform").sync.lockYielding(&locations.mutex);
         defer locations.mutex.unlock();
-        try self.attachVersionLocationsLocked(built.items);
         for (missed.items) |version| {
-            const found = (try locations.lookupLocked(snap, version, &.{})) orelse {
+            const found = (try locations.lookupLocked(snap, version, &.empty)) orelse {
                 if (pending) try locations.parked.put(self.alloc, version, {});
                 continue;
             };
             try self.writer.applyCommittedDeletes(found.seg_id, &.{found.local_id});
         }
+    }
+
+    fn installMissingVersionColumns(self: *PersistentIndex, snap: *const index_mod.IndexSnapshot, ids: []const u64) !void {
+        var built = try self.buildVersionLocations(snap, ids);
+        defer {
+            for (built.items) |index| if (index) |owned| owned.destroy(self.alloc);
+            built.deinit(self.alloc);
+        }
+        @import("antfly_platform").sync.lockYielding(&self.version_locations.mutex);
+        defer self.version_locations.mutex.unlock();
+        try self.attachVersionLocationsLocked(snap, built.items);
     }
 
     /// Decodes each of `seg_ids` in `snap`, with the lookup a pending
@@ -5849,7 +5895,7 @@ pub const PersistentIndex = struct {
     /// Detaches every segment the current snapshot no longer serves and
     /// attaches each of `built` not attached since it was decoded, taking
     /// it out of the list. O(segments): versions move in bounded steps.
-    fn attachVersionLocationsLocked(self: *PersistentIndex, built: []?*VersionLocations.SegmentVersions) !void {
+    fn attachVersionLocationsLocked(self: *PersistentIndex, source: *const index_mod.IndexSnapshot, built: []?*VersionLocations.SegmentVersions) !void {
         const locations = &self.version_locations;
         const current = self.writer.acquireSnapshot();
         defer current.release();
@@ -5860,7 +5906,10 @@ pub const PersistentIndex = struct {
         for (retired.items) |seg_id| locations.detachLocked(self.alloc, seg_id);
         for (built) |*slot| {
             const index = slot.* orelse continue;
-            if (locations.segments.contains(index.seg_id) or (try current.segmentIndex(index.seg_id)) == null) continue;
+            if (locations.segments.contains(index.seg_id)) continue;
+            const live = (try current.segmentIndex(index.seg_id)) orelse continue;
+            const captured = (try source.segmentIndex(index.seg_id)) orelse continue;
+            if (current.segments[live].physicalShared() != source.segments[captured].physicalShared()) continue;
             try locations.attachLocked(self.alloc, index);
             slot.* = null;
         }
@@ -7942,6 +7991,17 @@ test "persistent index publishes an inline write as a level-0 record and reloads
     try std.testing.expectEqual(@as(u32, 1), snap.liveDocCount());
     // A level-0 id never advances the segment counter.
     try std.testing.expect(!isL0SegmentId(reopened.writer.next_segment_id));
+    // Reopening leaves version routing cold. Prepare the first overwrite
+    // outside publication, then install its death using the prepared route.
+    var death = PersistentIndex.VersionResolution.init(&reopened);
+    defer death.deinit();
+    try death.newly_dead.append(death.result_arena.allocator(), (try test_sink.docVersion("doc:a")).?);
+    try std.testing.expect(try death.needsVersionColumns());
+    try death.prepareVersionColumns();
+    try std.testing.expect(!try death.needsVersionColumns());
+    try death.installChecked();
+    try std.testing.expect(!death.routing_queued);
+    try std.testing.expectEqual(@as(u32, 0), snap.liveDocCount());
 }
 
 test "persistent index masks a late level-0 install and clears it on rebuild" {
