@@ -18075,9 +18075,13 @@ fn hasBoundLearnedTempWorkspace(self: *CudaCompute) bool {
     defer self.temp_buffer_mutex.unlock();
     const lengths = self.temp_arena_planner.candidate_lengths.items;
     if (lengths.len == 0 or lengths.len > self.temp_pinned_slots.items.len) return false;
-    for (lengths, self.temp_pinned_slots.items[0..lengths.len]) |len, slot| {
+    for (lengths, self.temp_pinned_slots.items[0..lengths.len], 0..) |len, slot, index| {
         if (slot.requested_len != len or slot.buffer.ptr == 0 or slot.buffer.borrowed or
             slot.buffer.len != len or pinnedWorkspaceBytes(slot.buffer) != len) return false;
+        // Release dispatch uses the reverse index. A slot without this
+        // agreement could fall through to ordinary retirement during capture.
+        const registered = self.temp_pinned_slot_by_address.get(slot.buffer.ptr) orelse return false;
+        if (registered != index) return false;
     }
     return true;
 }
@@ -20187,9 +20191,16 @@ test "CUDA request reset clears pinned temp slot ABI mappings" {
     try std.testing.expectEqual(@as(usize, 2), self.temp_arena_planner.capture_binding_denials);
     self.temp_arena_planner.resetForRequest();
     self.temp_pinned_slots.items[1] = .{ .buffer = .{ .ptr = 0x3000, .len = 256, .allocation_bytes = 256 }, .requested_len = 256 };
+    defer self.temp_pinned_slot_by_address.deinit(self.allocator);
+    try std.testing.expect(!hasBoundLearnedTempWorkspace(&self));
+    try self.temp_pinned_slot_by_address.put(self.allocator, 0x1000, 0);
+    try self.temp_pinned_slot_by_address.put(self.allocator, 0x3000, 0);
+    try std.testing.expect(!hasBoundLearnedTempWorkspace(&self));
+    try self.temp_pinned_slot_by_address.put(self.allocator, 0x3000, 1);
     try std.testing.expect(hasBoundLearnedTempWorkspace(&self));
     self.temp_pinned_slots.items[1].buffer.allocation_bytes = 512;
     try std.testing.expect(!hasBoundLearnedTempWorkspace(&self));
+    try std.testing.expect(self.temp_pinned_slot_by_address.remove(0x3000));
     self.temp_pinned_slots.items[1] = .{};
     // A logical view can describe fewer bytes than its backing. The installed
     // plan must charge, and bind, the physical bytes of each ordinal.
