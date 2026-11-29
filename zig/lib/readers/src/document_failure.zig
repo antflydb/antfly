@@ -68,16 +68,17 @@ pub fn recognized(a: A, body: []const u8) ?Failure {
     inline for (terminal ++ transient) |err| if (std.mem.eql(u8, parsed.value.@"error", @errorName(err))) return fromError(err);
     return null;
 }
-/// A cold-start refusal precedes model execution and must retain its capacity
+/// An admission refusal precedes model execution and must retain its capacity
 /// identity. Neither an arbitrary retryable flag nor an authentication failure
 /// can claim this exemption from a document's execution-attempt budget.
 pub fn capacityRefusal(a: A, status: u16, body: []const u8) bool {
     if (status != 503 or body.len > 4096) return false;
-    var parsed = std.json.parseFromSlice(struct { @"error": []const u8 = "", retryable: bool = false }, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return false;
+    var parsed = std.json.parseFromSlice(struct { @"error": []const u8 = "", retryable: bool = false, reason: ?[]const u8 = null }, a, body, .{ .ignore_unknown_fields = true, .duplicate_field_behavior = .@"error" }) catch return false;
     defer parsed.deinit();
     return parsed.value.retryable and
         (std.mem.eql(u8, parsed.value.@"error", "INFERENCE_STARTING") or
-            std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_BUSY"));
+            std.mem.eql(u8, parsed.value.@"error", "MODEL_RESOURCE_BUSY") or
+            (std.mem.eql(u8, parsed.value.@"error", "SERVICE_UNAVAILABLE") and std.mem.eql(u8, parsed.value.reason orelse "", "inference_admission")));
 }
 
 pub fn fromResponse(a: A, status: u16, body: []const u8) Failure {
@@ -126,4 +127,17 @@ test "cold start and resource refusal require bounded explicit protocol evidence
         "{\"error\":\"INFERENCE_STARTING\",\"retryable\":\"true\"}",
     }) |body| try std.testing.expect(!capacityRefusal(a, 503, body));
     try std.testing.expect(!capacityRefusal(a, 503, &@as([4097]u8, @splat(' '))));
+}
+
+test "only the native weighted admission envelope exempts service unavailable from document retries" {
+    const a = std.testing.allocator;
+    const denied =
+        \\{"error":"SERVICE_UNAVAILABLE","message":"server at capacity, try again later","reason":"inference_admission","retryable":true,"retry_after_ms":1000}
+    ;
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, fromResponse(a, 503, denied).cause.?);
+    for ([_][]const u8{
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true}",
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"other\",\"retryable\":true}",
+        "{\"error\":\"SERVICE_UNAVAILABLE\",\"reason\":\"inference_admission\",\"retryable\":false}",
+    }) |body| try std.testing.expect(!capacityRefusal(a, 503, body));
 }
