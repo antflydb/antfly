@@ -51650,7 +51650,9 @@ test "LightOnOCR3 shared decoder envelope retains independent page state and out
     var invalid = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 129 };
     try std.testing.expectError(error.ResourceLimitExceeded, invalid.add(cfg, 432, 256, decoder, vision));
     var overflow = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 32 };
+    const before = overflow;
     try std.testing.expectError(error.ResourceLimitExceeded, overflow.add(cfg, 432, 256, .{ .backend_scratch_bytes = std.math.maxInt(usize) }, vision));
+    try std.testing.expectEqualDeep(before, overflow);
 }
 
 test "LightOnOCR3 batched prefill reserves its complete shared peak and independent page state" {

@@ -41,6 +41,14 @@ pub fn CohortMemory(comptime Hooks: type) type {
             return bytes;
         }
         pub fn add(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts) !void {
+            var next = self.*;
+            next.addPage(cfg, prompt_tokens, output_tokens, decoder, vision) catch |err| return switch (err) {
+                error.Overflow => error.ResourceLimitExceeded,
+                else => err,
+            };
+            self.* = next;
+        }
+        fn addPage(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts) !void {
             const prefill_capacity = if (self.backend == .cuda and Hooks.cudaLightOnBatchProfileEnabled() and
                 platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES"))
                 decoder_routes.max_positioned_prefill_items
