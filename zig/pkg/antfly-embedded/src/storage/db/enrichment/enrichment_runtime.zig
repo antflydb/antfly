@@ -13347,7 +13347,11 @@ const SharedPdfWindowScheduler = struct {
         if (std.mem.indexOfScalar(u64, self.delayed_requests, logicalRequestFingerprint(request)) != null) return;
         try enrichment_types.validateGeneratedEmbeddingInput(request);
         if (requestHasChunkSource(request)) return;
-        if (request.kind == .asset) return self.prepareTextConsumer(consumer, request, raw);
+        if (request.kind == .asset) {
+            // The ordered OCR owner validates and consumes a lookahead refusal.
+            if (self.runtime.document_prefetch) |prefetch| if (prefetch.refusedJob(requestFailureFingerprint(request)) != null) return;
+            return self.prepareTextConsumer(consumer, request, raw);
+        }
         // Page-vector publication has a separate precommit sink. Never send
         // speculative vectors through replay's durable write/checkpoint path.
         if (self.precommit != null) return;
@@ -16479,6 +16483,8 @@ const DocumentPreparationPipeline = struct {
         raster: bool = false,
         capabilities: ?inference_work.InferenceCapabilities = null,
         computed: bool = false,
+        // Retain a refusal independently of reclaimable page buffers.
+        admission_refusal: ?struct { source_sha: [32]u8, retry_at_ms: ?u64 } = null,
         failure: ?anyerror = null,
         original_first: ?document_extraction_mod.Unit = null,
         consumed: bool = false,
@@ -16616,6 +16622,13 @@ const DocumentPreparationPipeline = struct {
             // A short diagnostic fingerprint is not a cache correctness proof.
             return cached.ptr == bytes.ptr and cached.len == bytes.len;
         }
+        fn refuseAdmission(self: *@This(), delay_ms: ?u64) anyerror {
+            self.admission_refusal = .{
+                .source_sha = self.source.?.entry().content_sha256,
+                .retry_at_ms = if (delay_ms) |delay| self.context.active_provider_guard.clock.nowRealtimeMs() +| delay else null,
+            };
+            return error.InferenceCapacityUnavailable;
+        }
         fn computeFirstPage(self: *@This(), producer: asset_producer_mod.Producer) !void {
             const capabilities = self.capabilities orelse return;
             // Discovery is an expectation, never proof of actual execution.
@@ -16653,18 +16666,27 @@ const DocumentPreparationPipeline = struct {
             const a = w.allocator();
             {
                 var execution_context = producer.invocation_context;
+                var retry_after_ms: ?u64 = null;
+                execution_context.retry_after_ms = &retry_after_ms;
                 execution_context.expected_model_revision = expected_revision;
                 const executor = producer.withInvocationContext(execution_context);
-                var produced = if (self.raster) try executor.produceBorrowedRasterBatchReported(a, &.{request}, &rasters) else try executor.produceBatchReported(a, &.{request});
+                var produced = (if (self.raster) executor.produceBorrowedRasterBatchReported(a, &.{request}, &rasters) else executor.produceBatchReported(a, &.{request})) catch |err| {
+                    try checkCancellation(self);
+                    if (err == error.InferenceCapacityUnavailable) return self.refuseAdmission(retry_after_ms);
+                    return err;
+                };
                 defer produced.deinit(a);
                 try checkCancellation(self);
                 try produced.validateForRequests(&.{request});
+                if (produced.items[0].result == .item_error) {
+                    const failure = produced.items[0].result.item_error;
+                    if (failure.cause == error.InferenceCapacityUnavailable and failure.retryable)
+                        return self.refuseAdmission(failure.retry_after_ms orelse retry_after_ms);
+                    return;
+                }
                 const executed_revision = produced.executed_model_revision orelse return;
                 if (!std.mem.eql(u8, &expected_revision, &executed_revision)) return;
-                const value = switch (produced.items[0].result) {
-                    .value => |v| v,
-                    .item_error => return,
-                };
+                const value = produced.items[0].result.value;
                 // The selection helper consumes this payload on every outcome.
                 produced.items[0].result = .{ .value = &.{} };
                 try applyRuntimeGeneratedUnitText(self.allocator(), a, unit, value, "ocr_text", "completed", .ocr, runtimeGeneratedTextOutputMode(.ocr, producer_type), self.config.ocr_quality, document_extraction_mod.effectiveOcrPrompt(self.config));
@@ -16781,6 +16803,29 @@ const DocumentPreparationPipeline = struct {
         b.retry_fingerprint = 0;
         return std.meta.eql(a, b);
     }
+    fn refusedJob(self: *@This(), fingerprint: u64) ?*Job {
+        for (self.jobs) |maybe| if (maybe) |job| {
+            // Only the coordinator reads the refusal, after joining the worker.
+            if (job.future == null and job.admission_refusal != null and job.requested_policy.retry_fingerprint == fingerprint) return job;
+        };
+        return null;
+    }
+    fn checkPrefetchAdmission(self: *@This(), producer: asset_producer_mod.Producer, config: document_extraction_mod.Config, policy: GeneratedTextBatchPolicy, source_bytes: []const u8) !void {
+        if (self.refusedJob(policy.retry_fingerprint)) |job| {
+            const refusal = job.admission_refusal.?;
+            const now = self.runtime.clock.nowRealtimeMs();
+            if ((refusal.retry_at_ms == null or refusal.retry_at_ms.? > now) and
+                Job.samePolicy(job.config, config) and sameExecutionEnvelope(job.requested_policy, policy) and
+                std.mem.eql(u8, document_extraction_mod.effectiveOcrConfigJson(job.config), document_extraction_mod.effectiveOcrConfigJson(config)) and
+                std.mem.eql(u8, &refusal.source_sha, &sourceRecordDigest(source_bytes)))
+            {
+                try checkAssetInvocationOwner(self.runtime, self.runtime.active_provider_guard, producer.invocation_context);
+                noteExtractionRetry(self.runtime, policy.retry_fingerprint, .ocr, error.InferenceCapacityUnavailable, if (refusal.retry_at_ms) |at| at - now else null);
+                return error.InferenceCapacityUnavailable;
+            }
+        }
+    }
+
     fn restoreComputed(self: *@This(), alloc: Allocator, producer: asset_producer_mod.Producer, config: document_extraction_mod.Config, policy: GeneratedTextBatchPolicy, fingerprint: []const u8, source_bytes: []const u8, units: []document_extraction_mod.Unit) !bool {
         if (units.len == 0) return false;
         for (self.jobs) |maybe| if (maybe) |job| {
@@ -16887,6 +16932,7 @@ const DocumentPreparationPipeline = struct {
             var cfg = asset_producer_mod.parseProducerConfig(self.runtime.alloc, request.producer_json) catch continue;
             defer cfg.deinit(self.runtime.alloc);
             if (cfg.type != .document_extraction) continue;
+            if (self.runtime.retry_scheduler) |scheduler| if (try scheduler.rootDelayed(self.runtime, next, requests, request)) continue;
             const key = try internal_keys.artifactNamedPrefixAlloc(self.runtime.alloc, next.doc_key, "asset", requestArtifactName(request));
             defer self.runtime.alloc.free(key);
             const manifest = try storeGetOptionalAllocWithRetry(self.runtime, key);
@@ -16933,7 +16979,11 @@ const DocumentPreparationPipeline = struct {
                 backing.destroy(job);
             };
             const description = arena.allocator();
-            job.* = .{ .context = .{ .config = self.runtime.config, .index_manager = self.runtime.index_manager, .backend_runtime = self.runtime.backend_runtime, .active_provider_guard = self.guard, .timeout_ms = self.runtime.syncWaitTimeoutMs(), .provider_admission = self.runtime }, .cache = cache, .doc_key = try description.dupe(u8, next.doc_key), .source_url = try description.dupe(u8, url), .config_json = try description.dupe(u8, cfg.config_json), .config = try document_extraction_mod.parseConfig(description, cfg.config_json), .description = undefined, .policy = requestGeneratedTextBatchPolicy(self.runtime.alloc, request), .requested_policy = requestGeneratedTextBatchPolicy(self.runtime.alloc, request), .producer = producer };
+            var scheduled = request;
+            scheduled.sequence = next.sequence;
+            scheduled.reprocess_generation = (try extractionReceiptSequence(self.runtime, next.doc_key, requestArtifactName(request), request.producer_json)) orelse 0;
+            const policy = requestGeneratedTextBatchPolicy(self.runtime.alloc, scheduled);
+            job.* = .{ .context = .{ .config = self.runtime.config, .index_manager = self.runtime.index_manager, .backend_runtime = self.runtime.backend_runtime, .active_provider_guard = self.guard, .timeout_ms = self.runtime.syncWaitTimeoutMs(), .provider_admission = self.runtime }, .cache = cache, .doc_key = try description.dupe(u8, next.doc_key), .source_url = try description.dupe(u8, url), .config_json = try description.dupe(u8, cfg.config_json), .config = try document_extraction_mod.parseConfig(description, cfg.config_json), .description = undefined, .policy = policy, .requested_policy = policy, .producer = producer };
             try document_extraction_mod.applySourceMetadataFromJson(description, &job.config, raw);
             job.description = arena;
             transferred = true;
@@ -20978,11 +21028,13 @@ fn flushIndexDocumentBatch(runtime: *EnrichmentRuntime, producer: asset_producer
         runtime: *EnrichmentRuntime,
         producer: asset_producer_mod.Producer,
         item: *AssetProducerBatchItem,
+        retry_after_ms: ?u64 = null,
         fn run(self: *@This()) anyerror![]u8 {
             var context = try IndexDocumentCheckpoint.init(self.runtime, self.item);
             var owner = context.owner();
             defer owner.drain();
             var invocation = self.producer.invocation_context;
+            invocation.retry_after_ms = &self.retry_after_ms;
             invocation.document_checkpoints = owner.factory();
             return assetProducerProduceGuarded(self.runtime, self.producer.withInvocationContext(invocation), self.runtime.alloc, self.item.asRequest());
         }
@@ -21007,10 +21059,11 @@ fn flushIndexDocumentBatch(runtime: *EnrichmentRuntime, producer: asset_producer
             const bytes = result catch continue;
             runtime.alloc.free(bytes);
         };
-        for (results[0..count], items[offset..][0..count]) |result, *item| {
+        for (results[0..count], items[offset..][0..count], tasks[0..count]) |result, *item, task| {
             try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
             scope.enterAsset(item);
             const bytes = result catch |err| {
+                if (err == error.InferenceCapacityUnavailable) setRetryAfterHintFor(runtime, scope.fingerprint, task.retry_after_ms);
                 if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
                 if (try scope.shouldYield(runtime, err)) {
                     outcome.deferRetry(scope, err);
@@ -27050,6 +27103,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             if (unit.extraction_status != null and std.mem.eql(u8, unit.extraction_status.?, "pending_ocr")) break true;
         } else false;
         if (!has_pending) return;
+        if (runtime.document_prefetch) |prefetch| try prefetch.checkPrefetchAdmission(producer, config, batch_policy, source_bytes);
     }
     var invocation_cancellation: AssetInvocationCancellation = undefined;
     const invocation_producer = scopedAssetProducer(runtime, producer, &invocation_cancellation);
@@ -56728,10 +56782,15 @@ test "document preparation computed reuse requires exact source policy and live 
     var source = try cache.adoptOwned("https://example.test/input.pdf", null, .{ .data = try a.dupe(u8, "source bytes"), .content_type = try a.dupe(u8, "application/pdf") });
     defer source.deinit();
     var runtime: EnrichmentRuntime = undefined;
+    runtime.shutdown_requested = .init(false);
     runtime.config = .{};
     runtime.active_provider_guard = .{};
     var job: DocumentPreparationPipeline.Job = undefined;
+    job.context = .{ .config = .{}, .index_manager = undefined, .backend_runtime = null, .active_provider_guard = .{}, .timeout_ms = 1000 };
+    job.producer = producer;
+    job.cancel = .init(false);
     job.future = null;
+    job.admission_refusal = null;
     job.window_mutex = .unlocked;
     job.source = source;
     job.computed = true;
@@ -56765,6 +56824,23 @@ test "document preparation computed reuse requires exact source policy and live 
     fake.revision = @splat(1);
     job.computed = false;
     try std.testing.expect(!try pipeline.restoreComputed(a, producer, job.config, job.requested_policy, "fingerprint", bytes, &units));
+    runtime.io_impl = null;
+    var clock: platform_clock.ManualClock = .{};
+    runtime.clock = clock.clock();
+    runtime.retry_scheduler = null;
+    runtime.retry_after_hint_ms = 0;
+    job.admission_refusal = .{ .source_sha = source.entry().content_sha256, .retry_at_ms = runtime.clock.nowRealtimeMs() + 120_000 };
+    var sibling = job.requested_policy;
+    sibling.retry_fingerprint = 40;
+    try pipeline.checkPrefetchAdmission(producer, job.config, sibling, bytes);
+    try pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, "changed bytes");
+    try std.testing.expectEqual(@as(u64, 0), runtime.retry_after_hint_ms);
+    clock.advanceMs(3000);
+    try std.testing.expectError(error.InferenceCapacityUnavailable, pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes));
+    try std.testing.expectEqual(@as(u64, 117_000), runtime.retry_after_hint_ms);
+    clock.advanceMs(117_000);
+    try pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes);
+    job.admission_refusal = null;
     job.computed = true;
     var foreground_policy = job.requested_policy;
     foreground_policy.render_items = 4;
@@ -56790,6 +56866,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
     const a = std.testing.allocator;
     const Fake = struct {
         calls: usize = 0,
+        refuse: bool = false,
         executed_revision: ?[32]u8 = @splat(1),
         fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
             return error.UnexpectedSerialCall;
@@ -56799,6 +56876,11 @@ test "document preparation enforces execution bytes pixels provider guards and O
         }
         fn rasterContext(ptr: *anyopaque, alloc: Allocator, requests: []const asset_producer_mod.Request, rasters: []const antfly_image.BorrowedRasterAttachment, context: asset_producer_mod.InvocationContext) !asset_producer_mod.ProducedBatch {
             try std.testing.expectEqual(@as(?[32]u8, @splat(1)), context.expected_model_revision);
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.refuse) {
+                context.retry_after_ms.?.* = 90_000;
+                return error.InferenceCapacityUnavailable;
+            }
             return raster(ptr, alloc, requests, rasters);
         }
         fn caps(_: *anyopaque, _: Allocator, _: []const asset_producer_mod.Request) !?inference_work.InferenceCapabilities {
@@ -56867,6 +56949,19 @@ test "document preparation enforces execution bytes pixels provider guards and O
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
     job.original_first.?.deinit(owned);
     job.original_first = null;
+    var cache = PreparedDocumentSourceCache.initWithConfig(a, .{}, null);
+    defer cache.deinit();
+    var source = try cache.adoptOwned("https://example.test/scan.pdf", null, .{ .data = try a.dupe(u8, "scan"), .content_type = try a.dupe(u8, "application/pdf") });
+    defer source.deinit();
+    job.source = source;
+    fake.refuse = true;
+    const started_ms = job.context.active_provider_guard.clock.nowRealtimeMs();
+    try std.testing.expectError(error.InferenceCapacityUnavailable, job.computeFirstPage(producer));
+    try std.testing.expectEqual(source.entry().content_sha256, job.admission_refusal.?.source_sha);
+    try std.testing.expect(job.admission_refusal.?.retry_at_ms.? >= started_ms + 90_000);
+    job.original_first.?.deinit(owned);
+    job.original_first = null;
+    fake.refuse = false;
     // The provider claims pinning support, but missing or different actual
     // execution identity must never make speculative output reusable. This
     // also covers discovery A -> execution B -> discovery A rollback.
@@ -57037,7 +57132,7 @@ test "document preparation copy admission failure discards optional state withou
     var cache = PreparedDocumentSourceCache.initWithConfig(a, .{}, null);
     defer cache.deinit();
     var job: DocumentPreparationPipeline.Job = .{
-        .context = undefined,
+        .context = .{ .config = .{}, .index_manager = undefined, .backend_runtime = null, .active_provider_guard = .{}, .timeout_ms = 1000 },
         .cache = &cache,
         .doc_key = undefined,
         .source_url = undefined,
