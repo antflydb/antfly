@@ -35049,8 +35049,17 @@ static int termite_metal_decode_runtime_reserve_graph_plan_slots(
     return 0;
 }
 
+typedef struct {
+    size_t slots[4];
+    size_t bytes[4];
+} termite_metal_sample_tail_scratch;
+
+static int termite_metal_plan_sample_tail_scratch(
+    size_t out_dim, size_t top_k, termite_metal_sample_tail_scratch *plan);
+
 static int termite_metal_reserve_decoder_scratch(
-    termite_metal_decode_runtime *runtime, antfly_metal_prefill_scratch_sizes sizes
+    termite_metal_decode_runtime *runtime, antfly_metal_prefill_scratch_sizes sizes,
+    const termite_metal_sample_tail_scratch *sample
 ) {
     _Static_assert(TERMITE_METAL_GRAPH_PLAN_PROJECTION_SLOT_BASE == 0 &&
         TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE == ANTFLY_PREFILL_DIRECT_HIDDEN_BASE &&
@@ -35059,8 +35068,24 @@ static int termite_metal_reserve_decoder_scratch(
         TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE == ANTFLY_PREFILL_HOT_HIDDEN_BASE &&
         TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE == ANTFLY_PREFILL_HOT_INTERMEDIATE_BASE,
         "prefill scratch slot ABI changed");
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, sizes.slots, sizes.bytes, ANTFLY_PREFILL_SCRATCH_COUNT) != 0) return -3;
-    return 0;
+    if (sample == NULL) {
+        return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, sizes.slots, sizes.bytes, ANTFLY_PREFILL_SCRATCH_COUNT) == 0 ? 0 : -3;
+    }
+    size_t slots[ANTFLY_PREFILL_SCRATCH_COUNT + 3];
+    size_t bytes[ANTFLY_PREFILL_SCRATCH_COUNT + 3];
+    memcpy(slots, sizes.slots, sizeof(sizes.slots));
+    memcpy(bytes, sizes.bytes, sizeof(sizes.bytes));
+    // The decoder plan already includes the sampling plan's logits slot.
+    memcpy(slots + ANTFLY_PREFILL_SCRATCH_COUNT, sample->slots + 1, 3 * sizeof(size_t));
+    memcpy(bytes + ANTFLY_PREFILL_SCRATCH_COUNT, sample->bytes + 1, 3 * sizeof(size_t));
+    const size_t count = sizeof(slots) / sizeof(slots[0]);
+    if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
+        for (size_t i = 0; i < count; ++i) {
+            if (bytes[i] != 0 && !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -3;
+        }
+        return 0;
+    }
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, count) == 0 ? 0 : -3;
 }
 
 int termite_metal_decode_runtime_reserve_prefill_layer_scratch(
@@ -35077,18 +35102,21 @@ int termite_metal_decode_runtime_reserve_prefill_layer_scratch(
     antfly_metal_prefill_scratch_sizes sizes;
     if (antfly_workspace_geometry_prefill_scratch(rows, num_heads, num_kv_heads,
         head_dim, hidden_size, intermediate_size, tail_vocab_size, &sizes) != 0) return -2;
-    return termite_metal_reserve_decoder_scratch(runtime, sizes);
+    return termite_metal_reserve_decoder_scratch(runtime, sizes, NULL);
 }
 
 int antfly_metal_reserve_decode_scratch(
     termite_metal_decode_runtime *runtime, size_t q_width, size_t kv_width,
-    size_t hidden_size, size_t intermediate_size, size_t tail_vocab_size
+    size_t hidden_size, size_t intermediate_size, size_t tail_vocab_size, bool sample_nucleus
 ) {
     if (runtime == NULL) return -1;
     antfly_metal_prefill_scratch_sizes sizes;
     if (antfly_workspace_geometry_prefill_scratch_widths(1, q_width, kv_width,
         hidden_size, intermediate_size, tail_vocab_size, &sizes) != 0) return -2;
-    return termite_metal_reserve_decoder_scratch(runtime, sizes);
+    if (!sample_nucleus) return termite_metal_reserve_decoder_scratch(runtime, sizes, NULL);
+    termite_metal_sample_tail_scratch sample;
+    if (termite_metal_plan_sample_tail_scratch(tail_vocab_size, 0, &sample) != 0) return -2;
+    return termite_metal_reserve_decoder_scratch(runtime, sizes, &sample);
 }
 
 // Borrow only the already-reserved direct-Q bank. Dense causal attention
@@ -40104,37 +40132,42 @@ static int termite_metal_decode_runtime_sample_tail_scratch_sizes(
     return 0;
 }
 
+static int termite_metal_plan_sample_tail_scratch(
+    size_t out_dim, size_t top_k, termite_metal_sample_tail_scratch *plan
+) {
+    size_t logits_bytes = 0;
+    size_t topk_bytes = 0;
+    size_t probs_bytes = 0;
+    if (termite_metal_decode_runtime_sample_tail_scratch_sizes(out_dim, top_k, &logits_bytes, &topk_bytes, &probs_bytes) != 0) return -2;
+    *plan = (termite_metal_sample_tail_scratch){
+        .slots = {
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT,
+            TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT,
+        },
+        .bytes = { logits_bytes, probs_bytes, topk_bytes, topk_bytes },
+    };
+    return 0;
+}
+
 int termite_metal_decode_runtime_reserve_sample_tail_scratch(
     termite_metal_decode_runtime *runtime,
     size_t out_dim,
     size_t top_k
 ) {
     if (runtime == NULL) return -1;
-    size_t logits_bytes = 0;
-    size_t topk_bytes = 0;
-    size_t probs_bytes = 0;
-    if (termite_metal_decode_runtime_sample_tail_scratch_sizes(out_dim, top_k, &logits_bytes, &topk_bytes, &probs_bytes) != 0) return -2;
-    size_t slots[4] = {
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_LOGITS_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_PROBS_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_VALUES_SLOT,
-        TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT,
-    };
-    size_t bytes[4] = {
-        logits_bytes,
-        probs_bytes,
-        topk_bytes,
-        topk_bytes,
-    };
+    termite_metal_sample_tail_scratch plan;
+    if (termite_metal_plan_sample_tail_scratch(out_dim, top_k, &plan) != 0) return -2;
     // In-flight frames can reuse admitted bindings. Only idle preflight
     // can grow the sampled-tail slots.
     if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
         for (size_t i = 0; i < 4; ++i) {
-            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -4;
+            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, plan.slots[i], plan.bytes[i])) return -4;
         }
         return 0;
     }
-    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4) == 0 ? 0 : -3;
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, plan.slots, plan.bytes, 4) == 0 ? 0 : -3;
 }
 
 static int termite_metal_decode_runtime_ensure_attention_span_slot_buffers(
