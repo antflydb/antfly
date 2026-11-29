@@ -972,6 +972,14 @@ fn dequantizeInt4GroupToF32(src: []const u8, dst: []f32) void {
     }
 }
 
+/// Native image readers expose only the formats with a serving path.
+pub fn parseReaderKvDType(name: []const u8) !KvDType {
+    return switch (parseKvDType(name) orelse return error.InvalidReadCacheDType) {
+        .f16, .polar4, .turbo3 => |dtype| dtype,
+        else => error.InvalidReadCacheDType,
+    };
+}
+
 /// Parse a KV dtype name from a user-provided string.
 pub fn parseKvDType(name: []const u8) ?KvDType {
     const entries = .{

@@ -154,35 +154,39 @@ pub const Config = struct {
     }
 
     pub fn visits(self: Config) ![visit_count]Visit {
-        try self.text_config.validate();
-        const loop = self.text_config.loop_config;
-        var local: [layer_count]bool = @splat(false);
-        for (self.text_config.local_layer_ids) |layer| {
-            if (layer >= layer_count or local[layer]) return error.InvalidInkling2Config;
-            local[layer] = true;
-        }
-        var visits_out: [visit_count]Visit = undefined;
-        var n: usize = 0;
-        var full: u16 = 0;
-        var sliding: u16 = 0;
-        for (0..layer_count) |layer| {
-            if (layer == loop.core_start) {
-                for (0..loop.num_passes) |pass| {
-                    for (loop.core_start..loop.core_end) |core_layer| {
-                        visits_out[n] = makeVisit(&local, core_layer, pass, &full, &sliding);
-                        n += 1;
-                    }
-                }
-            }
-            if (layer >= loop.core_start and layer < loop.core_end) continue;
-            visits_out[n] = makeVisit(&local, layer, 0, &full, &sliding);
-            n += 1;
-        }
-        if (n != visits_out.len or full != full_slot_count or sliding != sliding_slot_count)
-            return error.InvalidInkling2Config;
-        return visits_out;
+        return compileVisits(self.text_config);
     }
 };
+
+pub fn compileVisits(text: TextConfig) ![visit_count]Visit {
+    try text.validate();
+    const loop = text.loop_config;
+    var local: [layer_count]bool = @splat(false);
+    for (text.local_layer_ids) |layer| {
+        if (layer >= layer_count or local[layer]) return error.InvalidInkling2Config;
+        local[layer] = true;
+    }
+    var visits_out: [visit_count]Visit = undefined;
+    var n: usize = 0;
+    var full: u16 = 0;
+    var sliding: u16 = 0;
+    for (0..layer_count) |layer| {
+        if (layer == loop.core_start) {
+            for (0..loop.num_passes) |pass| {
+                for (loop.core_start..loop.core_end) |core_layer| {
+                    visits_out[n] = makeVisit(&local, core_layer, pass, &full, &sliding);
+                    n += 1;
+                }
+            }
+        }
+        if (layer >= loop.core_start and layer < loop.core_end) continue;
+        visits_out[n] = makeVisit(&local, layer, 0, &full, &sliding);
+        n += 1;
+    }
+    if (n != visits_out.len or full != full_slot_count or sliding != sliding_slot_count)
+        return error.InvalidInkling2Config;
+    return visits_out;
+}
 
 fn makeVisit(local: *const [layer_count]bool, layer: usize, pass: usize, full: *u16, sliding: *u16) Visit {
     const group: Group = if (local[layer]) .sliding else .full;

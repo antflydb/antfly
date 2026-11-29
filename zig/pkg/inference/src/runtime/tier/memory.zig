@@ -815,6 +815,25 @@ pub const ResidencySource = struct {
 pub const AdmissionFailure = struct {
     mutex: std.atomic.Mutex = .unlocked,
     value: ?AdmissionAmounts.LimitExceeded = null,
+    contention: ?Contention = null,
+
+    pub const Contention = struct {
+        pressure: AdmissionPressure,
+        requested: AdmissionAmounts,
+        limits: Limits,
+    };
+
+    pub fn recordContention(self: *AdmissionFailure, value: ?Contention) void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        self.contention = value;
+    }
+
+    pub fn contentionSnapshot(self: *AdmissionFailure) ?Contention {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.contention;
+    }
 
     /// Retry boundaries redirect attempts here. Success discards speculative
     /// failures; only the operation's terminal error updates its parent sink.
@@ -832,9 +851,13 @@ pub const AdmissionFailure = struct {
         }
 
         pub fn publish(self: *Capture, err: anyerror) void {
-            if (err == error.ResourceLimitExceeded) if (self.parent) |parent| {
-                parent.record(self.failure.snapshot());
-            };
+            if (self.parent) |parent| {
+                switch (err) {
+                    error.ResourceLimitExceeded => parent.record(self.failure.snapshot()),
+                    error.ResourceTemporarilyUnavailable => parent.recordContention(self.failure.contentionSnapshot()),
+                    else => {},
+                }
+            }
         }
     };
 
@@ -851,7 +874,22 @@ pub const AdmissionFailure = struct {
     }
 };
 
+/// Ordered starts may temporarily stop new rolling work while active
+/// requests finish. Continuation and cleanup reservations remain eligible.
+pub const DeviceStart = union(enum) {
+    ordinary,
+    refill,
+    ordered: ?*const DeviceWaiter,
+};
+
+pub const DeviceWaiter = struct {
+    next: ?*DeviceWaiter = null,
+    queued: bool = false,
+    wait_deadline_ns: u64 = 0,
+};
+
 pub const AdmissionRequest = struct {
+    device_start: DeviceStart = .ordinary,
     backend_class: BackendClass,
     limits: Limits,
     amounts: AdmissionAmounts,
@@ -968,6 +1006,7 @@ pub const ReservedGenerationWorkspace = struct {
 /// relieve the failed budget instead of evicting by coarse byte-category
 /// overlap. Permanent `ResourceLimitExceeded` failures never report pressure.
 pub const AdmissionPressure = union(enum) {
+    device_queue,
     shared_host,
     shared_unified,
     shared_kv,
@@ -1407,6 +1446,12 @@ pub const AdmissionController = struct {
     /// complete lifetime. Raw controllers preserve requested allocation.
     metadata_allocator: ?std.mem.Allocator = null,
     mutex: std.atomic.Mutex = .unlocked,
+    capacity_epoch: std.atomic.Value(u32) = .init(0),
+    capacity_waiters: std.atomic.Value(u32) = .init(0),
+    device_queue_head: ?*DeviceWaiter = null,
+    device_queue_tail: ?*DeviceWaiter = null,
+    device_queue_len: usize = 0,
+
     /// Serializes reservations against one sampled live-memory capacity. While
     /// any lease is pending, every concurrent admission consumes the same
     /// sample instead of independently spending MemAvailable.
@@ -1547,6 +1592,60 @@ pub const AdmissionController = struct {
         if (previous) |budget| budget.releaseContext();
     }
 
+    pub fn enqueueDeviceStart(self: *AdmissionController, waiter: *DeviceWaiter) !void {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.device_queue_len == 128) return error.ResourceTemporarilyUnavailable;
+        self.pushDeviceWaiterLocked(waiter);
+    }
+
+    /// An admitted continuation holds memory. It can stop new refills when
+    /// there is no waiter, but it must not wait behind work that needs it to
+    /// release its existing reservation.
+    pub fn tryProtectDeviceContinuation(self: *AdmissionController, waiter: *DeviceWaiter) bool {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.device_queue_head != null) return false;
+        self.pushDeviceWaiterLocked(waiter);
+        return true;
+    }
+
+    fn pushDeviceWaiterLocked(self: *AdmissionController, waiter: *DeviceWaiter) void {
+        std.debug.assert(!waiter.queued and waiter.next == null);
+        if (self.device_queue_tail) |tail| tail.next = waiter else self.device_queue_head = waiter;
+        self.device_queue_tail = waiter;
+        self.device_queue_len += 1;
+        waiter.queued = true;
+    }
+
+    pub fn dequeueDeviceStart(self: *AdmissionController, waiter: *DeviceWaiter) void {
+        spinLockAdmission(&self.mutex);
+        if (!waiter.queued) {
+            self.mutex.unlock();
+            return;
+        }
+        var previous: ?*DeviceWaiter = null;
+        var current = self.device_queue_head;
+        while (current) |item| : (current = item.next) {
+            if (item == waiter) break;
+            previous = item;
+        }
+        std.debug.assert(current == waiter);
+        const changed_head = previous == null;
+        if (previous) |item| item.next = waiter.next else self.device_queue_head = waiter.next;
+        if (self.device_queue_tail == waiter) self.device_queue_tail = previous;
+        self.device_queue_len -= 1;
+        waiter.* = .{};
+        self.mutex.unlock();
+        if (changed_head) self.signalCapacityChange();
+    }
+
+    pub fn queuedDeviceStarts(self: *AdmissionController) usize {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        return self.device_queue_len;
+    }
+
     pub fn tryAcquire(
         self: *AdmissionController,
         backend_class: BackendClass,
@@ -1626,6 +1725,15 @@ pub const AdmissionController = struct {
         var failure: ?AdmissionAmounts.LimitExceeded = null;
         return self.acquireRequestPlan(requests, check_live_memory, pressure, &failure) catch |err| {
             publishAdmissionFailure(requests, err, failure);
+            if (err == error.ResourceTemporarilyUnavailable) if (pressure.*) |cause| {
+                for (requests) |request| {
+                    if (request.failure) |sink| sink.recordContention(.{
+                        .pressure = cause,
+                        .requested = request.amounts,
+                        .limits = request.limits,
+                    });
+                }
+            };
             return err;
         };
     }
@@ -1664,6 +1772,18 @@ pub const AdmissionController = struct {
             // Shared limits can tighten concurrently; inspect them only under
             // the accounting lock, before testing aggregate occupancy.
             try plan.validateShared(requests, self.shared_limits, failure);
+            if (self.device_queue_head) |head| for (requests) |request| {
+                if (request.backend_class != .gpu) continue;
+                const allowed = switch (request.device_start) {
+                    .ordinary => true,
+                    .refill => false,
+                    .ordered => |waiter| waiter == head,
+                };
+                if (!allowed) {
+                    pressure.* = .device_queue;
+                    return error.ResourceTemporarilyUnavailable;
+                }
+            };
 
             const next = addAdmissionAmounts(self.admitted, amounts) orelse
                 return error.ResourceLimitExceeded;
@@ -1894,19 +2014,48 @@ pub const AdmissionController = struct {
         try resource_budget.retain(resource_budget.context, token, retained);
     }
 
+    /// Observe before attempting admission. A refund between the attempt and
+    /// the wait leaves a different epoch, so the waiter will not sleep on it.
+    pub fn capacityEpoch(self: *const AdmissionController) u32 {
+        return self.capacity_epoch.load(.seq_cst);
+    }
+
+    pub fn waitForCapacityChange(
+        self: *AdmissionController,
+        io: std.Io,
+        observed: u32,
+        max_wait_ns: u64,
+    ) std.Io.Cancelable!void {
+        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
+        defer _ = self.capacity_waiters.fetchSub(1, .seq_cst);
+        if (self.capacityEpoch() != observed or max_wait_ns == 0) return;
+        try io.futexWaitTimeout(u32, &self.capacity_epoch.raw, observed, .{
+            .duration = .{ .raw = .fromNanoseconds(@intCast(max_wait_ns)), .clock = .awake },
+        });
+    }
+
     fn releaseLocal(
         self: *AdmissionController,
         amounts_by_backend: [backend_class_count]AdmissionAmounts,
         amounts: AdmissionAmounts,
     ) void {
         spinLockAdmission(&self.mutex);
-        defer self.mutex.unlock();
         subtractAdmissionAmountsInPlace(&self.admitted, amounts);
         for (0..backend_class_count) |index|
             subtractAdmissionAmountsInPlace(
                 &self.admitted_by_backend[index],
                 amounts_by_backend[index],
             );
+        self.mutex.unlock();
+        if (!std.meta.eql(amounts, AdmissionAmounts{})) self.signalCapacityChange();
+    }
+
+    fn signalCapacityChange(self: *AdmissionController) void {
+        _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
+        if (self.capacity_waiters.load(.seq_cst) != 0) {
+            const io = std.Io.Threaded.global_single_threaded.io();
+            io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+        }
     }
 
     /// Reserve physical capacity once, then materialize it in bounded pieces.
@@ -6456,4 +6605,65 @@ test "shared full window allowance admits Metal residency and preserves explicit
     try std.testing.expectEqual(@as(usize, 0), capped.backendTotalBytes());
     try std.testing.expectError(error.InvalidModelConfig, component.fullWindowBudgetFloor(4097, 512, residency, .{}));
     try std.testing.expectError(error.Overflow, component.fullWindowBudgetFloor(4096, 512, std.math.maxInt(usize), .{}));
+}
+
+test "capacity waiter observes a released admission lease" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .kv_limit_bytes = 32 };
+    var owner = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    defer owner.release();
+    const observed = controller.capacityEpoch();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 1 }, false));
+    try std.testing.expectEqual(observed, controller.capacityEpoch());
+    owner.release();
+    try std.testing.expect(controller.capacityEpoch() != observed);
+    // The release that occurred before registration still makes the wait
+    // complete immediately, and the registered waiter count stays balanced.
+    try controller.waitForCapacityChange(std.testing.io, observed, std.time.ns_per_s);
+    try std.testing.expectEqual(@as(u32, 0), controller.capacity_waiters.load(.acquire));
+    var next = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
+    next.release();
+}
+
+test "device admission drains refills and serves ordered starts without blocking continuation" {
+    var controller = AdmissionController{};
+    const limits = Limits{ .backend_limit_bytes = 100 };
+    const refill = AdmissionRequest{ .backend_class = .gpu, .limits = limits, .amounts = .{ .backend_scratch_bytes = 35 }, .device_start = .refill };
+    var reader = try controller.tryAcquireRequests(&.{refill}, false);
+    defer reader.release();
+    var older: DeviceWaiter = .{};
+    var younger: DeviceWaiter = .{};
+    var admitted_continuation: DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&older);
+    defer controller.dequeueDeviceStart(&older);
+    try controller.enqueueDeviceStart(&younger);
+    defer controller.dequeueDeviceStart(&younger);
+    try std.testing.expect(!controller.tryProtectDeviceContinuation(&admitted_continuation));
+    try std.testing.expect(!admitted_continuation.queued);
+    var first = refill;
+    first.amounts.backend_scratch_bytes = 70;
+    first.device_start = .{ .ordered = &older };
+    var second = first;
+    second.device_start = .{ .ordered = &younger };
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{first}, false));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{refill}, false));
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{second}, false));
+    var continuation = try controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = 10 }, false);
+    continuation.release();
+    reader.release();
+    var audio = try controller.tryAcquireRequests(&.{first}, false);
+    audio.release();
+    const before = controller.capacityEpoch();
+    controller.dequeueDeviceStart(&older);
+    try std.testing.expect(before != controller.capacityEpoch());
+    var next_audio = try controller.tryAcquireRequests(&.{second}, false);
+    next_audio.release();
+    controller.dequeueDeviceStart(&younger);
+    try std.testing.expectEqual(@as(usize, 0), controller.queuedDeviceStarts());
+    try std.testing.expect(controller.tryProtectDeviceContinuation(&admitted_continuation));
+    defer controller.dequeueDeviceStart(&admitted_continuation);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{refill}, false));
+    controller.dequeueDeviceStart(&admitted_continuation);
+    var refilled = try controller.tryAcquireRequests(&.{refill}, false);
+    refilled.release();
 }

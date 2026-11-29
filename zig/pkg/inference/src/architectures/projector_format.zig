@@ -27,6 +27,7 @@ pub const Kind = enum {
     unknown,
     antfly_gemma3,
     clip_qwen3vl_image,
+    clip_inkling2v_image,
     clip_gemma4_image,
     clip_gemma4_audio,
     clip_gemma4_image_audio,
@@ -80,6 +81,10 @@ pub fn detectFile(file: *const gguf_format.File) Kind {
         }
     }
 
+    if (view.getString("clip.vision.projector_type")) |projector_type| {
+        if (std.mem.eql(u8, projector_type, "inkling2v")) return .clip_inkling2v_image;
+    }
+
     const has_image = blk: {
         const projector_type = view.getString("clip.vision.projector_type") orelse break :blk false;
         break :blk isGemma4ImageProjectorType(projector_type);
@@ -105,11 +110,48 @@ pub fn inspectFileContract(file: *const gguf_format.File) !Contract {
     return switch (detectFile(file)) {
         .antfly_gemma3 => inspectAntflyGemma3Contract(file),
         .clip_qwen3vl_image => inspectQwen3VlClipContract(file),
+        .clip_inkling2v_image => inspectInkling2VisionClipContract(file),
         .clip_gemma4_image => inspectGemma4ClipContract(file, true, false),
         .clip_gemma4_audio => inspectGemma4ClipContract(file, false, true),
         .clip_gemma4_image_audio => inspectGemma4ClipContract(file, true, true),
         .unknown => error.UnsupportedProjectorFormat,
     };
+}
+
+fn inspectInkling2VisionClipContract(file: *const gguf_format.File) !Contract {
+    const schema = @import("inkling2_vision.zig");
+    const view = gguf_metadata.View.init(file);
+    if (view.getBool("clip.has_vision_encoder") != true or
+        view.getU64("clip.vision.projection_dim") != schema.text_width or
+        view.getU64("clip.vision.embedding_length") != schema.width or
+        view.getU64("clip.vision.feed_forward_length") != schema.inner or
+        view.getU64("clip.vision.block_count") != schema.layers or
+        view.getU64("clip.vision.attention.head_count") != 16 or
+        view.getU64("clip.vision.image_size") != 640 or
+        view.getU64("clip.vision.patch_size") != 20 or
+        view.getU64("clip.vision.spatial_merge_size") != 2 or
+        !isInklingChannelNormalization(view, "clip.vision.image_mean") or
+        !isInklingChannelNormalization(view, "clip.vision.image_std") or
+        view.getF32("clip.vision.attention.layer_norm_epsilon") != @as(f32, schema.eps))
+        return error.InvalidProjectorContract;
+    @import("inkling2_gguf.zig").validateVisionTensors(file) catch return error.InvalidProjectorContract;
+    return .{
+        .kind = .clip_inkling2v_image,
+        .text_hidden_size = schema.text_width,
+        .supports_image = true,
+        .supports_audio = false,
+        .spatial_merge_size = 2,
+        .vision_block_count = schema.layers,
+    };
+}
+
+fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool {
+    const entry = view.find(key) orelse return false;
+    if (entry.value != .array or entry.value.array.values.len != 3) return false;
+    for (entry.value.array.values) |channel| {
+        if (channel != .f32 or channel.f32 != 0.5) return false;
+    }
+    return true;
 }
 
 fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
@@ -810,7 +852,7 @@ pub fn isAntfly(kind: Kind) bool {
 
 pub fn isClip(kind: Kind) bool {
     return switch (kind) {
-        .clip_qwen3vl_image, .clip_gemma4_image, .clip_gemma4_audio, .clip_gemma4_image_audio => true,
+        .clip_qwen3vl_image, .clip_inkling2v_image, .clip_gemma4_image, .clip_gemma4_audio, .clip_gemma4_image_audio => true,
         else => false,
     };
 }

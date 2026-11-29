@@ -2466,6 +2466,343 @@ arena alongside the available graph storage. The receipts are
 `0d1ba7c3a48ab289777ba7fcf95f1f689b60c069d355feb4689f6f407e5e1bf8`
 and `5c00f2d9967ee6b4f6ba142ab9938f54d3979f0c435fabdeefe3fb19b94cc7f8`.
 
+A 6,396-token catalog prompt recreated for the released Inkling 2 Mini
+decoder on M4 Max at `7bd68d399b` returned the lookup value `271`. Three
+sampled chunks at positions 768, 3,072 and 6,144 attributed 78.7% of GPU
+time to routed experts, 17.4% to attention and 3.4% to cross-pass
+controllers. One full run measured 86.51 s with separate global queries
+and 89.84 s with paired-query reuse. Both produced the same greedy tokens.
+
+A compact expert projection prototype bounded the 2,048-route launch grid
+to 643 entries while preserving the route arithmetic. A physical Metal
+test matched all output bits for both GPU schedules against the ungrouped
+projection and verified the compact list with invalid IDs and partial groups.
+The released-checkpoint baseline/compact/compact/baseline runs produced
+identical greedy tokens. Median wall time was 87.14 s for the baseline and
+86.70 s for the prototype. Median command-buffer GPU time was 85.72 s and
+86.33 s, respectively. The paired wall-time differences changed sign.
+
+A second capture of the same catalog split the routed expert phases across
+the three chunks. Gate-up accounted for 56.0% of GPU time and down for
+22.1%. NVFP4 gate-up alone accounted for 51.5%. All three sampled command
+buffers resolved completely, and the released decoder produced the same
+eight greedy tokens as the earlier runs.
+
+An isolated M4 Max test compared the generic NVFP4 gate-up projection with
+a two-step unroll and a specialization for eight routes per input row.
+The specialized kernel retained the original per-lane accumulation order
+and matched the ungrouped BF16 output bit for bit across balanced and
+skewed synthetic routing at 2,016 and 2,048 routes. The three median GPU
+times moved from 35.01, 47.59 and 47.72 ms to 22.44, 34.02 and 34.95 ms.
+
+The released checkpoint dispatched the specialized kernel 44 times in a
+256-token chunk. In the baseline/specialized/specialized/baseline sequence,
+prefill wall times were 83.56, 82.18, 85.49 and 95.72 s. Median wall time
+fell from 89.64 to 83.83 s and median command-buffer GPU time fell from
+89.39 to 83.64 s. The paired wall-time savings were 1.7% and 10.7%. The checked
+full-vocabulary continuation logits and all eight greedy tokens matched
+exactly across the four runs.
+
+`ANTFLY_METAL_NVFP4_GROUPED_GATE_UP=1` opts into the specialization for
+2,016 to 2,048 routes with a 2,304-wide NVFP4 projection, 128 experts and
+eight routes per token. The flag defaults to off.
+
+The follow-up compared the exact same 6,396 input token IDs on the same
+M4 Max. llama.cpp b12776 (`e38ea719b`) with the NVFP4 GGUF and a 512-token
+microbatch took 18.48 s median prefill over three uncached requests. A
+single run at the same 256-token microbatch as Antfly took 20.28 s. Both
+engines returned the expected lookup value. The GGUF uses Q8_0 for the
+embedding, output head, and eight expert tensors. The released safetensors
+use BF16 for the embedding and head and MXFP8 for those expert tensors.
+Antfly used the released sharded safetensors for this comparison.
+
+Antfly's same-binary Metal A/B on the released checkpoint compared the
+specialized scalar groups with a BF16 16-route matrix tile. Each arm built
+and checked its own 256-token prefill and 252-token tail layouts. With one
+warm timed request per arm, prefill fell from 68.68 to 55.46 s and summed
+command-buffer GPU time fell from 68.21 to 52.93 s. The eight greedy IDs
+matched. The checked continuation logit row differed by 3.12 at most and
+0.59 RMS. `ANTFLY_METAL_ROUTED_EXPERT_MMA=1` selects the experimental
+matrix schedule. The flag defaults to off.
+
+Independent synthetic NVFP4 gate-up measurements compared the 16-route
+matrix schedule with the generic grouped scalar kernel across three
+2,016- to 2,048-route cases. Median GPU time changed from 35.39, 40.66
+and 40.09 ms to 11.47, 18.45 and 17.97 ms. The matrix results differed
+from the scalar BF16 results by a relative RMS of about 0.00003. A
+compact matrix launch preserved all outputs and moved the two skewed
+cases from 18.29 and 17.77 ms to 16.29 and 16.17 ms. The wider
+64-column tile failed to improve those results.
+
+Three stage-timing samples of the matrix schedule at positions 768,
+3,072 and 6,144 all resolved completely. Routed expert work accounted
+for 63.5% of sampled GPU time, including 37.8% in NVFP4 gate-up and
+19.2% in NVFP4 down. The earlier three samples of the scalar path
+attributed 78.7% of GPU time to the routed experts.
+
+A follow-up NVFP4 schedule loads four packed 16-bit values per lane
+and shares the E4M3 scale across the 16 decoded weights. Against the
+same matrix schedule compiled with Metal safe math, the three GPU
+medians moved from 11.27, 18.40 and 17.88 ms to 4.84, 7.66 and
+7.44 ms. Every BF16 output matched. The compiler's fast-math mode
+introduced differences in the isolated vectorized projection. The
+opt-in dispatch therefore selects the vector schedule only with a
+safe-math library and aligned packed weights.
+
+The released-checkpoint vector A/B dispatched 88 NVFP4 and eight
+MXFP8 matrix projections in a 256-token chunk. Scalar versus vector
+prefill took 74.51 versus 39.70 s, with 72.20 versus 39.59 s summed
+command-buffer GPU time. Both returned `271` and matched eight greedy
+tokens. The maximum and RMS continuation logit differences were 3.12
+and 0.59. The vector result remains 2.15 times the llama.cpp 512-token
+microbatch prefill latency and 1.96 times its 256-token result.
+
+Three resolved samples with the vector schedule attributed 46.5% of
+GPU time to experts, 43.8% to attention and 8.8% to cross-pass
+controllers. The separately instrumented run took 34.45 s, including the
+sampled frames, and returned the expected answer.
+
+A separate synthetic BF16 attention projection probe compared four-row
+scalar reuse with a 16-by-32 matrix tile. At 256 rows, the three medians
+moved from 0.82, 2.17 and 1.48 ms to 0.64, 1.38 and 1.19 ms. The checked
+relative RMS differences were at most 0.00037. This probe measured the
+projection in isolation.
+
+A context sweep on the M4 Max generated exact, shared token ID arrays
+with an uncached lookup prompt. llama.cpp b12776 used a 512-token
+microbatch and a 32,768-token slot. Antfly used the opt-in matrix
+expert path with 256-token chunks and the source checkpoint. The
+following table records time through the first token. Antfly's short
+result is the median of three samples. Each other entry is one sample.
+All responses returned `271`.
+
+| Prompt tokens | Antfly prefill | llama.cpp prefill |
+| --- | ---: | ---: |
+| 256 | 1.234 s | 0.657 s |
+| 8,192 | 41.350 s | 25.362 s |
+| 32,760 | 232.542 s | 185.434 s |
+
+The 32,760-token case leaves eight output slots in the 32,768-token
+run. The released model declares 1,048,576 total tokens. Antfly's
+maximum-context request plan requires 34,652,848,940 device bytes with
+BF16 or 9,151,480,620 device bytes with a packed INT4 global cache,
+before model weights. The BF16 plan cannot fit with the checkpoint on
+the 36 GiB host. The 32K result measures a complete prompt. The
+million-token figures measure capacity planning.
+
+The physical Metal INT4 attention fixture passed on a synthetic
+million-token cache. It checks the final queries across remapped
+pages with and without relative bias.
+
+In the isolated paged attention bench, a conditional single-exponential
+schedule and a four-query-row version both matched the current
+two-row schedule bitwise. At 32K, the three GPU times were 50.25,
+55.77 and 127.56 ms. A branchless single-exponential schedule remained
+bitwise equal and saved up to 3.9% in the tested cases. Separate QK
+matrix and QK-plus-value matrix prototypes took 91.45 and 110.57 ms
+at 32K. The released model comparisons retain the existing attention
+schedule.
+
+The compact expert route experiment reduced the 256-token prefill
+median from 1.234 to 1.150 s. The 8K sample was 41.771 s and the 32K
+sample rose to 267.436 s. The 512-row variant took 46.319 s at 8K on
+the same compact-routing build. The benchmark branch returned to
+the existing sparse expert dispatch and 256-row batch after these
+trials.
+
+A safe-math NVFP4 decode shader gives each SIMD lane 16 adjacent
+weights to decode with one E4M3 scale. The isolated eight-route
+projection took 0.251 ms versus 0.837 ms for the scalar kernel.
+The trial at 32K returned the same three greedy token IDs. Its next
+two decode steps took 100.65 ms versus 168.06 ms for the earlier
+Antfly run and 93.78 ms for llama.cpp. The vector schedule is
+available for small aligned NVFP4 projections through
+`ANTFLY_METAL_NVFP4_VECTOR_DECODE=1`.
+
+In a same-process 256-token repeat with sparse routing, three scalar
+and three vector samples were interleaved. Median two-step decode time
+fell from 117.99 to 85.45 ms. Prefill was about 1.222 s for both arms
+and all six results matched the same token IDs. At 8K, a vector
+sample took 93.10 ms for the same two decode steps.
+
+A 16-split global BF16 attention experiment reduced isolated 32K
+partial-kernel time from 53.83 to 47.99 ms. The released 32K run
+took 229.418 s for prefill and 117.86 ms for two vectorized decode
+steps. Its three greedy IDs matched the earlier runs. The roughly
+1.3% difference from the original 32K prefill sample did not
+establish a serving win, so the existing split schedule was retained.
+
+A follow-up Metal stage profile separated dense attention projections,
+the causal K/V and attention calculation, expert gate-up, expert down,
+and controllers. The short chunk spent 456 ms in dense projections,
+634 ms in expert projections, and 21 ms in the attention calculation
+and its K/V stencils. Four complete samples at 8K attributed 35.35% to
+dense attention projections, 31.20% to expert gate-up, 15.36% to expert
+down, 8.42% to the attention path, and 8.84% to controllers. The
+Command Line Tools installation did not provide Instruments GPU
+timing for the matching llama.cpp kernels.
+
+An M16 by N32 dense BF16 matrix schedule tiles K16 for the relative
+projection and K64 for larger input widths. The 256-token same-binary
+A/B medians moved from 1.238 to 0.794 s with two measurements per
+arm. At 8K, one timed request per arm took 46.087 and 30.227 s. The
+three greedy tokens matched in every arm. On the same prompts
+llama.cpp took 0.657 and 25.362 s. The dense matrix schedule is
+available through `ANTFLY_METAL_DENSE_BF16_MATRIX=1`.
+
+The release GGUF audit sampled 153,600 decoded NVFP4 weights across
+all 40 eligible expert tensors and checked the per-expert scales.
+A Metal benchmark repacked all 40 GGUF tensors into adjacent
+nibbles and interleaved gate/up rows without expanding the packed
+weights. The 8K sample returned the same greedy IDs with native
+safetensors and with the GGUF expert overlay. Wall time was 29.296
+versus 32.577 s and command-buffer GPU time was 28.322 versus 27.174 s.
+The overlay kept the other checkpoint tensors from safetensors.
+A separate test exercised three real packed Q8_0 dense GGUF tensors
+in a Metal matrix kernel and matched the independent BF16 expansion
+bitwise. The full same-artifact load is measured below.
+
+The `Inkling Metal catalog prefill benchmark` test reads comma-separated
+JSON token arrays through `ANTFLY_INKLING2_BENCHMARK_PROMPTS` and loads the
+released directory from `ANTFLY_INKLING2_METAL_MODEL_DIR`. The optional
+`ANTFLY_INKLING2_BENCHMARK_GGUF_NVFP4` path enables the expert overlay.
+Set `ANTFLY_INKLING2_BENCHMARK_GGUF` to load the entire text GGUF.
+The benchmark reports prefill and greedy IDs after warming each prompt
+geometry.
+
+The grouped NVFP4 matrix schedule now uses an eight-route tile for
+groups of eight or fewer rows. The 16-route grouping also keeps
+two- and three-route tails together. The isolated skewed shapes moved
+from 9.29 to 7.50 ms and from 11.88 to 9.92 ms. The balanced shape
+moved from 4.84 to 4.94 ms. All isolated BF16 outputs matched bitwise.
+The decode lookup-table alternative also matched bitwise and ran
+slower across the isolated shapes.
+
+The combined dense matrix and adaptive expert schedules produced
+the following source-checkpoint times. The short row is a three-sample
+median. The larger rows are single full requests. Each returned
+the same three greedy IDs as the pinned llama.cpp NVFP4 GGUF.
+
+| Prompt tokens | Antfly Metal | llama.cpp reference |
+| --- | ---: | ---: |
+| 256 | 0.700 s | 0.657 s |
+| 8,192 | 25.185 s | 25.362 s |
+| 32,760 | 138.264 s | 185.434 s |
+
+A fresh llama.cpp repeat returned the same IDs and took 0.717 and
+0.925 s at 256 tokens and 28.910 and 26.980 s at 8K. The range
+includes run-to-run host and device variation.
+
+Use `ANTFLY_METAL_DENSE_BF16_MATRIX=1` and
+`ANTFLY_METAL_ROUTED_EXPERT_MMA=1` for the combined prefill schedule.
+The benchmark also enabled `ANTFLY_METAL_NVFP4_VECTOR_DECODE=1`
+for the continuation.
+
+### Inkling 2 Mini GGUF text and image generation on Metal
+
+The native session discovers `Inkling-2-Mini-NVFP4.gguf` and its optional
+`mmproj-Inkling-2-Mini-BF16.gguf` from the same directory. The text file
+provides the model geometry, loop schedule and tokenizer. The session uses
+the resident Metal decoder for both text and image tokens. The projector
+adapts GGUF patch filters from CHW to the HWC layout of the resident vision
+encoder. NVFP4 and Q8_0 experts stay packed, with block scales in separate
+planes. Dense Q8_0 text weights are expanded to BF16 while loading, and
+model admission includes that expansion and the resident projector.
+The loader sizes host staging from the tensors it converts together.
+The released pair had a 21.25 GB combined admission estimate, including
+1.51 GB for staging. The production server admitted and warmed the model
+with the default memory policy during startup.
+
+On the M4 Max, Antfly and llama.cpp b12776 used the same released GGUF
+pair, PNG bytes, message framing, and greedy one-token output. Both
+returned the expected colors and identical prompt token counts in all
+15 requests. The table reports the median of three warm requests per
+case. Antfly timings are in-process generation latency and llama.cpp
+timings are loopback HTTP latency.
+
+| Image | Prompt tokens | Antfly before threshold change | Antfly with 192-route threshold | llama.cpp |
+| --- | ---: | ---: | ---: | ---: |
+| 40 × 40 blue | 30 | 594 ms | 208 ms | 346 ms |
+| 40 × 40 red | 30 | 586 ms | 209 ms | 341 ms |
+| 80 × 80 blue | 33 | 634 ms | 219 ms | 374 ms |
+| 320 × 320 blue | 93 | 1,589 ms | 449 ms | 548 ms |
+| 640 × 640 blue | 285 | 1,405 ms | 1,032 ms | 1,010 ms |
+
+The matrix schedule was enabled in both Antfly runs. The comparison
+changes its minimum from 1,024 routed rows to 192 using
+`ANTFLY_METAL_ROUTED_EXPERT_MMA_MIN_ROUTES`. All three Metal optimization
+flags above were enabled. Standalone warm image encoding took 4–8 ms
+at 40 × 40, 7 ms at 80 × 80, 32 ms at 320 × 320 and 173 ms at 640 × 640.
+The full GGUF pair used 19,645,215,904 resident Metal bytes. A warm-cache
+model load took roughly 32 seconds.
+
+The preloaded Antfly HTTP server returned the same answers and prompt
+counts through `/ml/v1/chat/completions`. Its median loopback latencies
+in the table's order were 215, 216, 223, 454 and 1,039 ms. That binary
+used a local architecture hint for discovery. A separate physical
+regression passed cold discovery and generation with only the two
+GGUF artifacts present.
+
+Using the whole GGUF without a projector, the same-token text sweep
+matched llama.cpp's three greedy tokens at all three lengths. Each
+Antfly time is one warmed prefill measurement.
+
+| Prompt tokens | Antfly Metal GGUF | llama.cpp |
+| ---: | ---: | ---: |
+| 256 | 0.683 s | 0.657 s |
+| 8,192 | 25.292 s | 25.362 s |
+| 32,760 | 209.260 s | 185.434 s |
+
+The 32,760-token run spent 205.432 s on the GPU. It was 13% slower than
+the pinned llama.cpp sample. The earlier 138.264 s Antfly result used the
+safetensors checkpoint.
+
+#### Tuned same-file GGUF prefill sweep
+
+The opt-in dense matrix path uses a 32-by-32 output tile with K32 for
+wide aligned projections and K16 for relative projections. The smaller
+matrix tile remains available as a fallback. On seven isolated shapes,
+the chosen tile matched the earlier matrix tile bitwise. Wide projection
+medians improved by about 10–14% on the tested shapes. A 16-by-64
+alternative was slower. The aligned Q8_0 expert matrix path reuses the
+half scale across 16 weights and converts four signed weights at once.
+The isolated Q8_0 matrix runs preserved all BF16 output bits and moved
+from 12.79–17.46 ms to 4.74–6.46 ms across the three measured cases.
+
+The 512-token batch uses 128-query global reduction tiles. With the new
+dense matrix tile and the earlier Q8_0 expert kernel, the 8,192-token
+request took 22.656 s. A 32,760-token request with the same 512-token
+batch took 212.886 s. The earlier 256-token batch repeated the 32,760
+case in 153.840 s, so the long-prompt path retains 256-token batches.
+With routed matrix prefill enabled, production chooses 512-token batches
+for prefill lengths from 512 through 16,384 and retains the existing
+smaller batch outside that range.
+
+The tuned sweep ran the engines sequentially on the M4 Max with the
+same released NVFP4 GGUF and identical uncached token arrays. The
+llama.cpp b12776 run used a 65,536-token slot, a 512-token microbatch
+and F16 KV. Antfly used BF16 KV and the production batch selector.
+The 128-, 256- and 512-token entries are medians of three warmed
+samples. Each longer entry is one complete request. Both engines
+returned greedy token IDs `82049, 200010, 200006` for all 14 requests.
+
+| Prompt tokens | Antfly Metal | llama.cpp | Antfly latency reduction |
+| ---: | ---: | ---: | ---: |
+| 128 | 0.364 s | 0.418 s | 12.9% |
+| 256 | 0.618 s | 0.636 s | 2.8% |
+| 512 | 1.153 s | 1.185 s | 2.7% |
+| 2,048 | 5.040 s | 5.305 s | 5.0% |
+| 8,192 | 23.153 s | 24.421 s | 5.2% |
+| 16,384 | 50.814 s | 59.510 s | 14.6% |
+| 32,760 | 157.943 s | 258.749 s | 39.0% |
+| 65,528 | 390.118 s | 609.713 s | 36.0% |
+
+The 32,760-token Antfly result also beat the earlier 185.434 s
+llama.cpp sample that used a 32,768-token slot. The final sweep used
+`ANTFLY_METAL_DENSE_BF16_MATRIX=1`, `ANTFLY_METAL_ROUTED_EXPERT_MMA=1`,
+`ANTFLY_METAL_ROUTED_EXPERT_MMA_MIN_ROUTES=192` and
+`ANTFLY_METAL_NVFP4_VECTOR_DECODE=1`.
+
 On the Metal HTTP build for `ad8622b63f`, Inkling 2 Mini selected Metal
 automatically with the greedy-prefill override unset. The warmed 28-token
 text and 33-token blue-image requests returned `4` and `Blue`, each

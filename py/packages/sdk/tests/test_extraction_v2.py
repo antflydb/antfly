@@ -5,6 +5,7 @@ import pytest
 
 from antfly import AntflyClient, AntflyException, InferenceAPIError
 from antfly.client_generated.models import (
+    DocumentSource,
     ExtractionClassificationSchema,
     ExtractionClassificationSchemaMode,
     ExtractionDecoderOptions,
@@ -12,9 +13,11 @@ from antfly.client_generated.models import (
     ExtractionOptions,
     ExtractionOptionsWordSplitter,
     ExtractionRequest,
+    ExtractionRequestReadCacheDtype,
+    ExtractionSchema,
     TrainedPredicateAnswer,
 )
-from antfly.client_generated.types import Unset
+from antfly.client_generated.types import UNSET, Unset
 
 
 def client_with_transport(handler, **kwargs):
@@ -32,6 +35,25 @@ def test_decoder_construction_preserves_model_default_and_explicit_algorithms():
         wire = ExtractionDecoderOptions(algorithm=algorithm, beam_width=16).to_dict()
         assert wire["algorithm"] == algorithm.value
         assert ExtractionDecoderOptions.from_dict(wire).to_dict() == wire
+
+
+def test_extraction_read_cache_dtype_preserves_existing_positional_arguments():
+    schema = ExtractionSchema(entities=["person"])
+    documents = [
+        DocumentSource.from_dict({"id": "pdf", "url": "https://example.com/file.pdf", "media_type": "application/pdf"})
+    ]
+    options = ExtractionOptions(include_spans=False)
+    args = ("reader", schema, UNSET, UNSET, UNSET, documents, UNSET, options)
+    original = ExtractionRequest(*args).to_dict()
+    assert original == {
+        "model": "reader",
+        "schema": schema.to_dict(),
+        "documents": [documents[0].to_dict()],
+        "options": options.to_dict(),
+    }
+    configured = ExtractionRequest(*args, read_cache_dtype=ExtractionRequestReadCacheDtype.POLAR4).to_dict()
+    assert configured == {**original, "read_cache_dtype": "polar4"}
+    assert ExtractionRequest.from_dict(configured).to_dict() == configured
 
 
 def test_classification_construction_preserves_omitted_and_explicit_legacy_options():

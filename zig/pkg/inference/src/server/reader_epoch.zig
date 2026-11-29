@@ -170,6 +170,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         worker_stop: std.atomic.Value(bool) = .init(false),
         worker_control: InferenceExecutionControl = .{},
         worker_kv_dtype: runtime.kv.pool.KvDType = undefined,
+        kv_dtype: runtime.kv.pool.KvDType = .f16,
         worker_steps: usize = 0,
         worker_tail_steps: usize = 0,
 
@@ -189,6 +190,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             dynamic_vision_batch_items: usize = 0,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
+            kv_dtype: runtime.kv.pool.KvDType = .f16,
             kv_target: ?cold_target.Retained = null,
             kv_descriptor: ?banks.Descriptor = null,
             kv_geometry: capacity.Geometry = .{},
@@ -243,7 +245,13 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const lifetime = storage_admission.Lifetime.forAdmissionDomain(pin);
                 if (!lifetime.acquire()) return error.InvalidDeviceCapacityAdmission;
                 errdefer lifetime.release(lifetime.context);
-                const lease = try policy.controller.tryAcquire(policy.backend_class, self.limits, .{ .backend_kv_bytes = bytes }, policy.check_live_memory);
+                const lease = try policy.controller.tryAcquireRequests(&.{.{
+                    .backend_class = policy.backend_class,
+                    .device_start = .refill,
+                    .limits = self.limits,
+                    .amounts = .{ .backend_kv_bytes = bytes },
+                    .failure = self.control.admission_failure,
+                }}, policy.check_live_memory);
                 return .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .leases = .{ lease, null }, .lifetime = lifetime, .domain = .backend_kv };
             }
             fn prepareNorm(self: *Factory) !(if (build_options.enable_cuda) ?*NormPreparation else void) {
@@ -264,7 +272,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         pub fn compatible(existing: *const anyopaque, requested: *const anyopaque) bool {
             const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
             const factory: *const Factory = @ptrCast(@alignCast(requested));
-            if (!std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return false;
             if (ctx.bank_coverage) |available| return if (factory.kv_descriptor) |*request| available.covers(request.coverage()) else false;
             return factory.kv_descriptor == null;
         }
@@ -308,6 +316,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.* = .{ .allocator = a, .model = factory.model, .cfg = factory.cfg, .features = factory.features, .auxiliary_ready = .init(!factory.features.needsAuxiliary()), .budget = runtime.tier.memory.RunBudget.init(factory.limits), .lane = undefined, .coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a), .manager = runtime.kv.manager.KvManager.init(a), .vision_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_host_peak = .{ .max_increments = factory.epoch_page_limit }, .decoder_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_broker = executor_microbatch.Broker.init(a), .prefill_broker = executor_microbatch.Broker.init(a), .execution_id = lighton_stream_execution_id.fetchAdd(1, .monotonic) };
             errdefer ctx.destroyUnpublished();
             ctx.bank_coverage = coverage;
+            ctx.kv_dtype = factory.kv_dtype;
             if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
             if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
             ctx.coordinator.setPolicy(factory.node.lightOnOcrPolicy(factory.physical_rows_limit));
@@ -343,12 +352,20 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 try factory.control.check();
                 const actual = ctx.pageAmounts(factory, page.amounts);
                 var admission_wait = @import("../execution/reader_pool.zig").AdmissionWait{ .last_progress_ns = platform.time.monotonicNs() };
+                const admission_controller = if (factory.model.session.run_admission) |admission| admission.controller else null;
                 ctx.creator_admission = while (true) {
                     try factory.control.check();
+                    const observed_capacity = if (admission_controller) |controller| controller.capacityEpoch() else 0;
                     const admitted = ctx.admitPageInternal(factory, null, page.peak, page.host_peak, actual, true) catch |err| {
-                        if (err != error.ResourceTemporarilyUnavailable) return err;
-                        if (admission_wait.expired(platform.time.monotonicNs(), null)) return err;
-                        platform.time.sleepNs(admission_wait.nextRetryDelayNs());
+                        // A cold prepared bank already owns device capacity.
+                        // Unwind that ownership before waiting or retrying.
+                        if (err != error.ResourceTemporarilyUnavailable or bank != null) return err;
+                        if (admission_controller) |controller| {
+                            if (controller.queuedDeviceStarts() != 0) return err;
+                        }
+                        const now = platform.time.monotonicNs();
+                        if (!admission_wait.canRetry(now, null, factory.control.deadline_ns)) return err;
+                        try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now);
                         continue;
                     };
                     break admitted;
@@ -1143,12 +1160,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return ctx.admitPageInternal(factory, index, peak, host_peak, amounts, false);
         }
         fn acquirePageOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
+            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
                 if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
                     if (try norms.releaseUnusedOptionalFundingOutside()) {
                         // SAME PAGE amounts, exactly one retry, no math replay.
-                        return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }});
+                        return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }});
                     }
                 };
                 return err;
@@ -1159,7 +1176,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             var parked: ?AdmissionPark = if (!unpublished) try ctx.parkForAdmission(factory.control) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
             // Resource-bearing choices are immutable for a shared backend.
-            if (!std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
             const needs_peak = if (peak) |bytes| ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
@@ -1171,8 +1188,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const old_workspace = ctx.decoder_workspace;
                 const old_vision = ctx.vision_per_item_peak;
                 const old_host = ctx.vision_host_per_item_peak;
+                var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
                 defer if (!committed) {
+                    if (new_auxiliary) |*lease| lease.release();
                     // No GPU consumer can use these increments before this
                     // gate returns. A denied page must not strand shared leases
                     // that keep all pending pages from ever entering the epoch.
@@ -1186,10 +1205,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                     if (decoder_mark != null) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 };
-                if (!ctx.auxiliary_ready.load(.acquire)) {
-                    ctx.auxiliary_lease = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
-                    ctx.auxiliary_acquisitions += 1;
-                    ctx.auxiliary_ready.store(true, .release);
+                if (needs_auxiliary) {
+                    new_auxiliary = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
                 }
                 const ActivePlan = struct { pages: usize, vision: usize, host: usize, decoder: ?@import("reader_workspace.zig").Decoder };
                 const active: ActivePlan = blk: {
@@ -1235,6 +1252,11 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                 }
                 const page_lease = try ctx.acquirePageOutside(factory, amounts, unpublished);
+                if (new_auxiliary) |lease| {
+                    ctx.auxiliary_lease = lease;
+                    ctx.auxiliary_acquisitions += 1;
+                    ctx.auxiliary_ready.store(true, .release);
+                }
                 committed = true;
                 break :admitted page_lease;
             } else try ctx.acquirePageOutside(factory, amounts, unpublished);
@@ -1251,6 +1273,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.admitted_host[slot] = host_peak;
             ctx.admitted_workspace[slot] = workspace;
             ctx.admitted_pages += 1;
+        }
+
+        pub fn hasAdmittedPages(ctx: *LightOnStreamContext) bool {
+            platform.sync.lockYielding(&ctx.controls_mutex);
+            defer ctx.controls_mutex.unlock();
+            return ctx.admitted_pages != 0;
         }
 
         pub fn register(ctx: *LightOnStreamContext, control: InferenceExecutionControl) usize {
