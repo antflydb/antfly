@@ -218,6 +218,7 @@ pub const PeriodicWorkspace = struct {
 pub const DecoderReplayScratch = struct {
     projection_argmax_bytes: usize,
     split_attention_bytes: usize,
+    quantized_input_bytes: usize = 0,
 };
 
 pub const BatchIngress = struct {
