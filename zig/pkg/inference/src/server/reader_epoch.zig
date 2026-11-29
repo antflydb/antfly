@@ -97,6 +97,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         worker_stop: std.atomic.Value(bool) = .init(false),
         worker_control: InferenceExecutionControl = .{},
         worker_kv_dtype: runtime.kv.pool.KvDType = undefined,
+        kv_dtype: runtime.kv.pool.KvDType = .f16,
         worker_steps: usize = 0,
         worker_tail_steps: usize = 0,
 
@@ -114,7 +115,15 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             dynamic_vision_batch_items: usize = 0,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
+            kv_dtype: runtime.kv.pool.KvDType = .f16,
         };
+        pub fn compatible(existing: *const anyopaque, requested: *const anyopaque) bool {
+            const ctx: *const LightOnStreamContext = @ptrCast(@alignCast(existing));
+            const factory: *const Factory = @ptrCast(@alignCast(requested));
+            return ctx.kv_dtype == factory.kv_dtype and std.meta.eql(ctx.features, factory.features) and
+                ctx.cfg.compact_qwen35_kv == factory.cfg.compact_qwen35_kv and ctx.cfg.qwen35_device_only_state == factory.cfg.qwen35_device_only_state;
+        }
+
         pub fn create(raw: *anyopaque) !*anyopaque {
             const factory: *Factory = @ptrCast(@alignCast(raw));
             const lane = try factory.model.native_reader_execution_lane.acquire(factory.control);
@@ -124,6 +133,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const a = std.heap.smp_allocator;
             const ctx = try a.create(LightOnStreamContext);
             ctx.* = .{ .allocator = a, .model = factory.model, .cfg = factory.cfg, .features = factory.features, .auxiliary_ready = .init(!factory.features.needsAuxiliary()), .budget = runtime.tier.memory.RunBudget.init(factory.limits), .lane = lane, .coordinator = runtime.scheduler.native_generate.NativeGenerateCoordinator.init(a), .manager = runtime.kv.manager.KvManager.init(a), .vision_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_host_peak = .{ .max_increments = factory.epoch_page_limit }, .decoder_peak = .{ .max_increments = factory.epoch_page_limit }, .vision_broker = executor_microbatch.Broker.init(a), .prefill_broker = executor_microbatch.Broker.init(a), .execution_id = lighton_stream_execution_id.fetchAdd(1, .monotonic) };
+            ctx.kv_dtype = factory.kv_dtype;
             if (factory.features.vision_late_seal) ctx.vision_broker.execution_mutex = &ctx.vision_seal_mutex;
             if (factory.features.prefill_late_seal) ctx.prefill_broker.execution_mutex = &ctx.prefill_seal_mutex;
             ctx.coordinator.setPolicy(factory.node.lightOnOcrPolicy(factory.physical_rows_limit));
@@ -359,7 +369,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         }
         fn admitPageInternal(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts) !model_manager_mod.GenerationAdmissionLease {
             // Resource-bearing choices are immutable for a shared backend.
-            if (!std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
+            if (ctx.kv_dtype != factory.kv_dtype or !std.meta.eql(ctx.features, factory.features) or ctx.cfg.compact_qwen35_kv != factory.cfg.compact_qwen35_kv or ctx.cfg.qwen35_device_only_state != factory.cfg.qwen35_device_only_state) return error.InvalidBatchDecodeState;
             const needs_auxiliary = !ctx.auxiliary_ready.load(.acquire);
             const needs_peak = if (peak) |bytes| ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
@@ -373,8 +383,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const old_workspace = if (factory.decoder_workspace != null) ctx.decoder_workspace else null;
                 const old_vision = if (factory.dynamic_vision_batch_items != 0) ctx.vision_per_item_peak else 0;
                 const old_host = if (factory.dynamic_vision_batch_items != 0) ctx.vision_host_per_item_peak else 0;
+                var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
                 defer if (!committed) {
+                    if (new_auxiliary) |*lease| lease.release();
                     // No GPU consumer can use these increments before this
                     // gate returns. A denied page must not strand shared leases
                     // that keep all pending pages from ever entering the epoch.
@@ -388,10 +400,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                     if (decoder_mark != null) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 };
-                if (!ctx.auxiliary_ready.load(.acquire)) {
-                    ctx.auxiliary_lease = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
-                    ctx.auxiliary_acquisitions += 1;
-                    ctx.auxiliary_ready.store(true, .release);
+                if (needs_auxiliary) {
+                    new_auxiliary = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
                 }
                 const ActivePlan = struct { pages: usize, vision: usize, host: usize, decoder: ?@import("reader_workspace.zig").Decoder };
                 const active: ActivePlan = blk: {
@@ -436,7 +446,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     try ctx.vision_host_peak.grow(bytes, factory, acquireVisionHostPeak);
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                 }
-                const lease = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }});
+                const lease = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }});
+                if (new_auxiliary) |auxiliary| {
+                    ctx.auxiliary_lease = auxiliary;
+                    ctx.auxiliary_acquisitions += 1;
+                    ctx.auxiliary_ready.store(true, .release);
+                }
                 if (index) |slot| {
                     platform.sync.lockYielding(&ctx.controls_mutex);
                     defer ctx.controls_mutex.unlock();
@@ -450,7 +465,13 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 committed = true;
                 return lease;
             }
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }});
+            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }});
+        }
+
+        pub fn hasAdmittedPages(ctx: *LightOnStreamContext) bool {
+            platform.sync.lockYielding(&ctx.controls_mutex);
+            defer ctx.controls_mutex.unlock();
+            return ctx.admitted_pages != 0;
         }
 
         pub fn register(ctx: *LightOnStreamContext, control: InferenceExecutionControl) usize {

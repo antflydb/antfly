@@ -18528,6 +18528,7 @@ pub const ExtractionInputRequest = union(enum) {
             "inputs",
             "schema",
             "options",
+            "read_cache_dtype",
         })) {
             if (try parseStructuralVariant(ExtractionRequest, allocator, source, options)) |parsed| return .{ .extraction_request = parsed };
         }
@@ -19705,6 +19706,8 @@ pub const ExtractionRequest = struct {
     inputs: ?[]const ExtractionInput = null,
     schema: ExtractionSchema,
     options: ?ExtractionOptions = null,
+    /// Optional attention cache format for the native LightOnOCR-3 reader used by the documents input. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. Applies to OCR performed for this request. Existing read artifacts reuse their published text and do not accept this option.
+    read_cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -19716,6 +19719,7 @@ pub const ExtractionRequest = struct {
         .{ "inputs", "inputs", true },
         .{ "schema", "schema", false },
         .{ "options", "options", true },
+        .{ "read_cache_dtype", "read_cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -19754,6 +19758,10 @@ pub const ExtractionRequest = struct {
         try jw.write(self.schema);
         if (self.options) |value| {
             try jw.objectField("options");
+            try jw.write(value);
+        }
+        if (self.read_cache_dtype) |value| {
+            try jw.objectField("read_cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();
@@ -34561,6 +34569,8 @@ pub const InferenceReadRequest = struct {
     prompt: ?[]const u8 = null,
     /// Maximum output tokens per page. When omitted, the selected reader model supplies its default, bounded by deployment limits. Explicit values override the model default and must fit model and server limits. Audio generator backends accept this option; Whisper uses its recognition and execution budgets and rejects an explicit max_tokens.
     max_tokens: ?i64 = null,
+    /// Optional attention cache format for a native LightOnOCR-3 image reader. The default is selected by the model and backend. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. They reduce cache memory and can change the extracted text.
+    cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -34572,6 +34582,7 @@ pub const InferenceReadRequest = struct {
         .{ "images", "images", true },
         .{ "prompt", "prompt", true },
         .{ "max_tokens", "max_tokens", true },
+        .{ "cache_dtype", "cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -34612,6 +34623,10 @@ pub const InferenceReadRequest = struct {
         }
         if (self.max_tokens) |value| {
             try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        if (self.cache_dtype) |value| {
+            try jw.objectField("cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();

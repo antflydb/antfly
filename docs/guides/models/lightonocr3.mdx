@@ -89,6 +89,96 @@ uses its reader profile; encoder-decoder readers use their decoder metadata;
 Moondream retains its caption budget; detection/recognition pipelines have no
 generative output-token default.
 
+## Compare attention cache formats
+
+Native CUDA LightOnOCR requests can set `"cache_dtype": "turbo3"` or
+`"cache_dtype": "polar4"` on `/ai/v1/read`. Use `"cache_dtype": "f16"` for
+the uncompressed GPU baseline. Omitting the field retains the current model
+and backend default. The compressed formats are experimental. They select
+ordinary paged CUDA attention, which can have different throughput from
+prepared f16 attention. They compress attention keys and values, while
+vision workspace and decoder recurrent state retain their existing formats.
+
+Use `"read_cache_dtype": "turbo3"` on `/ai/v1/extract` when a composed
+document extraction will call a native reader. Extraction from text or a
+retained reading has no new OCR to configure. Hosted and audio readers do not
+accept a reader cache override. Native `/ai/v1/generate` keeps its existing
+`cache_dtype` option, including `polar4` and `turbo3` where the selected
+generation path supports them.
+
+Compare formats on the same rendered pages with the same output ceiling and
+concurrency. Check completion, character error rate, table cell content and
+structure, page-tail text, GPU memory, and pages per second. Qualify dense
+tables separately from short pages. A smaller cache can improve concurrency,
+while compressed decode kernels and changed output can offset that gain.
+
+On contention, keep the existing memory and request limits in force. Pending
+pages wait for capacity while active pages advance. A reader response with
+`MODEL_RESOURCE_BUSY` includes `Retry-After`; use `X-Request-ID` to look up
+the matching server event.
+
+## Run quantized models with llama.cpp
+
+Run a recent `llama-server` on the GPU host. Use the GGUF decoder and matching
+FP16 vision projector from the same model size. This example uses
+[LightOnOCR-3-0.8B Q4_K_M](https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/tree/main).
+The [0.8B](https://huggingface.co/richardyoung/LightOnOCR-3-0.8B-GGUF/tree/main)
+and [4B](https://huggingface.co/richardyoung/LightOnOCR-3-4B-GGUF/tree/main)
+repositories both supply Q4_K_M and Q8_0.
+
+```sh
+llama-server --model LightOnOCR-3-0.8B-Q4_K_M.gguf \
+  --mmproj mmproj-LightOnOCR-3-0.8B-F16.gguf \
+  --alias lighton-ocr --reasoning off -ngl 99 -c 8192 --parallel 1 \
+  --host 127.0.0.1 --port 18090
+```
+
+Register it in Antfly's runtime configuration as an OpenAI-compatible reader.
+
+```json
+{
+  "readers": {
+    "lighton-quantized": {
+      "provider": "openai",
+      "base_url": "http://127.0.0.1:18090/v1",
+      "model": "lighton-ocr",
+      "prompt": "",
+      "max_tokens": 4096
+    }
+  }
+}
+```
+
+The empty prompt sends an image-only message for transcription. Set the prompt
+to `grounding` for LightOnOCR's labeled layout output. Use
+`readers/lighton-quantized` as the model in Antfly's `/ai/v1/read` request.
+To serve the OCR API without a database process, use
+`antfly inference run --config inference.json`. To build the focused
+executable from source, run the following from the repository root:
+
+```sh
+cd zig/pkg/inference
+zig build http-server -Doptimize=ReleaseSafe -Dmetal=false
+zig-out/bin/antfly-inference-http-server run --config inference.json
+```
+
+llama.cpp owns GPU execution in this deployment. The inference-only listener
+defaults to `127.0.0.1:8090`. An explicit HTTP or HTTPS endpoint opts an OpenAI reader into hosted alias
+registration. Existing readers that use the shared provider default can coexist
+with these aliases. Endpoint precedence is `base_url`, then `url`, then
+`api_url`. The listener validates the full image batch before sending one
+completion per page. Set `hosted_parallelism` between 1 and 8 to limit the
+number of simultaneous page completions within each request. It defaults to 1,
+and results retain input order. The deployment output-token ceiling bounds the
+reader default. Explicit request values above that ceiling are rejected.
+These aliases accept `images` without artifact retention.
+For a standalone database deployment, enable
+[public inference](/docs/reference/inference-gateway#public-execution-policy)
+to call that route.
+For inline ingestion configuration, use the same reader object under `ocr.reader`.
+If llama-server runs on a separate machine, set `base_url` to an endpoint
+reachable from Antfly, such as a local SSH forwarded port.
+
 ## Read documents during ingestion
 
 To OCR scanned PDF pages and images as they are indexed, name the model as the

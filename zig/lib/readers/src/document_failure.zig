@@ -41,6 +41,7 @@ const terminal = .{
     error.DocumentArtifactExpired,            error.UnsupportedAudioReadCapability,
     error.AudioTooLong,                       error.UnsupportedAudioInput,
     error.InvalidTranscriptionLanguage,       error.SpeakerModelUnavailable,
+    error.InvalidReadCacheDType,              error.UnsupportedReadCacheDType,
     error.ReadOutputTruncated,
 };
 const transient = .{

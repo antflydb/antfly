@@ -9019,6 +9019,39 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     };
 }
 
+/// Called only on an unpublished eager load. Lazy stores and independently
+/// packed owners have future weight residency obligations and keep their plan.
+pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
+    if (comptime !build_options.enable_cuda) return null;
+    if (session.vtable != &arch_vtable) return null;
+    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (owner.backend_type != .cuda) return null;
+    const compute = owner.backend_data.cuda.compute;
+    const eager = (owner.arch_config == .whisper and compute.capability_profile == .whisper) or
+        (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
+    if (!eager or compute.lazy_host_store != null or compute.a4b_inference != null or
+        compute.resident_training_cache or compute.stats.resident_weight_bytes == 0) return null;
+    return @max(compute.stats.resident_weight_bytes, compute.ctx.device_allocations.snapshot().physical_live);
+}
+
+pub const CudaMemoryPhase = enum { load, vision, prefill, decode, encoder, retirement };
+
+/// The caller pins the loaded session. This observes the context's accounting
+/// ledger only, so it does not need to synchronize the device or take its
+/// execution lane. The allocation snapshot includes concurrent users of it.
+pub fn traceCudaMemoryPhase(session: Session, model_key: u64, phase: CudaMemoryPhase, request: runtime.tier.memory.AdmissionAmounts) void {
+    if (comptime !build_options.enable_cuda) return;
+    if (session.vtable != &arch_vtable) return;
+    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (owner.backend_type != .cuda) return;
+    const allocated = owner.backend_data.cuda.compute.ctx.device_allocations.snapshot();
+    const residency = if (session.run_admission) |admission| admission.requiredResidency().total() catch runtime.tier.memory.AdmissionAmounts{} else runtime.tier.memory.AdmissionAmounts{};
+    std.log.info("inference_memory_phase model_key={x} phase={s} resident_backend_bytes={d} request_kv_bytes={d} request_scratch_bytes={d} allocated_bytes={d} allocated_kv_bytes={d} pending_bytes={d}", .{
+        model_key,               @tagName(phase),                                                                                         residency.backendTotalBytes(),            request.backend_kv_bytes, request.backend_scratch_bytes,
+        allocated.physical_live, allocated.purpose_live[@backingInt(@import("../ops/cuda/allocation_budget.zig").OwnedPurpose.kv_state)], allocated.live - allocated.physical_live,
+    });
+}
+
 /// Compatibility accessor; scheduling and residency consume the same backend contract.
 pub fn getEagerCudaMirrorWeightBytes(session: Session) ?usize {
     return session.executionCapabilities().measured_resident_weights;
@@ -9438,6 +9471,12 @@ pub const WhisperNativeDecoder = struct {
     cache: whisper_arch.DecodeCache,
     gate: ?*std.atomic.Mutex,
 
+    permit: ?@import("../backends/session.zig").RunPermit = null,
+
+    pub fn admittedRunAmounts(self: *const WhisperNativeDecoder) @import("../runtime/tier/memory.zig").AdmissionAmounts {
+        return if (self.permit) |permit| if (permit.lease) |lease| lease.amounts else .{} else .{};
+    }
+
     /// Logits (`[vocab_size]` f32) for the last of `tokens`, which must be
     /// the tokens not yet decoded (`tokens.len >= 1`).
     pub fn step(self: *WhisperNativeDecoder, tokens: []const i64) ![]f32 {
@@ -9495,6 +9534,7 @@ pub const WhisperNativeDecoder = struct {
         self.cb.backend.free(self.encoder_hidden);
         self.cb.deinit();
         if (self.gate) |gate| gate.unlock();
+        if (self.permit) |*permit| permit.deinit();
         self.* = undefined;
     }
 };
@@ -9516,6 +9556,18 @@ pub fn whisperNativeDecoder(
         else => return null,
     };
     if (encoder_hidden.len != enc_seq * cfg.d_model) return error.InvalidInputShape;
+    // The release decoder keeps contiguous f32 self and cross KV. Admit
+    // both slabs before taking the model gate so a failed lease can wait.
+    var permit: ?@import("../backends/session.zig").RunPermit = null;
+    if (session.backend() == .cuda and session.run_admission != null) {
+        const rows = std.math.add(usize, enc_seq, @max(1, cfg.max_target_positions)) catch return error.ResourceLimitExceeded;
+        const layer_width = std.math.mul(usize, cfg.d_model, cfg.decoder_layers) catch return error.ResourceLimitExceeded;
+        const elements = std.math.mul(usize, rows, layer_width) catch return error.ResourceLimitExceeded;
+        const bytes = std.math.mul(usize, elements, 2 * @sizeOf(f32)) catch return error.ResourceLimitExceeded;
+        const staging = std.math.mul(usize, std.mem.sliceAsBytes(encoder_hidden).len, 6) catch return error.ResourceLimitExceeded;
+        permit = try session.admitRetainedDeviceKv(bytes, staging);
+    }
+    errdefer if (permit) |*held| held.deinit();
     const gate = session.execution_gate;
     if (gate) |mutex| {
         if (control) |active| try active.lock(mutex) else while (!mutex.tryLock()) std.atomic.spinLoopHint();
@@ -9539,6 +9591,7 @@ pub fn whisperNativeDecoder(
         .config = cfg,
         .encoder_hidden = encoder_ct,
         .cache = cache,
+        .permit = permit,
         .gate = gate,
     };
 }

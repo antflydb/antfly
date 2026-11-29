@@ -19,6 +19,64 @@ const std = @import("std");
 const platform = @import("antfly_platform");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
+/// Only observed numerical cohort progress extends admission grace; retrying
+/// the same denied lease is not progress. Cold creators have no running cohort.
+pub const AdmissionWait = struct {
+    last_progress_ns: u64,
+    observed_steps: u64 = 0,
+    retry_delay_ns: u64 = std.time.ns_per_ms,
+    retried_changed_epoch: bool = false,
+
+    pub fn nextRetryDelayNs(self: *AdmissionWait) u64 {
+        const delay = self.retry_delay_ns;
+        self.retry_delay_ns = @min(delay * 2, 10 * std.time.ns_per_ms);
+        return delay;
+    }
+
+    /// External pressure and progress can change without a ledger refund.
+    const watchdog_ns = 100 * std.time.ns_per_ms;
+
+    pub fn canRetry(self: *AdmissionWait, now: u64, steps: ?u64, deadline: ?u64) bool {
+        if (self.expired(now, steps)) return false;
+        return if (deadline) |end| end -| now > watchdog_ns else true;
+    }
+
+    pub fn waitForRetry(
+        self: *AdmissionWait,
+        control: Control,
+        controller: ?*@import("../runtime/tier/memory.zig").AdmissionController,
+        observed_capacity: u32,
+        now: u64,
+    ) !void {
+        if (controller) |capacity| {
+            if (control.io) |io| {
+                const remaining = if (control.deadline_ns) |end| end -| now else std.math.maxInt(u64);
+                const current = capacity.capacityEpoch();
+                if (current != observed_capacity and !self.retried_changed_epoch) {
+                    self.retried_changed_epoch = true;
+                    return;
+                }
+                // A failed compound reservation can refund its own charge.
+                // Repeated self-refunds must not turn the wait into a spin.
+                self.retried_changed_epoch = false;
+                try capacity.waitForCapacityChange(io, current, @min(watchdog_ns, remaining -| watchdog_ns));
+                return;
+            }
+        }
+        platform.time.sleepNs(self.nextRetryDelayNs());
+    }
+
+    pub fn expired(self: *AdmissionWait, now: u64, steps: ?u64) bool {
+        if (steps) |current| {
+            if (current != self.observed_steps) {
+                self.observed_steps = current;
+                self.last_progress_ns = now;
+            }
+        }
+        return now -| self.last_progress_ns >= 30 * std.time.ns_per_s;
+    }
+};
+
 pub const Pool = struct {
     pub const max_capacity: usize = 128;
     mutex: std.atomic.Mutex = .unlocked,
@@ -83,6 +141,14 @@ pub const Pool = struct {
     }
 
     pub fn joinBounded(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void) !Lease {
+        return self.joinBoundedMatching(control, capacity, max_epoch_joins, factory, create, destroy, struct {
+            fn compatible(_: *const anyopaque, _: *const anyopaque) bool {
+                return true;
+            }
+        }.compatible);
+    }
+
+    pub fn joinBoundedMatching(self: *Pool, control: Control, capacity: usize, max_epoch_joins: usize, factory: *anyopaque, create: *const fn (*anyopaque) anyerror!*anyopaque, destroy: *const fn (*anyopaque) void, comptime compatible: fn (*const anyopaque, *const anyopaque) bool) !Lease {
         if (capacity == 0 or capacity > max_capacity or max_epoch_joins < capacity or max_epoch_joins > 256) return error.InvalidReaderCapacity;
         var waiter = Waiter{ .io = control.io };
         var attached = false;
@@ -99,7 +165,7 @@ pub const Pool = struct {
             }
             // Bound each epoch as well as its instantaneous occupancy so a
             // permanent stream cannot monopolize the model execution lane.
-            if (self.users < capacity and (self.context == null or self.joins < self.max_epoch_joins)) {
+            if (self.users < capacity and (self.context == null or (self.joins < self.max_epoch_joins and compatible(self.context.?, factory)))) {
                 if (self.context == null) {
                     self.context = create(factory) catch |err| {
                         self.mutex.unlock();

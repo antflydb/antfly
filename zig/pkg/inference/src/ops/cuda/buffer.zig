@@ -144,12 +144,17 @@ pub const DeviceBuffer = struct {
     /// Original allocation size, independent of a logical view's length.
     /// Non-owning descriptors constructed from pointers have no charge.
     allocation_bytes: usize = 0,
+    allocation_purpose: @import("allocation_budget.zig").OwnedPurpose = .unclassified,
     allocation_token: ?allocation_ledger.Token = null,
     /// Suballocations of a graph arena cannot be freed through an op's direct
     /// error cleanup. The arena owner alone releases their physical storage.
     borrowed: bool = false,
 
     pub fn alloc(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
+        return allocWithPurpose(ctx, len, .unclassified);
+    }
+
+    pub fn allocWithPurpose(ctx: *context_mod.CudaContext, len: usize, purpose: @import("allocation_budget.zig").OwnedPurpose) driver_mod.Error!DeviceBuffer {
         if (len == 0) return .{};
         try ctx.makeCurrent();
         try ctx.device_allocations.reserve(len);
@@ -171,8 +176,31 @@ pub const DeviceBuffer = struct {
             std.log.err("CUDA cuMemAlloc failed: bytes={d} error={s} ({s})", .{ len, ctx.driver.errorName(result), ctx.driver.errorString(result) });
             return error.CudaDriverError;
         }
-        allocation_ledger.process.publish(token, ptr);
-        return .{ .ptr = ptr, .len = len, .allocation_bytes = len, .allocation_token = token };
+        allocation_ledger.process.publish(token, ptr, purpose);
+        ctx.device_allocations.allocatedWithPurpose(len, purpose);
+        return .{ .ptr = ptr, .len = len, .allocation_bytes = len, .allocation_purpose = purpose, .allocation_token = token };
+    }
+
+    /// Retained owners must preserve both the address and its physical charge
+    /// on driver failure. Legacy free keeps its existing best-effort contract.
+    pub fn freeChecked(self: *DeviceBuffer, ctx: *context_mod.CudaContext) !usize {
+        if (self.borrowed) {
+            self.* = .{};
+            return 0;
+        }
+        if (self.ptr == 0) return 0;
+        if (self.allocation_token) |token| if (!allocation_ledger.process.isLive(token)) {
+            self.* = .{};
+            return 0;
+        };
+        try ctx.makeCurrent();
+        const bytes = self.allocation_bytes;
+        const result = ctx.driver.fns.cuMemFree(self.ptr);
+        if (result != driver_mod.CUDA_SUCCESS) return error.CudaDriverError;
+        ctx.device_allocations.freedWithPurpose(bytes, self.allocation_purpose);
+        if (self.allocation_token) |token| allocation_ledger.process.release(token);
+        self.* = .{};
+        return bytes;
     }
 
     pub fn free(self: *DeviceBuffer, ctx: *context_mod.CudaContext) void {
@@ -193,7 +221,7 @@ pub const DeviceBuffer = struct {
             };
             const result = if (current) ctx.driver.fns.cuMemFree(self.ptr) else @as(driver_mod.CUresult, 201);
             if (result == driver_mod.CUDA_SUCCESS) {
-                ctx.device_allocations.release(self.allocation_bytes);
+                ctx.device_allocations.freedWithPurpose(self.allocation_bytes, self.allocation_purpose);
                 if (self.allocation_token) |token| allocation_ledger.process.release(token);
             } else {
                 // The process ledger retains the pointer, context identity,

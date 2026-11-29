@@ -7893,6 +7893,9 @@ const CudaKvDeviceStorage = struct {
     compute: *CudaCompute,
     dtype: kv_pool_mod.KvDType,
     layers: std.AutoHashMapUnmanaged(u64, CudaKvLayer) = .{},
+    // The growth copies read these spans on the compute stream. Keep them
+    // with KV until retirement, outside the generic reusable scratch cache.
+    retired_growth: std.ArrayList(buffer_mod.DeviceBuffer) = .empty,
     revision: u64 = 0,
     match_binding: ?*AttentionMatchBinding = null,
 
@@ -7906,7 +7909,19 @@ const CudaKvDeviceStorage = struct {
         return self;
     }
 
+    fn drainRetiredGrowth(self: *CudaKvDeviceStorage) !void {
+        if (self.retired_growth.items.len == 0) return;
+        try self.compute.ctx.synchronize();
+        while (self.retired_growth.items.len != 0) {
+            const buffer = &self.retired_growth.items[self.retired_growth.items.len - 1];
+            _ = try buffer.freeChecked(&self.compute.ctx);
+            _ = self.retired_growth.pop();
+        }
+    }
+
     pub fn deinit(self: *CudaKvDeviceStorage) void {
+        self.drainRetiredGrowth() catch platform.inference_process_supervisor.restartWorker();
+        self.retired_growth.deinit(self.allocator);
         if (self.match_binding) |binding| {
             binding.deinit();
             self.allocator.destroy(binding);
@@ -8099,23 +8114,20 @@ const CudaKvDeviceStorage = struct {
             const new_capacity = if (capacity_limit) |limit| @min(growth_capacity, limit) else growth_capacity;
             const k_bytes = try checkedMul(new_capacity, key_row_bytes);
             const v_bytes = try checkedMul(new_capacity, value_row_bytes);
-            var new_k = try buffer_mod.DeviceBuffer.alloc(&self.compute.ctx, k_bytes);
+            var new_k = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, k_bytes, .kv_state);
             errdefer new_k.free(&self.compute.ctx);
-            var new_v = try buffer_mod.DeviceBuffer.alloc(&self.compute.ctx, v_bytes);
+            var new_v = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.compute.ctx, v_bytes, .kv_state);
             errdefer new_v.free(&self.compute.ctx);
             self.compute.noteDeviceBytes(try checkedAdd(k_bytes, v_bytes));
             if (layer.capacity_tokens != 0) {
+                try self.retired_growth.ensureUnusedCapacity(self.allocator, 2);
                 const old_k_bytes = try checkedMul(layer.capacity_tokens, key_row_bytes);
                 const old_v_bytes = try checkedMul(layer.capacity_tokens, value_row_bytes);
                 try new_k.copyFromDevice(&self.compute.ctx, layer.k, old_k_bytes);
                 try new_v.copyFromDevice(&self.compute.ctx, layer.v, old_v_bytes);
+                self.retired_growth.appendAssumeCapacity(layer.k);
+                self.retired_growth.appendAssumeCapacity(layer.v);
             }
-            // The old-to-new copies are asynchronous on the CUDA stream.
-            // Releasing through the compute cache/deferred-free path keeps
-            // the source allocations alive until ordered stream work can no
-            // longer reference them; cuMemFree here races the growth copy.
-            releaseDeviceBuffer(self.compute, &layer.k);
-            releaseDeviceBuffer(self.compute, &layer.v);
             layer.k = new_k;
             layer.v = new_v;
             layer.capacity_tokens = new_capacity;
@@ -8295,6 +8307,7 @@ const CudaKvDeviceStorage = struct {
     fn releaseSequence(ctx: *anyopaque, sequence_id: kv_storage_runtime.SequenceId) void {
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
         if (self.compute.lighton_decode_graph_enabled) self.compute.lighton_decode_graph.invalidate(&self.compute.ctx);
+        self.drainRetiredGrowth() catch platform.inference_process_supervisor.restartWorker();
         if (self.match_binding) |binding| if (binding.sequence == sequence_id) {
             binding.deinit();
             self.allocator.destroy(binding);
@@ -33235,6 +33248,7 @@ test "CUDA prefill KV reservation preserves allocations and page table through a
     defer compute.deinit();
     var storage: CudaKvDeviceStorage = .{ .allocator = a, .compute = &compute, .dtype = .f16 };
     defer storage.deinit();
+    const baseline = compute.ctx.device_allocations.snapshot().physical_live;
     const blocks = [_]u32{ 0, 1, 2, 3 };
     var write = kv_storage_runtime.KvSuffixWrite{
         .sequence_id = 0,
@@ -33282,6 +33296,10 @@ test "CUDA prefill KV reservation preserves allocations and page table through a
     write.suffix_token_count = 1;
     try std.testing.expectError(error.InvalidPagedKvState, storage.ensureLayer(write));
     try std.testing.expectEqual(grown_allocated, compute.ctx.device_allocations.snapshot().live);
+    try std.testing.expectEqual(@as(usize, 2), storage.retired_growth.items.len);
+    CudaKvDeviceStorage.releaseSequence(&storage, 0);
+    try std.testing.expectEqual(@as(usize, 0), storage.retired_growth.items.len);
+    try std.testing.expectEqual(baseline, compute.ctx.device_allocations.snapshot().physical_live);
 }
 
 test "attention match CUDA authoritative snapshot batches large half and float reads" {

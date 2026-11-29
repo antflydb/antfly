@@ -23,21 +23,28 @@ const std = @import("std");
 /// Module storage, NVDEC and vendor-library-private allocations are excluded.
 pub var process_device_allocations: Budget = .{};
 
+pub const OwnedPurpose = enum { unclassified, kv_state, model_cache, command_workspace };
+const purpose_count = @typeInfo(OwnedPurpose).@"enum".field_names.len;
+
 pub const Budget = struct {
     mutex: std.atomic.Mutex = .unlocked,
     limit: usize = std.math.maxInt(usize),
     live: usize = 0,
     peak: usize = 0,
+    physical_live: usize = 0,
+    physical_peak: usize = 0,
+    frees: u64 = 0,
+    purpose_live: [purpose_count]u64 = @splat(0),
     /// Stable identity used by the process allocation ledger across moves of
     /// a model's CudaContext value. Assigned lazily under the ledger lock.
     owner_id: u64 = 0,
 
-    pub const Snapshot = struct { limit: usize, live: usize, peak: usize };
+    pub const Snapshot = struct { limit: usize, live: usize, peak: usize, physical_live: usize, physical_peak: usize, frees: u64, purpose_live: [purpose_count]u64 };
 
     pub fn snapshot(self: *Budget) Snapshot {
         while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.mutex.unlock();
-        return .{ .limit = self.limit, .live = self.live, .peak = self.peak };
+        return .{ .limit = self.limit, .live = self.live, .peak = self.peak, .physical_live = self.physical_live, .physical_peak = self.physical_peak, .frees = self.frees, .purpose_live = self.purpose_live };
     }
 
     pub fn setLimit(self: *Budget, limit: usize) error{CudaMemoryLimitExceeded}!void {
@@ -53,6 +60,26 @@ pub const Budget = struct {
         if (bytes > self.limit - self.live) return error.CudaMemoryLimitExceeded;
         self.live += bytes;
         self.peak = @max(self.peak, self.live);
+    }
+
+    pub fn allocatedWithPurpose(self: *Budget, bytes: usize, purpose: OwnedPurpose) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        std.debug.assert(bytes <= self.live - self.physical_live);
+        self.physical_live += bytes;
+        self.purpose_live[@backingInt(purpose)] += bytes;
+        self.physical_peak = @max(self.physical_peak, self.physical_live);
+    }
+
+    pub fn freedWithPurpose(self: *Budget, bytes: usize, purpose: OwnedPurpose) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.mutex.unlock();
+        const index = @backingInt(purpose);
+        std.debug.assert(bytes <= self.physical_live and bytes <= self.purpose_live[index]);
+        self.physical_live -= bytes;
+        self.purpose_live[index] -= bytes;
+        self.live -= bytes;
+        self.frees +%= 1;
     }
 
     pub fn release(self: *Budget, bytes: usize) void {

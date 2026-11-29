@@ -159,6 +159,7 @@ pub const TranscriptionPipeline = struct {
     /// allocations. Queued/microbatched and accelerator runs keep their own
     /// execution ownership and must not borrow this request-local credit.
     native_workspace: ?*@import("../backends/admitted_allocator.zig").AdmittedAllocator = null,
+    memory_trace_model_key: ?u64 = null,
     batch_dispatch: ?@import("../server/tensor_microbatch.zig").Dispatch = null,
     allocator: std.mem.Allocator,
     encoder: backends.Session,
@@ -260,6 +261,7 @@ pub const TranscriptionPipeline = struct {
         prompt_prefix: []const i32,
     ) !TranscribeResult {
         try self.output_token_budget.check();
+        defer if (self.memory_trace_model_key) |key| session_factory.traceCudaMemoryPhase(self.decoder, key, .retirement, .{});
         const consumed_before = self.output_token_budget.consumed;
         if (self.execution_control) |control| try control.update(.tokenizing, 0, 1);
         const allocator = self.allocator;
@@ -285,18 +287,33 @@ pub const TranscriptionPipeline = struct {
         // Request-owned CPU preprocessing is admitted as it allocates. The
         // physical dispatcher decides whether execution borrows that owner or
         // belongs to a fused batch; queued requests must not prepay idle peaks.
-        var encoder_permit: ?@import("../backends/session.zig").RunPermit = if (self.native_workspace != null) null else try self.encoder.admit(planned);
+        var device_waiter: @import("../runtime/tier/memory.zig").DeviceWaiter = .{};
+        defer if (device_waiter.queued) self.encoder.run_admission.?.controller.dequeueDeviceStart(&device_waiter);
+        var encoder_permit: ?@import("../backends/session.zig").RunPermit = if (self.native_workspace != null)
+            null
+        else if (self.execution_control) |control|
+            try self.encoder.admitOrderedDeviceStart(planned, control, &device_waiter)
+        else
+            try self.encoder.admit(planned);
         defer if (encoder_permit) |*permit| permit.deinit();
 
         const mel_started = platform.time.monotonicNs();
         const mel = try audio.whisperMelFromPcmSecondsMels(allocator, samples, sample_rate, context_seconds, @intCast(n_mels));
-        defer allocator.free(mel);
+        var mel_owned = true;
+        defer if (mel_owned) allocator.free(mel);
         timing.mel_ns = platform.time.monotonicNs() -| mel_started;
 
         // 1. Run encoder on [1, n_mels, n_frames] log-mel input.
         const encoder_started = platform.time.monotonicNs();
-        var mel_tensor = try backends.Tensor.initFloat32(allocator, "input_features", &mel_shape, mel);
-        defer mel_tensor.deinit();
+        var mel_tensor = try backends.Tensor.initFloat32Owned(allocator, "input_features", &mel_shape, mel);
+        mel_owned = false;
+        var tensor_owned = true;
+        defer if (tensor_owned) mel_tensor.deinit();
+        if (self.memory_trace_model_key) |key| {
+            const held: @import("../runtime/tier/memory.zig").AdmissionAmounts =
+                if (encoder_permit) |permit| if (permit.lease) |lease| lease.amounts else .{} else .{};
+            session_factory.traceCudaMemoryPhase(self.encoder, key, .encoder, held);
+        }
         const encoder_outputs = if (self.batch_dispatch) |dispatch|
             try dispatch.run(allocator, self.encoder, if (encoder_permit) |*permit| permit else null, null, &.{mel_tensor}, self.execution_control)
         else
@@ -308,6 +325,8 @@ pub const TranscriptionPipeline = struct {
             }
             allocator.free(encoder_outputs);
         }
+        mel_tensor.deinit();
+        tensor_owned = false;
         if (encoder_outputs.len == 0) return error.NoEncoderOutput;
         // Serial CPU outputs retain allocation credit; batched outputs retain
         // the physical batch's output lease. Neither retains the encoder peak.
@@ -324,7 +343,7 @@ pub const TranscriptionPipeline = struct {
         defer if (chosen) |*attempt| attempt.deinit(allocator);
         for (temperatures, 0..) |temperature, attempt_index| {
             if (attempt_index > 0 and (!self.config.temperature_fallback or self.output_token_budget.remaining == 0)) break;
-            var attempt = try self.decodeAttempt(encoder_outputs[0], enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing);
+            var attempt = try self.decodeAttempt(encoder_outputs[0], enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
             errdefer attempt.deinit(allocator);
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
                 attempt.avg_logprob < self.config.logprob_threshold;
@@ -436,6 +455,39 @@ pub const TranscriptionPipeline = struct {
         }
     };
 
+    fn prepareDecoder(
+        self: *TranscriptionPipeline,
+        encoder: backends.Tensor,
+        enc_seq_len: usize,
+        waiter: *@import("../runtime/tier/memory.zig").DeviceWaiter,
+    ) !?session_factory.WhisperNativeDecoder {
+        const decoder = self.decoder.withAdmissionControl(self.execution_control);
+        while (true) {
+            return session_factory.whisperNativeDecoder(decoder, self.allocator, self.execution_control, encoder.asFloat32(), enc_seq_len) catch |err| {
+                if (err != error.ResourceTemporarilyUnavailable or waiter.wait_deadline_ns == 0) return err;
+                const control = self.execution_control orelse return err;
+                const controller = (self.decoder.run_admission orelse return err).controller;
+                if (controller != (self.encoder.run_admission orelse return err).controller) return err;
+                // Init has unwound its tentative leases and provider gates.
+                // Observe after that unwind so our own refunds do not spin
+                // the loop. No tokens have run and the encoder stays owned.
+                try control.check();
+                const remaining = waiter.wait_deadline_ns -| platform.time.monotonicNs();
+                if (remaining <= 100 * std.time.ns_per_ms) return err;
+                const epoch = controller.capacityEpoch();
+                if (!waiter.queued and !controller.tryProtectDeviceContinuation(waiter)) return err;
+                if (control.io) |io| {
+                    try controller.waitForCapacityChange(io, epoch, 100 * std.time.ns_per_ms);
+                } else {
+                    platform.time.sleepNs(100 * std.time.ns_per_ms);
+                }
+                try control.check();
+                if (platform.time.monotonicNs() >= waiter.wait_deadline_ns) return err;
+                continue;
+            };
+        }
+    }
+
     fn decodeAttempt(
         self: *TranscriptionPipeline,
         encoder_output: backends.Tensor,
@@ -445,6 +497,7 @@ pub const TranscriptionPipeline = struct {
         temperature: f32,
         seed: usize,
         timing: *Timing,
+        waiter: *@import("../runtime/tier/memory.zig").DeviceWaiter,
     ) !Attempt {
         try self.output_token_budget.check();
         const allocator = self.allocator;
@@ -487,14 +540,12 @@ pub const TranscriptionPipeline = struct {
         // Native Whisper sessions decode through the KV cache; ONNX merged
         // bundles keep their own incremental state; anything else re-runs
         // the full prefix per step.
-        var native_decoder: ?session_factory.WhisperNativeDecoder = try session_factory.whisperNativeDecoder(
-            self.decoder,
-            allocator,
-            self.execution_control,
-            encoder_output.asFloat32(),
-            enc_seq_len,
-        );
+        var native_decoder = try self.prepareDecoder(encoder_output, enc_seq_len, waiter);
         defer if (native_decoder) |*decoder| decoder.deinit();
+        if (self.memory_trace_model_key) |key| {
+            const held: @import("../runtime/tier/memory.zig").AdmissionAmounts = if (native_decoder) |*decoder| decoder.admittedRunAmounts() else .{};
+            session_factory.traceCudaMemoryPhase(self.decoder, key, .decode, held);
+        }
         timing.kv_cached = native_decoder != null;
         var incremental = if (native_decoder != null) null else @import("seq2seq_decode.zig").State.init(allocator, self.decoder, encoder_output, enc_mask, self.config.vocab_size);
         defer if (incremental) |*state| state.deinit();
