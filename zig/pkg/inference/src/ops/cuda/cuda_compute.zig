@@ -42264,9 +42264,8 @@ fn physicalReplayTensorSupportedOp(ctx: *anyopaque, value: CT) bool {
         return tensor.buffer.ptr == tensorFromCt(lease.tensor).buffer.ptr and lease.hostIndicesCertified(certificate.extent, certificate.generation, tensor.buffer.len);
     }
     if (tensor.dtype == .f16) {
-        const lease = tensor.physical_lease orelse return false;
-        return lease.backend.ptr == ctx and acceptsPhysicalImplementation(lease.backend.vtable) and
-            tensor.quant_type == null and tensor.tc_quant == null;
+        return tensor.quant_type == null and tensor.tc_quant == null and
+            localPhysicalLeaseCovers(compute, tensor);
     }
     return tensor.dtype == .f32 and tensor.quant_type == null and tensor.tc_quant == null and tensor.bf16_mirror.ptr == 0 and boundaryMixedWeight(compute, tensor) == null;
 }
@@ -42375,7 +42374,9 @@ inline fn retainAssignedCaptureOperands(self: *CudaCompute, request: ops.kernel_
 
 fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    if (request.storage.backend.ptr != ctx or !acceptsPhysicalImplementation(request.storage.backend.vtable)) return error.ForeignPhysicalExecutionScope;
     const source = tensorFromCt(request.storage.tensor);
+    const available = @min(source.buffer.len, request.storage.byte_size);
     if (request.layout_source) |prototype| {
         if (request.byte_offset != 0) return null;
         const original = tensorFromCt(prototype);
@@ -42385,7 +42386,7 @@ fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) any
             .i64 => .i64,
             else => return null,
         };
-        if (original.dtype != dtype or original.quant_type != null or original.buffer.len > request.storage.byte_size) return null;
+        if (original.dtype != dtype or original.quant_type != null or original.buffer.len > available) return null;
         const shape = try self.allocator.dupe(i64, original.shape);
         errdefer self.allocator.free(shape);
         const view = try createTensorWithDType(self, .{ .ptr = source.buffer.ptr, .len = original.buffer.len }, shape, original.elem_count, dtype);
@@ -42406,7 +42407,7 @@ fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) any
     }
     const bytes = try checkedMul(count, request.dtype.byteSize());
     if (request.byte_offset % request.dtype.byteSize() != 0 or
-        request.byte_offset > source.buffer.len or bytes > source.buffer.len - request.byte_offset) return error.InvalidShape;
+        request.byte_offset > available or bytes > available - request.byte_offset) return error.InvalidShape;
     const offset_ptr = try std.math.add(u64, source.buffer.ptr, request.byte_offset);
     if (self.debug_cuda_graph_capture_active) try self.capturing_physical_storage.retain(self.allocator, request.storage);
     const dtype: tensor_mod.DType = switch (request.dtype) {
@@ -43393,9 +43394,18 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
     return true;
 }
 
-fn requireLocalCaptureLease(self: *CudaCompute, value: CT) !void {
-    const lease = tensorFromCt(value).physical_lease orelse return error.InvalidPreparedKernelRoute;
-    if (lease.backend.ptr != @as(*anyopaque, @ptrCast(self)) or !acceptsPhysicalImplementation(lease.backend.vtable)) return error.InvalidPreparedKernelRoute;
+fn localPhysicalLeaseCovers(self: *const CudaCompute, tensor: *const CudaTensor) bool {
+    const lease = tensor.physical_lease orelse return false;
+    if (lease.backend.ptr != @as(*const anyopaque, @ptrCast(self)) or !acceptsPhysicalImplementation(lease.backend.vtable)) return false;
+    const root = tensorFromCt(lease.tensor);
+    if (root.buffer.ptr == 0 or tensor.buffer.ptr < root.buffer.ptr) return false;
+    const offset = tensor.buffer.ptr - root.buffer.ptr;
+    const available = @min(root.buffer.len, lease.byte_size);
+    return offset <= available and tensor.buffer.len <= available - @as(usize, @intCast(offset));
+}
+
+fn requireLocalCaptureLease(self: *const CudaCompute, value: CT) !void {
+    if (!localPhysicalLeaseCovers(self, tensorFromCt(value))) return error.InvalidPreparedKernelRoute;
 }
 
 fn assignedKernelWorkspaceOp(ctx: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) anyerror!ops.kernel_descriptor.WorkspaceRequirement {
@@ -63747,6 +63757,15 @@ fn testAssignedStaticCrossAttention(comptime dtype: ops.GraphDType, comptime key
     try tensorFromCt(k).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&zeros));
     try tensorFromCt(v).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&zeros));
     try std.testing.expect(physicalReplayTensorSupportedOp(&compute, k));
+    var outside = tensorFromCt(k).*;
+    outside.buffer.ptr += kv_lease.byte_size;
+    try std.testing.expectError(error.InvalidPreparedKernelRoute, requireLocalCaptureLease(&compute, &outside));
+    try std.testing.expectError(error.InvalidShape, physicalTensorViewOp(&compute, .{
+        .storage = kv_lease,
+        .shape = &.{ keys, 64 },
+        .dtype = dtype,
+        .byte_offset = kv_lease.byte_size,
+    }));
     const out = try physicalTensor(&cb, &row, &.{ 1, 64 });
     defer cb.free(out);
     const bytes = selected.requirements.workspace.byte_size;
