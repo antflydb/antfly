@@ -2669,10 +2669,10 @@ const ExperimentalPostingReadState = struct {
     vector_directory: ?vectorindex_hbc_vector_directory.Reader = null,
     quantized_directory: ?vectorindex_quantized_directory.VerifiedReader = null,
     delta_scan_blocks: std.AutoHashMapUnmanaged(u64, DeltaScanBlock) = .empty,
-    /// Latest immutable mutation that invalidates a leaf's serving row. Built
+    /// Postings with an immutable mutation above the base directory. Built
     /// from authenticated segment indexes, not payloads, before publication.
     /// Queries must still check recovered WAL/overlay mutations separately.
-    leaf_scan_shadow_segments: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    leaf_scan_shadow_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
     leaf_scan_shadows_ready: bool = false,
     /// Lower bound: superseded delta serving rows only. Does not count base
     /// rows, patches, or metadata that a retained generation may still need.
@@ -2718,7 +2718,7 @@ const ExperimentalPostingReadState = struct {
         var scan_blocks = self.delta_scan_blocks.valueIterator();
         while (scan_blocks.next()) |block| block.directory.deinit();
         self.delta_scan_blocks.deinit(self.alloc);
-        self.leaf_scan_shadow_segments.deinit(self.alloc);
+        self.leaf_scan_shadow_ids.deinit(self.alloc);
         for (&self.patch_cache) |*shard| shard.deinit(self.alloc);
         if (self.vector_directory) |*directory| directory.deinit();
         if (self.quantized_directory) |*directory| directory.deinit();
@@ -2949,7 +2949,7 @@ const ExperimentalPostingReadState = struct {
         if (self.quantized_directory == null) return false;
         if (self.leaf_scan_shadows_ready) {
             if (self.walShadowsLeafScan(posting_id)) return false;
-            return !self.leaf_scan_shadow_segments.contains(posting_id);
+            return !self.leaf_scan_shadow_ids.contains(posting_id);
         }
         inline for (.{
             vectorindex_posting_wal.RecordKind.base,
@@ -3010,7 +3010,7 @@ const ExperimentalPostingReadState = struct {
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         self.leaf_scan_shadows_ready = false;
-        self.leaf_scan_shadow_segments.clearRetainingCapacity();
+        self.leaf_scan_shadow_ids.clearRetainingCapacity();
         var old_blocks = self.delta_scan_blocks.valueIterator();
         while (old_blocks.next()) |block| block.directory.deinit();
         self.delta_scan_blocks.clearRetainingCapacity();
@@ -3023,37 +3023,49 @@ const ExperimentalPostingReadState = struct {
             index -= 1;
             const segment = &self.segments[index];
             var keys = segment.reverseKeys();
-            while (try keys.next()) |key| {
-                switch (key.kind) {
-                    .base,
-                    .base_patch,
-                    .base_tombstone,
-                    .posting_state,
-                    .posting_state_tombstone,
-                    .quantized_checkpoint,
-                    .quantized_checkpoint_patch,
-                    .quantized_checkpoint_tombstone,
-                    => {
-                        const shadow = try self.leaf_scan_shadow_segments.getOrPut(self.alloc, key.id);
-                        if (!shadow.found_existing) shadow.value_ptr.* = index;
-                    },
-                    .quantized_directory => {
-                        if (key.id == 0) continue;
-                        const shadow = self.leaf_scan_shadow_segments.get(key.id) orelse 0;
-                        if (shadow > index or self.walShadowsLeafScan(key.id) or self.delta_scan_blocks.contains(key.id)) {
-                            self.obsolete_delta_scan_bytes +|= key.payload_len;
-                            continue;
-                        }
-                        const bytes = (try segment.getNestedContainer(key.id, .quantized_directory)) orelse return error.Corrupted;
-                        var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, bytes);
-                        errdefer directory.deinit();
-                        if (directory.reader.dims != dims or directory.reader.metric != metric or
-                            directory.reader.posting_count != 1 or directory.scanBytes(key.id, false) == null)
-                            return error.InvalidQuantizedDirectory;
-                        try self.delta_scan_blocks.putNoClobber(self.alloc, key.id, .{ .segment_index = index, .directory = directory });
-                    },
-                    else => {},
+            var next = try keys.next();
+            while (next) |first| {
+                var row: ?vectorindex_posting_segment.EntryKeyView = null;
+                var mutation: ?u64 = null;
+                while (next) |key| {
+                    if (key.id != first.id) break;
+                    switch (key.kind) {
+                        .base,
+                        .base_patch,
+                        .base_tombstone,
+                        .posting_state,
+                        .posting_state_tombstone,
+                        .quantized_checkpoint,
+                        .quantized_checkpoint_patch,
+                        .quantized_checkpoint_tombstone,
+                        => mutation = @max(mutation orelse 0, key.sequence),
+                        .quantized_directory => if (key.id != 0) {
+                            if (row == null) row = key else self.obsolete_delta_scan_bytes +|= key.payload_len;
+                        },
+                        else => {},
+                    }
+                    next = try keys.next();
                 }
+                const newer_mutation = if (mutation != null)
+                    (try self.leaf_scan_shadow_ids.getOrPut(self.alloc, first.id)).found_existing
+                else if (row != null)
+                    self.leaf_scan_shadow_ids.contains(first.id)
+                else
+                    continue;
+                const key = row orelse continue;
+                if (newer_mutation or (mutation orelse 0) > key.sequence or
+                    self.delta_scan_blocks.contains(key.id) or self.walShadowsLeafScan(key.id))
+                {
+                    self.obsolete_delta_scan_bytes +|= key.payload_len;
+                    continue;
+                }
+                const bytes = try segment.nestedContainerAt(key.index);
+                var directory = try vectorindex_quantized_directory.VerifiedReader.init(self.alloc, bytes);
+                errdefer directory.deinit();
+                if (directory.reader.dims != dims or directory.reader.metric != metric or
+                    directory.reader.posting_count != 1 or directory.scanBytes(key.id, false) == null)
+                    return error.InvalidQuantizedDirectory;
+                try self.delta_scan_blocks.putNoClobber(self.alloc, key.id, .{ .segment_index = index, .directory = directory });
             }
         }
         self.leaf_scan_shadows_ready = true;
@@ -3070,9 +3082,6 @@ const ExperimentalPostingReadState = struct {
         const block = self.delta_scan_blocks.getPtr(id) orelse return null;
         if (self.leaf_scan_shadows_ready) {
             if (self.walShadowsLeafScan(id)) return null;
-            if (self.leaf_scan_shadow_segments.get(id)) |index| {
-                if (index > block.segment_index) return null;
-            }
             return &block.directory;
         }
         inline for (.{ vectorindex_posting_wal.RecordKind.base, vectorindex_posting_wal.RecordKind.posting_state, vectorindex_posting_wal.RecordKind.quantized_checkpoint }) |kind| {
@@ -4524,12 +4533,13 @@ fn collectExperimentalPostingCompactionValues(
     var segment_index = root.segments.len;
     while (segment_index > 1) {
         segment_index -= 1;
-        var entries = root.segments[segment_index].entries();
+        var entries = root.segments[segment_index].latestKeys();
         while (try entries.next()) |entry| {
             if (cancellation) |token| try token.check();
             const decoded = experimentalPostingWalKindFromSegment(entry.kind) orelse continue;
             const result = try latest.getOrPut(alloc, experimentalPostingValueKey(entry.id, decoded.kind));
             if (!result.found_existing) {
+                const bytes = try root.segments[segment_index].valueAt(entry.index);
                 result.value_ptr.* = if (decoded.tombstone)
                     null
                 else if (decoded.patch) blk: {
@@ -4544,7 +4554,7 @@ fn collectExperimentalPostingCompactionValues(
                     try reconstructed_values.append(alloc, owned);
                     resolved.owned = null;
                     break :blk owned;
-                } else entry.value;
+                } else bytes;
             }
         }
     }
@@ -4566,7 +4576,7 @@ fn collectExperimentalPostingStreamingCompactionValues(
     var segment_index = root.segments.len;
     while (segment_index > 1) {
         segment_index -= 1;
-        var entries = root.segments[segment_index].entries();
+        var entries = root.segments[segment_index].latestKeys();
         while (try entries.next()) |entry| {
             const decoded = experimentalPostingWalKindFromSegment(entry.kind) orelse continue;
             const key = experimentalPostingValueKey(entry.id, decoded.kind);
@@ -4579,7 +4589,8 @@ fn collectExperimentalPostingStreamingCompactionValues(
                 result.value_ptr.* = null;
                 try deferred_patches.putNoClobber(alloc, key, {});
             } else {
-                result.value_ptr.* = if (decoded.tombstone) null else entry.value;
+                const bytes = try root.segments[segment_index].valueAt(entry.index);
+                result.value_ptr.* = if (decoded.tombstone) null else bytes;
             }
         }
     }
@@ -8817,39 +8828,39 @@ pub const HBCIndex = struct {
     /// segment. Values are resolved separately from the leased generation so
     /// this set stays proportional to tree mutations, not vector metadata.
     fn experimentalPostingBaseOverrideIdsAlloc(
-        self: *HBCIndex,
+        alloc: Allocator,
         generation: *ExperimentalPostingReadGeneration,
     ) ![]u64 {
         var ids: std.AutoHashMapUnmanaged(u64, void) = .empty;
-        defer ids.deinit(self.alloc);
+        defer ids.deinit(alloc);
         var current: ?*ExperimentalPostingReadGeneration = generation;
         while (current) |item| : (current = item.parent) {
             var values = item.values.keyIterator();
             while (values.next()) |key| {
                 if (@as(u8, @truncate(key.*)) == @backingInt(vectorindex_posting_wal.RecordKind.base)) {
-                    try ids.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
+                    try ids.put(alloc, experimentalPostingValueKeyId(key.*), {});
                 }
             }
             if (item.root) |root| {
                 var materialized = root.materialized.keyIterator();
                 while (materialized.next()) |key| {
                     if (@as(u8, @truncate(key.*)) == @backingInt(vectorindex_posting_wal.RecordKind.base)) {
-                        try ids.put(self.alloc, experimentalPostingValueKeyId(key.*), {});
+                        try ids.put(alloc, experimentalPostingValueKeyId(key.*), {});
                     }
                 }
                 var segment_index = root.segments.len;
                 while (segment_index > 1) {
                     segment_index -= 1;
-                    var entries = root.segments[segment_index].entries();
+                    var entries = root.segments[segment_index].keys();
                     while (try entries.next()) |entry| switch (entry.kind) {
-                        .base, .base_patch, .base_tombstone => try ids.put(self.alloc, entry.id, {}),
+                        .base, .base_patch, .base_tombstone => try ids.put(alloc, entry.id, {}),
                         else => {},
                     };
                 }
                 break;
             }
         }
-        const owned = try self.alloc.alloc(u64, ids.count());
+        const owned = try alloc.alloc(u64, ids.count());
         var index: usize = 0;
         var it = ids.keyIterator();
         while (it.next()) |id| : (index += 1) owned[index] = id.*;
@@ -9012,7 +9023,7 @@ pub const HBCIndex = struct {
         const reader = vectorindex_centroid_directory.Reader.init(encoded) catch return null;
         if (reader.dims != self.config.dims or reader.metric != @backingInt(self.config.metric)) return null;
 
-        const shadowed_ids = try self.experimentalPostingBaseOverrideIdsAlloc(generation);
+        const shadowed_ids = try experimentalPostingBaseOverrideIdsAlloc(self.alloc, generation);
         var shadowed_ids_owned = true;
         errdefer if (shadowed_ids_owned) self.alloc.free(shadowed_ids);
         if (shadowed_ids.len != 0) {
@@ -9070,7 +9081,7 @@ pub const HBCIndex = struct {
                         }
                     }
                 }
-                var entries = root.segments[segment_index].entries();
+                var entries = root.segments[segment_index].keys();
                 while (try entries.next()) |entry| switch (entry.kind) {
                     .base, .base_patch, .base_tombstone => {
                         if (valid_delta_directory) try centroid_delta_covered_ids.put(self.alloc, entry.id, {});
@@ -26828,11 +26839,18 @@ test "immutable posting delta embeds exact centroid replacements" {
     const scan = (try reopened.leafScanViewIfUnmodified(id)).?;
     try std.testing.expectEqualSlices(u64, &members, scan.member_ids);
     try std.testing.expectEqualSlices(f32, &replacement_centroid, scan.centroid);
+    const malformed = try buildTestExperimentalPostingSegment(alloc, id, .quantized_directory, 2, "bad");
+    defer alloc.free(malformed);
+    malformed[0] ^= 1;
     {
-        const fold_state = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, built.segment_bytes });
+        const fold_state = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, malformed, built.segment_bytes });
         const fold_root = try ExperimentalPostingReadGeneration.createRoot(alloc, fold_state);
         defer fold_root.release();
         try fold_state.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+        try std.testing.expectError(error.PostingSegmentChecksumMismatch, fold_state.segments[1].getValue(id, .quantized_directory));
+        const overrides = try HBCIndex.experimentalPostingBaseOverrideIdsAlloc(alloc, fold_root);
+        defer alloc.free(overrides);
+        try std.testing.expectEqualSlices(u64, &.{id}, overrides);
         var folded_writer = vectorindex_posting_segment.Writer.init(alloc);
         defer folded_writer.deinit();
         _ = try HBCIndex.appendExperimentalPostingDeltaFromGenerationMode(alloc, fold_root, metadata, 2, null, null, null, &folded_writer, true, null);
@@ -26863,10 +26881,48 @@ test "immutable posting delta embeds exact centroid replacements" {
     const scan_directory_bytes = (try reader.getNestedContainer(id, .quantized_directory)).?.len;
     try std.testing.expectEqual(@as(u64, scan_directory_bytes), advanced.obsolete_delta_scan_bytes);
 
+    // A single segment can hold several versions of one key. Its obsolete
+    // byte count must use each old entry's own length.
+    {
+        var versions = vectorindex_posting_segment.Writer.init(alloc);
+        defer versions.deinit();
+        try versions.appendValueAt(id, .base, 2, base);
+        try versions.appendValueAt(id, .base, 3, replacement);
+        try versions.appendValueAt(id, .quantized_directory, 2, "bad");
+        try versions.appendValueAt(id, .quantized_directory, 3, (try reader.getNestedContainer(id, .quantized_directory)).?);
+        const segment = try versions.build();
+        defer alloc.free(segment);
+        const state_with_versions = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, segment });
+        const versioned_root = try ExperimentalPostingReadGeneration.createRoot(alloc, state_with_versions);
+        defer versioned_root.release();
+        var latest: ExperimentalPostingLatestValues = .empty;
+        defer latest.deinit(alloc);
+        var patches: ExperimentalPostingDeferredPatches = .empty;
+        defer patches.deinit(alloc);
+        try collectExperimentalPostingStreamingCompactionValues(alloc, versioned_root, &latest, &patches);
+        try std.testing.expectEqualSlices(u8, replacement, latest.get(experimentalPostingValueKey(id, .base)).?.?);
+        try state_with_versions.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+        try std.testing.expectEqual(@as(u64, 3), state_with_versions.obsolete_delta_scan_bytes);
+        try std.testing.expectEqualSlices(u64, &members, (try state_with_versions.leafScanViewIfUnmodified(id)).?.member_ids);
+    }
+
+    {
+        var stale = vectorindex_posting_segment.Writer.init(alloc);
+        defer stale.deinit();
+        try stale.appendValueAt(id, .posting_state_tombstone, 4, "");
+        try stale.appendValueAt(id, .quantized_directory, 3, "bad");
+        const segment = try stale.build();
+        defer alloc.free(segment);
+        const mutated = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, built.segment_bytes, segment });
+        defer alloc.destroy(mutated);
+        defer mutated.deinit();
+        try mutated.loadDeltaScanBlocks(metadata.dims, metadata.metric);
+        try std.testing.expect((try mutated.leafScanViewIfUnmodified(id)) == null);
+        try std.testing.expectEqual(@as(u64, scan_directory_bytes + 3), mutated.obsolete_delta_scan_bytes);
+    }
+
     // A shadowed accelerator is unreachable. Opening the same malformed
     // directory as the current row must still fail closed.
-    const malformed = try buildTestExperimentalPostingSegment(alloc, id, .quantized_directory, 2, "bad");
-    defer alloc.free(malformed);
     const shadowed = try createTestExperimentalPostingReadState(alloc, &.{ base_segment, malformed, built.segment_bytes });
     defer alloc.destroy(shadowed);
     defer shadowed.deinit();
