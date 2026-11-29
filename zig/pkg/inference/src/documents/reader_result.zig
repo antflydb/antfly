@@ -163,12 +163,24 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
     const items = (value orelse return &.{}).array.items;
     const tables = try a.alloc(c.Table, items.len);
     const Shape = struct { id: usize, region_id: ?usize = null, projection: bool = false, rows: usize, columns: usize };
+    const CellShape = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null, header: ?bool = null };
     for (items, tables) |item, *table| {
         const shape = try typed(Shape, a, item);
         const raw_cells = field(item, "cells").?.array.items;
         const cells = try a.alloc(c.Cell, raw_cells.len);
         for (raw_cells, cells) |raw, *cell| {
-            cell.* = try typed(c.Cell, a, raw);
+            const geometry = try typed(CellShape, a, raw);
+            cell.* = .{
+                .row = geometry.row,
+                .column = geometry.column,
+                .row_span = geometry.row_span,
+                .column_span = geometry.column_span,
+                .bbox = geometry.bbox,
+                .header = geometry.header,
+                .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult),
+                .formula = try optionalText(field(raw, "formula")),
+                .value = present(field(raw, "value")),
+            };
         }
         table.* = .{ .id = shape.id, .region_id = shape.region_id, .projection = shape.projection, .rows = shape.rows, .columns = shape.columns, .cells = cells, .origin = try origin(a, item, parent_origin) };
         try table.validate();
