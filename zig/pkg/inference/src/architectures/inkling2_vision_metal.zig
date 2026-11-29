@@ -16,6 +16,7 @@
 //! Resident BF16 vision encoder and spatial adapter over Metal tile operations.
 const std = @import("std");
 const schema = @import("inkling2_vision.zig");
+const gguf = @import("inkling2_gguf.zig");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const metal = @import("../backends/metal_runtime.zig");
 const tensors = @import("../backends/metal_tensor.zig");
@@ -102,6 +103,50 @@ fn allocate(a: std.mem.Allocator, runtime: *Runtime, count: usize, mode: tensors
     return Tensor.deviceAllocateTyped(a, runtime, .i16, mode, &.{std.math.cast(i32, count) orelse return error.InvalidShape});
 }
 
+const SafetensorsVision = struct {
+    source: *const checkpoint.Checkpoint,
+
+    fn model(self: @This(), _: std.mem.Allocator, key: Weight) ![]const u8 {
+        const def = schema.model_tensors.get(key);
+        var name: [128]u8 = undefined;
+        return checkpointBytes(self.source, try std.fmt.bufPrint(&name, "model.visual.{s}", .{def.name}), def.shape);
+    }
+
+    fn layer(self: @This(), _: std.mem.Allocator, index: usize, key: schema.Layer) ![]const u8 {
+        const def = schema.layer_tensors.get(key);
+        var name: [128]u8 = undefined;
+        return checkpointBytes(self.source, try std.fmt.bufPrint(&name, "model.visual.backbone.layers.{d}.{s}", .{ index, def.name }), def.shape);
+    }
+};
+
+const GgufVision = struct {
+    reader: *const gguf.Reader,
+
+    fn model(self: @This(), a: std.mem.Allocator, key: Weight) ![]const u8 {
+        const spec = gguf.visionModelTensor(key);
+        const raw = try self.reader.bf16(a, spec.name, spec.shape());
+        if (key != .patch) return raw;
+        const hwc = try a.alloc(u8, raw.len);
+        // GGUF stores each filter as CHW. The patch matmul takes HWC.
+        for (0..width) |filter| {
+            for (0..400) |pixel| {
+                for (0..3) |channel| {
+                    const from = 2 * (filter * features + channel * 400 + pixel);
+                    const to = 2 * (filter * features + pixel * 3 + channel);
+                    @memcpy(hwc[to..][0..2], raw[from..][0..2]);
+                }
+            }
+        }
+        return hwc;
+    }
+
+    fn layer(self: @This(), a: std.mem.Allocator, index: usize, key: schema.Layer) ![]const u8 {
+        var name_buf: [80]u8 = undefined;
+        const spec = try gguf.visionLayerTensor(&name_buf, index, key);
+        return self.reader.bf16(a, spec.name, spec.shape());
+    }
+};
+
 fn checkpointBytes(source: *const checkpoint.Checkpoint, name: []const u8, shape: []const i64) ![]const u8 {
     const entry = source.reader.header.tensors.get(name) orelse return error.MissingInkling2Weight;
     if (entry.dtype != .bf16 or entry.encoding != .dense or !std.mem.eql(i64, entry.shape, shape))
@@ -109,8 +154,7 @@ fn checkpointBytes(source: *const checkpoint.Checkpoint, name: []const u8, shape
     return source.reader.rawTensorBytes(name);
 }
 
-fn upload(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, name: []const u8, shape: []const i64) !Tensor {
-    const bytes = try checkpointBytes(source, name, shape);
+fn upload(a: std.mem.Allocator, runtime: *Runtime, bytes: []const u8) !Tensor {
     var result = try allocate(a, runtime, bytes.len / @sizeOf(u16), .shared);
     errdefer result.deinit();
     try result.uploadBytes(bytes);
@@ -122,15 +166,15 @@ const EncoderLayer = struct {
     qkv: Tensor,
     qkv_bias: Tensor,
 
-    fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, index: usize) !EncoderLayer {
+    fn load(a: std.mem.Allocator, runtime: *Runtime, source: anytype, index: usize) !EncoderLayer {
         var result: EncoderLayer = undefined;
         var loaded: usize = 0;
         errdefer for (result.weights.values[0..loaded]) |*weight| weight.deinit();
-        var name_buf: [128]u8 = undefined;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         for (std.enums.values(LayerWeight), &result.weights.values) |key, *weight| {
-            const definition = schema.layer_tensors.get(std.meta.stringToEnum(schema.Layer, @tagName(key)).?);
-            const name = try std.fmt.bufPrint(&name_buf, "model.visual.backbone.layers.{d}.{s}", .{ index, definition.name });
-            weight.* = try upload(a, runtime, source, name, definition.shape);
+            weight.* = try upload(a, runtime, try source.layer(scratch.allocator(), index, std.meta.stringToEnum(schema.Layer, @tagName(key)).?));
+            _ = scratch.reset(.free_all);
             loaded += 1;
         }
         result.qkv = try pack(a, runtime, source, index, .{ .q, .k, .v }, width * width);
@@ -139,15 +183,14 @@ const EncoderLayer = struct {
         return result;
     }
 
-    fn pack(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, index: usize, keys: [3]schema.Layer, elements: usize) !Tensor {
+    fn pack(a: std.mem.Allocator, runtime: *Runtime, source: anytype, index: usize, keys: [3]schema.Layer, elements: usize) !Tensor {
         var slab = try allocate(a, runtime, 3 * elements, .shared);
         errdefer slab.deinit();
         const bytes_per_plane = elements * @sizeOf(u16);
-        var name_buf: [128]u8 = undefined;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         for (keys, 0..) |key, plane| {
-            const definition = schema.layer_tensors.get(key);
-            const name = try std.fmt.bufPrint(&name_buf, "model.visual.backbone.layers.{d}.{s}", .{ index, definition.name });
-            const bytes = try checkpointBytes(source, name, definition.shape);
+            const bytes = try source.layer(scratch.allocator(), index, key);
             var view = try slab.retainedView(plane * bytes_per_plane, bytes_per_plane, &.{@intCast(elements)});
             defer view.deinit();
             try view.uploadBytes(bytes);
@@ -167,13 +210,26 @@ pub const Vision = struct {
     layers: [schema.layers]EncoderLayer,
 
     pub fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Vision {
+        return loadFrom(a, runtime, SafetensorsVision{ .source = source });
+    }
+
+    pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, path: []const u8) !Vision {
+        var reader = try gguf.Reader.openArchitecture(a, path, "clip");
+        defer reader.deinit();
+        const contract = try @import("projector_format.zig").inspectFileContract(&reader.file);
+        if (contract.kind != .clip_inkling2v_image) return error.UnsupportedInkling2Checkpoint;
+        return loadFrom(a, runtime, GgufVision{ .reader = &reader });
+    }
+
+    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: anytype) !Vision {
         var vision: Vision = undefined;
-        var name_buf: [128]u8 = undefined;
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         var weights_loaded: usize = 0;
         errdefer for (vision.weights.values[0..weights_loaded]) |*weight| weight.deinit();
-        for (&vision.weights.values, schema.model_tensors.values) |*weight, tensor| {
-            const name = try std.fmt.bufPrint(&name_buf, "model.visual.{s}", .{tensor.name});
-            weight.* = try upload(a, runtime, source, name, tensor.shape);
+        for (&vision.weights.values, std.enums.values(Weight)) |*weight, key| {
+            weight.* = try upload(a, runtime, try source.model(scratch.allocator(), key));
+            _ = scratch.reset(.free_all);
             weights_loaded += 1;
         }
         var layers_loaded: usize = 0;

@@ -74,8 +74,10 @@ pub fn generatorAcceptsVideo(manifest: *const manifest_mod.ModelManifest) bool {
 }
 
 pub fn modelInputs(manifest: *const manifest_mod.ModelManifest) []const []const u8 {
-    if (manifest.inputs.len == 0 and manifest.isInkling2() and manifest.model_type == .generator)
+    if (manifest.inputs.len == 0 and manifest.isInkling2() and manifest.model_type == .generator) {
+        if (manifest.usesGgufWeights() and manifest.gguf_projector_path == null) return &.{"text"};
         return &.{ "text", "image" };
+    }
     return manifest.inputs;
 }
 

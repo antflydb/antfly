@@ -17,11 +17,12 @@
 //! initialization, reduction/MMA schedule and epilogue publication.
 const render = @import("source_template.zig").render;
 
-/// Row-major packed values with one byte of scale per block. Providers may
+/// Row-major packed values with one scale per block. Providers may
 /// repack these planes after validating the original tensor extents.
 pub const BlockScaledFormat = enum {
     nvfp4,
     mxfp8,
+    q8_0,
 
     pub const Row = struct { values_bytes: usize, scales_bytes: usize };
 
@@ -30,7 +31,7 @@ pub const BlockScaledFormat = enum {
         if (width == 0 or width % block != 0) return error.InvalidShape;
         return .{
             .values_bytes = if (self == .nvfp4) width / 2 else width,
-            .scales_bytes = width / block,
+            .scales_bytes = (width / block) * @as(usize, if (self == .q8_0) 2 else 1),
         };
     }
 };

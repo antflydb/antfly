@@ -41,8 +41,8 @@ const PrefillShape = struct {
     reduction_rows: u32,
 
     fn preferred(prefix: usize) PrefillShape {
-        const rows: u32 = @intCast(@max(1, @min(prefix, decoder.preferredPrefillRows())));
-        return .{ .rows = rows, .reduction_rows = rows };
+        const rows: u32 = @intCast(@max(1, @min(prefix, decoder.preferredPromptBatchRows(prefix))));
+        return .{ .rows = rows, .reduction_rows = decoder.preferredReductionRows(rows) };
     }
 
     fn smaller(self: PrefillShape) ?PrefillShape {
@@ -106,7 +106,7 @@ pub const Runtime = struct {
     allocator: std.mem.Allocator,
     provider: MetalNativeProvider,
     model: decoder.Decoder,
-    vision: vision_model.Vision,
+    vision: ?vision_model.Vision,
     eos: u32,
     resident_bytes: usize,
     invocation_diagnostics: diagnostics.Diagnostics = .{},
@@ -114,28 +114,42 @@ pub const Runtime = struct {
     gate: std.atomic.Mutex = .unlocked,
 
     pub fn load(a: std.mem.Allocator, manifest: *const Manifest) !backends.Session {
+        if (manifest.usesGgufWeights()) {
+            var source = try @import("inkling2_gguf.zig").Model.open(a, manifest.gguf_path orelse return error.NoModelFileFound);
+            defer source.deinit();
+            return loadFrom(a, &source, manifest.gguf_projector_path);
+        }
         var source = try checkpoint.Checkpoint.openFiles(a, manifest.config_path orelse return error.NoModelFileFound, manifest.inkling2_shard_path orelse return error.NoModelFileFound);
         defer source.deinit();
         return loadCheckpoint(a, &source);
     }
 
     pub fn loadCheckpoint(a: std.mem.Allocator, source: *const checkpoint.Checkpoint) !backends.Session {
+        return loadFrom(a, source, null);
+    }
+
+    fn loadFrom(a: std.mem.Allocator, source: anytype, projector: ?[]const u8) !backends.Session {
+        const safetensors = @TypeOf(source) == *const checkpoint.Checkpoint;
         const self = try a.create(Runtime);
         errdefer a.destroy(self);
         self.* = .{
             .allocator = a,
             .provider = try MetalNativeProvider.create(),
             .model = undefined,
-            .vision = undefined,
-            .eos = source.config.value.eos_token_id,
+            .vision = null,
+            .eos = if (safetensors) source.config.value.eos_token_id else source.eos,
             .resident_bytes = 0,
         };
         errdefer self.provider.deinitOwned();
         const raw = self.provider.raw_decode_runtime orelse return error.MetalUnavailable;
-        self.model = try decoder.Decoder.load(a, raw, source);
+        self.model = if (safetensors) try decoder.Decoder.load(a, raw, source) else try decoder.Decoder.loadGguf(a, raw, source);
         errdefer self.model.deinit();
-        self.vision = try .load(a, raw, source);
-        self.resident_bytes = self.model.residentBytes() + self.vision.residentBytes();
+        if (safetensors) {
+            self.vision = try vision_model.Vision.load(a, raw, source);
+        } else if (projector) |path| {
+            self.vision = try vision_model.Vision.loadGguf(a, raw, path);
+        }
+        self.resident_bytes = self.model.residentBytes() + if (self.vision) |*vision| vision.residentBytes() else 0;
         return .{
             .ptr = self,
             .vtable = &vtable,
@@ -179,6 +193,8 @@ pub const Runtime = struct {
     }
 
     pub fn generate(self: *Runtime, session: backends.Session, pipeline: *const TextPipeline, config: generation.GenerationConfig, callbacks: TextPipeline.Callbacks) !generation.GenerationResult {
+        const vision_encoder = if (self.vision) |*vision| vision else null;
+        if (pipeline.prompt.media.len != 0 and vision_encoder == null) return error.UnsupportedInkling2Request;
         const guarded = session.withAdmissionControl(pipeline.control);
         // Only the ready owner sizes and reserves workspace. Keep the ready
         // turn through retirement so the next request sees the available budget.
@@ -199,7 +215,7 @@ pub const Runtime = struct {
         defer permit.deinit();
         try Scheduler.acquireSelected(&waiter, pipeline.control);
         defer Scheduler.releaseGate(&waiter);
-        return pipeline.generateWithPlan(&self.model, &self.vision, self.eos, config, callbacks, plan, session.invocation_diagnostics);
+        return pipeline.generateWithPlan(&self.model, vision_encoder, self.eos, config, callbacks, plan, session.invocation_diagnostics);
     }
 
     const vtable: backends.Session.VTable = .{
@@ -230,7 +246,7 @@ pub const Runtime = struct {
 
     fn close(ptr: *anyopaque) void {
         const self: *Runtime = @ptrCast(@alignCast(ptr));
-        self.vision.deinit();
+        if (self.vision) |*vision| vision.deinit();
         self.model.deinit();
         self.provider.deinitOwned();
         self.allocator.destroy(self);
@@ -528,3 +544,85 @@ pub const ServingPipeline = struct {
         });
     }
 };
+
+test "Inkling Metal serves a released GGUF decoder and image projector" {
+    const metal = @import("../backends/metal_runtime.zig");
+    if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
+    const platform = @import("antfly_platform");
+    const dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
+    const image_dir = platform.env.getenv("ANTFLY_INKLING2_IMAGE_FIXTURES") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var manifest = try @import("../models/manifest.zig").loadFromDir(a, dir);
+    defer manifest.deinit();
+    try std.testing.expect(manifest.isInkling2() and manifest.usesGgufWeights());
+    try std.testing.expect(manifest.gguf_projector_path != null);
+    const compatibility = @import("../models/backend_compatibility.zig");
+    var listing = try @import("../models/manifest.zig").loadListingFromDir(a, dir);
+    defer listing.deinit();
+    try std.testing.expect(listing.isInkling2() and listing.usesGgufWeights());
+    const assessment = (try compatibility.compatibilitySummaryForBackend(a, dir, &listing, .metal)) orelse return error.UnsupportedBackend;
+    if (assessment.level != .compatible) std.debug.print("\n{s}\n", .{assessment.message});
+    try std.testing.expectEqual(.compatible, assessment.level);
+    var image_inputs = [_][]const u8{ "text", "image" };
+    var no_projector = listing;
+    no_projector.gguf_projector_path = null;
+    no_projector.inputs = &image_inputs;
+    const missing_projector = (try compatibility.compatibilitySummaryForBackend(a, dir, &no_projector, .metal)) orelse return error.UnsupportedBackend;
+    try std.testing.expectEqual(.incompatible, missing_projector.level);
+    try std.testing.expectEqual(.missing_required_tensor, missing_projector.code);
+    for ([_][]const u8{ "audio", "video" }) |modality| {
+        image_inputs[1] = modality;
+        const unsupported = (try compatibility.compatibilitySummaryForBackend(a, dir, &no_projector, .metal)) orelse return error.UnsupportedBackend;
+        try std.testing.expectEqual(.incompatible, unsupported.level);
+        try std.testing.expectEqual(.unsupported_backend, unsupported.code);
+    }
+
+    const hf = try @import("../models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromManifest(a, &manifest);
+    defer hf.deinitSelf();
+    const start = platform.time.monotonicNs();
+    const session = try Runtime.load(a, &manifest);
+    defer session.close();
+    const runtime = Runtime.fromSession(session).?;
+    std.debug.print("\nInkling GGUF loaded in {d} ms with {d} resident bytes\n", .{ (platform.time.monotonicNs() - start) / std.time.ns_per_ms, runtime.resident_bytes });
+    const cases = [_]struct { file: []const u8, expected: []const u8, prompt_tokens: usize }{
+        .{ .file = "blue-40.png", .expected = "Blue", .prompt_tokens = 30 },
+        .{ .file = "red-40.png", .expected = "Red", .prompt_tokens = 30 },
+        .{ .file = "blue-80.png", .expected = "Blue", .prompt_tokens = 33 },
+        .{ .file = "blue-320.png", .expected = "Blue", .prompt_tokens = 93 },
+        .{ .file = "blue-640.png", .expected = "Blue", .prompt_tokens = 285 },
+    };
+    const config: generation.GenerationConfig = .{ .max_tokens = 1, .temperature = 0, .enable_thinking = false };
+    const text = [_]generation.Message{.{ .role = "user", .content = "What is 2 + 2? Answer with one digit." }};
+    var text_pipeline = try TextPipeline.init(a, hf.tokenizer(), .{}, &text, config, null, 4096, .{});
+    defer text_pipeline.deinit();
+    var text_result = try runtime.generate(session, &text_pipeline, config, .{});
+    defer text_result.deinit();
+    try std.testing.expectEqualStrings("4", text_result.text);
+    for (cases) |case| {
+        const path = try std.fs.path.join(a, &.{ image_dir, case.file });
+        defer a.free(path);
+        const png = try @import("../util/c_file.zig").readFile(a, path);
+        defer a.free(png);
+        const messages = [_]generation.Message{.{
+            .role = "user",
+            .content = "What color is the image? Answer with one word.",
+            .image_bytes = &.{png},
+        }};
+        for (0..3) |trial| {
+            const started = platform.time.monotonicNs();
+            var pipeline = try TextPipeline.init(a, hf.tokenizer(), .{}, &messages, config, null, 4096, .{});
+            defer pipeline.deinit();
+            var result = try runtime.generate(session, &pipeline, config, .{});
+            defer result.deinit();
+            std.debug.print("Inkling GGUF {s} trial {d}: {d} ms, {d} prompt tokens, {s}\n", .{ case.file, trial, (platform.time.monotonicNs() - started) / std.time.ns_per_ms, result.prompt_tokens, result.text });
+            try std.testing.expectEqualStrings(case.expected, result.text);
+            try std.testing.expectEqual(case.prompt_tokens, result.prompt_tokens);
+            if (trial == 2) {
+                const encode_started = platform.time.monotonicNs();
+                var embeddings = try pipeline.encodeImage(&runtime.model, &runtime.vision.?, pipeline.prompt.media[0].image);
+                defer embeddings.tensor.deinit();
+                std.debug.print("Inkling GGUF {s} image encode: {d} ms, {d} projected rows\n", .{ case.file, (platform.time.monotonicNs() - encode_started) / std.time.ns_per_ms, embeddings.rows });
+            }
+        }
+    }
+}

@@ -791,6 +791,25 @@ pub fn estimateBaseModelLoadAdmission(
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
     const weights = try estimateModelArtifactBytes(man);
+    if (man.isInkling2() and man.usesGgufWeights()) {
+        if (backend_runtime.backend != .metal) return error.UnsupportedBackend;
+        const inkling = @import("../architectures/inkling2_gguf.zig");
+        const decoder = try inkling.loadStorage(man.allocator, man.gguf_path.?);
+        var resident = try std.math.add(usize, weights, decoder.expansion_bytes);
+        var staging = decoder.staging_bytes;
+        if (man.gguf_projector_path) |path| {
+            const projector = try inkling.loadStorage(man.allocator, path);
+            try addArtifactBytes(&resident, man.allocator, path);
+            resident = try std.math.add(usize, resident, projector.expansion_bytes);
+            staging = @max(staging, projector.staging_bytes);
+        }
+        var plan = try nativeModelLoadAdmission(resident, .metal, .{});
+        // The mapped files supply the weights. Host-owned conversion buffers
+        // retire within a layer or endpoint, with room for the parser, router
+        // and controller banks that can be live alongside a converted weight.
+        plan.peak.host_weight_bytes = try std.math.add(usize, staging, 64 * 1024 * 1024);
+        return plan;
+    }
     if (man.isInkling2()) {
         if (backend_runtime.backend == .metal)
             return nativeModelLoadAdmission(weights, .metal, .{});
