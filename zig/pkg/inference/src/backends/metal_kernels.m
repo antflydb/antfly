@@ -1795,9 +1795,9 @@ typedef struct {
 typedef struct termite_metal_decode_runtime {
     uint16_t pipeline_quant_formats;
     bool prefer_dense_mps_linear;
-    id<MTLComputePipelineState> routed_block_scaled_pipelines[4];
-    id<MTLComputePipelineState> routed_group_build_pipeline, routed_group_projection_pipeline;
-    id<MTLComputePipelineState> routed_group_projection_wide_pipeline;
+    id<MTLComputePipelineState> routed_epilogue_pipelines[3];
+    id<MTLComputePipelineState> routed_group_build_pipeline;
+    id<MTLComputePipelineState> routed_projection_by_format[3][3];
     id<MTLComputePipelineState> routed_group_projection_nvfp4_repeat8_pipeline;
     id<MTLComputePipelineState> routed_group_build16_pipeline, routed_group_projection_mma16_pipeline;
     id<MTLComputePipelineState> routed_group_projection_mma16_nvfp4_vector_pipeline;
@@ -13990,6 +13990,12 @@ static NSString *termite_metal_shader_source(void) {
            "    uint format;\n"
            "};\n"
            "\n"
+           "constant ushort antfly_routed_weight_format [[function_constant(1)]];\n"
+           "\n"
+           "inline uint antfly_routed_format(constant RoutedBlockScaledParams &p) {\n"
+           "    return is_function_constant_defined(antfly_routed_weight_format) ? uint(antfly_routed_weight_format) : p.format;\n"
+           "}\n"
+           "\n"
            "inline float antfly_routed_decode_e2m1(uint nibble) {\n"
            "    constexpr float magnitude[8] = {0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};\n"
            "    const float value = magnitude[nibble & 7u];\n"
@@ -14050,18 +14056,18 @@ static NSString *termite_metal_shader_source(void) {
            "        if (lane == 0) output[output_index] = bfloat(0.0f);\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = p.format == 0;\n"
+           "    const bool fp4 = antfly_routed_format(p) == 0;\n"
            "    const uint block = fp4 ? 16u : 32u;\n"
            "    const uint blocks = p.input_width / block;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const ulong weight_row = ulong(expert) * p.output_width + column;\n"
            "    const device uchar *weight = values + weight_row * packed_width;\n"
-           "    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);\n"
+           "    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);\n"
            "    const device bfloat *activation = input + ulong(row / p.input_repeat) * p.input_width;\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
            "    float accumulator = 0.0f;\n"
            "    for (uint index = lane; index < p.input_width; index += simd_width) {\n"
-           "        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, p.format, outer)), accumulator);\n"
+           "        accumulator = fma(float(activation[index]), float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer)), accumulator);\n"
            "    }\n"
            "    const float total = simd_sum(accumulator);\n"
            "    if (lane == 0) output[output_index] = bfloat(total);\n"
@@ -14241,7 +14247,7 @@ static NSString *termite_metal_shader_source(void) {
            "            #pragma unroll\n"
            "            for (uint step = 0u; step < 2u; ++step) {\n"
            "                const uint index = k + step * 32u;\n"
-           "                const float w = float(antfly_routed_weight(weight, weight_scales, index, p.format, outer));\n"
+           "                const float w = float(antfly_routed_weight(weight, weight_scales, index, antfly_routed_format(p), outer));\n"
            "                #pragma unroll\n"
            "                for (uint i = 0u; i < 8u; ++i)\n"
            "                    accum[i] = fma(float(input[offsets[i] + index]), w, accum[i]);\n"
@@ -14249,7 +14255,7 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "    for (; k < p.input_width; k += 32u) {\n"
-           "        const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));\n"
+           "        const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));\n"
            "        // Keep the per-lane accumulation and reduction order of the one-row\n"
            "        // kernel. Only the decoded weight is shared across grouped rows.\n"
            "        #pragma unroll\n"
@@ -14297,18 +14303,18 @@ static NSString *termite_metal_shader_source(void) {
            "        return;\n"
            "    }\n"
            "\n"
-           "    const bool fp4 = nvfp4_repeat8 || p.format == 0u;\n"
+           "    const bool fp4 = nvfp4_repeat8 || antfly_routed_format(p) == 0u;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const ulong weight_row = ulong(expert) * p.output_width + column;\n"
            "    const device uchar *weight = values + weight_row * packed_width;\n"
-           "    const device uchar *weight_scales = scales + weight_row * blocks * (p.format == 2u ? 2u : 1u);\n"
+           "    const device uchar *weight_scales = scales + weight_row * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
            "    if (count == 1u) {\n"
            "        const device bfloat *activation = input + ulong(route / (nvfp4_repeat8 ? 8u : p.input_repeat)) * p.input_width;\n"
            "        float accumulator = 0.0f;\n"
            "        for (uint k = lane; k < p.input_width; k += 32u) {\n"
-           "            const float w = float(antfly_routed_weight(weight, weight_scales, k, p.format, outer));\n"
+           "            const float w = float(antfly_routed_weight(weight, weight_scales, k, antfly_routed_format(p), outer));\n"
            "            accumulator = fma(float(activation[k]), w, accumulator);\n"
            "        }\n"
            "        const float dot = simd_sum(accumulator);\n"
@@ -14424,7 +14430,7 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "        return;\n"
            "    }\n"
-           "    const bool fp4 = vector_nvfp4 || p.format == 0u;\n"
+           "    const bool fp4 = vector_nvfp4 || antfly_routed_format(p) == 0u;\n"
            "    const uint packed_width = fp4 ? p.input_width / 2u : p.input_width;\n"
            "    const uint blocks = p.input_width / (fp4 ? 16u : 32u);\n"
            "    const float outer = fp4 ? outer_amax[expert] / outer_denominator[0] : 1.0f;\n"
@@ -14471,7 +14477,7 @@ static NSString *termite_metal_shader_source(void) {
            "            #pragma unroll\n"
            "            for (uint i = tid; i < 32u * 64u; i += 128u) {\n"
            "                const ulong wr = ulong(expert) * p.output_width + column + i / 64u;\n"
-           "                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (p.format == 2u ? 2u : 1u), start + i % 64u, p.format, outer);\n"
+           "                weight_tile[i] = antfly_routed_weight(values + wr * packed_width, scales + wr * blocks * (antfly_routed_format(p) == 2u ? 2u : 1u), start + i % 64u, antfly_routed_format(p), outer);\n"
            "            }\n"
            "        }\n"
            "        threadgroup_barrier(mem_flags::mem_threadgroup);\n"
@@ -22156,22 +22162,28 @@ static id<MTLComputePipelineState> termite_metal_make_pipeline(id<MTLDevice> dev
     return pipeline;
 }
 
-// Cold specialization of the same rotary export. Catalog slots keep the
-// explicit-vector, regular-sequence and broadcast policies independently cached.
-static id<MTLComputePipelineState> antfly_metal_make_rope_pipeline(
-    id<MTLDevice> device, id<MTLLibrary> library, uint16_t policy) {
+// A function constant specializes a single exported kernel at pipeline creation.
+static id<MTLComputePipelineState> antfly_metal_make_u16_pipeline(
+    id<MTLDevice> device, id<MTLLibrary> library, NSString *name, NSUInteger index, uint16_t policy, NSString *profile) {
     NSError *error = nil;
     MTLFunctionConstantValues *values = [MTLFunctionConstantValues new];
-    [values setConstantValue:&policy type:MTLDataTypeUShort atIndex:0];
-    id<MTLFunction> function = [library newFunctionWithName:@"termite_apply_rope" constantValues:values error:&error];
+    [values setConstantValue:&policy type:MTLDataTypeUShort atIndex:index];
+    id<MTLFunction> function = [library newFunctionWithName:name constantValues:values error:&error];
     if (function == nil) {
-        if (error != nil) fprintf(stderr, "metal-make-rope-pipeline policy=%u error=%s\n", policy, error.localizedDescription.UTF8String);
+        if (error != nil) fprintf(stderr, "metal-make-pipeline name=%s policy=%u error=%s\n", name.UTF8String, policy, error.localizedDescription.UTF8String);
         return nil;
     }
     id<MTLComputePipelineState> pipeline = [device newComputePipelineStateWithFunction:function error:&error];
-    if (pipeline == nil && error != nil) fprintf(stderr, "metal-make-rope-pipeline policy=%u error=%s\n", policy, error.localizedDescription.UTF8String);
-    termite_metal_debug_dispatch_profile_register_pipeline(pipeline, policy == 0 ? @"termite_apply_rope" : policy == 2 ? @"termite_apply_rope_broadcast" : @"termite_apply_rope_regular");
+    if (pipeline == nil && error != nil) fprintf(stderr, "metal-make-pipeline name=%s policy=%u error=%s\n", name.UTF8String, policy, error.localizedDescription.UTF8String);
+    termite_metal_debug_dispatch_profile_register_pipeline(pipeline, profile);
     return pipeline;
+}
+
+
+static id<MTLComputePipelineState> antfly_metal_make_rope_pipeline(
+    id<MTLDevice> device, id<MTLLibrary> library, uint16_t policy) {
+    NSString *profile = policy == 0 ? @"termite_apply_rope" : policy == 2 ? @"termite_apply_rope_broadcast" : @"termite_apply_rope_regular";
+    return antfly_metal_make_u16_pipeline(device, library, @"termite_apply_rope", 0, policy, profile);
 }
 
 // These tables are used only during construction/destruction. Hot encoders keep
@@ -34981,10 +34993,10 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->token_capacity = 0;
     runtime->whisper_stats_partials_capacity = 0;
     runtime->mtp_head_workspace = nil;
-    for (size_t index = 0; index < 4; ++index) runtime->routed_block_scaled_pipelines[index] = nil;
+    for (size_t index = 0; index < 3; ++index) runtime->routed_epilogue_pipelines[index] = nil;
     runtime->routed_group_build_pipeline = nil;
-    runtime->routed_group_projection_pipeline = nil;
-    runtime->routed_group_projection_wide_pipeline = nil;
+    for (size_t layout = 0; layout < 3; ++layout)
+        for (size_t format = 0; format < 3; ++format) runtime->routed_projection_by_format[layout][format] = nil;
     runtime->routed_group_projection_nvfp4_repeat8_pipeline = nil;
     runtime->routed_group_build16_pipeline = nil;
     runtime->routed_group_projection_mma16_pipeline = nil;
@@ -38049,6 +38061,24 @@ static int antfly_metal_encode_typed_stage(
     }
 }
 
+typedef enum { ANTFLY_ROUTED_SINGLE, ANTFLY_ROUTED_GROUPED, ANTFLY_ROUTED_GROUPED_WIDE } antfly_routed_layout;
+
+static int antfly_metal_encode_routed_projection(
+    termite_metal_decode_runtime *runtime, antfly_routed_layout layout, const antfly_metal_routed_buffer *views,
+    const size_t *required, const size_t *alignments, const antfly_metal_routed_block_scaled_params *p,
+    MTLSize grid, MTLSize threads
+) {
+    static NSString *const names[] = {
+        @"antfly_routed_block_scaled_bf16", @"antfly_routed_block_scaled_bf16_grouped", @"antfly_routed_block_scaled_bf16_grouped_wide",
+    };
+    NSString *name = names[layout];
+    id<MTLComputePipelineState> __strong *slot = &runtime->routed_projection_by_format[layout][p->format];
+    if (!*slot) *slot = antfly_metal_make_u16_pipeline(runtime->device, runtime->library, name, 1, (uint16_t)p->format, name);
+    // The ordinary pipeline remains usable when specialization is unavailable.
+    return antfly_metal_encode_typed_stage(runtime, name, slot, views, required, alignments,
+        layout == ANTFLY_ROUTED_SINGLE ? 7 : 8, 1u << 6, p, sizeof(*p), grid, threads);
+}
+
 static int antfly_metal_encode_routed_stage(
     termite_metal_decode_runtime *runtime,
     size_t stage,
@@ -38062,13 +38092,12 @@ static int antfly_metal_encode_routed_stage(
     MTLSize grid,
     MTLSize threads
 ) {
-    static NSString *const names[4] = {
-        @"antfly_routed_block_scaled_bf16",
+    static NSString *const names[3] = {
         @"antfly_routed_biased_sigmoid_topk",
         @"antfly_routed_capped_gate_bf16",
         @"antfly_routed_reduce_bf16",
     };
-    return antfly_metal_encode_typed_stage(runtime, names[stage], &runtime->routed_block_scaled_pipelines[stage],
+    return antfly_metal_encode_typed_stage(runtime, names[stage - 1], &runtime->routed_epilogue_pipelines[stage - 1],
         views, required, alignments, view_count, write_mask, parameters, parameter_size, grid, threads);
 }
 
@@ -38151,8 +38180,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
                     p, sizeof(*p), matrix_grid, threads);
                 if (status != -3) return status;
             }
-            return antfly_metal_encode_routed_stage(runtime, 0, views, required, alignments,
-                7, 1u << 6, p, sizeof(*p), grid, threads);
+            return antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_SINGLE, views, required, alignments, p, grid, threads);
         }
         if (p->rows >= 2016u && p->input_repeat == 8u && p->format == 0u &&
             p->input_width == 2304u && p->output_width == 2304u && p->expert_count == 128u &&
@@ -38163,14 +38191,10 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
             if (specialized != -3) return specialized;
         }
         if (p->rows >= 1024) {
-            const int wide = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_grouped_wide",
-                &runtime->routed_group_projection_wide_pipeline, views, required, alignments, 8, 1u << 6,
-                p, sizeof(*p), grid, threads);
+            const int wide = antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_GROUPED_WIDE, views, required, alignments, p, grid, threads);
             if (wide != -3) return wide;
         }
-        const int grouped = antfly_metal_encode_typed_stage(runtime, @"antfly_routed_block_scaled_bf16_grouped",
-            &runtime->routed_group_projection_pipeline, views, required, alignments, 8, 1u << 6,
-            p, sizeof(*p), grid, threads);
+        const int grouped = antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_GROUPED, views, required, alignments, p, grid, threads);
         if (grouped != -3) return grouped;
     }
     const MTLSize grid = MTLSizeMake(((size_t)p->output_width + 3u) / 4u, p->rows, 1);
@@ -38187,8 +38211,7 @@ int antfly_metal_dispatch_routed_block_scaled_bf16(
             if (status != -3) return status;
         }
     }
-    return antfly_metal_encode_routed_stage(runtime, 0, views, required, alignments,
-        7, 1u << 6, p, sizeof(*p), grid, threads);
+    return antfly_metal_encode_routed_projection(runtime, ANTFLY_ROUTED_SINGLE, views, required, alignments, p, grid, threads);
 }
 
 typedef struct {
