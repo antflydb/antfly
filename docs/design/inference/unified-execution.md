@@ -3956,3 +3956,23 @@ and `d53c87998f9d10bf382eb8ff077b2b96a625c60e3bc2dbaf723366c226524573`.
 The mixed Metal run at the same source revision returned five retryable
 inference-capacity responses each for Gemma 4 E4B image and audio. Its
 receipt is `de3c14c40fb8afc4e879bf8f7e1f08cc696ca18f52568e0a0316eac04b9a2405`.
+
+### Decoder storage checks at `e02257ce51`
+
+On M4 Max, the framed decoder reserved its mixed-width layer scratch and
+logits in one provider transaction. The focused Debug build passed all 74
+selected entries with zero skips. It checked storage reuse, failed-growth
+rollback, sampled-tail scratch, two-frame audio cancellation and ownership,
+and Whisper resident publication and prepared decoding.
+
+On Spark GB10, all three focused CUDA tests passed. The reduced Whisper
+cross-cache admission matched the actual shared allocation behind its K
+and V views. The tests exercised source retirement, the masked attention
+reference, and capture with an assigned split workspace.
+
+A separate Metal HTTP retry still reproduced Gemma 4 E4B image and audio
+capacity denials. Stage tracing placed the 60 MiB request after media
+collection and before decoder prefill, while a roughly 2 GiB generation
+reservation remained pending. Re-sampling capacity after reclamation did
+not address this path. The decoder storage tests do not qualify the
+projector's mixed-model serving admission.
