@@ -1551,7 +1551,7 @@ This audit reconciles the original `2f2438e67f` implementation review
 against merged main `4951ca13f9` with later evidence. Each serving
 measurement identifies the revision that ran.
 The seven remaining #1166 requirements map to the #1771 implementation,
-deletion and qualification gates.
+deletion and qualification gates. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2) cover the later Metal slot, CUDA replay and cross-session handoff migrations.
 
 | Requirement | State | Evidence and remaining gate |
 | --- | --- | --- |
@@ -4450,3 +4450,66 @@ tokens respectively. Warm times were 342–343, 509–511, 211–212 and
 | CUDA reduced F16 repeat | `8a6d089739a46886bb8b136df7bcffdbf5e0438df7cfb5699433d83354e0f872` |
 | Metal ABBA | `50b390ac1c8993803ff98e37d007bf860116adf500c205970e009600bf1cf485` |
 | Metal short HTTP | `b032578e6473c3093c88bd4d2c6963b8d8abd34bd4b9ea713e6eae64685efa0a` |
+
+### Shared decoder workspace and cache retirement at `d05a0052b2`
+
+Metal publishes dense F16 attention K/V through graph slots 46 and 47.
+The projection, rotary, routing and hidden-state paths reserve related slots
+as a group. If only one attention plane grows, its peer keeps its original
+buffer and charge. Audio and reader activation storage share fenced checkout
+and retirement. Audio keeps its admission callback and reader prefill keeps
+its exact-size checkout rule.
+
+CUDA decoder replay validates the retained lease and exact input span at
+capture and replay. The output lease owns the address and the graph records
+the published length. In-process and cross-session handoffs apply the same
+physical overlap check to cached, pinned and replay storage. Sampled Q6_K
+logits use the declared packing workspace. The restricted speculative
+projection uses one scratch allocation, and rejects a device-only scope
+before launching work that must return a host token. The ten edited source
+files have 101 fewer lines outside inline Zig test blocks and 61 more lines
+when those regression tests are included.
+
+Spark passed 40 focused checks with zero skips. They included five released
+Whisper transcriptions, checked Q6_K logits, capture rejection, stage
+handoff, failed copies and retirement after the receiver's last use. On the
+M4 Max, 29 of 32 checks passed. Three require a separate hash-pinned dense
+Qwen fixture. Released T5-small passed both tests on Native, Metal and CUDA.
+At prefixes of 1, 8, 32 and 64, each backend reported 12 independent self
+and 12 independent cross K/V entries. CUDA captured and replayed at each
+length. The cache ownership assertion and encoder retirement now inspect the
+same published bindings, excluding the next step's staging bank.
+
+M4 Max HTTP comparisons against the preceding PR executable matched outputs
+on all 12 workloads, including both Qwen3 generation and Qwen3 embedding.
+Eight warm measurements per side in ABBA put the four Gemma 4 E4B modality
+medians within 0.2% of the baseline. GLiNER's mixed-run p95 rose from 9.74
+to 11.09 ms. An isolated repeat with 64 measurements per side measured
+9.89 to 9.83 ms p95 with the same output. The mixed, additional-model and
+GLiNER repeat receipt hashes are
+`c874f4f55d51001eba0099ed2c5212a590c2aaa9f4d7355f73ccc309ae8bc0b1`,
+`ad5b70b307d33a9c2fac65f1792eadefd48b34bfc81795ae84a8c5190057c1ee`
+and `af26cba4a6c21dad40865cd8674e251447430cecba8e04ef1d54c470ce6af735`.
+
+On the shared Spark GB10, all eight mixed-workload outputs matched the
+frozen issue baseline `9e4af7f847` in AA, ABBA and BB. With eight
+measurements per side, Whisper median increased from 382.46 to 384.27 ms,
+two-clip EG2 audio decreased from 32.22 to 31.31 ms and LightOnOCR
+decreased from 318.19 to 314.86 ms. Qwen3 measured 83.36 to 83.38 ms.
+Gemma 4 E4B text, image, audio and video medians respectively measured
+216.95 to 216.57, 275.04 to 274.02, 212.97 to 210.06 and 248.88 to
+246.37 ms. The receipt SHA-256 is
+`614c8dad1cf92e40638e2310ab4ef99fa0b2fa6dd52503ac14339a22ed0bd979`.
+
+In a separate shared-Spark cohort with 24 measurements per side, text EG2
+measured 7.91 to 8.05 ms median and GLiNER 2.5 measured 12.55 to 10.43 ms
+with matching outputs. The frozen baseline returned HTTP 400 for every
+DECIDE arm. The candidate completed every DECIDE request. A direct rerun
+using the earlier PR executable from the clean `b047fa328f` checkout
+measured 39.30 to 39.10 ms median and 40.62 to 40.12 ms p95, with 32
+measurements per side. The frozen-baseline receipt is
+`a80ec6e656f8cd4f4203f3765f6a6adf80b2ab1359e944f0e9317b7c1fa31086`
+and the supported DECIDE comparison is
+`906d117a43399f820f3a832e9a0af73c78d10d472c8fcc9b1aaef85088823140`.
+Fixed and learned CUDA allocation ordinals remain
+in use by decoder operations without a complete declared workspace.
