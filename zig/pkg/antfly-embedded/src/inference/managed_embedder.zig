@@ -527,6 +527,7 @@ pub const ProviderRuntime = struct {
             .keep_alive = true,
             .cookies_enabled = false,
             .max_response_size = policy.response_limit,
+            .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
             .timeouts = timeouts,
             .cancel_in_flight_on_shutdown = policy.cancel_on_shutdown,
         });
@@ -2738,6 +2739,7 @@ fn embeddingHttpClientConfigForDeadline(
     deadline: u64,
 ) !httpx.ClientConfig {
     var config = httpx.ClientConfig{
+        .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
         .keep_alive = false,
         // Embedding APIs authenticate explicitly. Ambient cookies must never
         // cross provider origins when the lifetime client is shared.

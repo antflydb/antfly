@@ -209,7 +209,12 @@ pub const RequestHeaders = struct {
     apply: *const fn (*const anyopaque, *Headers) anyerror!void,
 };
 
+pub const EquivalentRoute = @import("equivalent_route.zig").EquivalentRoute;
+
 pub const ClientConfig = struct {
+    /// Operator-attested alternate ingress for one logical API base. Both
+    /// strings must outlive the client. Ordinary HTTP clients have no binding.
+    equivalent_route: ?EquivalentRoute = null,
     request_limit: ?*RequestLimit = null,
     query_request_limit: ?*RequestLimit = null,
     speculative_io: bool = false,
@@ -1391,6 +1396,17 @@ pub const Client = struct {
         return self.requestToWriter(.GET, url, reqOpts, writer, progress_cb, progress_ctx);
     }
 
+    fn effectiveRouteAlloc(self: *Self, full_url: []const u8, depth: u32) !?[]u8 {
+        if (self.config.request_origin) |origin| {
+            if (!sameRequestOrigin(origin, try Uri.parse(full_url))) return error.RequestOriginMismatch;
+        }
+        const route = self.config.equivalent_route orelse return null;
+        const physical = (try route.resolve(self.allocator, full_url)) orelse return null;
+        errdefer self.allocator.free(physical);
+        if (depth != 0 or !self.config.verify_ssl) return error.InvalidEquivalentRoute;
+        return physical;
+    }
+
     fn requestInternal(self: *Self, method: types.Method, url: []const u8, reqOpts: RequestOptions, depth: u32, deadline_ms: ?i64) !Response {
         try ensureRequestDeadline(self.io, deadline_ms);
         const owned_url = if (self.config.base_url) |base|
@@ -1400,11 +1416,10 @@ pub const Client = struct {
         defer if (owned_url) |u| self.allocator.free(u);
         const full_url = owned_url orelse url;
 
-        var req = try Request.init(self.allocator, method, full_url);
+        const routed = try self.effectiveRouteAlloc(full_url, depth);
+        defer if (routed) |physical| self.allocator.free(physical);
+        var req = try Request.init(self.allocator, method, routed orelse full_url);
         defer req.deinit();
-        if (self.config.request_origin) |origin| {
-            if (!sameRequestOrigin(origin, req.uri)) return error.RequestOriginMismatch;
-        }
         req.max_response_size = reqOpts.max_response_size;
         req.max_retries = reqOpts.max_retries;
         req.replay_safe = reqOpts.replay_safe;
@@ -1448,7 +1463,7 @@ pub const Client = struct {
             try req.headers.set(HeaderName.ACCEPT_ENCODING, "gzip, deflate");
         }
 
-        const cookies_enabled = requestCookiesEnabled(self.config, reqOpts);
+        const cookies_enabled = routed == null and requestCookiesEnabled(self.config, reqOpts);
         if (cookies_enabled) try self.attachCookies(&req);
 
         for (self.interceptors.items) |interceptor| {
@@ -1474,7 +1489,7 @@ pub const Client = struct {
             }
         }
 
-        const should_follow = self.config.request_origin == null and reqOpts.body_stream == null and (reqOpts.follow_redirects orelse
+        const should_follow = routed == null and self.config.request_origin == null and reqOpts.body_stream == null and (reqOpts.follow_redirects orelse
             self.config.redirect_policy.follow_redirects);
         if (should_follow and response.isRedirect()) {
             if (depth >= self.config.redirect_policy.max_redirects) {
@@ -1522,11 +1537,10 @@ pub const Client = struct {
         defer if (owned_url) |u| self.allocator.free(u);
         const full_url = owned_url orelse url;
 
-        var req = try Request.init(self.allocator, method, full_url);
+        const routed = try self.effectiveRouteAlloc(full_url, depth);
+        defer if (routed) |physical| self.allocator.free(physical);
+        var req = try Request.init(self.allocator, method, routed orelse full_url);
         defer req.deinit();
-        if (self.config.request_origin) |origin| {
-            if (!sameRequestOrigin(origin, req.uri)) return error.RequestOriginMismatch;
-        }
         req.max_response_size = reqOpts.max_response_size;
         req.max_retries = reqOpts.max_retries;
         req.replay_safe = reqOpts.replay_safe;
@@ -1569,7 +1583,7 @@ pub const Client = struct {
             try req.headers.set(HeaderName.ACCEPT_ENCODING, "gzip, deflate");
         }
 
-        const cookies_enabled = requestCookiesEnabled(self.config, reqOpts);
+        const cookies_enabled = routed == null and requestCookiesEnabled(self.config, reqOpts);
         if (cookies_enabled) try self.attachCookies(&req);
 
         for (self.interceptors.items) |interceptor| {
@@ -1598,7 +1612,7 @@ pub const Client = struct {
             }
         }
 
-        const should_follow = self.config.request_origin == null and reqOpts.body_stream == null and (reqOpts.follow_redirects orelse
+        const should_follow = routed == null and self.config.request_origin == null and reqOpts.body_stream == null and (reqOpts.follow_redirects orelse
             self.config.redirect_policy.follow_redirects);
         if (should_follow and response.isRedirect()) {
             if (depth >= self.config.redirect_policy.max_redirects) {
@@ -3293,7 +3307,7 @@ pub const Client = struct {
         // This low-level API takes a fully constructed request and bypasses
         // request policy and attempt reporting. Scoped callers must use the
         // policy-aware streaming API.
-        if (self.config.request_origin != null) return error.ScopedRequestRequiresWriter;
+        if (self.config.request_origin != null or (self.config.equivalent_route != null and self.config.equivalent_route.?.matches(req.uri.raw))) return error.ScopedRequestRequiresWriter;
         if (req.body_stream != null) return error.StreamingRequestRequiresWriter;
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
@@ -7913,4 +7927,33 @@ test "socket idle timeouts retry admitted requests without extending total deadl
             try std.testing.expectEqualSlices(usize, &.{ 1, 0 }, server.route_hits);
         }
     }
+}
+
+test "provider route binds buffered and streaming requests to the alternate TLS host" {
+    const a = std.testing.allocator;
+    const logical = "https://model.example/ai/v1";
+    const Probe = struct {
+        fn observe(req: *Request, _: ?*anyopaque) anyerror!void {
+            try std.testing.expectEqualStrings("private.example", req.uri.host.?);
+            try std.testing.expectEqualStrings("private.example:8443", req.headers.get(HeaderName.HOST).?);
+            try std.testing.expectEqualStrings("Bearer fixture", req.headers.get("Authorization").?);
+            try std.testing.expectEqualStrings("/ai/v1/read", req.uri.path);
+            return error.ObservedProviderRequest;
+        }
+    };
+    var client = Client.initWithConfig(a, std.testing.io, .{
+        .equivalent_route = try EquivalentRoute.init(logical, "https://private.example:8443/ai/v1"),
+        .request_origin = try Uri.parse(logical),
+        .cookies_enabled = false,
+    });
+    defer client.deinit();
+    try client.addInterceptor(.{ .request_fn = Probe.observe });
+    const opts: RequestOptions = .{ .headers = &.{.{ "Authorization", "Bearer fixture" }} };
+    var bytes: std.ArrayList(u8) = .empty;
+    defer bytes.deinit(a);
+    try std.testing.expectError(error.ObservedProviderRequest, client.get(logical ++ "/read", opts));
+    try std.testing.expectError(error.ObservedProviderRequest, client.getToWriter(logical ++ "/read", opts, arrayListWriter(&bytes, a), null, null));
+    try std.testing.expectError(error.RequestOriginMismatch, client.get("https://private.example:8443/ai/v1/read", opts));
+    client.config.verify_ssl = false;
+    try std.testing.expectError(error.InvalidEquivalentRoute, client.get(logical ++ "/read", opts));
 }

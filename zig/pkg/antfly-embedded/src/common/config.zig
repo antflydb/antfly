@@ -658,6 +658,7 @@ pub const Config = struct {
             const url = self.url orelse default_url orelse return error.ConnectionURLMissing;
             if (!validInferenceURL(url)) return error.InvalidConnectionURL;
             var config = base;
+            config.equivalent_route = try @import("provider_transport_route.zig").configured();
             config.request_origin = @import("httpx").Uri.parse(url) catch return error.InvalidConnectionURL;
             config.base_url = null;
             config.tls_ca_file = self.tls_ca_file;
