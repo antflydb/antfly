@@ -2857,6 +2857,8 @@ pub const Session = struct {
             var pressure: ?memory.AdmissionPressure = null;
             var lease = admission.acquireAmountsForDeviceStart(amounts, .{}, .{}, .{ .ordered = if (waiter.queued) waiter else null }, &pressure) catch |err| {
                 if (err != error.ResourceTemporarilyUnavailable) return err;
+                const remaining = wait_limit -| platform.time.monotonicNs();
+                if (remaining <= 100 * std.time.ns_per_ms) return err;
                 // Allow eviction only after real pressure. A FIFO refusal
                 // says nothing about idle-model memory and must not evict it.
                 if (pressure) |reason| {
@@ -2870,8 +2872,6 @@ pub const Session = struct {
                         else => return err,
                     }
                 } else return err;
-                const remaining = wait_limit -| platform.time.monotonicNs();
-                if (remaining <= 100 * std.time.ns_per_ms) return err;
                 if (!waiter.queued) {
                     try admission.controller.enqueueDeviceStart(waiter);
                     continue;

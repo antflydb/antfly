@@ -10362,6 +10362,11 @@ pub const Node = struct {
                 // Live-memory pressure is transient as peers retire. Keep the
                 // page queued without its per-page lease; never bypass a cap.
                 if (err != error.ResourceTemporarilyUnavailable) return err;
+                if (capacity) |controller| {
+                    // With no live pages, a waiting reader could keep idle
+                    // model/epoch resources pinned that the head needs.
+                    if (controller.queuedDeviceStarts() != 0 and !ctx.hasAdmittedPages()) return err;
+                }
                 const now = platform.time.monotonicNs();
                 const progress: ?u64 = if (now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
                     admission_progress_poll_ns = now;

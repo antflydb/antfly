@@ -359,6 +359,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         // A cold prepared bank already owns device capacity.
                         // Unwind that ownership before waiting or retrying.
                         if (err != error.ResourceTemporarilyUnavailable or bank != null) return err;
+                        if (admission_controller) |controller| {
+                            if (controller.queuedDeviceStarts() != 0) return err;
+                        }
                         const now = platform.time.monotonicNs();
                         if (!admission_wait.canRetry(now, null, factory.control.deadline_ns)) return err;
                         try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now);
@@ -1250,6 +1253,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.admitted_host[slot] = host_peak;
             ctx.admitted_workspace[slot] = workspace;
             ctx.admitted_pages += 1;
+        }
+
+        pub fn hasAdmittedPages(ctx: *LightOnStreamContext) bool {
+            platform.sync.lockYielding(&ctx.controls_mutex);
+            defer ctx.controls_mutex.unlock();
+            return ctx.admitted_pages != 0;
         }
 
         pub fn register(ctx: *LightOnStreamContext, control: InferenceExecutionControl) usize {
