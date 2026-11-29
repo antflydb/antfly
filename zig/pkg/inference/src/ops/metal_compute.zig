@@ -11629,7 +11629,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     const physical_storage_policy: ops.physical_storage.Policy = .{ .minimum_alignment = @alignOf(f32), .allocate = allocatePhysicalRequest, .reservation_bytes = physicalReservationRequest, .mark_admitted = markPhysicalStorageAdmittedOp };
     fn physicalReservationRequest(ctx: *anyopaque, request: ops.physical_storage.Request) anyerror!usize {
-        if (request.usage == .ordinary) return physicalStorageReservationBytesOp(ctx, request.byte_size);
+        if (request.usage != .host_input) return physicalStorageReservationBytesOp(ctx, request.byte_size);
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
         if (!metal_runtime.antfly_metal_host_input_shared_supported(runtime)) return error.UnsupportedPhysicalStorageUsage;
@@ -11890,7 +11890,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (byte_size == 0 or byte_size % @sizeOf(f32) != 0 or byte_size / @sizeOf(f32) > std.math.maxInt(i32)) return error.InvalidShape;
         const mode: metal_tensor_mod.StorageMode = switch (request.usage) {
-            .ordinary => .private,
+            .ordinary, .kv_state => .private,
             .host_input => if (metal_runtime.antfly_metal_host_input_shared_supported(runtime)) .shared else return error.UnsupportedPhysicalStorageUsage,
         };
         // All caller allocator failures precede SDK allocation. Admitted

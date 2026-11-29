@@ -22,7 +22,7 @@ const accounting = @import("../execution/storage_accounting.zig");
 
 /// The usage describes initialization, not an accounting class or permission
 /// to weaken backend storage policy. Unsupported requests fail before SDK work.
-pub const Usage = enum { ordinary, host_input };
+pub const Usage = enum { ordinary, host_input, kv_state };
 pub const Request = struct {
     byte_size: usize,
     usage: Usage = .ordinary,

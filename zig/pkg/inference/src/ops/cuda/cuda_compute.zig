@@ -34866,30 +34866,22 @@ fn prepareDenseCrossKv(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.Linear
     try ensureF32(v);
     if (k.elem_count == 0 or k.elem_count != v.elem_count or !std.mem.eql(i64, k.shape, v.shape)) return error.InvalidShape;
     try requireUncapturedDenseCross(self);
-    const Allocation = struct {
-        fn run(compute: *CudaCompute, source: *const CudaTensor, bytes_per_element: usize) !CT {
-            const shape = try dupeShape(compute.allocator, source.shape);
-            errdefer compute.allocator.free(shape);
-            // This cache outlives the projection frame: never borrow its
-            // assigned outputs, pinned ordinal slots or temporary arena.
-            var buffer = try buffer_mod.DeviceBuffer.allocWithPurpose(&compute.ctx, try checkedMul(source.elem_count, bytes_per_element), .kv_state);
-            compute.stats.device_alloc_calls += 1;
-            errdefer buffer.free(&compute.ctx);
-            return createTensorWithDType(compute, buffer, shape, source.elem_count, .f16);
-        }
-    };
-    const first = try Allocation.run(self, k, element_bytes);
-    errdefer {
-        const header = tensorFromCt(first);
-        freeCudaTensorStorageUncached(self, header);
-        self.allocator.destroy(header);
+    // One independently owned KV bank carries both typed outputs through
+    // replay and retirement. Their spans never point into the projection arena.
+    var dimensions: [8]i32 = undefined;
+    if (k.shape.len > dimensions.len) return error.InvalidShape;
+    for (k.shape, dimensions[0..k.shape.len]) |dim, *out| {
+        out.* = std.math.cast(i32, dim) orelse return error.InvalidShape;
+        if (out.* <= 0) return error.InvalidShape;
     }
-    const second = try Allocation.run(self, v, element_bytes);
-    errdefer {
-        const header = tensorFromCt(second);
-        freeCudaTensorStorageUncached(self, header);
-        self.allocator.destroy(header);
-    }
+    const kv_bytes = try checkedMul(k.elem_count, element_bytes);
+    const lease = (try ops.physical_storage.Lease.createAdmittedWithUsage(self.allocator, self.computeBackend(), try checkedMul(kv_bytes, 2), null, .activation, null, .kv_state)) orelse return error.InvalidShape;
+    defer lease.release();
+    const shape = dimensions[0..k.shape.len];
+    const first = (try physicalTensorViewOp(self, .{ .storage = lease, .shape = shape, .dtype = .f16 })) orelse return error.InvalidShape;
+    errdefer freeTensor(self, first);
+    const second = (try physicalTensorViewOp(self, .{ .storage = lease, .shape = shape, .dtype = .f16, .byte_offset = kv_bytes })) orelse return error.InvalidShape;
+    errdefer freeTensor(self, second);
     // No metadata allocation follows submission. An error never becomes null
     // or replays the source projection; drain before either output is freed.
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -43954,11 +43946,7 @@ fn cudaTensorReadOnly(tensor: *const CudaTensor) bool {
 
 const physical_storage_policy: ops.physical_storage.Policy = .{ .minimum_alignment = buffer_mod.DeviceBuffer.allocation_alignment, .allocate = allocatePhysicalRequest };
 fn allocatePhysicalRequest(ctx: *anyopaque, request: ops.physical_storage.Request) anyerror!?CT {
-    // Existing Native/CUDA input banks have the same storage representation.
-    return allocatePhysicalStorageOp(ctx, request.byte_size);
-}
-
-fn allocatePhysicalStorageOp(ctx: *anyopaque, byte_size: usize) anyerror!?CT {
+    const byte_size = request.byte_size;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (byte_size == 0 or byte_size % @sizeOf(f32) != 0) return error.InvalidShape;
     if (self.debug_cuda_graph_capture_active) {
@@ -43969,12 +43957,16 @@ fn allocatePhysicalStorageOp(ctx: *anyopaque, byte_size: usize) anyerror!?CT {
     errdefer self.allocator.free(shape);
     const tensor = try self.allocator.create(CudaTensor);
     errdefer self.allocator.destroy(tensor);
-    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-    const device = allocUnpinnedDeviceBufferUnlocked(self, byte_size, self.temp_trace_seq, false, .required) catch |err| {
-        self.temp_buffer_mutex.unlock();
-        return err;
+    const device = if (request.usage == .kv_state) kv: {
+        const backing = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, byte_size, .kv_state);
+        self.noteDeviceBytes(byte_size);
+        self.stats.device_alloc_calls += 1;
+        break :kv backing;
+    } else temp: {
+        while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer self.temp_buffer_mutex.unlock();
+        break :temp try allocUnpinnedDeviceBufferUnlocked(self, byte_size, self.temp_trace_seq, false, .required);
     };
-    self.temp_buffer_mutex.unlock();
     // No fallible caller metadata allocation or unchecked SDK cleanup follows
     // successful allocation. The actual physical root owns checked retirement.
     tensor.* = .{ .buffer = device, .dtype = .f32, .shape = shape, .elem_count = byte_size / @sizeOf(f32), .physical_storage_base = true };
@@ -58268,7 +58260,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
             const short_values = try cb.toFloat32(short_output, a);
             defer a.free(short_values);
             try expectSplitCrossOracle(false, q[0 .. queries * heads * dim], k[0 .. short_keys * heads * dim], v[0 .. short_keys * heads * dim], short_mask, short_values, 1, queries, short_keys, heads);
-            for (0..4) |fault| {
+            for (0..7) |fault| {
                 var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fault });
                 const before = compute.ctx.device_allocations.snapshot();
                 const launches = compute.stats.launch_elementwise;
@@ -58284,7 +58276,10 @@ test "CUDA split cross static dtype cache survives source release and matches in
             selected_v = pair.second;
             converted = true;
             try std.testing.expectEqual(tensor_mod.DType.f16, tensorFromCt(selected_k).dtype);
-            try std.testing.expect(!tensorFromCt(selected_k).buffer.borrowed);
+            const kv_lease = tensorFromCt(selected_k).physical_lease orelse return error.ExpectedReducedCrossCache;
+            try std.testing.expectEqual(kv_lease, tensorFromCt(selected_v).physical_lease.?);
+            try std.testing.expectEqual(.kv_state, tensorFromCt(kv_lease.tensor).buffer.allocation_purpose);
+            try std.testing.expect(physicalReplayTensorSupportedOp(&compute, selected_k));
             const before_mismatch = compute.ctx.device_allocations.snapshot();
             const launches_before_mismatch = compute.stats.launch_attention;
             try std.testing.expectError(error.UnsupportedTensorType, cb.crossAttention(qt, selected_k, vt, &mask, batch, queries, keys, heads, dim));
