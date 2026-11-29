@@ -3162,6 +3162,11 @@ components:
         text: {type: string, description: Literal transcription or displayed cell text.}
         header: {type: boolean}
         formula: {type: string}
+        shared_formula_id:
+          x-go-type-skip-optional-pointer: false
+          type: integer
+          minimum: 0
+          description: Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
         value:
           description: Native worksheet scalar or cached formula result.
           oneOf:

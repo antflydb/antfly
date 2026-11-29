@@ -22,6 +22,8 @@ class InferenceDocumentTableCell:
         column_span (int | Unset):  Default: 1.
         header (bool | Unset):
         formula (str | Unset):
+        shared_formula_id (int | Unset): Worksheet-local XLSX shared formula group. The cell carrying formula holds the
+            anchor expression for the group.
         value (bool | float | str | Unset): Native worksheet scalar or cached formula result.
         bbox (list[float] | None | Unset):
     """
@@ -33,6 +35,7 @@ class InferenceDocumentTableCell:
     column_span: int | Unset = 1
     header: bool | Unset = UNSET
     formula: str | Unset = UNSET
+    shared_formula_id: int | Unset = UNSET
     value: bool | float | str | Unset = UNSET
     bbox: list[float] | None | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -51,6 +54,8 @@ class InferenceDocumentTableCell:
         header = self.header
 
         formula = self.formula
+
+        shared_formula_id = self.shared_formula_id
 
         value: bool | float | str | Unset
         if isinstance(self.value, Unset):
@@ -84,6 +89,8 @@ class InferenceDocumentTableCell:
             field_dict["header"] = header
         if formula is not UNSET:
             field_dict["formula"] = formula
+        if shared_formula_id is not UNSET:
+            field_dict["shared_formula_id"] = shared_formula_id
         if value is not UNSET:
             field_dict["value"] = value
         if bbox is not UNSET:
@@ -107,6 +114,8 @@ class InferenceDocumentTableCell:
         header = d.pop("header", UNSET)
 
         formula = d.pop("formula", UNSET)
+
+        shared_formula_id = d.pop("shared_formula_id", UNSET)
 
         def _parse_value(data: object) -> bool | float | str | Unset:
             if isinstance(data, Unset):
@@ -140,6 +149,7 @@ class InferenceDocumentTableCell:
             column_span=column_span,
             header=header,
             formula=formula,
+            shared_formula_id=shared_formula_id,
             value=value,
             bbox=bbox,
         )

@@ -39,58 +39,80 @@ pub const Structure = struct {
     findings: []const []const u8 = &.{},
 };
 
+const CsvField = struct { row: usize, column: usize, raw: []const u8, escaped: bool };
+const CsvReader = struct {
+    bytes: []const u8,
+    pos: usize = 0,
+    row: usize = 0,
+    column: usize = 0,
+    done: bool = false,
+
+    fn next(self: *CsvReader) !?CsvField {
+        if (self.done or self.bytes.len == 0) return null;
+        const bytes = self.bytes;
+        var start = self.pos;
+        var end = start;
+        var escaped = false;
+        if (start < bytes.len and bytes[start] == '"') {
+            start += 1;
+            self.pos = start;
+            while (true) {
+                end = std.mem.indexOfScalarPos(u8, bytes, self.pos, '"') orelse return error.InvalidCsv;
+                self.pos = end + 1;
+                if (self.pos == bytes.len or bytes[self.pos] != '"') break;
+                escaped = true;
+                self.pos += 1;
+            }
+        } else {
+            while (self.pos < bytes.len and std.mem.indexOfScalar(u8, ",\r\n", bytes[self.pos]) == null) : (self.pos += 1) {
+                if (bytes[self.pos] == '"') return error.InvalidCsv;
+            }
+            end = self.pos;
+        }
+        const field: CsvField = .{ .row = self.row, .column = self.column, .raw = bytes[start..end], .escaped = escaped };
+        if (self.pos == bytes.len) {
+            self.done = true;
+        } else switch (bytes[self.pos]) {
+            ',' => {
+                self.pos += 1;
+                self.column += 1;
+            },
+            '\r', '\n' => {
+                if (bytes[self.pos] == '\r') self.pos += 1;
+                if (self.pos < bytes.len and bytes[self.pos] == '\n') self.pos += 1;
+                self.done = self.pos == bytes.len;
+                self.row += 1;
+                self.column = 0;
+            },
+            else => return error.InvalidCsv,
+        }
+        return field;
+    }
+};
+
 pub fn csv(a: A, input: []const u8, header: bool) !Structure {
     const bytes = if (std.mem.startsWith(u8, input, "\xef\xbb\xbf")) input[3..] else input;
-    if (bytes.len == 0) return .{};
-    var cells: std.ArrayList(Cell) = .empty;
+    var reader: CsvReader = .{ .bytes = bytes };
+    var count: usize = 0;
     var rows: usize = 0;
     var columns: usize = 0;
-    var pos: usize = 0;
-    while (pos < bytes.len) {
-        var col: usize = 0;
-        while (true) {
-            var start = pos;
-            var value: []const u8 = undefined;
-            if (pos < bytes.len and bytes[pos] == '"') {
-                pos += 1;
-                start = pos;
-                var decoded: std.ArrayList(u8) = .empty;
-                while (true) {
-                    const end = std.mem.indexOfScalarPos(u8, bytes, pos, '"') orelse return error.InvalidCsv;
-                    pos = end + 1;
-                    if (pos == bytes.len or bytes[pos] != '"') {
-                        if (decoded.items.len == 0) {
-                            value = bytes[start..end];
-                        } else {
-                            try decoded.appendSlice(a, bytes[start..end]);
-                            value = decoded.items;
-                        }
-                        break;
-                    }
-                    try decoded.appendSlice(a, bytes[start..pos]);
-                    pos += 1;
-                    start = pos;
-                }
-            } else {
-                while (pos < bytes.len and std.mem.indexOfScalar(u8, ",\r\n", bytes[pos]) == null) : (pos += 1) {
-                    if (bytes[pos] == '"') return error.InvalidCsv;
-                }
-                value = bytes[start..pos];
-            }
-            if (cells.items.len >= max_cells) return error.DocumentRegionLimitExceeded;
-            try cells.append(a, .{ .row = rows, .column = col, .text = value, .header = if (header and rows == 0) true else null });
-            col += 1;
-            if (pos == bytes.len or bytes[pos] == '\r' or bytes[pos] == '\n') break;
-            if (bytes[pos] != ',') return error.InvalidCsv;
-            pos += 1;
-        }
-        if (pos < bytes.len and bytes[pos] == '\r') pos += 1;
-        if (pos < bytes.len and bytes[pos] == '\n') pos += 1;
-        columns = @max(columns, col);
-        rows += 1;
+    // Count before allocating cells so oversized files can still publish text
+    // even when the enrichment worker has a small working-set allowance.
+    while (try reader.next()) |field| {
+        if (count == max_cells) return .{ .findings = &.{"csv_cell_limit_exceeded"} };
+        count += 1;
+        rows = field.row + 1;
+        columns = @max(columns, field.column + 1);
+    }
+    if (count == 0) return .{};
+    reader = .{ .bytes = bytes };
+    const cells = try a.alloc(Cell, count);
+    for (cells) |*cell| {
+        const field = (try reader.next()).?;
+        cell.* = .{ .row = field.row, .column = field.column, .header = if (header and field.row == 0) true else null, .text = if (field.escaped) try std.mem.replaceOwned(u8, a, field.raw, "\"\"", "\"") else field.raw };
     }
     const tables = try a.alloc(Table, 1);
-    tables[0] = .{ .id = 0, .rows = rows, .columns = columns, .cells = cells.items };
+    tables[0] = .{ .id = 0, .rows = rows, .columns = columns, .cells = cells };
     return .{ .tables = tables };
 }
 
@@ -179,10 +201,24 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
     return table;
 }
 
+/// Completed image-reader text and retained OCR units share the same format,
+/// regardless of the model name or deployment alias.
+pub const TextFormat = enum {
+    plain,
+    ocr_markup,
+
+    pub fn structure(self: TextFormat, a: A, bytes: []const u8) !Structure {
+        return switch (self) {
+            .plain => .{},
+            .ocr_markup => transcription(a, bytes),
+        };
+    }
+};
+
 pub fn reportAlloc(allocator: A, bytes: []const u8) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
-    const structure = try transcription(arena.allocator(), bytes);
+    const structure = try TextFormat.ocr_markup.structure(arena.allocator(), bytes);
     return std.json.Stringify.valueAlloc(allocator, .{ .text = bytes, .tables = structure.tables, .blocks = structure.blocks, .findings = structure.findings }, .{ .emit_null_optional_fields = false });
 }
 

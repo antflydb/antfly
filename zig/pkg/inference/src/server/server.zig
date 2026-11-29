@@ -9277,7 +9277,6 @@ pub const Node = struct {
         allocator: std.mem.Allocator,
         results: []const Qwen3VlReadResult,
         images: []const readers_api.EncodedImage,
-        parse_markup: bool,
     ) !readers_api.BatchResult {
         if (results.len != images.len) return error.InvalidReadResultCount;
         const out = try allocator.alloc(readers_api.Result, results.len);
@@ -9292,7 +9291,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (parse_markup and !result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
+            if (!result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -11286,9 +11285,9 @@ pub const Node = struct {
                 allocator.free(out);
             }
             for (qwen_results, 0..) |result, i| {
-                out[i] = .{ .text = try allocator.dupe(u8, result.text) };
+                out[i] = .{ .text = try allocator.dupe(u8, result.text), .completion = if (result.truncated) .length else .complete };
                 initialized += 1;
-                if (admission_manifest.isLightOnOcr3() and !result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
+                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
             }
             return out;
         }
@@ -11588,7 +11587,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return qwen3VlEncodedReadBatchResult(allocator, results, request.images, manifest.isLightOnOcr3());
+                return qwen3VlEncodedReadBatchResult(allocator, results, request.images);
             }
         }
 
@@ -24674,6 +24673,8 @@ pub const Node = struct {
             if (page.downloaded) |*item| item.deinit(ctx.allocator);
             page.downloaded = null;
         }
+        var structure_arena = std.heap.ArenaAllocator.init(wire_allocator);
+        defer structure_arena.deinit();
         var prompt_tokens: i64 = 0;
         var completion_tokens: i64 = 0;
         var measured = true;
@@ -24684,7 +24685,11 @@ pub const Node = struct {
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
             result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
-            if (std.ascii.findIgnoreCase(cfg.model orelse "", "lighton") != null or std.ascii.findIgnoreCase(body.model, "lighton") != null) try addTranscriptionStructure(alloc, result);
+            addTranscriptionStructure(structure_arena.allocator(), wire_allocator, result) catch |err| {
+                if (err == error.OutOfMemory and wire_quota.exceeded)
+                    return ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" });
+                return err;
+            };
         }
         const usage = checkedHostedReadUsage(prompt_tokens, completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
         const result: api.ReadResponse = .{
@@ -25092,7 +25097,6 @@ pub const Node = struct {
                     .text = result.text,
                     .completion = if (result.truncated) .length else .complete,
                 }, i);
-                if (admission_manifest.isLightOnOcr3() and !result.truncated) try addTranscriptionStructure(alloc, &results_out[i]);
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -25223,9 +25227,14 @@ pub const Node = struct {
         };
     }
 
-    fn addTranscriptionStructure(a: std.mem.Allocator, result: *api.ReadObject) !void {
-        const json = try @import("antfly_documents").tabular.reportAlloc(a, result.text);
-        const parsed = try std.json.parseFromSliceLeaky(api.ReadResult, a, json, .{});
+    fn addTranscriptionStructure(a: std.mem.Allocator, scratch_allocator: std.mem.Allocator, result: *api.ReadObject) !void {
+        var scratch = std.heap.ArenaAllocator.init(scratch_allocator);
+        defer scratch.deinit();
+        const temp = scratch.allocator();
+        const structure = try @import("antfly_documents").tabular.TextFormat.ocr_markup.structure(temp, result.text);
+        const json = try std.json.Stringify.valueAlloc(temp, structure, .{ .emit_null_optional_fields = false });
+        const Fields = struct { tables: []const api.DocumentTable, blocks: []const api.DocumentMarkupBlock, findings: []const []const u8 };
+        const parsed = try std.json.parseFromSliceLeaky(Fields, a, json, .{ .allocate = .alloc_always });
         result.tables = parsed.tables;
         result.blocks = parsed.blocks;
         result.findings = parsed.findings;
@@ -25262,7 +25271,7 @@ pub const Node = struct {
             regions = out;
         }
 
-        return .{
+        var item: api.ReadObject = .{
             .text = text_copy,
             .status = switch (result.completion) {
                 .complete => "complete",
@@ -25274,6 +25283,8 @@ pub const Node = struct {
             .object = "read",
             .index = @intCast(index),
         };
+        if (result.completion == .complete) try addTranscriptionStructure(alloc, alloc, &item);
+        return item;
     }
 
     // -----------------------------------------------------------------------
@@ -38347,7 +38358,7 @@ test "Qwen3-VL encoded read results own page identities and report serial execut
                 .{ .bytes = "image", .mime_type = "image/png", .item_id = &item_id, .source_fingerprint = &fingerprint, .page_number = 2 },
                 .{ .bytes = "image", .mime_type = "image/png", .page_number = 1 },
             };
-            var batch = try Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images, false);
+            var batch = try Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images);
             defer batch.deinit(allocator);
             try std.testing.expectEqual(@as(i64, 21), batch.usage.?.prompt_tokens);
             try std.testing.expectEqual(@as(i64, 4), batch.usage.?.completion_tokens);
@@ -50965,7 +50976,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
             const parsed = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
             defer parsed.deinit();
             const body = parsed.value.object;
-            try std.testing.expectEqualStrings("lighton-ocr", body.get("model").?.string);
+            try std.testing.expectEqualStrings("vendor-private-deployment", body.get("model").?.string);
             try std.testing.expectEqual(@as(i64, 16), body.get("max_tokens").?.integer);
             const parts = body.get("messages").?.array.items[0].object.get("content").?.array.items;
             try std.testing.expectEqual(@as(usize, 2), parts.len);
@@ -50977,11 +50988,17 @@ test "hosted image reader routes the inference API alias to chat completions" {
             for (0..2) |_| server.handleOne() catch return;
         }
     };
+    const source = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+    const body_json = try std.json.Stringify.valueAlloc(a, .{
+        .choices = .{.{ .message = .{ .content = source }, .finish_reason = "stop" }},
+        .usage = .{ .prompt_tokens = 5, .completion_tokens = 3, .total_tokens = 8 },
+    }, .{});
+    defer a.free(body_json);
     var upstream = try httpx.TestServer.start(a, io, &.{.{
         .method = .POST,
         .path = "/v1/chat/completions",
         .assert_request = Fixture.inspect,
-        .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"Invoice 12345\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}" },
+        .respond = .{ .body = body_json },
     }});
     defer upstream.deinit();
     upstream.max_request_bytes = 128 * 1024;
@@ -50992,9 +51009,9 @@ test "hosted image reader routes the inference API alias to chat completions" {
     defer a.free(base_url);
     var node = try Node.init(a, .{
         .request_limits = .{ .max_output_tokens_per_item = 16 },
-        .image_readers = &.{.{ .name = "ocr", .config = .{
+        .image_readers = &.{.{ .name = "invoice-reader", .config = .{
             .provider = .openai,
-            .model = "lighton-ocr",
+            .model = "vendor-private-deployment",
             .base_url = base_url,
             .prompt = "",
             .max_tokens = 4096,
@@ -51007,9 +51024,9 @@ test "hosted image reader routes the inference API alias to chat completions" {
     const encoded = try a.alloc(u8, encoder.calcSize(image.len));
     defer a.free(encoded);
     _ = encoder.encode(encoded, image);
-    const body = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"prompt\":\"grounding\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{ encoded, encoded });
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"readers/invoice-reader\",\"prompt\":\"grounding\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{ encoded, encoded });
     defer a.free(body);
-    const invalid_batch = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,AA==\"}}]}}", .{encoded});
+    const invalid_batch = try std.fmt.allocPrint(a, "{{\"model\":\"readers/invoice-reader\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,AA==\"}}]}}", .{encoded});
     defer a.free(invalid_batch);
     {
         var invalid = try httpx.Request.init(a, .POST, "/ai/v1/read");
@@ -51026,7 +51043,7 @@ test "hosted image reader routes the inference API alias to chat completions" {
         const capacity = node.inference_admission.capacity;
         try node.reserveAdmissionUnits(capacity);
         defer node.releaseSlotUnits(capacity);
-        const override = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"max_tokens\":17,\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{encoded});
+        const override = try std.fmt.allocPrint(a, "{{\"model\":\"readers/invoice-reader\",\"max_tokens\":17,\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{encoded});
         defer a.free(override);
         var invalid = try httpx.Request.init(a, .POST, "/ai/v1/read");
         defer invalid.deinit();
@@ -51048,8 +51065,17 @@ test "hosted image reader routes the inference API alias to chat completions" {
     try std.testing.expectEqual(@as(u16, 200), response.status.code);
     const reply = try std.json.parseFromSlice(api.ReadResponse, a, response.body.?, .{});
     defer reply.deinit();
-    try std.testing.expectEqualStrings("readers/ocr", reply.value.model);
-    try std.testing.expectEqualStrings("Invoice 12345", reply.value.data[0].text);
+    try std.testing.expectEqualStrings("readers/invoice-reader", reply.value.model);
+    const report = try @import("antfly_documents").tabular.reportAlloc(a, source);
+    defer a.free(report);
+    const expected = try std.json.parseFromSlice(api.ReadResult, a, report, .{});
+    defer expected.deinit();
+    for (reply.value.data) |page| {
+        try std.testing.expectEqualStrings(source, page.text);
+        try std.testing.expectEqualDeep(expected.value.tables.?, page.tables.?);
+        try std.testing.expectEqualDeep(expected.value.blocks.?, page.blocks.?);
+        try std.testing.expectEqualDeep(expected.value.findings.?, page.findings.?);
+    }
     try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
     try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
     try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
@@ -60742,7 +60768,7 @@ test "LightOn read response exposes ordered tables from the ingestion fixture" {
     defer arena.deinit();
     const text = @import("antfly_documents").fixtures.get("inventory-ocr.md");
     var item: api.ReadObject = .{ .index = 0, .object = "read", .text = text };
-    try Node.addTranscriptionStructure(arena.allocator(), &item);
+    try Node.addTranscriptionStructure(arena.allocator(), std.testing.allocator, &item);
     const tables = item.tables.?;
     try std.testing.expectEqual(@as(usize, 2), tables.len);
     try std.testing.expectEqualStrings("0012", tables[0].cells[1].text);

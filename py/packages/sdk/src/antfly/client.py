@@ -1689,6 +1689,7 @@ class AntflyClient:
         semantic_search: str | None = None,
         embedding_template: str | None = None,
         indexes: list[str] | None = None,
+        hierarchy: dict[str, Any] | None = None,
         filter_prefix: str | None = None,
         filter_query: dict[str, Any] | None = None,
         exclusion_query: dict[str, Any] | None = None,
@@ -1728,6 +1729,7 @@ class AntflyClient:
             semantic_search: Natural-language vector search query
             embedding_template: Optional multimodal embedding template
             indexes: Vector index names for semantic search
+            hierarchy: Select document hierarchy nodes, such as the units of a source document
             filter_prefix: Key prefix filter
             filter_query: Structured or full-text filter query
             exclusion_query: Structured or full-text exclusion query
@@ -1781,6 +1783,7 @@ class AntflyClient:
             "semantic_search": semantic_search,
             "embedding_template": embedding_template,
             "indexes": indexes,
+            "hierarchy": hierarchy,
             "filter_prefix": filter_prefix,
             "filter_query": filter_query,
             "exclusion_query": exclusion_query,

@@ -66,3 +66,24 @@ test "document table publication round trips native cells and the shared OCR fix
         } else try std.testing.expectEqualStrings(unit.tables_json.?, saved.unit.tables_json.?);
     }
 }
+
+test "document table publication retains searchable CSV after the grid limit" {
+    const std = @import("std");
+    const extraction = @import("storage/db/enrichment/document_extraction.zig");
+    const payload = @import("storage/db/enrichment/document_unit_payload.zig");
+    const a = std.testing.allocator;
+    const line = "x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x,x\n";
+    const bytes = try a.alloc(u8, line.len * 50001);
+    defer a.free(bytes);
+    for (0..50001) |i| @memcpy(bytes[i * line.len ..][0..line.len], line);
+    var result = try extraction.extractDownloadedAlloc(a, .{ .content_type = "text/csv", .data = bytes }, "large.csv", .{});
+    defer result.deinit(a);
+    const wire = try payload.encodeAlloc(a, "large", "units", result.units[0], "hash", "large.csv", "text/csv", .{ .range_id = "r0" });
+    defer a.free(wire);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, wire, .{});
+    defer parsed.deinit();
+    const record = parsed.value.object;
+    try std.testing.expectEqualStrings(bytes, record.get("text").?.string);
+    try std.testing.expectEqual(@as(usize, 0), record.get("tables").?.array.items.len);
+    try std.testing.expectEqualStrings("csv_cell_limit_exceeded", record.get("findings").?.array.items[0].string);
+}

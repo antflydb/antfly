@@ -26150,6 +26150,8 @@ export interface components {
             text: string;
             header?: boolean;
             formula?: string;
+            /** @description Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group. */
+            shared_formula_id?: number;
             /** @description Native worksheet scalar or cached formula result. */
             value?: string | number | boolean;
             bbox?: number[] | null;

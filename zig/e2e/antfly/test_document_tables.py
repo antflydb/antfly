@@ -110,6 +110,11 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
     assert (cells[6, 2]["text"], cells[6, 2]["value"]) == ("0012", 12)
     assert (cells[6, 5]["formula"], cells[6, 5]["value"]) == ("3*4", 12)
     assert cells[6, 6]["formula"] == "A2" and "value" not in cells[6, 6]
+    assert [cells[row, 0]["shared_formula_id"] for row in (7, 8, 9)] == [0, 0, 0]
+    assert cells[7, 0]["formula"] == "C8*2"
+    assert cells[8, 0]["value"] == 12 and "formula" not in cells[8, 0]
+    assert "value" not in cells[9, 0]
+    assert "shared_formula_reference" in items["findings"]
     assert "Inventory" in items["text"]
 
 

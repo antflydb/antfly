@@ -192,6 +192,11 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
     var style: usize = 0;
     var active = false;
     var formula: ?[]const u8 = null;
+    var shared_formula_id: ?u32 = null;
+    // An anchor can occur after a follower in the worksheet.
+    var shared_anchors: std.AutoHashMapUnmanaged(u32, bool) = .empty;
+    var has_shared_references = false;
+    var unresolved_shared_formula = false;
     var raw_value: ?[]const u8 = null;
     var inline_text: std.ArrayList(u8) = .empty;
     var unresolved = false;
@@ -220,6 +225,10 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
                 rows = @max(rows, row + 1);
                 if (tag.closing or tag.empty) row += 1;
             }
+            if (active and !tag.closing and eql(u8, local, "f") and eql(u8, tag.attr("t") orelse "", "shared")) {
+                shared_formula_id = std.fmt.parseInt(u32, tag.attr("si") orelse "", 10) catch null;
+                if (shared_formula_id == null) unresolved_shared_formula = true;
+            }
             if (active and !tag.closing and eql(u8, local, "v") and eql(u8, kind, "str")) raw_value = "";
             if (!eql(u8, local, "c")) continue;
             if (!tag.closing) {
@@ -234,11 +243,17 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
                 active = true;
                 inline_text = .empty;
                 formula = null;
+                shared_formula_id = null;
                 raw_value = null;
             }
             if (!tag.closing and !tag.empty) continue;
             if (!active or row >= 1048576 or col >= 16384 or cells.items.len >= 1_000_000) return error.InvalidWorkbook;
-            var cell: types.Cell = .{ .row = row, .column = col, .text = "", .formula = formula };
+            var cell: types.Cell = .{ .row = row, .column = col, .text = "", .formula = formula, .shared_formula_id = shared_formula_id };
+            if (shared_formula_id) |id| {
+                const group = try shared_anchors.getOrPut(a, id);
+                if (!group.found_existing) group.value_ptr.* = false;
+                if (formula != null) group.value_ptr.* = true else has_shared_references = true;
+            }
             if (eql(u8, kind, "inlineStr")) {
                 cell.text = inline_text.items;
                 cell.value = .{ .string = cell.text };
@@ -293,7 +308,15 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
     }
     const tables = try a.alloc(types.Table, if (cols > 0) 1 else 0);
     if (tables.len != 0) tables[0] = .{ .id = 0, .rows = rows, .columns = cols, .cells = cells.items };
-    return .{ .name = name, .tables = tables, .text = plain.written(), .findings = if (unresolved) &.{"unsupported_number_format"} else &.{} };
+    var findings: std.ArrayList([]const u8) = .empty;
+    if (unresolved) try findings.append(a, "unsupported_number_format");
+    if (has_shared_references) try findings.append(a, "shared_formula_reference");
+    var anchors = shared_anchors.valueIterator();
+    while (anchors.next()) |found| {
+        if (!found.*) unresolved_shared_formula = true;
+    }
+    if (unresolved_shared_formula) try findings.append(a, "unresolved_shared_formula");
+    return .{ .name = name, .tables = tables, .text = plain.written(), .findings = findings.items };
 }
 
 pub fn extract(a: A, bytes: []const u8) ![]const Result {
@@ -326,4 +349,14 @@ test "sheet preserves sparse cells, merges, formula cache and numeric display" {
     try std.testing.expectEqual(@as(usize, 2), cells[0].column_span);
     try std.testing.expectEqual(@as(usize, 6), cells[0].row);
     try std.testing.expect(cells[1].value == null);
+}
+
+test "worksheet preserves cached values for a shared formula missing its anchor" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sheet = try worksheet(a, "Sheet", "<worksheet><row><c><f t='shared' si='1'/><v>2</v></c></row></worksheet>", &.{}, try Styles.parse(a, ""));
+    try std.testing.expectEqual(@as(u32, 1), sheet.tables[0].cells[0].shared_formula_id.?);
+    try std.testing.expectEqualStrings("2", sheet.tables[0].cells[0].value.?.number_string);
+    try std.testing.expectEqualStrings("unresolved_shared_formula", sheet.findings[1]);
 }

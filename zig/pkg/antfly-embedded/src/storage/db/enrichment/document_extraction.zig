@@ -4208,7 +4208,11 @@ fn extractCsvAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
     var result = try extractSingleTextUnitAlloc(alloc, bytes, content_type, "document:000001", "document", "csv", false);
     errdefer result.deinit(alloc);
     if (result.units.len != 0) {
-        const structure = try documents.tabular.csv(arena.allocator(), bytes, header);
+        const structure = documents.tabular.csv(arena.allocator(), bytes, header) catch |err| switch (err) {
+            error.InvalidCsv => documents.tabular.Structure{ .findings = &.{"invalid_csv"} },
+            else => return err,
+        };
+        if (structure.findings.len > 0) result.units[0].extraction_warning = try alloc.dupe(u8, structure.findings[0]);
         result.units[0].tables_json = try std.json.Stringify.valueAlloc(alloc, structure.tables, .{ .emit_null_optional_fields = false });
     }
     return result;
@@ -4227,7 +4231,7 @@ fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
         try appendOwnedUnit(alloc, &units, "sheet:{d:0>6}", .{ordinal}, "sheet", "xlsx_text", try alloc.dupe(u8, sheet.text), sheet.name);
         const unit = &units.items[units.items.len - 1];
         unit.tables_json = try std.json.Stringify.valueAlloc(alloc, sheet.tables, .{ .emit_null_optional_fields = false });
-        if (sheet.findings.len > 0) unit.extraction_warning = try alloc.dupe(u8, sheet.findings[0]);
+        if (sheet.findings.len > 0) unit.extraction_warning = try std.mem.join(alloc, ", ", sheet.findings);
     }
     const mime = try alloc.dupe(u8, content_type);
     errdefer alloc.free(mime);

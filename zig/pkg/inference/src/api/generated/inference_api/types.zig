@@ -1863,6 +1863,8 @@ pub const DocumentTableCell = struct {
     text: []const u8,
     header: ?bool = null,
     formula: ?[]const u8 = null,
+    /// Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+    shared_formula_id: ?i64 = null,
     /// Native worksheet scalar or cached formula result.
     value: ?std.json.Value = null,
     bbox: OpenApiOptionalNullable([]const f64) = .absent,
@@ -1876,6 +1878,7 @@ pub const DocumentTableCell = struct {
         .{ "text", "text", false },
         .{ "header", "header", true },
         .{ "formula", "formula", true },
+        .{ "shared_formula_id", "shared_formula_id", true },
         .{ "value", "value", true },
         .{ "bbox", "bbox", false },
     };
@@ -1910,6 +1913,10 @@ pub const DocumentTableCell = struct {
         }
         if (self.formula) |value| {
             try jw.objectField("formula");
+            try jw.write(value);
+        }
+        if (self.shared_formula_id) |value| {
+            try jw.objectField("shared_formula_id");
             try jw.write(value);
         }
         if (self.value) |value| {

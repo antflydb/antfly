@@ -257,7 +257,16 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const scratch = arena.allocator();
-    const structure = if (unit.ocr_used) try documents.tabular.transcription(scratch, unit.text) else documents.tabular.Structure{};
+    const format: documents.tabular.TextFormat = if (unit.ocr_used) .ocr_markup else .plain;
+    var structure = try format.structure(scratch, unit.text);
+    if (unit.tables_json != null) {
+        if (unit.extraction_warning) |warnings| {
+            var native_findings: std.ArrayList([]const u8) = .empty;
+            var codes = std.mem.splitSequence(u8, warnings, ", ");
+            while (codes.next()) |code| try native_findings.append(scratch, code);
+            structure.findings = native_findings.items;
+        }
+    }
     const tables: PublishedTables = if (unit.tables_json) |raw|
         .{ .native = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{ .parse_numbers = false }) }
     else if (unit.ocr_used)

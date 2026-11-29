@@ -163,7 +163,7 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
     const items = (value orelse return &.{}).array.items;
     const tables = try a.alloc(c.Table, items.len);
     const Shape = struct { id: usize, region_id: ?usize = null, projection: bool = false, rows: usize, columns: usize };
-    const CellShape = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null, header: ?bool = null };
+    const CellShape = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null, header: ?bool = null, shared_formula_id: ?u32 = null };
     for (items, tables) |item, *table| {
         const shape = try typed(Shape, a, item);
         const raw_cells = field(item, "cells").?.array.items;
@@ -178,6 +178,7 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
                 .bbox = geometry.bbox,
                 .header = geometry.header,
                 .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult),
+                .shared_formula_id = geometry.shared_formula_id,
                 .formula = try optionalText(field(raw, "formula")),
                 .value = present(field(raw, "value")),
             };

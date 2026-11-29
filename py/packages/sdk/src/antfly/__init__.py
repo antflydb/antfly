@@ -398,6 +398,6 @@ from .time_series import fixed_duration_nanoseconds, series_query
 
 __all__ += ["fixed_duration_nanoseconds", "series_query"]
 
-from .document_tables import project_table_rows
+from .document_tables import TableColumn, project_table_rows
 
-__all__ += ["project_table_rows"]
+__all__ += ["TableColumn", "project_table_rows"]

@@ -77,6 +77,7 @@ pub const Cell = struct {
     header: ?bool = null,
     value: ?std.json.Value = null,
     formula: ?[]const u8 = null,
+    shared_formula_id: ?u32 = null,
     row: usize,
     column: usize,
     row_span: usize = 1,
