@@ -42161,13 +42161,17 @@ const PhysicalReplay = struct {
 
 fn cudaDenseDecoderAvailableOp(ctx: *anyopaque) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    return cudaDenseDecoderPolicySupported(self) and
+        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active;
+}
+
+fn cudaDenseDecoderPolicySupported(self: *const CudaCompute) bool {
     const policy = self.runtime_policy.seq2seq;
     // Callback presence alone does not describe the selected eager program.
     // Reduced/fused schedules and allocating dispatch tracing keep compatibility.
     return self.capability_profile == .transformer_seq2seq and
         policy.projections == .f32 and policy.cross_kv == .f32 and !policy.residual_sum and
-        self.training_blas == null and !self.resident_training_cache and !self.dispatch_stats.enabled and
-        !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active;
+        self.training_blas == null and !self.resident_training_cache and !self.dispatch_stats.enabled;
 }
 
 fn cudaDenseDecoderHeldWeightF32Op(ctx: *anyopaque, expected_model: *const anyopaque, value: CT, expected_name: ?[]const u8) !@import("../../execution/storage_ownership.zig").Plane {
@@ -42273,8 +42277,10 @@ fn physicalReplayKernelSupportedOp(ctx: *anyopaque, descriptor: *const ops.kerne
     const compute: *CudaCompute = @ptrCast(@alignCast(ctx));
     return switch (descriptor.operation) {
         .paged_attention, .dense_attention_prefix => false,
-        .dense_attention_rows => descriptor.operation.dense_attention_rows.num_kv_heads != 0 and
-            ((DenseAssignedAttention.select(compute, descriptor) catch null) != null),
+        .dense_attention_rows => if (DenseAssignedAttention.select(compute, descriptor) catch null) |plan|
+            plan.grouped or plan.mask_bytes == 0
+        else
+            false,
         .dot => |dot| descriptor.input_shapes[0].rank() != 2 or (compute.training_blas == null and
             (!dot.lhs_contract_last or dot.rhs_contract_last or (!canUseGraphBlas(compute, dot.m, dot.k, dot.n) or usesGraphPortableMatmul(compute, dot.m, dot.k, dot.n)))),
         // Strict-F32 cuBLASLt linear dispatch uses the bounded warmed plan
@@ -43245,7 +43251,9 @@ const DenseAssignedAttention = struct {
             }
             return result;
         }
-        if (!cudaDenseDecoderAvailableOp(self)) return null;
+        if (!cudaDenseDecoderPolicySupported(self)) return null;
+        if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and
+            (!self.debug_cuda_graph_capture_active or descriptor.operation != .dense_attention_rows or result.mask_bytes != 0)) return null;
         if (result.causal) return if (self.kernels.attention_f32 != null) result else null;
         if (self.kernels.cross_attention_f32 == null) return null;
         result.split = self.runtime_policy.seq2seq.cross_schedule == .split_kv_128 and result.keys >= 128;
@@ -43310,7 +43318,11 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
         const span = try checkedMul(tensor.elem_count, 4);
         if (kernel_geometry.byteRangesOverlap(output.buffer.ptr, try checkedMul(output.elem_count, 4), tensor.buffer.ptr, span) or (bytes != 0 and kernel_geometry.byteRangesOverlap(scratch.ptr, bytes, tensor.buffer.ptr, span))) return error.InvalidAssignedAlias;
     }
-    if (self.debug_cuda_graph_capture_active and !plan.grouped) return error.CudaGraphCaptureUnsafeHostCopy;
+    if (self.debug_cuda_graph_capture_active and !plan.grouped) {
+        for (request.inputs) |value| try requireLocalCaptureLease(self, value);
+        try requireLocalCaptureLease(self, out_ct);
+        if (request.workspace) |value| try requireLocalCaptureLease(self, value);
+    }
     try retainAssignedCaptureOperands(self, request, out_ct);
     var mask_device = buffer_mod.DeviceBuffer{};
     if (mask) |values| if (!allOnesI64(values)) {
@@ -43374,6 +43386,11 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
         self.stats.launch_attention += 1;
     }
     return true;
+}
+
+fn requireLocalCaptureLease(self: *CudaCompute, value: CT) !void {
+    const lease = tensorFromCt(value).physical_lease orelse return error.InvalidPreparedKernelRoute;
+    if (lease.backend.ptr != @as(*anyopaque, @ptrCast(self)) or !acceptsPhysicalImplementation(lease.backend.vtable)) return error.InvalidPreparedKernelRoute;
 }
 
 fn assignedKernelWorkspaceOp(ctx: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) anyerror!ops.kernel_descriptor.WorkspaceRequirement {
@@ -63658,6 +63675,95 @@ test "CUDA dense decoder readiness preserves F32 policy and exact attention scra
     var malformed = rows;
     malformed.input_count = 0;
     try std.testing.expect(DenseAssignedAttention.geometry(&malformed) == null);
+}
+
+test "CUDA assigned static cross attention captures leased split workspace" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const route = @import("../../execution/kernel_route.zig");
+    const physicalTensor = @import("../testing/assigned_kernel_conformance.zig").physicalTensor;
+    const Shape = @import("ml").graph.Shape;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.capability_profile = .transformer_seq2seq;
+    compute.dispatch_stats.enabled = false;
+    try compute.configureSeq2seqPolicy(.{ .cross_schedule = .split_kv_128 });
+    var cb = compute.computeBackend();
+    const q_shape = Shape.init(.f32, &.{ 1, 64 });
+    const kv_shape = Shape.init(.f32, &.{ 129, 64 });
+    const descriptor = ops.kernel_descriptor.Descriptor{
+        .operation = .{ .dense_attention_rows = .{ .kind = .cross, .query_rows = 1, .key_rows = 129, .num_heads = 1, .head_dim = 64, .all_keys_visible = true } },
+        .input_count = 3,
+        .input_shapes = .{ q_shape, kv_shape, kv_shape },
+        .output_shape = q_shape,
+    };
+    const implementation = route.Implementation{ .context = cb.ptr, .table = cb.vtable };
+    const facts = [_]route.Binding{
+        .{ .imported_device = .{ .implementation = implementation, .logical = q_shape } },
+        .{ .imported_device = .{ .implementation = implementation, .logical = kv_shape } },
+        .{ .imported_device = .{ .implementation = implementation, .logical = kv_shape } },
+    };
+    const slot = route.OutputSlot{ .allocation = 0, .node = 1, .epoch = 1, .logical = q_shape, .writable_bytes = 64 * 4 };
+    var selected = (try @import("../../execution/assigned_kernel_route.zig").prepareImmutable(cb, .{
+        .allocator = a,
+        .descriptor = &descriptor,
+        .implementation = implementation,
+        .inputs = &facts,
+        .inputs_witnessed = @splat(true),
+        .output = slot,
+    }, directCudaRouteSupported)) orelse return error.MissingPreparedKernelRoute;
+    defer selected.deinit();
+    try std.testing.expectEqual(.supported, selected.requirements.capture);
+    const row: [64]f32 = @splat(0);
+    const q = try physicalTensor(&cb, &row, &.{ 1, 64 });
+    defer cb.free(q);
+    const zeros: [129 * 64]f32 = @splat(0);
+    const k = try physicalTensor(&cb, &zeros, &.{ 129, 64 });
+    defer cb.free(k);
+    const v = try physicalTensor(&cb, &zeros, &.{ 129, 64 });
+    defer cb.free(v);
+    const out = try physicalTensor(&cb, &row, &.{ 1, 64 });
+    defer cb.free(out);
+    const bytes = selected.requirements.workspace.byte_size;
+    try std.testing.expect(bytes > 0);
+    const lease = (try ops.physical_storage.Lease.create(a, cb, bytes)).?;
+    defer lease.release();
+    const scratch = (try physicalTensorViewOp(&compute, .{ .storage = lease, .shape = &.{@intCast(bytes / 4)} })).?;
+    defer cb.free(scratch);
+    const inputs = [_]CT{ q, k, v };
+    const invocation = ops.kernel_descriptor.Invocation{ .descriptor = &descriptor, .inputs = &inputs, .output = out, .workspace = scratch, .prepared_route = &selected };
+    try std.testing.expect(try runAssignedKernelOp(&compute, invocation));
+    try compute.ctx.synchronize();
+    var masked = descriptor;
+    masked.operation.dense_attention_rows.all_keys_visible = false;
+    try std.testing.expect(!physicalReplayKernelSupportedOp(&compute, &masked));
+    const allocations = compute.stats.device_alloc_calls;
+    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_THREAD_LOCAL);
+    errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
+    compute.debug_cuda_graph_capture_active = true;
+    defer compute.debug_cuda_graph_capture_active = false;
+    var declined = invocation;
+    declined.descriptor = &masked;
+    try std.testing.expect(!try runAssignedKernelOp(&compute, declined));
+    try std.testing.expect(try runAssignedKernelOp(&compute, invocation));
+    const graph = try compute.ctx.endStreamCapture();
+    compute.debug_cuda_graph_capture_active = false;
+    var retained = compute.capturing_physical_storage;
+    compute.capturing_physical_storage = .{};
+    defer retained.deinit(a);
+    defer compute.ctx.destroyGraph(graph);
+    const exec = try compute.ctx.instantiateGraph(graph);
+    defer compute.ctx.destroyGraphExec(exec);
+    try std.testing.expectEqual(@as(usize, 5), retained.values.items.len);
+    try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
+    for ([_]f32{ 1.25, -0.5 }) |value| {
+        const values: [129 * 64]f32 = @splat(value);
+        try tensorFromCt(v).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&values));
+        try compute.ctx.launchGraph(exec);
+        const actual = try cb.toFloat32(out, a);
+        defer a.free(actual);
+        for (actual) |each| try std.testing.expectApproxEqAbs(value, each, 1e-6);
+    }
 }
 
 test "CUDA cross projection queries reject bad bias and destination aliases before eager writes" {
