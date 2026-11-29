@@ -4838,6 +4838,39 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
     };
 }
 
+/// Called only on an unpublished eager load. Lazy stores and independently
+/// packed owners have future weight residency obligations and keep their plan.
+pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
+    if (comptime !build_options.enable_cuda) return null;
+    if (session.vtable != &arch_vtable) return null;
+    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (owner.backend_type != .cuda) return null;
+    const compute = owner.backend_data.cuda.compute;
+    const eager = (owner.arch_config == .whisper and compute.capability_profile == .transformer_seq2seq) or
+        (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
+    if (!eager or compute.lazy_host_store != null or compute.a4b_inference != null or
+        compute.resident_training_cache or compute.stats.resident_weight_bytes == 0) return null;
+    return @max(compute.stats.resident_weight_bytes, compute.ctx.device_allocations.snapshot().physical_live);
+}
+
+pub const CudaMemoryPhase = enum { load, vision, prefill, decode, encoder, retirement };
+
+/// The caller pins the loaded session. This observes the context's accounting
+/// ledger only, so it does not need to synchronize the device or take its
+/// execution lane. The allocation snapshot includes concurrent users of it.
+pub fn traceCudaMemoryPhase(session: Session, model_key: u64, phase: CudaMemoryPhase, request: runtime.tier.memory.AdmissionAmounts) void {
+    if (comptime !build_options.enable_cuda) return;
+    if (session.vtable != &arch_vtable) return;
+    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (owner.backend_type != .cuda) return;
+    const allocated = owner.backend_data.cuda.compute.ctx.device_allocations.snapshot();
+    const residency = if (session.run_admission) |admission| admission.requiredResidency().total() catch runtime.tier.memory.AdmissionAmounts{} else runtime.tier.memory.AdmissionAmounts{};
+    std.log.info("inference_memory_phase model_key={x} phase={s} resident_backend_bytes={d} request_kv_bytes={d} request_scratch_bytes={d} allocated_bytes={d} allocated_kv_bytes={d} pending_bytes={d}", .{
+        model_key,               @tagName(phase),                                                                                           residency.backendTotalBytes(),            request.backend_kv_bytes, request.backend_scratch_bytes,
+        allocated.physical_live, allocated.purpose_live[@backingInt(@import("../execution/storage_accounting.zig").OwnedPurpose.kv_state)], allocated.live - allocated.physical_live,
+    });
+}
+
 /// Compatibility accessor; scheduling and residency consume the same backend contract.
 pub fn getEagerCudaMirrorWeightBytes(session: Session) ?usize {
     return session.executionCapabilities().measured_resident_weights;

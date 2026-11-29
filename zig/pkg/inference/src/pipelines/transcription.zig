@@ -278,6 +278,7 @@ pub const TranscriptionPipeline = struct {
     /// allocations. Queued/microbatched and accelerator runs keep their own
     /// execution ownership and must not borrow this request-local credit.
     native_workspace: ?*@import("../backends/admitted_allocator.zig").AdmittedAllocator = null,
+    memory_trace_model_key: ?u64 = null,
     batch_dispatch: ?@import("../execution/tensor_dispatch.zig").Dispatch = null,
     allocator: std.mem.Allocator,
     encoder: backends.Session,
@@ -406,6 +407,7 @@ pub const TranscriptionPipeline = struct {
         observation: *WindowDecodeObservation,
     ) !TranscribeResult {
         try self.output_token_budget.check();
+        defer if (self.memory_trace_model_key) |key| session_factory.traceCudaMemoryPhase(self.decoder, key, .retirement, .{});
         const consumed_before = self.output_token_budget.consumed;
         if (self.execution_control) |control| try control.update(.tokenizing, 0, 1);
         const allocator = self.allocator;
@@ -431,26 +433,42 @@ pub const TranscriptionPipeline = struct {
         // Request-owned CPU preprocessing is admitted as it allocates. The
         // physical dispatcher decides whether execution borrows that owner or
         // belongs to a fused batch; queued requests must not prepay idle peaks.
-        var encoder_permit: ?@import("../backends/session.zig").RunPermit = if (self.native_workspace != null) null else try self.encoder.admit(planned);
+        var device_waiter: @import("../runtime/tier/memory.zig").DeviceWaiter = .{};
+        defer if (device_waiter.queued) self.encoder.run_admission.?.controller.dequeueDeviceStart(&device_waiter);
+        var encoder_permit: ?@import("../backends/session.zig").RunPermit = if (self.native_workspace != null)
+            null
+        else if (self.execution_control) |control|
+            try self.encoder.admitOrderedDeviceStart(planned, control, &device_waiter)
+        else
+            try self.encoder.admit(planned);
         defer if (encoder_permit) |*permit| permit.deinit();
         if (encoder_permit) |*permit| try stage_runtime.prepareEncoderPermit(self.encoder, self.decoder, self.batch_dispatch, self.execution_control, .incremental, permit);
 
         const mel_started = platform.time.monotonicNs();
         const mel = try audio.whisperMelFromPcmSecondsMels(allocator, samples, sample_rate, context_seconds, @intCast(n_mels));
-        defer allocator.free(mel);
+        var mel_owned = true;
+        defer if (mel_owned) allocator.free(mel);
         timing.mel_ns = platform.time.monotonicNs() -| mel_started;
 
         // 1. Run encoder on [1, n_mels, n_frames] log-mel input.
         const encoder_started = platform.time.monotonicNs();
-        var mel_tensor = try backends.Tensor.initFloat32(allocator, "input_features", &mel_shape, mel);
-        defer mel_tensor.deinit();
+        var mel_tensor = try backends.Tensor.initFloat32Owned(allocator, "input_features", &mel_shape, mel);
+        mel_owned = false;
+        var tensor_owned = true;
+        defer if (tensor_owned) mel_tensor.deinit();
         const RootInput = @import("../execution/owned_incremental_input.zig");
         var input_cleanup: RootInput.Cleanup = if (self.incremental_cleanup_contract == .no_enclosing_lanes)
             try RootInput.Cleanup.beginForPairWithoutEnclosingLanes(self.encoder, self.decoder, self.execution_control)
         else
             .unqualified;
         defer input_cleanup.finish();
+        if (self.memory_trace_model_key) |key| {
+            const held = if (encoder_permit) |permit| if (permit.lease) |lease| lease.amounts else .{} else .{};
+            session_factory.traceCudaMemoryPhase(self.encoder, key, .encoder, held);
+        }
         var encoder_outputs = try stage_runtime.encodeForIncrementalWithPermit(allocator, self.encoder, self.decoder, &.{mel_tensor}, self.batch_dispatch, self.execution_control, if (encoder_permit) |*permit| permit else null);
+        mel_tensor.deinit();
+        tensor_owned = false;
         var encoder_outputs_live = true;
         defer if (encoder_outputs_live) encoder_outputs.deinit(allocator);
         timing.encoder_ns = platform.time.monotonicNs() -| encoder_started;
@@ -464,6 +482,7 @@ pub const TranscriptionPipeline = struct {
         var owned_input = try RootInput.OwnedIncrementalInput.take(allocator, &encoder_outputs, self.decoder, &input_cleanup);
         encoder_outputs_live = false;
         defer owned_input.deinit();
+        if (self.memory_trace_model_key) |key| session_factory.traceCudaMemoryPhase(self.decoder, key, .decode, .{});
 
         // 2. Decode, retrying at rising temperature when the greedy pass
         //    fails the reference guards (repetitive text or low confidence).

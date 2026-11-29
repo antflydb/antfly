@@ -161,6 +161,8 @@ pub const NativeSessionOptions = implementation.NativeSessionOptions;
 pub const createNativeSessionWithOptions = implementation.createNativeSessionWithOptions;
 
 // Compatibility exports retain implementation ownership in execution.
+pub const getEagerCudaMediaResidentBytes = implementation.getEagerCudaMediaResidentBytes;
+pub const traceCudaMemoryPhase = implementation.traceCudaMemoryPhase;
 pub const CudaAllocationStats = implementation.CudaAllocationStats;
 pub const getCudaAllocationStats = implementation.getCudaAllocationStats;
 pub const getGlinerSpecialtyIdentity = implementation.getGlinerSpecialtyIdentity;

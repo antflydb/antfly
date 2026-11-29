@@ -244,7 +244,13 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const lifetime = storage_admission.Lifetime.forAdmissionDomain(pin);
                 if (!lifetime.acquire()) return error.InvalidDeviceCapacityAdmission;
                 errdefer lifetime.release(lifetime.context);
-                const lease = try policy.controller.tryAcquire(policy.backend_class, self.limits, .{ .backend_kv_bytes = bytes }, policy.check_live_memory);
+                const lease = try policy.controller.tryAcquireRequests(&.{.{
+                    .backend_class = policy.backend_class,
+                    .device_start = .refill,
+                    .limits = self.limits,
+                    .amounts = .{ .backend_kv_bytes = bytes },
+                    .failure = self.control.admission_failure,
+                }}, policy.check_live_memory);
                 return .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .leases = .{ lease, null }, .lifetime = lifetime, .domain = .backend_kv };
             }
             fn prepareNorm(self: *Factory) !(if (build_options.enable_cuda) ?*NormPreparation else void) {
@@ -350,7 +356,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     try factory.control.check();
                     const observed_capacity = if (admission_controller) |controller| controller.capacityEpoch() else 0;
                     const admitted = ctx.admitPageInternal(factory, null, page.peak, page.host_peak, actual, true) catch |err| {
-                        if (err != error.ResourceTemporarilyUnavailable) return err;
+                        // A cold prepared bank already owns device capacity.
+                        // Unwind that ownership before waiting or retrying.
+                        if (err != error.ResourceTemporarilyUnavailable or bank != null) return err;
                         const now = platform.time.monotonicNs();
                         if (!admission_wait.canRetry(now, null, factory.control.deadline_ns)) return err;
                         try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now);
@@ -1129,12 +1137,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return ctx.admitPageInternal(factory, index, peak, host_peak, amounts, false);
         }
         fn acquirePageOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
+            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
                 if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
                     if (try norms.releaseUnusedOptionalFundingOutside()) {
                         // SAME PAGE amounts, exactly one retry, no math replay.
-                        return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = amounts } }});
+                        return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }});
                     }
                 };
                 return err;

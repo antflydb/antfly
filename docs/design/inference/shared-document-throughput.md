@@ -107,24 +107,37 @@ bounds the sum of resident models and active work. These limits serve different
 purposes: a page can fit the configured output ceiling while current model or
 scratch residency prevents it from running.
 
-The shared scheduling design needs an admission decision before a task holds
-inference resources while waiting. First validate the model and compute the
-complete minimum plan. At the device boundary, queue feasible plans with a
-bounded lifetime and wake them on refunds. Allow a smaller eligible plan to
-use available capacity, and stop new page refills when an older waiter would
-fit after the current wave drains. This gives long-running OCR batches and a
-waiting transcription request a path to completion. Revalidate the plan after
-any model load or eviction, and commit the resources for the admitted phase
-together. If an attempt fails, release temporary credits before retrying.
-A network retry stays outside this queue.
+The memory controller coordinates a bounded FIFO for GPU Whisper window
+starts. A window that hits a temporary device limit can wait for a refund,
+subject to its caller deadline and a 60-second ceiling. While the queue is
+occupied, new continuous-reader pages cannot commit a refill. Existing
+execution and retirement remain eligible. A queued window that reaches the
+head can keep its turn until its encoder and decoder owners retire. This keeps
+reader refills from taking the continuation headroom between those phases.
+Waiters keep their order across retries, and cancellation removes the ticket.
+This queue covers contention at window admission. A cold model load, a
+continuation that needs an additional lease, and unrelated inference tasks
+retain their existing capacity contracts.
 
-To reduce sustained reservations further, measure the projected image, prefill,
-and decode lifetimes separately. A phase can refund scratch only once the
-device has stopped using it or its ownership has transferred to a cache with
-its own budget. Keep a bounded continuation entitlement for decode when a
-page releases vision scratch. This avoids filling a device with partially
-started pages that cannot acquire enough KV to finish. Cross-task scheduling
-and phase-specific reservation are future implementation work.
+The eager CUDA reader and transcriber can report their post-upload inventory
+to the load owner. The owner keeps the construction reservation until
+preparation completes, then retains the measured residency with the existing
+eager-weight margin. Lazy stores and independently packed owners retain their
+declared plans.
+
+Enable `ANTFLY_INFERENCE_MEMORY_TRACE` to sample model-context allocation
+counters and report the corresponding request plan at stage boundaries.
+The log uses a hashed model key. The allocation field includes concurrent
+requests using that context. A phase snapshot cannot attribute every buffer
+to a single request or establish the peak between samples. Use request-local
+capacity records for the exact blocking policy and device-level telemetry for
+memory outside owned buffers.
+
+Whisper releases the host mel tensor after the encoder returns. CUDA vision
+and encoder leases which still cover resident workspace stay charged until
+their backing is retired. Treat those leases as reduction candidates once the
+provider can prove that the workspace is no longer retained and that decode
+has continuation capacity.
 
 ## Reproduction and limits
 

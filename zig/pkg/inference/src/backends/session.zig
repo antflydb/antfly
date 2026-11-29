@@ -516,6 +516,10 @@ pub const RunAdmission = struct {
     }
 
     fn acquireAmountsWithResidency(self: RunAdmission, amounts: memory.AdmissionAmounts, owned: memory.AdmissionAmounts, extra: memory.Residency, pressure: *?memory.AdmissionPressure) !memory.AdmissionLease {
+        return self.acquireAmountsForDeviceStart(amounts, owned, extra, .ordinary, pressure);
+    }
+
+    fn acquireAmountsForDeviceStart(self: RunAdmission, amounts: memory.AdmissionAmounts, owned: memory.AdmissionAmounts, extra: memory.Residency, start: memory.DeviceStart, pressure: *?memory.AdmissionPressure) !memory.AdmissionLease {
         pressure.* = null;
         if (self.controller.consumeForcedRunDenialForTesting()) {
             std.log.warn("test-only forced inference run admission denial", .{});
@@ -524,6 +528,7 @@ pub const RunAdmission = struct {
         const required = try (try self.requiredResidency().merge(.fromAmounts(self.backend_class, owned))).merge(extra);
         return self.controller.tryAcquireRequestsWithPressure(&.{.{
             .backend_class = self.backend_class,
+            .device_start = start,
             .limits = self.limits,
             .amounts = amounts,
             .required_residency = required,
@@ -533,6 +538,7 @@ pub const RunAdmission = struct {
             // emitting diagnostics. Sessions share the manager's sampler gate.
             if (self.denial_observer) |observer| observer.record(observer.context, err, pressure.*, .{
                 .backend_class = self.backend_class,
+                .device_start = start,
                 .limits = self.limits,
                 .amounts = amounts,
                 .required_residency = required,
@@ -2833,6 +2839,54 @@ pub const Session = struct {
             else
                 null,
         });
+    }
+
+    /// An audio window may wait for capacity before paying for its encoder.
+    /// The caller keeps its ticket through continuation and retirement so a
+    /// newly refilled OCR page cannot take the decoder's available headroom.
+    pub fn admitOrderedDeviceStart(self: Session, request: RunRequest, control: InferenceExecutionControl, waiter: *memory.DeviceWaiter) !RunPermit {
+        const active = self.withAdmissionControl(control);
+        const admission = active.run_admission orelse return self.admit(request);
+        if (admission.backend_class != .gpu) return active.admit(request);
+        const platform = @import("antfly_platform");
+        const wait_limit = @min(control.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 60 * std.time.ns_per_s);
+        const amounts = try admission.estimateRequest(request, self.outputInfo());
+        while (true) {
+            try control.check();
+            const epoch = admission.controller.capacityEpoch();
+            var pressure: ?memory.AdmissionPressure = null;
+            var lease = admission.acquireAmountsForDeviceStart(amounts, .{}, .{}, .{ .ordered = if (waiter.queued) waiter else null }, &pressure) catch |err| {
+                if (err != error.ResourceTemporarilyUnavailable) return err;
+                // Allow eviction only after real pressure. A FIFO refusal
+                // says nothing about idle-model memory and must not evict it.
+                if (pressure) |reason| {
+                    if (reason != .device_queue) {
+                        if (admission.idle_reclaimer) |reclaimer| {
+                            if (reclaimer.reclaim(reclaimer.context, self.backend())) continue;
+                        }
+                    }
+                    switch (reason) {
+                        .device_queue, .shared_unified, .shared_kv, .shared_scratch, .domain_backend, .domain_combined, .domain_kv, .domain_scratch => {},
+                        else => return err,
+                    }
+                } else return err;
+                const remaining = wait_limit -| platform.time.monotonicNs();
+                if (remaining <= 100 * std.time.ns_per_ms) return err;
+                if (!waiter.queued) {
+                    try admission.controller.enqueueDeviceStart(waiter);
+                    continue;
+                }
+                const sleep_ns = @min(100 * std.time.ns_per_ms, remaining - 100 * std.time.ns_per_ms);
+                if (control.io) |io|
+                    try admission.controller.waitForCapacityChange(io, epoch, sleep_ns)
+                else
+                    platform.time.sleepNs(sleep_ns);
+                continue;
+            };
+            errdefer lease.release();
+            try control.check();
+            return self.retainPermit(.{ .session = self, .request = request, .lease = lease });
+        }
     }
 
     /// Prepared inputs already have a live allocation owner. Include all of

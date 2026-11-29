@@ -3526,8 +3526,14 @@ fn transientCapacityFailureResponse(
 
 fn modelResourceBusyResponse(ctx: *httpx.Context) !httpx.Response {
     if (ctx.response.headers.get("X-Request-ID")) |request_id| {
-        const observed = if (httpAdmissionFailure(ctx)) |failure| failure.snapshot() else null;
-        if (observed) |limit| {
+        const sink = httpAdmissionFailure(ctx);
+        if (if (sink) |failure| failure.contentionSnapshot() else null) |denial| {
+            std.log.info("inference capacity request_id={s} pressure={s} requested_host_bytes={d} requested_backend_bytes={d} requested_kv_bytes={d} requested_scratch_bytes={d} backend_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}", .{
+                request_id,                        @tagName(std.meta.activeTag(denial.pressure)), denial.requested.hostTotalBytes(), denial.requested.backendTotalBytes(),
+                denial.requested.kvTotalBytes(),   denial.requested.scratchTotalBytes(),          denial.limits.backend_limit_bytes, denial.limits.kv_limit_bytes,
+                denial.limits.scratch_limit_bytes,
+            });
+        } else if (if (sink) |failure| failure.snapshot() else null) |limit| {
             std.log.info("inference capacity request_id={s} budget={s} required_bytes={d} limit_bytes={d}", .{
                 request_id, @tagName(limit.limit), limit.requested_bytes, limit.limit_bytes,
             });
@@ -10384,6 +10390,7 @@ pub const Node = struct {
             break admitted;
         };
         var admission = ctx.bindPageLease(raw_admission);
+        const trace_memory = platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE");
         // PAGE release consumes the Pool lease: nonfinal pages refund in an
         // actual outside window; the last context dies before its PAGE refund.
         defer {
@@ -10391,6 +10398,7 @@ pub const Node = struct {
             registered = false;
             admission.release(&pool_lease);
             pool_owned = false;
+            if (trace_memory) session_factory.traceCudaMemoryPhase(model.session, std.hash.Wyhash.hash(0, model_path), .retirement, .{});
         }
         const VisionPublication = if (build_options.enable_cuda) @import("../execution/architecture_session.zig").PreparedComputeAdmission.SupplementalStorage else struct {};
         var vision_publication: ?VisionPublication = null;
@@ -10512,6 +10520,7 @@ pub const Node = struct {
             .io = page_io,
             .cb = ctx.cb.?,
             .session = model.session,
+            .memory_trace_plan = if (trace_memory) page_amounts else null,
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = cfg,
             .kv_dtype = kv_dtype,
@@ -25299,6 +25308,8 @@ pub const Node = struct {
                 result.output_token_budget.remaining = @min(result.output_token_budget.remaining orelse limit, limit);
             }
             result.execution_control = control;
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                result.memory_trace_model_key = std.hash.Wyhash.hash(0, self.model_path orelse "");
             result.batch_dispatch = self.node.tensorBatchDispatch(.transcribe);
             return result;
         }
@@ -29596,6 +29607,7 @@ pub const Node = struct {
         }
         try appendPromMetric(&writer.writer, "antfly_inference_admission_host_total_bytes", "gauge", "Live host bytes reserved by inference owners", admitted.hostTotalBytes());
         try appendPromMetric(&writer.writer, "antfly_inference_admission_backend_total_bytes", "gauge", "Live backend bytes reserved by inference owners", admitted.backendTotalBytes());
+        try appendPromMetric(&writer.writer, "antfly_inference_device_ordered_waiters", "gauge", "Outstanding queued or protected device starts", self.model_manager.queuedDeviceStarts());
         if (build_options.enable_cuda) {
             const cuda_memory = @import("../ops/cuda/allocation_budget.zig");
             const allocation = cuda_memory.process_device_allocations.snapshot();
