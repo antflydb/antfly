@@ -41,12 +41,16 @@ fn manifest(a: A, archive: xml.Archive) ![]const Sheet {
         if (entry.found_existing) return error.InvalidWorkbook;
         entry.value_ptr.* = path;
     }
-    var book: xml.Xml = .{ .bytes = try optional(archive, a, "xl/workbook.xml") };
-    if (book.bytes.len != 0) {
+    const book_xml = try optional(archive, a, "xl/workbook.xml");
+    if (book_xml.len != 0) {
+        var book = xml.QualifiedXml.init(a, book_xml);
+        defer book.deinit();
         while (try book.next()) |token| {
-            if (token != .tag or token.tag.closing or !eql(u8, token.tag.local(), "sheet")) continue;
-            const name = try xml.decodedText(a, token.tag.attr("name") orelse return error.InvalidWorkbook);
-            const id = token.tag.attr("r:id") orelse return error.InvalidWorkbook;
+            if (token != .tag) continue;
+            const tag = token.tag.value;
+            if (tag.closing or !eql(u8, tag.local(), "sheet")) continue;
+            const name = try xml.decodedText(a, tag.attr("name") orelse return error.InvalidWorkbook);
+            const id = try xml.decodedText(a, (try book.attribute(tag, .office_relationships, "id")) orelse return error.InvalidWorkbook);
             if (paths.get(id)) |path| try sheets.append(a, .{ .name = name, .path = path });
         }
     } else {
