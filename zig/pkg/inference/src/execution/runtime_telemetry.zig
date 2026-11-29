@@ -200,6 +200,8 @@ pub const PeriodicWorkspace = struct {
     /// can be retained for reuse while the current request has no active plan.
     slots: usize,
     bound_slots: usize,
+    /// Operations whose width fully determines the available transient banks.
+    interior_operations: usize = 0,
     bound_backing_bytes: usize,
     live_backing_bytes: usize,
     planned_bytes: ?usize = null,

@@ -6635,6 +6635,8 @@ pub const CudaCompute = struct {
     temp_buffers: @import("buffer_cache.zig").Cache(buffer_mod.DeviceBuffer) = .empty,
     temp_pinned_slots: std.ArrayListUnmanaged(TempPinnedSlot) = .empty,
     temp_pinned_slots_in_use: usize = 0,
+    decoder_interior_classes: std.AutoHashMapUnmanaged(usize, u16) = .empty,
+    decoder_interior_operations: usize = 0,
     periodic_workspace_buffer: buffer_mod.DeviceBuffer = .{},
     periodic_ticket: u32 = 0,
     periodic_regions: usize = 0,
@@ -9508,6 +9510,7 @@ pub const CudaCompute = struct {
         if (self.florence_image_projection_t_f32) |tensor| freeTensor(self, tensor);
         self.periodic_workspace_buffer.free(&self.ctx);
         self.temp_pinned_slots.deinit(self.allocator);
+        self.decoder_interior_classes.deinit(self.allocator);
         self.observed_temp_ends.deinit(self.allocator);
         self.temp_arena_planner.deinit(self.allocator);
         self.generated_gqa_score_prework_templates.deinit(self.allocator);
@@ -18140,21 +18143,30 @@ fn prepareFixedWorkspace(self: *CudaCompute, index: usize, len: usize) !bool {
 
 fn allocPinnedTempSlot(self: *CudaCompute, seq: usize, len: usize) !?buffer_mod.DeviceBuffer {
     if (len == 0) return null;
-    const index = pinnedTempSlotIndex(self, seq) orelse return null;
-    if (self.temp_pinned_slots.items.len == 0) {
-        if (self.temp_slot_config.configured_period == 0 or self.debug_cuda_graph_capture_active or
-            self.ctx.debug_graph_capture_active or !try prepareFixedWorkspace(self, index, len)) return null;
-    }
-    if (index >= self.temp_pinned_slots.items.len) return null;
-    const slot = self.temp_pinned_slots.items[index];
+    // A width used only for within-step values has no ordinal ABI. Only
+    // widths shared with an independently retained boundary value require
+    // the warm trace to distinguish the two lifetimes.
+    const candidate: u16 = if (self.temp_arena_planner.active and !self.temp_arena_planner.disabled and !self.temp_arena_planner.installation_pending and self.decoder_interior_classes.count() != 0)
+        self.decoder_interior_classes.get(len) orelse periodic_workspace.Banks.live
+    else
+        periodic_workspace.Banks.live;
+    const root = if (candidate != periodic_workspace.Banks.live) candidate else ordinal: {
+        const index = pinnedTempSlotIndex(self, seq) orelse return null;
+        if (self.temp_pinned_slots.items.len == 0) {
+            if (self.temp_slot_config.configured_period == 0 or self.debug_cuda_graph_capture_active or
+                self.ctx.debug_graph_capture_active or !try prepareFixedWorkspace(self, index, len)) return null;
+        }
+        if (index >= self.temp_pinned_slots.items.len) return null;
+        break :ordinal self.temp_pinned_slots.items[index].bank;
+    };
     const slots = self.temp_pinned_slots.items;
-    const group = slots[slot.bank].size_class;
+    const group = slots[root].size_class;
     const bank = if (group) |class| slots[class].first_idle orelse {
         self.temp_arena_planner.markPinnedValidationFailure();
         return null;
-    } else slot.bank;
+    } else root;
     const owner = &slots[bank];
-    if (owner.ticket != 0 or slot.bytes != len) {
+    if (owner.ticket != 0 or owner.bytes != len) {
         self.temp_arena_planner.markPinnedValidationFailure();
         traceCudaTempAlloc(self, seq, if (owner.ticket != 0) "alloc_slot_busy_fallback" else "alloc_slot_shape_fallback", len, .{});
         return null;
@@ -18214,6 +18226,8 @@ const TempSlotReuse = union(enum) {
 fn recycleTempPinnedSlotsUnlocked(self: *CudaCompute, reuse: TempSlotReuse) !void {
     if (self.temp_pinned_slots_in_use != 0) return error.InvalidCudaState;
     self.temp_pinned_slots.clearRetainingCapacity();
+    self.decoder_interior_classes.clearRetainingCapacity();
+    self.decoder_interior_operations = 0;
     self.periodic_regions = 0;
     const retain = switch (reuse) {
         .none => false,
@@ -18315,7 +18329,7 @@ fn bindPeriodicWorkspaceUnlocked(self: *CudaCompute, lengths: []const usize, ban
         self.temp_pinned_slots.appendAssumeCapacity(.{ .offset = offset, .bytes = len, .bank = bank });
     }
     // Populate in reverse so the first dispatch gets the first physical
-    // bank. Only immutable size classes survive installation, no hash table.
+    // bank. The free links live in the already admitted slot metadata.
     var i = lengths.len;
     while (i != 0) {
         i -= 1;
@@ -18328,6 +18342,15 @@ fn bindPeriodicWorkspaceUnlocked(self: *CudaCompute, lengths: []const usize, ban
         slot.next_idle = self.temp_pinned_slots.items[class].first_idle;
         self.temp_pinned_slots.items[class].first_idle = @intCast(i);
     }
+    // Retain only widths with complete local lifetimes. An unobserved release
+    // keeps that entire width on the checked boundary route.
+    for (lengths, 0..) |len, index| if (!interior.isSet(banks.index(index))) {
+        _ = classes.remove(len);
+    };
+    for (lengths) |len| if (classes.contains(len)) {
+        self.decoder_interior_operations += 1;
+    };
+    std.mem.swap(@TypeOf(classes), &self.decoder_interior_classes, &classes);
     std.debug.assert(end == bytes);
 }
 
@@ -20304,10 +20327,11 @@ test "CUDA decoder operations lease idle banks by width and replay checks actual
     const a = std.testing.allocator;
     var compute = metadataOnlyTestCompute();
     defer compute.temp_pinned_slots.deinit(a);
+    defer compute.decoder_interior_classes.deinit(a);
     defer compute.temp_arena_planner.deinit(a);
     compute.temp_slot_config.autoplan_enabled = true;
     const planner = &compute.temp_arena_planner;
-    const lengths: [5]usize = @splat(64);
+    const lengths = [_]usize{ 64, 64, 64, 64, 128 };
     try planner.candidate_lengths.appendSlice(a, &lengths);
     planner.active = true;
     // Two interchangeable interior banks and one independent wraparound value.
@@ -20319,7 +20343,9 @@ test "CUDA decoder operations lease idle banks by width and replay checks actual
     const held_address = held.ptr;
     // The same logical operation can run while a caller retains the first result.
     compute.debug_cuda_graph_capture_active = true;
-    var captured = (try allocPinnedTempSlot(&compute, 0, 64)).?;
+    // Ordinal 4 belongs to a different, independently held 128-byte value.
+    var captured = (try allocPinnedTempSlot(&compute, 4, 64)).?;
+    try std.testing.expectEqual(@as(usize, 4), compute.decoder_interior_operations);
     compute.debug_cuda_graph_capture_active = false;
     try std.testing.expect(captured.ptr != held.ptr);
     const bank = captured.periodic_slot;
@@ -20329,7 +20355,7 @@ test "CUDA decoder operations lease idle banks by width and replay checks actual
     try std.testing.expectEqual(ReplayArenaStatus.borrowed, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, false));
     releaseDeviceBuffer(&compute, &captured);
     try std.testing.expectEqual(ReplayArenaStatus.ready, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, false));
-    var tail = (try allocPinnedTempSlot(&compute, 4, 64)).?;
+    var tail = (try allocPinnedTempSlot(&compute, 4, 128)).?;
     try std.testing.expect(tail.ptr != held_address);
     try std.testing.expect(tail.periodic_slot != bank);
     releaseDeviceBuffer(&compute, &tail);
@@ -20341,6 +20367,7 @@ test "CUDA request reset clears pinned temp slot ABI mappings" {
     const a = std.testing.allocator;
     var self = metadataOnlyTestCompute();
     defer self.temp_pinned_slots.deinit(a);
+    defer self.decoder_interior_classes.deinit(a);
     defer self.temp_arena_planner.deinit(a);
     self.temp_slot_config.autoplan_enabled = true;
     self.runtime_policy = .{ .max_temp_buffers = 1, .temp_cache_mb = 1 };
@@ -39446,6 +39473,7 @@ fn observePeriodicWorkspace(self: *CudaCompute) ?@import("../../execution/runtim
         .state = if (!learned) .fixed else if (plan.disabled) .disabled else if (plan.installation_pending) .installing else if (plan.ready_for_capture and !plan.pinned_validation_failed and !plan.replay_validation_failed) .capture_ready else if (plan.active) .validating else if (plan.hasEmptyWorkspace()) .capture_ready_empty else if (plan.observing) .observing else .idle,
         .slots = period,
         .bound_slots = bound_slots,
+        .interior_operations = self.decoder_interior_operations,
         .bound_backing_bytes = if (bound_slots != 0) physical_bytes else 0,
         .live_backing_bytes = physical_bytes,
         .planned_bytes = if (learned and plan.active) plan.planned_physical_high_water_bytes else null,
