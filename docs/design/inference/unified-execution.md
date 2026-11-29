@@ -3826,3 +3826,49 @@ The released grouped vision projections matched the separate
 projections. The same run verified Whisper’s resident publication
 guard and both assigned Metal audio paths. Full-context runtime and
 external-engine comparisons were outside this cohort.
+
+### Tier-one Metal HTTP comparison at `dc5b5f8072`
+
+The optimized Metal server ran against the frozen issue baseline
+`9e4af7f847` with 16 measured requests per side per workload in AA, ABBA,
+and BB. All nine shared workloads matched across the three comparisons
+with no request failures. These are loopback HTTP timings for the fixed
+fixtures, including the official Google Gemma 4 E4B QAT checkpoint.
+
+| Workload | Baseline p50 / p95 (ms) | Candidate p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Whisper Small | 488.61 / 493.78 | 373.52 / 377.22 |
+| EmbeddingGemma 2 text | 10.90 / 11.46 | 10.89 / 11.09 |
+| LightOnOCR-3-0.8B | 356.02 / 365.89 | 354.23 / 363.83 |
+| GLiNER 2.5 | 9.78 / 10.37 | 9.79 / 9.96 |
+| Qwen3 | 804.06 / 873.47 | 832.10 / 871.34 |
+| Gemma 4 E4B text | 451.84 / 463.71 | 450.53 / 458.56 |
+| Gemma 4 E4B image | 1093.57 / 1113.05 | 739.30 / 765.09 |
+| Gemma 4 E4B audio | 285.70 / 292.83 | 286.03 / 291.17 |
+| Gemma 4 E4B video | 1050.30 / 1060.21 | 708.99 / 724.84 |
+
+The GLiNER AA median spread was 8.28% and the EmbeddingGemma 2 AA p95
+spread was 10.06%. The isolated GLiNER repeat matched outputs with 48
+measured requests per side per comparison. Its ABBA median/p95 was
+9.64/9.87 ms versus 9.66/10.01 ms. The isolated baseline p95 was still
+unstable at 12.30/10.02 ms, so tail latency remains unqualified. The
+candidate-only DECIDE controls gave 30.20/30.80 ms and 30.05/30.37 ms
+at p50/p95, with identical responses and no failures.
+
+The mixed, isolated GLiNER, and DECIDE receipts are
+`cee5dafa46cddf282fd38ddd656f3573d3ccba5af7512d3f51ce3617deb8aae6`,
+`c22c8677d3f933a00e4b2b5d048b39eda0546a84f36e5a72e04160a600fa8f8e`, and
+`9d6f8c0f9eb16b6046a3571084f49e7138828a5e2ce2038bcaaf8dfb4639fcdc`.
+
+The isolated EmbeddingGemma 2 repeat matched all responses with 48
+measured requests per side per comparison. ABBA p50/p95 was 10.78/11.17
+ms versus 10.76/11.06 ms. Both same-binary controls stayed within 1.2%
+at p50 and p95. The receipt is
+`f941748ac40c0c122339d9b56727437937c82454f636c48933481228cc4073af`.
+
+A longer GLiNER repeat at 80 measured requests per side matched every
+response. ABBA p50/p95 moved from 9.62/11.92 to 9.89/12.35 ms.
+Candidate-only p95 was 9.92/9.90 ms and baseline-only p95 was
+10.01/12.50 ms. Baseline timing remains too variable for a qualified
+latency claim. The receipt is
+`7f3145d83769e09c85d8119ec008ee7cd7d5e09b533b8482297ab05308774fa8`.
