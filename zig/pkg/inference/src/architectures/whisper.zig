@@ -944,25 +944,31 @@ pub const CacheGeometry = struct {
     }
 
     pub fn cacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
-        return self.cacheAmountsForCrossBytes(cb, self.cross_tensor_bytes);
+        return self.cacheAmountsWithCrossPair(cb, null);
     }
 
     pub fn eagerCacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
-        const width = if (cb.vtable.regions.sequence_projection.reducedCrossKvElementBytes) |query|
-            query(cb.ptr) orelse @sizeOf(f32)
+        const pair = if (self.layers != 0) if (cb.vtable.regions.sequence_projection.crossKvPairReservationBytes) |query|
+            try query(cb.ptr, self.cross_tensor_bytes / @sizeOf(f32))
         else
-            @sizeOf(f32);
-        if (width != @sizeOf(f32) and width != @sizeOf(f16)) return error.InvalidPhysicalStorageReservation;
-        return self.cacheAmountsForCrossBytes(cb, try cacheMul(usize, self.cross_tensor_bytes / @sizeOf(f32), width));
+            null else null;
+        return self.cacheAmountsWithCrossPair(cb, pair);
     }
 
-    fn cacheAmountsForCrossBytes(self: CacheGeometry, cb: *const ComputeBackend, cross_bytes: usize) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
+    fn cacheReservationBytes(cb: *const ComputeBackend, bytes: usize) !usize {
+        const reserved = if (cb.vtable.kernels) |table| if (table.physical_storage_policy != null)
+            try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = bytes })
+        else
+            bytes else bytes;
+        if (reserved < bytes) return error.InvalidPhysicalStorageReservation;
+        return reserved;
+    }
+
+    fn cacheAmountsWithCrossPair(self: CacheGeometry, cb: *const ComputeBackend, prepared_pair: ?usize) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
         if (self.layers == 0) return .{ .host_scratch_bytes = self.known_metadata_bytes };
-        const functions = cb.vtable.kernels;
-        const cross = if (functions) |table| if (table.physical_storage_policy) |_| try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = cross_bytes }) else cross_bytes else cross_bytes;
-        const slab = if (functions) |table| if (table.physical_storage_policy) |_| try ops.physical_storage.reservationBytes(cb.*, .{ .byte_size = self.self_tensor_bytes }) else self.self_tensor_bytes else self.self_tensor_bytes;
-        if (cross < cross_bytes or slab < self.self_tensor_bytes) return error.InvalidPhysicalStorageReservation;
-        const bytes = try cacheMul(usize, try cacheMul(usize, self.layers, 2), try cacheAdd(usize, cross, slab));
+        const cross_pair = prepared_pair orelse try cacheMul(usize, 2, try cacheReservationBytes(cb, self.cross_tensor_bytes));
+        const self_pair = try cacheMul(usize, 2, try cacheReservationBytes(cb, self.self_tensor_bytes));
+        const bytes = try cacheMul(usize, self.layers, try cacheAdd(usize, cross_pair, self_pair));
         var result = @import("../runtime/tier/memory.zig").AdmissionAmounts{ .host_scratch_bytes = self.known_metadata_bytes };
         switch (cb.kind()) {
             .native => result.host_kv_bytes = bytes,

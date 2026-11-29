@@ -34845,22 +34845,28 @@ fn requireUncapturedDenseCross(self: *CudaCompute) !void {
     if (try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeMatmulPlan;
 }
 
-fn reducedCrossKvElementBytes(ctx: *anyopaque) ?usize {
-    const self: *const CudaCompute = @ptrCast(@alignCast(ctx));
-    return if (self.capability_profile == .transformer_seq2seq and self.runtime_policy.seq2seq.cross_kv == .f16)
-        @sizeOf(f16)
-    else
-        null;
+fn reducedCrossKvRequest(self: *const CudaCompute, elements_per_plane: usize) !?ops.physical_storage.Request {
+    if (self.capability_profile != .transformer_seq2seq or self.runtime_policy.seq2seq.cross_kv != .f16) return null;
+    return .{
+        .byte_size = try checkedMul(elements_per_plane, 2 * @sizeOf(f16)),
+        .usage = .kv_state,
+    };
 }
 
-/// Both returned CTs own independent device storage. Metadata is complete
-/// before casts are queued, and source custody never transfers on refusal.
+fn crossKvPairReservationBytes(ctx: *anyopaque, elements_per_plane: usize) !?usize {
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const request = (try reducedCrossKvRequest(self, elements_per_plane)) orelse return null;
+    return try ops.physical_storage.reservationBytes(self.computeBackend(), request);
+}
+
+/// Both returned CTs retain independent ownership from their source tensors.
+/// Metadata is complete before either cast is queued.
 fn prepareDenseCrossKv(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.LinearNoBiasPairResult {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const element_bytes = reducedCrossKvElementBytes(ctx) orelse return null;
+    const k = tensorFromCt(k_ct);
+    const request = (try reducedCrossKvRequest(self, k.elem_count)) orelse return null;
     if (self.runtime_policy.seq2seq.cross_schedule != .split_kv_128 or self.kernels.cross_split_hd64_f16 == null or
         self.kernels.cross_split_hd64_merge_f32 == null or self.kernels.f32_to_f16 == null) return error.CudaKernelUnavailable;
-    const k = tensorFromCt(k_ct);
     const v = tensorFromCt(v_ct);
     try ensureF32(k);
     try ensureF32(v);
@@ -34874,8 +34880,8 @@ fn prepareDenseCrossKv(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.Linear
         out.* = std.math.cast(i32, dim) orelse return error.InvalidShape;
         if (out.* <= 0) return error.InvalidShape;
     }
-    const kv_bytes = try checkedMul(k.elem_count, element_bytes);
-    const lease = (try ops.physical_storage.Lease.createAdmittedWithUsage(self.allocator, self.computeBackend(), try checkedMul(kv_bytes, 2), null, .activation, null, .kv_state)) orelse return error.InvalidShape;
+    const kv_bytes = request.byte_size / 2;
+    const lease = (try ops.physical_storage.Lease.createAdmittedWithUsage(self.allocator, self.computeBackend(), request.byte_size, null, .activation, null, request.usage)) orelse return error.InvalidShape;
     defer lease.release();
     const shape = dimensions[0..k.shape.len];
     const first = (try physicalTensorViewOp(self, .{ .storage = lease, .shape = shape, .dtype = .f16 })) orelse return error.InvalidShape;
@@ -39628,7 +39634,7 @@ const vtable: ops.ComputeBackend.VTable = .{
         .sequence_projection = .{
             .partitionedLinear = &partitionedLinearOp,
             .unfold1dReady = &conv1dIm2colReady,
-            .reducedCrossKvElementBytes = &reducedCrossKvElementBytes,
+            .crossKvPairReservationBytes = &crossKvPairReservationBytes,
             .prepareCrossKv = &prepareDenseCrossKv,
             .firstWordRows = &glinerWordEmbeddings,
             .gruSummary = &glinerLabelGruCombined,
@@ -58290,6 +58296,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
             try std.testing.expectEqual(kv_lease, tensorFromCt(selected_v).physical_lease.?);
             try std.testing.expectEqual(.kv_state, tensorFromCt(kv_lease.tensor).buffer.allocation_purpose);
             try std.testing.expect(physicalReplayTensorSupportedOp(&compute, selected_k));
+            try std.testing.expectEqual(eager_amounts.backend_kv_bytes - 2 * self_bytes, kv_lease.backing_byte_size.?);
             const before_mismatch = compute.ctx.device_allocations.snapshot();
             const launches_before_mismatch = compute.stats.launch_attention;
             try std.testing.expectError(error.UnsupportedTensorType, cb.crossAttention(qt, selected_k, vt, &mask, batch, queries, keys, heads, dim));

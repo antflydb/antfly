@@ -2806,7 +2806,9 @@ pub const ComputeBackend = struct {
         unfold1dReady: ?*const fn (ctx: *anyopaque, request: *const Conv1dUnfoldRequest) anyerror!bool = null,
         /// Physical element width of the retained result of prepareCrossKv.
         /// A null value preserves the projection output's F32 storage.
-        reducedCrossKvElementBytes: ?*const fn (ctx: *anyopaque) ?usize = null,
+        /// Physical bytes of a prepared cross K/V pair per layer. Null
+        /// preserves the ordinary independent F32 allocation contract.
+        crossKvPairReservationBytes: ?*const fn (ctx: *anyopaque, elements_per_plane: usize) anyerror!?usize = null,
         /// Immutable backend-preferred cross-attention cache; null preserves input precision.
         prepareCrossKv: ?*const fn (ctx: *anyopaque, k: CT, v: CT) anyerror!?LinearNoBiasPairResult = null,
         /// GLiNER-specific word embedding aggregation:
