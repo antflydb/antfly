@@ -137,61 +137,70 @@ pub const Hosted = struct {
     }
 };
 
-test "data raft ordered history hosted endpoints require stable eligible leaders before dispatch" {
-    const Router = struct {
-        leader: ?u64 = 1,
-        active: bool = true,
-        move_during_lookup: bool = false,
-        lookups: usize = 0,
-        fn localNode(_: *anyopaque) u64 {
-            return 0;
-        }
-        fn localStatus(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
-            return .absent;
-        }
-        fn leaderNode(ptr: *anyopaque, _: u64) ?u64 {
-            return (@as(*@This(), @ptrCast(@alignCast(ptr)))).leader;
-        }
-        fn status(ptr: *anyopaque, _: u64, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
-            return if ((@as(*@This(), @ptrCast(@alignCast(ptr)))).active) .active else .absent;
-        }
-        fn arbitrary(_: *anyopaque, _: A, _: u64) !?[]u8 {
-            return error.UnexpectedFallback;
-        }
-        fn endpoint(ptr: *anyopaque, a: A, group: u64, node: u64, budget: @import("table_router.zig").RouteBudget) !?[]u8 {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
-            try budget.check();
-            try std.testing.expectEqual(@as(u64, 9), group);
-            try std.testing.expectEqual(@as(u64, 1), node);
-            self.lookups += 1;
-            if (self.move_during_lookup) self.leader = 2;
-            return try a.dupe(u8, "http://leader.invalid");
-        }
-        fn router(self: *@This()) @import("table_router.zig").HostedGroupRouter {
-            return .{ .ptr = self, .vtable = &.{ .local_node_id = localNode, .local_status = localStatus, .group_leader_node_id = leaderNode, .node_status = status, .node_base_uri = arbitrary, .node_base_uri_for_group = endpoint } };
-        }
-    };
-    const a = std.testing.allocator;
-    var router: Router = .{};
-    var hosted: Hosted = .{ .catalog = undefined, .router = router.router(), .executor = undefined, .secret = "history-contract-test-secret", .issuer = "test" };
-    const context: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 5 * std.time.ns_per_s };
-    const uri = try hosted.endpoint(a, 9, context);
-    a.free(uri);
-    try std.testing.expectEqual(@as(usize, 1), router.lookups);
-    router.leader = null;
-    try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
-    router.leader = 1;
-    router.active = false;
-    try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
-    try std.testing.expectEqual(@as(usize, 1), router.lookups);
-    router.active = true;
-    router.move_during_lookup = true;
-    try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
-    try std.testing.expectEqual(@as(usize, 2), router.lookups);
-    hosted.secret = null;
-    try std.testing.expectError(error.Unauthorized, hosted.endpoint(a, 9, context));
-    try std.testing.expectEqual(@as(usize, 2), router.lookups);
-    var cancelled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Canceled, hosted.endpoint(a, 9, .{ .cancellation = .fromAtomic(&cancelled) }));
-    try std.testing.expectEqual(@as(usize, 2), router.lookups);
+// These shared modules are also reachable from the physical implementation
+// root. Keep the protocol and coordinator tests with the consumer.
+const consumer_tests = if (@hasDecl(@import("antfly_source_root"), "implementation_tests_only") and
+    @import("antfly_source_root").implementation_tests_only) struct {} else struct {
+    test "data raft ordered history hosted endpoints require stable eligible leaders before dispatch" {
+        const Router = struct {
+            leader: ?u64 = 1,
+            active: bool = true,
+            move_during_lookup: bool = false,
+            lookups: usize = 0,
+            fn localNode(_: *anyopaque) u64 {
+                return 0;
+            }
+            fn localStatus(_: *anyopaque, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
+                return .absent;
+            }
+            fn leaderNode(ptr: *anyopaque, _: u64) ?u64 {
+                return (@as(*@This(), @ptrCast(@alignCast(ptr)))).leader;
+            }
+            fn status(ptr: *anyopaque, _: u64, _: u64) @import("../raft/host.zig").HostedReplicaStatus {
+                return if ((@as(*@This(), @ptrCast(@alignCast(ptr)))).active) .active else .absent;
+            }
+            fn arbitrary(_: *anyopaque, _: A, _: u64) !?[]u8 {
+                return error.UnexpectedFallback;
+            }
+            fn endpoint(ptr: *anyopaque, a: A, group: u64, node: u64, budget: @import("table_router.zig").RouteBudget) !?[]u8 {
+                const self: *@This() = @ptrCast(@alignCast(ptr));
+                try budget.check();
+                try std.testing.expectEqual(@as(u64, 9), group);
+                try std.testing.expectEqual(@as(u64, 1), node);
+                self.lookups += 1;
+                if (self.move_during_lookup) self.leader = 2;
+                return try a.dupe(u8, "http://leader.invalid");
+            }
+            fn router(self: *@This()) @import("table_router.zig").HostedGroupRouter {
+                return .{ .ptr = self, .vtable = &.{ .local_node_id = localNode, .local_status = localStatus, .group_leader_node_id = leaderNode, .node_status = status, .node_base_uri = arbitrary, .node_base_uri_for_group = endpoint } };
+            }
+        };
+        const a = std.testing.allocator;
+        var router: Router = .{};
+        var hosted: Hosted = .{ .catalog = undefined, .router = router.router(), .executor = undefined, .secret = "history-contract-test-secret", .issuer = "test" };
+        const context: Context = .{ .deadline_ns = @import("antfly_platform").time.monotonicNs() + 5 * std.time.ns_per_s };
+        const uri = try hosted.endpoint(a, 9, context);
+        a.free(uri);
+        try std.testing.expectEqual(@as(usize, 1), router.lookups);
+        router.leader = null;
+        try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
+        router.leader = 1;
+        router.active = false;
+        try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
+        try std.testing.expectEqual(@as(usize, 1), router.lookups);
+        router.active = true;
+        router.move_during_lookup = true;
+        try std.testing.expectError(error.GroupLeaderUnavailable, hosted.endpoint(a, 9, context));
+        try std.testing.expectEqual(@as(usize, 2), router.lookups);
+        hosted.secret = null;
+        try std.testing.expectError(error.Unauthorized, hosted.endpoint(a, 9, context));
+        try std.testing.expectEqual(@as(usize, 2), router.lookups);
+        var cancelled = std.atomic.Value(bool).init(true);
+        try std.testing.expectError(error.Canceled, hosted.endpoint(a, 9, .{ .cancellation = .fromAtomic(&cancelled) }));
+        try std.testing.expectEqual(@as(usize, 2), router.lookups);
+    }
+};
+
+comptime {
+    if (@import("builtin").is_test) _ = consumer_tests;
 }

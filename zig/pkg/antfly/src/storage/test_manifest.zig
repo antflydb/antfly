@@ -303,6 +303,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_enrichment_enrichment_worker;
     _ = @import("antfly_local_sources").storage_db_enrichment_media_pass;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retries;
+    _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_backlog;
     _ = @import("antfly_local_sources").storage_db_enrichment_scoped_retry_source;
     _ = @import("antfly_local_sources").storage_db_enrichment_vector_labels;
     _ = @import("antfly_local_sources").storage_db_context_api;
@@ -570,6 +571,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_activation_boundary;
     _ = @import("antfly_local_sources").storage_db_artifact_asset_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_authored_acceptance;
+    _ = @import("antfly_local_sources").storage_db_artifact_catalog_activation;
     _ = @import("antfly_local_sources").storage_db_artifact_catalog_view;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_cursor;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_generation;
@@ -578,6 +580,7 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_scan_position;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_staging;
+    _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_cursor;
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_completion_plan;
     _ = @import("antfly_local_sources").storage_db_artifact_completion_progress;

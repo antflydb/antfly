@@ -14248,7 +14248,13 @@ test "transaction session named savepoints shadow release and roll back nested s
 
 test "SQL transaction options update only the untouched owner session" {
     const alloc = std.testing.allocator;
-    var registry = SessionRegistry.init(null);
+    var backend = mem_backend.Backend.init(alloc, .{});
+    defer backend.close();
+    var store = try backend.runtimeStore(alloc, .{ .name = "system/sql-transaction-options" });
+    defer store.deinit();
+    // Connection-bound sessions require durable ownership.
+    var durable = DurableSessionStore.initRuntime(alloc, &store);
+    var registry = SessionRegistry.init(&durable);
     defer registry.deinit(alloc);
     const connection: [32]u8 = @splat(4);
     const session = try registry.beginForPrincipalWithSettings(alloc, .{ .sql = .{
@@ -14533,7 +14539,7 @@ test "distributed txn SQL conflict guards retain first native observation throug
             try std.testing.expectError(error.CatalogGenerationChanged, occupied.mergeConflictGuards(alloc, .{ .generation_set = @splat(1), .commands = &first }));
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Harness.run, .{});
 }
 
 test "SQL staged statements coalesce writes deletes and retain first version" {

@@ -21828,7 +21828,8 @@ pub const IndexManager = struct {
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
                     .profile_timings = false,
                     .profile_working_set = false,
-                    .store_documents = false,
+                    // A versioned index resolves liveness by stored id.
+                    .store_documents = entry.persistent.versioned,
                 },
             };
             _ = try entry.persistent.indexSegmentFromSinkBuilder(&build_ctx, buildTextSegmentIntoSink);

@@ -2108,6 +2108,15 @@ threadlocal var active_recovery_source: ?RecoverySourceRead = null;
 /// That allocator must outlive the session; invocation-only bytes use each
 /// call's allocator. Search sessions use their query working-set allocator.
 pub fn reembedDenseDocumentsSession(runtime: *EnrichmentRuntime, input_alloc: Allocator, requests: []const enrichment_types.GeneratedEnrichmentRequest, dims: u32, out: []f32, found: []bool, session: *@import("../../leann_recovery.zig").Session) !void {
+    return reembedDenseDocumentsSessionInner(runtime, input_alloc, requests, dims, out, found, session) catch |err| {
+        // Producer classification reports interruption as a worker outcome.
+        // This is the query's own cancellation or deadline; report it as such.
+        if (isOperationInterruption(err)) try session.check();
+        return err;
+    };
+}
+
+fn reembedDenseDocumentsSessionInner(runtime: *EnrichmentRuntime, input_alloc: Allocator, requests: []const enrichment_types.GeneratedEnrichmentRequest, dims: u32, out: []f32, found: []bool, session: *@import("../../leann_recovery.zig").Session) !void {
     try session.check();
     const previous_source = active_recovery_source;
     if (session.source_read) |view| active_recovery_source = .{ .runtime = runtime, .view = view };
@@ -4078,7 +4087,15 @@ const ScopedReplay = struct {
     }
 
     fn activateDiscoveryPrefix(self: *@This(), runtime: *EnrichmentRuntime, groups: []const enrichment_worker.PendingDocumentGroup) !usize {
-        if (self.state.sleeping.entries.items.len == 0) return @min(self.state.discoverySlots(), groups.len);
+        if (self.state.sleeping.entries.items.len == 0) {
+            // Whole preparation windows: the odd reserved slot would cut each
+            // full backfill record into a window plus a tail too short for a
+            // provider batch of its own.
+            const slots = self.state.discoverySlots();
+            if (groups.len <= slots) return groups.len;
+            const window = generatedPreparationWindowItems();
+            return if (slots > window) slots - slots % window else slots;
+        }
         var admitted: usize = 0;
         for (groups) |group| {
             const key = try documentKey(runtime.alloc, group.doc_key);
@@ -33900,6 +33917,25 @@ const PublicationFlights = struct {
         return self.reconcileLocked(runtime, if (owner) |value| .{ .owner = value } else .all);
     }
 
+    /// How many more commands may be dispatched. Callers check before paying
+    /// for provider output that could not be published this pass.
+    fn available(self: *PublicationFlights, runtime: *EnrichmentRuntime) !usize {
+        const io = concurrencyIo(runtime);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.items.items.len >= max_flights) _ = try self.reconcileLocked(runtime, .all);
+        return max_flights -| self.items.items.len;
+    }
+
+    /// Whether `owner` has a dispatch whose outcome only resubmission settles.
+    fn ownsUnobserved(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: u64) bool {
+        const io = concurrencyIo(runtime);
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        for (self.items.items) |flight| if (flight.owner == owner and flight.dispatch.observe_fn == null) return true;
+        return false;
+    }
+
     fn reconcileAdmissionDenial(self: *PublicationFlights, runtime: *EnrichmentRuntime, owner: ?u64) !bool {
         const io = concurrencyIo(runtime);
         self.mutex.lockUncancelable(io);
@@ -34505,6 +34541,8 @@ const OrderedDenseTextBatch = struct {
     items: std.ArrayList(Item) = .empty,
     bytes: usize = 0,
     publication_pending: bool = false,
+    /// This pass already dispatched, so its own flights are not lost ones.
+    dispatched: bool = false,
     failed_requests: std.AutoHashMapUnmanaged(u64, void) = .empty,
     generation: embedder_mod.DenseEmbedder.TextGeneration,
 
@@ -34561,7 +34599,19 @@ const OrderedDenseTextBatch = struct {
     fn flush(self: *@This(), runtime: *EnrichmentRuntime, provider: embedder_mod.DenseEmbedder, consumers: []const []const u8) !void {
         if (self.items.items.len == 0) return;
         defer self.clear();
-        const request = self.items.items[0].request;
+        // Every item's request already waits on publication. Items past the
+        // dispatch bound are collected again once earlier ones are accepted,
+        // instead of running the provider for output that cannot be sent.
+        const room = runtime.publication_flights.available(runtime) catch |err| return self.scope.publicationFailure(err);
+        var admitted = @min(room, self.items.items.len);
+        if (room == 0 and !self.dispatched) {
+            while (admitted < self.items.items.len and runtime.publication_flights.ownsUnobserved(runtime, logicalRequestFingerprint(self.items.items[admitted].request))) admitted += 1;
+        }
+        if (admitted < self.items.items.len) self.publication_pending = true;
+        if (admitted == 0) return;
+        self.dispatched = true;
+        const work = self.items.items[0..admitted];
+        const request = work[0].request;
         const name = requestEmbeddingName(request);
         const limits: DenseBatchLimits = .{ .items = effectiveRequestEmbedBatchItems(runtime, request), .bytes = requestEmbedBatchBytes(runtime.alloc, request), .wave_owned_recovery = true };
         var planned = provider.withTextGeneration(self.generation);
@@ -34593,9 +34643,9 @@ const OrderedDenseTextBatch = struct {
                 return values;
             }
         };
-        const texts = runtime.alloc.alloc([]const u8, self.items.items.len) catch |err| return self.failPlanning(runtime, err);
+        const texts = runtime.alloc.alloc([]const u8, work.len) catch |err| return self.failPlanning(runtime, err);
         defer runtime.alloc.free(texts);
-        for (self.items.items, texts) |item, *text| text.* = item.text;
+        for (work, texts) |item, *text| text.* = item.text;
         const io = concurrencyIo(runtime);
         defer finishActivePostprocess(runtime);
         var transport_waiting: std.AutoHashMapUnmanaged(u64, void) = .empty;
@@ -48726,7 +48776,9 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
                 try std.testing.expectEqual(before, harness.queued.items.len);
                 return;
             }
-            try std.testing.expectError(error.ProviderInvocationCanceled, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
+            // The successful sibling's publications are not accepted yet. They
+            // hold the replay cut, so the canceled call waits behind them.
+            try std.testing.expectError(error.ArtifactPublicationPending, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
             try std.testing.expectEqual(@as(usize, 32), harness.provider_calls);
             try std.testing.expectEqual(before + 32, harness.queued.items.len);
             for (harness.queued.items[before..], 0..) |bytes, offset| {
@@ -48876,11 +48928,12 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
         }
         try std.testing.expectError(error.ArtifactPublicationPending, processChunkedDenseWindow(runtime, &requests, &cache, &window, &scope));
         if (batching == .terminal) {
-            // Every document has three chunks. The failed 32-item batch
-            // includes only two chunks of document 11: its third must also
-            // be skipped, while all 54 independent documents still progress.
-            try std.testing.expectEqualSlices(usize, &.{ 32, 32, 32, 32, 32, 32, 2 }, harness.batches.items);
-            try std.testing.expectEqual(@as(usize, 162), harness.provider_calls);
+            // The failed 32-item batch does not stop independent documents.
+            // They progress up to the dispatch bound: the provider does not
+            // run for output this pass could not send.
+            try std.testing.expectEqualSlices(usize, &.{ 32, 32, 32, 32, 32 }, harness.batches.items);
+            try std.testing.expectEqual(@as(usize, 128), harness.provider_calls);
+            try std.testing.expectEqual(before + 128, harness.queued.items.len);
             return;
         }
         if (batching == .parallel_oversize) {
@@ -55539,7 +55592,10 @@ test "model aware media label subwindows verify within bounded parent metadata a
     defer original.deinit(a);
     const identity_bytes = original.outputs_json.?.len;
     var budgets = resource_manager_mod.Options.defaultBudgets();
-    budgets[@backingInt(resource_manager_mod.Slice.relational_preparation_working_set)] = .{ .hard_limit_bytes = 256 * 1024 };
+    // Room for growth by copy when the host allocator cannot extend in place,
+    // and still well under one retained receipt array per window.
+    const limit = 384 * 1024;
+    budgets[@backingInt(resource_manager_mod.Slice.relational_preparation_working_set)] = .{ .hard_limit_bytes = limit };
     var manager = resource_manager_mod.ResourceManager.init(.{ .budgets = budgets });
     defer manager.deinit(a);
     var allocation = resource_manager_mod.BudgetedAllocator.init(&manager, .relational_preparation_working_set, a, 1);
@@ -55559,7 +55615,8 @@ test "model aware media label subwindows verify within bounded parent metadata a
             defer a.free(encoded_vector);
             _ = try validateVectorLabelWindow(bounded, "model", request, @as([32]u8, @splat(0x11)), parent, receipt, parsed.value.len, @intCast(index), null, encoded_vector);
         }
-        std.debug.print("label parent payload={d} one_receipt_array={d} retained_receipt_bytes={d} prior_copies={d} peak_working_bytes={d} hard_limit={d}\n", .{ payload.len, identity_bytes, parent.outputs_json.?.len, identity_bytes * 32, manager.sliceStats(.relational_preparation_working_set).peak_bytes, @as(usize, 256 * 1024) });
+        std.debug.print("label parent payload={d} one_receipt_array={d} retained_receipt_bytes={d} prior_copies={d} peak_working_bytes={d} hard_limit={d}\n", .{ payload.len, identity_bytes, parent.outputs_json.?.len, identity_bytes * 32, manager.sliceStats(.relational_preparation_working_set).peak_bytes, @as(usize, limit) });
+        try std.testing.expect(limit < identity_bytes * 32);
         try std.testing.expectEqual(identity_bytes, parent.outputs_json.?.len);
     }
     try std.testing.expectEqual(@as(u64, 0), manager.sliceStats(.relational_preparation_working_set).used_bytes);
@@ -55597,7 +55654,8 @@ test "index document checkpoint native storage rejects changed sources and super
         .ownership = try ownership_mod.State.init(a, &erased, enrichment_lease.default_lease_key, .{ .lease_owned = true, .owner_id = "first" }),
         .lease_fencing_enabled = true,
     };
-    defer runtime.ownership.deinit(a);
+    var ownership_open = true;
+    defer if (ownership_open) runtime.ownership.deinit(a);
     try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
     const source_key = try documentSourceStoreKeyAlloc(&runtime, "doc");
     defer a.free(source_key);
@@ -55639,12 +55697,18 @@ test "index document checkpoint native storage rejects changed sources and super
         try std.testing.expect(try store.reserve(scratch, lease, @splat(7), .{ .calls = 1, .output_bytes = 32 }, document_checkpoints.now()));
         _ = try store.complete(scratch, lease, @splat(7), .{ .calls = 1, .output_bytes = 13 }, "accepted page", document_checkpoints.now());
     }
+    // The lease owner borrows the native store; it cannot outlive this close.
+    runtime.ownership.deinit(a);
+    ownership_open = false;
     durable.close();
     durable_open = false;
     durable = try docstore_mod.DocStore.open(a, data_path, .{});
     durable_open = true;
     erased = durable.runtime_store;
     runtime.store = erased;
+    runtime.ownership = try ownership_mod.State.init(a, &erased, enrichment_lease.default_lease_key, .{ .lease_owned = true, .owner_id = "first" });
+    ownership_open = true;
+    try std.testing.expect(try runtime.ownership.ensureLease(runtime.clock.nowRealtimeMs()));
     {
         var context = try IndexDocumentCheckpoint.init(&runtime, &item);
         var owner = context.owner();
@@ -56994,6 +57058,9 @@ test "document preparation computed reuse requires exact source policy and live 
     runtime.active_provider_guard = .{};
     var job: DocumentPreparationPipeline.Job = undefined;
     job.future = null;
+    job.cancel = .init(false);
+    job.context = .{ .config = .{}, .index_manager = undefined, .backend_runtime = null, .active_provider_guard = .{}, .timeout_ms = 1000 };
+    job.producer = producer;
     job.window_mutex = .unlocked;
     job.source = source;
     job.computed = true;
@@ -57299,7 +57366,7 @@ test "document preparation copy admission failure discards optional state withou
     var cache = PreparedDocumentSourceCache.initWithConfig(a, .{}, null);
     defer cache.deinit();
     var job: DocumentPreparationPipeline.Job = .{
-        .context = undefined,
+        .context = .{ .config = .{}, .index_manager = undefined, .backend_runtime = null, .active_provider_guard = .{}, .timeout_ms = 1000 },
         .cache = &cache,
         .doc_key = undefined,
         .source_url = undefined,

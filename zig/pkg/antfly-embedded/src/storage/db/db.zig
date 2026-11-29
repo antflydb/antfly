@@ -255,7 +255,7 @@ fn copyContextSplitState(alloc: Allocator, source: *docstore_mod.DocStore, dest:
 }
 
 /// Context dependency state a range merge brings from its donor for the
-/// documents in `byte_range` (the same bounds `mergeDocumentsPage` copies):
+/// documents in `byte_range`:
 /// per-document dependency state, lineage history and change shadows,
 /// their subscription/impact/debounce hints and publish intents, every
 /// unapplied inbox notice and spec-wide pivot (the receiver applies them to
@@ -271,7 +271,8 @@ pub fn copyContextMergeState(alloc: Allocator, donor: *docstore_mod.DocStore, re
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     {
         const lower = try internal_keys.documentRangeLowerAlloc(a, byte_range.start);
-        const upper = if (byte_range.end.len > 0) try internal_keys.documentRangeUpperAlloc(a, byte_range.end) else null;
+        // `end` is exclusive; `documentRangeUpperAlloc` bounds its whole prefix.
+        const upper = if (byte_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(a, byte_range.end) else null;
         var txn = try donor.beginReadTxn();
         defer txn.abort();
         var cursor = try txn.openCursor();
@@ -7020,6 +7021,10 @@ pub const DB = struct {
             self.ttl_owner.deinit(self.runtime_alloc);
             self.ttl_runtime = null;
             self.ttl_cleanup_context = null;
+            if (self.async_context.query_recovery_factory) |factory| factory.release(factory.ptr);
+            self.async_context.query_recovery_factory = null;
+            self.async_context.query_recovery_runtime = null;
+            self.query_recovery_owner.deinit(self.runtime_alloc);
             self.enrichment_owner.deinit(self.runtime_alloc);
             publishEnrichmentOwner(self);
             if (self.retained_recovery_config) |*config| deinitOwnedEnrichmentConfig(self.runtime_alloc, config);
@@ -47611,8 +47616,12 @@ pub const DB = struct {
                 // LEANN has no HBC posting/capture certificate. Its own
                 // committed graph (plus exact pending buffer) is the serving
                 // authority, including for replicated graph publication.
-                if (item.projection_checkpoint_published_count) |certified| {
-                    if (certified != item.doc_count) return false;
+                // Records reach a replicated graph by log position, not source
+                // sequence, so its last checkpoint count may trail the graph.
+                if (!entry.index.leann.?.isReplicated()) {
+                    if (item.projection_checkpoint_published_count) |certified| {
+                        if (certified != item.doc_count) return false;
+                    }
                 }
                 // Source replay can queue newer replicated records while the
                 // committed generation remains admitted and searchable. That
@@ -114619,7 +114628,7 @@ fn testSupersededEmbeddingCompletion(sparse: bool, initial_reprocesses: usize, r
     var directory = try TestDirectory.init("late-A-generation");
     defer directory.cleanup();
     var probe = Probe{ .hold_at = initial_reprocesses + 1, .rollback = rollback, .sparse = sparse, .recreate = recreate };
-    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision } } });
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision, .foreground_bounded = true } } });
     defer db.close();
     probe.db = &db;
     if (relational) try db.setSchemaJson(a,
@@ -115249,7 +115258,7 @@ test "db managed index repair keeps failed OCR manifests as debt" {
 
         // A subsequent successful producer publication can retire the same debt.
         try db.core.store.put(artifact_key,
-            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
+            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","merge_status":"converged","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
         );
         completion.completed_sequence = issue.sequence;
         encodeArtifactRepairCompletionState(&encoded, completion);
@@ -127069,21 +127078,6 @@ test "db dense repair durably yields and resumes a reopenable building candidate
         try std.testing.expectEqual(@as(u64, 1), intent.build_reprocessed);
         try std.testing.expectEqual(@as(u32, 0), intent.failure_streak);
         candidate_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ std.mem.span(path), intent.candidate_relative_path.? });
-
-        // Mutate both sides of the saved source cursor. The new key sorts
-        // before the first artifact slice and must arrive through replay; the
-        // deleted key sorts after it and may disappear from a later snapshot.
-        // Final fenced coverage must still converge without restarting the
-        // candidate from zero.
-        try db.batch(.{
-            .writes = &.{.{ .key = "doc:0", .value = "{\"title\":\"zero\",\"_embeddings\":{\"dense_idx\":[1,0,1]}}" }},
-            .sync_level = .write,
-        });
-        try db.batch(.{
-            .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"bravo-updated\",\"_embeddings\":{\"dense_idx\":[0,1,1]}}" }},
-            .sync_level = .write,
-        });
-        try db.batch(.{ .deletes = &.{"doc:d"}, .sync_level = .write });
     }
     defer alloc.free(candidate_path);
 
@@ -127108,6 +127102,57 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             .ttl_cleanup = .{ .enabled = false },
         });
         defer reopened.close();
+
+        // With no source change the saved cursor resumes the same candidate.
+        const resumed = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
+        try std.testing.expect(resumed.busy and !resumed.repaired);
+        try std.testing.expectEqual(@as(u64, 1), resumed.documents_reprocessed);
+        documents_reprocessed += resumed.documents_reprocessed;
+        {
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            try std.testing.expectEqual(@as(u64, 2), state.intent.build_reprocessed);
+            try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
+        }
+
+        // A slice claims the cut it reads, so writes on either side of the
+        // cursor retire the partial candidate for one from a fresh snapshot.
+        try reopened.batch(.{
+            .writes = &.{.{ .key = "doc:0", .value = "{\"title\":\"zero\",\"_embeddings\":{\"dense_idx\":[1,0,1]}}" }},
+            .sync_level = .write,
+        });
+        try reopened.batch(.{
+            .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"bravo-updated\",\"_embeddings\":{\"dense_idx\":[0,1,1]}}" }},
+            .sync_level = .write,
+        });
+        try reopened.batch(.{ .deletes = &.{"doc:d"}, .sync_level = .write });
+        const restarted = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
+        try std.testing.expect(restarted.busy and !restarted.repaired and !restarted.terminal);
+        try std.testing.expectEqual(@as(u64, 0), restarted.documents_reprocessed);
+        {
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            try std.testing.expect(state.intent.candidate_relative_path == null);
+            try std.testing.expectEqual(@as(u32, 0), state.intent.failure_streak);
+        }
+
+        // Writes after the completed snapshot arrive through replay instead,
+        // one independently durable record per cooperative turn.
+        const LateWrites = struct {
+            fn afterSnapshot(_: *anyopaque, db: *DB, _: []const u8, _: u64) !void {
+                try db.batch(.{
+                    .writes = &.{.{ .key = "doc:e", .value = "{\"title\":\"echo\",\"_embeddings\":{\"dense_idx\":[1,0,0.5]}}" }},
+                    .sync_level = .write,
+                });
+                try db.batch(.{
+                    .writes = &.{.{ .key = "doc:f", .value = "{\"title\":\"foxtrot\",\"_embeddings\":{\"dense_idx\":[0.5,0,1]}}" }},
+                    .sync_level = .write,
+                });
+            }
+        };
+        var hook_context: u8 = 0;
+        reopened.shadow_index_repair_hook = .{ .ptr = &hook_context, .after_snapshot_build = LateWrites.afterSnapshot };
+        defer reopened.shadow_index_repair_hook = null;
         for (0..16) |_| {
             const step = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
             documents_reprocessed += step.documents_reprocessed;
@@ -127145,22 +127190,21 @@ test "db dense repair durably yields and resumes a reopenable building candidate
         try std.testing.expect(!step.terminal);
     }
     try std.testing.expect(repaired);
-    // Three source artifacts were scanned (the fourth was concurrently
-    // deleted); doc:0 arrived through replay and is intentionally not counted
-    // as snapshot-reprocessed work.
-    try std.testing.expectEqual(@as(u64, 3), documents_reprocessed);
+    // Two from the retired candidate, then the four live at the new cut.
+    // Replayed documents are not counted as snapshot work.
+    try std.testing.expectEqual(@as(u64, 6), documents_reprocessed);
     try std.testing.expect(!try final_reopened.hasPendingIndexRepairIntents(alloc));
 
     var result = try final_reopened.search(alloc, .{
         .index_name = cfg.name,
-        .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 4 } },
-        .limit = 4,
+        .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 8 } },
+        .limit = 8,
     });
     defer result.deinit();
-    try std.testing.expectEqual(@as(u32, 4), result.total_hits);
+    try std.testing.expectEqual(@as(u32, 6), result.total_hits);
     var found_replayed_insert = false;
     for (result.hits) |hit| {
-        found_replayed_insert = found_replayed_insert or std.mem.eql(u8, hit.id, "doc:0");
+        found_replayed_insert = found_replayed_insert or std.mem.eql(u8, hit.id, "doc:f");
         try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d"));
     }
     try std.testing.expect(found_replayed_insert);
@@ -140833,7 +140877,11 @@ test "db manual text producers merge capacity without optional workers" {
     try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
     const runtime = db.text_merge_runtime orelse return error.TestUnexpectedResult;
     try std.testing.expect(!runtime.isStarted());
-    for (0..30) |i| {
+    // Stop at capacity, so a later request must wait for a merge.
+    var written: usize = 0;
+    while (written < 30 or db.core.index_manager.textActiveSegmentCountSnapshot("ft_v1") < 12) : (written += 1) {
+        if (written == 60) return error.TestUnexpectedResult;
+        const i = written;
         var key_buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buffer, "doc:{d}", .{i});
         const fields = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "manual merge admission" }};
@@ -140853,7 +140901,7 @@ test "db manual text producers merge capacity without optional workers" {
     {
         // Work held by a different turn cannot be serviced by this producer.
         // Assistance must retain the bounded refusal instead of spinning.
-        var held = (try db.core.index_manager.beginTextMergeTask()) orelse return error.TestUnexpectedResult;
+        var held = (try db.core.index_manager.beginTextMergeTaskWithPressure(0, true)) orelse return error.TestUnexpectedResult;
         defer held.deinit(alloc);
         defer db.core.index_manager.cancelTextMergeTask(&held);
         try std.testing.expectError(error.TextMergeBackpressureTimeout, runtime.acquireProducerPermit("ft_v1", 6, 0));
@@ -140870,9 +140918,9 @@ test "db manual text producers merge capacity without optional workers" {
     }
     var result = try db.searchTextKernel(alloc, "ft_v1", .{
         .term = .{ .field = "body", .term = "manual" },
-    }, .{ .limit = 40 });
+    }, .{ .limit = 80 });
     defer result.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 30), result.hits.len);
+    try std.testing.expectEqual(written, result.hits.len);
 }
 
 test "db text merge stop does not deadlock against a producer's assisted fallback" {
@@ -155921,9 +155969,14 @@ test "source vector table retains artifacts after dropping last consumer and reb
     const relative = (try db.core.index_manager.captureActiveIndexRootPointer("replacement")) orelse return error.TestUnexpectedResult;
     defer alloc.free(relative);
     const candidate_root = std.fs.path.dirname(std.fs.path.dirname(relative).?).?;
-    const map_root = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
-    defer alloc.free(map_root);
-    var map = try @import("../vector_block_store.zig").Store.openReadOnlyWithBlocks(alloc, db.core.index_manager.vector_block_storage.?, map_root);
+    const candidate_map = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
+    defer alloc.free(candidate_map);
+    const block_storage = db.core.index_manager.vector_block_storage.?;
+    const block_store = @import("../vector_block_store.zig").Store;
+    try std.testing.expectError(error.MissingVectorBlockManifest, block_store.openReadOnlyWithBlocks(alloc, block_storage, candidate_map));
+    const table_map = try std.fmt.allocPrint(alloc, "{s}/vector-blocks", .{std.mem.span(path)});
+    defer alloc.free(table_map);
+    var map = try block_store.openReadOnlyWithBlocks(alloc, block_storage, table_map);
     defer map.deinit();
     try std.testing.expectEqual(.artifact_reference, map.baseEncoding());
 }
@@ -162607,8 +162660,8 @@ test "lite bounded reader integration publishes full text mappings through db" {
         const payload: [40 * 1024]u8 = @splat('x');
         const fields = [_]@import("../../introducer.zig").TypedFieldValue{.{ .field_name = "large", .value_type = .bytes_val, .value = .{ .bytes_val = &payload } }};
         _ = try db.core.index_manager.indexTextKernelDocuments("text", &.{
-            .{ .id = "kernel-c", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 3 },
-            .{ .id = "kernel-d", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 4 },
+            .{ .id = "kernel-c", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 3, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 0) },
+            .{ .id = "kernel-d", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 4, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 1) },
         });
         const snapshot = entry.persistent.acquireSnapshot();
         defer snapshot.release();
@@ -166512,7 +166565,7 @@ test "analyzed contributions workload survives reordered sparse updates and comp
         defer read.abort();
         const schema_storage = @import("../schema.zig");
         const encoded = try read.get(schema_storage.schema_key);
-        try std.testing.expectEqual(@as(u32, 25), std.mem.readInt(u32, encoded[4..8], .little));
+        try std.testing.expectEqual(schema_storage.storage_format_version, std.mem.readInt(u32, encoded[4..8], .little));
         for (seeds) |seed| {
             const physical = try internal_keys.documentKeyAlloc(a, seed.key);
             defer a.free(physical);
@@ -168309,7 +168362,8 @@ test "privacy ordered apply preflight defers contended readers and preserves rep
     {
         db.core.lockApplyShared();
         defer db.core.unlockApplyShared();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(entry));
+        // Replay inspection is read-only and shares with readers; mutation does not.
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(entry));
         try std.testing.expectError(error.WriterLocked, db.tryLockApplyForPortableRuntime());
         try std.testing.expectError(error.WriterLocked, db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "doc", .value = "{}" }} }, entry, true));
     }
@@ -168318,7 +168372,7 @@ test "privacy ordered apply preflight defers contended readers and preserves rep
     {
         db.core.lockApplyExclusive();
         defer db.core.unlockApplyExclusive();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(entry));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.orderedMutationAlreadyApplied(entry));
     }
     try std.testing.expect(try db.orderedMutationAlreadyApplied(entry));
     try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 2 }));
@@ -168339,7 +168393,7 @@ test "privacy readiness metadata writes share primary admission and release on c
     {
         var write = try store.beginWriteTxn();
         errdefer write.abort();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 1 }));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 1 }));
         try write.put("readiness-admission", "committed");
         try write.commit();
     }
