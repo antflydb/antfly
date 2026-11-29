@@ -1527,15 +1527,19 @@ pub const Store = struct {
         }
 
         fn drain(m: *InventoryMerge, rows_scanned: *u64) !void {
-            var previous: ?[]const u8 = null;
+            var previous_key: []const u8 = &.{};
+            var previous_dims: u32 = 0;
             while (m.heads.pop()) |head| {
                 if (head.dims) |dims| {
                     if (head.key.len != @sizeOf(payload.Digest)) return error.InvalidVectorReference;
                     // The payload digest includes its envelope and dimensions.
-                    if (previous == null or !std.mem.eql(u8, previous.?, head.key)) {
+                    if (std.mem.eql(u8, previous_key, head.key)) {
+                        if (previous_dims != dims) return error.VectorReferenceIdentityMismatch;
+                    } else {
+                        previous_key = head.key;
+                        previous_dims = dims;
                         m.totals.count += 1;
                         m.totals.bytes += @as(u64, dims) * 4;
-                        previous = head.key;
                     }
                 }
                 switch (head.stream) {
@@ -3744,6 +3748,35 @@ test "source vector payloads physical inventory uses bounded scratch across segm
     var tree = try flat.clone(a);
     defer tree.deinit();
     try Check.run(&tree, 1025, 8204);
+}
+
+test "source vector payloads physical inventory rejects conflicting dimensions for a digest" {
+    const a = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(a);
+    defer memory.deinit();
+    const root = "/source-inventory-conflict";
+    const key: payload.Digest = @splat(1);
+    var writer = try native.Store.open(a, memory.storage(), root);
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .float32 });
+    try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = &key, .source_sequence = 1, .revision = 1, .vector = &.{1} }}, 1, .{});
+    var first = try native.Store.openWithBlocks(a, memory.storage(), root);
+    defer first.deinit();
+    try std.testing.expect(try first.checkpointWalToDeltaWithPolicy(true, true));
+    try first.store.appendBatch(2, &.{.{ .kind = .upsert, .key = &key, .source_sequence = 2, .revision = 1, .vector = &.{ 1, 2 } }}, 2, .{});
+
+    var replay = try native.Store.openWithBlocks(a, memory.storage(), root);
+    defer replay.deinit();
+    var tree = try replay.clone(a);
+    defer tree.deinit();
+    var scanned: u64 = 0;
+    for ([_]*const native.Opened{ &replay, &tree }) |snapshot|
+        try std.testing.expectError(error.VectorReferenceIdentityMismatch, Store.InventoryMerge.count(a, snapshot, &scanned));
+
+    try std.testing.expect(try replay.checkpointWalToDeltaWithPolicy(true, true));
+    var immutable = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
+    defer immutable.deinit();
+    try std.testing.expectError(error.VectorReferenceIdentityMismatch, Store.InventoryMerge.count(a, &immutable, &scanned));
 }
 
 test "source vector payloads retain accounting across reopen before collection observations" {
