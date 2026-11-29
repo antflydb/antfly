@@ -397,7 +397,7 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_HANDWRITTEN_FLASH_MEMORY_BYTES(head_dim) \
     ((8u + 32u) * (uint32_t)(head_dim) * 2u + \
      52u * 32u + 352u)
-#define TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY 38
+#define TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY 42
 #define TERMITE_METAL_GRAPH_PLAN_PROJECTION_SLOT_BASE 0
 #define TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE 6
 #define TERMITE_METAL_GRAPH_PLAN_DIRECT_Q_SLOT 10
@@ -419,6 +419,10 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_GRAPH_PLAN_QUANTIZED_SCALE_SLOT 33
 #define TERMITE_METAL_GRAPH_PLAN_ENCODER_HIDDEN_SLOT_BASE 34
 #define TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE 36
+#define TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT 38
+#define TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT 39
+#define TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT 40
+#define TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT 41
 #define TERMITE_METAL_DENSE_QKV_PACK_CACHE_CAPACITY TERMITE_METAL_LINEAR_SLOT_CAPACITY
 #define TERMITE_METAL_DENSE_QKV_PACK_CACHE_DEFAULT_MAX_MB 256u
 #define TERMITE_METAL_DEBERTA_MPS_ATTENTION_DEFAULT_MAX_MB 64u
@@ -2297,13 +2301,6 @@ typedef struct termite_metal_decode_runtime {
     uint32_t moe_slot_layer_hidden_sizes[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
     uint32_t moe_slot_layer_inter_sizes[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
     uint8_t moe_slot_layer_prepared[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
-    id<MTLBuffer> moe_slot_gate_buffer;
-    id<MTLBuffer> moe_slot_up_buffer;
-    id<MTLBuffer> moe_slot_route_output_buffer;
-    id<MTLBuffer> moe_selected_expert_prefetch_scratch_buffer;
-    size_t moe_slot_intermediate_capacity;
-    size_t moe_slot_route_output_capacity;
-    size_t moe_selected_expert_prefetch_scratch_capacity;
     id<MTLBuffer> attention_span_encoded_key_buffers[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     id<MTLBuffer> attention_span_v_buffers[TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY];
     size_t token_embedding_table_bytes;
@@ -34539,16 +34536,9 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->moe_route_miss_rows_buffer = nil;
     runtime->moe_checkpoint_layer_miss_buffer = nil;
     runtime->moe_checkpoint_layer_count = 0;
-    runtime->moe_slot_gate_buffer = nil;
-    runtime->moe_slot_up_buffer = nil;
-    runtime->moe_slot_route_output_buffer = nil;
-    runtime->moe_selected_expert_prefetch_scratch_buffer = nil;
     runtime->moe_route_capacity = 0;
     runtime->moe_route_slot_capacity = 0;
     runtime->moe_route_miss_rows_capacity = 0;
-    runtime->moe_slot_intermediate_capacity = 0;
-    runtime->moe_slot_route_output_capacity = 0;
-    runtime->moe_selected_expert_prefetch_scratch_capacity = 0;
     for (size_t layer = 0; layer < TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY; ++layer) {
         runtime->moe_expert_slot_map_buffers[layer] = nil;
         runtime->moe_expert_slot_map_counts[layer] = 0;
@@ -34661,7 +34651,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->token_capacity = 0;
     runtime->whisper_stats_partials_capacity = 0;
     runtime->moe_route_capacity = 0;
-    runtime->moe_selected_expert_prefetch_scratch_capacity = 0;
     runtime->mtp_head_workspace = nil;
     for (size_t index = 0; index < 4; ++index) runtime->routed_block_scaled_pipelines[index] = nil;
     runtime->routed_group_build_pipeline = nil;
@@ -34843,6 +34832,18 @@ static bool termite_metal_graph_plan_publish_capacities(
     *allocations = allocated;
     *reuses = reused;
     return true;
+}
+
+static bool termite_metal_reserve_routed_workspace(
+    termite_metal_decode_runtime *runtime, size_t gate_bytes, size_t up_bytes, size_t output_bytes
+) {
+    const size_t slots[] = { TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT, TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT };
+    const size_t bytes[] = { gate_bytes, up_bytes, output_bytes };
+    if (runtime->graph_plan_capacities[slots[0]] >= gate_bytes &&
+        runtime->graph_plan_capacities[slots[1]] >= up_bytes &&
+        runtime->graph_plan_capacities[slots[2]] >= output_bytes) return true;
+    size_t allocations, reuses;
+    return termite_metal_graph_plan_publish_capacities(runtime, slots, bytes, 3, &allocations, &reuses);
 }
 
 int termite_metal_decode_runtime_commit_graph_plan(termite_metal_decode_runtime *runtime) {
@@ -53350,22 +53351,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             runtime->moe_route_miss_rows_buffer = misses;
             runtime->moe_route_miss_rows_capacity = miss_rows_bytes;
         }
-        if (runtime->moe_slot_intermediate_capacity < intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil || runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate == nil || up == nil) return -7;
-            runtime->moe_slot_gate_buffer = gate;
-            runtime->moe_slot_up_buffer = up;
-            runtime->moe_slot_intermediate_capacity = intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes || runtime->moe_slot_route_output_buffer == nil) {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -7;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_routed_workspace(runtime, intermediate_bytes, intermediate_bytes, route_output_bytes)) return -7;
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
         id<MTLBuffer> output = (__bridge id<MTLBuffer>)output_handle;
         id<MTLBuffer> arena = runtime->moe_slot_layer_arena_buffers[layer_index];
@@ -53403,8 +53389,8 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .slot_count = runtime->moe_slot_layer_slot_counts[layer_index], .top_k = (uint32_t)top_k,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_q4_0_gate_up_pipeline));
-        termite_metal_bind_four_buffers(encoder, input, input_offset, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->moe_slot_gate_buffer, 0, &gate_up, sizeof(gate_up));
-        [encoder setBuffer:runtime->moe_slot_up_buffer offset:0 atIndex:5];
+        termite_metal_bind_four_buffers(encoder, input, input_offset, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &gate_up, sizeof(gate_up));
+        [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:0 atIndex:5];
         [encoder setThreadgroupMemoryLength:128u * sizeof(float) atIndex:0];
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((inter_size + 1u) / 2u, route_rows, 1), MTLSizeMake(128, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -53413,7 +53399,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-        termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+        termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
         const size_t activation_total = route_rows * inter_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_multiply_pipeline, activation_total), 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -53426,7 +53412,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .slot_count = runtime->moe_slot_layer_slot_counts[layer_index], .reserved = 0,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_q4_0_down_pipeline));
-        termite_metal_bind_four_buffers(encoder, runtime->moe_slot_gate_buffer, 0, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->moe_slot_route_output_buffer, 0, &down, sizeof(down));
+        termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, arena, 0, runtime->moe_route_slots_buffer, 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, &down, sizeof(down));
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden_size + 15u) / 16u, route_rows, 1), MTLSizeMake(64, 1, 1));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
 
@@ -53435,7 +53421,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_slots_device(
             .dim = (uint32_t)hidden_size, .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         const size_t reduce_total = rows * hidden_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(reduce_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, reduce_total), 1, 1));
         termite_metal_concurrent_planned_dependency_barrier(runtime, encoder, encoder_owned);
@@ -53611,24 +53597,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
 
         size_t gate_intermediate_bytes = intermediate_bytes;
         if (merged_gate_up && !termite_metal_size_mul(intermediate_bytes, 2u, &gate_intermediate_bytes)) return -11;
-        if (runtime->moe_slot_intermediate_capacity < gate_intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil || runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:gate_intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate_buffer == nil || up_buffer == nil) return -11;
-            runtime->moe_slot_gate_buffer = gate_buffer;
-            runtime->moe_slot_up_buffer = up_buffer;
-            runtime->moe_slot_intermediate_capacity = gate_intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes ||
-            runtime->moe_slot_route_output_buffer == nil)
-        {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -11;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_routed_workspace(runtime, gate_intermediate_bytes, intermediate_bytes, route_output_bytes)) return -11;
 
         id<MTLBuffer> gate_views[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
         id<MTLBuffer> up_views[8] = { nil, nil, nil, nil, nil, nil, nil, nil };
@@ -53733,7 +53702,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
         for (size_t route = 0; route < route_rows; ++route) {
             termite_metal_bind_two_buffers_only(encoder, input, input_offset, gate_views[route], gate_offsets[route]);
-            [encoder setBuffer:runtime->moe_slot_gate_buffer
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]
                          offset:route * (merged_gate_up ? inter_size * 2u : inter_size) * sizeof(float)
                         atIndex:2];
             [encoder setBuffer:zero_id_buffer offset:0 atIndex:3];
@@ -53744,7 +53713,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
             termite_metal_linear_id_params up_params = gate_params;
             for (size_t route = 0; route < route_rows; ++route) {
                 [encoder setBuffer:up_views[route] offset:up_offsets[route] atIndex:1];
-                [encoder setBuffer:runtime->moe_slot_up_buffer offset:route * inter_size * sizeof(float) atIndex:2];
+                [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:route * inter_size * sizeof(float) atIndex:2];
                 [encoder setBytes:&up_params length:sizeof(up_params) atIndex:4];
                 antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((inter_size + 7u) / 8u, 1u, 1u), MTLSizeMake(64u, 1u, 1u));
             }
@@ -53758,10 +53727,10 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         };
         if (merged_gate_up) {
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_merged_gate_up_activation_pipeline));
-            termite_metal_bind_two_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, &activation, sizeof(activation));
         } else {
             antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-            termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
         }
         const size_t activation_total = route_rows * inter_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1u, 1u), MTLSizeMake(
@@ -53782,11 +53751,11 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
         for (size_t route = 0; route < route_rows; ++route) {
-            [encoder setBuffer:(merged_gate_up ? runtime->moe_slot_up_buffer : runtime->moe_slot_gate_buffer)
+            [encoder setBuffer:(merged_gate_up ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT])
                          offset:route * inter_size * sizeof(float)
                         atIndex:0];
             [encoder setBuffer:down_views[route] offset:down_offsets[route] atIndex:1];
-            [encoder setBuffer:runtime->moe_slot_route_output_buffer offset:route * hidden_size * sizeof(float) atIndex:2];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT] offset:route * hidden_size * sizeof(float) atIndex:2];
             [encoder setBuffer:zero_id_buffer offset:0 atIndex:3];
             [encoder setBytes:&down_params length:sizeof(down_params) atIndex:4];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake((hidden_size + 7u) / 8u, 1u, 1u), MTLSizeMake(64u, 1u, 1u));
@@ -53800,7 +53769,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_selected_pages_device(
             .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows * hidden_size, 1u, 1u), MTLSizeMake(
                 termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, rows * hidden_size), 1u, 1u));
         [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
@@ -54015,25 +53984,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
     @autoreleasepool {
         size_t gate_intermediate_bytes = intermediate_bytes;
         if (merged_gate_up && !termite_metal_size_mul(intermediate_bytes, 2u, &gate_intermediate_bytes)) return -11;
-        if (runtime->moe_slot_intermediate_capacity < gate_intermediate_bytes ||
-            runtime->moe_slot_gate_buffer == nil ||
-            runtime->moe_slot_up_buffer == nil)
-        {
-            id<MTLBuffer> gate = antfly_observe_metal_buffer([runtime->device newBufferWithLength:gate_intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            id<MTLBuffer> up = antfly_observe_metal_buffer([runtime->device newBufferWithLength:intermediate_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (gate == nil || up == nil) return -11;
-            runtime->moe_slot_gate_buffer = gate;
-            runtime->moe_slot_up_buffer = up;
-            runtime->moe_slot_intermediate_capacity = gate_intermediate_bytes;
-        }
-        if (runtime->moe_slot_route_output_capacity < route_output_bytes ||
-            runtime->moe_slot_route_output_buffer == nil)
-        {
-            id<MTLBuffer> route_output = antfly_observe_metal_buffer([runtime->device newBufferWithLength:route_output_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            if (route_output == nil) return -11;
-            runtime->moe_slot_route_output_buffer = route_output;
-            runtime->moe_slot_route_output_capacity = route_output_bytes;
-        }
+        if (!termite_metal_reserve_routed_workspace(runtime, gate_intermediate_bytes, intermediate_bytes, route_output_bytes)) return -11;
 
         id<MTLBuffer> weight_views[3] = { nil, nil, nil };
         size_t weight_view_offsets[3] = { 0, 0, 0 };
@@ -54089,14 +54040,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 prefetch_scratch_bytes += candidates * sizeof(uint32_t);
                 max_pages_per_route[index] = (uint32_t)max_pages;
             }
-            if (runtime->moe_selected_expert_prefetch_scratch_buffer == nil ||
-                runtime->moe_selected_expert_prefetch_scratch_capacity < prefetch_scratch_bytes)
-            {
-                id<MTLBuffer> scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:prefetch_scratch_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-                if (scratch == nil) return -11;
-                runtime->moe_selected_expert_prefetch_scratch_buffer = scratch;
-                runtime->moe_selected_expert_prefetch_scratch_capacity = prefetch_scratch_bytes;
-            }
+            if (termite_metal_decode_runtime_ensure_exact_graph_slot(runtime, TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT, prefetch_scratch_bytes) != 0) return -11;
         }
 
         id<MTLBuffer> input = (__bridge id<MTLBuffer>)input_handle;
@@ -54172,7 +54116,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 };
                 const size_t candidates = route_rows * (size_t)max_pages_per_route[index];
                 termite_metal_bind_two_buffers_only(encoder, weight_views[index], 0, runtime->moe_route_ids_buffer, 0);
-                [encoder setBuffer:runtime->moe_selected_expert_prefetch_scratch_buffer
+                [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_PREFETCH_SLOT]
                     offset:prefetch_scratch_offsets[index] atIndex:2];
                 [encoder setBytes:&params length:sizeof(params) atIndex:3];
                 antfly_metal_dispatch_threads(encoder, MTLSizeMake(candidates, 1, 1), MTLSizeMake(
@@ -54243,13 +54187,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             antfly_metal_set_compute_pipeline(encoder, (use_a4b_specialized_id
                 ? runtime->q4_0_id_a4b_gate_up_pipeline
                 : runtime->q4_0_id_pipeline));
-            termite_metal_bind_four_buffers(encoder, input, input_offset, gate_weight, weight_view_offsets[0], runtime->moe_slot_gate_buffer, 0, runtime->moe_route_ids_buffer, 0, &gate_up, sizeof(gate_up));
+            termite_metal_bind_four_buffers(encoder, input, input_offset, gate_weight, weight_view_offsets[0], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->moe_route_ids_buffer, 0, &gate_up, sizeof(gate_up));
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size * 2u + 7u) / 8u,
                     route_rows,
                     1), MTLSizeMake(64, 1, 1));
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_gate_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]);
 
             if (runtime->active_stage_sample.roofline_enabled != 0) {
                 const uint32_t shape[3] = {
@@ -54284,13 +54228,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->moe_merged_gate_up_activation_pipeline));
-            termite_metal_bind_two_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_two_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, &activation, sizeof(activation));
             const size_t activation_total = route_rows * inter_size;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_merged_gate_up_activation_pipeline, activation_total), 1, 1));
             runtime->mapped_moe_fused_gate_up_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_fused_gate_up_dispatches, 2);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_up_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT]);
         } else {
             termite_metal_broadcast_f32_params broadcast = {0};
             broadcast.rank = 2u;
@@ -54300,12 +54244,12 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             broadcast.input_strides_for_out[0] = 0u;
             broadcast.input_strides_for_out[1] = 1u;
             antfly_metal_set_compute_pipeline(encoder, (runtime->broadcast_f32_pipeline));
-            termite_metal_bind_two_buffers(encoder, input, input_offset, runtime->moe_slot_route_output_buffer, 0, &broadcast, sizeof(broadcast));
+            termite_metal_bind_two_buffers(encoder, input, input_offset, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, &broadcast, sizeof(broadcast));
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(route_rows * hidden_size, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->broadcast_f32_pipeline, route_rows * hidden_size), 1, 1));
             runtime->mapped_moe_broadcast_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_broadcast_dispatches, 1);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_route_output_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT]);
 
             termite_metal_linear_id_params gate = {
                 .rows = (uint32_t)route_rows, .in_dim = (uint32_t)hidden_size,
@@ -54314,7 +54258,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .expert_count = (uint32_t)num_experts, .reserved = 0,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->q4_0_id_pipeline));
-            termite_metal_bind_four_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, gate_weight, weight_view_offsets[0], runtime->moe_slot_gate_buffer, 0, runtime->moe_route_ids_buffer, 0, &gate, sizeof(gate));
+            termite_metal_bind_four_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, gate_weight, weight_view_offsets[0], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->moe_route_ids_buffer, 0, &gate, sizeof(gate));
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size + 7u) / 8u,
                     route_rows,
@@ -54327,15 +54271,15 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .expert_count = (uint32_t)num_experts, .reserved = 0,
             };
             [encoder setBuffer:up_weight offset:weight_view_offsets[1] atIndex:1];
-            [encoder setBuffer:runtime->moe_slot_up_buffer offset:0 atIndex:2];
+            [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] offset:0 atIndex:2];
             [encoder setBytes:&up length:sizeof(up) atIndex:4];
             antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                     (inter_size + 7u) / 8u,
                     route_rows,
                     1), MTLSizeMake(64, 1, 1));
             id<MTLResource> gate_up_resources[2] = {
-                runtime->moe_slot_gate_buffer,
-                runtime->moe_slot_up_buffer,
+                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT],
+                runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT],
             };
             termite_metal_concurrent_planned_dependency_barrier_resources(
                 runtime, encoder, encoder_owned, gate_up_resources, 2u);
@@ -54373,13 +54317,13 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
                 .activation_kind = activation_kind, .rows = (uint32_t)route_rows, .dim = (uint32_t)inter_size,
             };
             antfly_metal_set_compute_pipeline(encoder, (runtime->activation_multiply_pipeline));
-            termite_metal_bind_three_buffers(encoder, runtime->moe_slot_gate_buffer, 0, runtime->moe_slot_up_buffer, 0, runtime->moe_slot_gate_buffer, 0, &activation, sizeof(activation));
+            termite_metal_bind_three_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT], 0, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT], 0, &activation, sizeof(activation));
             const size_t activation_total = route_rows * inter_size;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(activation_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->activation_multiply_pipeline, activation_total), 1, 1));
             runtime->mapped_moe_split_gate_up_dispatches = termite_metal_u64_saturating_add(
                 runtime->mapped_moe_split_gate_up_dispatches, 3);
             termite_metal_concurrent_planned_dependency_barrier_resource(
-                runtime, encoder, encoder_owned, runtime->moe_slot_gate_buffer);
+                runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]);
         }
 
         if (runtime->active_stage_sample.roofline_enabled != 0) {
@@ -54427,7 +54371,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         antfly_metal_set_compute_pipeline(encoder, (use_a4b_specialized_id
             ? runtime->q4_0_id_a4b_down_pipeline
             : runtime->q4_0_id_pipeline));
-        termite_metal_bind_four_buffers(encoder, (merged_gate_up ? runtime->moe_slot_up_buffer : runtime->moe_slot_gate_buffer), 0, down_weight, weight_view_offsets[2], runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, &down, sizeof(down));
+        termite_metal_bind_four_buffers(encoder, (merged_gate_up ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_UP_SLOT] : runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT]), 0, down_weight, weight_view_offsets[2], runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->moe_route_ids_buffer, 0, &down, sizeof(down));
         antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(
                 (hidden_size + 7u) / 8u,
                 route_rows,
@@ -54435,7 +54379,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
         runtime->mapped_moe_down_dispatches = termite_metal_u64_saturating_add(
             runtime->mapped_moe_down_dispatches, 1);
         termite_metal_concurrent_planned_dependency_barrier_resource(
-            runtime, encoder, encoder_owned, runtime->moe_slot_route_output_buffer);
+            runtime, encoder, encoder_owned, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT]);
 
         if (runtime->active_stage_sample.roofline_enabled != 0) {
             const uint32_t shape[3] = {
@@ -54476,7 +54420,7 @@ int termite_metal_decode_runtime_moe_forward_q4_0_mapped_device(
             .dim = (uint32_t)hidden_size, .has_expert_scale = expert_scale_handle == NULL ? 0u : 1u,
         };
         antfly_metal_set_compute_pipeline(encoder, (runtime->moe_slot_reduce_pipeline));
-        termite_metal_bind_five_buffers(encoder, runtime->moe_slot_route_output_buffer, 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
+        termite_metal_bind_five_buffers(encoder, runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_MOE_ROUTE_OUTPUT_SLOT], 0, runtime->moe_route_ids_buffer, 0, runtime->moe_route_weights_buffer, 0, scale, expert_scale_handle == NULL ? 0 : expert_scale_offset, output, output_offset, &reduce, sizeof(reduce));
         const size_t reduce_total = rows * hidden_size;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(reduce_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->moe_slot_reduce_pipeline, reduce_total), 1, 1));
         runtime->mapped_moe_reduce_dispatches = termite_metal_u64_saturating_add(
@@ -71910,16 +71854,13 @@ int termite_metal_decode_runtime_memory_snapshot(
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_slots_buffer, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_route_miss_rows_buffer, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_checkpoint_layer_miss_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_gate_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_up_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_route_output_buffer, &snapshot->scratch_bytes);
-    termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_selected_expert_prefetch_scratch_buffer, &snapshot->scratch_bytes);
     for (size_t layer = 0; layer < TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY; ++layer) {
         termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_expert_slot_map_buffers[layer], &snapshot->scratch_bytes);
         termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->moe_slot_layer_arena_buffers[layer], &snapshot->quant_linear_bytes);
     }
     for (size_t slot = 0; slot < TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY; ++slot) {
-        uint64_t *category = slot >= TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE
+        uint64_t *category = slot >= TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE &&
+            slot < TERMITE_METAL_GRAPH_PLAN_MOE_GATE_SLOT
             ? &snapshot->hidden_state_bytes : &snapshot->scratch_bytes;
         termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->graph_plan_buffers[slot], category);
         if (runtime->graph_plan_buffers[slot] != nil) {
@@ -72323,7 +72264,7 @@ int antfly_metal_workspace_snapshot_owned(termite_metal_decode_runtime *runtime,
     return antfly_metal_workspace_snapshot_impl(runtime, entries, capacity, out_count, generation, accepted_operations, true);
 }
 
-_Static_assert(TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY == 38, "workspace role ABI changed");
+_Static_assert(TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY == 42, "workspace role ABI changed");
 
 // Dependent on full68's existing canonical workspace tag/Root association.
 // Actual provider/numerical owner required; no numerical work or SDK allocation.
