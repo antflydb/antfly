@@ -1412,7 +1412,24 @@ fn checkedHostedReadUsage(prompt: i64, completion: i64) !api.GenerateUsage {
     };
 }
 
-pub const NamedImageReader = struct { name: []const u8, config: readers_api.Config };
+pub const NamedImageReader = struct {
+    name: []const u8,
+    config: readers_api.Config,
+
+    /// Entries borrow strings from the configuration, which must outlive them.
+    pub fn collect(allocator: std.mem.Allocator, configs: std.StringArrayHashMapUnmanaged(readers_api.Config)) ![]NamedImageReader {
+        var readers: std.ArrayList(NamedImageReader) = .empty;
+        errdefer readers.deinit(allocator);
+        for (configs.keys(), configs.values()) |name, config| {
+            if (config.provider != .openai) continue;
+            try config.validateForRegistry();
+            const endpoint = config.base_url orelse config.resolvedUrl() orelse continue;
+            if (!isHostedInferenceEndpoint(endpoint)) return error.InvalidReaderConfig;
+            try readers.append(allocator, .{ .name = name, .config = config });
+        }
+        return readers.toOwnedSlice(allocator);
+    }
+};
 
 pub const NamedGeneratedExtractor = struct {
     name: []const u8,

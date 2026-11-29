@@ -742,21 +742,14 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
 
     const audio_readers = if (loaded_config) |*config| try config.transcribers.hostedReaders(alloc) else &.{};
     defer alloc.free(audio_readers);
-    var image_readers: std.ArrayList(inference.server.NamedImageReader) = .empty;
-    defer image_readers.deinit(alloc);
-    if (loaded_config) |*config| {
-        var entries = config.readers.configs.iterator();
-        while (entries.next()) |entry| {
-            const reader = entry.value_ptr.*;
-            if (reader.provider != .openai) continue;
-            const endpoint = reader.base_url orelse reader.resolvedUrl() orelse continue;
-            if (!inference.server.isHostedInferenceEndpoint(endpoint)) return error.InvalidReaderConfig;
-            try image_readers.append(alloc, .{ .name = entry.key_ptr.*, .config = reader });
-        }
-    }
+    const image_readers = if (loaded_config) |*config|
+        try inference.server.NamedImageReader.collect(alloc, config.readers.configs)
+    else
+        &.{};
+    defer alloc.free(image_readers);
     var node = try InferenceNode.init(alloc, .{
         .audio_readers = audio_readers,
-        .image_readers = image_readers.items,
+        .image_readers = image_readers,
         .generated_extractors = generated_extractors.items,
         .models_dir = models_dir,
         .ml_dir = ml_dir,

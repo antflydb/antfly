@@ -100,6 +100,32 @@ revision, page and audio completions, and phase timings from the same worker.
 Compare post-drain samples against the same warmed state and distinguish
 reusable model and workspace residency from memory retained by a request.
 
+### Mixed OCR and transcription admission
+
+Request limits bound the input and output of each request. The memory ledger
+bounds the sum of resident models and active work. These limits serve different
+purposes: a page can fit the configured output ceiling while current model or
+scratch residency prevents it from running.
+
+The shared scheduling design needs an admission decision before a task holds
+inference resources while waiting. First validate the model and compute the
+complete minimum plan. At the device boundary, queue feasible plans with a
+bounded lifetime and wake them on refunds. Allow a smaller eligible plan to
+use available capacity, and stop new page refills when an older waiter would
+fit after the current wave drains. This gives long-running OCR batches and a
+waiting transcription request a path to completion. Revalidate the plan after
+any model load or eviction, and commit the resources for the admitted phase
+together. If an attempt fails, release temporary credits before retrying.
+A network retry stays outside this queue.
+
+To reduce sustained reservations further, measure the projected image, prefill,
+and decode lifetimes separately. A phase can refund scratch only once the
+device has stopped using it or its ownership has transferred to a cache with
+its own budget. Keep a bounded continuation entitlement for decode when a
+page releases vision scratch. This avoids filling a device with partially
+started pages that cannot acquire enough KV to finish. Cross-task scheduling
+and phase-specific reservation are future implementation work.
+
 ## Reproduction and limits
 
 Run the native PDF orchestration smoke (real PDF parser/rendering, deterministic
