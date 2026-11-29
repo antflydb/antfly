@@ -999,7 +999,8 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
     var pixels: [image_width * image_height * 3]u8 = undefined;
     for (&pixels, 0..) |*value, i| value.* = @truncate(i * 17);
     const vision_start = time.monotonicNs();
-    var image = try resident.vision.encodeRgb(a, decoder.runtime, &pixels, image_width, image_height);
+    const vision = if (resident.vision) |*encoder| encoder else return error.Inkling2FixtureRequired;
+    var image = try vision.encodeRgb(a, decoder.runtime, &pixels, image_width, image_height);
     defer image.tensor.deinit();
     const vision_ns = time.monotonicNs() - vision_start;
     try std.testing.expectEqual(@as(u32, 4), image.rows);

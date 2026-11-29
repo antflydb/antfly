@@ -122,63 +122,28 @@ const SafetensorsVision = struct {
 const GgufVision = struct {
     reader: *const gguf.Reader,
 
-    fn payload(self: @This(), a: std.mem.Allocator, name: []const u8, shape: []const i64) ![]const u8 {
-        var dimensions: [2]u64 = undefined;
-        for (shape, 0..) |dim, i| dimensions[shape.len - 1 - i] = @intCast(dim);
-        return self.reader.bf16(a, name, dimensions[0..shape.len]);
-    }
-
     fn model(self: @This(), a: std.mem.Allocator, key: Weight) ![]const u8 {
-        const name = switch (key) {
-            .patch => {
-                const raw = try self.reader.bf16(a, "v.patch_embd.weight", &.{ 20, 20, 3, width });
-                const hwc = try a.alloc(u8, raw.len);
-                // GGUF stores each filter as CHW. The patch matmul takes HWC.
-                for (0..width) |filter| {
-                    for (0..400) |pixel| {
-                        for (0..3) |channel| {
-                            const from = 2 * (filter * features + channel * 400 + pixel);
-                            const to = 2 * (filter * features + pixel * 3 + channel);
-                            @memcpy(hwc[to..][0..2], raw[from..][0..2]);
-                        }
-                    }
+        const spec = gguf.visionModelTensor(key);
+        const raw = try self.reader.bf16(a, spec.name, spec.shape());
+        if (key != .patch) return raw;
+        const hwc = try a.alloc(u8, raw.len);
+        // GGUF stores each filter as CHW. The patch matmul takes HWC.
+        for (0..width) |filter| {
+            for (0..400) |pixel| {
+                for (0..3) |channel| {
+                    const from = 2 * (filter * features + channel * 400 + pixel);
+                    const to = 2 * (filter * features + pixel * 3 + channel);
+                    @memcpy(hwc[to..][0..2], raw[from..][0..2]);
                 }
-                return hwc;
-            },
-            .pos => "v.position_embd.weight",
-            .cls => "v.class_embd",
-            .cls_pos => "v.class_position_embd.weight",
-            .pre => "v.pre_ln.weight",
-            .pre_bias => "v.pre_ln.bias",
-            .in => "mm.1.weight",
-            .out => "mm.2.weight",
-        };
-        return self.payload(a, name, schema.model_tensors.get(key).shape);
+            }
+        }
+        return hwc;
     }
 
     fn layer(self: @This(), a: std.mem.Allocator, index: usize, key: schema.Layer) ![]const u8 {
-        const suffix = switch (key) {
-            .ln1 => "ln1.weight",
-            .bias1 => "ln1.bias",
-            .ln2 => "ln2.weight",
-            .bias2 => "ln2.bias",
-            .scale1 => "ls1.weight",
-            .scale2 => "ls2.weight",
-            .q => "attn_q.weight",
-            .q_bias => "attn_q.bias",
-            .k => "attn_k.weight",
-            .k_bias => "attn_k.bias",
-            .v => "attn_v.weight",
-            .v_bias => "attn_v.bias",
-            .out => "attn_out.weight",
-            .out_bias => "attn_out.bias",
-            .up => "ffn_up.weight",
-            .up_bias => "ffn_up.bias",
-            .down => "ffn_down.weight",
-            .down_bias => "ffn_down.bias",
-        };
-        var name: [80]u8 = undefined;
-        return self.payload(a, try std.fmt.bufPrint(&name, "v.blk.{d}.{s}", .{ index, suffix }), schema.layer_tensors.get(key).shape);
+        var name_buf: [80]u8 = undefined;
+        const spec = try gguf.visionLayerTensor(&name_buf, index, key);
+        return self.reader.bf16(a, spec.name, spec.shape());
     }
 };
 

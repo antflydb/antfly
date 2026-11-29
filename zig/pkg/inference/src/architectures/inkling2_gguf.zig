@@ -19,6 +19,7 @@ const checkpoint = @import("inkling2_checkpoint.zig");
 const c_file = @import("../util/c_file.zig");
 const attention = @import("inkling2_attention_weights.zig");
 const gguf = @import("../gguf/root.zig");
+const vision = @import("inkling2_vision.zig");
 
 const block_width = 64;
 const block_bytes = 36;
@@ -46,6 +47,134 @@ pub const Projection = struct {
             .outer_denominator = if (self.outer_scale != null) std.mem.asBytes(&unit_denominator) else null,
         };
     }
+};
+
+const TensorView = struct {
+    raw: []const u8,
+    conversion: enum { none, f32_to_bf16, q8_to_bf16 } = .none,
+
+    fn materialize(self: TensorView, a: std.mem.Allocator) ![]const u8 {
+        const raw = self.raw;
+        const count = switch (self.conversion) {
+            .none => return raw,
+            .f32_to_bf16 => raw.len / 4,
+            .q8_to_bf16 => (raw.len / 34) * 32,
+        };
+        const output = try a.alloc(u16, count);
+        switch (self.conversion) {
+            .none => unreachable,
+            .f32_to_bf16 => for (output, 0..) |*word, i| {
+                word.* = toBf16(@bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little)));
+            },
+            .q8_to_bf16 => for (0..count / 32) |block| {
+                const data = raw[block * 34 ..][0..34];
+                const scale: f16 = @bitCast(std.mem.readInt(u16, data[0..2], .little));
+                for (output[block * 32 ..][0..32], data[2..]) |*word, byte| {
+                    const value: i8 = @bitCast(byte);
+                    word.* = toBf16(@as(f32, scale) * @as(f32, @floatFromInt(value)));
+                }
+            },
+        }
+        return std.mem.sliceAsBytes(output);
+    }
+};
+
+fn findTensor(file: *const gguf.format.File, name: []const u8) !gguf.format.TensorInfo {
+    for (file.tensors) |entry| {
+        if (std.mem.eql(u8, entry.name, name)) return entry;
+    }
+    return error.MissingInkling2Weight;
+}
+
+fn bf16Conversion(entry: gguf.format.TensorInfo, dimensions: []const u64) !@FieldType(TensorView, "conversion") {
+    if (!std.mem.eql(u64, entry.dimensions, dimensions)) return error.UnsupportedInkling2Checkpoint;
+    return switch (entry.tensor_type) {
+        .known => |dtype| switch (dtype) {
+            .BF16 => .none,
+            .F32 => .f32_to_bf16,
+            .Q8_0 => if (dimensions.len != 0 and dimensions[0] % 32 == 0) .q8_to_bf16 else error.UnsupportedInkling2Checkpoint,
+            else => error.UnsupportedInkling2Checkpoint,
+        },
+        else => error.UnsupportedInkling2Checkpoint,
+    };
+}
+
+const VisionTensor = struct {
+    name: []const u8,
+    dimensions: [4]u64 = @splat(0),
+    rank: usize,
+
+    fn init(name: []const u8, shape_in: []const i64) VisionTensor {
+        var spec: VisionTensor = .{ .name = name, .rank = shape_in.len };
+        for (shape_in, 0..) |dim, i| spec.dimensions[shape_in.len - 1 - i] = @intCast(dim);
+        return spec;
+    }
+
+    pub fn shape(self: *const VisionTensor) []const u64 {
+        return self.dimensions[0..self.rank];
+    }
+
+    fn validate(self: *const VisionTensor, file: *const gguf.format.File) !void {
+        _ = try bf16Conversion(try findTensor(file, self.name), self.shape());
+    }
+};
+
+pub fn visionModelTensor(key: vision.Weight) VisionTensor {
+    const name = switch (key) {
+        .patch => "v.patch_embd.weight",
+        .pos => "v.position_embd.weight",
+        .cls => "v.class_embd",
+        .cls_pos => "v.class_position_embd.weight",
+        .pre => "v.pre_ln.weight",
+        .pre_bias => "v.pre_ln.bias",
+        .in => "mm.1.weight",
+        .out => "mm.2.weight",
+    };
+    if (key == .patch) return .{ .name = name, .dimensions = .{ 20, 20, 3, vision.width }, .rank = 4 };
+    return VisionTensor.init(name, vision.model_tensors.get(key).shape);
+}
+
+pub fn visionLayerTensor(name_buf: []u8, index: usize, key: vision.Layer) !VisionTensor {
+    const suffix = switch (key) {
+        .ln1 => "ln1.weight",
+        .bias1 => "ln1.bias",
+        .ln2 => "ln2.weight",
+        .bias2 => "ln2.bias",
+        .scale1 => "ls1.weight",
+        .scale2 => "ls2.weight",
+        .q => "attn_q.weight",
+        .q_bias => "attn_q.bias",
+        .k => "attn_k.weight",
+        .k_bias => "attn_k.bias",
+        .v => "attn_v.weight",
+        .v_bias => "attn_v.bias",
+        .out => "attn_out.weight",
+        .out_bias => "attn_out.bias",
+        .up => "ffn_up.weight",
+        .up_bias => "ffn_up.bias",
+        .down => "ffn_down.weight",
+        .down_bias => "ffn_down.bias",
+    };
+    const name = try std.fmt.bufPrint(name_buf, "v.blk.{d}.{s}", .{ index, suffix });
+    return VisionTensor.init(name, vision.layer_tensors.get(key).shape);
+}
+
+pub fn validateVisionTensors(file: *const gguf.format.File) !void {
+    for (std.enums.values(vision.Weight)) |key| try visionModelTensor(key).validate(file);
+    for (0..vision.layers) |index| {
+        for (std.enums.values(vision.Layer)) |key| {
+            var name_buf: [80]u8 = undefined;
+            try (try visionLayerTensor(&name_buf, index, key)).validate(file);
+        }
+    }
+}
+
+const EncodedProjection = struct {
+    raw: []const u8,
+    outer_scale: ?[]const u8,
+    input: usize,
+    output: usize,
+    experts: usize,
 };
 
 pub const Reader = struct {
@@ -76,60 +205,34 @@ pub const Reader = struct {
     }
 
     pub fn tensor(self: *const Reader, name: []const u8, dtype: gguf.tensor_types.KnownTensorType, dimensions: []const u64) ![]const u8 {
-        const expected: gguf.tensor_types.TensorType = .{ .known = dtype };
-        for (self.file.tensors) |entry| {
-            if (!std.mem.eql(u8, entry.name, name)) continue;
-            if (!entry.tensor_type.eql(expected) or !std.mem.eql(u64, entry.dimensions, dimensions))
-                return error.UnsupportedInkling2Checkpoint;
-            const size = gguf.tensor_types.byteLen(expected, dimensions) orelse return error.UnsupportedInkling2Checkpoint;
-            const offset = std.math.cast(usize, entry.data_offset) orelse return error.UnsupportedInkling2Checkpoint;
-            const length = std.math.cast(usize, size) orelse return error.UnsupportedInkling2Checkpoint;
-            if (offset > self.mapped.data.len or length > self.mapped.data.len - offset) return error.TruncatedTensorData;
-            return self.mapped.data[offset..][0..length];
-        }
-        return error.MissingInkling2Weight;
+        const entry = try findTensor(&self.file, name);
+        if (!entry.tensor_type.eql(.{ .known = dtype }) or !std.mem.eql(u64, entry.dimensions, dimensions))
+            return error.UnsupportedInkling2Checkpoint;
+        return self.tensorData(entry);
+    }
+
+    fn tensorData(self: *const Reader, entry: gguf.format.TensorInfo) ![]const u8 {
+        const size = gguf.tensor_types.byteLen(entry.tensor_type, entry.dimensions) orelse return error.UnsupportedInkling2Checkpoint;
+        const offset = std.math.cast(usize, entry.data_offset) orelse return error.UnsupportedInkling2Checkpoint;
+        const length = std.math.cast(usize, size) orelse return error.UnsupportedInkling2Checkpoint;
+        if (offset > self.mapped.data.len or length > self.mapped.data.len - offset) return error.TruncatedTensorData;
+        return self.mapped.data[offset..][0..length];
+    }
+
+    fn bf16View(self: *const Reader, name: []const u8, dimensions: []const u64) !TensorView {
+        const entry = try findTensor(&self.file, name);
+        return .{ .conversion = try bf16Conversion(entry, dimensions), .raw = try self.tensorData(entry) };
     }
 
     /// Return BF16 bytes in GGUF storage order, borrowing an already-BF16 tensor.
     pub fn bf16(self: *const Reader, a: std.mem.Allocator, name: []const u8, dimensions: []const u64) ![]const u8 {
-        for (self.file.tensors) |entry| {
-            if (!std.mem.eql(u8, entry.name, name)) continue;
-            const dtype = switch (entry.tensor_type) {
-                .known => |kind| kind,
-                else => return error.UnsupportedInkling2Checkpoint,
-            };
-            const raw = try self.tensor(name, dtype, dimensions);
-            if (dtype == .BF16) return raw;
-            if (dtype == .Q8_0 and (dimensions.len == 0 or dimensions[0] % 32 != 0))
-                return error.UnsupportedInkling2Checkpoint;
-            var count: usize = 1;
-            for (dimensions) |dim| count = try std.math.mul(usize, count, @intCast(dim));
-            const output = try a.alloc(u16, count);
-            errdefer a.free(output);
-            switch (dtype) {
-                .F32 => for (output, 0..) |*word, i| {
-                    word.* = toBf16(@bitCast(std.mem.readInt(u32, raw[i * 4 ..][0..4], .little)));
-                },
-                .Q8_0 => for (0..count / 32) |block| {
-                    const data = raw[block * 34 ..][0..34];
-                    const scale: f16 = @bitCast(std.mem.readInt(u16, data[0..2], .little));
-                    for (output[block * 32 ..][0..32], data[2..]) |*word, byte| {
-                        const value: i8 = @bitCast(byte);
-                        word.* = toBf16(@as(f32, scale) * @as(f32, @floatFromInt(value)));
-                    }
-                },
-                else => return error.UnsupportedInkling2Checkpoint,
-            }
-            return std.mem.sliceAsBytes(output);
-        }
-        return error.MissingInkling2Weight;
+        return (try self.bf16View(name, dimensions)).materialize(a);
     }
 
-    pub fn projection(self: *const Reader, layer: usize, kind: checkpoint.Projection, text: checkpoint.TextConfig) !Projection {
+    fn encodedProjection(self: *const Reader, layer: usize, kind: checkpoint.Projection, text: checkpoint.TextConfig) !EncodedProjection {
         if (layer >= checkpoint.layer_count) return error.InvalidInkling2Layer;
         const nvfp4 = layer < checkpoint.nvfp4_layers;
         const width: usize = if (nvfp4) block_width else 32;
-        const encoded_bytes: usize = if (nvfp4) block_bytes else 34;
         const is_gate_up = kind == .w13;
         const input: usize = if (is_gate_up) text.hidden_size else text.intermediate_size;
         const output: usize = if (is_gate_up) @as(usize, text.intermediate_size) * 2 else text.hidden_size;
@@ -146,14 +249,24 @@ pub const Reader = struct {
                 if (scale < 0 or !std.math.isFinite(scale)) return error.UnsupportedInkling2Checkpoint;
             }
         }
+        return .{ .raw = raw, .outer_scale = outer_scale, .input = input, .output = output, .experts = experts };
+    }
+
+    pub fn projection(self: *const Reader, layer: usize, kind: checkpoint.Projection, text: checkpoint.TextConfig) !Projection {
+        const encoded = try self.encodedProjection(layer, kind, text);
+        const nvfp4 = encoded.outer_scale != null;
+        const width: usize = if (nvfp4) block_width else 32;
+        const encoded_bytes: usize = if (nvfp4) block_bytes else 34;
+        const is_gate_up = kind == .w13;
+        const output = encoded.output;
         const format: checkpoint.ExpertFormat = if (nvfp4) .nvfp4 else .q8_0;
-        const row = try format.row(input);
-        const all_rows = try std.math.mul(usize, output, experts);
+        const row = try format.row(encoded.input);
+        const all_rows = try std.math.mul(usize, output, encoded.experts);
         const values = try self.allocator.alloc(u8, try std.math.mul(usize, all_rows, row.values_bytes));
         errdefer self.allocator.free(values);
         const scales = try self.allocator.alloc(u8, try std.math.mul(usize, all_rows, row.scales_bytes));
         errdefer self.allocator.free(scales);
-        const blocks = input / width;
+        const blocks = encoded.input / width;
         for (0..all_rows) |source_row| {
             const column = source_row % output;
             // GGUF has contiguous gate and up planes. The Inkling activation
@@ -164,7 +277,7 @@ pub const Reader = struct {
                 column;
             const destination_row = source_row - column + row_in_expert;
             for (0..blocks) |block| {
-                const data = raw[(source_row * blocks + block) * encoded_bytes ..][0..encoded_bytes];
+                const data = encoded.raw[(source_row * blocks + block) * encoded_bytes ..][0..encoded_bytes];
                 const scale_bytes = row.scales_bytes / blocks;
                 const dest_values = values[destination_row * row.values_bytes + block * 32 ..][0..32];
                 const dest_scales = scales[destination_row * row.scales_bytes + block * scale_bytes ..][0..scale_bytes];
@@ -176,7 +289,7 @@ pub const Reader = struct {
                 }
             }
         }
-        return .{ .allocator = self.allocator, .values = values, .scales = scales, .outer_scale = outer_scale };
+        return .{ .allocator = self.allocator, .values = values, .scales = scales, .outer_scale = encoded.outer_scale };
     }
 };
 
@@ -210,7 +323,7 @@ pub fn loadStorage(a: std.mem.Allocator, path: []const u8) !LoadStorage {
         }
         const is_q8 = entry.tensor_type.eql(.{ .known = .Q8_0 });
         const is_f32 = entry.tensor_type.eql(.{ .known = .F32 });
-        if (!(is_q8 and entry.dimensions.len == 2) and !is_f32) continue;
+        if (!(is_q8 and entry.dimensions.len != 3) and !is_f32) continue;
         var count: usize = 1;
         for (entry.dimensions) |dim|
             count = try std.math.mul(usize, count, std.math.cast(usize, dim) orelse return error.InvalidShape);
@@ -238,8 +351,17 @@ pub const Model = struct {
     eos: u32,
 
     pub fn open(a: std.mem.Allocator, path: []const u8) !Model {
+        return openImpl(a, path, false);
+    }
+
+    pub fn openForInspection(a: std.mem.Allocator, path: []const u8) !Model {
+        return openImpl(a, path, true);
+    }
+
+    fn openImpl(a: std.mem.Allocator, path: []const u8, preserve_file_cache: bool) !Model {
         var reader = try Reader.open(a, path);
         errdefer reader.deinit();
+        if (preserve_file_cache) reader.mapped.preserveFileCacheOnDeinit();
         const meta = gguf.metadata.View.init(&reader.file);
         const pattern = meta.find("inkling2_loop.attention.sliding_window_pattern") orelse return error.UnsupportedInkling2Checkpoint;
         if (pattern.value != .array or pattern.value.array.values.len != checkpoint.layer_count)
@@ -303,7 +425,12 @@ pub const Model = struct {
         };
         _ = try checkpoint.compileVisits(text);
         if (eos >= text.unpadded_vocab_size) return error.UnsupportedInkling2Checkpoint;
-        return .{ .reader = reader, .text = text, .eos = @intCast(eos) };
+        try checkDeclaredDimension(meta, "attention.value_length", text.head_dim);
+        try checkDeclaredDimension(meta, "attention.value_length_swa", text.swa_head_dim);
+        try checkDeclaredDimension(meta, "rope.dimension_count", 0);
+        const model: Model = .{ .reader = reader, .text = text, .eos = @intCast(eos) };
+        try model.validateWeights();
+        return model;
     }
 
     pub fn deinit(self: *Model) void {
@@ -324,6 +451,11 @@ pub const Model = struct {
         return unsigned(T, entry.value);
     }
 
+    fn checkDeclaredDimension(meta: gguf.metadata.View, comptime key: []const u8, expected: u16) !void {
+        if (meta.find("inkling2_loop." ++ key) != null and try integer(u16, meta, key) != expected)
+            return error.UnsupportedInkling2Checkpoint;
+    }
+
     fn unsigned(comptime T: type, value: gguf.format.MetadataValue) !T {
         return switch (value) {
             .u32 => |n| std.math.cast(T, n) orelse error.UnsupportedInkling2Checkpoint,
@@ -336,30 +468,33 @@ pub const Model = struct {
         return meta.getF32("inkling2_loop." ++ key) orelse error.UnsupportedInkling2Checkpoint;
     }
 
-    pub fn layerBf16(self: *const Model, a: std.mem.Allocator, layer: usize, suffix: []const u8, dims: []const u64) ![]const u8 {
-        var name: [96]u8 = undefined;
-        return self.reader.bf16(a, try std.fmt.bufPrint(&name, "blk.{d}.{s}", .{ layer, suffix }), dims);
+    fn layerView(self: *const Model, layer: usize, suffix: []const u8, dims: []const u64, comptime encoding: enum { bf16, f32 }) !TensorView {
+        var name_buf: [96]u8 = undefined;
+        const name = try std.fmt.bufPrint(&name_buf, "blk.{d}.{s}", .{ layer, suffix });
+        return switch (encoding) {
+            .bf16 => self.reader.bf16View(name, dims),
+            .f32 => .{ .raw = try self.reader.tensor(name, .F32, dims) },
+        };
     }
 
-    fn layerF32(self: *const Model, layer: usize, suffix: []const u8, dims: []const u64) ![]const u8 {
-        var name: [96]u8 = undefined;
-        return self.reader.tensor(try std.fmt.bufPrint(&name, "blk.{d}.{s}", .{ layer, suffix }), .F32, dims);
-    }
-
-    pub fn endpoint(self: *const Model, a: std.mem.Allocator, index: usize) ![]const u8 {
+    fn endpointView(self: *const Model, index: usize) !TensorView {
         const text = self.text;
         const w = text.hidden_size;
         return switch (index) {
-            0 => self.reader.bf16(a, "token_embd.weight", &.{ w, text.vocab_size }),
-            1 => self.reader.bf16(a, "token_embd_norm.weight", &.{w}),
-            2 => self.reader.tensor("output_res_query.weight", .F32, &.{w}),
-            3 => self.reader.bf16(a, "output_norm.weight", &.{w}),
-            4 => self.reader.bf16(a, "output.weight", &.{ w, text.vocab_size }),
+            0 => self.reader.bf16View("token_embd.weight", &.{ w, text.vocab_size }),
+            1 => self.reader.bf16View("token_embd_norm.weight", &.{w}),
+            2 => .{ .raw = try self.reader.tensor("output_res_query.weight", .F32, &.{w}) },
+            3 => self.reader.bf16View("output_norm.weight", &.{w}),
+            4 => self.reader.bf16View("output.weight", &.{ w, text.vocab_size }),
             else => unreachable,
         };
     }
 
-    pub fn attentionWeight(self: *const Model, a: std.mem.Allocator, layer: usize, key: attention.Weight, local: bool) ![]const u8 {
+    pub fn endpoint(self: *const Model, a: std.mem.Allocator, index: usize) ![]const u8 {
+        return (try self.endpointView(index)).materialize(a);
+    }
+
+    fn attentionView(self: *const Model, layer: usize, key: attention.Weight) !TensorView {
         const text = self.text;
         const suffix: []const u8 = switch (key) {
             .q => "attn_q.weight",
@@ -387,7 +522,13 @@ pub const Model = struct {
             .relative_basis => .{ text.d_rel, text.rel_extent },
             else => .{ text.hidden_size, attention.projectionWidth(text, key) },
         };
-        const bytes = try self.layerBf16(a, layer, suffix, &dims);
+        return self.layerView(layer, suffix, &dims, .bf16);
+    }
+
+    pub fn attentionWeight(self: *const Model, a: std.mem.Allocator, layer: usize, key: attention.Weight, local: bool) ![]const u8 {
+        const bytes = try (try self.attentionView(layer, key)).materialize(a);
+        const taps = self.text.sconv_kernel_size;
+        const kv_width = @as(usize, self.text.num_key_value_heads) * self.text.head_dim;
         if ((key == .k_taps or key == .v_taps) and !local) {
             const restored = try a.alloc(u8, bytes.len);
             for (0..taps) |tap| {
@@ -402,31 +543,41 @@ pub const Model = struct {
         return bytes;
     }
 
-    pub fn residualWeight(self: *const Model, a: std.mem.Allocator, layer: usize, local: bool, key: checkpoint.ResidualWeight) !?[]const u8 {
+    fn residualView(self: *const Model, layer: usize, local: bool, key: checkpoint.ResidualWeight) !?TensorView {
         const text = self.text;
         const w = text.hidden_size;
         const taps = text.sconv_kernel_size;
         return switch (key) {
-            .q_norm => try self.layerBf16(a, layer, if (local) "attn_norm.weight" else "attn_q_inp_norm.weight", &.{w}),
-            .k_norm => if (local) null else try self.layerBf16(a, layer, "attn_k_inp_norm.weight", &.{w}),
-            .v_norm => if (local) null else try self.layerBf16(a, layer, "attn_v_inp_norm.weight", &.{w}),
-            .mlp_norm => try self.layerBf16(a, layer, "ffn_norm.weight", &.{w}),
-            .attn_taps => try self.layerBf16(a, layer, "attn_post_conv.weight", &.{ taps, w }),
-            .mlp_taps => try self.layerBf16(a, layer, "ffn_post_conv.weight", &.{ taps, w }),
-            .attn_query => if (layer == 0) null else try self.layerF32(layer, "attn_res_query.weight", if (local) &.{w} else &.{ w, 3 }),
-            .mlp_query => try self.layerF32(layer, "ffn_res_query.weight", &.{w}),
+            .q_norm => try self.layerView(layer, if (local) "attn_norm.weight" else "attn_q_inp_norm.weight", &.{w}, .bf16),
+            .k_norm => if (local) null else try self.layerView(layer, "attn_k_inp_norm.weight", &.{w}, .bf16),
+            .v_norm => if (local) null else try self.layerView(layer, "attn_v_inp_norm.weight", &.{w}, .bf16),
+            .mlp_norm => try self.layerView(layer, "ffn_norm.weight", &.{w}, .bf16),
+            .attn_taps => try self.layerView(layer, "attn_post_conv.weight", &.{ taps, w }, .bf16),
+            .mlp_taps => try self.layerView(layer, "ffn_post_conv.weight", &.{ taps, w }, .bf16),
+            .attn_query => if (layer == 0) null else try self.layerView(layer, "attn_res_query.weight", if (local) &.{w} else &.{ w, 3 }, .f32),
+            .mlp_query => try self.layerView(layer, "ffn_res_query.weight", &.{w}, .f32),
+        };
+    }
+
+    pub fn residualWeight(self: *const Model, a: std.mem.Allocator, layer: usize, local: bool, key: checkpoint.ResidualWeight) !?[]const u8 {
+        const view = try self.residualView(layer, local, key) orelse return null;
+        return try view.materialize(a);
+    }
+
+    fn routerViews(self: *const Model, layer: usize) !struct { weight: TensorView, bias: TensorView } {
+        const text = self.text;
+        return .{
+            .weight = try self.layerView(layer, "ffn_gate_inp.weight", &.{ text.hidden_size, text.n_routed_experts }, .bf16),
+            .bias = try self.layerView(layer, "exp_probs_b.bias", &.{text.n_routed_experts}, .f32),
         };
     }
 
     pub fn router(self: *const Model, a: std.mem.Allocator, layer: usize) !checkpoint.RouterWeights {
-        const text = self.text;
-        return .{
-            .weight = try self.layerBf16(a, layer, "ffn_gate_inp.weight", &.{ text.hidden_size, text.n_routed_experts }),
-            .bias = try self.layerF32(layer, "exp_probs_b.bias", &.{text.n_routed_experts}),
-        };
+        const views = try self.routerViews(layer);
+        return .{ .weight = try views.weight.materialize(a), .bias = views.bias.raw };
     }
 
-    pub fn controller(self: *const Model, a: std.mem.Allocator, layer: usize, stream: checkpoint.ControllerStream) !checkpoint.ControllerWeights {
+    fn controllerViews(self: *const Model, layer: usize, stream: checkpoint.ControllerStream) !struct { down: TensorView, gain: TensorView, forget: TensorView } {
         const prefix = switch (stream) {
             .attn => "q",
             .k => "k",
@@ -438,10 +589,42 @@ pub const Model = struct {
         const w: u64 = text.hidden_size;
         var name: [64]u8 = undefined;
         return .{
-            .down = try self.layerBf16(a, layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_down.weight", .{prefix}), &.{ 2 * w, rank }),
-            .gain = try self.layerBf16(a, layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_gain.weight", .{prefix}), &.{ rank, w }),
-            .forget = try self.layerBf16(a, layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_forget.weight", .{prefix}), &.{ rank, w }),
+            .down = try self.layerView(layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_down.weight", .{prefix}), &.{ 2 * w, rank }, .bf16),
+            .gain = try self.layerView(layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_gain.weight", .{prefix}), &.{ rank, w }, .bf16),
+            .forget = try self.layerView(layer, try std.fmt.bufPrint(&name, "loop_{s}_ctrl_forget.weight", .{prefix}), &.{ rank, w }, .bf16),
         };
+    }
+
+    pub fn controller(self: *const Model, a: std.mem.Allocator, layer: usize, stream: checkpoint.ControllerStream) !checkpoint.ControllerWeights {
+        const views = try self.controllerViews(layer, stream);
+        return .{
+            .down = try views.down.materialize(a),
+            .gain = try views.gain.materialize(a),
+            .forget = try views.forget.materialize(a),
+        };
+    }
+
+    fn queryRows(self: *const Model, layer: usize) ![]const u8 {
+        return (try self.layerView(layer, "loop_msg_query.weight", &.{ self.text.hidden_size, 4 }, .f32)).raw;
+    }
+
+    fn validateWeights(self: *const Model) !void {
+        for (0..5) |index| _ = try self.endpointView(index);
+        const loop = self.text.loop_config;
+        for (0..checkpoint.layer_count) |layer| {
+            const local = try attention.isLocal(self.text, layer);
+            for (std.enums.values(attention.Weight)) |key| {
+                if (local and (key == .k_dynamic or key == .v_dynamic)) continue;
+                _ = try self.attentionView(layer, key);
+            }
+            for (std.enums.values(checkpoint.ResidualWeight)) |key| _ = try self.residualView(layer, local, key);
+            _ = try self.routerViews(layer);
+            for (std.enums.values(checkpoint.Projection)) |kind| _ = try self.reader.encodedProjection(layer, kind, self.text);
+            if (layer >= loop.core_start and layer < loop.core_end) {
+                _ = try self.queryRows(layer);
+                for (std.enums.values(checkpoint.ControllerStream)) |stream| _ = try self.controllerViews(layer, stream);
+            }
+        }
     }
 
     pub fn queryBank(self: *const Model, a: std.mem.Allocator, kv: bool) ![]const u8 {
@@ -452,7 +635,7 @@ pub const Model = struct {
         const result = try a.alloc(u8, (end - start) * 2 * row_bytes);
         errdefer a.free(result);
         for (start..end, 0..) |layer, i| {
-            const src = try self.layerF32(layer, "loop_msg_query.weight", &.{ text.hidden_size, 4 });
+            const src = try self.queryRows(layer);
             const dest = result[i * row_bytes * 2 ..][0 .. row_bytes * 2];
             const first: usize = if (kv) 1 else 0;
             const second: usize = if (kv) 2 else 3;
@@ -483,6 +666,50 @@ fn splitBlock(block_data: *const [block_bytes]u8, values: *[32]u8, scales: *[4]u
             dst[i + 4] = (even >> 4) | (odd & 0xf0);
         }
     }
+}
+
+test "Inkling GGUF decoder inventory rejects an unsupported expert encoding" {
+    const platform = @import("antfly_platform");
+    const dir = platform.env.getenv("ANTFLY_INKLING2_GGUF_DIR") orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var manifest = try @import("../models/manifest.zig").loadListingFromDir(a, dir);
+    defer manifest.deinit();
+    var model = try Model.openForInspection(a, manifest.gguf_path.?);
+    defer model.deinit();
+
+    for (model.reader.file.tensors) |*entry| {
+        if (!std.mem.eql(u8, entry.name, "blk.0.ffn_down_exps.weight")) continue;
+        entry.tensor_type = .{ .known = .Q8_0 };
+        try std.testing.expectError(error.UnsupportedInkling2Checkpoint, model.validateWeights());
+        return;
+    }
+    return error.MissingInkling2Weight;
+}
+
+test "Inkling GGUF vision tensor validation rejects a malformed nonterminal weight" {
+    var name: [80]u8 = undefined;
+    const spec = try visionLayerTensor(&name, 4, .q);
+    var dims = [2]u64{ vision.width, vision.width };
+    var entries = [_]gguf.format.TensorInfo{.{
+        .name = spec.name,
+        .dimensions = &dims,
+        .tensor_type = .{ .known = .BF16 },
+        .offset = 0,
+        .data_offset = 0,
+    }};
+    const file: gguf.format.File = .{
+        .header = .{ .version = 3, .tensor_count = entries.len, .metadata_count = 0 },
+        .metadata = &.{},
+        .tensors = &entries,
+        .alignment = 32,
+        .data_region_offset = 0,
+    };
+    try spec.validate(&file);
+    dims[1] -= 1;
+    try std.testing.expectError(error.UnsupportedInkling2Checkpoint, spec.validate(&file));
+    dims[1] += 1;
+    entries[0].tensor_type = .{ .known = .F16 };
+    try std.testing.expectError(error.UnsupportedInkling2Checkpoint, spec.validate(&file));
 }
 
 test "Inkling GGUF NVFP4 split blocks retain the decoded weights" {

@@ -563,6 +563,20 @@ test "Inkling Metal serves a released GGUF decoder and image projector" {
     const assessment = (try compatibility.compatibilitySummaryForBackend(a, dir, &listing, .metal)) orelse return error.UnsupportedBackend;
     if (assessment.level != .compatible) std.debug.print("\n{s}\n", .{assessment.message});
     try std.testing.expectEqual(.compatible, assessment.level);
+    var image_inputs = [_][]const u8{ "text", "image" };
+    var no_projector = listing;
+    no_projector.gguf_projector_path = null;
+    no_projector.inputs = &image_inputs;
+    const missing_projector = (try compatibility.compatibilitySummaryForBackend(a, dir, &no_projector, .metal)) orelse return error.UnsupportedBackend;
+    try std.testing.expectEqual(.incompatible, missing_projector.level);
+    try std.testing.expectEqual(.missing_required_tensor, missing_projector.code);
+    for ([_][]const u8{ "audio", "video" }) |modality| {
+        image_inputs[1] = modality;
+        const unsupported = (try compatibility.compatibilitySummaryForBackend(a, dir, &no_projector, .metal)) orelse return error.UnsupportedBackend;
+        try std.testing.expectEqual(.incompatible, unsupported.level);
+        try std.testing.expectEqual(.unsupported_backend, unsupported.code);
+    }
+
     const hf = try @import("../models/tokenizer_loader.zig").loadHuggingFaceTokenizerFromManifest(a, &manifest);
     defer hf.deinitSelf();
     const start = platform.time.monotonicNs();

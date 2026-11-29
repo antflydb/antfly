@@ -516,22 +516,35 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
     if (candidate == .gguf and man.isInkling2()) {
+        const requires_image = manifestRequiresInput(man, "image");
+        if (manifestRequiresInput(man, "audio") or manifestRequiresInput(man, "video")) return .{
+            .level = .incompatible,
+            .code = .unsupported_backend,
+            .message = "the Inkling GGUF route supports only text and image inputs",
+        };
+        if (requires_image and man.gguf_projector_path == null) return .{
+            .level = .incompatible,
+            .code = .missing_required_tensor,
+            .message = "the Inkling GGUF model declares image input and requires an image projector",
+        };
         const InklingGguf = @import("../architectures/inkling2_gguf.zig").Model;
-        var model = InklingGguf.open(allocator, man.gguf_path.?) catch |err| {
+        var model = InklingGguf.openForInspection(allocator, man.gguf_path.?) catch |err| {
             if (err == error.OutOfMemory) return err;
             return .{
                 .level = .incompatible,
-                .code = .artifact_unreadable,
-                .message = "the Inkling GGUF decoder geometry or tensor data ranges are invalid",
+                .code = switch (err) {
+                    error.MissingInkling2Weight => .missing_required_tensor,
+                    else => .artifact_unreadable,
+                },
+                .message = "the Inkling GGUF decoder geometry or required tensors are invalid",
             };
         };
         defer model.deinit();
-        model.reader.mapped.preserveFileCacheOnDeinit();
+        try control.check();
         if (try validateNativeCompanionsForBackend(allocator, man, candidate, backend, .{
             .family = .inkling2,
             .hidden_size = model.text.hidden_size,
-            .requires_image = manifestRequiresInput(man, "image"),
-            .requires_audio = manifestRequiresInput(man, "audio"),
+            .requires_image = requires_image,
         })) |summary| return summary;
         return summaryFromAssessment(assessment);
     }

@@ -130,14 +130,11 @@ fn inspectInkling2VisionClipContract(file: *const gguf_format.File) !Contract {
         view.getU64("clip.vision.image_size") != 640 or
         view.getU64("clip.vision.patch_size") != 20 or
         view.getU64("clip.vision.spatial_merge_size") != 2 or
+        !isInklingChannelNormalization(view, "clip.vision.image_mean") or
+        !isInklingChannelNormalization(view, "clip.vision.image_std") or
         view.getF32("clip.vision.attention.layer_norm_epsilon") != @as(f32, schema.eps))
         return error.InvalidProjectorContract;
-    const tensors = TensorValidator.init(file);
-    const patch = try tensors.require("v.patch_embd.weight");
-    const out = try tensors.require("mm.2.weight");
-    if (!std.mem.eql(u64, patch.dimensions, &.{ 20, 20, 3, schema.width }) or
-        !std.mem.eql(u64, out.dimensions, &.{ schema.inner, schema.text_width }))
-        return error.InvalidProjectorContract;
+    @import("inkling2_gguf.zig").validateVisionTensors(file) catch return error.InvalidProjectorContract;
     return .{
         .kind = .clip_inkling2v_image,
         .text_hidden_size = schema.text_width,
@@ -146,6 +143,15 @@ fn inspectInkling2VisionClipContract(file: *const gguf_format.File) !Contract {
         .spatial_merge_size = 2,
         .vision_block_count = schema.layers,
     };
+}
+
+fn isInklingChannelNormalization(view: gguf_metadata.View, key: []const u8) bool {
+    const entry = view.find(key) orelse return false;
+    if (entry.value != .array or entry.value.array.values.len != 3) return false;
+    for (entry.value.array.values) |channel| {
+        if (channel != .f32 or channel.f32 != 0.5) return false;
+    }
+    return true;
 }
 
 fn inspectQwen3VlClipContract(file: *const gguf_format.File) !Contract {
