@@ -923,18 +923,21 @@ pub fn runEncoder(comptime Operations: type, self: anytype, module: *EncoderAtte
         const in_norm = try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "input_layernorm.weight"));
         try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, in_norm, @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
         var projection_names: [3][256]u8 = undefined;
-        // Keep the packed GEMM, then apply the source four-lane RMS schedule
-        // to each plane. The packed rotary kernel uses a different RMS fold.
-        _ = try Operations.projection(self, module, policy, .{ bbuf, c, d }, a, .{
+        const packed_qkv = try Operations.projection(self, module, policy, .{ bbuf, c, d }, a, .{
             try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[0], layer_index, "self_attn.q_proj.weight"),
             try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[1], layer_index, "self_attn.k_proj.weight"),
             try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[2], layer_index, "self_attn.v_proj.weight"),
-        }, .{ qw, kvw, kvw }, rows, hidden, joined, false, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+        }, .{ qw, kvw, kvw }, rows, hidden, joined, true, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
         const ash = EncoderAttention.Attention{ .batch = @intCast(batch), .seq = @intCast(encoder_sequence), .q_heads = lc.num_attention_heads, .kv_heads = lc.num_key_value_heads, .head_dim = lc.head_dim, .local_radius = if (lc.kind == .sliding_attention) config.sliding_window else 0 };
-        try module.launchRmsNormScheduled(&self.ctx, a, bbuf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.q_norm.weight")), @intCast(rows * lc.num_attention_heads), @intCast(reference_rows * lc.num_attention_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-        try module.launchRmsNormScheduled(&self.ctx, bbuf, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-        try module.launchRmsNormScheduled(&self.ctx, c, d, null, @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-        try module.launchTrainingRope(&self.ctx, a, bbuf, mask, ash, lc.rope_theta, 1.0);
+        if (packed_qkv) {
+            var qname: [256]u8 = undefined;
+            try module.launchPackedHeads(&self.ctx, a, bbuf, c, joined, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&qname, layer_index, "self_attn.q_norm.weight")), try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), mask, .{}, @intCast(rows), @intCast(encoder_sequence), lc.num_attention_heads, lc.num_key_value_heads, lc.head_dim, config.rms_norm_eps, lc.rope_theta, @intCast(reference_rows), false, 1);
+        } else {
+            try module.launchRmsNormScheduled(&self.ctx, a, bbuf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.q_norm.weight")), @intCast(rows * lc.num_attention_heads), @intCast(reference_rows * lc.num_attention_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+            try module.launchRmsNormScheduled(&self.ctx, bbuf, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+            try module.launchRmsNormScheduled(&self.ctx, c, d, null, @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+            try module.launchTrainingRope(&self.ctx, a, bbuf, mask, ash, lc.rope_theta, 1.0);
+        }
         try Operations.attention(self, module, policy, d, a, bbuf, c, mask, sequence_lengths, ash, @intCast(source_sequence), all_attention_tokens_valid, attention_workspace, logical_metadata, control);
         try Operations.matmul(self, module, a, d, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.o_proj.weight")), rows, qw, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
         if (policy.fused_backbone) {

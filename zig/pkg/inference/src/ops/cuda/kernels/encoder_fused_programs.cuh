@@ -109,7 +109,8 @@ extern "C" __global__ void termite_embedding_gemma2_packed_heads_bf16(
     const __nv_bfloat16* input, const __nv_bfloat16* qw, const __nv_bfloat16* kw,
     const long long* mask, const unsigned* positions, unsigned rows, unsigned seq,
     unsigned q_heads, unsigned kv_heads, unsigned dim, float eps, float theta,
-    unsigned vision, float q_scale) {
+    unsigned schedule, float q_scale) {
+    const bool vision = (schedule & 1u) != 0;
     unsigned row = blockIdx.x, slot = blockIdx.y, tid = threadIdx.x;
     if (row >= rows || dim > 512u) return;
     unsigned kind = slot < q_heads ? 0u : slot < q_heads + kv_heads ? 1u : 2u;
@@ -119,9 +120,16 @@ extern "C" __global__ void termite_embedding_gemma2_packed_heads_bf16(
     size_t base = (size_t)row * (q_heads + 2u * kv_heads) * dim + start + head * dim;
     const __nv_bfloat16* weight = kind == 0u ? qw : kind == 1u ? kw : nullptr;
     __nv_bfloat16* dst = (kind == 0u ? q : kind == 1u ? k : v) + ((size_t)row * heads + head) * dim;
-    __shared__ float sums[8], inv;
+    __shared__ float sums[128], inv;
     __shared__ __nv_bfloat16 normalized[512];
-    antfly_row_rms<8>(dim, eps, sums, inv,
+    // Upper bytes encode the independent four-lane source reductions.
+    const unsigned lanes = (schedule >> (kind == 0u ? 8u : 16u)) & 255u;
+    if (lanes != 0) {
+        antfly_row_contiguous_rms_at<AntflyRmsReadSchedule::ContiguousVector4, false, true>(0, dim, lanes, eps, sums, &inv,
+            [&](size_t d) { return __bfloat162float(input[base+d]); },
+            [&](unsigned d) { return weight ? __bfloat162float(weight[d]) : 1.0f; },
+            [&](size_t d, float value) { normalized[d] = __float2bfloat16_rn(value); });
+    } else antfly_row_rms<8>(dim, eps, sums, inv,
         [&](unsigned d) { return __bfloat162float(input[base+d]); },
         [&](unsigned d, float x, float inverse) {
             normalized[d] = __float2bfloat16_rn(x * inverse * (weight ? __bfloat162float(weight[d]) : 1.0f));

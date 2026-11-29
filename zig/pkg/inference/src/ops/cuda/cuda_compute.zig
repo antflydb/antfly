@@ -4151,7 +4151,13 @@ pub const CudaCompute = struct {
                     .recorded_and_launched, .replayed => owner.admitted_arena_layout.?,
                     else => null,
                 };
-                const planned = if (route == .learned) owner.arenaLayout() catch null else arena;
+                const planned = switch (route) {
+                    .learned => owner.arenaLayout() catch null,
+                    // A warm burst can prove an empty declaration before
+                    // capture admission binds the corresponding arena.
+                    .warmed => if (owner.phase == .capture) owner.arenaLayout() catch null else null,
+                    else => arena,
+                };
                 observation.cudaDecoderWorkspace(.{
                     .route = route,
                     .rebound_bursts = @intFromBool(rebound),
@@ -6651,6 +6657,7 @@ pub const CudaCompute = struct {
     debug_cuda_decode_scalars_upload_deferred: bool = false,
     debug_cuda_graph_decode_kv_seq_len: usize = 0,
     debug_cuda_graph_capture_temp_seq_begin: usize = 0,
+    debug_cuda_graph_capture_used_ordinary_scratch: bool = false,
     generated_gqa_score_prework_templates: std.ArrayListUnmanaged(kernels_mod.GeneratedGqaScorePreworkRequest) = .empty,
     debug_cuda_graph_prepared_attention_topology: [3]u8 = .{ 0, 0, 0 },
     decode_profile_gqa_attention_active: bool = false,
@@ -18648,6 +18655,9 @@ fn allocUnpinnedDeviceBufferUnlocked(self: *CudaCompute, len: usize, seq: usize,
     }
     if (best_index) |i| {
         const buffer = if (stable_reuse) self.temp_buffers.orderedRemove(i) else self.temp_buffers.swapRemove(i);
+        // Optional and scoped allocations do not advance the legacy ordinal.
+        // A recording that borrowed this cache still has an unleased address.
+        if (self.debug_cuda_graph_capture_active) self.debug_cuda_graph_capture_used_ordinary_scratch = true;
         self.stats.temp_buffer_hits += 1;
         traceCudaTempAlloc(self, seq, "alloc_hit", len, buffer);
         return buffer;
@@ -19655,6 +19665,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     capture_started = true;
     self.debug_cuda_graph_capture_active = true;
     self.debug_cuda_graph_capture_temp_seq_begin = self.temp_trace_seq;
+    self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_active_slot = active_slot_idx;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance = false;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance_delta = auto_decode_scalars_delta;
@@ -20000,6 +20011,7 @@ fn clearDebugCudaGraphCaptureState(self: *CudaCompute) void {
     self.debug_cuda_graph_capture_disabled = false;
     self.debug_cuda_graph_active_slot = null;
     self.debug_cuda_graph_capture_temp_seq_begin = 0;
+    self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_prepared_output_kind = .tensor;
 }
 
@@ -20240,6 +20252,7 @@ fn resetDebugCudaGraphRequestStateWithCleanup(self: *CudaCompute, current: Cache
     self.debug_cuda_graph_decode_kv_seq_len = 0;
     self.debug_cuda_graph_capture_inhibit_once = false;
     self.debug_cuda_graph_capture_temp_seq_begin = 0;
+    self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_prepared_attention_topology = .{ 0, 0, 0 };
     self.generated_gqa_score_prework_templates.clearRetainingCapacity();
     invalidateDebugFinalHiddenGraphWithCleanup(self, current);
@@ -20786,11 +20799,24 @@ fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraph
         if (slot.captured_temp_slot_start != current_start) return .stale;
         if (!pinnedTempReplayRangeIdle(self, current_start, slot.captured_temp_allocation_count)) return .borrowed;
     }
-    if (check_trace and self.temp_slot_config.autoplan_enabled and !self.temp_arena_planner.canGraphReplay(
+    if (check_trace and slot.captured_temp_allocation_count != 0 and self.temp_slot_config.autoplan_enabled and !self.temp_arena_planner.canGraphReplay(
         self.temp_trace_seq,
         slot.captured_temp_allocation_count,
     )) return .stale;
     return .ready;
+}
+
+test "CUDA decoder replay with no periodic allocations needs no learned trace" {
+    var compute = metadataOnlyTestCompute();
+    compute.temp_slot_config.autoplan_enabled = true;
+    compute.temp_arena_generation = 2;
+    var slot: CudaGraphReplaySlot = .{ .temp_arena_generation = 2 };
+    try std.testing.expectEqual(.ready, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
+    slot.captured_temp_allocation_count = 1;
+    try std.testing.expectEqual(.stale, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
+    slot.captured_temp_allocation_count = 0;
+    slot.temp_arena_generation = 1;
+    try std.testing.expectEqual(.stale, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
 }
 
 fn launchPersistentDecodeGraph(self: *CudaCompute, slot: *CudaGraphReplaySlot, exec: driver_mod.CUgraphExec) !void {
@@ -20803,9 +20829,10 @@ fn launchPersistentDecodeGraph(self: *CudaCompute, slot: *CudaGraphReplaySlot, e
         // allocation calls skipped by replay before the graph can write.
         if (cudaGraphReplayArenaStatusUnlocked(self, slot, false) != .ready) return error.InvalidCudaState;
         const count = slot.captured_temp_allocation_count;
-        if (self.temp_slot_config.autoplan_enabled and
+        const uses_periodic_workspace = count != 0 and self.temp_slot_config.autoplan_enabled;
+        if (uses_periodic_workspace and
             !self.temp_arena_planner.markGraphReplay(self.temp_trace_seq, count)) return error.InvalidCudaState;
-        errdefer if (self.temp_slot_config.autoplan_enabled) self.temp_arena_planner.markPinnedValidationFailure();
+        errdefer if (uses_periodic_workspace) self.temp_arena_planner.markPinnedValidationFailure();
         try self.ctx.launchGraph(exec);
         self.temp_trace_seq +%= count;
     }
@@ -21182,7 +21209,8 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
     else
         0;
     const captured_temp_slot_start = pinnedTempSlotIndex(self, self.debug_cuda_graph_capture_temp_seq_begin);
-    const scratch_can_persist = captured_temp_allocation_count == 0 or captured_temp_slot_start != null;
+    const scratch_can_persist = !self.debug_cuda_graph_capture_used_ordinary_scratch and
+        (captured_temp_allocation_count == 0 or captured_temp_slot_start != null);
     const captured_attention_topology = generatedGqaAttentionTopology(self, self.debug_cuda_graph_decode_kv_seq_len);
     const attention_topology_stable = std.mem.eql(
         u8,
@@ -21274,24 +21302,27 @@ test "CUDA decoder capture executes ordinary scratch once without publishing an 
     releaseDeviceBuffer(&compute, &warm);
     try std.testing.expect(compute.temp_buffers.buffers.items.len != 0);
 
-    try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
-    compute.debug_cuda_graph_capture_active = true;
-    compute.debug_cuda_graph_active_slot = 0;
-    compute.debug_cuda_graph_capture_temp_seq_begin = compute.temp_trace_seq;
-    compute.debug_cuda_graph_prepared_attention_topology = generatedGqaAttentionTopology(&compute, compute.debug_cuda_graph_decode_kv_seq_len);
-    errdefer debugCudaGraphCaptureEnd(&compute, false) catch {};
-    var scratch = try allocDeviceBufferOrdinary(&compute, 16);
-    defer releaseDeviceBuffer(&compute, &scratch);
-    try std.testing.expectEqual(address, scratch.ptr);
-    try compute.kernels.launchFillF32(&compute.ctx, scratch, 4, 7);
-    try debugCudaGraphCaptureEnd(&compute, true);
-    try std.testing.expectEqual(@as(usize, 1), compute.stats.cuda_graph_capture_replays);
-    try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
-    try std.testing.expect(!compute.debug_cuda_graph_slots[0].valid);
-    var values: [4]f32 = undefined;
-    try scratch.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&values));
-    try compute.ctx.synchronize();
-    try std.testing.expectEqualSlices(f32, &.{ 7, 7, 7, 7 }, &values);
+    for ([_]TempAllocPolicy{ .required, .optional, .scoped }, 0..) |policy, iteration| {
+        try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
+        compute.debug_cuda_graph_capture_active = true;
+        compute.debug_cuda_graph_active_slot = 0;
+        compute.debug_cuda_graph_capture_temp_seq_begin = compute.temp_trace_seq;
+        compute.debug_cuda_graph_prepared_attention_topology = generatedGqaAttentionTopology(&compute, compute.debug_cuda_graph_decode_kv_seq_len);
+        errdefer debugCudaGraphCaptureEnd(&compute, false) catch {};
+        var scratch = try allocDeviceBufferOrdinaryWithPolicy(&compute, 16, policy);
+        try std.testing.expectEqual(@as(usize, @intFromBool(policy == .required)), compute.temp_trace_seq - compute.debug_cuda_graph_capture_temp_seq_begin);
+        defer releaseDeviceBuffer(&compute, &scratch);
+        try std.testing.expectEqual(address, scratch.ptr);
+        try compute.kernels.launchFillF32(&compute.ctx, scratch, 4, 7);
+        try debugCudaGraphCaptureEnd(&compute, true);
+        try std.testing.expectEqual(iteration + 1, compute.stats.cuda_graph_capture_replays);
+        try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
+        try std.testing.expect(!compute.debug_cuda_graph_slots[0].valid);
+        var values: [4]f32 = undefined;
+        try scratch.copyToHost(&compute.ctx, std.mem.sliceAsBytes(&values));
+        try compute.ctx.synchronize();
+        try std.testing.expectEqualSlices(f32, &.{ 7, 7, 7, 7 }, &values);
+    }
 }
 
 fn fromFloat32Op(ctx: *anyopaque, data: []const f32) anyerror!CT {
@@ -32724,7 +32755,7 @@ const EmbeddingGemma2VisionRun = struct {
             const packed_qkv = try embeddingGemma2Projection(self, module, policy, .{ b, c, d }, a, .{ w.q, w.k, w.v }, .{ hidden, hidden, hidden }, rows, hidden, joined, native or fused != null, job.matmul);
             const packed_rotary = packed_qkv and (native or fused != null);
             if (packed_rotary) {
-                try module.launchPackedHeads(&self.ctx, fused_q, fused_k, c, joined, try weight(self, w.q_norm), try weight(self, w.k_norm), .{}, positions_device, @intCast(rows), @intCast(sequence), embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, embedding_gemma2_vision.rope_theta, true, embedding_gemma2_vision.q_attention_scale);
+                try module.launchPackedHeads(&self.ctx, fused_q, fused_k, c, joined, try weight(self, w.q_norm), try weight(self, w.k_norm), .{}, positions_device, @intCast(rows), @intCast(sequence), embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, embedding_gemma2_vision.rope_theta, null, true, embedding_gemma2_vision.q_attention_scale);
             } else {
                 try module.launchRmsNormScheduled(&self.ctx, a, b, try weight(self, w.q_norm), @intCast(rows * embedding_gemma2_vision.head_count), @intCast(try checkedMul(reference_rows, embedding_gemma2_vision.head_count)), embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, .source_contiguous);
                 try module.launchRmsNormScheduled(&self.ctx, b, c, try weight(self, w.k_norm), @intCast(rows * embedding_gemma2_vision.head_count), @intCast(try checkedMul(reference_rows, embedding_gemma2_vision.head_count)), embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, .source_contiguous);
@@ -41525,9 +41556,11 @@ test "embeddinggemma2 CUDA packed consumers preserve BF16 boundaries bitwise" {
         try buffers[11].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&mask));
         try buffers[12].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&positions));
         try module.launchSplitColumns(&compute.ctx, .{ buffers[1], buffers[2], buffers[3] }, buffers[0], rows, .{ qh * dim, kh * dim, kh * dim });
-        try module.launchRmsNorm(&compute.ctx, buffers[4], buffers[1], buffers[10], rows * qh, dim, 1e-6);
-        try module.launchRmsNorm(&compute.ctx, buffers[5], buffers[2], buffers[10], rows * kh, dim, 1e-6);
-        try module.launchRmsNorm(&compute.ctx, buffers[6], buffers[3], null, rows * kh, dim, 1e-6);
+        const reference_rows = if (vision) rows else 2;
+        const schedule: @import("../kernel_geometry.zig").RmsReductionSchedule = if (vision) .warp_block_256 else .contiguous_four_lane;
+        try module.launchRmsNormScheduled(&compute.ctx, buffers[4], buffers[1], buffers[10], rows * qh, reference_rows * qh, dim, 1e-6, schedule);
+        try module.launchRmsNormScheduled(&compute.ctx, buffers[5], buffers[2], buffers[10], rows * kh, reference_rows * kh, dim, 1e-6, schedule);
+        try module.launchRmsNormScheduled(&compute.ctx, buffers[6], buffers[3], null, rows * kh, reference_rows * kh, dim, 1e-6, schedule);
         const theta: f32 = if (dim == 512) 1000000 else 10000;
         const scale: f32 = if (vision) 8 else 1;
         if (vision) {
@@ -41535,7 +41568,7 @@ test "embeddinggemma2 CUDA packed consumers preserve BF16 boundaries bitwise" {
         } else {
             try module.launchTrainingRope(&compute.ctx, buffers[4], buffers[5], buffers[11], .{ .batch = 2, .seq = sequence, .q_heads = qh, .kv_heads = kh, .head_dim = dim, .local_radius = 0 }, theta, 1);
         }
-        try module.launchPackedHeads(&compute.ctx, buffers[7], buffers[8], buffers[9], buffers[0], buffers[10], buffers[10], buffers[11], buffers[12], rows, sequence, qh, kh, dim, 1e-6, theta, vision, scale);
+        try module.launchPackedHeads(&compute.ctx, buffers[7], buffers[8], buffers[9], buffers[0], buffers[10], buffers[10], buffers[11], buffers[12], rows, sequence, qh, kh, dim, 1e-6, theta, if (vision) null else reference_rows, vision, scale);
         const expected = [_]usize{ if (vision) 1 else 4, if (vision) 2 else 5, 6 };
         for (expected, [_]usize{ 7, 8, 9 }, [_]usize{ qcount, kcount, kcount }) |ref, actual, count| {
             const x = try allocator.alloc(u16, count);
