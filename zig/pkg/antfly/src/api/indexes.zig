@@ -8627,7 +8627,7 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"default\"") != null);
         }
 
-        test "artifact migration retains exact legacy producer bytes in the persisted catalog" {
+        test "artifact replacement retains exact legacy producer bytes in the persisted catalog" {
             const a = std.testing.allocator;
             const pinned = "reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
             const old = "{ \"type\":\"document_extraction\", \"config\":{\"ocr\":{\"reader\":{\"model\":\"" ++ pinned ++ "\",\"provider\":\"antfly\",\"url\":\"https://public.test/ai/v1\"}}}}";
