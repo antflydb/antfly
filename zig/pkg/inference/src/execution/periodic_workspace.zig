@@ -67,12 +67,41 @@ pub fn admissionBudget(
     return admission_budget;
 }
 
-/// Admission result for the current one-buffer-per-allocation arena layout.
-/// Every learned allocation ordinal owns a distinct `cuMemAlloc` address, so
-/// the sum of its byte lengths is the arena's simultaneous physical high-water
-/// request. This is deliberately separate from allocation liveness: when the
-/// allocator gains liveness coloring, this accounting must move to the
-/// resulting physical slots rather than the logical trace.
+/// A complete eager iteration can prove that equal-size temporaries reused
+/// the same physical address. Each logical slot then names its first such
+/// slot. Providers must check the shared bank's live lease at dispatch and
+/// before replay. Missing observations keep all lifetimes independent.
+pub const Banks = struct {
+    first: []const u16 = &.{},
+
+    pub fn observe(allocator: std.mem.Allocator, lengths: []const usize, addresses: []const u64) !Banks {
+        if (lengths.len != addresses.len or lengths.len < 2 or lengths.len > std.math.maxInt(u16)) return .{};
+        const Key = struct { address: u64, bytes: usize };
+        var seen: std.AutoHashMapUnmanaged(Key, u16) = .empty;
+        defer seen.deinit(allocator);
+        try seen.ensureTotalCapacity(allocator, @intCast(lengths.len));
+        const first = try allocator.alloc(u16, lengths.len);
+        var shared = false;
+        for (addresses, lengths, first, 0..) |address, bytes, *bank, i| {
+            const entry = seen.getOrPutAssumeCapacity(.{ .address = address, .bytes = bytes });
+            if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
+            bank.* = entry.value_ptr.*;
+            shared = shared or entry.found_existing;
+        }
+        if (shared) return .{ .first = first };
+        allocator.free(first);
+        return .{};
+    }
+
+    pub fn deinit(self: Banks, allocator: std.mem.Allocator) void {
+        if (self.first.len != 0) allocator.free(self.first);
+    }
+
+    pub fn index(self: Banks, ordinal: usize) u16 {
+        return if (self.first.len == 0) @intCast(ordinal) else self.first[ordinal];
+    }
+};
+
 pub const TempArenaAdmission = struct {
     physical_high_water_bytes: usize,
     largest_slot_bytes: usize,
@@ -88,11 +117,12 @@ pub fn slotOffset(previous_end: usize) !usize {
     return std.math.add(usize, previous_end, padding);
 }
 
-pub fn tempArenaAdmission(lengths: []const usize, budget_bytes: usize) TempArenaAdmission {
+pub fn tempArenaAdmission(lengths: []const usize, banks: Banks, budget_bytes: usize) TempArenaAdmission {
     var physical_high_water_bytes: usize = 0;
     var largest_slot_bytes: usize = 0;
     var overflowed = false;
-    for (lengths) |byte_len| {
+    for (lengths, 0..) |byte_len, index| {
+        if (banks.first.len != 0 and banks.first[index] != index) continue;
         largest_slot_bytes = @max(largest_slot_bytes, byte_len);
         const offset = slotOffset(physical_high_water_bytes) catch {
             overflowed = true;
@@ -182,8 +212,8 @@ pub const TempArenaPlanner = struct {
     /// observing the same oversized trace again cannot make it safe, and CUDA
     /// graph-required callers must continue through their existing fail-closed
     /// path instead of capturing unbudgeted addresses.
-    pub fn admitCandidate(self: *TempArenaPlanner, budget_bytes: usize) TempArenaAdmission {
-        const admission = tempArenaAdmission(self.candidate_lengths.items, budget_bytes);
+    pub fn admitCandidate(self: *TempArenaPlanner, banks: Banks, budget_bytes: usize) TempArenaAdmission {
+        const admission = tempArenaAdmission(self.candidate_lengths.items, banks, budget_bytes);
         self.planned_physical_high_water_bytes = admission.physical_high_water_bytes;
         self.peak_planned_physical_high_water_bytes = @max(
             self.peak_planned_physical_high_water_bytes,
@@ -666,26 +696,39 @@ test "CUDA temp arena planner reconstructs replay and detects a missing tail" {
     try std.testing.expect(!planner.active);
 }
 
+test "CUDA temp arena reuses measured equal-size addresses and charges only distinct aligned regions" {
+    const lengths = [_]usize{ 12, 516, 12, 4, 12 };
+    const banks = try Banks.observe(std.testing.allocator, &lengths, &.{ 100, 200, 100, 200, 300 });
+    defer banks.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 3, 4 }, banks.first);
+    const shared = tempArenaAdmission(&lengths, banks, 1292);
+    try std.testing.expect(shared.admitted);
+    try std.testing.expectEqual(@as(usize, 1292), shared.physical_high_water_bytes);
+    try std.testing.expect(!tempArenaAdmission(&lengths, banks, 1291).admitted);
+    try std.testing.expect(!tempArenaAdmission(&lengths, .{}, 1292).admitted);
+    try std.testing.expectEqual(@as(usize, 0), (try Banks.observe(std.testing.allocator, &lengths, &.{100})).first.len);
+}
+
 test "CUDA temp arena admission accounts the simultaneous physical high water" {
-    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, 768);
+    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, .{}, 768);
     try std.testing.expectEqual(@as(usize, 768), admitted.physical_high_water_bytes);
     try std.testing.expectEqual(@as(usize, 256), admitted.largest_slot_bytes);
     try std.testing.expectEqual(@as(usize, 768), admitted.budget_bytes);
     try std.testing.expect(!admitted.overflowed);
     try std.testing.expect(admitted.admitted);
 
-    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, 767);
+    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, .{}, 767);
     try std.testing.expectEqual(@as(usize, 768), denied.physical_high_water_bytes);
     try std.testing.expect(!denied.admitted);
 }
 
 test "CUDA temp arena admission fails closed on overflow and empty plans" {
-    const overflowed = tempArenaAdmission(&.{ std.math.maxInt(usize), 1 }, std.math.maxInt(usize));
+    const overflowed = tempArenaAdmission(&.{ std.math.maxInt(usize), 1 }, .{}, std.math.maxInt(usize));
     try std.testing.expectEqual(std.math.maxInt(usize), overflowed.physical_high_water_bytes);
     try std.testing.expect(overflowed.overflowed);
     try std.testing.expect(!overflowed.admitted);
 
-    const empty = tempArenaAdmission(&.{}, std.math.maxInt(usize));
+    const empty = tempArenaAdmission(&.{}, .{}, std.math.maxInt(usize));
     try std.testing.expectEqual(@as(usize, 0), empty.physical_high_water_bytes);
     try std.testing.expect(!empty.overflowed);
     try std.testing.expect(!empty.admitted);
@@ -698,7 +741,7 @@ test "CUDA temp arena planner admission denial disables unsafe relearning" {
     planner.active = true;
     planner.ready_for_capture = true;
 
-    const denied = planner.admitCandidate(767);
+    const denied = planner.admitCandidate(.{}, 767);
     try std.testing.expect(!denied.admitted);
     try std.testing.expect(planner.disabled);
     try std.testing.expect(!planner.active);
@@ -722,7 +765,7 @@ test "CUDA temp arena planner records admitted footprint and lifetime peak" {
     try planner.candidate_lengths.appendSlice(std.testing.allocator, &.{ 64, 128 });
     planner.active = true;
 
-    const first = planner.admitCandidate(1024);
+    const first = planner.admitCandidate(.{}, 1024);
     try std.testing.expect(first.admitted);
     try std.testing.expect(!planner.disabled);
     try std.testing.expectEqual(@as(usize, 384), planner.planned_physical_high_water_bytes);
@@ -731,7 +774,7 @@ test "CUDA temp arena planner records admitted footprint and lifetime peak" {
     planner.candidate_lengths.clearRetainingCapacity();
     try planner.candidate_lengths.appendSlice(std.testing.allocator, &.{ 32, 64 });
     planner.active = true;
-    const second = planner.admitCandidate(1024);
+    const second = planner.admitCandidate(.{}, 1024);
     try std.testing.expect(second.admitted);
     try std.testing.expectEqual(@as(usize, 320), planner.planned_physical_high_water_bytes);
     try std.testing.expectEqual(@as(usize, 384), planner.peak_planned_physical_high_water_bytes);
