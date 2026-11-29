@@ -5856,6 +5856,7 @@ fn scopedAssetProducer(
         .max_response_bytes = producer.invocation_context.max_response_bytes,
         .expected_model_revision = producer.invocation_context.expected_model_revision,
         .document_checkpoints = producer.invocation_context.document_checkpoints,
+        .retry_after_ms = producer.invocation_context.retry_after_ms,
         .progress = if (comptime @TypeOf(runtime) == *EnrichmentRuntime)
             producer.invocation_context.progress orelse inference_request_context.ProgressSink{ .ptr = runtime, .update_fn = noteInferenceProgress }
         else
@@ -13618,6 +13619,7 @@ const SharedPdfWindowScheduler = struct {
             text: ?TextWork = null,
 
             const TextWork = struct {
+                retry_after_ms: ?u64 = null,
                 producer: asset_producer_mod.Producer,
                 index: usize,
                 fingerprint: []u8 = &.{},
@@ -13781,6 +13783,7 @@ const SharedPdfWindowScheduler = struct {
             context.deadline_ns = job.guard.nativeDeadlineNs(context.deadline_ns);
             context.cancellation = .{ .ptr = job, .is_cancelled_fn = Job.isCanceled, .check_fn = Job.checkCancellation };
             context.progress = .{ .ptr = job, .update_fn = Job.progress };
+            context.retry_after_ms = &text.retry_after_ms;
             text.producer = producer.withInvocationContext(context);
             text.started_ns = runtime.clock.nowRealtimeNs();
             text.request_bytes = runtimeGeneratedTextBatchBytes(text.requests);
@@ -13911,7 +13914,7 @@ const SharedPdfWindowScheduler = struct {
         fn needsTextRecovery(self: *@This(), job: *const Job) bool {
             const text = job.text orelse return false;
             const err = job.err orelse return false;
-            if (isGroupAbort(err) or err == error.QueueFull or err == error.ProviderInvocationCanceled) return false;
+            if (isGroupAbort(err) or err == error.QueueFull or err == error.InferenceCapacityUnavailable or err == error.ProviderInvocationCanceled) return false;
             if (generatedTextBatchFailureIsAttributable(.ocr, err, text.requests.len)) return true;
             return text.rasters == null and (malformedGeneratedTextBatchAllowsSequentialIsolation(err) or
                 !shouldYieldRequestError(self.scheduler.runtime, err));
@@ -13983,6 +13986,8 @@ const SharedPdfWindowScheduler = struct {
             };
             if (job.err) |err| {
                 if (isGroupAbort(err)) return err;
+                if (publish and err == error.InferenceCapacityUnavailable) if (job.text) |text|
+                    noteExtractionRetry(runtime, requestFailureFingerprint(job.request), .ocr, err, text.retry_after_ms);
                 if (err == error.DocumentExtractionWorkingSetTooLarge or err == error.OutOfMemory) job.consumer.enabled = false else job.consumer.err = self.captureFailure(err);
             }
         }
@@ -27661,7 +27666,7 @@ fn flushRuntimeGeneratedTextBatch(
     runtime: *EnrichmentRuntime,
     alloc: Allocator,
     working_alloc: Allocator,
-    producer: asset_producer_mod.Producer,
+    base_producer: asset_producer_mod.Producer,
     requests: []const asset_producer_mod.Request,
     borrowed_rasters: ?[]const antfly_image.BorrowedRasterAttachment,
     unit_indices: []const usize,
@@ -27674,6 +27679,10 @@ fn flushRuntimeGeneratedTextBatch(
     source_fingerprint: []const u8,
     retry_fingerprint: u64,
 ) !void {
+    var retry_after_ms: ?u64 = null;
+    var context = base_producer.invocation_context;
+    context.retry_after_ms = &retry_after_ms;
+    const producer = base_producer.withInvocationContext(context);
     if (requests.len == 0) return;
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
     if (borrowed_rasters) |rasters| {
@@ -27686,7 +27695,10 @@ fn flushRuntimeGeneratedTextBatch(
     else
         try assetProducerBatchModeGuarded(runtime, producer, working_alloc, requests);
     if (batch_mode == .none) {
-        return try flushRuntimeGeneratedTextBatchSequential(runtime, alloc, working_alloc, producer, requests, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, "native_batch_unsupported");
+        return flushRuntimeGeneratedTextBatchSequential(runtime, alloc, working_alloc, producer, requests, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, "native_batch_unsupported") catch |err| {
+            if (kind == .ocr and err == error.InferenceCapacityUnavailable) noteExtractionRetry(runtime, retry_fingerprint, .ocr, err, retry_after_ms);
+            return err;
+        };
     }
 
     const started_ns = runtime.clock.nowRealtimeNs();
@@ -27711,7 +27723,7 @@ fn flushRuntimeGeneratedTextBatch(
         logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, unit_indices, requests.len, request_bytes, failure_execution, @errorName(err), started_ns);
         recoverRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, err) catch |failure| {
             if (kind == .ocr and !isEnrichmentControlError(failure) and isRetryableEnrichmentError(failure))
-                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, null);
+                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (failure == error.InferenceCapacityUnavailable) retry_after_ms else null);
             return failure;
         };
         return;
@@ -27769,8 +27781,8 @@ fn recoverRuntimeGeneratedTextBatch(
     err: anyerror,
 ) !void {
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
-    // The canceled invocation may still be unwinding on the provider.
-    if (err == error.ProviderInvocationCanceled) return err;
+    // Replaying single pages immediately cannot resolve a whole-batch admission refusal.
+    if (err == error.ProviderInvocationCanceled or err == error.InferenceCapacityUnavailable) return err;
     if (generatedTextBatchFailureIsAttributable(kind, err, requests.len)) {
         try markRuntimeGeneratedUnitFailuresTransactional(alloc, working_alloc, units, unit_indices, method, kind, err);
         clearRuntimeGeneratedTextBatchParts(working_alloc, parts_values);
