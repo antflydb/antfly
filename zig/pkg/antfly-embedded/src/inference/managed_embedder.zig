@@ -4025,6 +4025,16 @@ pub fn normalizeEmbeddingsIndexDimensionJsonForCatalogWithOptions(
     catalog_root: std.json.Value,
     options: InitOptions,
 ) !?[]u8 {
+    if (catalog_root == .object and value == .object and value.object.contains("embedder")) {
+        if (catalog_root.object.get(index_name)) |installed| {
+            if (try @import("../common/provider_transport_route.zig").managedDefault(options.inference_api_url, options.antfly_provider != null)) |route| {
+                if (try @import("../common/provider_recipe_migration.zig").sameEmbeddingOwner(alloc, installed, value, .{ .logical = route.logical, .transport = route.transport })) {
+                    std.log.info("provider index admission name={s} reuse=attested_ingress", .{index_name});
+                    return try std.json.Stringify.valueAlloc(alloc, installed, .{});
+                }
+            }
+        }
+    }
     return try normalizeEmbeddingsIndexDimensionJsonForCatalogInternal(
         alloc,
         index_name,
@@ -5581,8 +5591,17 @@ fn buildManagedEmbeddingEntry(
         .vertex => try resolveVertexBaseUrl(alloc, embedder_cfg, provider_region),
         .antfly => if (antfly_provider != null)
             try alloc.dupe(u8, "")
-        else
-            try resolveAntflyInferenceBaseUrl(alloc, embedder_cfg, options),
+        else blk: {
+            const bound = try @import("../common/provider_transport_route.zig").configured();
+            const logical = try resolveAntflyInferenceBaseUrl(alloc, embedder_cfg, options);
+            if (bound) |route| if (connection == null and std.mem.eql(u8, logical, route.logical) and
+                sameAntflyInferenceEndpoint(route.transport, options.inference_api_url))
+            {
+                defer alloc.free(logical);
+                break :blk try alloc.dupe(u8, route.transport);
+            };
+            break :blk logical;
+        },
     };
     errdefer alloc.free(base_url);
     const gateway_id = if (embedder_cfg.gateway_id) |id| try alloc.dupe(u8, id) else null;

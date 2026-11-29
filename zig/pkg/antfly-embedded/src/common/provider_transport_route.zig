@@ -52,6 +52,23 @@ pub fn configured() !?Route {
     return route;
 }
 
+/// Admission may pin an omitted URL only when every supported default source
+/// agrees with the operator's physical deployment. Stay conservative on a
+/// linked or environment override; replicas never consult this during replay.
+pub fn managedDefault(endpoint: ?[]const u8, linked: bool) !?Route {
+    if (linked) return null;
+    const default = endpoint orelse return null;
+    const binding = (try configured()) orelse return null;
+    if (!std.mem.eql(u8, default, binding.transport)) return null;
+    if (comptime builtin.link_libc and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
+        if (std.c.getenv("ANTFLY_INFERENCE_URL")) |raw| {
+            const value = std.mem.span(raw);
+            if (value.len != 0 and !std.mem.eql(u8, value, default)) return null;
+        }
+    }
+    return binding;
+}
+
 test "provider clients share the same operator route over their lifetimes" {
     const first = try configured();
     const next = try configured();

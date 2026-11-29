@@ -46,6 +46,40 @@ fn inheritFrom(alloc: std.mem.Allocator, items: std.json.Value, name: []const u8
     return false;
 }
 
+/// Compare only against the same table's installed owner. All other parts of
+/// the new declaration (source fields, execution policy, dependencies) proceed
+/// through ordinary validation and reconciliation.
+pub fn reuseProducer(alloc: std.mem.Allocator, root: std.json.ObjectMap, name: []const u8, replacement: *std.json.Value, binding: @import("antfly_local_sources").common_config.provider_recipe_migration.Binding) !void {
+    const kind = replacement.object.get("kind") orelse return;
+    if (kind != .string) return;
+    const field: []const u8 = if (std.mem.eql(u8, kind.string, "chunk")) "chunker_json" else "producer_json";
+    const proposed = replacement.object.getPtr(field) orelse return;
+    if (proposed.* != .string) return;
+    var entries = root.iterator();
+    var items = root.get("enrichments");
+    while (true) {
+        if (items) |list| if (list == .array) {
+            for (list.array.items) |old| {
+                if (old != .object) continue;
+                const old_name = old.object.get("name") orelse continue;
+                const old_kind = old.object.get("kind") orelse continue;
+                if (old_name != .string or old_kind != .string or !std.mem.eql(u8, old_name.string, name) or !std.mem.eql(u8, old_kind.string, kind.string)) continue;
+                const raw = old.object.get(field) orelse continue;
+                if (raw != .string or std.mem.eql(u8, raw.string, proposed.string)) return;
+                if (try @import("antfly_local_sources").common_config.provider_recipe_migration.equivalent(alloc, kind.string, raw.string, proposed.string, binding)) {
+                    proposed.* = raw;
+                    std.log.info("provider artifact admission name={s} reuse=attested_ingress", .{name});
+                } else {
+                    std.log.info("provider artifact admission name={s} reuse=unproven_recipe_change", .{name});
+                }
+                return;
+            }
+        };
+        const entry = entries.next() orelse return;
+        items = if (entry.value_ptr.* == .object) entry.value_ptr.object.get("enrichments") else null;
+    }
+}
+
 /// Artifact names identify a table-wide producer, including declarations
 /// originally installed inline with an index. Replace every inline copy before
 /// validating the merged catalog, so an obsolete producer does not prevent its
