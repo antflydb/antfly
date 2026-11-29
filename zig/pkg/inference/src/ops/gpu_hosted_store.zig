@@ -225,6 +225,7 @@ pub const WeightStore = struct {
         const actual = &loaded.tensor;
         if (loaded.quantized or loaded.quantized_storage != null or actual.dtype != .f32 or actual.owns_data) return false;
         const store = self.tensor_store orelse return false;
+        if (store.matchesMappedGgufF32(&entry.tensor_ref, actual)) return true;
         const expected = (store.nativeTypedMappedSource(&entry.tensor_ref) catch |err| switch (err) {
             error.NativeTypedShardNotOpened => return false,
             else => return err,

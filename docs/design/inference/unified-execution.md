@@ -4012,3 +4012,12 @@ The nine-workload, 11-workload and pressure-repeat receipts are
 `ffd678bde71d184115cb1b13e973a69f9f1a866715dd69702f3f7945030445c3`,
 `a00e761f4b51864254f7006e4ed348007c73e927675d5bee2094bc7b3616472e`, and
 `9a8669bb47fdf2413d3e40fd413216be59caf97ecead8313226de37e8a6f2fa8`.
+
+An isolated Metal comparison of indexed GGUF F32 borrowing matched all
+image, audio, and video responses with no HTTP failures. ABBA median/p95
+in milliseconds was 730.25/740.13 → 730.24/740.57 for image,
+283.56/288.95 → 286.75/288.05 for audio, and 696.92/699.21 →
+697.40/698.86 for video. Each side had 16 measurements. Audio and video
+baseline-only tails varied, so the result covers observed parity for
+this isolated cohort. The receipt SHA-256 is
+`ba259dbebad8fe8670d970c419421529ff30b4c07fb2ff53207b675c9a3e6048`.
