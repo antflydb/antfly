@@ -1365,7 +1365,13 @@ pub const Region = struct {
         if (count == 0) return;
         if (count != raw.len or !isValidHeader(&raw)) return error.FileBusy;
         const hdr: *const Header = @ptrCast(&raw);
-        if (!dbBindingMatches(hdr, identity)) return error.FileBusy;
+        if (!dbBindingMatches(hdr, identity)) {
+            // After atomic replacement a reader may keep the retired inode's
+            // valid sidecar mapped. Its sealer can only write that old inode.
+            const named = try file_identity.nativePathIdentity(canonical);
+            if (!std.meta.eql(named, identity)) return error.FileBusy;
+            return;
+        }
         var block: SealBlock = undefined;
         if (try file.readPositionalAll(io, std.mem.asBytes(&block), sealBlockOffset(hdr.max_readers)) != @sizeOf(SealBlock)) return error.FileBusy;
         const selector = block.tail_published.raw;

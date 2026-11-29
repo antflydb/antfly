@@ -25145,7 +25145,25 @@ pub const IndexManager = struct {
         var cfg = cfg_input;
         try populateCoverageConfigFingerprint(self.alloc, &cfg);
         try self.ensureConfiguredIndexDir(cfg);
-        switch (cfg.kind) {
+        return switch (cfg.kind) {
+            inline else => |kind| self.openDetachedKind(kind, store, cfg, allow_backfill, read_only, authorize_dense_native_candidate, ordered_graph_generation),
+        };
+    }
+
+    // Each backend constructs different index readers and builders. Keeping
+    // their temporaries in separate frames matters on Debug runtime opens,
+    // which already nest inside DB.open and can run on a caller-owned stack.
+    fn openDetachedKind(
+        self: *IndexManager,
+        comptime kind: types.IndexKind,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+        authorize_dense_native_candidate: bool,
+        ordered_graph_generation: bool,
+    ) !OpenedIndex {
+        switch (kind) {
             .full_text => {
                 const managed_admission_pending = self.managedAdmissionPending(cfg.name);
                 const allow_full_text_backfill = allow_backfill and !managed_admission_pending;
