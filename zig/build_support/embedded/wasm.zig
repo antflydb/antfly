@@ -330,6 +330,8 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
         .optimize = optimize,
     });
     wasm_documents.addImport("antfly_hash", wasm_hash_mod);
+    wasm_documents.addImport("antfly_image", wasm_image_mod);
+    wasm_documents.addImport("antfly_pdf", wasm_pdf_mod);
     embedded_support_wasm_mod.addImport("antfly_documents", wasm_documents);
     const wasm_reader_config = b.createModule(.{
         .root_source_file = b.path("lib/readers/src/config.zig"),
