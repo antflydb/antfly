@@ -124,6 +124,7 @@ pub const Store = struct {
     publication_mutex: std.atomic.Mutex = .unlocked,
     published: ?*ReadView = null,
     published_poisoned: bool = false,
+    consolidation_requested: std.atomic.Value(bool) = .init(false),
     checkpoint_running: bool = false,
     unlocked_checkpoint: bool = false,
     background_checkpoint: bool = false,
@@ -198,15 +199,23 @@ pub const Store = struct {
 
     directory: ?*@import("source_location_directory.zig").Directory = null,
 
-    const CheckpointPhase = enum { stage, publication };
+    pub const CheckpointPhase = enum { stage, publication };
 
     fn waitCheckpointLocked(self: *Store) void {
+        if (!self.checkpoint_running) return;
+        _ = self.checkpoint_write_waiters.fetchAdd(1, .release);
+        defer _ = self.checkpoint_write_waiters.fetchSub(1, .release);
         while (self.checkpoint_running) {
             const observed = self.checkpoint_epoch.load(.acquire);
             self.mutex.unlock();
             self.waitCheckpointChange(observed);
             self.lock();
         }
+    }
+
+    fn checkpointWriterWaiting(ptr: *const anyopaque) bool {
+        const self: *const Store = @ptrCast(@alignCast(ptr));
+        return self.checkpoint_write_waiters.load(.acquire) != 0;
     }
 
     fn waitWriteAdmissionLocked(self: *Store) void {
@@ -235,7 +244,7 @@ pub const Store = struct {
         std.Io.Threaded.global_single_threaded.io().futexWaitUncancelable(u32, &self.checkpoint_epoch.raw, observed);
     }
 
-    fn notifyCheckpointFinished(self: *Store) void {
+    fn notifyCheckpointChange(self: *Store) void {
         _ = self.checkpoint_epoch.fetchAdd(1, .release);
         if (comptime @import("builtin").os.tag != .freestanding)
             std.Io.Threaded.global_single_threaded.io().futexWake(u32, &self.checkpoint_epoch.raw, std.math.maxInt(u32));
@@ -1762,7 +1771,7 @@ pub const Store = struct {
             if (self.checkpoint_running) self.waitCheckpointLocked();
             if (self.poisoned) return error.VectorPayloadStorePoisoned;
             // A cancelled mark no longer prevents flushing its growing WAL.
-            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked();
+            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked(false);
             return try budget.reserveScratch(bytes);
         };
     }
@@ -1949,7 +1958,7 @@ pub const Store = struct {
             const prior_generation = self.opened.store.manifest.?.latest_generation;
             const prior_epoch = self.checkpoint_epoch.load(.acquire);
             scratch_reservation = try self.reservePreparationLocked(records.items.len, bytes);
-            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked();
+            if (self.walNeedsAdmissionCheckpoint()) try self.checkpointLocked(false);
             if (self.opened.store.covered_source_sequence != prior_sequence or
                 self.opened.store.manifest.?.latest_generation != prior_generation or
                 self.checkpoint_epoch.load(.acquire) != prior_epoch)
@@ -2158,14 +2167,47 @@ pub const Store = struct {
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.checkpoint_running or self.marking != null or self.collection != null) return;
         if (!self.walAtCheckpointTarget()) return;
-        try self.checkpointSnapshotLocked(null);
+        try self.checkpointSnapshotLocked(null, false);
+    }
+
+    /// Serving generations already own a durable source snapshot. Coalesce
+    /// their requests to flatten the payloads on the storage maintenance lane.
+    pub fn requestConsolidation(self: *Store) void {
+        self.consolidation_requested.store(true, .release);
+    }
+
+    pub fn runRequestedConsolidation(self: *Store) !bool {
+        if (!self.consolidation_requested.swap(false, .acq_rel)) return false;
+        errdefer self.requestConsolidation();
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.collection != null or self.marking != null or self.checkpoint_running) {
+            self.requestConsolidation();
+            return false;
+        }
+        if (!try self.checkpointAndConsolidateLocked(true)) return error.Canceled;
+        return true;
     }
 
     pub fn checkpoint(self: *Store) !void {
+        return self.checkpointWithPolicy(false);
+    }
+
+    /// DB.sync permits concurrent reads during staging, including stores
+    /// configured to acquire read snapshots through the source mutex.
+    pub fn checkpointOnline(self: *Store) !void {
+        return self.checkpointWithPolicy(true);
+    }
+
+    fn checkpointWithPolicy(self: *Store, online: bool) !void {
         self.lock();
         defer self.mutex.unlock();
         if (self.collection != null or self.marking != null or self.checkpoint_running) return;
-        try self.checkpointLocked();
+        _ = try self.checkpointAndConsolidateLocked(online);
+    }
+
+    fn checkpointAndConsolidateLocked(self: *Store, online: bool) !bool {
+        try self.checkpointLocked(online);
         // Initial ingest deliberately accumulates disjoint runs. Once ANN
         // publishes a stable tip, establish the source base as well so every
         // serving lookup does not search the whole bootstrap delta chain.
@@ -2174,9 +2216,9 @@ pub const Store = struct {
         // at each enrichment completion.
         if (self.append_only) {
             self.refreshDirectory(false, true);
-            return;
+            return true;
         }
-        if (self.opened.readers.len == 0) return;
+        if (self.opened.readers.len == 0) return true;
         var input_bytes: u64 = 0;
         for (self.opened.blocks) |block| input_bytes += block.bytes().len;
         const current_shards = self.opened.store.manifest.?.shard_count;
@@ -2184,15 +2226,22 @@ pub const Store = struct {
         const bootstrap = self.opened.baseVectorCount() == 0;
         // Grow geometrically at stable publication boundaries. Shrinking an
         // established source belongs to collection, not every small update.
-        if (!bootstrap and target_shards <= current_shards) return;
-        if (self.usesPublishedReads() or self.unlocked_checkpoint) return self.checkpointSnapshotLocked(target_shards);
+        if (!bootstrap and target_shards <= current_shards) return true;
+        if (online or self.usesPublishedReads() or self.unlocked_checkpoint) {
+            self.checkpointSnapshotLocked(target_shards, online) catch |err| {
+                if (!online or err != error.Canceled) return err;
+                self.requestConsolidation();
+                return false;
+            };
+            return true;
+        }
         const started = time.monotonicNs();
         defer self.stats.checkpoint_ns += time.monotonicNs() -| started;
         const prior_generation = self.opened.store.manifest.?.latest_generation;
         errdefer if (self.opened.store.poisoned or self.opened.store.manifest.?.latest_generation != prior_generation) {
             self.setPoisoned(true);
         };
-        if (!try self.opened.compactDeltasToBaseWithShardCount(target_shards, 1024 * 1024)) return;
+        if (!try self.opened.compactDeltasToBaseWithShardCount(target_shards, 1024 * 1024)) return true;
         var next = try native.Store.openWithBlocksReusing(self.alloc, self.opened.store.storage, self.opened.store.root_dir, &self.opened);
         self.installOpened(&next) catch |err| {
             next.deinit();
@@ -2201,9 +2250,10 @@ pub const Store = struct {
         self.refreshDirectory(false, false);
         self.stats.checkpoint_bytes_read += input_bytes;
         for (self.opened.blocks) |block| self.stats.checkpoint_bytes_written += block.bytes().len;
+        return true;
     }
 
-    fn checkpointLocked(self: *Store) !void {
+    fn checkpointLocked(self: *Store, online: bool) !void {
         if (self.read_only) return error.ReadOnly;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.checkpoint_running) return;
@@ -2219,7 +2269,7 @@ pub const Store = struct {
             _ = try self.advanceCollectionLocked(@max(1024 * 1024, collectionStepBytes()));
             if (self.collection != null) return;
         }
-        if (self.usesPublishedReads() or self.unlocked_checkpoint) return self.checkpointSnapshotLocked(null);
+        if (online or self.usesPublishedReads() or self.unlocked_checkpoint) return self.checkpointSnapshotLocked(null, false);
         const started = time.monotonicNs();
         defer self.stats.checkpoint_ns += time.monotonicNs() -| started;
         const prior_generation = self.opened.store.manifest.?.latest_generation;
@@ -2243,7 +2293,7 @@ pub const Store = struct {
     /// Called with SourceLock held, and returns with it held on every path.
     /// One reserved generation excludes GC/checkpoint builders, but ordinary
     /// preparations can append while encoding and file I/O run on the cut.
-    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32) !void {
+    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32, yield_to_writers: bool) !void {
         if (self.checkpoint_running) return;
         if (base_shards == null and !self.opened.store.wal_has_mutations) return;
         // Seal the cut so publication can retain later WAL extents without
@@ -2270,7 +2320,7 @@ pub const Store = struct {
             self.lock();
             self.checkpoint_publishing = false;
             self.checkpoint_running = false;
-            self.notifyCheckpointFinished();
+            self.notifyCheckpointChange();
             self.stats.checkpoint_ns += time.monotonicNs() -| started;
         }
         self.mutex.unlock();
@@ -2280,8 +2330,14 @@ pub const Store = struct {
         defer if (base_build) |*build| build.deinit();
         var wal_build: ?native.StagedWalCheckpoint = null;
         defer if (wal_build) |*build| build.deinit();
+        // A primary writer can wait for bounded WAL admission while owning
+        // DB.apply. Yield optional base work so the writer can make progress.
+        const cancellation: @import("antfly_cancellation").CancellationToken = if (yield_to_writers)
+            .{ .ptr = self, .is_cancelled_fn = checkpointWriterWaiting }
+        else
+            .none;
         if (base_shards) |shards| {
-            base_build = try input.stageDeltasToBaseWithShardCount(shards, 1024 * 1024);
+            base_build = try input.stageDeltasToBaseCancellable(shards, 1024 * 1024, cancellation);
             if (base_build == null) return;
         } else {
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
@@ -2290,6 +2346,7 @@ pub const Store = struct {
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;
+        try cancellation.check();
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.opened.store.manifest.?.latest_generation != generation) return error.InvalidVectorBlockPublicationBoundary;
         // Fence the final WAL snapshot. New writers wait without holding
@@ -2335,8 +2392,10 @@ pub const Store = struct {
         self.stats.checkpoint_bytes_read += input_bytes;
         for (build.staged) |block| self.stats.checkpoint_bytes_written += block.bytes;
         const committed_at = time.monotonicNs();
-        // Retire files and old owners outside SourceLock too. The published
-        // generation is already usable; retained readers own their old files.
+        // Admit appends against the successor before retiring the old files.
+        // Keep the builder reservation until cleanup; readers own their leases.
+        self.checkpoint_publishing = false;
+        self.notifyCheckpointChange();
         self.mutex.unlock();
         locked = false;
         previous.deinit();
@@ -2550,7 +2609,7 @@ pub const Store = struct {
         }
         // Seal the cut before selecting segments; later preparations remain
         // in the WAL suffix preserved by publication.
-        if (self.selective_gc) try self.checkpointLocked();
+        if (self.selective_gc) try self.checkpointLocked(false);
         if (!self.selective_gc and self.opened.store.wal_committed_bytes > try self.opened.store.manifest.?.sealed_wals.bytes()) {
             // Finish any checkpoint that can release SourceLock BEFORE
             // selecting the primary snapshot. Otherwise a writer can commit
@@ -2567,7 +2626,7 @@ pub const Store = struct {
                 self.opened.deinit();
                 self.opened = successor;
                 successor_owned = false;
-            } else try self.checkpointLocked();
+            } else try self.checkpointLocked(false);
         }
         if (@import("builtin").is_test) if (self.mark_snapshot_test_hook) |hook| try hook.call(hook.ctx);
         // This is a one-pass ownership scan, not foreground working-set data.
@@ -6408,13 +6467,14 @@ test "source vector payloads transaction index allocation failures retain prior 
 }
 
 test "source vector payloads published readers and WAL suffix progress during checkpoint staging" {
-    try checkPublishedCheckpointProgress(false, .stage, false);
-    try checkPublishedCheckpointProgress(true, .stage, false);
-    try checkPublishedCheckpointProgress(false, .publication, false);
-    try checkPublishedCheckpointProgress(false, .stage, true);
+    try checkPublishedCheckpointProgress(false, .stage, false, false);
+    try checkPublishedCheckpointProgress(true, .stage, false, false);
+    try checkPublishedCheckpointProgress(false, .publication, false, false);
+    try checkPublishedCheckpointProgress(false, .stage, true, false);
+    try checkPublishedCheckpointProgress(true, .stage, true, true);
 }
 
-fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPhase, admission: bool) !void {
+fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPhase, admission: bool, yield_to_writers: bool) !void {
     var allocator_state: @import("test_allocator.zig").TestAllocator = .{};
     defer allocator_state.deinit();
     const alloc = allocator_state.allocator();
@@ -6423,6 +6483,7 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         var resume_work: std.atomic.Value(bool) = .init(false);
         var phase: Store.CheckpointPhase = .stage;
         var build_base: bool = false;
+        var yield_base: bool = false;
         var failure: ?anyerror = null;
         fn hook(_: *Store, current: Store.CheckpointPhase) !void {
             if (current != phase) return;
@@ -6432,7 +6493,7 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         fn run(source: *Store) void {
             source.lock();
             defer source.mutex.unlock();
-            source.checkpointSnapshotLocked(if (build_base) 128 else null) catch |err| {
+            source.checkpointSnapshotLocked(if (build_base) 128 else null, yield_base) catch |err| {
                 failure = err;
             };
         }
@@ -6441,6 +6502,7 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
     Interleave.resume_work.store(false, .monotonic);
     Interleave.phase = pause_phase;
     Interleave.build_base = base;
+    Interleave.yield_base = yield_to_writers;
     Interleave.failure = null;
     var memory = lsm.MemoryStorage.init(alloc);
     defer memory.deinit();
@@ -6534,7 +6596,10 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         writer = null;
         if (write.failure) |err| return err;
     }
-    if (Interleave.failure) |err| return err;
+    if (yield_to_writers) {
+        try std.testing.expectEqual(@as(?anyerror, error.Canceled), Interleave.failure);
+        try std.testing.expectEqual(@as(?u64, 0), source.opened.baseVectorCount());
+    } else if (Interleave.failure) |err| return err;
     try std.testing.expect(!source.checkpoint_running and !source.checkpoint_publishing);
     try std.testing.expect((try old.get(&ref2.digest, std.math.maxInt(u64), 1)) == .missing);
     var scratch: [2]f32 = undefined;
