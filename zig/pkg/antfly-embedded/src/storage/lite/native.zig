@@ -7322,6 +7322,8 @@ pub const NativeFile = struct {
     /// possibly at the same address" without an ABA hazard on the pointer.
     transaction_writes_generation: u64 = 0,
     flushing_transaction: bool = false,
+    /// A redo fold is replaying already-committed document mutations.
+    applying_redo_fold: bool = false,
     transaction_pages: ?*PageAllocator = null,
     /// §9 (redo + indexed reclamation): page ids `checkpointRedoLog`
     /// flushed from the overlay's page-shaped staging area (external
@@ -8425,7 +8427,7 @@ pub const NativeFile = struct {
 
     pub const SealProgress = enum { sealed, busy };
 
-    pub const SealCrashPoint = enum { before_tail_publish, after_data_sync, after_frontier_write, after_frontier_sync };
+    pub const SealCrashPoint = enum { before_tail_publish, after_data_sync, after_frontier_write, after_frontier_sync, cut_published, cut_erased };
 
     fn sealCrashPoint(self: *const NativeFile, point: SealCrashPoint) void {
         if (builtin.is_test) if (self.test_seal_crash) |crash| if (crash == point) std.c._exit(0);
@@ -8558,15 +8560,20 @@ pub const NativeFile = struct {
         // A seal of the whole tail landed first: it verified for that
         // sealer, so a racing reread here is wrong, not the tail.
         if (region.sealState().sealed_sequence >= tail.sequence) return error.NativeRedoLogCorrupt;
-        const capacity = self.header.redo_log_capacity;
-        const len: usize = @intCast(@min(@as(u64, redo_log.header_len), capacity - valid_end));
-        const zeros: [redo_log.header_len]u8 = @splat(0);
-        try self.file.writePositionalAll(io, zeros[0..len], self.header.redoOffset() + valid_end);
+        // The shortened boundary and the waiters' invalidation first: a
+        // sealer that runs after a crash anywhere below seals only to the
+        // cut, never to bytes about to be destroyed.
         var cut = tail;
         cut.sequence = valid_sequence;
         cut.end_offset = valid_end;
         region.publishAppendedTail(cut);
         region.noteCut();
+        self.sealCrashPoint(.cut_published);
+        const capacity = self.header.redo_log_capacity;
+        const len: usize = @intCast(@min(@as(u64, redo_log.header_len), capacity - valid_end));
+        const zeros: [redo_log.header_len]u8 = @splat(0);
+        try self.file.writePositionalAll(io, zeros[0..len], self.header.redoOffset() + valid_end);
+        self.sealCrashPoint(.cut_erased);
     }
 
     pub const PendingSeal = struct { sequence: u64, cut_generation: u32 };
@@ -9990,6 +9997,10 @@ pub const NativeFile = struct {
                         return std.mem.order(u8, a.key, b.key) == .lt;
                     }
                 }.less);
+                // The folded history already carries each change's agenda
+                // marker, and any later acknowledgement of it.
+                self.applying_redo_fold = true;
+                defer self.applying_redo_fold = false;
                 try self.putDocumentBatch(docs.items);
             } else {
                 var batch = try std.ArrayListUnmanaged(CatalogMutation).initCapacity(self.allocator, applied.items.len);
@@ -11838,6 +11849,11 @@ pub const NativeFile = struct {
                     // A handle in this process may have appended the cut
                     // records: their sequences go to the next commits.
                     redo.shared.discardUnsealedSuffix(io, kept + 1);
+                } else {
+                    // Another process may have published this cut and died.
+                    // A handle here can still hold the versions it removed.
+                    const boundary = @max(tail.sequence, floor, covered);
+                    if (redo.shared.newestVersion(io) > boundary) redo.shared.discardUnsealedSuffix(io, boundary + 1);
                 }
                 adopted_unsealed = @max(scan.last_sequence orelse 0, floor) > @max(seal.frontier.sequence, covered);
             } else if (seal.frontier.sequence > redo.checkpoint_sequence and
@@ -17035,7 +17051,7 @@ pub const NativeFile = struct {
         // All backends and SQL/DDL producers meet at this physical writer.
         // A standalone schema write also uses a transaction, so no crash can
         // expose recovery work without its agenda marker (or vice versa).
-        if (self.header.indexed_reclamation and !self.flushing_transaction) {
+        if (self.header.indexed_reclamation and !self.flushing_transaction and !self.applying_redo_fold) {
             const tracked = for (mutations) |mutation| {
                 if (recovery_agenda.namespace(mutation.key) != null) break true;
             } else false;
@@ -24153,6 +24169,16 @@ pub const NativeFile = struct {
             return error.OutcomeUnknown;
         };
 
+        // The slot being left keeps any provisional bumps it took while
+        // active (redo commits, adopted page bounds), which its disk bytes
+        // never had: a reader opened now would hold the disk copy, and the
+        // headers must compare equal. Take the inactive slot from disk.
+        // Slot pages sit in the reserved prefix, so no size check (or stat).
+        const left_slot = self.header.active_checkpoint;
+        if (left_slot != next_slot) {
+            const on_disk = loadCheckpointSlot(self.file, io, self.header.page_size, std.math.maxInt(u64), left_slot);
+            if (validCheckpointSlot(on_disk)) self.header.checkpoints[left_slot] = on_disk;
+        }
         self.header.checkpoints[next_slot] = checkpoint;
         self.header.active_checkpoint = next_slot;
         // perf/lwa-read-audit: a durable publish must leave the active
@@ -25053,14 +25079,17 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     const valid_end = start + outcome.valid_bytes;
     const valid_sequence = outcome.last_sequence orelse sealed_through;
     if (valid_sequence != tail.sequence or valid_end != tail.end_offset) {
-        const len: usize = @intCast(@min(@as(u64, redo_log.header_len), header.redo_log_capacity - valid_end));
-        const zeros: [redo_log.header_len]u8 = @splat(0);
-        try file.writePositionalAll(io, zeros[0..len], header.redoOffset() + valid_end);
+        // Publish the shortened boundary before destroying bytes, as
+        // `cutAppendedTail` does.
         var cut = tail;
         cut.sequence = valid_sequence;
         cut.end_offset = valid_end;
         region.publishAppendedTail(cut);
         region.noteCut();
+        if (builtin.is_test) if (test_dead_cut_crash) std.c._exit(0);
+        const len: usize = @intCast(@min(@as(u64, redo_log.header_len), header.redo_log_capacity - valid_end));
+        const zeros: [redo_log.header_len]u8 = @splat(0);
+        try file.writePositionalAll(io, zeros[0..len], header.redoOffset() + valid_end);
         if (valid_sequence <= sealed_through) return;
     }
     errdefer region.poisonSeal(@max(sealed_through, state.sealed_sequence));
@@ -38982,6 +39011,9 @@ var test_stale_writer_full_scans: u32 = 0;
 var test_seal_count: u32 = 0;
 var test_seal_barrier_completions: u32 = 0;
 pub var test_page_bound_raises: u32 = 0;
+/// Fork tests: dead-writer recovery exits after publishing a cut and
+/// before erasing the cut bytes.
+var test_dead_cut_crash: bool = false;
 var test_redo_resync_start: u64 = 0;
 var test_redo_recovery_start: u64 = 0;
 
@@ -42955,6 +42987,63 @@ test "lite commit sealing: a later holder adopts a dead peer's unsealed tail and
 // §5.5: a published tail that no longer verifies (a power loss took its
 // bytes) is cut at the last valid record; a waiter from before the cut
 // cannot know its outcome.
+// §5.5: a takeover that dies part way through cutting a torn tail. The cut
+// is published, and its waiters invalidated, before any byte is destroyed,
+// so whichever point it dies at, the next sealer seals only to the cut and
+// cold recovery verifies the frontier.
+test "lite commit sealing: a takeover killed mid-cut never seals the discarded bytes" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]NativeFile.SealCrashPoint{ .cut_published, .cut_erased }) |point| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "seal-cut-crash.aflite");
+        defer a.free(path);
+        {
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            defer setup.close();
+            try setup.putDocument("before", "zero");
+        }
+        var writer = try openPipelinedForTest(path);
+        defer writer.close();
+        _ = try appendPipelinedForTest(&writer, path, "kept", "one");
+        const torn_at = writer.header.redoOffset() + writer.redo.?.writer.tail;
+        const lost = try appendPipelinedForTest(&writer, path, "lost", "two");
+        // Damage the record's body, not its header: only the cut erases it.
+        const garbage: [8]u8 = @splat(0xa5);
+        try writer.file.writePositionalAll(io, &garbage, torn_at + redo_log.header_len + 4);
+
+        const child = std.c.fork();
+        if (child == 0) {
+            var successor = openPipelinedForTest(path) catch std.c._exit(1);
+            const region = (successor.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
+            region.reclaimLivenessAfterFork() catch std.c._exit(3);
+            var lease = lockWriterPathWithIo(std.testing.allocator, io, path) catch std.c._exit(4);
+            _ = &lease;
+            successor.test_seal_crash = point;
+            successor.beginTransaction() catch std.c._exit(5);
+            std.c._exit(6);
+        }
+        try std.testing.expect(child > 0);
+        try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+
+        const region = (try writer.regionForInode()).?;
+        try std.testing.expectEqual(lost.sequence - 1, region.readAppendedTail().?.sequence);
+        try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
+        var next = try openPipelinedForTest(path);
+        defer next.close();
+        const after = try appendPipelinedForTest(&next, path, "after", "three");
+        try next.sealThrough(after.sequence, after.cut_generation);
+
+        var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+        defer reopened.close();
+        try expectRedoDocument(&reopened, "kept", "one");
+        try expectRedoDocument(&reopened, "lost", null);
+        try expectRedoDocument(&reopened, "after", "three");
+    }
+}
+
 test "lite commit sealing: a torn published tail is cut and its waiter gets an unknown outcome" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;

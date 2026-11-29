@@ -306,11 +306,35 @@ const CatalogWrite = struct {
     }
 };
 
+/// `<base>/indexes/<name>/index`, the fence scope of an index's files and
+/// definitions (`Store.submitIndexPlanForScopes`), or null outside one.
+fn indexScope(buffer: []u8, path: []const u8) ?[]const u8 {
+    const marker = "/indexes/";
+    const at = std.mem.indexOf(u8, path, marker) orelse return null;
+    const name_start = at + marker.len;
+    const name_end = name_start + (std.mem.indexOfScalar(u8, path[name_start..], '/') orelse return null);
+    return std.fmt.bufPrint(buffer, "{s}/index", .{path[0..name_end]}) catch null;
+}
+
+/// A detached writer's file write must not land over a newer owner's
+/// version of that index (redo-diverted writes leave the catalog root that
+/// admission compares in place); the per-index fence refuses it.
+fn submitCatalogWrite(self: *Store, mutation: *CatalogWrite, durable: bool) !void {
+    var first: [512]u8 = undefined;
+    var second: [512]u8 = undefined;
+    const scope = indexScope(&first, mutation.path);
+    const target = if (mutation.kind == .rename) indexScope(&second, mutation.value) else null;
+    if (scope != null and target != null and !std.mem.eql(u8, scope.?, target.?))
+        return self.docs.submitIndexMutationForScopes(&.{ scope.?, target.? }, mutation, CatalogWrite.apply);
+    if (scope orelse target) |only| return self.docs.submitIndexMutationForScope(only, mutation, CatalogWrite.apply, durable);
+    return self.docs.submitIndexMutation(mutation, CatalogWrite.apply, durable);
+}
+
 fn writeFileReserved(self: *Store, path: []const u8, contents: []const u8) !void {
     const wal_trace_scope = wal_trace.scope(.vfs_write);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .put, .path = path, .value = contents };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn appendFileAbsolute(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool) !void {
@@ -319,7 +343,7 @@ fn appendFileAbsolute(ptr: *anyopaque, path: []const u8, contents: []const u8, s
     const wal_trace_scope = wal_trace.scope(.vfs_append);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .append, .path = path, .value = contents };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, sync);
+    try submitCatalogWrite(self, &mutation, sync);
 }
 
 fn beginAtomicWrite(ptr: *anyopaque, allocator: Allocator, path: []const u8) !AtomicWriteSink {
@@ -336,7 +360,7 @@ fn renameAbsolute(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) !
     const wal_trace_scope = wal_trace.scope(.vfs_rename);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .rename, .path = old_path, .value = new_path };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn deleteFileAbsolute(ptr: *anyopaque, path: []const u8) !void {
@@ -345,7 +369,7 @@ fn deleteFileAbsolute(ptr: *anyopaque, path: []const u8) !void {
     const wal_trace_scope = wal_trace.scope(.vfs_delete);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .delete, .path = path };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn deleteTree(ptr: *anyopaque, path: []const u8) !void {

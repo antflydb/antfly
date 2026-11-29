@@ -159,8 +159,10 @@ The append stage and the seal stage are scheduled independently.
 - A leader appends every group it drains. Appended batches queue for the seal stage.
 - One seal stage runner seals the newest batch, which covers all queued batches, and then completes them.
 - A handoff waits only until admission is closed and the last admitted append is published. When no leader is running, it drives the append stage itself, without sealing.
-- After the lease goes, the releasing lane runs the seal stage (`sealAfterHandoff`), so a group with no waiters still becomes durable with no later writer.
+- After the lease goes, the releasing lane runs the seal stage (`sealAfterHandoff`), so a group with no waiters still becomes durable with no later writer. It checks the lane back in first, and keeps the store alive with its own pin, so a same-process checkout never waits behind the seal.
 - Waiters whose batch is appended help run the seal stage too.
+- A leader that keeps appending seals once it has queued a few batches (`max_unsealed_batches`), so sustained appends cannot defer the first seal indefinitely.
+- Group sync timing is shared by append and seal leaders, so it is an atomic.
 
 A lease release no longer needs durability. It needs every drained member's
 records appended and `A` published, which `prepareLeaseHandoff` guarantees. The `store.sync()` at the
@@ -180,9 +182,11 @@ A new holder's resync:
      them first.
    - If verification stops early, take the seal lock and re-read `A` (a
      concurrent seal may have covered it). Then cut the log at the last
-     valid record: zero the next header and sync. Publish the shortened `A`,
-     then bump `cut_generation` and `seal_epoch` so that waiters from before
-     the cut get `OutcomeUnknown`.
+     valid record. Publish the shortened `A`, bump `cut_generation` and
+     `seal_epoch` (waiters from before the cut get `OutcomeUnknown`), and
+     only then zero the next header and sync. A crash between the two
+     leaves a published boundary at the last valid record, with the
+     discarded bytes still intact behind it but never sealed.
 3. If there is no `A` (a fresh region), behave as today.
 
 This settles the question the review raised. The next holder never has to
@@ -235,7 +239,8 @@ patterns), with the child killed at each boundary:
 6. during takeover: after adopting `A`, before its own append; and after
    appending behind an adopted tail, before sealing;
 7. a torn tail behind a published `A` (bytes zeroed) is cut, and the waiter
-   above the cut gets `OutcomeUnknown`;
+   above the cut gets `OutcomeUnknown`; a takeover killed after publishing
+   the cut, before erasing the bytes, never seals the discarded records;
 8. a barrier failure in one process (`test_fail_redo_sync` or
    `test_fail_redo_frontier_sync`) poisons every process, preserves the
    acknowledged prefix, and refuses later appends until a cold reopen;

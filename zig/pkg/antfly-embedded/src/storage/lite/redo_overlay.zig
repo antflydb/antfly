@@ -290,6 +290,8 @@ pub const SharedRedoOverlay = struct {
     /// next append (`NativeFile.refreshIfWriterBaseStale`), so no record
     /// below it is ever missing. An opener replays the log past it.
     applied_through: std.atomic.Value(u64) = .init(0),
+    /// The highest sequence of any version held, own appends included.
+    newest_version: u64 = 0,
     /// Highest sequence a catch-up has decoded into this overlay. Recovery
     /// can resume past it even before the recovered state is published.
     decoded_through: std.atomic.Value(u64) = .init(0),
@@ -675,9 +677,26 @@ pub const SharedRedoOverlay = struct {
 
     /// Caller holds `mutex` (or populates before the overlay is shared).
     fn noteScopeLocked(self: *SharedRedoOverlay, root: u8, key: []const u8, sequence: u64, is_delete: bool) void {
-        if (root != index_root or !std.mem.startsWith(u8, key, catalog_key_prefix)) return;
-        const rest = key[catalog_key_prefix.len..];
-        const scope = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return];
+        self.newest_version = @max(self.newest_version, sequence);
+        if (root != index_root) return;
+        var buffer: [512]u8 = undefined;
+        const scope = if (std.mem.startsWith(u8, key, catalog_key_prefix)) sink: {
+            const rest = key[catalog_key_prefix.len..];
+            break :sink rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return];
+        } else definitions: {
+            // `<base>/indexes/<name>/...`: the index's definitions and files,
+            // fenced under the same `<base>/indexes/<name>/index` scope as its
+            // sink records. A redo-diverted write leaves the physical
+            // catalog root, which admission compares, in place.
+            const marker = "/indexes/";
+            const at = std.mem.indexOf(u8, key, marker) orelse return;
+            const name_start = at + marker.len;
+            const name_end = name_start + (std.mem.indexOfScalar(u8, key[name_start..], '/') orelse return);
+            break :definitions std.fmt.bufPrint(&buffer, "{s}/index", .{key[0..name_end]}) catch {
+                self.scope_untracked = @max(self.scope_untracked, sequence);
+                return;
+            };
+        };
         const gop = self.scope_latest.getOrPut(owned_allocator, scope) catch {
             self.scope_untracked = @max(self.scope_untracked, sequence);
             return;
@@ -847,9 +866,17 @@ pub const SharedRedoOverlay = struct {
     /// Drop the abandoning writer's unpublished versions while it still
     /// owns the inode's writer lease. A valid on-disk frontier can recover
     /// them later. Until then a successor is free to reuse their sequences.
+    /// See `newest_version`.
+    pub fn newestVersion(self: *SharedRedoOverlay, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.newest_version;
+    }
+
     pub fn discardUnsealedSuffix(self: *SharedRedoOverlay, io: std.Io, from: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.newest_version = @min(self.newest_version, from -| 1);
 
         const allocator = owned_allocator;
         for (&self.changes) |*history| {
@@ -898,6 +925,7 @@ pub const SharedRedoOverlay = struct {
             scope.latest_put = @min(scope.latest_put, sealed_through);
         }
         self.scope_untracked = @min(self.scope_untracked, sealed_through);
+        self.newest_version = @min(self.newest_version, sealed_through);
         _ = self.applied_through.fetchMin(sealed_through, .acq_rel);
         _ = self.decoded_through.fetchMin(sealed_through, .acq_rel);
         _ = self.replay_epoch.fetchAdd(1, .acq_rel);

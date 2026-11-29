@@ -3372,6 +3372,8 @@ pub const Store = struct {
     seal_tail: ?*MutationRequest = null,
     seal_context: ?native.NativeFile.SealContext = null,
     seal_running: bool = false,
+    /// Batches on the seal list.
+    seal_batches: usize = 0,
     /// Group-commit bounds (WS2): at most this many staged requests, or this
     /// many estimated bytes, join one native transaction/fsync. A single
     /// request larger than `group_max_bytes` still forms its own group of
@@ -3473,8 +3475,9 @@ pub const Store = struct {
     pending_admission_hint: ?PendingAdmissionHint = null,
     /// Duration of the last durable group commit; bounds how long a leader
     /// waits for a staging writer (`driveMutationCoordinator`). Written by
-    /// the leader only.
-    last_group_sync_ns: i96 = 0,
+    /// the append leader, or the seal stage, which may run alongside it:
+    /// atomic, nanoseconds, saturated.
+    last_group_sync_ns: std.atomic.Value(u64) = .init(0),
     /// Set on a maintenance snapshot's store (lite-writer-authority.md
     /// W1, W3): the snapshot computes on its own pinned state, but every
     /// write it makes -- queued commits and direct store maintenance -- is
@@ -5549,7 +5552,8 @@ pub const Store = struct {
                     image.report.reclaimed_bytes = image.report.before_size -| image.report.after_size;
                     image.prepared.no_sync = self.file.no_sync;
                     image.prepared.skip_barriers = self.file.skip_barriers;
-                    try image.prepared.finishPublicationSequence(self.file.activeCheckpoint().commit_sequence + 1, image.prepared.activeCheckpoint());
+                    const publication_sequence = self.file.activeCheckpoint().commit_sequence + 1;
+                    try image.prepared.finishPublicationSequence(publication_sequence, image.prepared.activeCheckpoint());
                     image.report.after_size = (try image.prepared.file.stat(io)).size;
                     image.report.reclaimed_bytes = image.report.before_size -| image.report.after_size;
                     var retirement_fence: ?inode_lock.Handle = null;
@@ -5563,6 +5567,13 @@ pub const Store = struct {
                         if (region.minimumPinnedSequence() != null) return error.FileBusy;
                     }
                     try self.admitPreparedGenerationAssumeLockedWithCancel(&image.prepared, if (replaces_redo) 0 else image.report.before_size, cancel);
+                    // Admission loads the private image's allocator, which can
+                    // commit there (a journaled slot only). Republish both
+                    // slots so the adopted header is the one on disk: a later
+                    // instance opened from the path must start at it.
+                    const admitted = image.prepared.activeCheckpoint();
+                    if (admitted.commit_sequence != publication_sequence)
+                        try image.prepared.finishPublicationSequence(@max(publication_sequence, admitted.commit_sequence), admitted);
                     const old_handle = self.file.file.handle;
                     const retained_old = self.currentGenerationHasReaders();
                     defer if (self.file.file.handle != old_handle) {
@@ -5911,8 +5922,9 @@ pub const Store = struct {
             const io = self.store.file.runtime();
             self.store.commit_mutex.lockUncancelable(io);
             while (!self.request.done) {
-                // Appended with nobody sealing (a handoff appended it): seal.
-                if (self.request.appended and !self.store.seal_running and self.store.seal_head != null) {
+                // Appended batches with nobody sealing: any waiter seals them,
+                // its own or earlier ones, while the leader keeps appending.
+                if (!self.store.seal_running and self.store.seal_head != null) {
                     self.store.commit_mutex.unlock(io);
                     self.store.runSealStage();
                     self.store.commit_mutex.lockUncancelable(io);
@@ -6788,7 +6800,7 @@ pub const Store = struct {
         while (true) {
             self.commit_mutex.lockUncancelable(io);
             if (self.pending_admission_hint) |hint| {
-                const budget = @min(pending_admission_max_wait_ns, self.last_group_sync_ns);
+                const budget = @min(pending_admission_max_wait_ns, @as(i96, self.last_group_sync_ns.load(.monotonic)));
                 while (pending_admission_waited_ns < budget and self.non_ride_along_pending_count != 0 and hint.active(hint.ptr)) {
                     self.commit_mutex.unlock(io);
                     io.sleep(.fromNanoseconds(@intCast(pending_admission_poll_ns)), .awake) catch {};
@@ -6820,9 +6832,14 @@ pub const Store = struct {
                 self.queueForSealLocked(head, pending);
                 const stop_here = if (own_request) |req| (req.done or req.appended) and self.non_ride_along_pending_count == 0 else false;
                 if (stop_here) self.commit_draining = false;
+                // Bounded: a leader kept appending by a steady queue seals
+                // once this many batches wait and nobody else is sealing.
+                self.seal_batches += 1;
+                const seal_now = seal and !stop_here and !self.seal_running and self.seal_batches >= max_unsealed_batches;
                 self.commit_ready.broadcast(io);
                 self.commit_mutex.unlock(io);
                 if (stop_here) break;
+                if (seal_now) self.runSealStage();
                 continue;
             }
             self.commit_ready.broadcast(io);
@@ -7193,7 +7210,7 @@ pub const Store = struct {
             index_only = index_only and item.index_only;
             artifact_lease_only = artifact_lease_only and item.artifact_lease;
         }
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
+        try self.enterWriterAdmission(if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
         defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
         lockStore(self);
         defer self.mutex.unlock();
@@ -7296,7 +7313,7 @@ pub const Store = struct {
         // (lite-cross-process-commit-sealing.md).
         const pipelined = durable and self.pipelineSeal();
         try self.file.commitTransactionWithDurability(durable and !pipelined, .{ .context = &sync_gate, .release = releaseStoreMutexForSync, .reacquire = reacquireStoreMutexAfterSync });
-        if (durable and !pipelined) self.last_group_sync_ns = std.Io.Clock.awake.now(self.file.runtime()).nanoseconds - commit_started;
+        if (durable and !pipelined) self.noteGroupSync(commit_started);
         // Regression-B test hook: stamp every member with the sequence this
         // group's commit just landed at, while `self.mutex` is still held
         // (acquired at this function's top) so no other group can have
@@ -7322,6 +7339,13 @@ pub const Store = struct {
             return false;
         };
         return true;
+    }
+
+    const max_unsealed_batches = 4;
+
+    fn noteGroupSync(self: *Store, started: i96) void {
+        const elapsed = std.Io.Clock.awake.now(self.file.runtime()).nanoseconds - started;
+        self.last_group_sync_ns.store(@intCast(std.math.clamp(elapsed, 0, std.math.maxInt(u64))), .monotonic);
     }
 
     fn queueForSealLocked(self: *Store, head: *MutationRequest, seal: native.NativeFile.SealContext) void {
@@ -7352,6 +7376,7 @@ pub const Store = struct {
             self.seal_head = null;
             self.seal_tail = null;
             self.seal_context = null;
+            self.seal_batches = 0;
             self.commit_mutex.unlock(io);
 
             const result = self.sealGroup(context);
@@ -7392,7 +7417,7 @@ pub const Store = struct {
     fn sealGroup(self: *Store, seal: native.NativeFile.SealContext) !void {
         const started = std.Io.Clock.awake.now(self.file.runtime()).nanoseconds;
         try seal.sealThrough();
-        self.last_group_sync_ns = std.Io.Clock.awake.now(self.file.runtime()).nanoseconds - started;
+        self.noteGroupSync(started);
         lockStoreExclusive(self);
         defer self.mutex.unlock();
         self.file.settleSealed();
@@ -7468,7 +7493,7 @@ pub const Store = struct {
 
     pub fn reserveWriterSlot(self: *Store) !void {
         if (self.read_only) return error.ReadOnly;
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .primary);
+        try self.enterWriterAdmission(.primary);
         errdefer if (self.writer_admission) |admission| admission.leave(admission.ptr);
         const io = self.file.runtime();
         self.writer_mutex.lockUncancelable(io);
@@ -7478,9 +7503,19 @@ pub const Store = struct {
         self.writer_ticketed = false;
     }
 
+    /// Enters the configured admission, if any. One withdrawn after this
+    /// writer read it admits nothing, so its paired leave finds none either.
+    fn enterWriterAdmission(self: *Store, scope: PublicationScope) !void {
+        const admission = self.writer_admission orelse return;
+        admission.enter(admission.ptr, scope) catch |err| switch (err) {
+            error.WriterAdmissionWithdrawn => return,
+            else => return err,
+        };
+    }
+
     pub fn reserveWriterSlotYielding(self: *Store) !void {
         if (self.read_only) return error.ReadOnly;
-        if (self.writer_admission) |admission| try admission.enter(admission.ptr, .primary);
+        try self.enterWriterAdmission(.primary);
         errdefer if (self.writer_admission) |admission| admission.leave(admission.ptr);
         const io = self.file.runtime();
         self.writer_mutex.lockUncancelable(io);
