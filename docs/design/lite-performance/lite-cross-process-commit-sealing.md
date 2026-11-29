@@ -119,8 +119,11 @@ Run by a waiter holding the seal lock:
    then `syncRedoData()`.
 6. Publish `F = A`, bump `seal_epoch` and wake the waiters.
 
-A failure in step 4 or 5 sets the poison (with `F.sequence`), bumps
-`seal_epoch` and wakes the waiters.
+A failure in step 4 or 5 sets the poison, bumps `seal_epoch` and wakes the
+waiters. The poison keeps only the proven prefix: `sealed_sequence`, plus
+`F.sequence` when a synced proof matches `F` or this attempt's data barrier
+has already succeeded. A frontier a dead sealer wrote but never synced is
+readable, but not durable.
 
 The sealer does not need the appender's memory. A frontier needs only the run
 and `A`, and the bytes it covers carry their own record checksums, which
@@ -182,11 +185,19 @@ A new holder's resync:
      them first.
    - If verification stops early, take the seal lock and re-read `A` (a
      concurrent seal may have covered it). Then cut the log at the last
-     valid record. Publish the shortened `A`, bump `cut_generation` and
-     `seal_epoch` (waiters from before the cut get `OutcomeUnknown`), and
-     only then zero the next header and sync. A crash between the two
-     leaves a published boundary at the last valid record, with the
-     discarded bytes still intact behind it but never sealed.
+     valid record. Bump `cut_generation` and `seal_epoch` first (waiters
+     from before the cut get `OutcomeUnknown`), then publish the shortened
+     `A`, and only then zero the next header and sync.
+     - A crash after the bump leaves the long tail, which the next holder
+       cuts again. No holder ever adopts the shortened tail, and reuses a
+       cut sequence, under the old generation.
+     - A crash after the publication leaves the discarded bytes intact
+       behind the boundary, but never sealed.
+   - A process that held records above a cut, or saw a peer cut and reuse
+     their sequences, drops the overlay versions above the sealed prefix it
+     last observed before it replays or appends. Replay then restores what
+     survived. Every cut bumps `cut_generation`, so the overlay notices
+     even after a replacement has been sealed.
 3. If there is no `A` (a fresh region), behave as today.
 
 This settles the question the review raised. The next holder never has to

@@ -272,7 +272,7 @@ pub const PreparedPublication = struct {
     /// Exists only while one live writer fence excludes intervening commits.
     document_guards: ?*DocumentGuards = null,
     relational_rows: bool,
-    index_inputs_changed: bool = false,
+    index_inputs_changed: std.atomic.Value(bool) = .init(false),
     resolver_dependency: ?struct { table: []const u8, template: []const u8, table_id: ?u64, head: ?@import("resolver_authority.zig").Stamp } = null,
 
     fn current(self: *@This()) !*h.db_mod.DB {
@@ -450,14 +450,14 @@ pub const PreparedPublication = struct {
             if (file.sameDataFile(&snapshot.file)) {
                 if (snapshot.file.activeCheckpoint().index_catalog_root_page != file.activeCheckpoint().index_catalog_root_page) {
                     const unchanged = self.indexInputsUnchanged(&snapshot.file, file) catch false;
-                    if (!unchanged) self.index_inputs_changed = true;
+                    if (!unchanged) self.index_inputs_changed.store(true, .release);
                 }
                 snapshot.refreshIndexPublicationCheckpoint(file.header) catch {
-                    self.index_inputs_changed = true;
+                    self.index_inputs_changed.store(true, .release);
                 };
                 if (self.owner.current) |live_root| snapshot.file.inheritAllocatorVerification(&live_root.owned_lite_backend.?.native_docstore.?.file) catch {};
-            } else self.index_inputs_changed = true;
-        } else self.index_inputs_changed = true;
+            } else self.index_inputs_changed.store(true, .release);
+        } else self.index_inputs_changed.store(true, .release);
     }
 
     /// Index publication needs current catalog bytes, not a complete foreground
@@ -3825,37 +3825,13 @@ pub const Owner = struct {
         try enterMaintenanceWriter(ptr, .index);
     }
 
-    fn enterMaintenanceWriter(ptr: *anyopaque, scope: PublicationScope) !void {
-        const root: *h.Handle = @ptrCast(@alignCast(ptr));
-        // A hosted turn installs this admission on the serving store. A
-        // foreground writer can read it just before the turn withdraws it.
-        const self = root.maintenance_owner orelse return error.WriterAdmissionWithdrawn;
-        root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
-        defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
-        // A resolver publication can change index inputs before its replay
-        // watermark is saved. Fence subsequent immutable index work, while
-        // allowing primary transactions to read the rebased checkpoint and
-        // persist that completed progress. Otherwise replay repeats its own
-        // output forever without advancing its durable watermark. Checked
-        // before the nested shortcut: an index commit inside an outer hold
-        // must still be refused once that hold found its inputs changed.
-        if (scope == .index) if (root.maintenance_publication) |p| if (p.index_inputs_changed) {
-            self.publication_stats.index_input_refusals +|= 1;
-            return error.EnrichmentWaitCanceled;
-        };
-        if (root.maintenance_writer_references != 0) {
-            root.maintenance_writer_references += 1;
-            return;
-        }
-        if (self.stopping.load(.acquire)) return error.Canceled;
-        if (scope != .reclamation) self.gate.mutex.lockUncancelable(h.handleLockIo()) else if (!self.gate.mutex.tryLock()) return error.EnrichmentWaitCanceled;
-        errdefer self.gate.mutex.unlock(h.handleLockIo());
+    /// The admission checks, under the gate. Run again after any wait that
+    /// released it. Returns whether this is a hosted foreground write.
+    fn admissionState(root: *h.Handle, self: *Owner, scope: PublicationScope) !bool {
         // The turn withdraws it under the gate. Its caller never entered,
         // and must not leave, an admission that is gone.
         if (root.maintenance_owner != self) return error.WriterAdmissionWithdrawn;
         if (self.stopping.load(.acquire)) return error.Canceled;
-        self.publication_stats.attempts +|= 1;
-        errdefer self.publication_stats.refused +|= 1;
         // Bounded allocator service runs after detached publication/catalog
         // pins have been released and computes no document/index output.
         // A hosted turn computes on the serving root itself, so foreground
@@ -3865,23 +3841,58 @@ pub const Owner = struct {
         const requires_publication = scope != .reclamation and scope != .allocator_service and !hosted_foreground;
         if (requires_publication and root.maintenance_publication == null) return error.Canceled;
         if (self.current) |current| if (needsOutcomeReconciliation(current)) return error.EnrichmentWaitCanceled;
+        return hosted_foreground;
+    }
+
+    fn enterMaintenanceWriter(ptr: *anyopaque, scope: PublicationScope) !void {
+        const root: *h.Handle = @ptrCast(@alignCast(ptr));
+        // A hosted turn installs this admission on the serving store. A
+        // foreground writer can read it just before the turn withdraws it.
+        const self = root.maintenance_owner orelse return error.WriterAdmissionWithdrawn;
+        // Lock order: the gate, then the admission mutex. Nothing takes the
+        // gate while holding the admission mutex, which guards only the
+        // nested-hold bookkeeping and the input fence below.
+        {
+            root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
+            defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
+            // A resolver publication can change index inputs before its replay
+            // watermark is saved. Fence subsequent immutable index work, while
+            // allowing primary transactions to read the rebased checkpoint and
+            // persist that completed progress. Otherwise replay repeats its own
+            // output forever without advancing its durable watermark. Checked
+            // before the nested shortcut: an index commit inside an outer hold
+            // must still be refused once that hold found its inputs changed.
+            if (scope == .index) if (root.maintenance_publication) |p| if (p.index_inputs_changed.load(.acquire)) {
+                self.publication_stats.index_input_refusals +|= 1;
+                return error.EnrichmentWaitCanceled;
+            };
+            if (root.maintenance_writer_references != 0) {
+                root.maintenance_writer_references += 1;
+                return;
+            }
+        }
+        if (self.stopping.load(.acquire)) return error.Canceled;
+        if (scope != .reclamation) self.gate.mutex.lockUncancelable(h.handleLockIo()) else if (!self.gate.mutex.tryLock()) return error.EnrichmentWaitCanceled;
+        errdefer self.gate.mutex.unlock(h.handleLockIo());
+        // Every hold takes the gate, so none is active now.
+        std.debug.assert(root.maintenance_writer_references == 0);
+        _ = try admissionState(root, self, scope);
+        self.publication_stats.attempts +|= 1;
+        errdefer self.publication_stats.refused +|= 1;
         // See `skip_reuse_drain`'s own doc comment: this admission is for
         // `self.current` itself only in the hosted/non-independent case.
         self.skip_reuse_drain = self.current == root;
         defer self.skip_reuse_drain = false;
-        // Not across the lane wait: a local writer that holds the lane enters
-        // this admission before checking in. Holding this mutex there stalls
-        // both until the lease budget expires. The gate, held from here on
-        // except inside the wait, keeps every other non-nested admission out.
-        root.maintenance_admission_mutex.unlock(h.handleLockIo());
-        const acquired = if (scope == .reclamation) self.tryWriterLeaseAssumeLocked() else self.acquireMaintenancePathLeaseAssumeLocked();
-        root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
-        var lease = acquired catch |err| switch (err) {
+        // The lane wait releases the gate: a local writer that holds the lane
+        // enters this admission before checking in.
+        var lease = (if (scope == .reclamation) self.tryWriterLeaseAssumeLocked() else self.acquireMaintenancePathLeaseAssumeLocked()) catch |err| switch (err) {
             error.FileBusy, error.WouldBlock => return error.EnrichmentWaitCanceled,
             else => return err,
         };
         errdefer lease.close();
-        if (root.maintenance_writer_references != 0) return error.EnrichmentWaitCanceled;
+        // The turn may have ended, or its publication with it, meanwhile.
+        const hosted_foreground = try admissionState(root, self, scope);
+        const requires_publication = scope != .reclamation and scope != .allocator_service and !hosted_foreground;
         // The lease is lent by the lane (`lendLease`), which marked the lane
         // checked out; closing it checks the lane back in.
         const maintenance_store = root.owned_lite_backend.?.native_docstore.?;
@@ -3931,7 +3942,7 @@ pub const Owner = struct {
             // index's replay would starve every other index.
             if (file.activeCheckpoint().index_catalog_root_page != latest.activeCheckpoint().index_catalog_root_page) {
                 if (!try publication.indexInputsUnchanged(file, &latest)) {
-                    publication.index_inputs_changed = true;
+                    publication.index_inputs_changed.store(true, .release);
                     if (scope == .index) {
                         self.publication_stats.index_input_refusals +|= 1;
                         return error.EnrichmentWaitCanceled;
@@ -3945,7 +3956,7 @@ pub const Owner = struct {
         if (requires_publication) {
             const publication = root.maintenance_publication orelse return error.Canceled;
             publication.requireCurrentCatalog() catch |err| {
-                publication.index_inputs_changed = true;
+                publication.index_inputs_changed.store(true, .release);
                 return err;
             };
         }
@@ -3960,6 +3971,8 @@ pub const Owner = struct {
             return error.EnrichmentWaitCanceled;
         }
         if (scope == .allocator_service) self.publication_stats.allocator_service_admissions +|= 1;
+        root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
+        defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
         root.maintenance_writer_lease = lease;
         root.maintenance_writer_references = 1;
         root.maintenance_writer_scope = @backingInt(scope);
@@ -4761,7 +4774,7 @@ pub const Owner = struct {
         // A primary rebase may have fenced immutable index work without
         // making the replay driver itself fail. Retry on a fresh snapshot
         // even when its cached replay target looked complete this turn.
-        pending = pending or projected or publication.index_inputs_changed;
+        pending = pending or projected or publication.index_inputs_changed.load(.acquire);
         self.maintenance_round_pending = self.maintenance_round_pending or pending;
         const ttl_pending = self.maintenance_round_ttl_pending;
         if (self.maintenance_table_cursor == 0) {
@@ -9942,6 +9955,17 @@ test "capi native separate writer processes refresh full-text in place" {
     };
     @import("../storage/db/catalog/index_manager.zig").IndexManager.test_after_peer_delta_prepared = PreparedOffGuard.during;
     defer @import("../storage/db/catalog/index_manager.zig").IndexManager.test_after_peer_delta_prepared = null;
+    // So does the routing its install queues.
+    const SettleOffGuard = struct {
+        var count = std.atomic.Value(usize).init(0);
+        var guard_free = std.atomic.Value(bool).init(true);
+        fn during(entry: *@import("../storage/db/catalog/index_manager.zig").IndexManager.TextIndex) void {
+            _ = count.fetchAdd(1, .monotonic);
+            if (entry.apply_mutex.tryLock()) entry.apply_mutex.unlock() else guard_free.store(false, .monotonic);
+        }
+    };
+    @import("../storage/db/catalog/index_manager.zig").IndexManager.test_before_peer_delta_settle = SettleOffGuard.during;
+    defer @import("../storage/db/catalog/index_manager.zig").IndexManager.test_before_peer_delta_settle = null;
     xprocReleaseWithoutFold(owner);
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
@@ -9957,6 +9981,8 @@ test "capi native separate writer processes refresh full-text in place" {
     try std.testing.expect(owner.current.? == runtime_before);
     try std.testing.expect(PreparedOffGuard.count.load(.monotonic) > 0);
     try std.testing.expect(PreparedOffGuard.guard_free.load(.monotonic));
+    try std.testing.expect(SettleOffGuard.count.load(.monotonic) > 0);
+    try std.testing.expect(SettleOffGuard.guard_free.load(.monotonic));
     // This runtime still writes, and its write supersedes the child's. No
     // version the child overwrote comes back.
     try Search.write(id, "doc-0", "parentagain");

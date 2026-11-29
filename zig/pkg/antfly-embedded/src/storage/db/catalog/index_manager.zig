@@ -17821,12 +17821,17 @@ pub const IndexManager = struct {
             }) orelse return .refreshed;
             defer prepared.deinit(entry.persistent.alloc);
             if (builtin.is_test) if (test_after_peer_delta_prepared) |hook| hook(entry);
-            self.lockAtomicWithBackoff(entry.apply_mutex);
-            defer entry.apply_mutex.unlock();
-            const installed = entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
-                error.UnsupportedRefresh => return .reopen,
-                else => return err,
+            const installed = installed: {
+                self.lockAtomicWithBackoff(entry.apply_mutex);
+                defer entry.apply_mutex.unlock();
+                break :installed entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
+                    error.UnsupportedRefresh => return .reopen,
+                    else => return err,
+                };
             };
+            // After the guard: same-index writers need not wait for routing.
+            if (builtin.is_test) if (test_before_peer_delta_settle) |hook| hook(entry);
+            entry.persistent.settleVersionLocations();
             if (installed) return .refreshed;
         }
         return .reopen;
@@ -17835,6 +17840,10 @@ pub const IndexManager = struct {
     /// Runs between a connection refresh's preparation and its install,
     /// with no lock of the index held.
     pub var test_after_peer_delta_prepared: ?*const fn (entry: *TextIndex) void = null;
+
+    /// Runs before a connection refresh settles the routing its install
+    /// queued, with no lock of the index held.
+    pub var test_before_peer_delta_settle: ?*const fn (entry: *TextIndex) void = null;
 
     /// Caller holds the catalog shared; this takes the index's own mutex.
     fn refreshSparseIndexFromTipCatalogLocked(self: *IndexManager, name: []const u8, scope: []const u8, keys: []const native_catalog_backend.Mutation, file: *RefreshFile) !ScopeRefresh {

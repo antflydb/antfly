@@ -41,6 +41,51 @@ const ReadWorkspace = @import("read_workspace.zig").Workspace;
 const read_scratch = @import("../../segment_source.zig").Scratch;
 const bounded_cursor_test_documents: usize = 512;
 
+test "lite writer slot leaves the admission it entered, not a later one" {
+    const Admission = struct {
+        withdrawn: bool = false,
+        entered: usize = 0,
+        left: usize = 0,
+        fn enter(ptr: *anyopaque, _: PublicationScope) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (self.withdrawn) return error.WriterAdmissionWithdrawn;
+            self.entered += 1;
+        }
+        fn leave(ptr: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.left += 1;
+        }
+    };
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "admission-token.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .io = std.testing.io, .no_sync = true, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    var first: Admission = .{};
+    var second: Admission = .{};
+    defer store.writer_admission = null;
+    // A later turn installs a new callback while this write is in flight.
+    store.writer_admission = .{ .ptr = &first, .enter = Admission.enter, .leave = Admission.leave };
+    var write = try store.beginWrite();
+    store.writer_admission = .{ .ptr = &second, .enter = Admission.enter, .leave = Admission.leave };
+    try write.put("document", "value");
+    try write.commit();
+    // The group's own admission uses the current callback, balanced.
+    try std.testing.expectEqual(@as(usize, 1), first.entered);
+    try std.testing.expectEqual(@as(usize, 1), first.left);
+    try std.testing.expectEqual(second.entered, second.left);
+    // A withdrawn admission admits nothing, and nothing is left later.
+    second.withdrawn = true;
+    write = try store.beginWrite();
+    second.withdrawn = false;
+    try write.put("document", "again");
+    try write.commit();
+    try std.testing.expectEqual(second.entered, second.left);
+}
+
 test "lite detached writer admission fences documents and index catalogs" {
     const Admission = struct {
         denied: bool = false,
@@ -3601,6 +3646,9 @@ pub const Store = struct {
     test_groups_total: if (@import("builtin").is_test) std.atomic.Value(u64) else void = if (@import("builtin").is_test) .init(0) else {},
     test_group_members_total: if (@import("builtin").is_test) std.atomic.Value(u64) else void = if (@import("builtin").is_test) .init(0) else {},
     writer_admission: ?WriterAdmission = null,
+    /// The admission the current writer-slot holder entered, if any.
+    /// Guarded by `writer_mutex`.
+    slot_admission: ?WriterAdmission = null,
     /// Cleared when the file cannot pipeline seals (no shared region, no
     /// protected redo): its groups then sync under the lease.
     pipelined_seal_allowed: bool = true,
@@ -7210,8 +7258,8 @@ pub const Store = struct {
             index_only = index_only and item.index_only;
             artifact_lease_only = artifact_lease_only and item.artifact_lease;
         }
-        try self.enterWriterAdmission(if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
-        defer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const admission = try self.enterWriterAdmission(if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
+        defer leaveWriterAdmission(admission);
         lockStore(self);
         defer self.mutex.unlock();
         if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
@@ -7493,30 +7541,37 @@ pub const Store = struct {
 
     pub fn reserveWriterSlot(self: *Store) !void {
         if (self.read_only) return error.ReadOnly;
-        try self.enterWriterAdmission(.primary);
-        errdefer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const admission = try self.enterWriterAdmission(.primary);
+        errdefer leaveWriterAdmission(admission);
         const io = self.file.runtime();
         self.writer_mutex.lockUncancelable(io);
         defer self.writer_mutex.unlock(io);
         if (self.writer_active or self.next_writer_ticket != self.serving_writer_ticket) return error.FileBusy;
         self.writer_active = true;
         self.writer_ticketed = false;
+        self.slot_admission = admission;
     }
 
-    /// Enters the configured admission, if any. One withdrawn after this
-    /// writer read it admits nothing, so its paired leave finds none either.
-    fn enterWriterAdmission(self: *Store, scope: PublicationScope) !void {
-        const admission = self.writer_admission orelse return;
+    /// Enters the configured admission, if any, and returns the one entered:
+    /// its holder leaves exactly that one, even after the store's field
+    /// changes. One withdrawn after this writer read it admits nothing.
+    pub fn enterWriterAdmission(self: *Store, scope: PublicationScope) !?WriterAdmission {
+        const admission = self.writer_admission orelse return null;
         admission.enter(admission.ptr, scope) catch |err| switch (err) {
-            error.WriterAdmissionWithdrawn => return,
+            error.WriterAdmissionWithdrawn => return null,
             else => return err,
         };
+        return admission;
+    }
+
+    pub fn leaveWriterAdmission(admission: ?WriterAdmission) void {
+        if (admission) |entered| entered.leave(entered.ptr);
     }
 
     pub fn reserveWriterSlotYielding(self: *Store) !void {
         if (self.read_only) return error.ReadOnly;
-        try self.enterWriterAdmission(.primary);
-        errdefer if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const admission = try self.enterWriterAdmission(.primary);
+        errdefer leaveWriterAdmission(admission);
         const io = self.file.runtime();
         self.writer_mutex.lockUncancelable(io);
         defer self.writer_mutex.unlock(io);
@@ -7527,6 +7582,7 @@ pub const Store = struct {
         }
         self.writer_active = true;
         self.writer_ticketed = true;
+        self.slot_admission = admission;
     }
 
     /// Full release: the ordinary writer *slot* (WS2's early, opportunistic
@@ -7535,12 +7591,11 @@ pub const Store = struct {
     /// still coming for this transaction -- an abort, or a `commitStaged`
     /// that never reached staging. A transaction whose writes were *staged*
     /// and are now awaiting durability must instead release the slot via
-    /// `releaseWriterSlotKeepingAdmission` and defer `releaseAdmissionOnly`
+    /// `releaseWriterSlotKeepingAdmission` and leave the token it returns in
     /// to its own `StagedCommit.waitSequence` -- see that split's own doc
     /// comment for why.
     pub fn releaseWriterSlot(self: *Store) void {
-        self.releaseWriterSlotKeepingAdmission();
-        self.releaseAdmissionOnly();
+        leaveWriterAdmission(self.releaseWriterSlotKeepingAdmission());
     }
 
     /// Owner-level cross-instance/cross-process writer admission (set only
@@ -7563,8 +7618,10 @@ pub const Store = struct {
     /// must call this instead of `releaseWriterSlot`, then release
     /// admission itself, unconditionally exactly once, only after this
     /// transaction's own commit is confirmed durable -- see
-    /// `StagedCommit.waitSequence`'s own `releaseAdmissionOnly` call.
-    pub fn releaseWriterSlotKeepingAdmission(self: *Store) void {
+    /// `StagedCommit.waitSequence`, which leaves the returned token.
+    /// Returns the slot holder's admission, which it now owns and must
+    /// leave once.
+    pub fn releaseWriterSlotKeepingAdmission(self: *Store) ?WriterAdmission {
         const io = self.file.runtime();
         self.writer_mutex.lockUncancelable(io);
         defer {
@@ -7615,14 +7672,9 @@ pub const Store = struct {
         if (self.writer_ticketed) self.serving_writer_ticket +%= 1;
         self.writer_ticketed = false;
         self.writer_ready.broadcast(io);
-    }
-
-    /// The deferred half of `releaseWriterSlotKeepingAdmission` -- see its
-    /// own doc comment. A no-op when `writer_admission` is unset (every
-    /// ordinary, non-maintenance `Store`), so calling this unconditionally
-    /// from a durability-wait completion is harmless for those.
-    pub fn releaseAdmissionOnly(self: *Store) void {
-        if (self.writer_admission) |admission| admission.leave(admission.ptr);
+        const admission = self.slot_admission;
+        self.slot_admission = null;
+        return admission;
     }
 
     const NativeBackendStore = backend_adapter.Store(Store, Txn, Txn, Txn, .{
@@ -8359,6 +8411,9 @@ pub const Txn = struct {
         /// there is no `drive()` step here, only the wait.
         ride_along_ticket: ?Store.Ticket = null,
         context: ?*PrimaryCommitContext = null,
+        /// The writer admission this transaction entered, left once its
+        /// commit resolves.
+        admission: ?WriterAdmission = null,
 
         pub fn wait(self: StagedCommit) !void {
             _ = try self.waitSequence();
@@ -8387,10 +8442,9 @@ pub const Txn = struct {
             // different `NativeFile` instance on the same inode from
             // beginning its own transaction while this one's commit is
             // still in flight.
-            // The admission was taken on the store this transaction opened on,
-            // which is the forwarding store when its request was forwarded.
-            const admission_store: ?*Store = if (self.staged) |staged| (staged.origin orelse staged.store) else if (self.ride_along_ticket) |ticket| (ticket.origin orelse ticket.store) else null;
-            defer if (admission_store) |store| store.releaseAdmissionOnly();
+            // The token the transaction entered, not the store's current
+            // callback: a later turn may have installed another meanwhile.
+            defer Store.leaveWriterAdmission(self.admission);
             var sequence: u64 = 0;
             if (self.staged) |staged| {
                 staged.drive();
@@ -8519,17 +8573,18 @@ pub const Txn = struct {
             break :staged null;
         } else try store.enqueue(plan);
         self.releaseGenerationReadLock();
+        var admission: ?WriterAdmission = null;
         if (self.writer_reserved) {
             // Keep `writer_admission` held past this point: staging is not
             // durability. `StagedCommit.waitSequence` releases it once this
             // request's own ticket actually resolves -- see
             // `releaseWriterSlotKeepingAdmission`'s own doc comment
             // (perf/lwa-xproc-writers item 7).
-            store.releaseWriterSlotKeepingAdmission();
+            admission = store.releaseWriterSlotKeepingAdmission();
             self.writer_reserved = false;
         }
 
-        return .{ .allocator = allocator, .txn = self, .staged = staged, .ride_along_ticket = ride_along_ticket, .context = context };
+        return .{ .allocator = allocator, .txn = self, .staged = staged, .ride_along_ticket = ride_along_ticket, .context = context, .admission = admission };
     }
 
     pub fn commit(self: *Txn) !void {

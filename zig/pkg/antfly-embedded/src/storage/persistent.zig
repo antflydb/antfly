@@ -2231,6 +2231,7 @@ pub const PersistentIndex = struct {
     /// Refused while inline writes of this process are between commit and
     /// install: a peer may have retired or merged what they will publish.
     pub fn refreshPeerDelta(self: *PersistentIndex, changed: []const native_catalog_backend.Mutation) !void {
+        defer self.settleVersionLocations();
         // Built outside `lockStorage`; a publication landing meanwhile (a
         // merge) makes it stale, and it is built again.
         for (0..4) |_| {
@@ -2239,6 +2240,12 @@ pub const PersistentIndex = struct {
             if (try self.installPeerDelta(&prepared)) return;
         }
         return error.UnsupportedRefresh;
+    }
+
+    /// Finishes queued version routing, one bounded step per routing-lock
+    /// hold. Run without this index's apply guard.
+    pub fn settleVersionLocations(self: *PersistentIndex) void {
+        self.version_locations.settle(self.alloc);
     }
 
     /// A peer delta read and built without this index's locks: the
@@ -2466,13 +2473,16 @@ pub const PersistentIndex = struct {
     /// guard, which its writers and inline stagings take. Only validation,
     /// and swaps run here: kept segments' new tombstones are part of the
     /// published snapshot, so no reader sees the new copies without them.
+    ///
+    /// Routing work it queues (a table grow, rerouting) is left for
+    /// `settleVersionLocations`, which the caller runs after releasing the
+    /// apply guard: lookups use the old table and pending segments until
+    /// then, and the work can be proportional to every routed version.
     pub fn installPeerDelta(self: *PersistentIndex, prepared: *PreparedPeerDelta) !bool {
         const backend = switch (self.main_store_owner) {
             .native_catalog => |backend| backend,
             else => return error.UnsupportedRefresh,
         };
-        // Runs once the storage lock is released.
-        defer self.version_locations.settle(self.alloc);
         self.lockStorage();
         defer self.unlockStorage();
         // An inline write staged since preparation may still be waiting to
@@ -2627,6 +2637,8 @@ pub const PersistentIndex = struct {
     /// since it was read. The caller holds the index's apply lock, as for
     /// `installPreparedRefreshFromTip`; only validation and the swap run
     /// under it.
+    /// Like `installPeerDelta`, routing work is left for the caller's
+    /// `settleVersionLocations`.
     pub fn installRefreshFromChanges(self: *PersistentIndex, prepared: *PreparedChangeRefresh) !ChangeRefreshOutcome {
         if (prepared.needs_tip) return .needs_tip;
         const backend = switch (self.main_store_owner) {

@@ -8427,7 +8427,7 @@ pub const NativeFile = struct {
 
     pub const SealProgress = enum { sealed, busy };
 
-    pub const SealCrashPoint = enum { before_tail_publish, after_data_sync, after_frontier_write, after_frontier_sync, cut_published, cut_erased };
+    pub const SealCrashPoint = enum { before_tail_publish, after_data_sync, after_frontier_write, after_frontier_sync, cut_invalidated, cut_published, cut_erased };
 
     fn sealCrashPoint(self: *const NativeFile, point: SealCrashPoint) void {
         if (builtin.is_test) if (self.test_seal_crash) |crash| if (crash == point) std.c._exit(0);
@@ -8476,7 +8476,11 @@ pub const NativeFile = struct {
             region.noteSealed(frontier.sequence);
             return .sealed;
         }
-        const prefix = @max(state.sealed_sequence, previous.frontier.sequence);
+        // A failure acknowledges only what is proven durable. A readable
+        // frontier a dead sealer never synced is not, until this barrier.
+        var prefix = state.sealed_sequence;
+        if (region.hasSyncedFrontier(previous.frontier.sequence, previous.frontier.generation, previous.frontier.end_offset, self.durability_policy == .full_fsync))
+            prefix = @max(prefix, previous.frontier.sequence);
         errdefer region.poisonSeal(prefix);
         if (builtin.is_test) if (self.test_fail_redo_sync) |err| {
             self.test_fail_redo_sync = null;
@@ -8484,6 +8488,7 @@ pub const NativeFile = struct {
         };
         self.applyTestSyncDelay();
         try self.syncRedoData();
+        prefix = @max(prefix, previous.frontier.sequence);
         self.sealCrashPoint(.after_data_sync);
         const publication = try redoFrontierSlots(header).writeNext(self.file, io, previous, .{
             .generation = tail.salt,
@@ -8566,8 +8571,13 @@ pub const NativeFile = struct {
         var cut = tail;
         cut.sequence = valid_sequence;
         cut.end_offset = valid_end;
-        region.publishAppendedTail(cut);
+        // Invalidate first: a holder that adopts the shortened tail and
+        // reuses a cut sequence must never append under the old generation.
+        // A crash before the publication leaves the long tail, which the
+        // next holder cuts again.
         region.noteCut();
+        self.sealCrashPoint(.cut_invalidated);
+        region.publishAppendedTail(cut);
         self.sealCrashPoint(.cut_published);
         const capacity = self.header.redo_log_capacity;
         const len: usize = @intCast(@min(@as(u64, redo_log.header_len), capacity - valid_end));
@@ -10808,6 +10818,8 @@ pub const NativeFile = struct {
         }
         const mapped = region orelse return;
         const redo: *RedoCommitState = if (self.redo) |*r| r else return error.InvalidTransactionState;
+        // Its own resume position may sit past records the cut removed.
+        if (forgetCutOverlaySuffix(redo, mapped, io)) redo.tail_source = .unknown;
 
         var extent_fence: ?inode_lock.Handle = null;
         defer if (extent_fence) |fence| fence.release(io);
@@ -11648,6 +11660,17 @@ pub const NativeFile = struct {
         if (!self.skip_barriers) try self.file.sync(io);
     }
 
+    /// A cut anywhere since this process last looked may have removed
+    /// versions this process's overlay still holds, and a peer may have
+    /// reused their sequences. Drop the unsealed suffix before replay
+    /// decides what it can skip; replay restores whatever survived.
+    fn forgetCutOverlaySuffix(redo: *RedoCommitState, region: *shared_lock_region.Region, io: std.Io) bool {
+        const state = region.sealState();
+        const from = redo.shared.observeCut(io, state.cut_generation, state.sealed_sequence) orelse return false;
+        redo.shared.discardUnsealedSuffix(io, from);
+        return true;
+    }
+
     fn resyncRedoTailUnderAuthority(self: *NativeFile) anyerror!void {
         if (self.redo_frontier_uncertain) return error.OutcomeUnknown;
         const redo: *RedoCommitState = if (self.redo) |*r| r else return;
@@ -11685,6 +11708,9 @@ pub const NativeFile = struct {
         const region = self.regionForInode() catch null;
         const torn = if (region) |r| r.readLogStateChecked() == null else false;
         if (torn) redo.tail_source = .unknown;
+        if (region) |r| if (forgetCutOverlaySuffix(redo, r, self.runtimeIo())) {
+            redo.tail_source = .unknown;
+        };
         if (redo.tail_source == .own) return;
         const io = self.runtimeIo();
         const entry = self.inode_lock_ref.load(.acquire) orelse return error.InvalidTransactionState;
@@ -25079,21 +25105,28 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     const valid_end = start + outcome.valid_bytes;
     const valid_sequence = outcome.last_sequence orelse sealed_through;
     if (valid_sequence != tail.sequence or valid_end != tail.end_offset) {
-        // Publish the shortened boundary before destroying bytes, as
-        // `cutAppendedTail` does.
+        // Invalidate, then publish the shortened boundary, then destroy
+        // bytes, as `cutAppendedTail` does.
         var cut = tail;
         cut.sequence = valid_sequence;
         cut.end_offset = valid_end;
-        region.publishAppendedTail(cut);
         region.noteCut();
-        if (builtin.is_test) if (test_dead_cut_crash) std.c._exit(0);
+        if (builtin.is_test) if (test_dead_cut_crash == .cut_invalidated) std.c._exit(0);
+        region.publishAppendedTail(cut);
+        if (builtin.is_test) if (test_dead_cut_crash == .cut_published) std.c._exit(0);
         const len: usize = @intCast(@min(@as(u64, redo_log.header_len), header.redo_log_capacity - valid_end));
         const zeros: [redo_log.header_len]u8 = @splat(0);
         try file.writePositionalAll(io, zeros[0..len], header.redoOffset() + valid_end);
         if (valid_sequence <= sealed_through) return;
     }
-    errdefer region.poisonSeal(@max(sealed_through, state.sealed_sequence));
+    // Only proven durable state is acknowledged by a failure: the folded
+    // prefix, a synced frontier, and the frontier once this barrier lands.
+    var prefix = @max(checkpoint.redo_folded_through, state.sealed_sequence);
+    if (region.hasSyncedFrontier(previous.frontier.sequence, previous.frontier.generation, previous.frontier.end_offset, policy == .full_fsync))
+        prefix = @max(prefix, previous.frontier.sequence);
+    errdefer region.poisonSeal(prefix);
     if (policy) |durability| try antfly_platform.filesystem.syncData(file.handle, durability) else try file.sync(io);
+    prefix = @max(prefix, previous.frontier.sequence);
     const publication = try NativeFile.redoFrontierSlots(header).writeNext(file, io, previous, .{
         .generation = outcome.generation orelse tail.salt,
         .sequence = valid_sequence,
@@ -39013,7 +39046,7 @@ var test_seal_barrier_completions: u32 = 0;
 pub var test_page_bound_raises: u32 = 0;
 /// Fork tests: dead-writer recovery exits after publishing a cut and
 /// before erasing the cut bytes.
-var test_dead_cut_crash: bool = false;
+var test_dead_cut_crash: ?NativeFile.SealCrashPoint = null;
 var test_redo_resync_start: u64 = 0;
 var test_redo_recovery_start: u64 = 0;
 
@@ -42995,7 +43028,7 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
     if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
-    for ([_]NativeFile.SealCrashPoint{ .cut_published, .cut_erased }) |point| {
+    for ([_]NativeFile.SealCrashPoint{ .cut_invalidated, .cut_published, .cut_erased }) |point| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
         const path = try testPath(a, tmp, "seal-cut-crash.aflite");
@@ -43029,7 +43062,11 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
         try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
 
         const region = (try writer.regionForInode()).?;
-        try std.testing.expectEqual(lost.sequence - 1, region.readAppendedTail().?.sequence);
+        // Invalidation precedes the shortened tail: a crash between them
+        // leaves the long tail, which the next holder cuts again.
+        const left = if (point == .cut_invalidated) lost.sequence else lost.sequence - 1;
+        try std.testing.expectEqual(left, region.readAppendedTail().?.sequence);
+        try std.testing.expect(region.sealState().cut_generation != lost.cut_generation);
         try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
         var next = try openPipelinedForTest(path);
         defer next.close();
@@ -43042,6 +43079,54 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
         try expectRedoDocument(&reopened, "lost", null);
         try expectRedoDocument(&reopened, "after", "three");
     }
+}
+
+// A peer cuts a record this process appended, reuses its sequence and seals
+// the replacement before this process looks again. Its overlay must not keep
+// the discarded version, though replay would skip the sequence.
+test "lite commit sealing: a warm process drops a version a peer cut and replaced" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "seal-cut-replaced.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        defer setup.close();
+        try setup.putDocument("before", "zero");
+    }
+    var writer = try openPipelinedForTest(path);
+    defer writer.close();
+    _ = try appendPipelinedForTest(&writer, path, "kept", "one");
+    const torn_at = writer.header.redoOffset() + writer.redo.?.writer.tail;
+    const lost = try appendPipelinedForTest(&writer, path, "swap", "discarded");
+    const garbage: [8]u8 = @splat(0xa5);
+    try writer.file.writePositionalAll(io, &garbage, torn_at + redo_log.header_len + 4);
+
+    const child = std.c.fork();
+    if (child == 0) {
+        var peer = openPipelinedForTest(path) catch std.c._exit(1);
+        const region = (peer.regionForInode() catch std.c._exit(2)) orelse std.c._exit(2);
+        region.reclaimLivenessAfterFork() catch std.c._exit(3);
+        const replacement = appendPipelinedForTest(&peer, path, "swap", "replacement") catch std.c._exit(4);
+        if (replacement.sequence != lost.sequence) std.c._exit(5);
+        peer.sealThrough(replacement.sequence, replacement.cut_generation) catch std.c._exit(6);
+        std.c._exit(0);
+    }
+    try std.testing.expect(child > 0);
+    try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+
+    try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
+    // The tail is back at the cut sequence: nothing above it to evict.
+    try std.testing.expectEqual(lost.sequence, (try writer.regionForInode()).?.readAppendedTail().?.sequence);
+    try writer.refreshCrossProcessRedoOverlay();
+    try expectRedoDocument(&writer, "swap", "replacement");
+    var reader = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+    defer reader.close();
+    try expectRedoDocument(&reader, "swap", "replacement");
+    try expectRedoDocument(&reader, "kept", "one");
 }
 
 test "lite commit sealing: a torn published tail is cut and its waiter gets an unknown outcome" {
@@ -43131,6 +43216,51 @@ test "lite commit sealing: a failed seal barrier poisons every handle and keeps 
     var reopened = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
     defer reopened.close();
     try expectRedoDocument(&reopened, "acked", "one");
+}
+
+// A dead sealer's frontier that was written but never synced is not
+// durable: a later failed barrier must not acknowledge the commit it names.
+test "lite commit sealing: a failed seal never credits a dead sealer's unsynced frontier" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "seal-unsynced-frontier.aflite");
+    defer a.free(path);
+    {
+        var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+        defer setup.close();
+        try setup.putDocument("before", "zero");
+    }
+    var file = try openPipelinedForTest(path);
+    defer file.close();
+    const acked = try appendPipelinedForTest(&file, path, "acked", "one");
+    try file.sealThrough(acked.sequence, acked.cut_generation);
+    file.settleSealed();
+    const region = (try file.regionForInode()).?;
+
+    // Two commits appended; a sealer died after writing the frontier for
+    // the first and before syncing it: readable, with no proof or watermark.
+    const dead = try appendPipelinedForTest(&file, path, "dead", "unsynced");
+    const dead_tail = region.readAppendedTail().?;
+    const later = try appendPipelinedForTest(&file, path, "later", "two");
+    {
+        const previous = (try NativeFile.readDurableFrontier(a, file.file, io, file.header)).?;
+        _ = try NativeFile.redoFrontierSlots(file.header).writeNext(file.file, io, previous, .{
+            .generation = dead_tail.salt,
+            .sequence = dead_tail.sequence,
+            .end_offset = dead_tail.end_offset,
+            .segment = @intCast(dead_tail.segment),
+        });
+    }
+    try std.testing.expectEqual(dead.sequence, (try NativeFile.readDurableFrontier(a, file.file, io, file.header)).?.frontier.sequence);
+    try std.testing.expect(!region.hasSyncedFrontier(dead_tail.sequence, dead_tail.salt, dead_tail.end_offset, file.durability_policy == .full_fsync));
+    file.test_fail_redo_sync = error.InputOutput;
+    try std.testing.expectError(error.InputOutput, file.sealThrough(later.sequence, later.cut_generation));
+    // Only the synced prefix stays acknowledged.
+    try std.testing.expectError(error.OutcomeUnknown, file.sealThrough(dead.sequence, dead.cut_generation));
+    try file.sealThrough(acked.sequence, acked.cut_generation);
 }
 
 // §5.7: a fold seals every pipelined append before it replaces the log.

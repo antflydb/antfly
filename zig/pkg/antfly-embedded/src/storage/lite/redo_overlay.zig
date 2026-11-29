@@ -292,6 +292,10 @@ pub const SharedRedoOverlay = struct {
     applied_through: std.atomic.Value(u64) = .init(0),
     /// The highest sequence of any version held, own appends included.
     newest_version: u64 = 0,
+    /// The region's cut generation and sealed sequence when last observed.
+    /// A cut since may have removed any version above that sealed prefix,
+    /// and a peer may have reused its sequence, so replay can't skip it.
+    cut_seen: ?struct { generation: u32, sealed: u64 } = null,
     /// Highest sequence a catch-up has decoded into this overlay. Recovery
     /// can resume past it even before the recovered state is published.
     decoded_through: std.atomic.Value(u64) = .init(0),
@@ -866,6 +870,20 @@ pub const SharedRedoOverlay = struct {
     /// Drop the abandoning writer's unpublished versions while it still
     /// owns the inode's writer lease. A valid on-disk frontier can recover
     /// them later. Until then a successor is free to reuse their sequences.
+    /// Records the region's seal state. Returns the first sequence to
+    /// discard when a cut happened since the last observation.
+    pub fn observeCut(self: *SharedRedoOverlay, io: std.Io, generation: u32, sealed: u64) ?u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const seen = self.cut_seen orelse {
+            self.cut_seen = .{ .generation = generation, .sealed = sealed };
+            return null;
+        };
+        self.cut_seen = .{ .generation = generation, .sealed = @max(seen.sealed, sealed) };
+        if (seen.generation == generation or self.newest_version <= seen.sealed) return null;
+        return seen.sealed + 1;
+    }
+
     /// See `newest_version`.
     pub fn newestVersion(self: *SharedRedoOverlay, io: std.Io) u64 {
         self.mutex.lockUncancelable(io);
