@@ -170,10 +170,10 @@ own commit: the idle path.
 The append stage and the seal stage are scheduled independently.
 - A leader appends every group it drains. Appended batches queue for the seal stage.
 - One seal stage runner seals the newest batch, which covers all queued batches, and then completes them.
-- A handoff waits only until admission is closed and the last admitted append is published. When no leader is running, it drives the append stage itself, without sealing.
+- A handoff closes admission and drives any remaining appends. It can release the lease as soon as the last admitted append is published.
 - After the lease goes, the releasing lane runs the seal stage (`sealAfterHandoff`), so a group with no waiters still becomes durable with no later writer. It checks the lane back in first, and keeps the store alive with its own pin, so a same-process checkout never waits behind the seal.
 - Waiters whose batch is appended help run the seal stage too.
-- After `max_unsealed_batches` queued batches the append leader wakes the idle-flush worker to seal while appends continue. A group waiter can also drive the seal directly.
+- Each store admits at most `max_unsealed_batches` appended batches awaiting a durability decision, including batches in an active seal. The leader wakes the worker before reaching capacity. If another append needs space, the leader waits for the active seal or drives one itself. This also bounds a handoff drain on executors without background concurrency.
 - Group sync timing is shared by append and seal leaders, so it is an atomic.
 
 A lease release no longer needs durability. It needs every drained member's
@@ -199,8 +199,7 @@ A new holder's resync:
      valid record. Bump `cut_generation` and `seal_epoch` first (waiters
      from before the cut get `OutcomeUnknown`), then publish the shortened
      `A`, and only then zero the next header and sync.
-     - The selector marks the cut in progress before the generation bump. A crash leaves the long tail available for verification, and sealers refuse it until the verified boundary is published. No holder ever adopts the shortened tail, and reuses a
-       cut sequence, under the old generation.
+     - The selector marks the cut in progress before the generation bump. If the cutter dies, a waiter can acquire the kernel writer lock, verify the disk frontier and the remaining records under the seal lock, and publish the recovered boundary. A writer that already holds authority performs the same recovery before reusing its cursor. Waiters from the invalidated generation receive `OutcomeUnknown`.
      - A crash after the publication leaves the discarded bytes intact
        behind the boundary, but never sealed.
    - A process that held records above a cut, or saw a peer cut and reuse
@@ -298,7 +297,7 @@ but no half-applied group appears.
     `SealContext`.
   - `driveMutationCoordinator` seals it outside the store lock and
     completes the members only afterwards.
-  - `prepareLeaseHandoff` waits for appends, not seals.
+  - `prepareLeaseHandoff` drains admitted appends within the same batch limit.
 - Lane (`capi/lite_connection.zig`): every release site calls
   `prepareLeaseHandoff` instead of draining and syncing.
 - Tests: the `lite commit sealing:` tests in `native.zig`, and the

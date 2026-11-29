@@ -224,6 +224,24 @@ test "lite pipelined lease handoff waits for appends, not seals" {
         try std.testing.expect(region.sealState().sealed_sequence >= store.file.committedSequence());
         store.file.test_sync_delay_ns.store(0, .monotonic);
     }
+    // With no background executor and no waiting ticket, a backlog larger
+    // than two seal windows must still free capacity before the next append.
+    {
+        var lease = try native.lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        const previous_limit = store.group_max_requests;
+        store.group_max_requests = 1;
+        defer store.group_max_requests = previous_limit;
+        var key: []const u8 = "bounded";
+        var staged: [2 * Store.max_unsealed_batches + 1]Store.Staged = undefined;
+        for (&staged) |*slot| slot.* = try store.enqueueRequest(.{ .context = @ptrCast(&key), .apply = Put.apply }, true);
+        store.prepareLeaseHandoff();
+        try std.testing.expectEqual(@as(usize, 1), store.seal_batches);
+        for (staged[0 .. staged.len - 1]) |item| try std.testing.expect(item.request.done);
+        try std.testing.expect(!staged[staged.len - 1].request.done);
+        store.sealAfterHandoff();
+        for (staged) |item| try item.ticket().wait();
+    }
     // Seal an earlier append independently, then fail the later barrier.
     // Both requests still occupy the same completion list on this store.
     {
@@ -3450,7 +3468,7 @@ pub const Store = struct {
     seal_head: ?*MutationRequest = null,
     seal_tail: ?*MutationRequest = null,
     seal_running: bool = false,
-    /// Batches on the seal list.
+    /// Appended batches awaiting a durability decision, including an active seal.
     seal_batches: usize = 0,
     /// Group-commit bounds (WS2): at most this many staged requests, or this
     /// many estimated bytes, join one native transaction/fsync. A single
@@ -6895,6 +6913,18 @@ pub const Store = struct {
         var pending_admission_waited_ns: i96 = 0;
         while (true) {
             self.commit_mutex.lockUncancelable(io);
+            // The single append leader reserves room before taking another
+            // batch. With no executor or waiter it can seal the prefix itself.
+            // An empty queue always hands off immediately.
+            while (self.commit_head != null and self.seal_batches >= max_unsealed_batches) {
+                if (self.seal_running) {
+                    self.commit_ready.waitUncancelable(io, &self.commit_mutex);
+                } else {
+                    self.commit_mutex.unlock(io);
+                    self.runSealStage();
+                    self.commit_mutex.lockUncancelable(io);
+                }
+            }
             if (self.pending_admission_hint) |hint| {
                 const budget = @min(pending_admission_max_wait_ns, @as(i96, self.last_group_sync_ns.load(.monotonic)));
                 while (pending_admission_waited_ns < budget and self.non_ride_along_pending_count != 0 and hint.active(hint.ptr)) {
@@ -6928,14 +6958,12 @@ pub const Store = struct {
                 self.queueForSealLocked(head, pending);
                 const stop_here = if (own_request) |req| (req.done or req.appended) and self.non_ride_along_pending_count == 0 else false;
                 if (stop_here) self.commit_draining = false;
-                // Bounded: a leader kept appending by a steady queue seals
-                // once this many batches wait and nobody else is sealing.
                 self.seal_batches += 1;
-                const seal_now = seal and !stop_here and !self.seal_running and self.seal_batches >= max_unsealed_batches;
+                const wake_sealer = !self.seal_running and self.seal_batches >= max_unsealed_batches - 1;
                 self.commit_ready.broadcast(io);
                 self.commit_mutex.unlock(io);
+                if (wake_sealer) self.ride_along_wake.set(io);
                 if (stop_here) break;
-                if (seal_now) self.ride_along_wake.set(io);
                 continue;
             }
             self.commit_ready.broadcast(io);
@@ -7476,10 +7504,10 @@ pub const Store = struct {
             }
             self.seal_running = true;
             const batches = self.seal_head;
+            const sealing_count = self.seal_batches;
             const context = self.seal_tail.?.batch_seal;
             self.seal_head = null;
             self.seal_tail = null;
-            self.seal_batches = 0;
             self.commit_mutex.unlock(io);
 
             const result = self.sealGroup(context);
@@ -7502,6 +7530,10 @@ pub const Store = struct {
                 }
                 break :state state;
             };
+            self.commit_mutex.lockUncancelable(io);
+            self.seal_batches -= sealing_count;
+            self.commit_ready.broadcast(io);
+            self.commit_mutex.unlock(io);
             var batch = batches;
             while (batch) |head| : (batch = head.seal_next) {
                 const pending = head.batch_seal.pending;

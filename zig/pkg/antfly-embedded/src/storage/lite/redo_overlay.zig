@@ -43,12 +43,17 @@ const Allocator = std.mem.Allocator;
 
 /// `<base>/indexes/<name>/index`, the fence scope of an index's files and
 /// definitions in the native catalog, or null outside one.
-pub fn indexFileScope(buffer: []u8, allocator: Allocator, path: []const u8) !?[]const u8 {
+fn indexDirectory(path: []const u8) ?[]const u8 {
     const marker = "/indexes/";
     const at = std.mem.indexOf(u8, path, marker) orelse return null;
     const name_start = at + marker.len;
     const name_end = name_start + (std.mem.indexOfScalar(u8, path[name_start..], '/') orelse return null);
-    return std.fmt.bufPrint(buffer, "{s}/index", .{path[0..name_end]}) catch try std.mem.concat(allocator, u8, &.{ path[0..name_end], "/index" });
+    return path[0..name_end];
+}
+
+pub fn indexFileScope(buffer: []u8, allocator: Allocator, path: []const u8) !?[]const u8 {
+    const directory = indexDirectory(path) orelse return null;
+    return std.fmt.bufPrint(buffer, "{s}/index", .{directory}) catch try std.mem.concat(allocator, u8, &.{ directory, "/index" });
 }
 
 /// One logical mutation's value as of the `commit_sequence` that produced
@@ -689,26 +694,41 @@ pub const SharedRedoOverlay = struct {
         latest_put: u64 = 0,
     };
 
+    /// Hashes the same bytes as the map's StringContext without allocating
+    /// the concatenation for every version of an existing file scope.
+    const ScopeParts = struct {
+        prefix: []const u8,
+        suffix: []const u8 = "",
+    };
+
+    const ScopeContext = struct {
+        pub fn hash(_: @This(), key: ScopeParts) u64 {
+            if (key.suffix.len == 0) return std.hash_map.hashString(key.prefix);
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.prefix);
+            hasher.update(key.suffix);
+            return hasher.final();
+        }
+
+        pub fn eql(_: @This(), key: ScopeParts, stored: []const u8) bool {
+            return stored.len == key.prefix.len + key.suffix.len and std.mem.startsWith(u8, stored, key.prefix) and std.mem.endsWith(u8, stored, key.suffix);
+        }
+    };
+
     /// Caller holds `mutex` (or populates before the overlay is shared).
     fn noteScopeLocked(self: *SharedRedoOverlay, root: u8, key: []const u8, sequence: u64, is_delete: bool) void {
         self.newest_version = @max(self.newest_version, sequence);
         if (root != index_root) return;
-        var buffer: [512]u8 = undefined;
-        var scratch = std.heap.ArenaAllocator.init(owned_allocator);
-        defer scratch.deinit();
-        const scope = if (std.mem.startsWith(u8, key, catalog_key_prefix)) sink: {
+        const scope: ScopeParts = if (std.mem.startsWith(u8, key, catalog_key_prefix)) sink: {
             const rest = key[catalog_key_prefix.len..];
-            break :sink rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return];
-        } else (indexFileScope(&buffer, scratch.allocator(), key) catch {
-            self.scope_untracked = @max(self.scope_untracked, sequence);
-            return;
-        }) orelse return;
-        const gop = self.scope_latest.getOrPut(owned_allocator, scope) catch {
+            break :sink .{ .prefix = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return] };
+        } else .{ .prefix = indexDirectory(key) orelse return, .suffix = "/index" };
+        const gop = self.scope_latest.getOrPutAdapted(owned_allocator, scope, ScopeContext{}) catch {
             self.scope_untracked = @max(self.scope_untracked, sequence);
             return;
         };
         if (!gop.found_existing) {
-            gop.key_ptr.* = owned_allocator.dupe(u8, scope) catch {
+            gop.key_ptr.* = std.mem.concat(owned_allocator, u8, &.{ scope.prefix, scope.suffix }) catch {
                 self.scope_latest.removeByPtr(gop.key_ptr);
                 self.scope_untracked = @max(self.scope_untracked, sequence);
                 return;
@@ -1949,6 +1969,21 @@ test "redo overlay live prefix probe crosses bounded tombstone slices" {
     try overlay.appendVersion(alloc, io, 1, "p/last", 132, try owned_allocator.dupe(u8, "live"), false, 0, 0);
     try std.testing.expect(try overlay.hasLivePrefix(alloc, io, 1, "p/", null, 132, 0));
     try std.testing.expect(!try overlay.hasLivePrefix(alloc, io, 1, "p/", null, 132, 132));
+}
+
+test "redo overlay catalog and file versions share one long scope key" {
+    var overlay: SharedRedoOverlay = .{};
+    defer overlay.deinit(std.testing.allocator);
+    const name: [600]u8 = @splat('x');
+    const directory = "/db/indexes/" ++ name;
+    const scope = directory ++ "/index";
+    overlay.noteScopeLocked(1, directory ++ "/segments/1", 3, false);
+    overlay.noteScopeLocked(1, "\x00ncat/" ++ scope ++ "\x00key", 5, false);
+    overlay.noteScopeLocked(1, directory ++ "/segments/2", 7, true);
+    try std.testing.expectEqual(@as(usize, 1), overlay.scope_latest.count());
+    const seen = overlay.scope_latest.get(scope).?;
+    try std.testing.expectEqual(@as(u64, 7), seen.latest);
+    try std.testing.expectEqual(@as(u64, 5), seen.latest_put);
 }
 
 test "redo overlay scope probe preserves puts around tombstones and the fold frontier" {

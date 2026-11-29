@@ -8457,10 +8457,12 @@ pub const NativeFile = struct {
     /// holds no lock while another group commits on this handle.
     fn sealAppendedTailAtCheckpoint(self: *NativeFile, known: CheckpointSlot, sidecar_identity: ?SidecarIdentity) !SealProgress {
         const region = (try self.regionForInode()) orelse return error.UnsupportedOperation;
+        if (region.cutPending()) return self.finishInterruptedCut(region);
         if (!region.tryLockFrontierBarrier()) return .busy;
         defer region.unlockFrontierBarrier();
         const state = region.sealState();
-        if (state.poisoned() or region.cutPending()) return error.OutcomeUnknown;
+        if (state.poisoned()) return error.OutcomeUnknown;
+        if (region.cutPending()) return .busy;
         const tail = (try region.readAppendedTail()) orelse return .sealed;
         if (tail.sequence <= state.sealed_sequence) return .sealed;
         const policy = if (tail.require_full_sync) .full_fsync else self.durability_policy;
@@ -8530,10 +8532,32 @@ pub const NativeFile = struct {
         return self.sealThroughAtCheckpoint(sequence, cut_generation, self.activeCheckpoint(), self.sealSidecarIdentity());
     }
 
+    /// A lost cutter releases the kernel flock. A waiter can then act as
+    /// the recovery writer, validating the prefix under the seal lock. The
+    /// ordinary seal path never acquires this lease or replays the WAL.
+    fn finishInterruptedCut(self: *NativeFile, region: *shared_lock_region.Region) !SealProgress {
+        const io = self.runtimeIo();
+        const lease = acquireWriterLock(self.allocator, io, self.path) catch |err| switch (err) {
+            error.WouldBlock, error.FileBusy => return .busy,
+            else => return err,
+        };
+        defer lease.file.close(io);
+        if (!region.cutPending()) return .sealed;
+        const named = try storage_file_identity.nativePathIdentity(self.path);
+        if (!std.meta.eql(self.dataIdentity(), @as(?inode_lock.FileIdentity, named))) return error.OutcomeUnknown;
+        try recoverWriterFile(self.allocator, io, self.file, region, self.durability_policy, false);
+        return .sealed;
+    }
+
     fn sealThroughAtCheckpoint(self: *NativeFile, sequence: u64, cut_generation: u32, known: CheckpointSlot, sidecar_identity: ?SidecarIdentity) !void {
         const region = (try self.regionForInode()) orelse return error.UnsupportedOperation;
         while (true) {
             const state = region.sealState();
+            if (region.cutPending() and !state.poisoned()) {
+                if (try self.finishInterruptedCut(region) == .busy)
+                    region.waitSealEpoch(state.epoch, std.Io.Clock.now(.awake, self.runtimeIo()).addDuration(.fromMilliseconds(50)));
+                continue;
+            }
             if (state.cut_generation != cut_generation) return error.OutcomeUnknown;
             if (state.poisoned()) {
                 if (sequence < state.poison_sequence) return;
@@ -11766,6 +11790,11 @@ pub const NativeFile = struct {
         const region = try self.regionForInode();
         if (region == null and self.header.sealed_tail_required)
             try shared_lock_region.Region.checkRegionlessWriter(self.allocator, self.runtimeIo(), self.path, self.dataIdentity() orelse return error.InvalidTransactionState);
+        if (region) |r| if (r.cutPending()) {
+            // This writer already holds authority. Finish a predecessor's cut
+            // before any cached cursor or fold reset can reuse its sequence.
+            try recoverWriterFile(self.allocator, self.runtimeIo(), self.file, r, self.durability_policy, false);
+        };
         // A fold that failed part way through erasing the old log: finish
         // erasing it and reset the writer to the log's start. The fold's
         // checkpoint already covers every record there.
@@ -25173,6 +25202,10 @@ fn recoverCrashedWriterDataFile(allocator: Allocator, io: std.Io, path: []const 
     const opened = try openDataFile(io, path, .writer, true);
     const file = opened.file;
     defer file.close(io);
+    return recoverWriterFile(allocator, io, file, region, policy, defer_redo_replay);
+}
+
+fn recoverWriterFile(allocator: Allocator, io: std.Io, file: std.Io.File, region: ?*shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy, defer_redo_replay: bool) !void {
     var header_bytes: [header_size]u8 = undefined;
     try readHeaderExactAt(file, io, &header_bytes);
     var header = try decodeHeader(&header_bytes);
@@ -25236,7 +25269,13 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     const policy = if (tail.require_full_sync) .full_fsync else caller_policy;
     const previous = (try NativeFile.readDurableFrontier(allocator, file, io, header)) orelse return error.NativeRedoLogCorrupt;
     const sealed_through = @max(previous.frontier.sequence, checkpoint.redo_folded_through);
-    if (tail.sequence <= @max(sealed_through, state.sealed_sequence)) return;
+    if (tail.sequence <= @max(sealed_through, state.sealed_sequence)) {
+        if (region.cutPending()) {
+            region.noteCut();
+            region.publishAppendedTail(tail);
+        }
+        return;
+    }
     const start = if (previous.frontier.sequence > checkpoint.redo_folded_through) previous.frontier.end_offset else 0;
     if (tail.end_offset < start or tail.end_offset > header.redo_log_capacity) return error.NativeRedoLogCorrupt;
     const outcome = try redo_log.replayBufferedPrefix(allocator, file, io, header.redoOffset() + start, tail.end_offset - start, sealed_through, tail.sequence, checkpoint.commit_sequence, null, null);
@@ -25248,7 +25287,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
     }
     const valid_end = start + outcome.valid_bytes;
     const valid_sequence = outcome.last_sequence orelse sealed_through;
-    if (valid_sequence != tail.sequence or valid_end != tail.end_offset) {
+    if (region.cutPending() or valid_sequence != tail.sequence or valid_end != tail.end_offset) {
         // Invalidate, then publish the shortened boundary, then destroy
         // bytes, as `cutAppendedTail` does.
         var cut = tail;
@@ -25288,6 +25327,7 @@ fn sealOrCutDeadWriterTail(allocator: Allocator, io: std.Io, file: std.Io.File, 
 
 fn recoverCrashedWriterRedoState(allocator: Allocator, io: std.Io, file: std.Io.File, header: Header, checkpoint: CheckpointSlot, region: *shared_lock_region.Region, policy: ?antfly_platform.filesystem.DurabilityPolicy) !void {
     const has_tail = header.protected_redo and (try region.readAppendedTail()) != null;
+    if (!has_tail and region.cutPending()) return error.RegionCorrupt;
     if (has_tail) try region.lockFrontierBarrier();
     defer if (has_tail) region.unlockFrontierBarrier();
     // A tail waiter can otherwise advance the frontier while its verified
@@ -43333,8 +43373,12 @@ test "lite commit sealing: a takeover killed mid-cut never seals the discarded b
         try std.testing.expectEqual(left, (try region.readAppendedTail()).?.sequence);
         try std.testing.expect(region.sealState().cut_generation != lost.cut_generation);
         if (point == .cut_invalidated) {
-            try std.testing.expectError(error.OutcomeUnknown, writer.sealAppendedTail());
-            try std.testing.expect(region.sealState().sealed_sequence < lost.sequence);
+            // No new lease holder arrives. Even a waiter for the discarded
+            // record finishes the interrupted cut and seals the sound prefix.
+            try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
+            try std.testing.expect(!region.cutPending());
+            try std.testing.expectEqual(lost.sequence - 1, region.sealState().sealed_sequence);
+            try std.testing.expectEqual(lost.sequence - 1, (try region.readAppendedTail()).?.sequence);
         }
         try std.testing.expectError(error.OutcomeUnknown, writer.sealThrough(lost.sequence, lost.cut_generation));
         var next = try openPipelinedForTest(path);
