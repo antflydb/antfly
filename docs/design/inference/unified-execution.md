@@ -3976,3 +3976,39 @@ collection and before decoder prefill, while a roughly 2 GiB generation
 reservation remained pending. Re-sampling capacity after reclamation did
 not address this path. The decoder storage tests do not qualify the
 projector's mixed-model serving admission.
+
+### Metal projector and framed decoder storage at `b875ebd2c7`
+
+The combined Debug cohort passed 73 selected entries with zero skips.
+Greedy and nucleus-sampled decoder frames each published one scratch
+plan. Repeating the same request reused the original allocations. The
+cohort also exercised failed-growth rollback, two-frame audio ownership
+and cancellation, and exact parity between full and compact projector
+position tables on Native and Metal.
+
+The optimized HTTP candidate at `4a3c65c0aa` used the official Gemma 4
+E4B QAT checkpoint. The compact image path bypassed the 60 MiB lazy
+position-table reservation. The four-arm candidate smoke and a separate
+11-workload pressure repeat both completed with matching outputs and no
+request failures.
+
+The original nine-workload comparison against `9e4af7f847` used 16
+measured requests per side in AA, ABBA and BB. All nine matched outputs
+in ABBA. Image median/p95 was 1152.78/1166.50 ms versus
+757.45/785.56 ms, and audio was 290.16/295.44 ms versus
+288.44/293.72 ms. One candidate-only arm returned retryable capacity
+errors for image and video. The image denial occurred at a remaining
+4.5 MiB nested request during the larger generation reservation. Video
+failed the outer live-memory admission. Several same-binary tails
+varied, including the baseline Qwen3 p95. Mixed-model capacity and
+tail qualification remain open.
+
+The earlier 11-workload comparison included DECIDE and the grouped EG2
+audio case. The baseline Gemma 4 text/image/audio arms returned capacity
+errors, so that comparison cannot qualify latency. Its candidate
+completed six of six audio arms and five of six image arms.
+
+The nine-workload, 11-workload and pressure-repeat receipts are
+`ffd678bde71d184115cb1b13e973a69f9f1a866715dd69702f3f7945030445c3`,
+`a00e761f4b51864254f7006e4ed348007c73e927675d5bee2094bc7b3616472e`, and
+`9a8669bb47fdf2413d3e40fd413216be59caf97ecead8313226de37e8a6f2fa8`.
