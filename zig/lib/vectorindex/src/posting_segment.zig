@@ -700,6 +700,17 @@ pub const VerifiedReader = struct {
         return .{ .reader = self };
     }
 
+    /// Descending (posting ID, kind, sequence), newest version of each key first.
+    pub fn reverseKeys(self: *VerifiedReader) EntryKeyIterator {
+        return .{ .reader = self, .index = self.reader.entry_count, .order = .reverse };
+    }
+
+    /// One entry per (posting ID, kind), in forward key order with the
+    /// same version as a point lookup.
+    pub fn latestKeys(self: *VerifiedReader) EntryKeyIterator {
+        return .{ .reader = self, .order = .latest };
+    }
+
     /// Complete opaque payload region, excluding the hot authenticated index
     /// and footer. Generation owners may use this range to release clean mmap
     /// residency after a one-pass compaction scan without making subsequent
@@ -716,8 +727,17 @@ pub const VerifiedReader = struct {
     pub fn getNestedContainer(self: *VerifiedReader, id: PostingId, kind: EntryKind) !?[]const u8 {
         if (kind != .vector_directory and kind != .quantized_directory) return error.NotNestedPostingContainer;
         const index = (try self.reader.latestIndex(id, kind)) orelse return null;
+        return try self.nestedContainerAt(index);
+    }
+
+    pub fn nestedContainerAt(self: *VerifiedReader, index: usize) ![]const u8 {
         const entry = try self.reader.indexEntry(index);
-        return try entry.rawValue(self.reader.data);
+        if (entry.kind != .vector_directory and entry.kind != .quantized_directory) return error.NotNestedPostingContainer;
+        return entry.rawValue(self.reader.data);
+    }
+
+    pub fn valueAt(self: *VerifiedReader, index: usize) ![]const u8 {
+        return self.verifiedValue(index, try self.reader.indexEntry(index));
     }
 
     fn getLatest(self: *VerifiedReader, posting_id: PostingId, kind: EntryKind) !?SequencedValue {
@@ -768,20 +788,41 @@ pub const VerifiedEntryIterator = struct {
 };
 
 pub const EntryKeyView = struct {
+    index: usize,
     id: PostingId,
     kind: EntryKind,
     sequence: u64,
+    payload_len: usize,
 };
 
 pub const EntryKeyIterator = struct {
     reader: *VerifiedReader,
     index: usize = 0,
+    order: enum { forward, reverse, latest } = .forward,
 
     pub fn next(self: *EntryKeyIterator) !?EntryKeyView {
-        if (self.index >= self.reader.reader.entry_count) return null;
-        const entry = try self.reader.reader.indexEntry(self.index);
-        self.index += 1;
-        return .{ .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence };
+        const reader = self.reader.reader;
+        if (self.order == .reverse) {
+            if (self.index == 0) return null;
+            self.index -= 1;
+        } else {
+            if (self.index >= reader.entry_count) return null;
+            if (self.order == .latest) {
+                // Adjacent versions share the encoded posting ID and kind.
+                const prefix_len = @sizeOf(PostingId) + 1;
+                var pos = reader.index_offset + self.index * index_entry_size;
+                while (self.index + 1 < reader.entry_count) {
+                    const next_pos = pos + index_entry_size;
+                    if (!std.mem.eql(u8, reader.data[pos..][0..prefix_len], reader.data[next_pos..][0..prefix_len])) break;
+                    self.index += 1;
+                    pos = next_pos;
+                }
+            }
+        }
+        const index = self.index;
+        const entry = try reader.indexEntry(index);
+        if (self.order != .reverse) self.index += 1;
+        return .{ .index = index, .id = entry.posting_id, .kind = entry.kind, .sequence = entry.sequence, .payload_len = entry.len };
     }
 };
 
@@ -928,6 +969,15 @@ pub fn testStoresPointAndOrderedDeltaValues() !void {
     try std.testing.expectEqualSlices(u8, posting_state, (try reader.getPostingState(7)).?);
     try std.testing.expect(try reader.getBase(8) == null);
 
+    var verified = try VerifiedReader.initFromReader(alloc, reader);
+    defer verified.deinit();
+    var keys = verified.reverseKeys();
+    for ([_]u64{ 12, 0, 0, 5, 4, 12, 10 }) |sequence| {
+        const key = (try keys.next()).?;
+        try std.testing.expectEqual(sequence, key.sequence);
+    }
+    try std.testing.expect((try keys.next()) == null);
+
     var iter = reader.deltas(7);
     const first = (try iter.next()).?;
     try std.testing.expectEqual(@as(u64, 4), first.sequence);
@@ -1030,9 +1080,11 @@ pub fn testVerifiedReaderMemoizesPayloadStatus() !void {
     defer corrupt_reader.deinit();
     var keys = corrupt_reader.keys();
     try std.testing.expectEqual(EntryKeyView{
+        .index = 0,
         .id = 1,
         .kind = .base,
         .sequence = 0,
+        .payload_len = "payload".len,
     }, (try keys.next()).?);
     try std.testing.expect((try keys.next()) == null);
     const corrupt_index = (try corrupt_reader.reader.latestIndex(1, .base)).?;

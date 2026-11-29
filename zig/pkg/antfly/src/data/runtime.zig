@@ -27849,89 +27849,75 @@ pub const DataServer = struct {
         var snapshot = snapshot_opt orelse return stats;
         defer self.status_source.freeAdminSnapshot(&snapshot);
 
-        var local_group_ids = collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id) catch |err| {
-            _ = self.provisioned_warmup_failed.fetchAdd(1, .monotonic);
-            std.log.warn("provisioned cache warmup local groups failed err={}", .{err});
-            return stats;
-        };
-        if (local_group_ids.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id)) {
-            const fallback_group_ids = collectAllRangeGroupIds(self.alloc, snapshot.ranges) catch |err| {
-                self.alloc.free(local_group_ids);
+        // Linked serving groups share a writable owner. Only a release-phase
+        // donor can need a speculative open, so ordinary restarts need no
+        // placement enumeration before the handoff to catch-up.
+        if (comptime !linked_storage) {
+            stats.warmed_group_count = self.warmServingReadCaches(&snapshot, registration) catch |err| {
                 _ = self.provisioned_warmup_failed.fetchAdd(1, .monotonic);
-                std.log.warn("provisioned cache warmup fallback groups failed err={}", .{err});
+                std.log.warn("provisioned cache warmup local groups failed err={}", .{err});
                 return stats;
             };
-            self.alloc.free(local_group_ids);
-            local_group_ids = fallback_group_ids;
         }
-        defer self.alloc.free(local_group_ids);
-
-        for (snapshot.tables) |table| {
-            const warmed_groups = self.warmProvisionedTableGroups(snapshot.ranges, snapshot.merge_transitions, local_group_ids, table) catch |err| blk: {
-                std.log.warn("provisioned cache warmup failed table={s} err={}", .{ table.name, err });
-                break :blk 0;
+        for (snapshot.merge_transitions) |*merge| {
+            const eligible = isLocalRetainedWarmupDonor(&snapshot, registration.node_id, merge) catch |err| {
+                std.log.warn("provisioned cache warmup invalid donor group={d} err={}", .{ merge.donor_group_id, err });
+                continue;
             };
-            stats.warmed_group_count += warmed_groups;
+            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name))
+                stats.warmed_group_count += 1;
         }
         self.requestRuntimeStatusRefresh() catch |err| std.log.warn("provisioned cache warmup runtime status refresh deferred err={}", .{err});
         _ = self.provisioned_warmup_completed.fetchAdd(1, .monotonic);
         return stats;
     }
 
-    fn warmProvisionedTableGroups(
-        self: *DataServer,
-        ranges: []const antfly.metadata.table_manager.RangeRecord,
-        merges: []const antfly.metadata.MergeTransitionRecord,
-        local_group_ids: []const u64,
-        table: antfly.metadata.table_manager.TableRecord,
-    ) !u64 {
-        var warmed_group_count: u64 = 0;
-        const io = (try self.ensureBackendRuntime()).io() orelse
-            return error.BackendRuntimeUnavailable;
-        for (local_group_ids) |group_id| {
-            var retained_donor = false;
-            if (findRangeByGroupId(ranges, group_id)) |range| {
-                if (range.table_id != table.table_id) continue;
-            } else retained: {
-                // Cutover retires serving routing before source cleanup. A
-                // restart must still preopen assigned donors from their
-                // durable transition contract, outside the bounded I/O turn.
-                // Never invent a serving range for that physical owner.
-                for (merges) |merge| {
-                    if (merge.phase == .finalized or merge.phase == .rolled_back or merge.donor_group_id != group_id or
-                        merge.table_contract.table_id != table.table_id or !std.mem.eql(u8, merge.table_contract.table_name, table.name)) continue;
-                    const online = merge.online orelse continue;
-                    if (online.phase != .release) continue;
-                    try merge.table_contract.validateForMerge(merge.allow_doc_identity_reassignment);
-                    retained_donor = true;
-                    break :retained;
-                }
-                continue;
-            }
-
-            const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, group_id);
-            defer self.alloc.free(db_path);
-
-            _ = statFilePath(io, db_path) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-
-            // Startup warmup should only preopen query/read handles. Writer
-            // opens still run recovery/replay work and can block loaded-state
-            // startup for large tables.
-            if (comptime linked_storage) {
-                const owner_source = try self.ensureKernelOwnerSource();
-                if (retained_donor)
-                    try owner_source.prepareOnlineMergeOwner(group_id, table.name)
-                else
-                    try owner_source.warmTableGroup(group_id, table.name);
-            } else {
-                try self.read_source.warmTableGroup(self.alloc, group_id, table.name);
-            }
-            warmed_group_count += 1;
+    fn warmServingReadCaches(self: *DataServer, snapshot: *const antfly.metadata_api.AdminSnapshot, registration: StoreRegistrationConfig) !u64 {
+        const groups = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
+        defer self.alloc.free(groups);
+        const all_local = groups.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id);
+        var warmed: u64 = 0;
+        for (snapshot.ranges) |range| {
+            if (!all_local and !containsSortedU64(groups, range.group_id)) continue;
+            const table = findTableById(snapshot.tables, range.table_id) orelse continue;
+            if (self.warmProvisionedGroup(range.group_id, table.name)) warmed += 1;
         }
-        return warmed_group_count;
+        return warmed;
+    }
+
+    fn isLocalRetainedWarmupDonor(snapshot: *const antfly.metadata_api.AdminSnapshot, node_id: u64, merge: *const antfly.metadata.MergeTransitionRecord) !bool {
+        if (merge.phase == .finalized or merge.phase == .rolled_back) return false;
+        const online = merge.online orelse return false;
+        if (online.phase != .release or findRangeByGroupId(snapshot.ranges, merge.donor_group_id) != null) return false;
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.local_node_id == node_id and intent.record.group_id == merge.donor_group_id) break;
+        } else return false;
+        const table = findTableById(snapshot.tables, merge.table_contract.table_id) orelse return false;
+        if (!std.mem.eql(u8, merge.table_contract.table_name, table.name)) return false;
+        try merge.table_contract.validateForMerge(merge.allow_doc_identity_reassignment);
+        return true;
+    }
+
+    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) bool {
+        self.warmExistingProvisionedGroup(group_id, table_name) catch |err| {
+            if (err != error.FileNotFound)
+                std.log.warn("provisioned cache warmup failed table={s} group={d} err={}", .{ table_name, group_id, err });
+            return false;
+        };
+        return true;
+    }
+
+    fn warmExistingProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) !void {
+        const io = (try self.ensureBackendRuntime()).io() orelse return error.BackendRuntimeUnavailable;
+        const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, group_id);
+        defer self.alloc.free(db_path);
+        _ = try statFilePath(io, db_path);
+        if (comptime linked_storage) {
+            const source = try self.ensureKernelOwnerSource();
+            try source.prepareOnlineMergeOwner(group_id, table_name);
+        } else {
+            try self.read_source.warmTableGroup(self.alloc, group_id, table_name);
+        }
     }
 
     fn collectStartupCatchUpRoutes(self: *DataServer, snapshot: anytype, local_group_ids: []const u64, deferred_groups: anytype, dirty_tables: *const @import("dirty_tables.zig").Queue.Batch, full_scan: bool, now_ms: u64) ![]@import("schema_repair_schedule.zig").Route {
@@ -41867,10 +41853,292 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
 
+fn checkProvisionedCacheWarmup() !void {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-provisioned-warmup", .{tmp.sub_path});
+    defer alloc.free(replica_root_dir);
+    const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(alloc, replica_root_dir, 77);
+    defer alloc.free(db_path);
+
+    if (comptime control_only_storage_sources) {
+        try seedControlOnlyStorageOwnerForTest(
+            db_path,
+            "docs",
+            77,
+            .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+            "{\"inserts\":{\"doc:a\":{\"title\":\"alpha\"}},\"sync_level\":\"write\"}",
+        );
+    } else {
+        var db = try antfly.db.DB.open(alloc, db_path, .{
+            .identity_namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+        });
+        defer db.close();
+        try db.batch(.{
+            .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
+            .sync_level = .write,
+        });
+    }
+
+    const FakeStatus = struct {
+        fn iface() antfly.public_api.http_server.StatusSource {
+            return .{
+                .ptr = undefined,
+                .vtable = &.{
+                    .status = status,
+                    .admin_snapshot = adminSnapshot,
+                    .free_admin_snapshot = freeAdminSnapshot,
+                    .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
+                    .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
+                    .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
+                },
+            };
+        }
+
+        fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
+                    .table_id = 7,
+                    .name = "docs",
+                    .placement_role = "data",
+                }})[0..]),
+                .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
+                    .group_id = 77,
+                    .table_id = 7,
+                    .start_key = "",
+                    .end_key = null,
+                }})[0..]),
+                .stores = @constCast((&[_]antfly.metadata.table_manager.StoreRecord{.{
+                    .store_id = 19,
+                    .node_id = 9,
+                    .role = "data",
+                    .live = true,
+                    .health_class = "healthy",
+                }})[0..]),
+                .placement_intents = @constCast((&[_]antfly.raft.reconciler.PlacementIntent{.{
+                    .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 },
+                    .store_id = 19,
+                    .peer_node_ids = &.{9},
+                }})[0..]),
+                .split_transitions = @constCast((&[_]antfly.metadata.SplitTransitionRecord{})[0..]),
+                .merge_transitions = @constCast((&[_]antfly.metadata.MergeTransitionRecord{})[0..]),
+            };
+        }
+
+        fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+    };
+
+    const FakeCatalog = struct {
+        fn iface() antfly.public_api.table_catalog.CatalogSource {
+            return .{
+                .ptr = undefined,
+                .vtable = &.{
+                    .admin_snapshot = adminSnapshot,
+                    .free_admin_snapshot = freeAdminSnapshot,
+                    .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
+                    .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
+                    .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
+                },
+            };
+        }
+
+        fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+            return try FakeStatus.adminSnapshot(undefined);
+        }
+
+        fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+    };
+
+    // Run the initial status refresh and catch-up in submission order.
+    var runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+        .backend = .manual,
+        .borrowed_io = .{ .general = std.testing.io },
+    });
+    defer runtime.deinit();
+    var server: DataServer = .{
+        .backend_runtime = runtime.ptr(),
+        .alloc = alloc,
+        .store_registration = .{
+            .node_id = 9,
+            .store_id = 19,
+            .role = "data",
+            .failure_domain = "test",
+        },
+        .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+        .read_source = antfly.public_api.ProvisionedTableReadSource.init(
+            replica_root_dir,
+            FakeCatalog.iface(),
+            antfly.raft.read_gate.alreadyReadSafeBarrier(),
+        ),
+        .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
+            replica_root_dir,
+            FakeCatalog.iface(),
+        ),
+        .status_source = FakeStatus.iface(),
+        .api_server_cfg = .{},
+        .query_async_limit = .limited(8),
+        .listener_cfg = undefined,
+    };
+    defer server.deinit();
+    try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
+    if (comptime linked_storage) _ = try server.ensureKernelOwnerSource();
+
+    try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
+    if (comptime !linked_storage)
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
+
+    try server.requestProvisionedCacheWarmup();
+    server.drainDataServerBackgroundJobs();
+
+    try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
+    if (comptime linked_storage) {
+        const owner_source = server.kernel_owner_source.?;
+        try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
+        const owner_cache = owner_source.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
+        // Startup catch-up inspects this cold group once. The
+        // speculative warmup must never open its writable owner.
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
+    }
+    try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_started.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.provisioned_warmup_failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, if (linked_storage) 0 else 1), server.provisioned_warmup_last_group_count.load(.monotonic));
+    try std.testing.expect(server.provisioned_warmup_last_duration_ns.load(.monotonic) > 0);
+    if (comptime !linked_storage) {
+        const warmed_read_cache = server.provisioned_storage.read_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.miss_count);
+        const warmed_write_cache = server.provisioned_storage.write_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
+    }
+
+    // Closing the transient catch-up owner can invalidate the first status.
+    // Observe the next refresh after that lifecycle change.
+    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
+    var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
+    defer snapshot_statuses.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
+    try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
+    switch (snapshot_statuses.items[0].metadata.source) {
+        .synthetic_config => try std.testing.expectEqual(
+            runtime_status.RuntimeStatusFreshness.stale,
+            snapshot_statuses.items[0].metadata.freshness,
+        ),
+        .live_writer_publish, .cached_snapshot => try std.testing.expectEqual(
+            runtime_status.RuntimeStatusFreshness.fresh,
+            snapshot_statuses.items[0].metadata.freshness,
+        ),
+        else => return error.UnexpectedWarmupRuntimeStatusSource,
+    }
+    try std.testing.expectEqual(@as(u64, 0), snapshot_statuses.items[0].stats.doc_count);
+
+    var warmed_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
+    defer warmed_lookup.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, warmed_lookup.json, "\"alpha\"") != null);
+    if (comptime linked_storage) {
+        const owner_source = server.kernel_owner_source.?;
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        const owner_cache = owner_source.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+    } else {
+        const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
+    }
+
+    const hits_before_batch = if (comptime linked_storage) server.kernel_owner_source.?.cacheStats().hit_count else 0;
+    _ = try server.write_source.source().batch(alloc, "docs", .{
+        .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
+        .timestamp_ns = 2,
+        .sync_level = .write,
+    });
+    if (comptime linked_storage) {
+        const owner_cache = server.kernel_owner_source.?.cacheStats();
+        try std.testing.expect(owner_cache.hit_count > hits_before_batch);
+        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+    } else {
+        const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
+        try std.testing.expect(post_batch_write_cache.miss_count >= 1);
+    }
+
+    const pre_live_lookup_read_cache = if (comptime linked_storage)
+        server.kernel_owner_source.?.cacheStats()
+    else
+        server.provisioned_storage.read_cache.cacheStats();
+    var live_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:b", .{}, .read_index)).?;
+    defer live_lookup.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, live_lookup.json, "\"beta\"") != null);
+    const post_live_lookup_read_cache = if (comptime linked_storage)
+        server.kernel_owner_source.?.cacheStats()
+    else
+        server.provisioned_storage.read_cache.cacheStats();
+    if (comptime linked_storage) {
+        try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count + 1, post_live_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
+    } else {
+        try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count, post_live_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
+    }
+
+    if (comptime control_only_storage_sources) {
+        server.provisioned_storage.runtime_status_cache.invalidateTable("docs");
+        const synthetic_token = try server.provisioned_storage.runtime_status_cache.capturePublicationToken("docs");
+        try std.testing.expectEqual(
+            runtime_status.TableRuntimeSnapshotCache.PublishResult.published,
+            try server.provisioned_storage.runtime_status_cache.publishGroup(synthetic_token, "docs", .{
+                .group_id = 77,
+                .metadata = .{
+                    .source = .synthetic_config,
+                    .freshness = .stale,
+                },
+                .stats = .{},
+            }),
+        );
+
+        var promoted = (try server.write_source.source().localRuntimeStatuses(alloc, "docs")).?;
+        defer promoted.deinit(alloc);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, promoted.items[0].metadata.source);
+        // This fixture has no configured index, so indexed `doc_count` is
+        // correctly zero. The live owner still proves that both primary
+        // documents replaced the synthetic empty observation.
+        try std.testing.expectEqual(@as(u64, 0), promoted.items[0].stats.doc_count);
+        try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.source_doc_count);
+        try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.doc_identity.live_ordinals);
+
+        var published = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
+        defer published.deinit(alloc);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, published.items[0].metadata.source);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
+        try std.testing.expectEqual(@as(u64, 0), published.items[0].stats.doc_count);
+        try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.source_doc_count);
+        try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.doc_identity.live_ordinals);
+    }
+}
+
 pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "data runtime provisioned cache warmup defers the linked serving owner" {
+            if (comptime !linked_storage) return error.SkipZigTest;
+            try checkProvisionedCacheWarmup();
+        }
+
         test "data runtime native reset generation two births a real owner under the current recovering Boot" {
             try qualifyNativeResetBirth(false);
             try qualifyNativeResetBirth(true);
@@ -64362,280 +64630,47 @@ fn implementationTests() type {
             try std.testing.expect(server.runtime_status_refresh_last_duration_ns.load(.monotonic) > 0);
         }
 
-        test "data runtime provisioned cache warmup populates runtime status without pinning db caches" {
-            const alloc = std.testing.allocator;
-
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-
-            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-provisioned-warmup", .{tmp.sub_path});
-            defer alloc.free(replica_root_dir);
-            const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(alloc, replica_root_dir, 77);
-            defer alloc.free(db_path);
-
-            if (comptime control_only_storage_sources) {
-                try seedControlOnlyStorageOwnerForTest(
-                    db_path,
-                    "docs",
-                    77,
-                    .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
-                    "{\"inserts\":{\"doc:a\":{\"title\":\"alpha\"}},\"sync_level\":\"write\"}",
-                );
-            } else {
-                var db = try antfly.db.DB.open(alloc, db_path, .{
-                    .identity_namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
-                });
-                defer db.close();
-                try db.batch(.{
-                    .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
-                    .sync_level = .write,
-                });
-            }
-
-            const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .status = status,
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
-                    return .{ .metadata_group_id = 1, .metrics = .{} };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return .{
-                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                        .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
-                            .table_id = 7,
-                            .name = "docs",
-                            .placement_role = "data",
-                        }})[0..]),
-                        .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
-                            .group_id = 77,
-                            .table_id = 7,
-                            .start_key = "",
-                            .end_key = null,
-                        }})[0..]),
-                        .stores = @constCast((&[_]antfly.metadata.table_manager.StoreRecord{.{
-                            .store_id = 19,
-                            .node_id = 9,
-                            .role = "data",
-                            .live = true,
-                            .health_class = "healthy",
-                        }})[0..]),
-                        .placement_intents = @constCast((&[_]antfly.raft.reconciler.PlacementIntent{.{
-                            .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 },
-                            .store_id = 19,
-                            .peer_node_ids = &.{9},
-                        }})[0..]),
-                        .split_transitions = @constCast((&[_]antfly.metadata.SplitTransitionRecord{})[0..]),
-                        .merge_transitions = @constCast((&[_]antfly.metadata.MergeTransitionRecord{})[0..]),
-                    };
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+        test "data runtime provisioned cache warmup selects only assigned retained release donors" {
+            var tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data" }};
+            var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .group_id = 77, .table_id = 7, .start_key = "", .end_key = null }};
+            var placements = [_]antfly.raft.reconciler.PlacementIntent{.{ .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 } }};
+            var snapshot: antfly.metadata_api.AdminSnapshot = .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = &tables,
+                .ranges = &ranges,
+                .stores = &.{},
+                .placement_intents = &placements,
+                .merge_transitions = &.{},
+                .split_transitions = &.{},
             };
-
-            const FakeCatalog = struct {
-                fn iface() antfly.public_api.table_catalog.CatalogSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return try FakeStatus.adminSnapshot(undefined);
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
-            };
-
-            var server: DataServer = .{
-                .alloc = alloc,
-                .store_registration = .{
-                    .node_id = 9,
-                    .store_id = 19,
-                    .role = "data",
-                    .failure_domain = "test",
+            var merge: antfly.metadata.MergeTransitionRecord = .{
+                .transition_id = 1,
+                .donor_group_id = 77,
+                .receiver_group_id = 78,
+                .online = .{ .phase = .release, .scope = undefined },
+                .table_contract = .{
+                    .table_id = 7,
+                    .table_name = "docs",
+                    .indexes_json = "{}",
+                    .source_identity = .{ .shard_id = 77, .range_id = 77 },
+                    .target_identity = .{ .shard_id = 77, .range_id = 77 },
                 },
-                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
-                .read_source = antfly.public_api.ProvisionedTableReadSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
-                ),
-                .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                ),
-                .status_source = FakeStatus.iface(),
-                .api_server_cfg = .{},
-                .query_async_limit = .limited(8),
-                .listener_cfg = undefined,
             };
-            defer server.deinit();
-            try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            snapshot.ranges = &.{};
+            try std.testing.expect(try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 10, &merge));
+            merge.table_contract.indexes_json = "";
+            try std.testing.expectError(error.InvalidTransitionTableContract, DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            merge.online.?.phase = .tail;
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            merge.online.?.phase = .release;
+            merge.phase = .finalized;
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+        }
 
-            try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
-            if (comptime !linked_storage)
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
-
-            try server.requestProvisionedCacheWarmup();
-            server.drainDataServerBackgroundJobs();
-
-            try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
-            if (comptime linked_storage) {
-                const owner_source = server.kernel_owner_source.?;
-                try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
-                const owner_cache = owner_source.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                // A control-only consumer performs two deliberately transient owner
-                // opens. Startup reconciliation reuses its resident owner to replace
-                // the synthetic status placeholder with an authoritative snapshot.
-                // Once published, subsequent status reads do not reopen a cold owner.
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 2 else 1),
-                    owner_cache.miss_count,
-                );
-            } else {
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
-            }
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_started.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 0), server.provisioned_warmup_failed.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_last_group_count.load(.monotonic));
-            try std.testing.expect(server.provisioned_warmup_last_duration_ns.load(.monotonic) > 0);
-            if (comptime !linked_storage) {
-                const warmed_read_cache = server.provisioned_storage.read_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.miss_count);
-                const warmed_write_cache = server.provisioned_storage.write_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
-            }
-
-            var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
-            defer snapshot_statuses.deinit(alloc);
-            try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
-            try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
-            switch (snapshot_statuses.items[0].metadata.source) {
-                .synthetic_config => try std.testing.expectEqual(
-                    runtime_status.RuntimeStatusFreshness.stale,
-                    snapshot_statuses.items[0].metadata.freshness,
-                ),
-                .live_writer_publish => try std.testing.expectEqual(
-                    runtime_status.RuntimeStatusFreshness.fresh,
-                    snapshot_statuses.items[0].metadata.freshness,
-                ),
-                else => return error.UnexpectedWarmupRuntimeStatusSource,
-            }
-            try std.testing.expectEqual(@as(u64, 0), snapshot_statuses.items[0].stats.doc_count);
-
-            var warmed_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
-            defer warmed_lookup.deinit(alloc);
-            try std.testing.expect(std.mem.indexOf(u8, warmed_lookup.json, "\"alpha\"") != null);
-            if (comptime linked_storage) {
-                const owner_source = server.kernel_owner_source.?;
-                try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
-                const owner_cache = owner_source.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
-            } else {
-                const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
-            }
-
-            _ = try server.write_source.source().batch(alloc, "docs", .{
-                .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
-                .timestamp_ns = 2,
-                .sync_level = .write,
-            });
-            if (comptime linked_storage) {
-                const owner_cache = server.kernel_owner_source.?.cacheStats();
-                try std.testing.expectEqual(@as(u64, 1), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
-            } else {
-                const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
-                try std.testing.expect(post_batch_write_cache.miss_count >= 1);
-            }
-
-            const pre_live_lookup_read_cache = if (comptime linked_storage)
-                server.kernel_owner_source.?.cacheStats()
-            else
-                server.provisioned_storage.read_cache.cacheStats();
-            var live_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:b", .{}, .read_index)).?;
-            defer live_lookup.deinit(alloc);
-            try std.testing.expect(std.mem.indexOf(u8, live_lookup.json, "\"beta\"") != null);
-            const post_live_lookup_read_cache = if (comptime linked_storage)
-                server.kernel_owner_source.?.cacheStats()
-            else
-                server.provisioned_storage.read_cache.cacheStats();
-            if (comptime linked_storage) {
-                try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count + 1, post_live_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
-            } else {
-                try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count, post_live_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
-            }
-
-            if (comptime control_only_storage_sources) {
-                server.provisioned_storage.runtime_status_cache.invalidateTable("docs");
-                const synthetic_token = try server.provisioned_storage.runtime_status_cache.capturePublicationToken("docs");
-                try std.testing.expectEqual(
-                    runtime_status.TableRuntimeSnapshotCache.PublishResult.published,
-                    try server.provisioned_storage.runtime_status_cache.publishGroup(synthetic_token, "docs", .{
-                        .group_id = 77,
-                        .metadata = .{
-                            .source = .synthetic_config,
-                            .freshness = .stale,
-                        },
-                        .stats = .{},
-                    }),
-                );
-
-                var promoted = (try server.write_source.source().localRuntimeStatuses(alloc, "docs")).?;
-                defer promoted.deinit(alloc);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, promoted.items[0].metadata.source);
-                // This fixture has no configured index, so indexed `doc_count` is
-                // correctly zero. The live owner still proves that both primary
-                // documents replaced the synthetic empty observation.
-                try std.testing.expectEqual(@as(u64, 0), promoted.items[0].stats.doc_count);
-                try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.source_doc_count);
-                try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.doc_identity.live_ordinals);
-
-                var published = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
-                defer published.deinit(alloc);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, published.items[0].metadata.source);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
-                try std.testing.expectEqual(@as(u64, 0), published.items[0].stats.doc_count);
-                try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.source_doc_count);
-                try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.doc_identity.live_ordinals);
-            }
+        test "data runtime provisioned cache warmup populates runtime status without pinning db caches" {
+            try checkProvisionedCacheWarmup();
         }
 
         test "data runtime provisioned cache warmup defers while startup catch-up is active" {
