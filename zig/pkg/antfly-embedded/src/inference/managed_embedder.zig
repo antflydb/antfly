@@ -5594,7 +5594,7 @@ fn buildManagedEmbeddingEntry(
         else blk: {
             const bound = try @import("../common/provider_transport_route.zig").configured();
             const logical = try resolveAntflyInferenceBaseUrl(alloc, embedder_cfg, options);
-            if (bound) |route| if (connection == null and std.mem.eql(u8, logical, route.logical) and
+            if (bound) |route| if (std.mem.eql(u8, logical, route.logical) and
                 sameAntflyInferenceEndpoint(route.transport, options.inference_api_url))
             {
                 defer alloc.free(logical);
