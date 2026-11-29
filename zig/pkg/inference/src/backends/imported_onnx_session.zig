@@ -3776,9 +3776,9 @@ test "ONNX host outputs export directly from a final CPU fallback" {
             return native_mod.vtable_impl.relu(ctx, input);
         }
 
-        fn copy(ctx: *anyopaque, src: *anyopaque, kind: ops_mod.BackendKind, tensor: ops_mod.CT) anyerror!?ops_mod.CT {
+        fn copy(ctx: *anyopaque, src: *const ops_mod.ComputeBackend, tensor: ops_mod.CT) anyerror!?ops_mod.CT {
             copies += 1;
-            return original.?(ctx, src, kind, tensor);
+            return original.?(ctx, src, tensor);
         }
     };
     const fallback = impl.executable.runtime.fallback_native.?;

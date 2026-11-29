@@ -1456,6 +1456,20 @@ pub const MetalTensor = struct {
     }
 
     pub fn copyInto(self: *const MetalTensor, dst: *MetalTensor) !void {
+        return self.copyIntoOnQueue(dst, false);
+    }
+
+    /// Same-queue copies may reuse a frame allocation. A different queue
+    /// needs a fresh destination: its pool can still have earlier writers.
+    pub fn copyToPeer(self: *const MetalTensor, allocator: std.mem.Allocator, runtime: *anyopaque, mode: StorageMode) !MetalTensor {
+        const cross_queue = if (self.device) |source| source.ref.runtime != runtime else false;
+        var dst = try deviceAllocateChecked(allocator, runtime, self.deviceByteLen(), mode, self.shape(), cross_queue, self.dtype);
+        errdefer dst.deinit();
+        try self.copyIntoOnQueue(&dst, cross_queue);
+        return dst;
+    }
+
+    fn copyIntoOnQueue(self: *const MetalTensor, dst: *MetalTensor, cross_queue: bool) !void {
         if (dst.isReadOnlyPhysical()) return error.ReadOnlyPhysicalStorage;
         if (self.dtype != dst.dtype) return error.UnsupportedTensorType;
         const dst_dev = dst.device orelse return error.UnsupportedTensorType;
@@ -1468,8 +1482,9 @@ pub const MetalTensor = struct {
         if (self.device) |src_dev| {
             if (src_dev.ref.released or src_dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
             if (byte_len == 0) return;
+            const runtime = if (cross_queue) src_dev.ref.runtime else dst_dev.ref.runtime;
             const rc = termite_metal_buffer_copy(
-                dst_dev.ref.runtime,
+                runtime,
                 src_dev.ref.handle,
                 src_dev.byte_offset,
                 dst_dev.ref.handle,
@@ -1477,6 +1492,8 @@ pub const MetalTensor = struct {
                 byte_len,
             );
             if (rc != 0) return error.MetalBufferCopyFailed;
+            if (cross_queue and termite_metal_decode_runtime_has_active_frame(runtime) != 0 and
+                termite_metal_decode_runtime_flush_active_frame(runtime) != 0) return error.MetalBufferCopyFailed;
             transfer_audit.deviceCopy(byte_len);
             return;
         }

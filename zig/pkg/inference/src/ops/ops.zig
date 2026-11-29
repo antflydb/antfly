@@ -3845,7 +3845,7 @@ pub const ComputeBackend = struct {
         /// Copy a tensor from another backend instance into this backend
         /// without host materialization when the two backends are compatible.
         /// Backends return null when unsupported.
-        copyTensorFromBackend: ?*const fn (ctx: *anyopaque, src_ctx: *anyopaque, src_kind: BackendKind, src_tensor: CT) anyerror!?CT = null,
+        copyTensorFromBackend: ?*const fn (ctx: *anyopaque, source: *const ComputeBackend, src_tensor: CT) anyerror!?CT = null,
 
         /// Return the logical tensor dtype when the backend can report it.
         tensorDType: ?*const fn (ctx: *anyopaque, tensor: CT) anyerror!tensor_mod.DType = null,
@@ -6502,7 +6502,7 @@ pub const ComputeBackend = struct {
 
     pub fn copyTensorFromBackend(self: *const ComputeBackend, src_backend: *const ComputeBackend, src_tensor: CT) !?CT {
         if (self.vtable.copyTensorFromBackend) |copy_tensor_from_backend| {
-            return copy_tensor_from_backend(self.ptr, src_backend.ptr, src_backend.kind(), src_tensor);
+            return copy_tensor_from_backend(self.ptr, src_backend, src_tensor);
         }
         return null;
     }

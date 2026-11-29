@@ -9823,20 +9823,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn copyTensorFromBackendOp(
         ctx: *anyopaque,
-        src_ctx: *anyopaque,
-        src_kind: ops.BackendKind,
+        source_backend: *const ops.ComputeBackend,
         src_tensor: CT,
     ) anyerror!?CT {
-        if (src_kind != .metal) return null;
+        if (!acceptsPhysicalImplementation(source_backend.vtable)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        const src_self: *MetalCompute = @ptrCast(@alignCast(src_ctx));
+        const src_self: *MetalCompute = @ptrCast(@alignCast(source_backend.ptr));
         const src_buf = toBuf(src_tensor);
         if (src_buf.integer_storage) {
             const source = src_buf.metal_tensor orelse return error.UnsupportedTensorType;
             const runtime = self.provider_impl.raw_decode_runtime orelse return error.UnsupportedResidentTrainingPrimitive;
-            var copied = try MetalTensor.deviceAllocateTyped(self.allocator, @ptrCast(runtime), source.dtype, .private, source.shape());
+            var copied = try source.copyToPeer(self.allocator, @ptrCast(runtime), .private);
             errdefer self.retireTemporaryWorkspaceValue(&copied);
-            if (source.deviceByteLen() != 0) try source.copyInto(&copied);
             const result = try self.ctFromOwnedMetalTensor(copied);
             setIntegerBounds(toBuf(result), currentIntegerBounds(src_buf), false);
             toBuf(result).resident_index_bounds = src_buf.resident_index_bounds;
@@ -9854,15 +9852,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         var src_metal = try src_self.ownedMetalTensorFromCt(src_tensor);
-        defer self.retireTemporaryWorkspaceValue(&src_metal);
-        var copied = try MetalTensor.deviceAllocate(
-            @ptrCast(runtime),
-            src_metal.deviceByteLen(),
-            uploadStorageMode(src_metal.deviceByteLen()),
-            src_metal.shape(),
-        );
+        defer src_self.retireTemporaryWorkspaceValue(&src_metal);
+        var copied = try src_metal.copyToPeer(self.allocator, @ptrCast(runtime), uploadStorageMode(src_metal.deviceByteLen()));
         errdefer self.retireTemporaryWorkspaceValue(&copied);
-        try src_metal.copyInto(&copied);
         return self.ctFromOwnedMetalTensor(copied);
     }
 
@@ -43668,6 +43660,44 @@ test "metal_compute: shared provider execution lease rejects overlapping frames 
     defer second.deinit();
     try std.testing.expectEqual(provider, second.provider_impl);
     try metal_runtime.beginFrame(provider.raw_decode_runtime);
+}
+
+test "Metal peer copy verifies the provider and publishes pending producer work across queues" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var origin = try Context.init(a, .metal, null);
+    defer origin.deinit(a);
+    var destination = try Context.init(a, .metal, null);
+    defer destination.deinit(a);
+    const from = origin.computeBackend();
+    const to = destination.computeBackend();
+    const source_runtime = origin.metal_hosted.compute.provider_impl.raw_decode_runtime.?;
+    try std.testing.expect(source_runtime != destination.metal_hosted.compute.provider_impl.raw_decode_runtime.?);
+    const expected = [_]f32{ -2, 5, 9, 3 };
+    var seed = try MetalTensor.deviceAllocateTyped(a, @ptrCast(source_runtime), .f32, .private, &.{4});
+    defer seed.deinit();
+    try seed.uploadBytes(std.mem.asBytes(&expected));
+    var pending = try MetalTensor.deviceAllocateTyped(a, @ptrCast(source_runtime), .f32, .private, &.{4});
+    const input = origin.metal_hosted.compute.ctFromOwnedMetalTensor(pending) catch |err| {
+        pending.deinit();
+        return err;
+    };
+    defer from.free(input);
+    var table = from.vtable.*;
+    var shadow = from;
+    shadow.vtable = &table;
+    try std.testing.expect((try to.copyTensorFromBackend(&shadow, input)) == null);
+    try metal_runtime_mod.beginFrame(source_runtime);
+    defer metal_runtime_mod.cancelFrame(source_runtime) catch unreachable;
+    try seed.copyInto(&MetalCompute.toBuf(input).metal_tensor.?);
+    const copied = (try to.copyTensorFromBackend(&from, input)) orelse return error.ExpectedDeviceCopy;
+    defer to.free(copied);
+    try std.testing.expect(metal_runtime_mod.hasActiveFrame(source_runtime));
+    const actual = try to.toFloat32(copied, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &expected, actual);
 }
 
 test "metal_compute: native provider is shared across backend lifetimes" {

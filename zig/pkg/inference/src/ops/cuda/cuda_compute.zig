@@ -6978,7 +6978,7 @@ pub const CudaCompute = struct {
         if (tensor.dtype == .bf16) return tensor.buffer;
         if (tensor.bf16_mirror.ptr != 0 and tensor.bf16_mirror.len >= tensor.elem_count * @sizeOf(u16)) return tensor.bf16_mirror;
         if (tensor.dtype != .f32) return error.EmbeddingGemma2RequiresBf16Weights;
-        const mirror = try allocDeviceBuffer(self, tensor.elem_count * @sizeOf(u16));
+        const mirror = try allocRetainedDeviceBuffer(self, tensor.elem_count * @sizeOf(u16));
         errdefer {
             var owned = mirror;
             releaseDeviceBuffer(self, &owned);
@@ -14052,7 +14052,7 @@ fn uploadDenseWeightFromHost(
 
     const shape = try self.allocator.dupe(i64, shape_src);
     errdefer self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, host.len);
+    var device = try allocRetainedDeviceBuffer(self, host.len);
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     const h2d_start = platform.time.monotonicNs();
     try copyFromHostTracked(self, device, host);
@@ -17120,7 +17120,7 @@ fn ensureBf16PairMirror(
     if (half_bytes == 0 or gate_mirror.ptr == 0 or up_mirror.ptr == 0 or gate_mirror.len < half_bytes or up_mirror.len < half_bytes) return null;
     const key = Bf16PairMirrorKey{ .gate = gate_mirror.ptr, .up = up_mirror.ptr, .rows = ffn, .columns = in_dim };
     if (self.bf16_pair_mirror_cache.get(key)) |buf| return buf;
-    var combined = try allocDeviceBuffer(self, try checkedMul(half_bytes, 2));
+    var combined = try allocRetainedDeviceBuffer(self, try checkedMul(half_bytes, 2));
     // Both device copies are asynchronous. A later failure must retire the
     // destination through the stream-ordered temporary-buffer path.
     errdefer releaseDeviceBuffer(self, &combined);
@@ -22825,26 +22825,42 @@ test "Gemma 4 audio CUDA hooks decline pre-Ampere before touching tensors" {
     try std.testing.expect((try gemma4AudioLocalAttentionOp(&self, undefined, undefined, undefined, undefined, undefined, undefined, undefined)) == null);
 }
 
-fn copyTensorFromBackendOp(ctx: *anyopaque, src_ctx: *anyopaque, src_kind: ops.BackendKind, src_tensor_ct: CT) anyerror!?CT {
-    if (src_kind != .cuda) return null;
+fn tensorCopySpan(tensor: *const CudaTensor) !buffer_mod.DeviceBuffer {
+    // Packed weights carry a byte extent independent of the decoded element
+    // count. Dense views and best-fit allocations may have excess capacity.
+    const bytes = if (tensor.quant_type != null) tensor.buffer.len else try tensor.dtype.byteCount(tensor.elem_count);
+    if (bytes > tensor.buffer.len or (bytes != 0 and tensor.buffer.ptr == 0)) return error.InvalidTensorShape;
+    return tensor.buffer.borrowRange(0, bytes);
+}
+
+fn copyTensorFromBackendOp(ctx: *anyopaque, source: *const ops.ComputeBackend, src_tensor_ct: CT) anyerror!?CT {
+    if (!acceptsPhysicalImplementation(source.vtable)) return null;
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const src_self: *CudaCompute = @ptrCast(@alignCast(src_ctx));
+    const src_self: *CudaCompute = @ptrCast(@alignCast(source.ptr));
     const src_tensor = tensorFromCt(src_tensor_ct);
-    if (src_tensor.buffer.ptr == 0 and src_tensor.buffer.len != 0) return error.InvalidTensorShape;
+    const span = try tensorCopySpan(src_tensor);
 
     const shape = try dupeShape(self.allocator, src_tensor.shape);
     errdefer self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, src_tensor.buffer.len);
+    const tensor = try self.allocator.create(CudaTensor);
+    errdefer self.allocator.destroy(tensor);
+    var device = if (src_self == self)
+        try allocDeviceBuffer(self, span.len)
+    else
+        try allocRetainedDeviceBuffer(self, span.len);
     errdefer discardUnpublishedDeviceBuffer(self, &device);
     if (src_self == self) {
-        try copyFromDeviceTracked(self, device, src_tensor.buffer, src_tensor.buffer.len);
+        try copyFromDeviceTracked(self, device, span, span.len);
     } else {
         self.stats.cross_backend_copies += 1;
-        self.stats.cross_backend_copy_bytes += src_tensor.buffer.len;
+        self.stats.cross_backend_copy_bytes += span.len;
         if (cudaForceCrossBackendCopySync()) {
             self.stats.cross_backend_sync_fallbacks += 1;
             try synchronizeAndDrainDeferredDeviceFrees(src_self);
-            try copyFromDeviceTracked(self, device, src_tensor.buffer, src_tensor.buffer.len);
+            errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            try copyFromDeviceTracked(self, device, span, span.len);
+            // The source can be reused on its own stream as soon as we return.
+            try synchronizeAndDrainDeferredDeviceFrees(self);
         } else {
             const source_ready = try src_self.ctx.createStreamEvent();
             defer src_self.ctx.destroyEvent(source_ready);
@@ -22855,7 +22871,10 @@ fn copyTensorFromBackendOp(ctx: *anyopaque, src_ctx: *anyopaque, src_kind: ops.B
             self.stats.cross_backend_event_records += 1;
             try self.ctx.waitEvent(source_ready);
             self.stats.cross_backend_event_waits += 1;
-            try copyFromDeviceTracked(self, device, src_tensor.buffer, src_tensor.buffer.len);
+            // A failed destination record or source wait leaves an accepted
+            // DMA read without its return fence. Drain it before unwinding.
+            errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            try copyFromDeviceTracked(self, device, span, span.len);
             try self.ctx.recordEvent(copy_done);
             self.stats.cross_backend_event_records += 1;
             try src_self.ctx.waitEvent(copy_done);
@@ -22863,7 +22882,6 @@ fn copyTensorFromBackendOp(ctx: *anyopaque, src_ctx: *anyopaque, src_kind: ops.B
         }
     }
 
-    const tensor = try self.allocator.create(CudaTensor);
     tensor.* = .{
         .buffer = device,
         .dtype = src_tensor.dtype,
@@ -30135,12 +30153,9 @@ fn linearNoBiasPairActivationQ4_0(
     if (in_dim % 32 != 0) return error.InvalidShape;
 
     const out_count = try checkedMul(rows, out_dim);
-    const shape = try allocShape2(self.allocator, rows, out_dim);
-    var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    var device_owned = false;
-    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_count);
+    defer output.deinit();
+    const device = output.buffer;
 
     var used_q8_1_dp4a = false;
     var used_q8_1_tile8 = false;
@@ -30233,10 +30248,6 @@ fn linearNoBiasPairActivationQ4_0(
         @backingInt(activation),
     ) catch |err| switch (err) {
         error.CudaKernelUnavailable, error.InvalidCudaState => {
-            discardUnpublishedDeviceBuffer(self, &device);
-            device_owned = true;
-            self.allocator.free(shape);
-            shape_owned = true;
             return null;
         },
         else => return err,
@@ -30265,7 +30276,7 @@ fn linearNoBiasPairActivationQ4_0(
     } else {
         self.stats.linear_pair_fused_q4_0_tile4 += 1;
     }
-    return createTensor(self, device, shape, out_count);
+    return output.intoTensor();
 }
 
 const SpanQ4PairMode = enum {
@@ -31733,12 +31744,9 @@ fn linearNoBiasActivationSliceLastDim(
     }
 
     const out_count = try checkedMul(rows, out_dim);
-    const shape = try allocShape2(self.allocator, rows, out_dim);
-    var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    var device_owned = false;
-    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_count);
+    defer output.deinit();
+    const device = output.buffer;
 
     var used_q8_1_dp4a = false;
     if (cudaQ4_0ActivationSliceQ8_1Dp4aEnabled(self)) q8_1_blk: {
@@ -31798,10 +31806,6 @@ fn linearNoBiasActivationSliceLastDim(
             @backingInt(activation),
         ) catch |tile4_w4_err| switch (tile4_w4_err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
-                discardUnpublishedDeviceBuffer(self, &device);
-                device_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
                 return null;
             },
             else => return tile4_w4_err,
@@ -31811,10 +31815,7 @@ fn linearNoBiasActivationSliceLastDim(
 
     self.stats.launch_linear += 1;
     self.stats.linear_activation_slice_fused_q4_0 += 1;
-    const result = try createTensor(self, device, shape, out_count);
-    shape_owned = true;
-    device_owned = true;
-    return result;
+    return output.intoTensor();
 }
 
 fn linearNoBiasGatedDown(
@@ -31879,12 +31880,9 @@ fn linearNoBiasGatedDown(
     }
 
     const out_count = try checkedMul(rows, out_dim);
-    const shape = try allocShape2(self.allocator, rows, out_dim);
-    var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    var device_owned = false;
-    errdefer if (!device_owned) discardUnpublishedDeviceBuffer(self, &device);
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_count);
+    defer output.deinit();
+    const device = output.buffer;
 
     if (use_q8) {
         self.kernels.launchLinearQ8_0GatedDownTile4F32(
@@ -31900,8 +31898,6 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                discardUnpublishedDeviceBuffer(self, &device);
-                self.allocator.free(shape);
                 return null;
             },
             else => return err,
@@ -31976,8 +31972,7 @@ fn linearNoBiasGatedDown(
             ) catch |err| switch (err) {
                 error.CudaKernelUnavailable, error.InvalidCudaState => {
                     self.stats.gated_down_fallbacks += 1;
-                    discardUnpublishedDeviceBuffer(self, &device);
-                    self.allocator.free(shape);
+
                     return null;
                 },
                 else => return err,
@@ -32003,8 +31998,6 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                discardUnpublishedDeviceBuffer(self, &device);
-                self.allocator.free(shape);
                 return null;
             },
             else => return err,
@@ -32025,8 +32018,6 @@ fn linearNoBiasGatedDown(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 self.stats.gated_down_fallbacks += 1;
-                discardUnpublishedDeviceBuffer(self, &device);
-                self.allocator.free(shape);
                 return null;
             },
             else => return err,
@@ -32034,10 +32025,7 @@ fn linearNoBiasGatedDown(
     }
 
     self.stats.launch_linear += 1;
-    const result = try createTensor(self, device, shape, out_count);
-    shape_owned = true;
-    device_owned = true;
-    return result;
+    return output.intoTensor();
 }
 
 fn addMultiplyScalarTensor(ctx: *anyopaque, a: CT, b: CT, scalar: CT) anyerror!?CT {
@@ -54139,12 +54127,13 @@ pub fn prepareForeignTensorCopy(backend: *const ops.ComputeBackend, value: CT) !
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeHostCopy;
     const tensor = tensorFromCt(value);
     if (tensor.shape.len > 8 or (tensor.buffer.ptr == 0 and tensor.buffer.len != 0)) return error.InvalidTensorShape;
+    const span = try tensorCopySpan(tensor);
     var dimensions: [8]i64 = @splat(0);
     @memcpy(dimensions[0..tensor.shape.len], tensor.shape);
     const event = try self.ctx.createStreamEvent();
     errdefer self.ctx.destroyEvent(event);
     try self.ctx.recordEvent(event);
-    return .{ .source = tensor.buffer, .dimensions = dimensions, .rank = tensor.shape.len, .dtype = tensor.dtype, .elements = tensor.elem_count, .quant_type = tensor.quant_type, .context = self.ctx.ctx, .ready = event, .set_current = self.ctx.driver.fns.cuCtxSetCurrent, .destroy_event = self.ctx.driver.fns.cuEventDestroy };
+    return .{ .source = span, .dimensions = dimensions, .rank = tensor.shape.len, .dtype = tensor.dtype, .elements = tensor.elem_count, .quant_type = tensor.quant_type, .context = self.ctx.ctx, .ready = event, .set_current = self.ctx.driver.fns.cuCtxSetCurrent, .destroy_event = self.ctx.driver.fns.cuEventDestroy };
 }
 
 pub fn importPreparedForeignTensorCopy(backend: *const ops.ComputeBackend, source: *const PreparedForeignTensorCopy) !CT {
@@ -54159,8 +54148,8 @@ fn importPreparedForeignTensorCopyPolicy(comptime policy: ColdForeignCopyFailure
     if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or try self.ctx.streamCaptureActive()) return error.CudaGraphCaptureUnsafeHostCopy;
     const shape = try dupeShape(self.allocator, source.dimensions[0..source.rank]);
     errdefer self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, source.source.len);
-    errdefer device.free(&self.ctx);
+    var device = try allocRetainedDeviceBuffer(self, source.source.len);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
     var attempted = false;
     errdefer if (attempted) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     try self.ctx.waitEvent(source.ready);
@@ -54185,6 +54174,45 @@ fn importPreparedForeignTensorCopyPolicy(comptime policy: ColdForeignCopyFailure
     const tensor = try self.allocator.create(CudaTensor);
     tensor.* = .{ .buffer = device, .dtype = source.dtype, .shape = shape, .elem_count = source.elements, .quant_type = source.quant_type };
     return tensor;
+}
+
+test "CUDA peer copy verifies the provider and fences logical bytes before source reuse" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var origin = try CudaCompute.testing.init(a);
+    defer origin.deinit();
+    var destination = try CudaCompute.testing.init(a);
+    defer destination.deinit();
+    const from = origin.computeBackend();
+    const to = destination.computeBackend();
+    const input = try from.fromFloat32(&.{ 1, 2, 3, 4, 5, 6, 7, 8 });
+    defer from.free(input);
+    var dims = [_]i64{4};
+    var view = CudaTensor{ .buffer = tensorFromCt(input).buffer, .dtype = .f32, .elem_count = 4, .shape = &dims, .owns_buffer = false, .owns_shape = false };
+    var table = from.vtable.*;
+    var shadow = from;
+    shadow.vtable = &table;
+    try std.testing.expect((try to.copyTensorFromBackend(&shadow, &view)) == null);
+    const key = "ANTFLY_CUDA_CROSS_BACKEND_COPY_SYNC";
+    var env = try TestEnvGuard.captureAndClear(a, key);
+    defer env.restore(a);
+    destination.temp_slot_config.configured_period = 1;
+    const seq = destination.temp_trace_seq;
+    for ([_]bool{ false, true }, [_]f32{ 7, -3 }) |sync, value| {
+        if (setenv(key, if (sync) "1" else "0", 1) != 0) return error.TestEnvironmentUnavailable;
+        try origin.kernels.launchFillF32(&origin.ctx, view.buffer, 4, value);
+        const before = destination.stats.cross_backend_copy_bytes;
+        const syncs = destination.ctx.stats.stream_syncs;
+        const copied = (try to.copyTensorFromBackend(&from, &view)) orelse return error.ExpectedDeviceCopy;
+        defer to.free(copied);
+        try std.testing.expectEqual(before + 16, destination.stats.cross_backend_copy_bytes);
+        try std.testing.expectEqual(sync, destination.ctx.stats.stream_syncs > syncs);
+        try origin.kernels.launchFillF32(&origin.ctx, view.buffer, 4, 100);
+        const actual = try to.toFloat32(copied, a);
+        defer a.free(actual);
+        for (actual) |x| try std.testing.expectEqual(value, x);
+        try std.testing.expectEqual(seq, destination.temp_trace_seq);
+    }
 }
 
 test "foreign CUDA staged receiver preserves raw dtype bytes and never mutates source during destination dispatch" {
