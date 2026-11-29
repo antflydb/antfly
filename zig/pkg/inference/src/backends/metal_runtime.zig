@@ -50135,7 +50135,11 @@ test "metal host attention blocks reuse staged residuals and planned F32 FFN scr
     const disabled = std.math.maxInt(usize);
     const key_bytes = CompressedKeyFormat.polar4.keyRowBytes(1, width);
     const key: [key_bytes]u8 = @splat(0);
-    const qkv: [width]f32 = @splat(0);
+    const qkv: [2 * width]f32 = @splat(0);
+    var values: [2 * width]f32 = @splat(0);
+    @memset(values[width..], 4);
+    const expected_attention: [width]f32 = @splat(2);
+    var attention: [width]f32 = undefined;
     var residual: [hidden]f32 = undefined;
     var output: [hidden]f32 = undefined;
     var warm_allocations: u64 = 0;
@@ -50143,10 +50147,12 @@ test "metal host attention blocks reuse staged residuals and planned F32 FFN scr
         for (&residual, 0..) |*value, i| value.* = @as(f32, @floatFromInt(i + iteration)) - 6;
         try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output));
         try std.testing.expectEqualSlices(f32, &residual, &output);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block(runtime, 0, &qkv, &qkv, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block(runtime, 0, &qkv, &qkv, &values, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width, hidden, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
         try std.testing.expectEqualSlices(f32, &residual, &output);
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block_q_slot(runtime, 0, &residual, 4, &qkv, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, hidden, width, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 0, &output, null));
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_attention_gated_block_q_slot(runtime, 0, &residual, 4, &qkv, &qkv, 2, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, disabled, disabled, &residual, hidden, width, 1e-5, disabled, disabled, disabled, 1, 2, 3, intermediate, 0, 1, &output, null));
         try std.testing.expectEqualSlices(f32, &residual, &output);
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &qkv, 2, 1, 1, width, key_bytes, key_bytes, 1, 0, 0, &attention));
+        try std.testing.expectEqualSlices(f32, &expected_attention, &attention);
         const allocations = runtimeMemorySnapshot(runtime).graph_plan_allocations;
         if (iteration == 0) warm_allocations = allocations else try std.testing.expectEqual(warm_allocations, allocations);
     }
