@@ -19564,11 +19564,11 @@ pub const ExtractionInputRequest = union(enum) {
             "model",
             "schema_version",
             "read_artifact",
-            "read_cache_dtype",
             "documents",
             "inputs",
             "schema",
             "options",
+            "read_cache_dtype",
         })) {
             if (try parseStructuralVariant(ExtractionRequest, allocator, source, options)) |parsed| return .{ .extraction_request = parsed };
         }
@@ -20741,13 +20741,13 @@ pub const ExtractionRequest = struct {
     schema_version: ?std.json.Value = null,
     /// Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs and documents. Reuses the immutable complete reading without downloading or running OCR again. Handles expire and are local to the serving process.
     read_artifact: ?[]const u8 = null,
-    /// Optional attention cache format for the native LightOnOCR-3 reader used by the documents input. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. Applies to OCR performed for this request. Existing read artifacts reuse their published text and do not accept this option.
-    read_cache_dtype: ?[]const u8 = null,
     /// Complete PDF/PPTX/image/audio sources. Mutually exclusive with inputs. Reading and extraction share document adapters and preserve independent source grouping.
     documents: ?[]const DocumentSource = null,
     inputs: ?[]const ExtractionInput = null,
     schema: ExtractionSchema,
     options: ?ExtractionOptions = null,
+    /// Optional attention cache format for the native LightOnOCR-3 reader used by the documents input. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. Applies to OCR performed for this request. Existing read artifacts reuse their published text and do not accept this option.
+    read_cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -20755,11 +20755,11 @@ pub const ExtractionRequest = struct {
         .{ "model", "model", false },
         .{ "schema_version", "schema_version", true },
         .{ "read_artifact", "read_artifact", true },
-        .{ "read_cache_dtype", "read_cache_dtype", true },
         .{ "documents", "documents", true },
         .{ "inputs", "inputs", true },
         .{ "schema", "schema", false },
         .{ "options", "options", true },
+        .{ "read_cache_dtype", "read_cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -20786,10 +20786,6 @@ pub const ExtractionRequest = struct {
             try jw.objectField("read_artifact");
             try jw.write(value);
         }
-        if (self.read_cache_dtype) |value| {
-            try jw.objectField("read_cache_dtype");
-            try jw.write(value);
-        }
         if (self.documents) |value| {
             try jw.objectField("documents");
             try jw.write(value);
@@ -20802,6 +20798,10 @@ pub const ExtractionRequest = struct {
         try jw.write(self.schema);
         if (self.options) |value| {
             try jw.objectField("options");
+            try jw.write(value);
+        }
+        if (self.read_cache_dtype) |value| {
+            try jw.objectField("read_cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();

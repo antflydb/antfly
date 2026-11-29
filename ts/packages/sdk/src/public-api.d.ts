@@ -32742,6 +32742,11 @@ export interface components {
             schema_version?: components["schemas"]["ExtractionSchemaVersion"];
             /** @description Opaque handle returned by read with retain_artifact. Mutually exclusive with inputs and documents. Reuses the immutable complete reading without downloading or running OCR again. Handles expire and are local to the serving process. */
             read_artifact?: string;
+            /** @description Complete PDF/PPTX/image/audio sources. Mutually exclusive with inputs. Reading and extraction share document adapters and preserve independent source grouping. */
+            documents?: components["schemas"]["DocumentSource"][];
+            inputs?: components["schemas"]["ExtractionInput"][];
+            schema: components["schemas"]["ExtractionSchema"];
+            options?: components["schemas"]["ExtractionOptions"];
             /**
              * @description Optional attention cache format for the native LightOnOCR-3 reader
              *     used by the documents input. The experimental polar4 and turbo3
@@ -32751,11 +32756,6 @@ export interface components {
              * @enum {string}
              */
             read_cache_dtype?: "f16" | "polar4" | "turbo3";
-            /** @description Complete PDF/PPTX/image/audio sources. Mutually exclusive with inputs. Reading and extraction share document adapters and preserve independent source grouping. */
-            documents?: components["schemas"]["DocumentSource"][];
-            inputs?: components["schemas"]["ExtractionInput"][];
-            schema: components["schemas"]["ExtractionSchema"];
-            options?: components["schemas"]["ExtractionOptions"];
         };
         GeneratedExtractionInput: {
             id?: string;
