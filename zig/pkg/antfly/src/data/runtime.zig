@@ -18190,6 +18190,8 @@ pub const DataServer = struct {
         started: bool = false,
         /// The preparation itself is running: nothing has been proposed.
         preparing: bool = false,
+        /// The attempt's leader deadline, kept across retries.
+        deadline_ns: ?u64 = null,
 
         /// A seed packet binds the state it was prepared against, so another
         /// write or a catalog change can invalidate it before it applies.
@@ -18229,22 +18231,20 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
-        if (!seedPreparationCandidate(incoming_req)) {
-            var none: SeedPreparationAttempt = .{ .allowed = false };
-            return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, leader_wait_ns, &none);
-        }
         const max_seed_preparations = 2;
-        const started_ns = self.dataRaftMonotonicNs();
         var attempts: usize = 0;
         var can_prepare = true;
+        // The first attempt reads the clock only after its admission checks.
+        var deadline_ns: ?u64 = null;
         while (true) : (attempts += 1) {
             var seeds: SeedPreparationAttempt = .{ .allowed = can_prepare and attempts < max_seed_preparations };
-            const remaining_ns = if (attempts == 0) leader_wait_ns else leader_wait_ns -| (self.dataRaftMonotonicNs() -| started_ns);
+            const remaining_ns = if (deadline_ns) |deadline| deadline -| self.dataRaftMonotonicNs() else leader_wait_ns;
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
                 const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
                 if (unavailable) can_prepare = false;
                 if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
                 try ensureDataRaftBatchRouteActive(route);
+                deadline_ns = seeds.deadline_ns;
                 continue;
             };
         }
@@ -18318,6 +18318,7 @@ pub const DataServer = struct {
         var required_protocol_version = minimum_protocol_version;
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
         const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
+        seeds.deadline_ns = deadline_ns;
         const completion_command = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
         if (completion_command) {
             if (!linked_storage or req.restore_staging_scope != null or route.initial_child_bootstrap != null) return error.ChangefeedCapabilityUnsupported;

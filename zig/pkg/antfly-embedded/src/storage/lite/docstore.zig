@@ -6207,7 +6207,7 @@ pub const Store = struct {
     /// stay undurable indefinitely.
     fn rideAlongFlushLoop(self: *Store) void {
         const io = self.file.runtime();
-        var cede_at = std.Io.Clock.awake.now(io).nanoseconds;
+        var cede_at: i128 = std.Io.Clock.awake.now(io).nanoseconds;
         while (!self.ride_along_flush_cancel.requested.load(.acquire)) {
             self.ride_along_wake.waitTimeout(io, .{ .duration = .{
                 .raw = std.Io.Duration.fromMilliseconds(@intCast(self.ride_along_idle_ns / std.time.ns_per_ms)),
