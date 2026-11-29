@@ -399,10 +399,6 @@ pub var test_before_vector_block_primary_snapshot_build: ?struct {
     ctx: *anyopaque,
     call: *const fn (*anyopaque) anyerror!void,
 } = null;
-pub var test_before_source_vector_checkpoint: ?struct {
-    ctx: *anyopaque,
-    call: *const fn (*anyopaque) anyerror!void,
-} = null;
 var test_before_dense_posting_coverage: ?struct {
     ctx: *anyopaque,
     call: *const fn (*anyopaque) anyerror!void,
@@ -5256,9 +5252,6 @@ pub const IndexManager = struct {
         // builds. Capture continues appending while immutable shards stage.
         self.vector_block_build_mu.unlock();
         locked = false;
-        // The ANN cut is pinned already. Source checkpoint construction must
-        // not hold ANN capture exclusion while it stages its own generation.
-        try self.checkpointSourceVectorStore();
         var opened = try current.opened.clone(build_alloc);
         defer opened.deinit();
         if (builtin.is_test) if (test_before_vector_block_primary_snapshot_build) |hook| try hook.call(hook.ctx);
@@ -5324,18 +5317,15 @@ pub const IndexManager = struct {
             self.vector_block_projection_dirty.store(false, .release);
             self.vector_block_build_mu.unlock();
             locked = false;
+            // Artifact references resolve against the source snapshot attached
+            // to the installed generation, including its durable WAL suffix.
+            // Flattening the source can rewrite the whole payload corpus.
+            if (self.source_payload_store) |source| source.requestConsolidation();
             prepared.reclaimObsolete();
             std.log.debug("shared vector-block native generations compacted sequence={} vectors={}", .{ covered_source_sequence, entry.index.stats().active_count });
             return true;
         }
         return error.VectorBlockSnapshotAdvancedWithoutWal;
-    }
-
-    fn checkpointSourceVectorStore(self: *IndexManager) !void {
-        if (self.source_payload_store) |source| {
-            if (builtin.is_test) if (test_before_source_vector_checkpoint) |hook| try hook.call(hook.ctx);
-            try source.checkpoint();
-        }
     }
 
     fn loadVectorBlockGenerationIfPresent(self: *IndexManager, read_only: bool) !void {
@@ -5387,6 +5377,15 @@ pub const IndexManager = struct {
         }
         const generation = try self.createVectorBlockGeneration(opened);
         opened_owned = false;
+        // Recover optional work lost between publishing the ANN base and
+        // running its source consolidation. Observe the same pinned snapshots
+        // used by serving, and leave read-only opens side-effect free.
+        if (!read_only and (opened.baseVectorCount() orelse 0) != 0) {
+            if (generation.source_snapshot) |*source_cut| {
+                if (source_cut.baseVectorCount() == 0 and (source_cut.readers.len != 0 or source_cut.store.wal_has_mutations))
+                    self.source_payload_store.?.requestConsolidation();
+            }
+        }
         self.installVectorBlockGeneration(generation);
     }
 
@@ -55150,7 +55149,7 @@ test "replay matrix reads exact native base plus captured updates and fences del
     try std.testing.expectEqual(@as(u64, 1), session.matrix_generation_rejections);
 }
 
-test "source checkpoint leaves ANN capture admission open after pinning the native cut" {
+test "ANN base publication serves exact source references before source consolidation" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -55165,11 +55164,6 @@ test "source checkpoint leaves ANN capture admission open after pinning the nati
     var source = try source_payload_store_mod.Store.open(alloc, memory.storage(), "/source-checkpoint-admission", false);
     defer source.deinit();
     source.positional_batch_reads = true;
-    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
-    defer alloc.free(artifact);
-    const reference = try source_payload_mod.Reference.forArtifact("model", artifact);
-    const payload_store = source.interface();
-    try payload_store.vtable.prepare(payload_store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
     var manager = try IndexManager.init(alloc, path);
     defer manager.deinit();
     try manager.addAllNoBackfill(&primary, &.{.{
@@ -55179,39 +55173,72 @@ test "source checkpoint leaves ANN capture admission open after pinning the nati
     }});
     manager.setVectorBlockStorage(memory.storage());
     manager.source_payload_store = &source;
+    const entry = manager.denseIndex("dense_idx").?;
+    var vector = [_]f32{ 1, 2, 3 };
+    try entry.index.insertVectorForTest(42, &vector);
+    const key = try IndexManager.denseVectorArtifactKeyForMetadataAlloc(alloc, entry, "doc:a");
+    defer alloc.free(key);
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &vector);
+    defer alloc.free(artifact);
+    const reference = try source_payload_mod.Reference.forArtifact(key, artifact);
+    const payload_store = source.interface();
+    try payload_store.vtable.prepare(payload_store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
+    const scopes = try manager.vectorBlockArtifactScopesAlloc();
+    defer alloc.free(scopes);
     const root = try manager.vectorBlockRootAlloc();
     defer alloc.free(root);
     {
         var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
         defer writer.deinit();
-        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
-        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "embedding:a", .source_sequence = 1, .revision = 1, .vector = &.{ 1, 2, 3 } }}, 1, .{});
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .artifact_reference, .artifact_scopes = scopes });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = key, .source_sequence = 1, .revision = 1, .reference = .{ .digest = reference.digest, .dims = 3 } }}, 1, .{});
     }
     const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
     const Probe = struct {
         manager: *IndexManager,
         calls: usize = 0,
-        fn run(raw: *anyopaque) !void {
+        fn beforeBuild(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expect(self.manager.vector_block_build_mu.tryLock());
             self.manager.vector_block_build_mu.unlock();
             try std.testing.expect(self.manager.vector_block_base_staging.load(.acquire));
-            const current = self.manager.acquireVectorBlockGeneration().?;
-            defer current.release();
-            try std.testing.expectEqual(@as(u64, 1), current.opened.store.covered_source_sequence);
             self.calls += 1;
         }
     };
     var probe: Probe = .{ .manager = &manager };
-    const previous = test_before_source_vector_checkpoint;
-    test_before_source_vector_checkpoint = .{ .ctx = &probe, .call = Probe.run };
-    defer test_before_source_vector_checkpoint = previous;
-    // The synthetic ANN key has no scope coverage for the empty HBC index,
-    // so final certification may decline; checkpoint admission is still real.
-    _ = try manager.compactVectorBlockGenerationAtStableTip(manager.denseIndex("dense_idx").?, 1);
+    const previous = test_before_vector_block_primary_snapshot_build;
+    test_before_vector_block_primary_snapshot_build = .{ .ctx = &probe, .call = Probe.beforeBuild };
+    defer test_before_vector_block_primary_snapshot_build = previous;
+    const source_tip = source.opened.store.manifest.?.latest_generation;
+    try std.testing.expect(try manager.compactVectorBlockGenerationAtStableTip(entry, 1));
     try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expect(!source.checkpoint_running);
+    try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
+    const published = manager.acquireVectorBlockGeneration().?;
+    defer published.release();
+    try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
+    const first = try published.opened.get(key, 1, 1);
+    var scratch: [3]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &vector, try first.vector.decodeExactInto(&scratch));
+
+    // Reopening from the durable ANN manifest reconstructs the optional
+    // request on a writer, even if the original process stopped first.
+    try std.testing.expect(source.consolidation_requested.swap(false, .acq_rel));
+    manager.clearVectorBlockGeneration();
+    try manager.loadVectorBlockGenerationIfPresent(true);
+    try std.testing.expect(!source.consolidation_requested.load(.acquire));
+    manager.clearVectorBlockGeneration();
+    try manager.loadVectorBlockGenerationIfPresent(false);
+    try std.testing.expect(try source.runRequestedConsolidation());
+    try std.testing.expect(source.opened.store.manifest.?.base_generation > source_tip);
+    try std.testing.expect(!try source.runRequestedConsolidation());
+    try manager.refreshSourcePayloadGeneration();
+    const refreshed = manager.acquireVectorBlockGeneration().?;
+    defer refreshed.release();
+    for ([_]*SharedVectorBlockGeneration{ published, refreshed }) |lease| {
+        const value = try lease.opened.get(key, 1, 1);
+        try std.testing.expectEqualSlices(f32, &vector, try value.vector.decodeExactInto(&scratch));
+    }
 }
 
 test "native member bindings preserve updates deletes old readers and restart" {

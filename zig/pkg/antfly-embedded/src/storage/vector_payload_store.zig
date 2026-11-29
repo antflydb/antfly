@@ -124,6 +124,7 @@ pub const Store = struct {
     publication_mutex: std.atomic.Mutex = .unlocked,
     published: ?*ReadView = null,
     published_poisoned: bool = false,
+    consolidation_requested: std.atomic.Value(bool) = .init(false),
     checkpoint_running: bool = false,
     unlocked_checkpoint: bool = false,
     background_checkpoint: bool = false,
@@ -198,7 +199,7 @@ pub const Store = struct {
 
     directory: ?*@import("source_location_directory.zig").Directory = null,
 
-    const CheckpointPhase = enum { stage, publication };
+    pub const CheckpointPhase = enum { stage, publication };
 
     fn waitCheckpointLocked(self: *Store) void {
         while (self.checkpoint_running) {
@@ -2161,10 +2162,33 @@ pub const Store = struct {
         try self.checkpointSnapshotLocked(null);
     }
 
+    /// Serving generations already own a durable source snapshot. Coalesce
+    /// their requests to flatten the payloads on the storage maintenance lane.
+    pub fn requestConsolidation(self: *Store) void {
+        self.consolidation_requested.store(true, .release);
+    }
+
+    pub fn runRequestedConsolidation(self: *Store) !bool {
+        if (!self.consolidation_requested.swap(false, .acq_rel)) return false;
+        errdefer self.requestConsolidation();
+        self.lock();
+        defer self.mutex.unlock();
+        if (self.collection != null or self.marking != null or self.checkpoint_running) {
+            self.requestConsolidation();
+            return false;
+        }
+        try self.checkpointAndConsolidateLocked();
+        return true;
+    }
+
     pub fn checkpoint(self: *Store) !void {
         self.lock();
         defer self.mutex.unlock();
         if (self.collection != null or self.marking != null or self.checkpoint_running) return;
+        try self.checkpointAndConsolidateLocked();
+    }
+
+    fn checkpointAndConsolidateLocked(self: *Store) !void {
         try self.checkpointLocked();
         // Initial ingest deliberately accumulates disjoint runs. Once ANN
         // publishes a stable tip, establish the source base as well so every
