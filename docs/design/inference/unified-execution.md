@@ -4035,3 +4035,19 @@ The mixed-model latency gate remains open.
 The mixed-model and isolated-audio receipt hashes are
 `ea80837bef2123cac5f5c4d496a8cf1235a21bb5f7f2dbe114775306ce6207d1`
 and `747b7828fe2662689ffcf7d4df5ec46a15462943989d3234be0e047aaef781ed`.
+
+The direct nine-workload comparison against the immediate pre-reorder
+Metal executable matched all outputs and had zero HTTP failures. Its
+two reordered ABBA arms measured image medians of 753.75 and 1083.02 ms
+and audio medians of 287.75 and 501.11 ms. The slower arm logged a nested
+4.5 MiB live-memory denial while the generation peak was held. The
+same-binary candidate controls stayed near 738 ms for image and 314 ms
+for audio. This identifies a pressure-sensitive arm for further
+investigation. It does not establish mixed-model performance parity.
+The receipt SHA-256 is
+`fe88c65980699b89a7b30f99af887fcf0e71f3d9428d34663e98f1cc9da315dc`.
+
+Spark GB10 passed all three focused CUDA checks at `50dab79666`.
+The tests covered missing and mismatched pinned scratch release
+registrations, replay without periodic allocations, and ordinary
+scratch execution that does not publish a persistent graph.
