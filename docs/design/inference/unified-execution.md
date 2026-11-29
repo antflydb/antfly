@@ -3899,3 +3899,11 @@ ms respectively. Baseline-only Gemma 4 image p95 varied from 5545.26 ms
 to 6022.20 ms. The affected tail gates remain open. This receipt covers
 the named revision and fixtures. Its SHA-256 is
 `2998d99cfe960faa031a02178c22e9aca9c8be3e5a063c095b0f20f95a4437e2`.
+
+The isolated repeat used the same binaries, fixture archive, and request
+hashes. Both cases matched every response with 48 measurements per
+side in each phase. Whisper ABBA p50/p95 was 673.43/675.93 ms versus
+673.69/680.34 ms. GLiNER was 15.38/15.67 ms versus 15.41/15.67 ms.
+The largest AA or BB p95 spread was 1.53% (GLiNER BB). This rerun
+isolates the two tail gaps in the mixed cohort. Its receipt is
+`779d4853162c596dfe54a5f9a66a2222fd7068ffb60d03e8d44772eaa6d65a32`.
