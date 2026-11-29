@@ -1603,7 +1603,6 @@ pub const MetalPartitionExecutor = struct {
     pub fn ownedFrameDispatchDecline(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, required_deferrals: ?*std.array_list.Managed(region_schedule.DeferredProducer)) !?@import("../execution/owned_coverage.zig").Reason {
         if (!ownsPartition(actual, graph, backend) or reachable.len != graph.nodeCount() or last_use.len != graph.nodeCount()) return .execution_path;
         const self: *MetalPartitionExecutor = @ptrCast(@alignCast(actual.ptr));
-        var saw_dot = false;
         var transposes: ?std.DynamicBitSetUnmanaged = null;
         defer if (transposes) |*seen| seen.deinit(self.allocator);
         for (nodes) |id| {
@@ -1649,16 +1648,6 @@ pub const MetalPartitionExecutor = struct {
                         const pending = required_deferrals orelse return .deferred_producer;
                         try pending.append(.{ .producer = gather.producer, .consumer = id });
                     }
-                },
-                .dot => {
-                    if (transposes) |seen| if (seen.isSet(node.inputs[1])) continue;
-                    // A terminal standalone dot cannot be subsumed by a
-                    // neighboring projection or grouped head schedule.
-                    if (saw_dot or std.mem.indexOfScalar(NodeId, graph.outputs.items, id) == null) return .backend_region;
-                    for (graph.nodes.items, reachable) |consumer, active| {
-                        if (active and std.mem.indexOfScalar(NodeId, consumer.getInputs(), id) != null) return .backend_region;
-                    }
-                    saw_dot = true;
                 },
                 else => {},
             };

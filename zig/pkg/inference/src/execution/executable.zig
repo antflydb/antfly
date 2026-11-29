@@ -4731,6 +4731,61 @@ test "Metal Frame cold metadata publication unwinds every allocation failure wit
     try std.testing.expectEqual(before.device_owned_buffers_created, @import("../backends/metal_tensor.zig").memoryStatsSnapshot().device_owned_buffers_created);
 }
 
+test "planned Metal direct dots feed assigned consumers and retain published outputs" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    const metal = @import("../backends/metal_runtime.zig");
+    if (!metal.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const ml = @import("ml");
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    const Context = @import("../backends/compute_context.zig").SharedBackendContext;
+    const context = try Context.init(a, .metal, std.testing.io);
+    defer context.release();
+    const cb = context.computeBackend();
+    if (!metal.antfly_metal_host_input_shared_supported(context.ctx.metal_hosted.compute.provider_impl.raw_decode_runtime)) return error.SkipZigTest;
+    var graph = ml.graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const x_shape = ml.graph.Shape.init(.f32, &.{ 2, 3 });
+    const w_shape = ml.graph.Shape.init(.f32, &.{ 3, 2 });
+    const x = try builder.parameter("x", x_shape);
+    const w = try builder.parameter("w", w_shape);
+    const dot = try builder.matmul(x, w);
+    try graph.markOutput(try builder.neg(dot));
+    var program = try ModelProgram.initWithPipeline(a, &graph, &.{
+        .{ .name = "x", .node_id = x, .kind = .input },
+        .{ .name = "w", .node_id = w, .kind = .input },
+    }, .cleanup);
+    defer program.deinit();
+    var executable = try prepare(a, &program, &cb, .partitioned);
+    defer executable.deinit();
+    const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+    const facts = [_]@import("kernel_route.zig").InputBinding{
+        .{ .node_id = program.id_map[x], .value = .{ .imported_host = .{ .target = .metal, .logical = x_shape, .owned_ingress = true } } },
+        .{ .node_id = program.id_map[w], .value = .{ .imported_host = .{ .target = .metal, .logical = w_shape, .owned_ingress = true } } },
+    };
+    const routes = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedKernelRoute;
+    defer routes.release();
+    try std.testing.expect(routes.pool.completeOwnedPayload() != null);
+    var lhs = try Tensor.initFloat32(a, "x", &.{ 2, 3 }, &.{ 1, 2, 3, 4, 5, 6 });
+    defer lhs.deinit();
+    var rhs = try Tensor.initFloat32(a, "w", &.{ 3, 2 }, &.{ 1, 2, 3, 4, 5, 6 });
+    defer rhs.deinit();
+    const inputs = [_]@import("host_ingress.zig").Input{
+        .{ .node_id = program.id_map[x], .value = &lhs },
+        .{ .node_id = program.id_map[w], .value = &rhs },
+    };
+    var first = try executable.run(a, .{ .host_inputs = &inputs, .prepared_routes = routes, .output_placement = .producer, .activation_readbacks = .forbidden });
+    defer first.deinit(&executable.runtime);
+    var second = try executable.run(a, .{ .host_inputs = &inputs, .prepared_routes = routes, .output_placement = .producer, .activation_readbacks = .forbidden });
+    defer second.deinit(&executable.runtime);
+    for ([_]ops.CT{ first.outputs[0], second.outputs[0] }) |output| {
+        const result = try cb.toFloat32(output, a);
+        defer a.free(result);
+        try std.testing.expectEqualSlices(f32, &.{ -22, -28, -49, -64 }, result);
+    }
+}
+
 test "planned Metal shared transpose publishes two assigned dot outputs" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     const metal = @import("../backends/metal_runtime.zig");
