@@ -463,7 +463,7 @@ pub const TranscriptionPipeline = struct {
             .unqualified;
         defer input_cleanup.finish();
         if (self.memory_trace_model_key) |key| {
-            const held = if (encoder_permit) |permit| if (permit.lease) |lease| lease.amounts else .{} else .{};
+            const held: @import("../runtime/tier/memory.zig").AdmissionAmounts = if (encoder_permit) |permit| if (permit.lease) |lease| lease.amounts else .{} else .{};
             session_factory.traceCudaMemoryPhase(self.encoder, key, .encoder, held);
         }
         var encoder_outputs = try stage_runtime.encodeForIncrementalWithPermit(allocator, self.encoder, self.decoder, &.{mel_tensor}, self.batch_dispatch, self.execution_control, if (encoder_permit) |*permit| permit else null);
