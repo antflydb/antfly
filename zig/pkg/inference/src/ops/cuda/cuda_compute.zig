@@ -42161,16 +42161,16 @@ const PhysicalReplay = struct {
 
 fn cudaDenseDecoderAvailableOp(ctx: *anyopaque) bool {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    return cudaDenseDecoderPolicySupported(self) and
+    return cudaDenseDecoderDispatchSupported(self) and self.runtime_policy.seq2seq.cross_kv == .f32 and
         !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active;
 }
 
-fn cudaDenseDecoderPolicySupported(self: *const CudaCompute) bool {
+fn cudaDenseDecoderDispatchSupported(self: *const CudaCompute) bool {
     const policy = self.runtime_policy.seq2seq;
     // Callback presence alone does not describe the selected eager program.
     // Reduced/fused schedules and allocating dispatch tracing keep compatibility.
     return self.capability_profile == .transformer_seq2seq and
-        policy.projections == .f32 and policy.cross_kv == .f32 and !policy.residual_sum and
+        policy.projections == .f32 and !policy.residual_sum and
         self.training_blas == null and !self.resident_training_cache and !self.dispatch_stats.enabled;
 }
 
@@ -42270,6 +42270,11 @@ fn physicalReplayTensorSupportedOp(ctx: *anyopaque, value: CT) bool {
         const certificate = lease.host_index_certificate orelse return false;
         return tensor.buffer.ptr == tensorFromCt(lease.tensor).buffer.ptr and lease.hostIndicesCertified(certificate.extent, certificate.generation, tensor.buffer.len);
     }
+    if (tensor.dtype == .f16) {
+        const lease = tensor.physical_lease orelse return false;
+        return lease.backend.ptr == ctx and acceptsPhysicalImplementation(lease.backend.vtable) and
+            tensor.quant_type == null and tensor.tc_quant == null;
+    }
     return tensor.dtype == .f32 and tensor.quant_type == null and tensor.tc_quant == null and tensor.bf16_mirror.ptr == 0 and boundaryMixedWeight(compute, tensor) == null;
 }
 
@@ -42309,7 +42314,7 @@ fn copyPhysicalInputOp(ctx: *anyopaque, destination: CT, source: CT) anyerror!vo
     const compute: *CudaCompute = @ptrCast(@alignCast(ctx));
     const dst = tensorFromCt(destination);
     const src = tensorFromCt(source);
-    if ((dst.dtype != .f32 and dst.dtype != .i32 and dst.dtype != .i64) or src.dtype != dst.dtype or dst.quant_type != null or src.quant_type != null or !std.mem.eql(i64, dst.shape, src.shape)) return error.InvalidShape;
+    if ((dst.dtype != .f32 and dst.dtype != .f16 and dst.dtype != .i32 and dst.dtype != .i64) or src.dtype != dst.dtype or dst.quant_type != null or src.quant_type != null or !std.mem.eql(i64, dst.shape, src.shape)) return error.InvalidShape;
     const bytes = try checkedMul(dst.elem_count, dst.dtype.byteSize());
     if (src.elem_count != dst.elem_count or bytes > dst.buffer.len or bytes > src.buffer.len) return error.InvalidShape;
     dst.uploaded_index_bounds = null;
@@ -43186,6 +43191,7 @@ const DenseAssignedAttention = struct {
     mask_bytes: usize,
     partial_bytes: usize,
     split: bool,
+    kv_dtype: tensor_mod.DType = .f32,
 
     fn geometry(descriptor: *const ops.kernel_descriptor.Descriptor) ?@This() {
         var result: @This() = .{ .causal = false, .queries = 1, .keys = 0, .heads = 0, .dimension = 0, .mask_bytes = 0, .partial_bytes = 0, .split = false };
@@ -43197,7 +43203,9 @@ const DenseAssignedAttention = struct {
                 result.dimension = g.head_dim;
             },
             .dense_attention_rows => |g| {
-                if (!g.valid(descriptor)) return null;
+                const kv_dtype = descriptor.input_shapes[1].dtype;
+                if (!g.validWithKvDType(descriptor, kv_dtype)) return null;
+                result.kv_dtype = if (kv_dtype == .f16) .f16 else .f32;
                 result.causal = g.kind == .causal;
                 result.grouped = g.num_kv_heads != 0;
                 result.kv_heads = g.num_kv_heads;
@@ -43251,14 +43259,17 @@ const DenseAssignedAttention = struct {
             }
             return result;
         }
-        if (!cudaDenseDecoderPolicySupported(self)) return null;
+        if (!cudaDenseDecoderDispatchSupported(self)) return null;
+        const reduced = result.kv_dtype == .f16;
+        if (reduced and (self.runtime_policy.seq2seq.cross_kv != .f16 or self.runtime_policy.seq2seq.cross_schedule != .split_kv_128)) return null;
+        if (!reduced and self.runtime_policy.seq2seq.cross_kv != .f32) return null;
         if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and
             (!self.debug_cuda_graph_capture_active or descriptor.operation != .dense_attention_rows or result.mask_bytes != 0)) return null;
         if (result.causal) return if (self.kernels.attention_f32 != null) result else null;
-        if (self.kernels.cross_attention_f32 == null) return null;
-        result.split = self.runtime_policy.seq2seq.cross_schedule == .split_kv_128 and result.keys >= 128;
+        if (!reduced and self.kernels.cross_attention_f32 == null) return null;
+        result.split = self.runtime_policy.seq2seq.cross_schedule == .split_kv_128 and (reduced or result.keys >= 128);
         if (result.split) {
-            if (result.dimension != 64 or self.kernels.cross_split_hd64_f32 == null or self.kernels.cross_split_hd64_merge_f32 == null) return null;
+            if (result.dimension != 64 or (if (reduced) self.kernels.cross_split_hd64_f16 else self.kernels.cross_split_hd64_f32) == null or self.kernels.cross_split_hd64_merge_f32 == null) return null;
             const floats = try kernels_mod.KernelModule.crossSplitHd64WorkspaceElements(1, result.queries, result.keys, result.heads);
             result.partial_bytes = try checkedMul(floats, @sizeOf(f32));
         }
@@ -43298,7 +43309,8 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
     } else if (request.output != null and !plan.grouped) return error.MissingPreparedKernelRoute;
     for (request.inputs, 0..) |value, index| {
         const tensor = tensorFromCt(value);
-        if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.tc_quant != null or tensor.elem_count != descriptor.input_shapes[index].numElements().? or tensor.buffer.len < try checkedMul(tensor.elem_count, 4)) return false;
+        const expected = if (index == 0) .f32 else plan.kv_dtype;
+        if (tensor.dtype != expected or tensor.quant_type != null or tensor.tc_quant != null or tensor.elem_count != descriptor.input_shapes[index].numElements().? or tensor.buffer.len < try checkedMul(tensor.elem_count, tensor.dtype.byteSize())) return false;
     }
     const out_ct = request.output orelse return true;
     const output = tensorFromCt(out_ct);
@@ -43315,7 +43327,7 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
     }
     for (request.inputs) |value| {
         const tensor = tensorFromCt(value);
-        const span = try checkedMul(tensor.elem_count, 4);
+        const span = try checkedMul(tensor.elem_count, tensor.dtype.byteSize());
         if (kernel_geometry.byteRangesOverlap(output.buffer.ptr, try checkedMul(output.elem_count, 4), tensor.buffer.ptr, span) or (bytes != 0 and kernel_geometry.byteRangesOverlap(scratch.ptr, bytes, tensor.buffer.ptr, span))) return error.InvalidAssignedAlias;
     }
     if (self.debug_cuda_graph_capture_active and !plan.grouped) {
@@ -43377,9 +43389,9 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
     } else if (plan.causal) {
         try self.kernels.launchAttentionF32(&self.ctx, output.buffer, q, k, v, .{}, .{}, 1, plan.queries, plan.heads, plan.dimension, true, false, 0, false);
         self.stats.launch_attention += 1;
-    } else if (plan.split and keys >= 128) {
+    } else if (plan.split and (plan.kv_dtype == .f16 or keys >= 128)) {
         const partial = buffer_mod.DeviceBuffer{ .ptr = scratch.ptr + plan.mask_bytes, .len = plan.partial_bytes };
-        try self.kernels.launchCrossSplitHd64(&self.ctx, .f32, output.buffer, q, k, v, mask_device, partial, 1, plan.queries, keys, plan.heads);
+        try self.kernels.launchCrossSplitHd64(&self.ctx, plan.kv_dtype, output.buffer, q, k, v, mask_device, partial, 1, plan.queries, keys, plan.heads);
         self.stats.launch_attention += 2;
     } else {
         try self.kernels.launchCrossAttentionF32(&self.ctx, output.buffer, q, k, v, mask_device, 1, plan.queries, keys, plan.heads, plan.dimension);
@@ -51586,11 +51598,11 @@ fn directCudaRouteSupported(ctx: *anyopaque, descriptor: *const ops.kernel_descr
     // compatibility path until their exact metadata/vendor route is qualified.
     if (descriptor.operation == .linear or descriptor.operation == .dot or descriptor.operation == .gather or descriptor.output_shape.dtype != .f32) return false;
     if (descriptor.operation == .add_mul_scalar and descriptor.operation.add_mul_scalar.scale_before_add and !platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_ADD_MUL_SCALAR_FUSION", true)) return false;
-    for (descriptor.input_shapes[0..descriptor.input_count]) |shape| if (shape.dtype != .f32) return false;
     if (descriptor.operation == .dense_attention_prefix or descriptor.operation == .dense_attention_rows) {
         const self: *CudaCompute = @ptrCast(@alignCast(ctx));
         return (DenseAssignedAttention.select(self, descriptor) catch return false) != null;
     }
+    for (descriptor.input_shapes[0..descriptor.input_count]) |shape| if (shape.dtype != .f32) return false;
     if (descriptor.operation == .rope) {
         const r = descriptor.operation.rope;
         if (!r.valid(descriptor.output_shape.dims[0..descriptor.output_shape.rank()], descriptor.elements()) or r.head_dim > std.math.maxInt(u32) or r.rope_dim > std.math.maxInt(u32) or r.seq_len > std.math.maxInt(u32) or r.position_offset > std.math.maxInt(u32) - (r.seq_len - 1)) return false;
@@ -63679,6 +63691,11 @@ test "CUDA dense decoder readiness preserves F32 policy and exact attention scra
 
 test "CUDA assigned static cross attention captures leased split workspace" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
+    try testAssignedStaticCrossAttention(.f32, 129);
+    try testAssignedStaticCrossAttention(.f16, 63);
+}
+
+fn testAssignedStaticCrossAttention(comptime dtype: ops.GraphDType, comptime keys: usize) !void {
     const a = std.testing.allocator;
     const route = @import("../../execution/kernel_route.zig");
     const physicalTensor = @import("../testing/assigned_kernel_conformance.zig").physicalTensor;
@@ -63687,12 +63704,12 @@ test "CUDA assigned static cross attention captures leased split workspace" {
     defer compute.deinit();
     compute.capability_profile = .transformer_seq2seq;
     compute.dispatch_stats.enabled = false;
-    try compute.configureSeq2seqPolicy(.{ .cross_schedule = .split_kv_128 });
+    try compute.configureSeq2seqPolicy(.{ .cross_kv = if (dtype == .f16) .f16 else .f32, .cross_schedule = .split_kv_128 });
     var cb = compute.computeBackend();
     const q_shape = Shape.init(.f32, &.{ 1, 64 });
-    const kv_shape = Shape.init(.f32, &.{ 129, 64 });
+    const kv_shape = Shape.init(dtype, &.{ keys, 64 });
     const descriptor = ops.kernel_descriptor.Descriptor{
-        .operation = .{ .dense_attention_rows = .{ .kind = .cross, .query_rows = 1, .key_rows = 129, .num_heads = 1, .head_dim = 64, .all_keys_visible = true } },
+        .operation = .{ .dense_attention_rows = .{ .kind = .cross, .query_rows = 1, .key_rows = keys, .num_heads = 1, .head_dim = 64, .all_keys_visible = true } },
         .input_count = 3,
         .input_shapes = .{ q_shape, kv_shape, kv_shape },
         .output_shape = q_shape,
@@ -63717,11 +63734,18 @@ test "CUDA assigned static cross attention captures leased split workspace" {
     const row: [64]f32 = @splat(0);
     const q = try physicalTensor(&cb, &row, &.{ 1, 64 });
     defer cb.free(q);
-    const zeros: [129 * 64]f32 = @splat(0);
-    const k = try physicalTensor(&cb, &zeros, &.{ 129, 64 });
+    const kv_bytes = keys * 64 * dtype.byteSize();
+    const kv_lease = (try ops.physical_storage.Lease.create(a, cb, 2 * kv_bytes)).?;
+    defer kv_lease.release();
+    const k = (try physicalTensorViewOp(&compute, .{ .storage = kv_lease, .shape = &.{ keys, 64 }, .dtype = dtype })).?;
     defer cb.free(k);
-    const v = try physicalTensor(&cb, &zeros, &.{ 129, 64 });
+    const v = (try physicalTensorViewOp(&compute, .{ .storage = kv_lease, .shape = &.{ keys, 64 }, .dtype = dtype, .byte_offset = kv_bytes })).?;
     defer cb.free(v);
+    const Element = if (dtype == .f16) f16 else f32;
+    const zeros: [keys * 64]Element = @splat(0);
+    try tensorFromCt(k).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&zeros));
+    try tensorFromCt(v).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&zeros));
+    try std.testing.expect(physicalReplayTensorSupportedOp(&compute, k));
     const out = try physicalTensor(&cb, &row, &.{ 1, 64 });
     defer cb.free(out);
     const bytes = selected.requirements.workspace.byte_size;
@@ -63754,10 +63778,10 @@ test "CUDA assigned static cross attention captures leased split workspace" {
     defer compute.ctx.destroyGraph(graph);
     const exec = try compute.ctx.instantiateGraph(graph);
     defer compute.ctx.destroyGraphExec(exec);
-    try std.testing.expectEqual(@as(usize, 5), retained.values.items.len);
+    try std.testing.expectEqual(@as(usize, 4), retained.values.items.len);
     try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
     for ([_]f32{ 1.25, -0.5 }) |value| {
-        const values: [129 * 64]f32 = @splat(value);
+        const values: [keys * 64]Element = @splat(@floatCast(value));
         try tensorFromCt(v).buffer.copyFromHost(&compute.ctx, std.mem.sliceAsBytes(&values));
         try compute.ctx.launchGraph(exec);
         const actual = try cb.toFloat32(out, a);

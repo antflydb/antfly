@@ -401,6 +401,11 @@ pub const DenseAttentionRows = struct {
     }
 
     pub fn valid(self: @This(), descriptor: *const Descriptor) bool {
+        return self.validWithKvDType(descriptor, .f32);
+    }
+
+    pub fn validWithKvDType(self: @This(), descriptor: *const Descriptor, kv_dtype: ml.graph.DType) bool {
+        if (kv_dtype != .f32 and (kv_dtype != .f16 or self.kind != .cross)) return false;
         if (self.query_rows == 0 or self.key_rows == 0 or self.num_heads == 0 or self.head_dim == 0 or descriptor.input_count != 3) return false;
         if (self.num_kv_heads == 0) {
             if (self.sliding_window != 0 or (self.kind == .causal and self.query_rows != self.key_rows)) return false;
@@ -409,9 +414,9 @@ pub const DenseAttentionRows = struct {
         if (descriptor.output_shape.dtype != .f32 or descriptor.output_shape.rank() != 2 or descriptor.output_shape.dims[0] != self.query_rows or descriptor.output_shape.dims[1] != width) return false;
         const key_width = std.math.mul(i64, if (self.num_kv_heads == 0) self.num_heads else self.num_kv_heads, self.head_dim) catch return false;
         for (descriptor.input_shapes[0..3], 0..) |shape, i| {
-            if (shape.dtype != .f32 or shape.rank() != 2 or shape.dims[0] != (if (i == 0) self.query_rows else self.key_rows) or shape.dims[1] != (if (i == 0) width else key_width)) return false;
+            if (shape.dtype != (if (i == 0) .f32 else kv_dtype) or shape.rank() != 2 or shape.dims[0] != (if (i == 0) self.query_rows else self.key_rows) or shape.dims[1] != (if (i == 0) width else key_width)) return false;
             const count = shape.numElements() orelse return false;
-            _ = std.math.mul(usize, std.math.cast(usize, count) orelse return false, 4) catch return false;
+            _ = std.math.mul(usize, std.math.cast(usize, count) orelse return false, shape.dtype.byteSize()) catch return false;
         }
         return true;
     }
@@ -1119,17 +1124,19 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
         const input_count = input_shape.numElements() orelse return null;
         const reduced_weight = index == 1 and (operation == .linear or operation == .dot) and
             (input_shape.dtype == .f16 or input_shape.dtype == .bf16);
+        const reduced_cross_kv = index != 0 and operation == .dense_attention_rows and
+            operation.dense_attention_rows.kind == .cross and input_shape.dtype == .f16;
         const integer_indices = index == 1 and operation == .gather and
             (input_shape.dtype == .i32 or input_shape.dtype == .i64);
         const integer_layout_input = integer_layout and input_shape.dtype == shape.dtype;
-        if ((input_shape.dtype != .f32 and !reduced_weight and !integer_indices and !integer_layout_input) or input_count <= 0 or input_count > std.math.maxInt(i32)) return null;
+        if ((input_shape.dtype != .f32 and !reduced_weight and !reduced_cross_kv and !integer_indices and !integer_layout_input) or input_count <= 0 or input_count > std.math.maxInt(i32)) return null;
         if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != 1 and !std.mem.eql(i64, input_shape.dims[0..input_shape.rank()], shape.dims[0..shape.rank()])) return null;
         if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != count) return null;
         result.input_shapes[index] = input_shape;
     }
     if (operation == .binary and !result.hasFlatBinaryOperands() and result.columnBiasOperand() == null) return null;
     if (operation == .add_mul_scalar and (result.input_count != 3 or !shape.eq(result.input_shapes[0]) or !shape.eq(result.input_shapes[1]) or result.input_shapes[2].numElements() != 1)) return null;
-    if (operation == .dense_attention_rows and !operation.dense_attention_rows.valid(&result)) return null;
+    if (operation == .dense_attention_rows and !operation.dense_attention_rows.validWithKvDType(&result, result.input_shapes[1].dtype)) return null;
     if (operation == .linear) {
         const linear = operation.linear;
         if (result.input_shapes[0].numElements().? != @as(u64, linear.rows) * linear.in_dim or result.input_shapes[1].numElements().? != @as(u64, linear.out_dim) * linear.in_dim or (linear.bias and result.input_shapes[2].numElements().? != linear.out_dim)) return null;

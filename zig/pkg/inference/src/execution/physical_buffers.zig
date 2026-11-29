@@ -1186,15 +1186,17 @@ pub const Pool = struct {
             };
             const slot = self.plan.slotForNode(input.node_id) orelse return error.InvalidDeviceIngressBinding;
             const count = device.logical.numElements() orelse return error.InvalidDeviceIngressBinding;
-            if ((device.logical.dtype != .f32 and device.logical.dtype != .i32 and device.logical.dtype != .i64) or count <= 0 or !device.logical.eq(slot.desc.shape) or self.hostInputIndex(input.node_id) != null) return error.InvalidDeviceIngressBinding;
+            const dtype = device.logical.dtype;
+            const index_payload = dtype == .i32 or dtype == .i64;
+            if ((dtype != .f32 and dtype != .f16 and !index_payload) or count <= 0 or !device.logical.eq(slot.desc.shape) or self.hostInputIndex(input.node_id) != null) return error.InvalidDeviceIngressBinding;
             var backend_index: ?usize = null;
             for (self.backends, 0..) |backend, index| {
                 const supported = backend.kind() == .cuda or
                     (backend.kind() == .metal and self.metal_frame_dispatch and !self.mixed_frame_dispatch);
-                if (!supported or backend.ptr != device.implementation.context or @as(*const anyopaque, @ptrCast(backend.vtable)) != device.implementation.table) continue;
+                if (!supported or (dtype == .f16 and backend.kind() != .cuda) or backend.ptr != device.implementation.context or @as(*const anyopaque, @ptrCast(backend.vtable)) != device.implementation.table) continue;
                 const functions = backend.vtable.kernels orelse continue;
                 if (!functions.accepts(backend.vtable) or functions.copyPhysicalInput == null or functions.physicalTensorView == null or
-                    (device.logical.dtype != .f32 and functions.copyPhysicalIndexInput == null)) continue;
+                    (index_payload and functions.copyPhysicalIndexInput == null)) continue;
                 backend_index = index;
                 break;
             }
