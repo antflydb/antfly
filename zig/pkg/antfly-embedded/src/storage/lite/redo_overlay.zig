@@ -1267,6 +1267,16 @@ pub const SharedRedoOverlay = struct {
         return try list.toOwnedSlice(allocator);
     }
 
+    /// A physical-root comparison covers a redo window only if every
+    /// logical change is still accounted for and the window contains none.
+    pub fn hasNoLogicalChangesBetween(self: *SharedRedoOverlay, io: std.Io, since: u64, through: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.reclaimed_through > since or self.appliedThrough() < through) return false;
+        for (&self.changes) |*history| if (history.end(since) != history.end(through)) return false;
+        return true;
+    }
+
     /// Whether any root holds a version newer than `min_sequence_exclusive`
     /// that another instance of this process appended (not replayed, not
     /// `own_origin`'s).

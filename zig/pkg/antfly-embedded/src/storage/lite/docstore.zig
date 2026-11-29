@@ -6122,6 +6122,7 @@ pub const Store = struct {
         store: *Store,
         request: *MutationRequest,
         become_leader: bool,
+        flush_ride_along: bool = false,
         origin: ?*Store = null,
 
         /// Drains the queue if this caller is its leader; otherwise a no-op
@@ -6207,15 +6208,17 @@ pub const Store = struct {
             self.last_foreground_enqueue_ns = now_ns;
         }
         if (ride_along) {
+            if (test_ride_along_hook) |hook| hook(plan.estimated_bytes, self.ride_along_pending_bytes);
             self.ride_along_pending_count +|= 1;
             self.ride_along_pending_bytes +|= plan.estimated_bytes;
             self.ride_along_last_enqueue_ns = now_ns;
         } else {
             self.non_ride_along_pending_count +|= 1;
         }
+        const flush_ride_along = ride_along and self.ride_along_pending_bytes >= self.ride_along_byte_threshold;
         self.commit_mutex.unlock(io);
 
-        return .{ .store = self, .request = request, .become_leader = become_leader };
+        return .{ .store = self, .request = request, .become_leader = become_leader, .flush_ride_along = flush_ride_along };
     }
 
     /// Stage `plan` as a ride-along member (WS2): it joins whichever
@@ -6298,11 +6301,10 @@ pub const Store = struct {
     }
 
     pub fn stageRideAlong(self: *Store, plan: MutationPlan) !Ticket {
-        if (test_ride_along_hook) |hook| hook(plan.estimated_bytes, self.ride_along_pending_bytes);
         const staged = try self.enqueueRequest(plan, true);
         staged.drive(); // always a no-op: ride-along requests never lead.
-        self.ensureRideAlongFlushStarted();
-        if (self.ride_along_pending_bytes >= self.ride_along_byte_threshold) self.forceDrainDurable();
+        staged.store.ensureRideAlongFlushStarted();
+        if (staged.flush_ride_along) staged.store.forceDrainDurable();
         return staged.ticket();
     }
 
@@ -13233,17 +13235,21 @@ test "lite ride-along idle-flush timer alone makes N ride-alongs durable with ex
     };
     var ride_1 = Context{ .key = "idle-ride1" };
     var ride_2 = Context{ .key = "idle-ride2" };
-    const ticket_1 = try store.stageRideAlong(.{ .context = &ride_1, .apply = Context.apply });
-    const ticket_2 = try store.stageRideAlong(.{ .context = &ride_2, .apply = Context.apply });
+    // Establish the backlog before arming the timer. A scheduler pause
+    // between two live enqueues may legitimately produce two idle flushes.
+    const ticket_1 = (try store.enqueueRequest(.{ .context = &ride_1, .apply = Context.apply }, true)).ticket();
+    const ticket_2 = (try store.enqueueRequest(.{ .context = &ride_2, .apply = Context.apply }, true)).ticket();
+    store.ensureRideAlongFlushStarted();
 
     const deadline_ns = antfly_platform.time.monotonicNs() +| (10 * std.time.ns_per_s);
-    while (store.file.activeCheckpoint().commit_sequence == commit_before) {
+    while (store.durableSequence() == commit_before) {
         if (antfly_platform.time.monotonicNs() >= deadline_ns) return error.IdleFlushNeverFired;
         std.Thread.yield() catch {};
     }
-    try std.testing.expectEqual(commit_before + 1, store.file.activeCheckpoint().commit_sequence);
-    try ticket_1.wait();
-    try ticket_2.wait();
+    const first = try ticket_1.waitSequence();
+    const second = try ticket_2.waitSequence();
+    try std.testing.expectEqual(commit_before + 1, first);
+    try std.testing.expectEqual(first, second);
 
     var read = try store.beginRead();
     defer read.abort();

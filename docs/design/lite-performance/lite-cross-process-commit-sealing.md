@@ -183,6 +183,8 @@ when a foreign writer waits.
 
 ### 5.5 Takeover
 
+A writer that cannot map the region checks the seal block under the path lease using the shared sidecar descriptor. It can use the ordinary disk frontier when the tail is sealed or all participating processes have exited. A live unsealed tail or interrupted cut returns `FileBusy`, and a live poisoned suffix returns `OutcomeUnknown`. A stable checksum mismatch in the mapped tail returns a coordination error.
+
 A new holder's resync:
 
 1. Read `F` from disk and `A` from the region.

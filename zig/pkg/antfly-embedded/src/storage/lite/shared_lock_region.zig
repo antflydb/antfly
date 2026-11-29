@@ -1338,6 +1338,53 @@ pub const Region = struct {
         return @ptrCast(@alignCast(self.mapping.ptr + @as(usize, @intCast(sealBlockOffset(self.header().max_readers)))));
     }
 
+    /// Called under writer authority when the holder cannot map the region.
+    /// The lease prevents another append, but a previous holder's sealer can
+    /// still be running. Check its published prefix without consuming a slot.
+    pub fn checkRegionlessWriter(allocator: std.mem.Allocator, io: Io, db_path: []const u8, identity: file_identity.NativeFileIdentity) !void {
+        const canonical = try canonicalPathAlloc(allocator, io, db_path);
+        defer allocator.free(canonical);
+        const path = try std.fmt.allocPrint(allocator, "{s}.aflite-lock", .{canonical});
+        defer allocator.free(path);
+        if (std.fs.path.basename(path).len > max_name_bytes or path.len >= std.fs.max_path_bytes) return;
+        _ = file_identity.nativePathIdentity(path) catch |err| switch (err) {
+            error.FileNotFound => return,
+            else => return error.FileBusy,
+        };
+        // Use the shared descriptor. Closing a separately opened descriptor
+        // would release every fcntl lock this process owns on the sidecar.
+        const entry = acquireProcessFd(io, path) catch return error.FileBusy;
+        defer releaseProcessFd(io, entry);
+        if (!entry.setup_mutex.tryLock()) return error.FileBusy;
+        defer entry.setup_mutex.unlock(io);
+        if (!fcntlTryLock(entry.fd, setup_lock_offset, std.c.F.WRLCK)) return error.FileBusy;
+        defer fcntlUnlock(entry.fd, setup_lock_offset);
+        const file: Io.File = .{ .handle = entry.fd, .flags = .{ .nonblocking = false } };
+        var raw: [header_bytes]u8 align(@alignOf(Header)) = undefined;
+        const count = try file.readPositionalAll(io, &raw, 0);
+        if (count == 0) return;
+        if (count != raw.len or !isValidHeader(&raw)) return error.FileBusy;
+        const hdr: *const Header = @ptrCast(&raw);
+        if (!dbBindingMatches(hdr, identity)) return error.FileBusy;
+        var block: SealBlock = undefined;
+        if (try file.readPositionalAll(io, std.mem.asBytes(&block), sealBlockOffset(hdr.max_readers)) != @sizeOf(SealBlock)) return error.FileBusy;
+        const selector = block.tail_published.raw;
+        if (block.poison_sequence.raw == 0 and selector & cut_in_progress == 0) {
+            const publication = selector & publication_mask;
+            if (publication == 0) return;
+            const slot = block.slots[@intCast(publication & 1)];
+            if (slot.stamp.raw == publication and slot.check.raw == TailSlot.checksum(slot.salt.raw, slot.sequence.raw, slot.end_offset.raw, slot.reset_generation.raw, slot.segment.raw, publication) and
+                slot.sequence.raw <= block.sealed_sequence.raw) return;
+        }
+        // The last participant died. A subsequent mapping clears this
+        // abandoned state before claiming its slot; recovery uses the disk
+        // frontier. The setup lock excludes new participation during proof.
+        ensureNoLivePeer(io, entry, &raw, try file.length(io)) catch {
+            if (block.poison_sequence.raw != 0) return error.OutcomeUnknown;
+            return error.FileBusy;
+        };
+    }
+
     /// Publishes the redo this lease holder appended, after its writes
     /// returned and before anything syncs it. Lease holder only (a cut runs
     /// under the lease too). A writer that dies anywhere in here leaves the
@@ -1380,7 +1427,7 @@ pub const Region = struct {
 
     /// The last published appended tail, or null before any. Retries only
     /// while a live writer refills the slot it is reading.
-    pub fn readAppendedTail(self: *const Region) ?AppendedTail {
+    pub fn readAppendedTail(self: *const Region) error{RegionCorrupt}!?AppendedTail {
         const block = self.sealBlock();
         while (true) {
             const selector = block.tail_published.load(.acquire);
@@ -1397,10 +1444,10 @@ pub const Region = struct {
                 .end_offset = slot.end_offset.load(.monotonic),
             };
             const stamp = slot.stamp.load(.monotonic);
-            if (stamp == published and check == TailSlot.checksum(tail.salt, tail.sequence, tail.end_offset, tail.reset_generation, tail.segment, stamp) and
-                block.tail_published.load(.acquire) == selector)
-                return if (tail.sequence == 0) null else tail;
-            std.atomic.spinLoopHint();
+            if (block.tail_published.load(.acquire) != selector) continue;
+            if (stamp != published or check != TailSlot.checksum(tail.salt, tail.sequence, tail.end_offset, tail.reset_generation, tail.segment, stamp))
+                return error.RegionCorrupt;
+            return if (tail.sequence == 0) null else tail;
         }
     }
 
@@ -6091,10 +6138,17 @@ test "shared lock region seal block publishes tails, seals, cuts and poison to e
     var sealer = try Region.open(a, io, db_path);
     defer sealer.close();
 
-    try std.testing.expect(sealer.readAppendedTail() == null);
+    try std.testing.expect((try sealer.readAppendedTail()) == null);
     const tail: AppendedTail = .{ .salt = 9, .reset_generation = 2, .segment = 1, .sequence = 40, .end_offset = 4096 };
     appender.publishAppendedTail(tail);
-    try std.testing.expectEqual(tail, sealer.readAppendedTail().?);
+    try std.testing.expectEqual(tail, (try sealer.readAppendedTail()).?);
+
+    const published = appender.sealBlock().tail_published.load(.acquire);
+    const slot = &appender.sealBlock().slots[@intCast(published & 1)];
+    const check = slot.check.load(.acquire);
+    slot.check.store(~check, .release);
+    try std.testing.expectError(error.RegionCorrupt, sealer.readAppendedTail());
+    slot.check.store(check, .release);
 
     const before = appender.sealState();
     try std.testing.expectEqual(@as(u64, 0), before.sealed_sequence);

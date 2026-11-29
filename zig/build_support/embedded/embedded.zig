@@ -666,6 +666,10 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
             .mode = .simple,
         },
     });
+    // These integration tests also exercise the lower-level DB.open directly
+    // on the test runner's main thread, including in crash-test child processes.
+    if (target.result.os.tag == .macos and optimize == .debug)
+        capi_tests.executable.stack_size = 32 * 1024 * 1024;
     // Share compilation and its memory admission between hermetic API contracts
     // and explicit model qualification. Installed models must not silently
     // change the cost or selection of the ordinary unit gate.

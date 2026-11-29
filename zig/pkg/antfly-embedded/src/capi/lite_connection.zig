@@ -2892,7 +2892,7 @@ pub const Owner = struct {
             // non-redo file, which has no logical watermark separate from
             // the physical one for `sequence_unchanged` to protect.
             if (!self.foreground_runtime_stale and !adopted_unseen and current.immutable_query_borrows == 0 and maintenance_references_clear and same_inode and !needsOutcomeReconciliation(current) and (fast_only or !self.writer_reopen_pending) and (sequence_unchanged or file.redo == null) and
-                try file.runtimeMetadataUnchanged(probe) and try loadedIndexInputsUnchanged(current, file, probe))
+                try file.runtimeMetadataUnchanged(probe) and try loadedIndexInputsUnchanged(current, file, probe, false))
             {
                 // Lease bookkeeping and unpublished shadow files do not change
                 // a serving runtime. Reopening it would publish another lease
@@ -2913,7 +2913,7 @@ pub const Owner = struct {
             // before it can append or reserve replay sequences.
             if (!self.foreground_runtime_stale and current.immutable_query_borrows == 0 and current.lane_pins.load(.acquire) == 0 and maintenance_references_clear and same_inode and
                 !needsOutcomeReconciliation(current) and file.redo != null and
-                (self.refreshInPlace(current, file, probe) catch |err| {
+                (self.refreshInPlace(current, file, probe, !fast_only and !adopted_unseen) catch |err| {
                     // An earlier scope may already have installed its delta.
                     self.foreground_runtime_stale = true;
                     return err;
@@ -3158,7 +3158,7 @@ pub const Owner = struct {
         return !std.mem.startsWith(u8, row.key, indexes.graph_replacement_build_prefix);
     }
 
-    fn loadedIndexInputsUnchanged(root: *h.Handle, before: *native.NativeFile, after: *native.NativeFile) !bool {
+    fn loadedIndexInputsUnchanged(root: *h.Handle, before: *native.NativeFile, after: *native.NativeFile, prior_roots_protected: bool) !bool {
         // Another writer's index content (native catalog records under the
         // redo log) is invisible to this root's loaded indexes, which cache
         // it in memory. Reopen rather than keep serving and writing them.
@@ -3170,7 +3170,7 @@ pub const Owner = struct {
             const retained = for (after.header.checkpoints) |slot| {
                 if (std.meta.eql(before.activeCheckpoint(), slot)) break true;
             } else false;
-            if (!retained) return false;
+            if (!prior_roots_protected and !retained) return false;
         } else if (before.activeCheckpoint().index_catalog_root_page == after.activeCheckpoint().index_catalog_root_page) return true;
         // A fold moved another writer's native-catalog index content into
         // the tree; the per-index prefixes below cover only definitions.
@@ -3198,7 +3198,7 @@ pub const Owner = struct {
 
     /// Apply a retained redo suffix while the owner excludes query and writer
     /// admission. A failed partial installation retires the runtime.
-    fn refreshInPlace(self: *Owner, root: *h.Handle, file: *native.NativeFile, probe: *native.NativeFile) !bool {
+    fn refreshInPlace(self: *Owner, root: *h.Handle, file: *native.NativeFile, probe: *native.NativeFile, owns_writer_cut: bool) !bool {
         if (!in_place_refresh_enabled) return false;
         const redo = if (file.redo) |*r| r else return false;
         // Retain the prior serving checkpoint for the duration of the delta.
@@ -3210,8 +3210,20 @@ pub const Owner = struct {
         };
         defer retained.abort();
         const since = root.lite_runtime_sequence;
-        if (!sameRedoReadRoots(file.activeCheckpoint(), probe.activeCheckpoint())) return false;
         const through = probe.committedSequence();
+        if (!sameRedoReadRoots(file.activeCheckpoint(), probe.activeCheckpoint())) {
+            // A bare physical commit can change lease records or unpublished
+            // index files without touching the overlay. Its immediate predecessor's
+            // live pages could not have been reused while building that commit.
+            // The writer lease excludes any later commit, including reclamation.
+            if (!owns_writer_cut or through <= since or through - since != 1 or
+                file.activeCheckpoint().commit_sequence != since or retained.checkpoint.commit_sequence != since or
+                file.activeCheckpoint().redo_folded_through != probe.activeCheckpoint().redo_folded_through or
+                !redo.shared.hasNoLogicalChangesBetween(file.runtime(), since, through) or
+                !try file.runtimeMetadataUnchangedWithPin(probe, true) or
+                !try loadedIndexInputsUnchanged(root, file, probe, true)) return false;
+            return file.adoptPeerRedoReadCut(probe);
+        }
         if (!try file.adoptPeerRedoReadCut(probe)) return false;
         const io = file.runtime();
         const shared = redo.shared;
