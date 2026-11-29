@@ -13631,13 +13631,11 @@ test "lite graph metric-build background passes ride along: N passes plus one fo
     defer tmp.cleanup();
     const path = try testPath(alloc, tmp, "graph-metric-ride-along.aflite");
     defer alloc.free(path);
-    var store = try Store.createWithOptions(alloc, path, .{});
+    var store = try Store.createWithOptions(alloc, path, .{ .reclamation = .{ .enabled = false } });
     defer store.close();
-    // Keep the idle-flush timer out of this test's (much faster) sequence,
-    // matching the other ride-along tests' convention: the single sync
-    // this test observes must be unambiguously the foreground write
-    // leading the queue, never the timer forcing an earlier drain.
-    store.ride_along_idle_ns = 10 * std.time.ns_per_s;
+    // Measure the graph passes and the foreground commit in isolation. An
+    // idle checkpoint can legitimately sync while a slow worker is paused.
+    store.ride_along_flush_unavailable.store(true, .release);
 
     var sink_impl = native_catalog_sink.Sink{ .store = &store, .allocator = alloc };
     const metrics = [_]graph_mod.GraphMetricConfig{.{
