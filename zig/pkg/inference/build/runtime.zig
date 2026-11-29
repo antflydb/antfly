@@ -361,6 +361,14 @@ pub fn create(config: Config) Graph {
     readers_mod.addImport("antfly_scraping", scraping_mod);
     readers_mod.addImport("antfly_image", image_mod);
     readers_mod.addImport("antfly_platform", platform_mod);
+    const reader_work_mod = b.createModule(.{
+        .root_source_file = b.path(pathJoin(b, paths.inference_root, "src/host/work.zig")),
+        .target = target,
+        .optimize = optimize,
+    });
+    reader_work_mod.addImport("antfly_scraping", scraping_mod);
+    reader_work_mod.addImport("antfly_image", image_mod);
+    readers_mod.addImport("antfly_inference_work", reader_work_mod);
     readers_mod.addImport("antfly_runtime_abi", runtime_abi_mod);
     readers_mod.addImport("apple_reader_options", apple_native_mod.import_table.get("apple_native_options").?);
     const inference_client_mod = shared.inference_client orelse if (!backend.skip_openapi) blk: {

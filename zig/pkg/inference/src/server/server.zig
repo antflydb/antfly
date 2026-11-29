@@ -1303,7 +1303,85 @@ pub fn httpBodyLimitBytesFromMib(mib: usize) error{InvalidHttpBodyLimit}!usize {
 /// linked/direct execution as well as HTTP and discovery; zero is invalid.
 pub const RequestLimits = platform.resource_policy.InferenceRequestLimits;
 
+pub fn isHostedInferenceEndpoint(url: []const u8) bool {
+    const parsed = std.Uri.parse(url) catch return false;
+    return (std.ascii.eqlIgnoreCase(parsed.scheme, "http") or std.ascii.eqlIgnoreCase(parsed.scheme, "https")) and
+        parsed.host != null and parsed.user == null and parsed.password == null and parsed.query == null and parsed.fragment == null;
+}
+
+const hosted_inference_timeout_ms: u64 = 120_000;
+const hosted_ocr_response_bytes: usize = 2 * 1024 * 1024;
+const hosted_ocr_result_bytes: usize = 16 * 1024 * 1024;
+const hosted_ocr_retained_reply_bytes: usize = 32 * 1024 * 1024;
+const hosted_ocr_response_body_bytes: usize = 32 * 1024 * 1024;
+const hosted_ocr_initial_response_units: usize = 1;
+fn hostedJsonSize(response: anytype) u64 {
+    var scratch: [1024]u8 = undefined;
+    var counter = std.Io.Writer.Discarding.init(&scratch);
+    std.json.Stringify.value(response, .{}, &counter.writer) catch unreachable;
+    return counter.fullCount();
+}
+
+fn serializeSizedJson(allocator: std.mem.Allocator, response: anytype, bytes: usize) ![]u8 {
+    const result = try allocator.alloc(u8, bytes);
+    errdefer allocator.free(result);
+    var writer: std.Io.Writer = .fixed(result);
+    try std.json.Stringify.value(response, .{}, &writer);
+    return result;
+}
+
+fn hostedOcrResponseUnits(body_size: u64, reply_bytes: usize, media_bytes: usize, capacity: usize) !struct { response: usize, peak: usize } {
+    if (body_size > hosted_ocr_response_body_bytes) return error.HostedReaderOutputTooLarge;
+    const bytes: usize = @intCast(body_size);
+    const peak = admissionUnitsFor(bytes +| reply_bytes +| media_bytes, read_admission_bytes_per_unit);
+    if (capacity != 0 and peak > capacity) return error.HostedReaderOutputTooLarge;
+    return .{ .response = admissionUnitsFor(bytes, read_admission_bytes_per_unit), .peak = peak };
+}
+
+fn hostedReadTokens(requested: ?i64, configured: ?i64, ceiling: usize) !usize {
+    if (try validateReadMaxTokens(requested)) |tokens| {
+        if (tokens > ceiling) return error.HostedReadTokenLimitExceeded;
+        return tokens;
+    }
+    return @min((try validateReadMaxTokens(configured)) orelse 4096, ceiling);
+}
+
+fn hostedInferenceControl(supplied: InferenceExecutionControl) InferenceExecutionControl {
+    var control = supplied;
+    const deadline = platform.time.monotonicNs() +| hosted_inference_timeout_ms * std.time.ns_per_ms;
+    control.deadline_ns = @min(control.deadline_ns orelse deadline, deadline);
+    return control;
+}
+
+fn checkedHostedReadUsage(prompt: i64, completion: i64) !api.GenerateUsage {
+    return .{
+        .prompt_tokens = prompt,
+        .completion_tokens = completion,
+        .total_tokens = std.math.add(i64, prompt, completion) catch return error.InvalidReadExecutionReport,
+    };
+}
+
+pub const NamedImageReader = struct {
+    name: []const u8,
+    config: readers_api.Config,
+
+    /// Entries borrow strings from the configuration, which must outlive them.
+    pub fn collect(allocator: std.mem.Allocator, configs: std.StringArrayHashMapUnmanaged(readers_api.Config)) ![]NamedImageReader {
+        var readers: std.ArrayList(NamedImageReader) = .empty;
+        errdefer readers.deinit(allocator);
+        for (configs.keys(), configs.values()) |name, config| {
+            if (config.provider != .openai) continue;
+            try config.validate();
+            const endpoint = config.base_url orelse config.resolvedUrl() orelse continue;
+            if (!isHostedInferenceEndpoint(endpoint)) return error.InvalidReaderConfig;
+            try readers.append(allocator, .{ .name = name, .config = config });
+        }
+        return readers.toOwnedSlice(allocator);
+    }
+};
+
 pub const NodeConfig = struct {
+    image_readers: []const NamedImageReader = &.{},
     audio_readers: []const transcribing_api.NamedConfig = &.{},
     chunking_limits: @import("../pipelines/media_chunk_limits.zig").Limits = .{},
     models_dir: []const u8 = "./models",
@@ -3343,6 +3421,22 @@ fn transientCapacityFailureResponse(
 }
 
 fn modelResourceBusyResponse(ctx: *httpx.Context) !httpx.Response {
+    if (ctx.response.headers.get("X-Request-ID")) |request_id| {
+        const sink = httpAdmissionFailure(ctx);
+        if (if (sink) |failure| failure.contentionSnapshot() else null) |denial| {
+            std.log.info("inference capacity request_id={s} pressure={s} requested_host_bytes={d} requested_backend_bytes={d} requested_kv_bytes={d} requested_scratch_bytes={d} backend_limit_bytes={d} kv_limit_bytes={d} scratch_limit_bytes={d}", .{
+                request_id,                        @tagName(std.meta.activeTag(denial.pressure)), denial.requested.hostTotalBytes(), denial.requested.backendTotalBytes(),
+                denial.requested.kvTotalBytes(),   denial.requested.scratchTotalBytes(),          denial.limits.backend_limit_bytes, denial.limits.kv_limit_bytes,
+                denial.limits.scratch_limit_bytes,
+            });
+        } else if (if (sink) |failure| failure.snapshot() else null) |limit| {
+            std.log.info("inference capacity request_id={s} budget={s} required_bytes={d} limit_bytes={d}", .{
+                request_id, @tagName(limit.limit), limit.requested_bytes, limit.limit_bytes,
+            });
+        } else {
+            std.log.info("inference capacity request_id={s}", .{request_id});
+        }
+    }
     return transientCapacityFailureResponse(
         ctx,
         "MODEL_RESOURCE_BUSY",
@@ -3406,6 +3500,12 @@ fn modelLoadFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response 
 }
 
 fn inferenceFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType)
+        return ctx.status(400).json(.{
+            .@"error" = @errorName(err),
+            .message = "cache_dtype must be supported by the selected native image reader and backend",
+            .retryable = false,
+        });
     if (err == error.ResourceLimitExceeded) return modelResourceLimitResponse(ctx);
     if (isTransientInferenceCapacityError(err)) return modelResourceBusyResponse(ctx);
     if (isModelPublicationError(err)) return modelArtifactsChangingResponse(ctx);
@@ -4598,12 +4698,14 @@ pub const Node = struct {
         grammar: ?[]const u8 = null,
         enable_thinking: ?bool = null,
         expected_model_revision: ?[32]u8 = null,
+        cache_dtype: ?runtime.kv.pool.KvDType = null,
+        device_start: runtime.tier.memory.DeviceStart = .ordinary,
 
         fn kvDType(self: @This(), config: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind) runtime.kv.pool.KvDType {
             // Audio transcription keeps its source context at accelerator
             // precision, consistent with the Gemma 4 generation default.
             if (self.audio_transcription) return if (backend == .native) .f32 else .f16;
-            return session_factory.recommendedKvDTypeForGptConfig(config, backend);
+            return self.cache_dtype orelse session_factory.recommendedKvDTypeForGptConfig(config, backend);
         }
     };
 
@@ -4651,6 +4753,9 @@ pub const Node = struct {
         var config = supplied_config;
         config.chunking_limits = try config.chunking_limits.environment(allocator);
         try config.request_limits.validate();
+        for (config.image_readers) |reader| {
+            _ = validateReadMaxTokens(reader.config.max_tokens) catch return error.InvalidHostedReaderTokenBudget;
+        }
         try config.cooperative_execution.validate();
         if (config.http_max_connections == 0 or config.http_max_request_tasks == 0 or config.http_max_body_bytes == 0)
             return error.InvalidHttpTransportCapacity;
@@ -6636,6 +6741,8 @@ pub const Node = struct {
                 .backend_class = budget_backend_class,
                 .limits = budget_limits,
                 .amounts = admission_amounts,
+                .device_start = preflight.device_start,
+                .failure = execution_control.admission_failure,
             },
         }});
         defer admission_lease.release();
@@ -9527,7 +9634,7 @@ pub const Node = struct {
                 (metal_runtime.appleSimdgroupDeviceDefault() and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DEVICE_RECURRENT_STATE")));
         cfg.qwen35_metal_resident_vision = metal_runtime.appleSimdgroupDeviceDefault() and cfg.hasQwen35VisionArchitectureContract() and
             qwen3vl_projector.supportsResidentVisionBudget(cfg) and platform.env.getenvBool("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET");
-        const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, backend);
+        const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         const messages = [_]generation.Message{.{ .role = "user", .content = prompt, .image_bytes = &.{image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } } }};
         const estimate = try self.countAdmittedPromptTokens(model_path, model, cfg, &messages, max_tokens);
         try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(max_tokens));
@@ -9537,7 +9644,13 @@ pub const Node = struct {
         const ceiling = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(&local_budget, &components, estimate.token_count, @intCast(max_tokens), estimate.token_count);
         if (ceiling != estimate.token_count) return error.MemoryBudgetExceeded;
         const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(max_tokens), ceiling);
-        const features = LightOnStreamContext.ExecutionFeatures.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows());
+        // Prepared and captured native paths have an f16 storage contract.
+        // Compressed layouts use the ordinary paged decoder on the same device.
+        const Features = LightOnStreamContext.ExecutionFeatures;
+        const features = if (kv_dtype == .f16)
+            Features.resolveWithPolicy(cfg, backend, self.lightOnCudaBatchEnabled(), self.lightOnReaderRows())
+        else
+            Features.forProfile(.conservative, cfg, self.lightOnReaderRows());
         const prepared_decode = features.prepared;
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
@@ -9585,12 +9698,13 @@ pub const Node = struct {
         // window and every GPU forward retain their existing independent caps.
         const epoch_page_limit: usize = if (extended_epoch) 256 else 64;
         var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities), .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .dynamic_vision_batch_items = if (backend == .cuda) features.vision_batch_items else 0, .features = features, .control = control };
+        factory.kv_dtype = kv_dtype;
         // Queue before admission and GPU allocation. Only active slots reserve
         // live resources; independently completed pages immediately free slots.
         // Logical occupancy can exceed the physical per-step contract. Every
         // page still acquires its own admission lease; the coordinator caps
         // each GPU forward at the contract's physical row limit.
-        var pool_lease = try model.native_reader_stream.joinBounded(control, self.lightOnReaderWindow(), epoch_page_limit, &factory, LightOnStreamContext.create, LightOnStreamContext.destroy);
+        var pool_lease = try model.native_reader_stream.joinBoundedMatching(control, self.lightOnReaderWindow(), epoch_page_limit, &factory, LightOnStreamContext.create, LightOnStreamContext.destroy, LightOnStreamContext.compatible);
         var pool_owned = true;
         defer if (pool_owned) pool_lease.release();
         const ctx: *LightOnStreamContext = @ptrCast(@alignCast(pool_lease.context));
@@ -9598,25 +9712,32 @@ pub const Node = struct {
         var registered = true;
         defer if (registered) ctx.unregister(index);
         const admission_wait_started = platform.time.monotonicNs();
-        // Wide CUDA cohorts may legitimately hold the KV envelope for longer
-        // than thirty seconds. Bound an admission stall while peers make
-        // forward progress; the request control still bounds total waiting.
-        const progress_aware_admission = model.session.backend() == .cuda and ctx.features.prepared_rows > 64;
-        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_steps = if (progress_aware_admission) ctx.coordinator.schedulerStats().step_batches_total else 0 };
+        // A long page can legitimately retain KV beyond the stall interval
+        // even in a small cohort. The request deadline still bounds total wait.
+        var admission_wait = LightOnAdmissionWait{ .last_progress_ns = admission_wait_started, .observed_steps = ctx.coordinator.schedulerStats().step_batches_total };
+        const capacity = if (model.session.run_admission) |admission| admission.controller else null;
         var admission_progress_poll_ns = admission_wait_started;
         var logged_wait = false;
         var admission = while (true) {
             try control.check();
+            const observed_capacity = if (capacity) |controller| controller.capacityEpoch() else 0;
             const admitted = ctx.admitRegisteredPage(&factory, index, if (share_vision_peak) shared_vision_bytes else null, if (share_vision_peak) shared_vision_host_bytes else 0, amounts) catch |err| {
                 // Live-memory pressure is transient as peers retire. Keep the
                 // page queued without its per-page lease; never bypass a cap.
                 if (err != error.ResourceTemporarilyUnavailable) return err;
+                if (capacity) |controller| {
+                    // With no live pages, a waiting reader could keep idle
+                    // model/epoch resources pinned that the head needs.
+                    if (controller.queuedDeviceStarts() != 0 and !ctx.hasAdmittedPages()) return err;
+                }
                 const now = platform.time.monotonicNs();
-                const progress: ?u64 = if (progress_aware_admission and now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
+                const progress: ?u64 = if (now -| admission_progress_poll_ns >= 100 * std.time.ns_per_ms) blk: {
                     admission_progress_poll_ns = now;
                     break :blk ctx.coordinator.schedulerStats().step_batches_total;
                 } else null;
-                if (admission_wait.expired(now, progress)) return err;
+                // A known capacity refusal should reach the caller before
+                // the outer request turns it into an untyped timeout.
+                if (!admission_wait.canRetry(now, progress, control.deadline_ns)) return err;
                 if (!logged_wait and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                     std.debug.print("LIGHTONOCR3 stream_admission_wait=1 reason={s}\n", .{@errorName(err)});
                     const denial = self.model_manager.memoryAdmissionDiagnostic();
@@ -9628,12 +9749,12 @@ pub const Node = struct {
                     });
                     logged_wait = true;
                 }
-                platform.time.sleepNs(admission_wait.nextRetryDelayNs());
+                try admission_wait.waitForRetry(control, capacity, observed_capacity, now);
                 continue;
             };
             break admitted;
         };
-        defer admission.release();
+        const trace_memory = platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE");
         // Destroy the last shared context while its resource lease is held.
         // Clear the borrowed control before allowing that destruction.
         defer {
@@ -9641,6 +9762,8 @@ pub const Node = struct {
             registered = false;
             pool_lease.release();
             pool_owned = false;
+            admission.release();
+            if (trace_memory) session_factory.traceCudaMemoryPhase(model.session, std.hash.Wyhash.hash(0, model_path), .retirement, .{});
         }
         try ctx.lockStep(control);
         const before = ctx.budget;
@@ -9709,6 +9832,7 @@ pub const Node = struct {
             .io = page_io,
             .cb = ctx.cb.?,
             .session = model.session,
+            .memory_trace_plan = if (trace_memory) amounts else null,
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = cfg,
             .kv_dtype = kv_dtype,
@@ -9768,27 +9892,36 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
+            capacity_refused: *std.atomic.Value(bool),
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
+                    if (task.capacity_refused.load(.acquire)) return;
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, task.control) catch |err| {
                         task.failures[i] = err;
+                        // This request cannot publish a partial response.
+                        // Let active pages retire and leave the rest unplanned.
+                        if (err == error.ResourceTemporarilyUnavailable) {
+                            task.capacity_refused.store(true, .release);
+                            return;
+                        }
                         continue;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
+        var capacity_refused = std.atomic.Value(bool).init(false);
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
         defer for (threads[0..spawned]) |thread| thread.join();
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = failures, .offset = i, .stride = count, .next_image = &next_image, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             if (count == 1) {
                 tasks[i].run();
             } else {
@@ -9854,7 +9987,7 @@ pub const Node = struct {
             Qwen3VlReadResult,
             io,
             owner,
-            .{ .model = model_path, .generation = @intFromPtr(model), .task = .read, .prompt = prompt, .option_key = @intCast(max_tokens), .resource_class = .gpu },
+            .{ .model = model_path, .generation = @intFromPtr(model), .task = .read, .prompt = prompt, .option_key = readerCacheOptionKey(max_tokens, control.reader_cache_dtype), .resource_class = .gpu },
             .{ .mode = .native, .preferred_items = window, .max_items = window, .max_bytes = @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes), .max_pixels = contract.batch.max_decoded_pixels orelse std.math.maxInt(u64), .max_tokens = std.math.mul(usize, window, @intCast(max_tokens)) catch std.math.maxInt(usize), .max_wait_us = self.config.executor_microbatch_max_wait_us orelse @min(platform.env.getenvUsize("ANTFLY_LIGHTONOCR3_BATCH_WAIT_US") orelse 5000, 20000) },
             shapes,
             identities,
@@ -9902,7 +10035,7 @@ pub const Node = struct {
                 executeLightOnReadMicrobatch(raw, items[0..split]);
                 executeLightOnReadMicrobatch(raw, items[split..]);
             } else for (items) |item| if (!item.slot.completed) {
-                item.slot.fail(err);
+                item.slot.fail(if (err == error.ReaderDeviceStartQueued) error.ResourceTemporarilyUnavailable else err);
             };
         };
     }
@@ -9952,6 +10085,34 @@ pub const Node = struct {
 
     const LightOnCohortMemory = @import("reader_admission.zig").CohortMemory(ReaderEpochHooks);
 
+    fn acquireLightOnCohortResources(
+        self: *Node,
+        session: backends_mod.Session,
+        limits: runtime.tier.memory.Limits,
+        amounts: runtime.tier.memory.AdmissionAmounts,
+        items: []const executor_microbatch.ExecuteItem,
+    ) !model_manager_mod.GenerationAdmissionLease {
+        var failure: runtime.tier.memory.AdmissionFailure = .{};
+        return self.model_manager.acquireGenerationResources(&.{.{ .session = session, .resources = .{
+            .backend_class = .gpu,
+            .device_start = .refill,
+            .limits = limits,
+            .amounts = amounts,
+            .failure = &failure,
+        } }}) catch |err| {
+            if (err == error.ResourceTemporarilyUnavailable) if (failure.contentionSnapshot()) |denial| {
+                if (denial.pressure == .device_queue) {
+                    for (items) |item| {
+                        if (item.payloadAs(LightOnReadPayload).control.admission_failure) |sink| sink.recordContention(denial);
+                    }
+                    // Splitting will not make any part of this cohort eligible.
+                    return error.ReaderDeviceStartQueued;
+                }
+            };
+            return err;
+        };
+    }
+
     fn runLightOnReadCohort(self: *Node, items: []const executor_microbatch.ExecuteItem) !void {
         if (items.len == 0) return;
         var group_control = executor_microbatch.ExecutionControl{ .items = items };
@@ -9993,7 +10154,7 @@ pub const Node = struct {
         // Charge CUDA histories and side weights to the device envelope, and
         // omit host matrices that this explicitly selected core cannot use.
         if (backend == .cuda) cfg.qwen35_device_only_state = true;
-        const kv_dtype = session_factory.recommendedKvDTypeForSession(model.session, backend);
+        const kv_dtype = first.control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         var group_control = executor_microbatch.ExecutionControl{ .items = items };
         const control = self.bindExecutionControl(items[0].control.io, .{ .ptr = &group_control, .check_fn = executor_microbatch.ExecutionControl.check });
         const io = items[0].control.io orelse return error.MissingIo;
@@ -10034,7 +10195,7 @@ pub const Node = struct {
             try budget.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = amounts.backend_kv_bytes, .kv_tier = .backend, .scratch_bytes = amounts.backend_scratch_bytes, .scratch_tier = .backend });
         }
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 admission_items={d} host_scratch={d} backend_scratch={d} kv={d} scratch_limit={d} kv_limit={d}\n", .{ items.len, amounts.host_scratch_bytes, amounts.backend_scratch_bytes, amounts.kvTotalBytes(), limits.scratch_limit_bytes, limits.kv_limit_bytes });
-        var admission = try self.model_manager.acquireGenerationResources(&.{.{ .session = model.session, .resources = .{ .backend_class = .gpu, .limits = limits, .amounts = amounts } }});
+        var admission = try self.acquireLightOnCohortResources(model.session, limits, amounts, items);
         defer admission.release();
         try control.lock(model.nativeGenerationMutex());
         defer model.unlockNativeGeneration();
@@ -10136,6 +10297,17 @@ pub const Node = struct {
         defer resident_model_handle.release();
         const manifest = &resident_model_handle.get().manifest;
         if (!isGenerativeReadModel(manifest)) return error.InvalidModelForReading;
+        if (control.reader_cache_dtype) |dtype| {
+            const model = resident_model_handle.get();
+            if (!manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
+            const backend = model.session.backend();
+            if (backend != .cuda and (dtype != .f16 or backend != .metal)) return error.UnsupportedReadCacheDType;
+            if (dtype != .f16) {
+                const cfg = session_factory.getGptConfig(model.session) orelse return error.UnsupportedReadCacheDType;
+                if (platform.env.getenvBool("ANTFLY_CUDA_DISABLE_TURBOQUANT_KV") or
+                    !runtime.kv.turboquant.isSupportedHeadDim(cfg.maxHeadDim())) return error.UnsupportedReadCacheDType;
+            }
+        }
         const contract = try resolvedInferenceExecutorContract(self, "read", manifest);
         const max_tokens: i32 = @intCast(resolveGenerativeReadMaxTokens(manifest, requested_max_tokens, contract.batch.max_output_tokens_per_item));
         try validateInferenceExecutorInvocation(contract, .{ .item_count = image_datas.len, .output_tokens_per_item = @intCast(max_tokens), .has_image = true });
@@ -10166,7 +10338,9 @@ pub const Node = struct {
                 .image_bytes = &images,
                 .content_parts = &content_parts,
             }};
-            const preflight = try directGeneratePreflightForMessages(&messages);
+            var preflight = try directGeneratePreflightForMessages(&messages);
+            preflight.cache_dtype = control.reader_cache_dtype;
+            if (manifest.isLightOnOcr3()) preflight.device_start = .refill;
             const generation_units = estimateGenerateAdmissionUnitsFromShape(
                 preflight.text_bytes,
                 preflight.media_count,
@@ -10635,6 +10809,7 @@ pub const Node = struct {
         {
             var manifest = try self.loadBoundManifest(allocator, model_path, true, self.bindModelSelection(model_path_selection, execution_control));
             defer manifest.deinit();
+            if (execution_control.reader_cache_dtype != null and !manifest.isLightOnOcr3()) return error.UnsupportedReadCacheDType;
             if (isGenerativeReadModel(&manifest)) {
                 const prompt = try resolveGenerativeReadPrompt(&manifest, request.prompt);
                 const contract = try resolvedInferenceExecutorContract(self, "read", &manifest);
@@ -22912,7 +23087,411 @@ pub const Node = struct {
         return self.readDocumentsJsonWithControl(a, raw, supplied_control);
     }
 
+    fn hostedImageReader(self: *const Node, model: []const u8) ?readers_api.Config {
+        const prefix = "readers/";
+        if (!std.mem.startsWith(u8, model, prefix)) return null;
+        for (self.config.image_readers) |reader| {
+            if (std.mem.eql(u8, reader.name, model[prefix.len..])) return reader.config;
+        }
+        return null;
+    }
+
+    const HostedImagePage = struct {
+        bytes: []const u8,
+        mime: []const u8,
+        original_uri: []const u8,
+        downloaded: ?scraping.DownloadedContent = null,
+
+        fn wirePrefix(self: HostedImagePage, buffer: *[128]u8) ![]const u8 {
+            return std.fmt.bufPrint(buffer, "data:{s};base64,", .{self.mime});
+        }
+    };
+
+    fn hostedOcrDispatchBytes(page: HostedImagePage, json_overhead: usize) usize {
+        const owned_uri_bytes = if (page.bytes.len == 0)
+            0
+        else
+            std.base64.standard.Encoder.calcSize(page.bytes.len) +| 128;
+        const uri_json_bytes = if (owned_uri_bytes == 0)
+            std.math.cast(usize, hostedJsonSize(page.original_uri)) orelse std.math.maxInt(usize)
+        else
+            owned_uri_bytes +| 2;
+        // Allow the allocating JSON writer to hold its prior and grown
+        // buffers at once, in addition to the generated data URI.
+        return owned_uri_bytes +| ((uri_json_bytes +| json_overhead) *| 3);
+    }
+
+    fn hostedOcrDispatchPlan(costs: []usize, max_workers: usize, available_bytes: usize) struct { workers: usize, bytes: usize } {
+        // Dequeued pages vary in size. Reserve for the largest set that can
+        // be in flight at once, independent of completion order.
+        std.mem.sort(usize, costs, {}, std.sort.desc(usize));
+        var bytes: usize = 0;
+        var workers: usize = 0;
+        for (costs[0..max_workers]) |cost| {
+            if (cost > available_bytes - bytes) break;
+            bytes += cost;
+            workers += 1;
+        }
+        return .{ .workers = workers, .bytes = bytes };
+    }
+
+    const HostedReadOutcome = anyerror!readers_api.BatchResult;
+
+    fn invokeHostedImagePage(
+        a: std.mem.Allocator,
+        client: *httpx.Client,
+        page: HostedImagePage,
+        cfg: readers_api.Config,
+        prompt: ?[]const u8,
+        tokens: usize,
+        control: InferenceExecutionControl,
+        stopped: *const std.atomic.Value(bool),
+    ) HostedReadOutcome {
+        try control.check();
+        if (stopped.load(.acquire)) return error.Cancelled;
+        const encoder = std.base64.standard.Encoder;
+        var owned_uri: ?[]u8 = null;
+        defer if (owned_uri) |value| a.free(value);
+        const uri = if (page.bytes.len == 0) page.original_uri else blk: {
+            var buffer: [128]u8 = undefined;
+            const prefix = try page.wirePrefix(&buffer);
+            const encoded = try a.alloc(u8, prefix.len + encoder.calcSize(page.bytes.len));
+            owned_uri = encoded;
+            @memcpy(encoded[0..prefix.len], prefix);
+            _ = encoder.encode(encoded[prefix.len..], page.bytes);
+            break :blk encoded;
+        };
+        const Cancel = struct {
+            control: *const InferenceExecutionControl,
+            stopped: *const std.atomic.Value(bool),
+
+            fn requested(raw: *const anyopaque) bool {
+                const self: *const @This() = @ptrCast(@alignCast(raw));
+                if (self.stopped.load(.acquire)) return true;
+                self.control.check() catch return true;
+                return false;
+            }
+        };
+        const cancellation = Cancel{ .control = &control, .stopped = stopped };
+        var reply = readers_api.readWithConfigReported(a, client, cfg, .{
+            .images = &.{uri},
+            .prompt = prompt,
+            .max_tokens = @intCast(tokens),
+            .max_response_bytes = hosted_ocr_response_bytes,
+        }, .{
+            .image_first = true,
+            .cancellation = httpx.CancellationToken.fromCallback(&cancellation, Cancel.requested),
+            .timeout_ms = @max(1, (control.deadline_ns.? -| platform.time.monotonicNs()) / std.time.ns_per_ms),
+        }) catch |err| {
+            try control.check();
+            return err;
+        };
+        errdefer reply.deinit(a);
+        try control.check();
+        return reply;
+    }
+
+    const HostedReadQueue = struct {
+        allocator: std.mem.Allocator,
+        client: *httpx.Client,
+        pages: []const HostedImagePage,
+        replies: []?readers_api.BatchResult,
+        config: readers_api.Config,
+        prompt: ?[]const u8,
+        tokens: usize,
+        input_limit: ?usize,
+        control: InferenceExecutionControl,
+        mutex: std.atomic.Mutex = .unlocked,
+        next: usize = 0,
+        result_bytes: usize = 0,
+        retained_reply_bytes: usize = 0,
+        retained_reply_limit: usize,
+        failure: ?anyerror = null,
+        stopped: std.atomic.Value(bool) = .init(false),
+
+        fn lock(self: *HostedReadQueue) void {
+            while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+        }
+
+        fn take(self: *HostedReadQueue) ?usize {
+            self.lock();
+            defer self.mutex.unlock();
+            if (self.failure != null or self.next == self.pages.len) return null;
+            const index = self.next;
+            self.next += 1;
+            return index;
+        }
+
+        fn fail(self: *HostedReadQueue, err: anyerror) void {
+            self.lock();
+            defer self.mutex.unlock();
+            self.recordFailureLocked(err);
+        }
+
+        fn recordFailureLocked(self: *HostedReadQueue, err: anyerror) void {
+            if (self.failure == null) self.failure = err;
+            self.stopped.store(true, .release);
+        }
+
+        fn accept(self: *HostedReadQueue, index: usize, reply: readers_api.BatchResult) !void {
+            if (reply.items.len != 1) return error.InvalidHostedReaderResponse;
+            if (reply.usage) |usage| {
+                if (self.input_limit) |limit| if (usage.prompt_tokens > limit) return error.InferenceInputTokensExceeded;
+                if (usage.completion_tokens > self.tokens) return error.InvalidReadExecutionReport;
+            } else if (self.input_limit != null) return error.HostedReaderUsageRequired;
+
+            self.lock();
+            defer self.mutex.unlock();
+            if (self.failure != null) return error.Cancelled;
+            const text_bytes = self.result_bytes +| reply.items[0].text.len;
+            const reply_bytes = self.retained_reply_bytes +| reply.retainedPayloadBytes() +| @sizeOf(readers_api.Result);
+            if (text_bytes > hosted_ocr_result_bytes or reply_bytes > self.retained_reply_limit) {
+                self.recordFailureLocked(error.HostedReaderOutputTooLarge);
+                return error.HostedReaderOutputTooLarge;
+            }
+            self.result_bytes = text_bytes;
+            self.retained_reply_bytes = reply_bytes;
+            self.replies[index] = reply;
+        }
+
+        fn run(self: *HostedReadQueue) void {
+            while (self.take()) |index| {
+                var reply = invokeHostedImagePage(self.allocator, self.client, self.pages[index], self.config, self.prompt, self.tokens, self.control, &self.stopped) catch |err| {
+                    self.fail(err);
+                    return;
+                };
+                self.accept(index, reply) catch |err| {
+                    self.fail(err);
+                    reply.deinit(self.allocator);
+                    return;
+                };
+            }
+        }
+    };
+
+    fn readHostedImages(
+        self: *Node,
+        ctx: *httpx.Context,
+        body: api.ReadRequest,
+        cfg: readers_api.Config,
+        tokens: usize,
+        attachments: []const httpx.attachment_envelope.Attachment,
+        indexes: []const ?usize,
+        admission: ReadRequestAdmission,
+        inline_source_bytes: usize,
+        reserved_units: *usize,
+        transferred_units: *usize,
+        supplied: InferenceExecutionControl,
+    ) !httpx.Response {
+        const control = hostedInferenceControl(supplied);
+        const images = body.images.?;
+        var arena = std.heap.ArenaAllocator.init(ctx.allocator);
+        defer arena.deinit();
+        const alloc = arena.allocator();
+        const results = try alloc.alloc(api.ReadObject, images.len);
+        var batch_bytes: usize = 0;
+        var decoded = ReadDecodedImageBudget.init(admission, effectiveRequestContentSecurity(self).max_image_dimension);
+        if (self.config.request_limits.max_decoded_pixels_per_batch) |limit|
+            decoded.max_pixels = @min(decoded.max_pixels, std.math.cast(usize, limit) orelse std.math.maxInt(usize));
+        const pages = try alloc.alloc(HostedImagePage, images.len);
+        var prepared: usize = 0;
+        var live_media_bytes = inline_source_bytes;
+        defer for (pages[0..prepared]) |*page| {
+            if (page.downloaded) |*item| item.deinit(ctx.allocator);
+        };
+        for (images, indexes, pages) |image, attachment_index, *page| {
+            if (attachment_index) |i| {
+                page.* = .{ .bytes = attachments[i].data, .mime = attachments[i].mime_type, .original_uri = "" };
+            } else {
+                const item = downloadReadBatchContentForRequest(self, ctx.allocator, image.url, admission.byte_cap, batch_bytes, .{
+                    .io = ctx.io,
+                    .control = control,
+                }) catch |err| return documentFailureResponse(ctx, err);
+                page.* = .{ .bytes = item.data, .mime = item.content_type, .original_uri = image.url, .downloaded = item };
+            }
+            prepared += 1;
+            const bytes = page.bytes;
+            const mime = page.mime;
+            batch_bytes +|= bytes.len;
+            if (batch_bytes > admission.byte_cap) return documentFailureResponse(ctx, error.ReadBatchTooLarge);
+            decoded.addImage(bytes) catch |err| return readImageErrorResponse(ctx, err);
+            validateEncodedImageMime(mime, bytes) catch |err| return inferenceExecutorContractFailureResponse(ctx, err);
+            page.mime = image_pipeline.mimeEssenceForEncoded(bytes) orelse
+                return inferenceExecutorContractFailureResponse(ctx, error.InvalidInferenceMedia);
+            const units = @max(reserved_units.*, decoded.requiredUnits() +| hosted_ocr_initial_response_units);
+            if (try self.growSlotUnits(ctx, reserved_units.*, units)) |response| return response;
+            reserved_units.* = units;
+            var prefix_buffer: [128]u8 = undefined;
+            const prefix = try page.wirePrefix(&prefix_buffer);
+            if (std.mem.startsWith(u8, page.original_uri, prefix)) {
+                if (page.downloaded) |*item| item.deinit(ctx.allocator);
+                page.downloaded = null;
+                page.bytes = &.{};
+            }
+            if (page.downloaded) |item| live_media_bytes +|= item.data.len +| item.content_type.len;
+        }
+
+        const capacity = self.inference_admission.capacity;
+        var workers = @min(pages.len, std.math.clamp(@as(usize, cfg.hosted_parallelism), 1, 8));
+        var wire_budget: usize = 0;
+        if (capacity != 0) {
+            const prompt_size = hostedJsonSize(body.prompt orelse cfg.prompt orelse "");
+            const model_size = hostedJsonSize(cfg.model orelse "");
+            const json_overhead = (std.math.cast(usize, prompt_size +| model_size) orelse std.math.maxInt(usize)) +| 4096;
+            var dispatch_costs: [max_read_batch_images]usize = undefined;
+            const costs = dispatch_costs[0..pages.len];
+            var largest_outbound: usize = 0;
+            // Receive and parse allocations share the same hard live-byte
+            // quota as request construction. This allowance sizes the
+            // reservation and the quota enforces its actual use.
+            const receive_allowance = hosted_ocr_response_bytes * 3;
+            for (pages, costs) |page, *cost| {
+                const outbound = hostedOcrDispatchBytes(page, json_overhead);
+                largest_outbound = @max(largest_outbound, outbound);
+                cost.* = outbound +| receive_allowance;
+            }
+            const available = (capacity *| read_admission_bytes_per_unit) -| live_media_bytes;
+            const plan = hostedOcrDispatchPlan(costs, workers, available);
+            const planned_bytes = if (plan.workers == 0) blk: {
+                // One worker may fit with a smaller reply. Give it the
+                // remaining budget and let the allocator enforce the limit.
+                if (largest_outbound >= available) return documentFailureResponse(ctx, error.ReadBatchTooLarge);
+                workers = 1;
+                break :blk available;
+            } else blk: {
+                workers = plan.workers;
+                break :blk plan.bytes;
+            };
+            const target_units = @max(reserved_units.*, admissionUnitsFor(live_media_bytes +| planned_bytes, read_admission_bytes_per_unit));
+            if (target_units != reserved_units.*) {
+                if (try self.growSlotUnits(ctx, reserved_units.*, target_units)) |response| return response;
+                reserved_units.* = target_units;
+            }
+            wire_budget = (self.inference_admission.capacityUnits(reserved_units.*) *| read_admission_bytes_per_unit) -| live_media_bytes;
+        }
+
+        const wire_backing = platform.allocator.processAllocator(std.heap.smp_allocator);
+        var wire_quota: httpx.QuotaAllocator = .{ .backing = wire_backing, .limit = wire_budget };
+        const wire_allocator = if (capacity == 0) wire_backing else wire_quota.allocator();
+        const replies = try alloc.alloc(?readers_api.BatchResult, pages.len);
+        @memset(replies, null);
+        defer for (replies) |*slot| {
+            if (slot.*) |*reply| reply.deinit(wire_allocator);
+        };
+        var queue: HostedReadQueue = .{
+            .allocator = wire_allocator,
+            .client = undefined,
+            .pages = pages,
+            .replies = replies,
+            .config = cfg,
+            .prompt = body.prompt,
+            .tokens = tokens,
+            .input_limit = self.config.request_limits.max_input_tokens_per_item,
+            .retained_reply_limit = hosted_ocr_retained_reply_bytes,
+            .control = control,
+        };
+        {
+            var client = httpx.Client.init(wire_allocator, ctx.io);
+            defer client.deinit();
+            queue.client = &client;
+            var group = std.Io.Group.init;
+            defer group.cancel(ctx.io);
+            for (1..workers) |_| group.concurrent(ctx.io, HostedReadQueue.run, .{&queue}) catch break;
+            queue.run();
+            group.await(ctx.io) catch |err| return documentFailureResponse(ctx, err);
+        }
+        if (queue.failure) |err| return switch (err) {
+            error.OutOfMemory => if (wire_quota.exceeded)
+                ctx.status(502).json(.{ .@"error" = "READER_WORKING_LIMIT_EXCEEDED" })
+            else
+                documentFailureResponse(ctx, err),
+            error.ReadOutputTruncated, error.DocumentUnresolved, error.Timeout, error.Cancelled, error.Canceled => documentFailureResponse(ctx, err),
+            error.InferenceInputTokensExceeded => ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "image tokens exceed the deployment limit" }),
+            error.InvalidReadExecutionReport => ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" }),
+            error.InvalidHostedReaderResponse => ctx.status(502).json(.{ .@"error" = "INVALID_READER_RESPONSE" }),
+            error.HostedReaderUsageRequired => ctx.status(502).json(.{ .@"error" = "READER_USAGE_REQUIRED" }),
+            error.HostedReaderOutputTooLarge => ctx.status(502).json(.{ .@"error" = "READER_OUTPUT_TOO_LARGE" }),
+            else => ctx.status(502).json(.{ .@"error" = "READER_UPSTREAM_FAILED" }),
+        };
+        // Workers are done with the media. Drop owned downloads before
+        // allocating the response. Inline data and attachments remain borrowed.
+        for (pages) |*page| {
+            if (page.downloaded) |*item| item.deinit(ctx.allocator);
+            page.downloaded = null;
+        }
+        var prompt_tokens: i64 = 0;
+        var completion_tokens: i64 = 0;
+        var measured = true;
+        for (replies, results, 0..) |slot, *result, index| {
+            const reply = slot.?;
+            if (reply.usage) |usage| {
+                prompt_tokens = std.math.add(i64, prompt_tokens, usage.prompt_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
+                completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
+            } else measured = false;
+            result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+        }
+        const usage = checkedHostedReadUsage(prompt_tokens, completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
+        const result: api.ReadResponse = .{
+            .object = "list",
+            .model = body.model,
+            .data = results,
+            .usage = if (measured) usage else null,
+        };
+        const body_size = hostedJsonSize(result);
+        const response_units = hostedOcrResponseUnits(body_size, if (capacity == 0) queue.retained_reply_bytes else wire_quota.live, inline_source_bytes, capacity) catch
+            return ctx.status(502).json(.{ .@"error" = "READER_OUTPUT_TOO_LARGE" });
+        // Dispatch has torn down. Grow only for the live serialization
+        // peak, which already includes the HTTP body we will transfer.
+        if (response_units.peak > reserved_units.*) {
+            if (try self.growSlotUnits(ctx, reserved_units.*, response_units.peak)) |response| return response;
+            reserved_units.* = response_units.peak;
+        }
+        try ctx.setHeader("content-type", "application/json");
+        const units = self.inference_admission.capacityUnits(response_units.response);
+        const owned = try serializeSizedJson(ctx.allocator, result, @intCast(body_size));
+        _ = ctx.response.bodyOwned(ctx.allocator, owned);
+        var response = try ctx.response.build();
+        errdefer response.deinit();
+        response.body_allocator = try self.hostedResponseOwner(ctx.allocator, ctx.allocator, units);
+        transferred_units.* = units;
+        return response;
+    }
+
+    // The HTTP response owns both the buffer and its remaining admission
+    // charge. All response teardown paths free through this allocator.
+    const HostedResponseBodyOwner = struct {
+        node: *Node,
+        backing: std.mem.Allocator,
+        units: usize,
+
+        const vtable: std.mem.Allocator.VTable = .{
+            .alloc = std.mem.Allocator.noAlloc,
+            .resize = std.mem.Allocator.noResize,
+            .remap = std.mem.Allocator.noRemap,
+            .free = free,
+        };
+
+        fn free(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, return_address: usize) void {
+            const self: *HostedResponseBodyOwner = @ptrCast(@alignCast(raw));
+            const backing = self.backing;
+            backing.rawFree(bytes, alignment, return_address);
+            self.node.releaseSlotUnits(self.units);
+            backing.destroy(self);
+        }
+    };
+
+    fn hostedResponseOwner(self: *Node, backing: std.mem.Allocator, owner_allocator: std.mem.Allocator, units: usize) !std.mem.Allocator {
+        if (units == 0) return backing;
+        const owner = try owner_allocator.create(HostedResponseBodyOwner);
+        owner.* = .{ .node = self, .backing = backing, .units = units };
+        return .{ .ptr = owner, .vtable = &HostedResponseBodyOwner.vtable };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
+        var request_entropy: [16]u8 = undefined;
+        ctx.io.random(&request_entropy);
+        const request_id = std.fmt.bytesToHex(request_entropy, .lower);
+        try ctx.setHeader("X-Request-ID", &request_id);
         var admission_failure = AdmissionFailureScope{};
         try admission_failure.bind(ctx);
         defer admission_failure.unbind(ctx);
@@ -22944,6 +23523,14 @@ pub const Node = struct {
             const envelope = std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{}) catch null;
             if (envelope) |parsed_document| {
                 defer parsed_document.deinit();
+                if (parsed_document.value == .object) if (parsed_document.value.object.get("model")) |model| {
+                    if (model == .string and self.hostedImageReader(model.string) != null) {
+                        const object = parsed_document.value.object;
+                        const retaining = if (object.get("retain_artifact")) |value| value == .bool and value.bool else false;
+                        if (!object.contains("images") or retaining)
+                            return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "configured image readers accept images without artifact retention" });
+                    }
+                };
                 if (parsed_document.value == .object) {
                     const object = parsed_document.value.object;
                     const forms = @as(usize, @intFromBool(object.contains("images"))) + @intFromBool(object.contains("documents")) + @intFromBool(object.contains("audio"));
@@ -22978,6 +23565,7 @@ pub const Node = struct {
                 return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
         defer parsed.deinit();
         const body = parsed.value;
+        if (body.cache_dtype) |dtype| execution_control.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
         if ((body.images orelse @as([]const api.ImageURL, &.{})).len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "'images' must not be empty" });
         }
@@ -23026,6 +23614,22 @@ pub const Node = struct {
                 .@"error" = "INVALID_REQUEST",
                 .message = "'max_tokens' must be between 1 and 8192",
             });
+        const hosted_reader = self.hostedImageReader(body.model);
+        if (hosted_reader != null and execution_control.reader_cache_dtype != null)
+            return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
+        if (hosted_reader) |cfg| {
+            if (body.retain_artifact orelse false)
+                return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "configured image readers do not retain artifacts" });
+            self.config.request_limits.validateItemCount(body.images.?.len) catch |err|
+                return inferenceExecutorContractFailureResponse(ctx, err);
+            max_tokens = hostedReadTokens(body.max_tokens, cfg.max_tokens, self.config.request_limits.max_output_tokens_per_item orelse 8192) catch |err| {
+                const message = if (err == error.HostedReadTokenLimitExceeded)
+                    "'max_tokens' exceeds the deployment limit"
+                else
+                    "'max_tokens' must be between 1 and 8192";
+                return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = message });
+            };
+        }
         const inline_source_cap = readInlineSourceByteCap(self);
         var inline_source_bytes: usize = 0;
         for ((body.images orelse @as([]const api.ImageURL, &.{})), attachment_indexes) |image, attachment_index| {
@@ -23049,11 +23653,18 @@ pub const Node = struct {
             }
         }
         const admission = readRequestAdmission(self, (body.images orelse @as([]const api.ImageURL, &.{})).len, inline_source_bytes, max_tokens);
-        if (try self.acquireSlotUnits(ctx, admission.units)) |resp| return resp;
-        var reserved_units = admission.units;
-        defer self.releaseSlotUnits(reserved_units);
+        const initial_units = if (hosted_reader != null) admission.units +| hosted_ocr_initial_response_units else admission.units;
+        if (try self.acquireSlotUnits(ctx, initial_units)) |resp| return resp;
+        var reserved_units = initial_units;
+        var transferred_units: usize = 0;
+        defer {
+            const remaining = self.inference_admission.capacityUnits(reserved_units) - transferred_units;
+            if (remaining != 0) self.releaseSlotUnits(remaining);
+        }
         self.metrics.incRequest("read");
         defer self.metrics.decActive();
+        if (hosted_reader) |cfg|
+            return self.readHostedImages(ctx, body, cfg, max_tokens.?, attachments, attachment_indexes, admission, inline_source_bytes, &reserved_units, &transferred_units, execution_control);
 
         // Resolve model
         const model_name: ?[]const u8 = if (body.model.len > 0) body.model else null;
@@ -23066,6 +23677,8 @@ pub const Node = struct {
             return modelLoadFailureResponse(ctx, err);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
+        if (execution_control.reader_cache_dtype != null and !admission_manifest.isLightOnOcr3())
+            return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
 
         const executor_contract = resolvedInferenceExecutorContract(self, "read", &admission_manifest) catch |err|
             return inferenceExecutorContractFailureResponse(ctx, err);
@@ -23512,6 +24125,8 @@ pub const Node = struct {
                 result.output_token_budget.remaining = @min(result.output_token_budget.remaining orelse limit, limit);
             }
             result.execution_control = control;
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                result.memory_trace_model_key = std.hash.Wyhash.hash(0, self.model_path orelse "");
             result.batch_dispatch = self.node.tensorBatchDispatch(.transcribe);
             return result;
         }
@@ -25137,6 +25752,7 @@ pub const Node = struct {
         }) catch return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "body must be a valid extraction request" });
         defer parsed.deinit();
         const body = parsed.value;
+        if (body.read_cache_dtype != null) return inferenceFailureResponse(ctx, error.UnsupportedReadCacheDType);
         if (body.model.len == 0) {
             return ctx.status(400).json(.{ .@"error" = "INVALID_REQUEST", .message = "model is required" });
         }
@@ -26974,6 +27590,16 @@ pub const Node = struct {
             var listed_model_names = std.StringHashMapUnmanaged(void).empty;
             defer listed_model_names.deinit(a);
 
+            var alias_arena = std.heap.ArenaAllocator.init(a);
+            defer alias_arena.deinit();
+            if (listing_scope == null and std.mem.eql(u8, task, "readers")) {
+                for (self.config.image_readers) |entry| {
+                    const alias = try std.fmt.allocPrint(alias_arena.allocator(), "readers/{s}", .{entry.name});
+                    try appendConfiguredTaskModel(&body, a, &model_count, alias, &.{"image"}, &.{"ocr"});
+                    try listed_model_names.put(a, alias, {});
+                }
+            }
+
             // Add built-in chunkers
             if (std.mem.eql(u8, task, "chunkers")) {
                 for ([_][]const u8{"fixed"}) |name| {
@@ -27550,11 +28176,20 @@ pub const Node = struct {
         }
         try appendPromMetric(&writer.writer, "antfly_inference_admission_host_total_bytes", "gauge", "Live host bytes reserved by inference owners", admitted.hostTotalBytes());
         try appendPromMetric(&writer.writer, "antfly_inference_admission_backend_total_bytes", "gauge", "Live backend bytes reserved by inference owners", admitted.backendTotalBytes());
+        try appendPromMetric(&writer.writer, "antfly_inference_device_ordered_waiters", "gauge", "Outstanding queued or protected device starts", self.model_manager.queuedDeviceStarts());
         if (build_options.enable_cuda) {
-            const physical = @import("../ops/cuda/allocation_budget.zig").process_device_allocations.snapshot();
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_live_bytes", "gauge", "Physical DeviceBuffer allocations across model contexts including cached scratch and KV; excludes vendor-private allocations", physical.live);
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_peak_bytes", "gauge", "Worker lifetime peak physical DeviceBuffer allocation bytes", physical.peak);
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_limit_bytes", "gauge", "Worker process physical DeviceBuffer allocation ceiling", physical.limit);
+            const cuda_memory = @import("../ops/cuda/allocation_budget.zig");
+            const allocation = cuda_memory.process_device_allocations.snapshot();
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_live_bytes", "gauge", "Outstanding CUDA allocation quota including in-flight reservations", allocation.live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_peak_bytes", "gauge", "Worker lifetime peak outstanding CUDA allocation quota", allocation.peak);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_limit_bytes", "gauge", "Worker CUDA allocation quota ceiling", allocation.limit);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocation_pending_bytes", "gauge", "CUDA allocation quota awaiting successful driver allocation", allocation.live - allocation.physical_live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_bytes", "gauge", "Live owned CUDA buffers after successful driver allocation; excludes vendor-private allocations", allocation.physical_live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_peak_bytes", "gauge", "Worker lifetime peak live owned CUDA buffers", allocation.physical_peak);
+            inline for (comptime std.meta.tags(cuda_memory.OwnedPurpose), 0..) |purpose, index| {
+                const name = comptime "antfly_inference_cuda_allocated_" ++ @tagName(purpose) ++ "_bytes";
+                try appendPromMetric(&writer.writer, name, "gauge", "Live owned CUDA buffers classified by allocation purpose", allocation.purpose_live[index]);
+            }
         }
 
         // Scheduler metrics (computed on-the-fly from loaded models)
@@ -30105,6 +30740,16 @@ fn appendModelMetadata(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allo
     try buf.append(allocator, '}');
 }
 
+fn appendConfiguredTaskModel(body: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, count: *usize, alias: []const u8, inputs: []const []const u8, capabilities: []const []const u8) !void {
+    if (count.* != 0) try body.append(a, ',');
+    try jsonEncodeString(body, a, alias);
+    try body.append(a, ':');
+    const info = try std.json.Stringify.valueAlloc(a, .{ .inputs = inputs, .capabilities = capabilities, .invocable = true }, .{});
+    defer a.free(info);
+    try body.appendSlice(a, info);
+    count.* += 1;
+}
+
 fn appendModelInfo(
     buf: *std.ArrayListUnmanaged(u8),
     allocator: std.mem.Allocator,
@@ -31186,29 +31831,75 @@ fn lightOnPhysicalRowCeiling() usize {
 /// Independent requests may share an internal CUDA cohort larger than the
 /// public endpoint's 64-image request ceiling. Explicit model limits still
 /// bound that internal execution; all ordinary profiles retain their contract.
-/// A stalled admission remains bounded. Only observed cohort work restarts
-/// its grace period; retrying a denied lease never counts as progress.
-const LightOnAdmissionWait = struct {
-    last_progress_ns: u64,
-    observed_steps: u64 = 0,
-    retry_delay_ns: u64 = std.time.ns_per_ms,
+fn readerCacheOptionKey(max_tokens: i32, dtype: ?runtime.kv.pool.KvDType) u64 {
+    const discriminator: u64 = @backingInt(dtype orelse .f16);
+    return (@as(u64, @intCast(max_tokens)) << 8) | discriminator;
+}
 
-    fn nextRetryDelayNs(self: *LightOnAdmissionWait) u64 {
-        const delay = self.retry_delay_ns;
-        self.retry_delay_ns = @min(delay * 2, 10 * std.time.ns_per_ms);
-        return delay;
+test "LightOn cohort admission reports a queue refusal without attempting subdivision" {
+    const allocator = std.testing.allocator;
+    const memory = runtime.tier.memory;
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    const lifetime = try node.model_manager.retainResourceLifetime();
+    defer lifetime.deinit();
+    const controller = &lifetime.domain.admission;
+    var waiter: memory.DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&waiter);
+    defer controller.dequeueDeviceStart(&waiter);
+    var failures: [2]memory.AdmissionFailure = @splat(.{});
+    var read_payloads: [2]Node.LightOnReadPayload = undefined;
+    var slots: [2]executor_microbatch.ResultSlot = undefined;
+    var items: [2]executor_microbatch.ExecuteItem = undefined;
+    for (&read_payloads, &failures, &slots, &items) |*payload, *failure, *slot, *item| {
+        payload.* = .{ .model = undefined, .model_path = "", .prompt = "", .image = "", .max_tokens = 1, .control = .{ .admission_failure = failure } };
+        slot.* = .{ .output = undefined };
+        item.* = .{ .allocator = allocator, .identity = .{}, .payload = payload, .slot = slot };
     }
+    const session: backends_mod.Session = .{ .ptr = undefined, .vtable = undefined };
+    const amounts: memory.AdmissionAmounts = .{ .backend_kv_bytes = 4096 };
+    try std.testing.expectError(error.ReaderDeviceStartQueued, node.acquireLightOnCohortResources(session, .{}, amounts, &items));
+    for (&failures) |*failure| {
+        const denial = failure.contentionSnapshot().?;
+        try std.testing.expect(denial.pressure == .device_queue);
+        try std.testing.expectEqual(amounts, denial.requested);
+    }
+    controller.dequeueDeviceStart(&waiter);
+    var lease = try node.acquireLightOnCohortResources(session, .{}, amounts, &items);
+    lease.release();
+}
 
-    fn expired(self: *LightOnAdmissionWait, now: u64, steps: ?u64) bool {
-        if (steps) |current| {
-            if (current != self.observed_steps) {
-                self.observed_steps = current;
-                self.last_progress_ns = now;
-            }
-        }
-        return now -| self.last_progress_ns >= 30 * std.time.ns_per_s;
-    }
-};
+test "reader cache dtype separates broker identities and keeps the default f16 identity" {
+    const parse = runtime.kv.pool.parseReaderKvDType;
+    try std.testing.expectEqual(runtime.kv.pool.KvDType.turbo3, try parse("turbo3"));
+    try std.testing.expectEqual(runtime.kv.pool.KvDType.polar4, try parse("polar4"));
+    try std.testing.expectError(error.InvalidReadCacheDType, parse("turboquant"));
+    try std.testing.expectError(error.InvalidReadCacheDType, parse("fp8"));
+    try std.testing.expectEqual(readerCacheOptionKey(8192, null), readerCacheOptionKey(8192, .f16));
+    try std.testing.expect(readerCacheOptionKey(8192, .turbo3) != readerCacheOptionKey(8192, .polar4));
+    try std.testing.expect(readerCacheOptionKey(4096, .turbo3) != readerCacheOptionKey(8192, .turbo3));
+}
+
+test "reader cache dtype is validated on HTTP ingress with a request id" {
+    const allocator = std.testing.allocator;
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    var request = try httpx.Request.init(allocator, .POST, "/ai/v1/read");
+    defer request.deinit();
+    try request.setJson(
+        \\{"model":"unused","images":[{"url":"unused"}],"cache_dtype":"invalid"}
+    );
+    var ctx = httpx.Context.init(allocator, std.testing.io, &request);
+    defer ctx.deinit();
+    var response = try node.readImages(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 400), response.status.code);
+    try std.testing.expectEqual(@as(usize, 32), response.headers.get("X-Request-ID").?.len);
+    try std.testing.expect(std.mem.indexOf(u8, response.body.?, "InvalidReadCacheDType") != null);
+}
+
+/// Only observed cohort work restarts admission grace.
+const LightOnAdmissionWait = @import("reader_execution_pool.zig").AdmissionWait;
 
 fn lightOnSoloBudgetDenialMessage(buf: []u8, denial: runtime.tier.memory.AdmissionAmounts.LimitExceeded) ![]const u8 {
     const limit = @tagName(denial.limit);
@@ -47979,6 +48670,7 @@ test "audio read digital silence preserves quiet speech and rejects invalid samp
 }
 
 fn documentFailureResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+    if (err == error.InvalidReadCacheDType or err == error.UnsupportedReadCacheDType) return inferenceFailureResponse(ctx, err);
     if (err == error.QueueFull) return transientCapacityFailureResponse(ctx, "SERVICE_UNAVAILABLE", "server at capacity for expanded request workload, try again later", "inference_admission");
     if (err == error.AudioTooLong) return audioDurationLimitResponse(ctx);
     if (err == error.SpeakerModelUnavailable) return ctx.status(422).json(.{ .@"error" = "SpeakerModelUnavailable", .message = "The selected audio reader requires the local speaker embedding model for diarization" });
@@ -48406,6 +49098,7 @@ test "LightOnOCR3 decoder peak ownership preserves caps across failed growth and
     ctx.cb = null;
     ctx.features = .{};
     ctx.cfg = .{};
+    ctx.kv_dtype = .f16;
     ctx.auxiliary_ready = .init(true);
     ctx.phase_wait_ns = 100 * std.time.ns_per_us;
     ctx.phase_fair = false;
@@ -48561,6 +49254,7 @@ test "LightOnOCR3 epoch admission owns shared scratch across page retirement and
     ctx.cb = null;
     ctx.features = features;
     ctx.cfg = .{};
+    ctx.kv_dtype = .f16;
     ctx.auxiliary_lease = null;
     ctx.auxiliary_ready = .init(false);
     ctx.auxiliary_acquisitions = 0;
@@ -48580,6 +49274,19 @@ test "LightOnOCR3 epoch admission owns shared scratch across page retirement and
     try std.testing.expectEqual(@as(usize, 0), ctx.auxiliary_acquisitions);
     try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
     factory.limits = limits;
+    // Auxiliary scratch fits while a peer occupies the two page slots, but
+    // a denied page must refund it before exposing the epoch to later work.
+    {
+        var occupied = memory.AdmissionAmounts{ .backend_scratch_bytes = 2 * page.backend_scratch_bytes };
+        var peer = try workspace.acquire(&occupied);
+        defer peer.release();
+        const before = controller.snapshot();
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.admitPage(&factory, null, 0, page));
+        try std.testing.expect(ctx.auxiliary_lease == null);
+        try std.testing.expect(!ctx.auxiliary_ready.load(.acquire));
+        try std.testing.expectEqualDeep(before, controller.snapshot());
+        try std.testing.expectEqual(2 * page.backend_scratch_bytes, workspace.borrowed.snapshot().backend_scratch_bytes);
+    }
     var first = try ctx.admitPage(&factory, null, 0, page);
     defer first.release();
     var second = try ctx.admitPage(&factory, null, 0, page);
@@ -51605,6 +52312,7 @@ test "dynamic CUDA admission counts admitted pages and rolls back failed batch g
     ctx.cb = null;
     ctx.features = .{};
     ctx.cfg = .{};
+    ctx.kv_dtype = .f16;
     ctx.auxiliary_ready = .init(true);
     ctx.phase_wait_ns = 100 * std.time.ns_per_us;
     ctx.phase_fair = false;
@@ -53882,4 +54590,105 @@ test "warm generator admission metadata reuses only exact CUDA compatibility ass
     changed[0] ^= 1;
     const changed_signature = compatibilitySignatureForBackends(changed, &.{.cuda});
     try std.testing.expect(!std.mem.eql(u8, &cuda, &changed_signature));
+}
+
+test "hosted image reader routes the inference API alias to chat completions" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        fn inspect(req: httpx.testing_mod.RequestInfo) !void {
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, req.body, .{});
+            defer parsed.deinit();
+            const body = parsed.value.object;
+            try std.testing.expectEqualStrings("lighton-ocr", body.get("model").?.string);
+            try std.testing.expectEqual(@as(i64, 16), body.get("max_tokens").?.integer);
+            const parts = body.get("messages").?.array.items[0].object.get("content").?.array.items;
+            try std.testing.expectEqual(@as(usize, 2), parts.len);
+            try std.testing.expectEqualStrings("grounding", parts[1].object.get("text").?.string);
+            try std.testing.expectEqualStrings("image_url", parts[0].object.get("type").?.string);
+        }
+
+        fn serve(server: *httpx.TestServer) void {
+            for (0..2) |_| server.handleOne() catch return;
+        }
+    };
+    var upstream = try httpx.TestServer.start(a, io, &.{.{
+        .method = .POST,
+        .path = "/v1/chat/completions",
+        .assert_request = Fixture.inspect,
+        .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"Invoice 12345\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8}}" },
+    }});
+    defer upstream.deinit();
+    upstream.max_request_bytes = 128 * 1024;
+    var group = std.Io.Group.init;
+    defer group.cancel(io);
+    try group.concurrent(io, Fixture.serve, .{&upstream});
+    const base_url = try std.fmt.allocPrint(a, "{s}/v1", .{upstream.baseUrl()});
+    defer a.free(base_url);
+    var node = try Node.init(a, .{
+        .request_limits = .{ .max_output_tokens_per_item = 16 },
+        .image_readers = &.{.{ .name = "ocr", .config = .{
+            .provider = .openai,
+            .model = "lighton-ocr",
+            .base_url = base_url,
+            .prompt = "",
+            .max_tokens = 4096,
+            .hosted_parallelism = 2,
+        } }},
+    });
+    defer node.deinit();
+    const image = @embedFile("../models/testdata/lightonocr3/invoice.png");
+    const encoder = std.base64.standard.Encoder;
+    const encoded = try a.alloc(u8, encoder.calcSize(image.len));
+    defer a.free(encoded);
+    _ = encoder.encode(encoded, image);
+    const body = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"prompt\":\"grounding\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{ encoded, encoded });
+    defer a.free(body);
+    const invalid_batch = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}},{{\"url\":\"data:image/png;base64,AA==\"}}]}}", .{encoded});
+    defer a.free(invalid_batch);
+    {
+        var invalid = try httpx.Request.init(a, .POST, "/ai/v1/read");
+        defer invalid.deinit();
+        invalid.body = invalid_batch;
+        var invalid_ctx = httpx.Context.init(a, io, &invalid);
+        defer invalid_ctx.deinit();
+        var rejected = try node.readImages(&invalid_ctx);
+        defer rejected.deinit();
+        try std.testing.expect(rejected.status.code >= 400);
+        try std.testing.expectEqual(@as(usize, 0), upstream.routeHitCount(0));
+    }
+    {
+        const capacity = node.inference_admission.capacity;
+        try node.reserveAdmissionUnits(capacity);
+        defer node.releaseSlotUnits(capacity);
+        const override = try std.fmt.allocPrint(a, "{{\"model\":\"readers/ocr\",\"max_tokens\":17,\"images\":[{{\"url\":\"data:image/png;base64,{s}\"}}]}}", .{encoded});
+        defer a.free(override);
+        var invalid = try httpx.Request.init(a, .POST, "/ai/v1/read");
+        defer invalid.deinit();
+        invalid.body = override;
+        var ctx = httpx.Context.init(a, io, &invalid);
+        defer ctx.deinit();
+        var rejected = try node.readImages(&ctx);
+        defer rejected.deinit();
+        try std.testing.expectEqual(@as(u16, 400), rejected.status.code);
+        try std.testing.expectEqual(@as(usize, 0), upstream.routeHitCount(0));
+    }
+    var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
+    defer request.deinit();
+    request.body = body;
+    var ctx = httpx.Context.init(a, io, &request);
+    defer ctx.deinit();
+    var response = try node.readImages(&ctx);
+    defer response.deinit();
+    try std.testing.expectEqual(@as(u16, 200), response.status.code);
+    const reply = try std.json.parseFromSlice(api.ReadResponse, a, response.body.?, .{});
+    defer reply.deinit();
+    try std.testing.expectEqualStrings("readers/ocr", reply.value.model);
+    try std.testing.expectEqualStrings("Invoice 12345", reply.value.data[0].text);
+    try std.testing.expectEqual(@as(usize, 2), reply.value.data.len);
+    try std.testing.expectEqual(@as(i64, 1), reply.value.data[1].index);
+    try std.testing.expectEqual(@as(i64, 16), reply.value.usage.?.total_tokens);
+    try std.testing.expectEqual(@as(usize, 1), node.inference_admission.inFlightUnits());
+    response.releaseBody();
+    try std.testing.expectEqual(@as(usize, 0), node.inference_admission.inFlightUnits());
 }

@@ -40,6 +40,7 @@ const decoder_gated_runtime = @import("../backends/decoder_gated_runtime.zig");
 const decoder_tail_runtime = @import("../backends/decoder_tail_runtime.zig");
 const metal_runtime = @import("../backends/metal_runtime.zig");
 const runtime = @import("../runtime/root.zig");
+const session_factory = @import("../architectures/session_factory.zig");
 const jinja = @import("jinja");
 const grammar_mod = @import("grammar.zig");
 const gemma3_mm = @import("gemma3_multimodal.zig");
@@ -4248,6 +4249,7 @@ pub const NativeGenerationPipeline = struct {
     allocator: std.mem.Allocator,
     io: ?std.Io = null,
     cb: ComputeBackend,
+    memory_trace_plan: ?runtime.tier.memory.AdmissionAmounts = null,
     session: ?backends.Session = null,
     /// Borrowed invocation budget; portable video scratch is additional to the
     /// generation estimate and must also respect offline CLI memory limits.
@@ -6296,6 +6298,11 @@ pub const NativeGenerationPipeline = struct {
         debugGenerationStage("prepare compiled generation runtime begin prompt_token_count={d} token_hint={d}", .{ prompt_token_count, runtime_prepare_token_hint });
         const runtime_prepared = try self.prepareCompiledGenerationRuntime(runtime_prepare_token_hint);
         debugGenerationStage("prepare compiled generation runtime end prepared={}", .{runtime_prepared});
+        if (self.memory_trace_plan) |plan| if (self.session) |session| {
+            const model_key = std.hash.Wyhash.hash(0, self.model_dir orelse "");
+            if (prepared_qwen3vl_prompt != null) session_factory.traceCudaMemoryPhase(session, model_key, .vision, plan);
+            session_factory.traceCudaMemoryPhase(session, model_key, .prefill, plan);
+        };
         const prefill_started_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
         if (self.failure_trace) |trace| trace.mark(.prefill);
         if (runtime_prepared) {
@@ -6377,6 +6384,8 @@ pub const NativeGenerationPipeline = struct {
         const prefill_last_hidden_rows = prefill_output.last_hidden_rows;
         const finished_prefill_at = if (self.io) |io| std.Io.Timestamp.now(io, .awake) else std.Io.Timestamp.zero;
         if (self.failure_trace) |trace| trace.mark(.decode);
+        if (self.memory_trace_plan) |plan| if (self.session) |session|
+            session_factory.traceCudaMemoryPhase(session, std.hash.Wyhash.hash(0, self.model_dir orelse ""), .decode, plan);
         defer if (prefill_last_logits) |logits| allocator.free(logits);
         defer if (prefill_last_hidden) |hidden| self.cb.free(hidden);
         if (config.qwen3vl_parity_logits_path) |path| {

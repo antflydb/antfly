@@ -58,6 +58,7 @@ pub const ReadRequest = struct {
     images: ?[]const struct { url: []const u8 } = null,
     prompt: ?[]const u8 = null,
     max_tokens: ?i64 = null,
+    cache_dtype: ?[]const u8 = null,
 };
 pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
@@ -353,6 +354,9 @@ pub fn Service(comptime Node: type) type {
             try def.validate();
             if (def.read == null) return error.DocumentCapabilityMismatch;
             var control = supplied;
+            if (request.cache_dtype) |dtype| control.reader_cache_dtype =
+                try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype);
+            if (audio_request and control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             var local_graph = Graph{};
@@ -916,6 +920,8 @@ pub fn Service(comptime Node: type) type {
             // definition also owns a per-view ceiling inside nested calls.
             const child_definition = if (binding.provider == .antfly) self.graph.get(.{ .name = binding.model, .operation = binding.operation }) else null;
             const encoded_limit = @min(run.limits.max_source_bytes, self.definition.budget.max_source_bytes, if (child_definition) |child| child.budget.max_source_bytes else std.math.maxInt(usize));
+            if (self.control.reader_cache_dtype != null and
+                (binding.provider != .antfly or self.source.parsed == .audio)) return error.UnsupportedReadCacheDType;
             if (std.mem.eql(u8, binding.model, "antfly/native-document")) {
                 if (bbox != null) return error.DocumentCapabilityMismatch;
                 const native = self.native_page orelse try self.source.analyzeWithRegionLimit(a, self.number, run.limits.max_regions, run.control);
@@ -1531,7 +1537,7 @@ pub fn Service(comptime Node: type) type {
             if (root != .object) return error.InvalidDocumentSource;
             for (root.object.keys()) |key| {
                 var known = false;
-                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
+                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options", "read_cache_dtype" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
                     known = true;
                 };
                 if (!known) return error.UnsupportedDocumentRequestField;
@@ -1540,6 +1546,11 @@ pub fn Service(comptime Node: type) type {
             const forms = @as(u8, @intFromBool(cf.field(root, "documents") != null)) + @as(u8, @intFromBool(cf.field(root, "inputs") != null)) + @as(u8, @intFromBool(cf.field(root, "read_artifact") != null));
             if (forms != 1) return error.InvalidDocumentSource;
             if (cf.field(root, "audio_options") != null and cf.field(root, "documents") == null) return error.UnsupportedDocumentRequestField;
+            const reader_cache_dtype = if (cf.field(root, "read_cache_dtype")) |dtype| dtype: {
+                if (cf.field(root, "documents") == null or dtype != .string)
+                    return error.InvalidReadCacheDType;
+                break :dtype try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype.string);
+            } else control.reader_cache_dtype;
             const requested_version: ?u32 = if (cf.field(root, "schema_version")) |v| version: {
                 const n = jsonUnsigned(v) catch return error.UnsupportedExtractionSchemaVersion;
                 if (n != 1 and n != 2) return error.UnsupportedExtractionSchemaVersion;
@@ -1559,6 +1570,7 @@ pub fn Service(comptime Node: type) type {
             const audio_options = if (cf.field(root, "audio_options")) |options| (try std.json.parseFromValueLeaky(c.AudioReadOptions, a, options, .{})) else c.AudioReadOptions{};
             if (@hasDecl(Node, "documentValidateAudioOptions")) try validateAudioGraph(node, a, def, &graph, audio_options, null, null, control, 0);
             var extraction_control = control;
+            extraction_control.reader_cache_dtype = reader_cache_dtype;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             extraction_control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             const Probe = struct {

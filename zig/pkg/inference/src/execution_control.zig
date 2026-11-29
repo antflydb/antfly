@@ -140,6 +140,8 @@ pub const InferenceExecutionControl = struct {
     audio_execution: ?@import("documents/audio.zig").ExecutionSnapshot = null,
     /// Trusted document allowance, consumed by every Whisper decode attempt.
     audio_output_token_limit: ?usize = null,
+    /// Parsed at read ingress; applies only to native image decode.
+    reader_cache_dtype: ?@import("runtime/kv/pool.zig").KvDType = null,
     document_store: @import("antfly_runtime_abi").document_abi.View = .{},
     /// Trusted request-owned policy snapshot. Never parsed from public input.
     content_security_json: ?[]const u8 = null,

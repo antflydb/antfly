@@ -4875,6 +4875,7 @@ fn attachSessionRunAdmission(
     session.run_admission = .{
         .controller = controller,
         .denial_observer = .{ .context = manager, .record = ModelManager.observeSessionAdmissionDenied },
+        .idle_reclaimer = .{ .context = manager, .reclaim = ModelManager.reclaimIdleForSession },
         .backend_class = backend_class,
         .limits = limits,
         .static_workspace_bytes = modelRunWorkspaceAllowance(weight_bytes),
@@ -5998,6 +5999,13 @@ pub const ModelManager = struct {
         return if (domain) |owner| owner.admission.snapshot() else .{};
     }
 
+    pub fn queuedDeviceStarts(self: *ModelManager) usize {
+        spinLock(&self.tokenizer_cache_config_mutex);
+        const domain = self.resource_domain;
+        self.tokenizer_cache_config_mutex.unlock();
+        return if (domain) |owner| owner.admission.queuedDeviceStarts() else 0;
+    }
+
     /// Install at the owner's stable address. Clearing the hook waits for any
     /// running callback before its borrowed cache context may be destroyed.
     pub fn setHostCacheReclaimer(self: *ModelManager, hook: ?HostCacheReclaimer) void {
@@ -6773,6 +6781,7 @@ pub const ModelManager = struct {
         pressure: runtime.tier.memory.AdmissionPressure,
     ) bool {
         return switch (pressure) {
+            .device_queue => false,
             .shared_host => amounts.hostTotalBytes() > 0,
             .shared_unified => admissionAmountsPresent(amounts),
             .shared_kv => amounts.kvTotalBytes() > 0,
@@ -6870,7 +6879,7 @@ pub const ModelManager = struct {
         return switch (pressure) {
             .shared_host, .shared_unified, .external_budget, .live_host => true,
             .domain_host, .domain_combined => true,
-            .domain_backend, .domain_kv, .domain_scratch, .shared_kv, .shared_scratch => false,
+            .domain_backend, .domain_kv, .domain_scratch, .shared_kv, .shared_scratch, .device_queue => false,
         };
     }
 
@@ -6961,6 +6970,7 @@ pub const ModelManager = struct {
         self: *ModelManager,
         pressure: runtime.tier.memory.AdmissionPressure,
     ) bool {
+        if (pressure == .device_queue) return false;
         if (pressureCanBeRelievedByHostCache(pressure) and self.reclaimRetiredCudaHostForAdmission()) return true;
         const cold_host_cache_can_help = switch (pressure) {
             .domain_scratch => true, // retained preflight/index leases
@@ -6990,6 +7000,11 @@ pub const ModelManager = struct {
     /// bytes to spare and then have its every run denied while an idle model
     /// stays resident. Reclaim one idle (handle-free, unpinned) model or cache
     /// for a caller about to retry its run; false when nothing is reclaimable.
+    fn reclaimIdleForSession(raw: *anyopaque, backend: backends.BackendType) bool {
+        const manager: *ModelManager = @ptrCast(@alignCast(raw));
+        return manager.reclaimIdleForRun(backend);
+    }
+
     pub fn reclaimIdleForRun(self: *ModelManager, backend: backends.BackendType) bool {
         spinLock(&self.eviction_lock);
         defer self.eviction_lock.unlock();
@@ -7101,6 +7116,7 @@ pub const ModelManager = struct {
             &pressure,
         ) catch |first_err| switch (first_err) {
             error.ResourceTemporarilyUnavailable => {
+                if (pressure) |cause| if (cause == .device_queue) return first_err;
                 spinLock(&self.eviction_lock);
                 defer self.eviction_lock.unlock();
                 while (true) {
@@ -12893,7 +12909,8 @@ fn loadSessionForPreferredBackendsWithArtifactsImpl(
             defer loaded.deinit();
             if (control) |active| try active.check();
             if (managed_admission) {
-                if (loaded.session.executionCapabilities().measured_resident_weights) |weight_bytes| {
+                const measured = loaded.session.executionCapabilities().measured_resident_weights orelse session_factory.getEagerCudaMediaResidentBytes(loaded.session);
+                if (measured) |weight_bytes| {
                     const construction_bytes = resident_amounts.backend_weight_bytes;
                     resident_amounts.backend_weight_bytes = try session_factory.retainedCudaMirrorWeightBytes(construction_bytes, weight_bytes);
                     std.log.info("cuda_eager_weight_residency construction_bytes={d} measured_weight_bytes={d} retained_weight_bytes={d}", .{
@@ -12931,6 +12948,8 @@ fn loadSessionForPreferredBackendsWithArtifactsImpl(
                 model_resident.host_weight_bytes -= mapped_host_bytes;
                 try lease.retain(model_resident);
             }
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                session_factory.traceCudaMemoryPhase(loaded.session, std.hash.Wyhash.hash(0, model_dir), .load, .{});
             return loaded.take();
         } else |err| {
             std.log.warn("loadModel({s}) backend {s} failed: {s}", .{ model_dir, @tagName(backend), @errorName(err) });
