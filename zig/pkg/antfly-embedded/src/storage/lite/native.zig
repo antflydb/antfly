@@ -102,6 +102,11 @@ test "lite runtime metadata comparison skips leases and fences secrets and docum
     const before = writer.test_page_reads.load(.monotonic) + captured.test_page_reads.load(.monotonic);
     try std.testing.expect(try captured.runtimeMetadataUnchanged(&writer));
     try std.testing.expect(writer.test_page_reads.load(.monotonic) + captured.test_page_reads.load(.monotonic) - before < 32);
+    const epoch = captured.adoptionEpoch();
+    captured.durable_header = captured.header;
+    try std.testing.expect(!captured.tryAdoptIndexPublicationHeader(writer.header));
+    try std.testing.expectEqual(epoch, captured.adoptionEpoch());
+    captured.durable_header = null;
     try captured.adoptIndexPublicationHeader(writer.header);
     try writer.putIndexCatalogRecord("/shadow/unpublished", "bytes");
     try std.testing.expect(try captured.runtimeMetadataUnchanged(&writer));
@@ -10762,7 +10767,7 @@ pub const NativeFile = struct {
             target.writer.base_offset != cursor.base_offset or target.writer.capacity != cursor.capacity or
             target.durable_sequence > cursor.checkpoint.commit_sequence) return false;
 
-        try self.adoptIndexPublicationHeader(probe.header);
+        if (!self.tryAdoptIndexPublicationHeader(probe.header)) return false;
         target.writer = redo_log.Writer.initAt(self.file, self.runtimeIo(), cursor.base_offset, cursor.capacity, cursor.end_offset, cursor.checkpoint.commit_sequence);
         target.writer.salt = cursor.generation;
         target.durable_sequence = cursor.checkpoint.commit_sequence;
@@ -11447,10 +11452,14 @@ pub const NativeFile = struct {
     /// catalog epoch and unchanged immutable index inputs under a writer lease.
     /// The newest allocator state must accompany the newest primary roots.
     pub fn adoptIndexPublicationHeader(self: *NativeFile, header: Header) !void {
-        if (!std.meta.eql(self.header, header)) _ = self.adoption_epoch.fetchAdd(1, .acq_rel);
+        if (!self.tryAdoptIndexPublicationHeader(header)) return error.EnrichmentWaitCanceled;
+    }
+
+    pub fn tryAdoptIndexPublicationHeader(self: *NativeFile, header: Header) bool {
         if (self.transaction_header != null or self.durable_header != null or self.checkpoint_publication_uncertain or
-            self.header.page_size != header.page_size or self.header.indexed_reclamation != header.indexed_reclamation) return error.EnrichmentWaitCanceled;
-        if (std.meta.eql(self.header, header)) return;
+            self.header.page_size != header.page_size or self.header.indexed_reclamation != header.indexed_reclamation) return false;
+        if (std.meta.eql(self.header, header)) return true;
+        _ = self.adoption_epoch.fetchAdd(1, .acq_rel);
         // A peer's fold wrote every staged page image its records carried;
         // this file's copies are stale once the peer may retire or reuse
         // those pages. Drop them rather than fold them a second time.
@@ -11518,6 +11527,7 @@ pub const NativeFile = struct {
             self.redo_reservation_release_pending = null;
         self.header = header;
         self.rebindRedoWriterToHeader();
+        return true;
     }
 
     /// The redo writer appends inside the log region the header names. A
@@ -24694,6 +24704,10 @@ pub const NativeFile = struct {
             self.inode_lock_ref.store(prepared_entry, .release);
             prepared.inode_lock_ref.store(self_entry, .release);
         }
+        // A pipelined append needs a live mapping for this specific inode.
+        // Retired readers may keep the destination sidecar bound to the old one.
+        self.pipelined_seal = false;
+        prepared.pipelined_seal = false;
         const retired_header = self.header;
         self.header = prepared.header;
         prepared.header = retired_header;

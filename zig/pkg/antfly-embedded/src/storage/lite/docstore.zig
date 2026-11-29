@@ -237,10 +237,12 @@ test "lite pipelined lease handoff waits for appends, not seals" {
         for (&staged) |*slot| slot.* = try store.enqueueRequest(.{ .context = @ptrCast(&key), .apply = Put.apply }, true);
         store.prepareLeaseHandoff();
         try std.testing.expectEqual(@as(usize, 1), store.seal_batches);
+        try std.testing.expectEqual(@as(usize, 1), store.generation_seals);
         for (staged[0 .. staged.len - 1]) |item| try std.testing.expect(item.request.done);
         try std.testing.expect(!staged[staged.len - 1].request.done);
         store.sealAfterHandoff();
         for (staged) |item| try item.ticket().wait();
+        try std.testing.expectEqual(@as(usize, 0), store.generation_seals);
     }
     // Seal an earlier append independently, then fail the later barrier.
     // Both requests still occupy the same completion list on this store.
@@ -3470,6 +3472,9 @@ pub const Store = struct {
     seal_running: bool = false,
     /// Appended batches awaiting a durability decision, including an active seal.
     seal_batches: usize = 0,
+    /// Contexts borrowing file until the seal decision has been applied.
+    /// Guarded by the store mutex, including the interval before enqueue.
+    generation_seals: usize = 0,
     /// Group-commit bounds (WS2): at most this many staged requests, or this
     /// many estimated bytes, join one native transaction/fsync. A single
     /// request larger than `group_max_bytes` still forms its own group of
@@ -3702,9 +3707,9 @@ pub const Store = struct {
     /// The admission the current writer-slot holder entered, if any.
     /// Guarded by `writer_mutex`.
     slot_admission: ?WriterAdmission = null,
-    /// Cleared when the file cannot pipeline seals (no shared region, no
-    /// protected redo): its groups then sync under the lease.
-    pipelined_seal_allowed: bool = true,
+    /// Process policy is stable across generation replacement. The file
+    /// separately tracks whether its current inode supports pipelining.
+    pipelined_seal_allowed: ?bool = null,
     /// C API mutations admitted on this store and not yet finished, and when
     /// the last one finished (awake clock): an idle fold waits for them.
     foreground_requests: std.atomic.Value(u32) = .init(0),
@@ -4629,15 +4634,16 @@ pub const Store = struct {
     /// Primary and index publications share the newest allocator/checkpoint;
     /// existing read pins keep their original immutable roots.
     pub fn refreshIndexPublicationCheckpoint(self: *Store, header: native.Header) !void {
+        if (!self.tryRefreshIndexPublicationCheckpoint(header)) return error.EnrichmentWaitCanceled;
+    }
+
+    pub fn tryRefreshIndexPublicationCheckpoint(self: *Store, header: native.Header) bool {
         lockStoreExclusive(self);
         defer self.mutex.unlock();
-        if (self.file.transaction_header != null or self.file.durable_header != null or
-            self.file.checkpoint_publication_uncertain or self.secret_store_uncertain or
-            self.file.header.page_size != header.page_size or
-            self.file.header.indexed_reclamation != header.indexed_reclamation) return error.EnrichmentWaitCanceled;
-        try self.file.adoptIndexPublicationHeader(header);
+        if (self.secret_store_uncertain or !self.file.tryAdoptIndexPublicationHeader(header)) return false;
         self.assessment_cache = null;
         self.publishReadCheckpointAssumeLocked();
+        return true;
     }
 
     pub fn prepareWriterFromReadCut(self: *Store, sequence: u64) !bool {
@@ -5653,6 +5659,7 @@ pub const Store = struct {
                     if (!self.file.syncsSkipped()) try image.prepared.file.sync(io);
                 }
                 if (capture.count == 0) {
+                    if (self.generation_seals != 0) return error.FileBusy;
                     if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
                     if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
                     image.report.before_size = (try self.file.file.stat(io)).size;
@@ -5909,7 +5916,7 @@ pub const Store = struct {
         defer prepared.mutex.unlock();
         // Portable archives omit secrets. Check at publication while reserving
         // the writer slot so a secret committed during preparation cannot be lost.
-        if (self.file.change_capture != null) return error.FileBusy;
+        if (self.file.change_capture != null or self.generation_seals != 0) return error.FileBusy;
         if (self.secret_store_uncertain) return error.OutcomeReconciliationRequired;
         if (self.file.checkpoint_publication_uncertain) try self.file.reconcilePublicationUncertainty();
         if (try self.file.hasSecretState()) return error.LiteImportTargetNotEmpty;
@@ -7453,21 +7460,23 @@ pub const Store = struct {
         const committed_sequence = self.file.activeCheckpoint().commit_sequence;
         var stamped: ?*MutationRequest = head;
         while (stamped) |item| : (stamped = item.next) item.committed_sequence = committed_sequence;
-        return if (pipelined) try self.file.sealContext() else null;
+        const context = if (pipelined) try self.file.sealContext() else null;
+        if (context != null) self.generation_seals += 1;
+        return context;
     }
 
     /// Whether this group pipelines its seal; enables it on first use.
     fn pipelineSeal(self: *Store) bool {
-        if (!self.pipelined_seal_allowed or (self.background_write_admission == null and !self.has_writer_admission.load(.acquire))) return false;
+        if (self.background_write_admission == null and !self.has_writer_admission.load(.acquire)) return false;
         if (self.file.pipelined_seal) return true;
-        if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value| if (std.mem.eql(u8, std.mem.span(value), "0")) {
-            self.pipelined_seal_allowed = false;
-            return false;
-        };
-        self.file.enablePipelinedSeal() catch {
-            self.pipelined_seal_allowed = false;
-            return false;
-        };
+        if (self.pipelined_seal_allowed == null) {
+            self.pipelined_seal_allowed = if (std.c.getenv("ANTFLY_LITE_PIPELINED_SEAL")) |value|
+                !std.mem.eql(u8, std.mem.span(value), "0")
+            else
+                true;
+        }
+        if (!self.pipelined_seal_allowed.?) return false;
+        self.file.enablePipelinedSeal() catch return false;
         return true;
     }
 
@@ -7510,9 +7519,18 @@ pub const Store = struct {
             self.seal_tail = null;
             self.commit_mutex.unlock(io);
 
-            const result = self.sealGroup(context);
-            const failure_state = if (result) |_| null else |_| state: {
-                const region = (context.file.regionForInode() catch null) orelse break :state null;
+            const started = std.Io.Clock.awake.now(io).nanoseconds;
+            const result = context.sealThrough();
+            if (result) |_| self.noteGroupSync(started) else |_| {}
+            const failure_state = state: {
+                lockStoreExclusive(self);
+                defer self.mutex.unlock();
+                defer self.generation_seals -= sealing_count;
+                if (result) |_| {
+                    self.file.settleSealContext(context);
+                    break :state null;
+                } else |_| {}
+                const region = (self.file.regionForInode() catch null) orelse break :state null;
                 const state = region.sealState();
                 // Another sealer may have proven an earlier batch. Publish
                 // that batch's checkpoint before completing its callers.
@@ -7523,11 +7541,7 @@ pub const Store = struct {
                     if (seal.pending.cut_generation == state.cut_generation and seal.pending.sequence <= state.durableThrough())
                         covered = seal;
                 }
-                if (covered) |seal| {
-                    lockStoreExclusive(self);
-                    defer self.mutex.unlock();
-                    self.file.settleSealContext(seal);
-                }
+                if (covered) |seal| self.file.settleSealContext(seal);
                 break :state state;
             };
             self.commit_mutex.lockUncancelable(io);
@@ -7580,17 +7594,6 @@ pub const Store = struct {
     /// existed, still becomes durable with no later writer.
     pub fn sealAfterHandoff(self: *Store) void {
         self.runSealStage();
-    }
-
-    /// Seals a pipelined group without the store lock, then adopts the
-    /// seal as the handle's durability under it.
-    fn sealGroup(self: *Store, seal: native.NativeFile.SealContext) !void {
-        const started = std.Io.Clock.awake.now(self.file.runtime()).nanoseconds;
-        try seal.sealThrough();
-        self.noteGroupSync(started);
-        lockStoreExclusive(self);
-        defer self.mutex.unlock();
-        self.file.settleSealContext(seal);
     }
 
     /// Per-commit state threaded through one `commitTransactionWithDurability`

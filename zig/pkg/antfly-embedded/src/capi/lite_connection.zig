@@ -2891,13 +2891,13 @@ pub const Owner = struct {
             // prove no primary/index root moved; that is sufficient on a
             // non-redo file, which has no logical watermark separate from
             // the physical one for `sequence_unchanged` to protect.
-            if (!self.foreground_runtime_stale and !adopted_unseen and current.immutable_query_borrows == 0 and maintenance_references_clear and same_inode and !needsOutcomeReconciliation(current) and (fast_only or !self.writer_reopen_pending) and (sequence_unchanged or file.redo == null) and
-                try file.runtimeMetadataUnchanged(probe) and try loadedIndexInputsUnchanged(current, file, probe, false))
+            if (!self.foreground_runtime_stale and !adopted_unseen and current.immutable_query_borrows == 0 and current.lane_pins.load(.acquire) == 0 and maintenance_references_clear and same_inode and !needsOutcomeReconciliation(current) and (fast_only or !self.writer_reopen_pending) and (sequence_unchanged or file.redo == null) and
+                try file.runtimeMetadataUnchanged(probe) and try loadedIndexInputsUnchanged(current, file, probe, false) and
+                current.owned_lite_backend.?.native_docstore.?.tryRefreshIndexPublicationCheckpoint(probe.header))
             {
                 // Lease bookkeeping and unpublished shadow files do not change
                 // a serving runtime. Reopening it would publish another lease
                 // for every immutable input while foreground traffic waits.
-                try current.owned_lite_backend.?.native_docstore.?.refreshIndexPublicationCheckpoint(probe.header);
                 if (self.maintenance_snapshot) |snapshot| try file.inheritAllocatorVerification(&snapshot.owned_lite_backend.?.native_docstore.?.file);
                 if (self.options.profile == .native and self.options.open_mode == .writer and !file.free_pages_verified) {
                     _ = try self.copyIdleSnapshotLedger(file);
@@ -2918,11 +2918,11 @@ pub const Owner = struct {
                     self.foreground_runtime_stale = true;
                     return err;
                 }))
-            {
-                current.owned_lite_backend.?.native_docstore.?.refreshIndexPublicationCheckpoint(probe.header) catch |err| {
+            install_delta: {
+                if (!current.owned_lite_backend.?.native_docstore.?.tryRefreshIndexPublicationCheckpoint(probe.header)) {
                     self.foreground_runtime_stale = true;
-                    return err;
-                };
+                    break :install_delta;
+                }
                 current.lite_runtime_sequence = probe.committedSequence();
                 self.writer_reopen_pending = true;
                 if (!fast_only and (self.promotePeerReadRuntime(current) catch false)) self.writer_reopen_pending = false;
