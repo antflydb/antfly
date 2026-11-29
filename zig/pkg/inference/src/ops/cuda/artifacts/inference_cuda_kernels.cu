@@ -6637,6 +6637,26 @@ __device__ unsigned char termite_tq_turbo3_residual_byte(
     return out;
 }
 
+// One warp holds the 32 query projections, one per lane. Their signs and
+// scale are part of the stored Turbo3 representation.
+__device__ __forceinline__ float tq_query_projection(const float* query, unsigned int head,
+                                                     unsigned int projection, unsigned int dim) {
+    float sum = 0.0f;
+    for (unsigned int d = 0; d < dim; ++d)
+        sum += termite_tq_random_sign(head, projection, d) * query[d];
+    return sum;
+}
+
+__device__ __forceinline__ float tq_warp_residual(float projection, unsigned int signs) {
+    float sum = 0.0f;
+    #pragma unroll
+    for (unsigned int bit = 0; bit < 32; ++bit) {
+        float term = __shfl_sync(0xffffffffu, projection, bit);
+        sum += ((signs >> bit) & 1u) ? term : -term;
+    }
+    return sum * (0.125f / 32.0f);
+}
+
 __device__ float termite_tq_turbo3_projected_residual_score(
     const float* projected_query,
     const unsigned char* residual_sketch,
@@ -7579,6 +7599,18 @@ extern "C" __global__ void termite_gqa_attention_prefill_turboquant_mma_m32_f32(
 }
 // tile-codegen:end attention.direct.15 family
 
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 16u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+
+extern "C" __global__ void termite_gqa_attention_prefill_turbo3_mma_m32_f32(ANTFLY_CUDA_PAGED_ATTENTION_PARAMS) {
+#define TERMITE_TQ_MMA_RESIDUAL 1
+#define TERMITE_TQ_MMA_PREFILL_ROWS 32u
+#include "../kernels/tq_mma_prefill.cuh"
+}
+
 // Opt-in E4B F16 decode: independent warp softmax avoids per-key CTA barriers.
 // Each CTA emits the existing split-attention partial ABI. Window-relative
 // partitioning must be paired with the host's fixed visible-window capacity.
@@ -7730,7 +7762,7 @@ extern "C" __global__ void termite_gqa_attention_decode_f16_warp_stage1_f32(
 
 // The online update and split publication are one schedule; the identity
 // specialization keeps its direct mapping and fixed codecs at compile time.
-template<bool Identity>
+template<bool Identity, bool Residual = false>
 __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
     if (decode_scalars != 0) {
         kv_position_offset = decode_scalars[4];
@@ -7747,7 +7779,7 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
     unsigned int lane = threadIdx.x;
     unsigned int head = blockIdx.x;
     unsigned int chunk = blockIdx.y;
-    if ((!Identity && format != 0u && format != 2u) ||
+    if ((Residual ? format != 1u : (!Identity && format != 0u && format != 2u)) ||
         head >= num_heads ||
         chunk >= chunk_count ||
         head_dim > 512u ||
@@ -7804,6 +7836,10 @@ __device__ __forceinline__ void termite_tq_split_stage1_impl(ANTFLY_CUDA_TQ_SPLI
         meta_out[0] = shared_max_score;
         meta_out[1] = shared_denom;
     }
+}
+
+extern "C" __global__ void termite_gqa_attention_decode_turbo3_split_stage1_f32(ANTFLY_CUDA_TQ_SPLIT_STAGE1_PARAMS) {
+    termite_tq_split_stage1_impl<false, true>(partial_acc, partial_meta, q, k, v, block_table, kv_seq_len, num_heads, num_kv_heads, head_dim, query_position_offset, kv_position_offset, sliding_window, key_row_bytes, value_row_bytes, block_count, page_size_tokens, format, value_format, physical_token_capacity, decode_scalars, chunk_size, chunk_count);
 }
 
 // tile-codegen:begin attention.direct.16 family (do not edit; run: zig build tile-kernel-codegen -- --write)

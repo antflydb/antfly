@@ -101,7 +101,7 @@ class CudaError(RuntimeError):
 class Cuda:
     """Dependency-free CUDA Driver API subset used by the prototype harness."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, require_sm89: bool = True) -> None:
         self.lib = ctypes.CDLL("libcuda.so.1")
         self._bind()
         self.check(self.cuInit(0), "cuInit")
@@ -128,7 +128,7 @@ class Cuda:
             "cuDeviceGetAttribute(compute-minor)",
         )
         self.compute_capability = f"{major.value}.{minor.value}"
-        if major.value != 8 or minor.value != 9:
+        if require_sm89 and (major.value != 8 or minor.value != 9):
             raise CudaError(
                 f"prototype is qualified only on SM89; found {self.compute_capability}"
             )
@@ -279,6 +279,7 @@ class Cuda:
         grid: tuple[int, int, int],
         block: tuple[int, int, int],
         arguments: Iterable[ctypes._SimpleCData],
+        shared_bytes: int = 0,
     ) -> None:
         values = list(arguments)
         params = (ctypes.c_void_p * len(values))(
@@ -289,7 +290,7 @@ class Cuda:
                 function,
                 *grid,
                 *block,
-                0,
+                shared_bytes,
                 None,
                 params,
                 None,

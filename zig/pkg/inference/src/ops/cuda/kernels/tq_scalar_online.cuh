@@ -10,6 +10,11 @@
     }
     __syncthreads();
 
+#ifdef TERMITE_TQ_SCALAR_SPLIT
+    float projection = 0.0f;
+    if (Residual && lane < 32u)
+        projection = tq_query_projection(q + q_base, kv_head, lane, head_dim) * (0.125f / 32.0f);
+#endif
     float acc = 0.0f;
 #ifdef TERMITE_TQ_SCALAR_SPLIT
     for (unsigned int ki = chunk_start; ki < chunk_end; ++ki) {
@@ -36,8 +41,17 @@
             float key_value = format == 0u
 #endif
                 ? termite_tq_decode_polar4_at(k_row, value_index)
+#ifdef TERMITE_TQ_SCALAR_SPLIT
+                : Residual ? termite_tq_decode_turbo3_at(k_row, value_index)
+#endif
                 : termite_tq_f16_value(k_row, value_index);
             partial = q[q_base + lane] * key_value;
+#ifdef TERMITE_TQ_SCALAR_SPLIT
+            if (Residual && lane < 32u) {
+                const unsigned char* sketch = k_row + key_row_bytes - 4u * (num_kv_heads - kv_head);
+                partial += (sketch[lane >> 3] & (1u << (lane & 7u))) ? projection : -projection;
+            }
+#endif
         }
         float dot = termite_block_reduce_sum_f32(partial, warp_sums);
         if (lane == 0u) {

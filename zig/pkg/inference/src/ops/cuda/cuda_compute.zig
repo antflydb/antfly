@@ -32494,8 +32494,9 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         attention.query_sequence_len == 1 and
         bias_mode == 0 and
         mask_len == 0 and
-        (paged.format == cuda_kv_format_polar4 or paged.format == cuda_kv_format_f16) and
-        paged.base_key_row_bytes == paged.key_row_bytes)
+        (((paged.format == cuda_kv_format_polar4 or paged.format == cuda_kv_format_f16) and
+            paged.base_key_row_bytes == paged.key_row_bytes) or
+            (paged.format == cuda_kv_format_turbo3 and paged.key_row_bytes - paged.base_key_row_bytes == 4 * num_kv_heads)))
     split_attention_blk: {
         const configured_chunk_size = if (native_warp_decode and self.runtime_policy.split_attention_chunk == null)
             @as(usize, 64)
