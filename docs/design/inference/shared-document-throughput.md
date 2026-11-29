@@ -116,11 +116,14 @@ head can keep its turn until its encoder and decoder owners retire. This keeps
 reader refills from taking the continuation headroom between those phases.
 If already-admitted OCR still holds capacity at decoder initialization, the
 head can wait on the same deadline and retry initialization with the encoder
-output still owned. A failed attempt releases its tentative decoder resources
-before waiting and consumes no output tokens. Waiters keep their order across
-retries, and cancellation removes the ticket. Cold model loads, allocations
-during token execution, and unrelated inference tasks retain their existing
-capacity contracts.
+output still owned. A window that started without waiting can acquire the
+same protection when the queue is empty. If another waiter exists, the
+continuation returns capacity pressure and releases its encoder reservation
+instead of waiting for memory while holding it. A failed attempt releases
+its tentative decoder resources before waiting and consumes no output
+tokens. Waiters keep their order across retries, and cancellation removes
+the ticket. Cold model loads, allocations during token execution, and
+unrelated inference tasks retain their existing capacity contracts.
 
 The eager CUDA reader and transcriber can report their post-upload inventory
 to the load owner. The owner keeps the construction reservation until

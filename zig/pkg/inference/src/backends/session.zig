@@ -2850,6 +2850,7 @@ pub const Session = struct {
         if (admission.backend_class != .gpu) return active.admit(request);
         const platform = @import("antfly_platform");
         const wait_limit = @min(control.deadline_ns orelse std.math.maxInt(u64), platform.time.monotonicNs() +| 60 * std.time.ns_per_s);
+        waiter.wait_deadline_ns = wait_limit;
         const amounts = try admission.estimateRequest(request, self.outputInfo());
         while (true) {
             try control.check();
@@ -2874,7 +2875,6 @@ pub const Session = struct {
                 } else return err;
                 if (!waiter.queued) {
                     try admission.controller.enqueueDeviceStart(waiter);
-                    waiter.wait_deadline_ns = wait_limit;
                     continue;
                 }
                 const sleep_ns = @min(100 * std.time.ns_per_ms, remaining - 100 * std.time.ns_per_ms);

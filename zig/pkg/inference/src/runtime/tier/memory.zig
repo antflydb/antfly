@@ -1595,8 +1595,23 @@ pub const AdmissionController = struct {
     pub fn enqueueDeviceStart(self: *AdmissionController, waiter: *DeviceWaiter) !void {
         spinLockAdmission(&self.mutex);
         defer self.mutex.unlock();
-        std.debug.assert(!waiter.queued and waiter.next == null);
         if (self.device_queue_len == 128) return error.ResourceTemporarilyUnavailable;
+        self.pushDeviceWaiterLocked(waiter);
+    }
+
+    /// An admitted continuation holds memory. It can stop new refills when
+    /// there is no waiter, but it must not wait behind work that needs it to
+    /// release its existing reservation.
+    pub fn tryProtectDeviceContinuation(self: *AdmissionController, waiter: *DeviceWaiter) bool {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        if (self.device_queue_head != null) return false;
+        self.pushDeviceWaiterLocked(waiter);
+        return true;
+    }
+
+    fn pushDeviceWaiterLocked(self: *AdmissionController, waiter: *DeviceWaiter) void {
+        std.debug.assert(!waiter.queued and waiter.next == null);
         if (self.device_queue_tail) |tail| tail.next = waiter else self.device_queue_head = waiter;
         self.device_queue_tail = waiter;
         self.device_queue_len += 1;
@@ -6618,10 +6633,13 @@ test "device admission drains refills and serves ordered starts without blocking
     defer reader.release();
     var older: DeviceWaiter = .{};
     var younger: DeviceWaiter = .{};
+    var admitted_continuation: DeviceWaiter = .{};
     try controller.enqueueDeviceStart(&older);
     defer controller.dequeueDeviceStart(&older);
     try controller.enqueueDeviceStart(&younger);
     defer controller.dequeueDeviceStart(&younger);
+    try std.testing.expect(!controller.tryProtectDeviceContinuation(&admitted_continuation));
+    try std.testing.expect(!admitted_continuation.queued);
     var first = refill;
     first.amounts.backend_scratch_bytes = 70;
     first.device_start = .{ .ordered = &older };
@@ -6642,6 +6660,10 @@ test "device admission drains refills and serves ordered starts without blocking
     next_audio.release();
     controller.dequeueDeviceStart(&younger);
     try std.testing.expectEqual(@as(usize, 0), controller.queuedDeviceStarts());
+    try std.testing.expect(controller.tryProtectDeviceContinuation(&admitted_continuation));
+    defer controller.dequeueDeviceStart(&admitted_continuation);
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequests(&.{refill}, false));
+    controller.dequeueDeviceStart(&admitted_continuation);
     var refilled = try controller.tryAcquireRequests(&.{refill}, false);
     refilled.release();
 }
