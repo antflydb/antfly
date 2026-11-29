@@ -5140,12 +5140,12 @@ const GroupedAudioDeclaration = struct {
         if (!recipe.depthwise_cached or !recipe.allowsCudaGroupedGraph()) return null;
         const query = cb.vtable.regions.audio_execution.workspaceBytes orelse return null;
         if (try query(cb.ptr, .{ .admit = .{ .source_bf16 = recipe.source_bf16 } }) == null) return null;
-        if (!recipe.source_bf16 and try query(cb.ptr, .{ .f32_plan = recipe }) == null) return null;
         if (cb.vtable.regions.audio_execution.workspaceChoice) |lookup| switch (try lookup(cb.ptr, recipe)) {
             .compile => {},
             .observe => return null,
             .declared => |cached| return cached,
         };
+        if (!recipe.source_bf16 and try query(cb.ptr, .{ .f32_plan = recipe }) == null) return null;
         const grouping = try recipe.groupedRows();
         const segments = grouping.spans[0..recipe.count];
         const rows = grouping.total;

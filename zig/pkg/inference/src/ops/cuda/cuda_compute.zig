@@ -21677,7 +21677,7 @@ test "CUDA unusable audio workspace drops its owner and preserves retry policy" 
             .warmed = true,
             .stamp = 1,
             .owner = try audio.Owner.create(std.testing.allocator),
-            .declaration = .{ .source_key = 63, .fingerprint = 19 },
+            .declaration = .{ .source_key = 63, .packed_layers = 0, .fingerprint = 19 },
         };
         retireUnusableAudioPlan(&entry, .{}, retry);
         try std.testing.expectEqual(@as(u64, 63), entry.declaration.?.source_key);
@@ -21936,7 +21936,7 @@ fn groupedAudioWorkspaceChoice(ctx: *anyopaque, recipe: CudaCompute.CacheFunding
     const key = recipe.key(partition, 0, recipe.blocks);
     for (&self.audio_plans.entries) |*entry| {
         const snapshot = entry.declaration orelse continue;
-        if (snapshot.source_key != key) continue;
+        if (snapshot.source_key != key or snapshot.packed_layers != recipe.packed_layers) continue;
         // Borrow only the immutable signature, even if Stage admission yields
         // and a peer retires the actual owner. The current base certifies the
         // weight and constant generations before any plan is reused.
@@ -22116,7 +22116,11 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
             try owner.declare(cache_base, workspace.events, workspace.published_slot);
             _ = try self.audio_plans.publishDeclared(cache_base, owner, plan_cleanup);
         }
-        entry.declaration = .{ .source_key = key, .fingerprint = workspace.fingerprint };
+        if (dispatch.geometry) |group| entry.declaration = .{
+            .source_key = key,
+            .packed_layers = group.recipe.packed_layers,
+            .fingerprint = workspace.fingerprint,
+        };
     };
     if (entry.disabled) {
         observation.cudaAudioResult(.disabled_plan);
@@ -62030,9 +62034,12 @@ test "CUDA rejected audio declaration selects observed admission for its exact g
         .key = base.key,
         .stamp = 1,
         .disabled = true,
-        .declaration = .{ .source_key = source_key, .fingerprint = workspace.fingerprint },
+        .declaration = .{ .source_key = source_key, .packed_layers = recipe.packed_layers, .fingerprint = workspace.fingerprint },
     };
     try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .observe);
+    var changed_pack = recipe;
+    changed_pack.packed_layers ^= 1;
+    try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, changed_pack)) == .compile);
     try std.testing.expectEqual(@as(u64, 0), compute.audio_plans.clock);
     compute.embedding_gemma2_execution.weight_generation += 1;
     try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .compile);
