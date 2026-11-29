@@ -29588,8 +29588,9 @@ pub const Node = struct {
             try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocation_pending_bytes", "gauge", "CUDA allocation quota awaiting successful driver allocation", allocation.live - allocation.physical_live);
             try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_bytes", "gauge", "Live owned CUDA buffers after successful driver allocation; excludes vendor-private allocations", allocation.physical_live);
             try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_peak_bytes", "gauge", "Worker lifetime peak live owned CUDA buffers", allocation.physical_peak);
-            inline for (std.meta.tags(cuda_memory.OwnedPurpose), 0..) |purpose, index| {
-                try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_" ++ @tagName(purpose) ++ "_bytes", "gauge", "Live owned CUDA buffers classified by allocation purpose", allocation.purpose_live[index]);
+            inline for (comptime std.meta.tags(cuda_memory.OwnedPurpose), 0..) |purpose, index| {
+                const name = comptime "antfly_inference_cuda_allocated_" ++ @tagName(purpose) ++ "_bytes";
+                try appendPromMetric(&writer.writer, name, "gauge", "Live owned CUDA buffers classified by allocation purpose", allocation.purpose_live[index]);
             }
         }
 
