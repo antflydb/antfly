@@ -63,6 +63,40 @@ pub fn reservationBytes(backend: ops.ComputeBackend, request: Request) !usize {
     return bound;
 }
 
+/// Equal-sized KV planes occupy disjoint spans of one allocation. Both
+/// handles retain the bank independently, so releasing K cannot invalidate V.
+pub const KvPair = struct {
+    k: ops.CT,
+    v: ops.CT,
+
+    pub fn request(plane_bytes: usize) ?Request {
+        const bytes = std.math.mul(usize, plane_bytes, 2) catch return null;
+        if (bytes == 0 or bytes % @sizeOf(f32) != 0 or bytes / @sizeOf(f32) > std.math.maxInt(i32)) return null;
+        return .{ .byte_size = bytes, .usage = .kv_state };
+    }
+
+    pub fn allocate(allocator: std.mem.Allocator, backend: ops.ComputeBackend, shape: []const i32, dtype: ops.GraphDType, plan: Request) !?KvPair {
+        const kernels = backend.vtable.kernels orelse return null;
+        if (!kernels.accepts(backend.vtable)) return error.UnsupportedPhysicalStoragePolicy;
+        const view = kernels.physicalTensorView orelse return null;
+        var bytes: usize = dtype.byteSize();
+        for (shape) |axis| {
+            if (axis <= 0) return error.InvalidShape;
+            bytes = try std.math.mul(usize, bytes, @intCast(axis));
+        }
+        if (plan.usage != .kv_state or plan.byte_size % 2 != 0 or bytes != plan.byte_size / 2) return error.InvalidShape;
+        const bank = (try Lease.createAdmittedWithUsage(allocator, backend, plan.byte_size, null, .activation, null, plan.usage)) orelse return null;
+        defer bank.release();
+        const k = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype })) orelse return null;
+        errdefer backend.free(k);
+        const v = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype, .byte_offset = bytes })) orelse {
+            backend.free(k);
+            return null;
+        };
+        return .{ .k = k, .v = v };
+    }
+};
+
 pub const Lease = struct {
     allocator: std.mem.Allocator,
     backend: ops.ComputeBackend,

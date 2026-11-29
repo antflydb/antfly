@@ -6662,74 +6662,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
     }
 
-    fn linearTensorTransBToF32(
-        allocator: std.mem.Allocator,
-        tensor: *const tensor_mod.Tensor,
-        input: []const f32,
-        rows: usize,
-        in_dim: usize,
-        out_dim: usize,
-        output: []f32,
-    ) !void {
-        if (tensor.shape.len != 2 or
-            @as(usize, @intCast(tensor.shape[0])) != out_dim or
-            @as(usize, @intCast(tensor.shape[1])) != in_dim or
-            input.len != rows * in_dim or
-            output.len != rows * out_dim)
-        {
-            return error.InvalidTensorShape;
-        }
-        switch (tensor.dtype) {
-            .f32 => {
-                if (tensor.asFloat32IfAligned()) |weight| {
-                    native.sgemmTransBSync(rows, out_dim, in_dim, 1.0, input, weight, 0.0, output);
-                } else {
-                    const src_bytes: [*]const u8 = tensor.data.ptr;
-                    for (0..rows) |r| {
-                        for (0..out_dim) |o| {
-                            var acc: f32 = 0.0;
-                            const weight_row = o * in_dim;
-                            for (0..in_dim) |i| {
-                                const offset = (weight_row + i) * 4;
-                                const bits: u32 = @bitCast([4]u8{
-                                    src_bytes[offset],
-                                    src_bytes[offset + 1],
-                                    src_bytes[offset + 2],
-                                    src_bytes[offset + 3],
-                                });
-                                acc += input[r * in_dim + i] * @as(f32, @bitCast(bits));
-                            }
-                            output[r * out_dim + o] = acc;
-                        }
-                    }
-                }
-            },
-            .f16 => {
-                const weight = try allocator.alloc(f32, out_dim * in_dim);
-                defer allocator.free(weight);
-                const src_bytes: [*]const u8 = tensor.data.ptr;
-                for (0..weight.len) |i| {
-                    const offset = i * 2;
-                    const half: f16 = @bitCast([2]u8{ src_bytes[offset], src_bytes[offset + 1] });
-                    weight[i] = @floatCast(half);
-                }
-                native.sgemmTransBSync(rows, out_dim, in_dim, 1.0, input, weight, 0.0, output);
-            },
-            .bf16 => {
-                const weight = try allocator.alloc(f32, out_dim * in_dim);
-                defer allocator.free(weight);
-                const src_bytes: [*]const u8 = tensor.data.ptr;
-                for (0..weight.len) |i| {
-                    const offset = i * 2;
-                    const bits: u16 = @bitCast([2]u8{ src_bytes[offset], src_bytes[offset + 1] });
-                    weight[i] = @bitCast(@as(u32, bits) << 16);
-                }
-                native.sgemmTransBSync(rows, out_dim, in_dim, 1.0, input, weight, 0.0, output);
-            },
-            else => return error.UnsupportedTensorType,
-        }
-    }
-
     fn logicalShapeFromTensor(self: *MetalCompute, tensor: *const tensor_mod.Tensor) ![]i64 {
         return self.allocator.dupe(i64, tensor.shape);
     }
@@ -25557,13 +25489,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 ))) return error.UnsupportedTensorType;
             }
         } else if (weight_buf.native_dense_bytes != null and weight_buf.native_dense_dtype != null) {
-            const entry = weight_buf.lazy_entry orelse return error.UnsupportedTensorType;
-            self.data.prefetch.lock();
-            defer self.data.prefetch.unlock();
-            gpu_hosted_store_mod.touchLazyWeight(self.data, entry);
-            try gpu_hosted_store_mod.ensureHostLazyWeightLoadedSimple(self.data, entry);
-            const loaded = entry.host_loaded orelse return error.UnsupportedTensorType;
-            try linearTensorTransBToF32(self.allocator, &loaded.tensor, input_data, rows, in_dim, out_dim, output);
+            const shape = weight_buf.logical_shape orelse return error.InvalidTensorShape;
+            if (shape.len != 2 or shape[0] != out_dim or shape[1] != in_dim) return error.InvalidTensorShape;
+            // The handle owns or pins the exact bytes used by the device
+            // path. A host fallback needs only its transient F32 operand.
+            const count = try std.math.mul(usize, out_dim, in_dim);
+            const weight_data = try convertNativeDenseBytesToOwnedF32(self.allocator, weight_buf.native_dense_bytes.?, weight_buf.native_dense_dtype.?, count);
+            defer self.allocator.free(weight_data);
+            native.sgemmTransBSync(rows, out_dim, in_dim, 1.0, input_data, weight_data, 0.0, output);
         } else {
             const weight_data = try hostSliceForBuf(weight_buf);
             if (weight_data.len != out_dim * in_dim) return error.InvalidTensorShape;

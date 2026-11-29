@@ -34909,10 +34909,7 @@ fn requireUncapturedDenseCross(self: *CudaCompute) !void {
 
 fn reducedCrossKvRequest(self: *const CudaCompute, elements_per_plane: usize) !?ops.physical_storage.Request {
     if (self.capability_profile != .transformer_seq2seq or self.runtime_policy.seq2seq.cross_kv != .f16) return null;
-    return .{
-        .byte_size = try checkedMul(elements_per_plane, 2 * @sizeOf(f16)),
-        .usage = .kv_state,
-    };
+    return ops.physical_storage.KvPair.request(try checkedMul(elements_per_plane, @sizeOf(f16))) orelse error.InvalidShape;
 }
 
 fn crossKvPairReservationBytes(ctx: *anyopaque, elements_per_plane: usize) !?usize {
@@ -34942,13 +34939,10 @@ fn prepareDenseCrossKv(ctx: *anyopaque, k_ct: CT, v_ct: CT) anyerror!?ops.Linear
         out.* = std.math.cast(i32, dim) orelse return error.InvalidShape;
         if (out.* <= 0) return error.InvalidShape;
     }
-    const kv_bytes = request.byte_size / 2;
-    const lease = (try ops.physical_storage.Lease.createAdmittedWithUsage(self.allocator, self.computeBackend(), request.byte_size, null, .activation, null, request.usage)) orelse return error.InvalidShape;
-    defer lease.release();
-    const shape = dimensions[0..k.shape.len];
-    const first = (try physicalTensorViewOp(self, .{ .storage = lease, .shape = shape, .dtype = .f16 })) orelse return error.InvalidShape;
+    const pair = (try ops.physical_storage.KvPair.allocate(self.allocator, self.computeBackend(), dimensions[0..k.shape.len], .f16, request)) orelse return error.InvalidShape;
+    const first = pair.k;
+    const second = pair.v;
     errdefer freeTensor(self, first);
-    const second = (try physicalTensorViewOp(self, .{ .storage = lease, .shape = shape, .dtype = .f16, .byte_offset = kv_bytes })) orelse return error.InvalidShape;
     errdefer freeTensor(self, second);
     // No metadata allocation follows submission. An error never becomes null
     // or replays the source projection; drain before either output is freed.
@@ -58296,11 +58290,23 @@ test "CUDA split cross static dtype cache survives source release and matches in
         }, batch * keys);
         const eager_amounts = try geometry.eagerCacheAmounts(&cb);
         const planned_amounts = try geometry.cacheAmounts(&cb);
-        const self_bytes = try ops.physical_storage.reservationBytes(cb, .{ .byte_size = geometry.self_tensor_bytes });
+        const self_request = ops.physical_storage.KvPair.request(geometry.self_tensor_bytes).?;
+        const self_bytes = try ops.physical_storage.reservationBytes(cb, self_request);
+        const pair = (try ops.physical_storage.KvPair.allocate(a, cb, &.{ 16, heads * dim }, .f32, self_request)).?;
+        defer cb.free(pair.v);
+        const self_k = tensorFromCt(pair.k);
+        const self_v = tensorFromCt(pair.v);
+        try std.testing.expect(self_k.physical_lease != null and self_k.physical_lease == self_v.physical_lease);
+        try std.testing.expectEqual(self_k.buffer.ptr + geometry.self_tensor_bytes, self_v.buffer.ptr);
+        cb.free(pair.k);
+        try compute.kernels.launchFillF32(&compute.ctx, self_v.buffer, 1, 7);
+        var live: [1]f32 = undefined;
+        try copyToHostTrackedAndSync(&compute, self_v.buffer, std.mem.sliceAsBytes(&live));
+        try std.testing.expectEqual(@as(f32, 7), live[0]);
         const cross_bytes = try ops.physical_storage.reservationBytes(cb, .{
             .byte_size = if (precision == .f16) geometry.cross_tensor_bytes / 2 else geometry.cross_tensor_bytes,
         });
-        try std.testing.expectEqual(2 * (self_bytes + cross_bytes), eager_amounts.backend_kv_bytes);
+        try std.testing.expectEqual(self_bytes + 2 * cross_bytes, eager_amounts.backend_kv_bytes);
         if (precision == .f16) {
             try std.testing.expect(eager_amounts.backend_kv_bytes < planned_amounts.backend_kv_bytes);
         } else try std.testing.expectEqualDeep(planned_amounts, eager_amounts);

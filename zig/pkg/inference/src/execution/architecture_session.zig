@@ -5832,7 +5832,7 @@ const ColdNativeWhisper = struct {
         metadata.deinitOutsideExecution();
     }
 };
-const ColdWhisperEncoder = union(enum) { host: []const f32, resident: ops.CT, shared_metal: struct { value: ops.CT, backend: *const ops.ComputeBackend } };
+const ColdWhisperEncoder = union(enum) { host: []const f32, resident: ops.CT, shared_provider: struct { value: ops.CT, backend: *const ops.ComputeBackend } };
 
 fn prepareColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder) !?*ColdNativeWhisper {
     return prepareColdNativeWhisperWithInitial(session, allocator, control, config, geometry, base, encoder, null);
@@ -5875,7 +5875,7 @@ fn prepareColdNativeWhisperWithInitial(session: Session, allocator: std.mem.Allo
 fn prepareColdWhisperPhases(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, initial_rows: ?usize) !?*ColdNativeWhisper {
     if (session.backend() != .native and session.backend() != .cuda and
         !(session.backend() == .metal and encoder != .resident)) return null;
-    if (encoder == .shared_metal) if (encoder.shared_metal.backend.operationToken()) |token| {
+    if (encoder == .shared_provider and session.backend() == .metal) if (encoder.shared_provider.backend.operationToken()) |token| {
         var source_epoch = (try token.retainCleanupEpoch()) orelse return null;
         defer source_epoch.release();
         if (try source_epoch.isSealed()) return null;
@@ -5921,8 +5921,8 @@ fn prepareColdWhisperPhases(session: Session, allocator: std.mem.Allocator, cont
 
 fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, data: *const anyopaque, domain: ?*const @import("../runtime/tier/admission_domain.zig").Pin, current: @import("cleanup_context.zig").Context, construction_epoch: *const @import("retirement_sink.zig").Epoch, initial_rows: ?usize) !bool {
     const metadata = self.metadata;
-    self.cb = if (encoder == .shared_metal)
-        try acquireResidentIncrementalCompute(session, allocator, control, encoder.shared_metal.backend, true, current, &self.borrowed_operation)
+    self.cb = if (encoder == .shared_provider)
+        try acquireResidentIncrementalCompute(session, allocator, control, encoder.shared_provider.backend, true, current, &self.borrowed_operation)
     else
         try getComputeBackendWithControl(session, allocator, control);
     const cb = &self.cb.?.backend;
@@ -5940,7 +5940,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     if (session.run_admission != null) try metadata.setPendingAdditional(kv_only);
     self.encoder = switch (encoder) {
         .resident => |value| value,
-        .shared_metal => |source| source.value,
+        .shared_provider => |source| source.value,
         .host => |values| block: {
             const shape = [_]i32{ 1, @intCast(geometry.encoder_rows), @intCast(config.d_model) };
             const host = try cb.fromFloat32Shape(values, &shape);
@@ -6277,11 +6277,17 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     cleanup = try ReceiverCleanup.beginForOwnedGate(session);
     var base = try incrementalBasePermit(session, config, geometry, true, foreign_cuda, options.expected_initial_query_rows);
     errdefer base.deinit();
-    const encoder: ColdWhisperEncoder = if (same_owner and expected_backend == .metal)
-        .{ .shared_metal = .{ .value = source.value, .backend = source.backend } }
+    const encoder: ColdWhisperEncoder = if (same_owner and (expected_backend == .metal or expected_backend == .cuda))
+        .{ .shared_provider = .{ .value = source.value, .backend = source.backend } }
     else
         .{ .resident = source.value };
-    var cold = try optionalColdNativeWhisper(session, allocator, control, config, geometry, &base, encoder, construction_observation, options);
+    // Cold preparation probes the encoder's actual storage for projection.
+    // A foreign CUDA tensor becomes a destination operand only after import
+    // under its receiver gate. That route owns the copy and source fence.
+    var cold = if (foreign_cuda) cold: {
+        construction_observation.prepared(session, null, options.expected_initial_query_rows != null);
+        break :cold null;
+    } else try optionalColdNativeWhisper(session, allocator, control, config, geometry, &base, encoder, construction_observation, options);
     defer if (cold) |prepared| prepared.destroy(.{ .boundary = if (cleanup) |*owner| owner.boundary() else null });
     // Source authority precedes BOTH the destination lane and its older
     // compute/provider acquisition path. Raw sessions with no published lane

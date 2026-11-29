@@ -944,7 +944,7 @@ pub const CacheGeometry = struct {
     }
 
     pub fn cacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
-        return self.cacheAmountsWithCrossPair(cb, null);
+        return self.cacheAmountsWithCrossPair(cb, if (self.layers == 0) null else try CachePair.reservation(cb, self.cross_tensor_bytes));
     }
 
     pub fn eagerCacheAmounts(self: CacheGeometry, cb: *const ComputeBackend) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
@@ -967,7 +967,7 @@ pub const CacheGeometry = struct {
     fn cacheAmountsWithCrossPair(self: CacheGeometry, cb: *const ComputeBackend, prepared_pair: ?usize) !@import("../runtime/tier/memory.zig").AdmissionAmounts {
         if (self.layers == 0) return .{ .host_scratch_bytes = self.known_metadata_bytes };
         const cross_pair = prepared_pair orelse try cacheMul(usize, 2, try cacheReservationBytes(cb, self.cross_tensor_bytes));
-        const self_pair = try cacheMul(usize, 2, try cacheReservationBytes(cb, self.self_tensor_bytes));
+        const self_pair = try CachePair.reservation(cb, self.self_tensor_bytes);
         const bytes = try cacheMul(usize, self.layers, try cacheAdd(usize, cross_pair, self_pair));
         var result = @import("../runtime/tier/memory.zig").AdmissionAmounts{ .host_scratch_bytes = self.known_metadata_bytes };
         switch (cb.kind()) {
@@ -996,6 +996,33 @@ pub const CacheGeometry = struct {
         const prefill_attention = try mul(usize, try mul(usize, try mul(usize, initial_rows, prefill_keys), config.decoder_attention_heads), 3);
         const prefill_activations = try mul(usize, initial_rows, activations);
         return mul(usize, @max(decode_peak, prefill_attention, prefill_activations), @sizeOf(f32));
+    }
+};
+
+/// K and V have identical lifetimes. Their shaped handles each retain the
+/// bank, including when a row view survives the handle that produced it.
+const CachePair = struct {
+    fn request(cb: *const ComputeBackend, plane_bytes: usize) ?ops.physical_storage.Request {
+        if (cb.kind() != .metal and cb.kind() != .cuda) return null;
+        const kernels = cb.vtable.kernels orelse return null;
+        if (!kernels.accepts(cb.vtable) or kernels.physical_storage_policy == null or kernels.physicalTensorView == null) return null;
+        return ops.physical_storage.KvPair.request(plane_bytes);
+    }
+
+    fn reservation(cb: *const ComputeBackend, plane_bytes: usize) !usize {
+        if (request(cb, plane_bytes)) |pair| return ops.physical_storage.reservationBytes(cb.*, pair);
+        return cacheMul(usize, 2, try CacheGeometry.cacheReservationBytes(cb, plane_bytes));
+    }
+
+    fn allocate(cb: *const ComputeBackend, allocator: std.mem.Allocator, shape: [2]i32, plane_bytes: usize) !?ops.physical_storage.KvPair {
+        if (request(cb, plane_bytes)) |pair| return ops.physical_storage.KvPair.allocate(allocator, cb.*, &shape, .f32, pair);
+        const k = (try cb.allocUninitF32Shape(&shape)) orelse return null;
+        errdefer cb.free(k);
+        const v = (try cb.allocUninitF32Shape(&shape)) orelse {
+            cb.free(k);
+            return null;
+        };
+        return .{ .k = k, .v = v };
     }
 };
 
@@ -1429,15 +1456,12 @@ pub const PreparedSingleToken = struct {
         }
         const shape = [_]i32{ @intCast(geometry.capacity), @intCast(config.d_model) };
         for (slabs) |*slab| {
-            const k = (try cb.allocUninitF32Shape(&shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(k);
-            const v = (try cb.allocUninitF32Shape(&shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(v);
+            const pair = (try CachePair.allocate(cb, a, shape, geometry.self_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
+            errdefer cb.free(pair.k);
+            errdefer cb.free(pair.v);
             const cross_shape = [_]i32{ @intCast(rows), @intCast(config.d_model) };
-            const cross_k = (try cb.allocUninitF32Shape(&cross_shape)) orelse return error.UnsupportedDenseSchedule;
-            errdefer cb.free(cross_k);
-            const cross_v = (try cb.allocUninitF32Shape(&cross_shape)) orelse return error.UnsupportedDenseSchedule;
-            slab.* = .{ .k = k, .v = v, .cross_k = cross_k, .cross_v = cross_v };
+            const cross = (try CachePair.allocate(cb, a, cross_shape, geometry.cross_tensor_bytes)) orelse return error.UnsupportedDenseSchedule;
+            slab.* = .{ .k = pair.k, .v = pair.v, .cross_k = cross.k, .cross_v = cross.v };
             built += 1;
         }
         try validateCrossDestinations(cb, source_data, config, encoder, rows, weights, slabs);
@@ -1697,16 +1721,12 @@ pub const DecodeCache = struct {
             var all_allocated = true;
             for (layers) |*layer| {
                 try cb.checkExecutionControl();
-                const k_slab = (try cb.allocUninitF32Shape(&shape)) orelse {
+                const pair = (try CachePair.allocate(cb, allocator, shape, geometry.self_tensor_bytes)) orelse {
                     all_allocated = false;
                     break;
                 };
-                layer.k_self = k_slab;
-                const v_slab = (try cb.allocUninitF32Shape(&shape)) orelse {
-                    all_allocated = false;
-                    break;
-                };
-                layer.v_self = v_slab;
+                layer.k_self = pair.k;
+                layer.v_self = pair.v;
             }
             if (all_allocated) {
                 capacity = slab_rows;
@@ -2430,7 +2450,7 @@ fn checkIncrementalResidentEncoder(cb: ComputeBackend, reference: ComputeBackend
         try std.testing.expectEqual(@as(usize, 0), amounts.host_kv_bytes);
         try std.testing.expect(amounts.backend_kv_bytes >= logical);
         if (cb.vtable.kernels) |table| if (table.physical_storage_policy) |_| {
-            const actual_bound = 2 * config.decoder_layers * (try ops.physical_storage.reservationBytes(cb, .{ .byte_size = geometry.cross_tensor_bytes }) + try ops.physical_storage.reservationBytes(cb, .{ .byte_size = geometry.self_tensor_bytes }));
+            const actual_bound = config.decoder_layers * (try ops.physical_storage.reservationBytes(cb, .{ .byte_size = 2 * geometry.cross_tensor_bytes, .usage = .kv_state }) + try ops.physical_storage.reservationBytes(cb, .{ .byte_size = 2 * geometry.self_tensor_bytes, .usage = .kv_state }));
             try std.testing.expectEqual(actual_bound, amounts.backend_kv_bytes);
         };
     }
