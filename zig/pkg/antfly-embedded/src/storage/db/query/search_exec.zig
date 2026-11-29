@@ -23597,6 +23597,7 @@ pub fn searchMatchAll(
                 &ordinal_to_text_doc_id,
             );
         }
+        if (builtin.is_test) std.debug.print("TMPDBG defer={} legacy={} map={d} nums={d} scope={} ids={d} pos={} pim={s} fin={d} bud={d}\n", .{ defer_projection, has_legacy, ordinal_to_text_doc_id.count(), native_constraints.filter_doc_nums.len, had_ordinal_scope, native_constraints.filter_doc_ids.len, native_constraints.positive_filter, @tagName(native_constraints.primary_include), finite_count, exact_sort_budget });
         var exceptional_sort_doc_nums: std.StringHashMapUnmanaged(u32) = .empty;
         defer exceptional_sort_doc_nums.deinit(alloc);
         var admitted: ?MatchAllCandidates = null;
@@ -32590,6 +32591,15 @@ fn buildTestSortedPriceSuffixSegmentAlloc(alloc: Allocator, docs: []const TestSo
     return try seg_writer.build();
 }
 
+/// Sorted numeric rows through the production builder, so the segment carries
+/// the exact-source witnesses a range seek requires. Rows must be in sort order.
+fn buildTestWitnessedSortSegmentAlloc(alloc: Allocator, ids: []const []const u8, bodies: []const []const u8, schema: runtime_schema_mod.TableSchema) ![]u8 {
+    const docs = try alloc.alloc(mapper_mod.MapperDoc, ids.len);
+    defer alloc.free(docs);
+    for (docs, ids, bodies, 0..) |*doc, id, body, i| doc.* = .{ .key = id, .value = body, .doc_ordinal = @intCast(i + 1) };
+    return (try mapper_mod.buildTextSegmentFromDocuments(alloc, docs, .{}, schema)) orelse error.TestUnexpectedResult;
+}
+
 fn testSortedPriceSchema() runtime_schema_mod.TableSchema {
     return .{
         .dynamic_templates = &struct {
@@ -41436,14 +41446,23 @@ test "native public ordering seeks complete ties with required predicate ranges"
     const docs = try ca.alloc(TestSortedPriceDoc, 4096);
     for ([_]bool{ true, false }) |constant_prefix| {
         for (docs, 0..) |*doc, i| doc.* = .{ .id = try std.fmt.allocPrint(ca, "row-{d:0>4}", .{i}), .price = if (constant_prefix) 0 else @floatFromInt(i / 2048), .ordinal = @intCast(i) };
-        const bytes = try buildTestSortedPriceSuffixSegmentAlloc(a, docs, true);
+        const mapping = testSortedPriceSchema().dynamic_templates[0].mapping;
+        const schema: runtime_schema_mod.TableSchema = .{
+            .exact_fields = &.{ .{ .field = "price", .source_field = "price", .mapping = mapping }, .{ .field = "revision", .source_field = "revision", .mapping = mapping } },
+            .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+            .index_sort = &.{ .{ .field = "price" }, .{ .field = "revision" }, .{ .field = "_id" } },
+        };
+        const ids = try ca.alloc([]const u8, docs.len);
+        const bodies = try ca.alloc([]const u8, docs.len);
+        for (docs, ids, bodies) |doc, *id, *body| {
+            id.* = doc.id;
+            body.* = try std.fmt.allocPrint(ca, "{{\"price\":{d},\"revision\":{d}}}", .{ doc.price, doc.ordinal });
+        }
+        const bytes = try buildTestWitnessedSortSegmentAlloc(a, ids, bodies, schema);
         defer a.free(bytes);
         var writer = try index_mod.IndexWriter.init(a);
         defer writer.deinit();
         try writer.addSegment(bytes);
-        var schema = testSortedPriceSchema();
-        schema.index_sort = &.{ .{ .field = "price" }, .{ .field = "revision" }, .{ .field = "_id" } };
-        schema.dynamic_templates = &.{ schema.dynamic_templates[0], .{ .name = "revision", .path_match = "revision", .mapping = schema.dynamic_templates[0].mapping } };
         for ([_]bool{ false, true }) |descending| {
             const prefix: f64 = if (constant_prefix) 0 else 1;
             var req: types.SearchRequest = .{ .include_stored = false, .limit = 2, .order_by = &.{ .{ .field = "price", .desc = descending }, .{ .field = "revision", .desc = descending }, .{ .field = "_id" } }, .filter_query_json = if (constant_prefix)
@@ -41533,9 +41552,42 @@ test "native public ordering seeks complete ties with exact signed and nullable 
             const req: types.SearchRequest = .{ .order_by = &.{ .{ .field = "price", .desc = reverse }, .{ .field = "_id" } }, .filter_query_json = json };
             const stream = (try SortedPrimaryCandidates.open(a, req, writer.snapshot(), try planTextNativeSortFields(req, writer.snapshot(), schema))).?;
             defer stream.close(stream.ptr);
-            for (0..3) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) 6 - i else 4 + i)), try stream.next(stream.ptr, 32));
+            // A nullable numeric column has no exact-source witness: its range
+            // declines the seek and leaves every row to the authoritative filter.
+            const rows: usize = if (datetime) 3 else 9;
+            const first_row: usize = if (datetime) 4 else 0;
+            for (0..rows) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) first_row + rows - 1 - i else first_row + i)), try stream.next(stream.ptr, 32));
             try std.testing.expect(try stream.next(stream.ptr, 32) == null);
         }
+    }
+    // Complete signed integers beyond f64 precision seek their exact interval.
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const ca = arena.allocator();
+    const schema: runtime_schema_mod.TableSchema = .{
+        .exact_fields = &.{.{ .field = "price", .source_field = "price", .mapping = testSortedPriceSchema().dynamic_templates[0].mapping }},
+        .full_text_documents = &.{.{ .name = "doc", .fields = &.{.{ .path = "body", .emitted_name = "body", .analyzer = "standard" }} }},
+        .index_sort = &.{ .{ .field = "price" }, .{ .field = "_id" } },
+    };
+    var ids: [8][]const u8 = undefined;
+    var bodies: [8][]const u8 = undefined;
+    for (&ids, &bodies, 1..) |*id, *body, i| {
+        id.* = try std.fmt.allocPrint(ca, "row-{d}", .{i});
+        body.* = try std.fmt.allocPrint(ca, "{{\"price\":{d}}}", .{-9007199254741000 + @as(i64, @intCast(i))});
+    }
+    const bytes = try buildTestWitnessedSortSegmentAlloc(a, &ids, &bodies, schema);
+    defer a.free(bytes);
+    var writer = try index_mod.IndexWriter.init(a);
+    defer writer.deinit();
+    try writer.addSegment(bytes);
+    for ([_]bool{ false, true }) |reverse| {
+        const req: types.SearchRequest = .{ .order_by = &.{ .{ .field = "price", .desc = reverse }, .{ .field = "_id" } }, .filter_query_json =
+            \\{"range":{"price":{"gt":-9007199254740997,"lte":-9007199254740994}}}
+        };
+        const stream = (try SortedPrimaryCandidates.open(a, req, writer.snapshot(), try planTextNativeSortFields(req, writer.snapshot(), schema))).?;
+        defer stream.close(stream.ptr);
+        for (0..3) |i| try std.testing.expectEqual(@as(?u32, @intCast(if (reverse) 5 - i else 3 + i)), try stream.next(stream.ptr, 32));
+        try std.testing.expect(try stream.next(stream.ptr, 32) == null);
     }
 }
 

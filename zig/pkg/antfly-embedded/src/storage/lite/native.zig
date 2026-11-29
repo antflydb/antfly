@@ -8474,11 +8474,31 @@ pub const NativeFile = struct {
     fn recoverRedoLog(self: *NativeFile, allocator: Allocator, io: std.Io, disk_fenced: bool, recovery_base: ?RedoRecoveryCursor, test_hook: if (builtin.is_test) ?*const fn (?*anyopaque) void else void, test_ctx: if (builtin.is_test) ?*anyopaque else void) !void {
         // Also participate in inode fencing so a writer that cannot
         // map the region can exclude raw reads of a retired extent.
-        const extent_fence = if (self.header.segmented_redo and self.read_only)
-            try self.acquireInodeLock(.shared, false, true, "coldRedoExtent")
-        else
-            null;
-        defer if (extent_fence) |fence| fence.release(io);
+        if (!self.header.segmented_redo or !self.read_only)
+            return self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, false);
+        const extent_fence = self.acquireInodeLock(.shared, false, true, "coldRedoExtent") catch |err| {
+            if (err != error.WouldBlock) return err;
+            // An idle writer keeps its exclusive grant parked and cedes it
+            // only on its own next release, which may never come. One that
+            // publishes through the region retires extents by reader pin
+            // instead, and the scan below takes a pin before it reads. The
+            // same claim must still own the region afterwards: its successor
+            // could be a writer without one.
+            const region = (self.regionForInode() catch null) orelse return err;
+            const holder = region.writerAdmissionState().holder;
+            if (!region.hasReadyLogWriter()) return err;
+            self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, false) catch |scan_err| {
+                if (region.writerAdmissionState().holder != holder) return error.FileBusy;
+                return scan_err;
+            };
+            if (region.writerAdmissionState().holder != holder) return error.FileBusy;
+            return;
+        };
+        defer extent_fence.release(io);
+        return self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, true);
+    }
+
+    fn recoverRedoLogFenced(self: *NativeFile, allocator: Allocator, io: std.Io, disk_fenced: bool, recovery_base: ?RedoRecoveryCursor, test_hook: if (builtin.is_test) ?*const fn (?*anyopaque) void else void, test_ctx: if (builtin.is_test) ?*anyopaque else void, extent_fenced: bool) !void {
         var checkpoint = self.activeCheckpoint();
         // perf/lwa-fold-boundary: the real, durable fold boundary this
         // on-disk slot's own roots reflect -- NOT `checkpoint.commit_sequence`,
@@ -8782,7 +8802,7 @@ pub const NativeFile = struct {
                         use_persisted_frontier = true;
                     },
                     .absent => use_persisted_frontier = true,
-                    .own, .busy => if (extent_fence != null) {
+                    .own, .busy => if (extent_fenced) {
                         const synced = try self.readRegionlessRedoVisibility(io);
                         if (synced) |cut| if (cut.sequence > (replay_ceiling orelse 0)) {
                             synced_without_region = cut;
@@ -10527,6 +10547,7 @@ pub const NativeFile = struct {
 
         var extent_fence: ?inode_lock.Handle = null;
         defer if (extent_fence) |fence| fence.release(io);
+        var pinned_by_region = false;
 
         const slot = if (self.cross_process_redo_reader_slot) |pin| pin.index else blk: {
             const pid: u32 = @bitCast(std.c.getpid());
@@ -10596,8 +10617,14 @@ pub const NativeFile = struct {
                 redo.tail_fold_boundary = null;
                 redo.tail_reset_generation = null;
             } else if (published.durable_sequence > @min(redo.durable_sequence, redo.shared.appliedThrough())) {
-                if (self.header.segmented_redo and self.read_only and extent_fence == null) {
-                    extent_fence = try self.acquireInodeLock(.shared, false, true, "refreshRedoExtent");
+                if (self.header.segmented_redo and self.read_only and extent_fence == null and !pinned_by_region) {
+                    extent_fence = self.acquireInodeLock(.shared, false, true, "refreshRedoExtent") catch |err| fence: {
+                        // See `recoverRedoLog`: a live mapped writer honors the
+                        // pin this reader already holds.
+                        if (err != error.WouldBlock or !mapped.hasReadyLogWriter()) return err;
+                        pinned_by_region = true;
+                        break :fence null;
+                    };
                     published = mapped.readLogStateChecked() orelse return;
                     continue :catch_up;
                 }

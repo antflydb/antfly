@@ -14256,7 +14256,7 @@ test "SQL transaction options update only the untouched owner session" {
     var durable = DurableSessionStore.initRuntime(alloc, &store);
     var registry = SessionRegistry.init(&durable);
     defer registry.deinit(alloc);
-    const connection: [32]u8 = @splat(4);
+    const connection: [32]u8 = @splat('4');
     const session = try registry.beginForPrincipalWithSettings(alloc, .{ .sql = .{
         .database = "app",
         .namespace = "public",

@@ -23487,7 +23487,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -23702,7 +23702,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -29069,7 +29069,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var cursor = try self.alloc.dupe(u8, lower);
@@ -29172,7 +29172,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var writes = std.ArrayListUnmanaged(sparse_mod.SparseWrite).empty;

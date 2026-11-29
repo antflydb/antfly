@@ -271,8 +271,7 @@ pub fn copyContextMergeState(alloc: Allocator, donor: *docstore_mod.DocStore, re
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     {
         const lower = try internal_keys.documentRangeLowerAlloc(a, byte_range.start);
-        // `end` is exclusive; `documentRangeUpperAlloc` bounds its whole prefix.
-        const upper = if (byte_range.end.len > 0) try internal_keys.documentRangeLowerAlloc(a, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(a, byte_range.end);
         var txn = try donor.beginReadTxn();
         defer txn.abort();
         var cursor = try txn.openCursor();
@@ -18796,6 +18795,7 @@ pub const DB = struct {
         previous_active_relative_path: ?[]const u8 = null,
         replace_previous_active_path: bool = false,
         candidate_applied_sequence: ?u64 = null,
+        build_floor_sequence: ?u64 = null,
         build_resume_key: ?[]const u8 = null,
         replace_build_resume_key: bool = false,
         build_reprocessed: ?u64 = null,
@@ -19057,6 +19057,12 @@ pub const DB = struct {
             replacement_previous_active_path_owned = false;
         }
         if (update.candidate_applied_sequence) |value| entry.intent.candidate_applied_sequence = value;
+        // A resumed build only moves its cut forward. The replay pin keeps the
+        // original one, so every record after either cut is still retained.
+        if (update.build_floor_sequence) |value| {
+            if (value < entry.intent.build_floor_sequence) return error.InvalidIndexRepairState;
+            entry.intent.build_floor_sequence = value;
+        }
         if (update.replace_build_resume_key) {
             if (entry.intent.build_resume_key) |value| alloc.free(value);
             entry.intent.build_resume_key = replacement_build_resume_key;
@@ -23189,6 +23195,7 @@ pub const DB = struct {
         var resume_building = false;
         var resume_requires_ready_manifest = false;
         var persisted_build_floor_sequence: u64 = 0;
+        var persisted_build_cut_moved = false;
         var build_source_guard: ?@import("artifact_source_gap.zig").Guard = null;
         var persisted_build_reprocessed: u64 = 0;
         var build_resume_key: ?[]u8 = null;
@@ -23227,6 +23234,7 @@ pub const DB = struct {
                 resume_building = entry.intent.phase == .building;
                 resume_requires_ready_manifest = entry.intent.phase == .ready or entry.intent.phase == .waiting_for_convergence;
                 persisted_build_floor_sequence = entry.intent.build_floor_sequence;
+                persisted_build_cut_moved = if (entry.pin) |pin| pin.retain_after_sequence != entry.intent.build_floor_sequence else true;
                 persisted_build_reprocessed = entry.intent.build_reprocessed;
                 build_resume_key = if (entry.intent.build_resume_key) |key| try alloc.dupe(u8, key) else null;
             } else {
@@ -23400,6 +23408,8 @@ pub const DB = struct {
         else
             0;
         var expected_snapshot_coverage: ?u64 = null;
+        // Scanned rows equal live rows only when every slice read one cut.
+        var build_cut_moved = persisted_build_cut_moved;
         const completed_snapshot_build = !resume_candidate or resume_building;
         const rebuilt: u64 = if (resume_candidate and !resume_building) 0 else switch (cfg.kind) {
             .dense_vector, .sparse_vector, .graph, .full_text, .algebraic => rebuilt_blk: {
@@ -23425,6 +23435,30 @@ pub const DB = struct {
                     pinned.build_floor_sequence
                 else
                     try self.core.store.lastReplaySequenceFromTxn(snapshot_txn, 0);
+                if (resume_building and cfg.kind == .dense_vector) {
+                    // Writes since the last slice moved the source. Replay the
+                    // partial candidate to the cut this slice will read, so it
+                    // is exact there for every key behind the cursor; keys past
+                    // it are scanned at that same cut.
+                    const cut = try self.core.store.lastReplaySequenceFromTxn(snapshot_txn, 0);
+                    if (cut < build_floor_sequence) return error.RepairSourceChanged;
+                    if (cut > build_floor_sequence) {
+                        const index_ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = cfg.kind };
+                        try self.saveShadowReplacementAppliedSequence(alloc, &shadow_manager, index_ref, build_floor_sequence);
+                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, cut, effective_options, null, 0, .partial_build);
+                        build_floor_sequence = advanced.applied_sequence;
+                        build_cut_moved = true;
+                        if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
+                            .phase = .building,
+                            .build_floor_sequence = build_floor_sequence,
+                            .failure_streak = 0,
+                            .next_retry_at_ms = 0,
+                            .replace_last_error = true,
+                        });
+                        candidate_reopenable = durable_repair_id != null;
+                        if (build_floor_sequence < cut) return .{ .reprocessed = 0, .yielded = true };
+                    }
+                }
                 shadow_ctx.repair_sequence = build_floor_sequence;
                 shadow_ctx.snapshot_read_txn = snapshot_txn;
                 defer shadow_ctx.snapshot_read_txn = null;
@@ -23461,8 +23495,11 @@ pub const DB = struct {
                             // The complete pinned primary scan counts raw and
                             // stripped/artifact-backed values exactly once.
                             // Verify before catch-up, which can change count.
-                            expected_snapshot_coverage = count;
-                            if (!denseCoverageMatchesTarget(completed_dense.index.stats().active_count, count)) return error.RepairSourceCoverageIncomplete;
+                            expected_snapshot_coverage = if (build_cut_moved)
+                                try countDirectFieldVectorsAtCut(&shadow_ctx, completed_dense)
+                            else
+                                count;
+                            if (!denseCoverageMatchesTarget(completed_dense.index.stats().active_count, expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
                         } else if (cooperative_snapshot_build) {
                             // A count observed between slices is not a stable
                             // coverage assertion. Require the durable,
@@ -24121,6 +24158,24 @@ pub const DB = struct {
         deadline_ns: ?u64,
         observed_ns_per_sequence: u64,
     ) !ShadowCatchUpResult {
+        return self.catchUpShadowReplacement(alloc, shadow_manager, index_ref, target_sequence, options, deadline_ns, observed_ns_per_sequence, .complete);
+    }
+
+    /// `.partial_build` replays a candidate whose snapshot scan has not
+    /// finished. Its cardinality proves nothing yet, so a visited tail with no
+    /// work for this index advances by itself; the completed candidate's
+    /// coverage is still validated before activation.
+    fn catchUpShadowReplacement(
+        self: *DB,
+        alloc: Allocator,
+        shadow_manager: *index_manager_mod.IndexManager,
+        index_ref: index_manager_mod.ManagedIndexRef,
+        target_sequence: u64,
+        options: types.ArtifactRepairRunOptions,
+        deadline_ns: ?u64,
+        observed_ns_per_sequence: u64,
+        candidate: enum { complete, partial_build },
+    ) !ShadowCatchUpResult {
         if (target_sequence == 0) return .{ .applied_sequence = 0 };
         // Cooperative yielding is only valid before activation fencing. Final
         // replay has its own hard deadline and must either reach that target or
@@ -24196,6 +24251,12 @@ pub const DB = struct {
                 }
             }
             const advanced = catch_up_stats.appliedSequenceAdvance(applied) orelse blk: {
+                if (candidate == .partial_build) {
+                    if (!catch_up_stats.shouldTryTargetAdvance(applied, target_sequence)) break :blk applied;
+                    // No matching record left means the tail was all visited.
+                    if (catch_up_stats.last_sequence <= applied) break :blk target_sequence;
+                    break :blk catch_up_stats.targetAdvanceFromSequence(applied, target_sequence);
+                }
                 if (catch_up_stats.shouldTryTargetAdvance(applied, target_sequence) and
                     try canAdvanceDerivedReplayTargetContext(&batch_ctx, index_ref, applied, target_sequence, catch_up_stats.targetAdvanceFromSequence(applied, target_sequence)))
                 {
@@ -25991,7 +26052,7 @@ pub const DB = struct {
         const byte_range = self.getRange();
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         const internal_key = self.core.findMedianStoreKey(alloc, lower, if (upper) |buf| buf else "", .{
@@ -28126,7 +28187,7 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         const lower = if (after_key) |key| try internal_keys.documentKeyAlloc(alloc, key) else try documentRangeLowerAlloc(alloc, byte_range.start);
         defer alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
         defer if (upper) |key| alloc.free(key);
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
@@ -28230,7 +28291,7 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         const lower = try documentRangeLowerAlloc(alloc, byte_range.start);
         defer alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
         defer if (upper) |key| alloc.free(key);
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
@@ -28425,10 +28486,7 @@ pub const DB = struct {
 
         const store_lower = try documentRangeLowerAlloc(self.alloc, byte_range.start);
         defer self.alloc.free(store_lower);
-        const store_upper = if (byte_range.end.len > 0)
-            try documentRangeUpperAlloc(self.alloc, byte_range.end)
-        else
-            null;
+        const store_upper = try internal_keys.documentRangeEndAlloc(self.alloc, byte_range.end);
         defer if (store_upper) |key| self.alloc.free(key);
         const donor_rows = try donor.core.scanStoreRange(
             self.alloc,
@@ -51466,7 +51524,7 @@ pub const DB = struct {
     fn scanPrimaryDocCount(self: *DB, byte_range: types.ByteRange) !u64 {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         var doc_count: u64 = 0;
@@ -51614,7 +51672,7 @@ pub const DB = struct {
     fn scanPrimaryDocIdentityCoverage(self: *DB, byte_range: types.ByteRange) !DocIdentityCoverage {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         var doc_ids = std.ArrayListUnmanaged([]u8).empty;
@@ -71808,7 +71866,7 @@ fn rebuildGraphTtlDueIndexInRange(
 
     const lower = try documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(lower);
-    const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
     defer if (upper) |key| alloc.free(key);
     const Build = struct {
         alloc: Allocator,
@@ -72088,7 +72146,7 @@ fn reconcileRelationalIndexRange(self: *DB, store: *docstore_mod.DocStore, byte_
 fn collectSplitFrontierDocKeys(alloc: Allocator, store: *docstore_mod.DocStore, lower: []const u8, upper: []const u8) ![][]u8 {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72147,7 +72205,7 @@ fn streamRangeIntoSplitDestinationDirect(
 
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try src.core.scanStoreRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72284,7 +72342,7 @@ fn collectEmbeddingArtifactKeysInRangeAlloc(
 ) ![][]const u8 {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72475,7 +72533,7 @@ fn applySplitGraphArtifactsStreaming(
 ) !void {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
     const effective_batch_size = @max(batch_size, 1);
 
@@ -72927,7 +72985,7 @@ fn indexExistingSplitDestinationDirect(
 
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try dest_store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -73023,10 +73081,7 @@ fn retireSplitEntitySourcedEdgesLocked(self: *DB, split_state: shard_mod.SplitSt
     const alloc = self.alloc;
     const lower = try documentRangeLowerAlloc(alloc, split_state.split_key);
     defer alloc.free(lower);
-    const upper = if (split_state.original_range_end.len > 0)
-        try documentRangeUpperAlloc(alloc, split_state.original_range_end)
-    else
-        null;
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, split_state.original_range_end);
     defer if (upper) |key| alloc.free(key);
 
     const State = struct {
@@ -73175,10 +73230,7 @@ fn markSplitOffDocumentArtifactChildRangesLocked(
     const parent_lower = try documentRangeLowerAlloc(self.alloc, self.core.byteRange().start);
     defer self.alloc.free(parent_lower);
     const parent_upper = split_lower;
-    const split_upper = if (split_state.original_range_end.len > 0)
-        try documentRangeUpperAlloc(self.alloc, split_state.original_range_end)
-    else
-        null;
+    const split_upper = try internal_keys.documentRangeEndAlloc(self.alloc, split_state.original_range_end);
     defer if (split_upper) |upper| self.alloc.free(upper);
 
     const scanned = try self.core.scanStoreRange(self.alloc, parent_lower, parent_upper);
@@ -74742,6 +74794,48 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     const owned_resume_key = state.resume_key;
     state.resume_key = null;
     return .{ .rebuilt = state.rebuilt, .resume_key = owned_resume_key };
+}
+
+/// Live rows of a direct-field index at the pinned cut, by the same rule the
+/// rebuild scan uses. A build whose slices read different cuts cannot use the
+/// number of rows it scanned.
+fn countDirectFieldVectorsAtCut(ctx: *AsyncContext, entry: *const index_manager_mod.IndexManager.DenseIndex) !u64 {
+    const source_read = ctx.snapshot_read_txn orelse return error.RepairSourceCoverageIncomplete;
+    const Count = struct {
+        ctx: *AsyncContext,
+        entry: *const index_manager_mod.IndexManager.DenseIndex,
+        source_read: *docstore_mod.DocStore.Txn,
+        rows: u64 = 0,
+
+        fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
+            if (!isPrimaryDocumentStoreKey(key)) return .@"continue";
+            try checkAsyncRepairCancelled(state.ctx);
+            const alloc = state.ctx.alloc;
+            const logical = try state.ctx.index_manager.materializeStoredValueAlloc(alloc, key, value);
+            defer alloc.free(logical);
+            if (try mapper.extractDenseVectorField(alloc, logical, state.entry.field_name, state.entry.dims)) |vector| {
+                alloc.free(vector);
+                state.rows += 1;
+                return .@"continue";
+            }
+            const doc_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, key)) orelse return error.InvalidBatchRequest;
+            defer alloc.free(doc_key);
+            const artifact_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, state.entry.config.name);
+            defer alloc.free(artifact_key);
+            _ = state.source_read.get(artifact_key) catch |err| switch (err) {
+                error.NotFound => return .@"continue",
+                else => return err,
+            };
+            state.rows += 1;
+            return .@"continue";
+        }
+    };
+    const lower = try documentRangeLowerAlloc(ctx.alloc, "");
+    defer ctx.alloc.free(lower);
+    var count = Count{ .ctx = ctx, .entry = entry, .source_read = source_read };
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{}, &count, Count.scanEntry);
+    return count.rows;
 }
 
 fn finishDenseRepairSessionContext(ctx: *AsyncContext, index_name: []const u8, resumable: bool, source_read: *docstore_mod.DocStore.Txn) !void {
@@ -127143,8 +127237,10 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
         }
 
-        // A slice claims the cut it reads, so writes on either side of the
-        // cursor retire the partial candidate for one from a fresh snapshot.
+        // Mutate both sides of the saved source cursor. The new key sorts before
+        // the scanned slices and must arrive through replay; the deleted key
+        // sorts after them. The candidate replays to the new cut and resumes
+        // there instead of restarting.
         try reopened.batch(.{
             .writes = &.{.{ .key = "doc:0", .value = "{\"title\":\"zero\",\"_embeddings\":{\"dense_idx\":[1,0,1]}}" }},
             .sync_level = .write,
@@ -127154,15 +127250,23 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             .sync_level = .write,
         });
         try reopened.batch(.{ .deletes = &.{"doc:d"}, .sync_level = .write });
-        const restarted = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
-        try std.testing.expect(restarted.busy and !restarted.repaired and !restarted.terminal);
-        try std.testing.expectEqual(@as(u64, 0), restarted.documents_reprocessed);
+        var floor: u64 = 0;
         {
             var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
             defer state.deinit(alloc);
-            try std.testing.expect(state.intent.candidate_relative_path == null);
-            try std.testing.expectEqual(@as(u32, 0), state.intent.failure_streak);
+            floor = state.intent.build_floor_sequence;
         }
+        for (0..8) |_| {
+            const replayed = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
+            documents_reprocessed += replayed.documents_reprocessed;
+            try std.testing.expect(replayed.busy and !replayed.repaired and !replayed.terminal);
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
+            try std.testing.expect(state.intent.build_floor_sequence >= floor);
+            floor = state.intent.build_floor_sequence;
+            if (floor == reopened.core.nextDerivedSequence()) break;
+        } else return error.TestUnexpectedResult;
 
         // Writes after the completed snapshot arrive through replay instead,
         // one independently durable record per cooperative turn.
@@ -127218,9 +127322,9 @@ test "db dense repair durably yields and resumes a reopenable building candidate
         try std.testing.expect(!step.terminal);
     }
     try std.testing.expect(repaired);
-    // Two from the retired candidate, then the four live at the new cut.
-    // Replayed documents are not counted as snapshot work.
-    try std.testing.expectEqual(@as(u64, 6), documents_reprocessed);
+    // Only live source rows were scanned: doc:a, doc:b and doc:c. doc:0, doc:e
+    // and doc:f arrived through replay, which is not snapshot work.
+    try std.testing.expectEqual(@as(u64, 3), documents_reprocessed);
     try std.testing.expect(!try final_reopened.hasPendingIndexRepairIntents(alloc));
 
     var result = try final_reopened.search(alloc, .{
