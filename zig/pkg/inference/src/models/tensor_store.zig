@@ -243,6 +243,19 @@ pub const TensorStore = struct {
         payload: []const u8,
         dimensions: []const u64,
         dtype: DType,
+        name: []const u8,
+
+        pub fn matches(self: MappedGgufDense, actual: *const @import("../backends/tensor.zig").Tensor) bool {
+            const mapping = actual.mmap_source_bytes orelse return false;
+            if (actual.owns_data or actual.dtype != self.dtype or !std.mem.eql(u8, actual.name, self.name) or
+                mapping.ptr != self.mapping.ptr or mapping.len != self.mapping.len or
+                actual.data.ptr != self.payload.ptr or actual.data.len != self.payload.len or
+                actual.shape.len != self.dimensions.len) return false;
+            for (actual.shape, 0..) |axis, i| {
+                if ((std.math.cast(u64, axis) orelse return false) != self.dimensions[actual.shape.len - 1 - i]) return false;
+            }
+            return true;
+        }
     };
 
     /// Resolve one exact immutable GGUF extent without a catalog scan or
@@ -271,20 +284,13 @@ pub const TensorStore = struct {
         if (offset > raw.len or ref.byte_len > raw.len - offset) return null;
         const payload = raw[offset..][0..ref.byte_len];
         if (@intFromPtr(payload.ptr) % dtype.byteSize() != 0) return null;
-        return .{ .mapping = raw, .payload = payload, .dimensions = tensor.dimensions, .dtype = dtype };
+        return .{ .mapping = raw, .payload = payload, .dimensions = tensor.dimensions, .dtype = dtype, .name = tensor.name };
     }
 
     pub fn matchesMappedGgufF32(self: TensorStore, ref: *const LazyTensorRef, actual: *const @import("../backends/tensor.zig").Tensor) bool {
-        if (actual.dtype != .f32 or actual.owns_data or !std.mem.eql(u8, ref.name, actual.name)) return false;
+        if (actual.dtype != .f32) return false;
         const expected = self.mappedGgufDense(ref) orelse return false;
-        const mapped = actual.mmap_source_bytes orelse return false;
-        if (expected.dtype != .f32 or mapped.ptr != expected.mapping.ptr or mapped.len != expected.mapping.len or
-            actual.data.ptr != expected.payload.ptr or actual.data.len != expected.payload.len or
-            actual.shape.len != expected.dimensions.len) return false;
-        for (actual.shape, 0..) |axis, i| {
-            if ((std.math.cast(u64, axis) orelse return false) != expected.dimensions[expected.dimensions.len - 1 - i]) return false;
-        }
-        return true;
+        return expected.matches(actual);
     }
 
     pub fn kind(self: TensorStore) StoreKind {
@@ -1927,6 +1933,9 @@ test "open gguf checkpoint with its gemma4 audio projector from manifest" {
     var foreign_payload = audio.tensor;
     foreign_payload.data = primary_loaded.tensor.data;
     try std.testing.expect(!store.matchesMappedGgufF32(&audio_ref, &foreign_payload));
+    var foreign_mapping = audio.tensor;
+    foreign_mapping.mmap_source_bytes = primary_loaded.tensor.mmap_source_bytes;
+    try std.testing.expect(!store.matchesMappedGgufF32(&audio_ref, &foreign_mapping));
     var wrong_index = audio_ref;
     wrong_index.gguf_dense.?.index += 1;
     try std.testing.expect(!store.matchesMappedGgufF32(&wrong_index, &audio.tensor));

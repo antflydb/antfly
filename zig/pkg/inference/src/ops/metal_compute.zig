@@ -1552,15 +1552,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const mapped = store.mappedGgufDense(&entry.tensor_ref) orelse return null;
         // A resident materialization may have been converted or replaced.
         // Only borrow the artifact if the current value is still that extent.
-        if (entry.host_loaded) |loaded| {
-            const tensor = loaded.tensor;
-            if (tensor.dtype != mapped.dtype or tensor.owns_data or tensor.data.ptr != mapped.payload.ptr or
-                tensor.data.len != mapped.payload.len or tensor.shape.len != mapped.dimensions.len or
-                loaded.quantized or loaded.quantized_storage != null) return null;
-            for (tensor.shape, 0..) |axis, i| {
-                if ((std.math.cast(u64, axis) orelse return null) != mapped.dimensions[tensor.shape.len - 1 - i]) return null;
-            }
-        }
+        if (entry.host_loaded) |*loaded| if (loaded.quantized or loaded.quantized_storage != null or !mapped.matches(&loaded.tensor)) return null;
         if (mapped.dtype == .f32) {
             if (self.data.f32_weight_borrow == .copy_only) return null;
         } else if (!nativeDenseLinearEligible(name, mapped.dtype, mapped.dimensions.len, if (mapped.dimensions.len == 0) 0 else mapped.dimensions[mapped.dimensions.len - 1])) return null;
@@ -12074,9 +12066,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (count <= 0) return false;
             const bytes = std.math.mul(usize, @intCast(count), @sizeOf(f32)) catch return false;
             const desc = primary.descriptor;
+            if (primary.byte_offset != 0) {
+                const extent = primary.backing_requested_bytes orelse return false;
+                if (primary.byte_offset % @alignOf(f32) != 0 or primary.byte_offset > extent or bytes > extent - primary.byte_offset) return false;
+            }
             return primary.role == .primary and desc.shape.eq(logical) and desc.storage == .metal_buffer and
                 desc.current_backend == .metal and desc.resident_backend == .metal and desc.device_id == 0 and
-                desc.quant_format == null and desc.view_source == null and primary.byte_offset == 0 and
+                desc.quant_format == null and desc.view_source == null and
                 primary.logical_bytes == bytes and primary.readable_bytes == bytes and
                 backing.kind == .metal and backing.context == @as(*anyopaque, @ptrCast(runtime)) and backing.base != 0;
         }
@@ -60960,6 +60956,9 @@ test "Metal physical F32 writes respect the bounded destination view" {
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 5, 6, 7, 8 }, before);
     const prefix = (try functions.physicalTensorView.?(cb.ptr, .{ .storage = bank, .shape = &.{4} })) orelse return error.MissingPhysicalView;
     defer cb.free(prefix);
+    const retained = MetalCompute.toBuf(prefix).metal_tensor.?;
+    try std.testing.expectEqual(@as(usize, 16), retained.deviceByteLen());
+    try std.testing.expectEqual(bank.byte_size, retained.retainedAllocationBytes());
     try functions.writePhysicalFloat32.?(cb.ptr, prefix, &.{ 11, 12, 13, 14 });
     const observed = try cb.toFloat32(full, allocator);
     defer allocator.free(observed);

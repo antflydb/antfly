@@ -1348,7 +1348,7 @@ pub const MetalTensor = struct {
 
     /// Physical allocation retained by a view, for lifetime admission.
     pub fn retainedAllocationBytes(self: *const MetalTensor) usize {
-        if (self.device) |d| return d.ref.byte_len;
+        if (self.device) |d| return (d.ref.write_owner orelse d.ref).byte_len;
         return self.len * @sizeOf(f32);
     }
 
@@ -1415,6 +1415,7 @@ pub const MetalTensor = struct {
                 .role = .primary,
                 .backing = identity,
                 .byte_offset = dev.byte_offset,
+                .backing_requested_bytes = span.requested_bytes,
                 .logical_bytes = dev.byte_len,
                 .readable_bytes = dev.byte_len,
                 // No padded writable tail is inferred from MTLBuffer.allocatedSize.
