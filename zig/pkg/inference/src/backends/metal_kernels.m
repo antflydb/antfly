@@ -35082,12 +35082,12 @@ int termite_metal_decode_runtime_reserve_prefill_layer_scratch(
 
 int antfly_metal_reserve_decode_scratch(
     termite_metal_decode_runtime *runtime, size_t q_width, size_t kv_width,
-    size_t hidden_size, size_t intermediate_size
+    size_t hidden_size, size_t intermediate_size, size_t tail_vocab_size
 ) {
     if (runtime == NULL) return -1;
     antfly_metal_prefill_scratch_sizes sizes;
     if (antfly_workspace_geometry_prefill_scratch_widths(1, q_width, kv_width,
-        hidden_size, intermediate_size, 0, &sizes) != 0) return -2;
+        hidden_size, intermediate_size, tail_vocab_size, &sizes) != 0) return -2;
     return termite_metal_reserve_decoder_scratch(runtime, sizes);
 }
 

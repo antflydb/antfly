@@ -38322,25 +38322,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.timing_stats.active_decode_frame_disabled += 1;
             return false;
         }
-        if (!metal_runtime.decoderRuntimeReserveGreedyTailScratch(self.provider_impl, request.vocab_size)) {
-            self.timing_stats.active_decode_frame_scratch_failures += 1;
-            return false;
+        const active_decode_frame_enabled = active_decode_frame_requested;
+        if (active_decode_frame_enabled) {
+            const envelope = decodeScratchEnvelope(request.layers, request.num_attention_heads, request.ple_hidden_size) orelse return false;
+            // Reserve layer and output slots in one provider transaction. A
+            // failed layer allocation must not publish a separate logits bank.
+            if (!metal_runtime.decoderRuntimeReserveDecodeScratch(self.provider_impl, envelope.q_width, envelope.kv_width, request.hidden_size, envelope.intermediate_size, request.vocab_size)) {
+                self.timing_stats.active_decode_frame_scratch_failures += 1;
+                return false;
+            }
+        } else {
+            if (!metal_runtime.decoderRuntimeReserveGreedyTailScratch(self.provider_impl, request.vocab_size)) {
+                self.timing_stats.active_decode_frame_scratch_failures += 1;
+                return false;
+            }
+            self.timing_stats.active_decode_frame_disabled += 1;
         }
         if (resident_sampling_request != null and
             !metal_runtime.decoderRuntimeReserveSampleTailScratch(self.provider_impl, request.vocab_size, 0))
         {
             self.timing_stats.active_decode_frame_scratch_failures += 1;
             return false;
-        }
-        const active_decode_frame_enabled = active_decode_frame_requested;
-        if (active_decode_frame_enabled) {
-            const envelope = decodeScratchEnvelope(request.layers, request.num_attention_heads, request.ple_hidden_size) orelse return false;
-            if (!metal_runtime.decoderRuntimeReserveDecodeScratch(self.provider_impl, envelope.q_width, envelope.kv_width, request.hidden_size, envelope.intermediate_size)) {
-                self.timing_stats.active_decode_frame_scratch_failures += 1;
-                return false;
-            }
-        } else {
-            self.timing_stats.active_decode_frame_disabled += 1;
         }
         if (request.items.len > 1) {
             if (!active_decode_frame_enabled) return false;

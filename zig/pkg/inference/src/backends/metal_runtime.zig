@@ -2180,12 +2180,12 @@ pub fn decoderRuntimePrepareGreedy(self: anytype, request: anytype, stats: anyty
     return rc == 0;
 }
 
-extern fn antfly_metal_reserve_decode_scratch(runtime: *RawMetalDecodeRuntime, q_width: usize, kv_width: usize, hidden_size: usize, intermediate_size: usize) c_int;
+extern fn antfly_metal_reserve_decode_scratch(runtime: *RawMetalDecodeRuntime, q_width: usize, kv_width: usize, hidden_size: usize, intermediate_size: usize, tail_vocab_size: usize) c_int;
 
-pub fn decoderRuntimeReserveDecodeScratch(self: anytype, q_width: usize, kv_width: usize, hidden_size: usize, intermediate_size: usize) bool {
+pub fn decoderRuntimeReserveDecodeScratch(self: anytype, q_width: usize, kv_width: usize, hidden_size: usize, intermediate_size: usize, tail_vocab_size: usize) bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    return antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden_size, intermediate_size) == 0;
+    return antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden_size, intermediate_size, tail_vocab_size) == 0;
 }
 
 pub fn decoderRuntimeReservePrefillLayerScratch(
@@ -50417,17 +50417,20 @@ test "metal native graph planner binds exact mixed decode widths into the reserv
     const kv_width = 1024;
     const hidden = 2304;
     const ffn = 8960;
+    const vocab = 262144;
     const q_bytes = q_width * @sizeOf(f32);
     const kv_bytes = kv_width * @sizeOf(f32);
-    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden, ffn));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden, ffn, vocab));
     const before = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(@as(u64, 20), before.graph_plan_allocations);
+    try std.testing.expectEqual(@as(u64, 21), before.graph_plan_allocations);
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_greedy_tail_scratch(runtime, vocab));
+    try std.testing.expectEqual(before.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
     const q = antfly_metal_dense_prefill_projection_output(runtime, 0, q_bytes) orelse return error.MissingProjectionScratch;
     const kv = antfly_metal_dense_prefill_projection_output(runtime, 1, kv_bytes) orelse return error.MissingProjectionScratch;
     try std.testing.expect(q != kv);
     try std.testing.expect(antfly_metal_dense_prefill_projection_output(runtime, 1, q_bytes) == null);
     try std.testing.expect(antfly_metal_dense_prefill_attention_output(runtime, q_bytes) != null);
-    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden, ffn));
+    try std.testing.expectEqual(@as(c_int, 0), antfly_metal_reserve_decode_scratch(runtime, q_width, kv_width, hidden, ffn, vocab));
     try std.testing.expectEqual(before.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
     try std.testing.expectEqual(@as(?*anyopaque, q), antfly_metal_dense_prefill_projection_output(runtime, 0, q_bytes));
     try std.testing.expectEqual(@as(?*anyopaque, kv), antfly_metal_dense_prefill_projection_output(runtime, 1, kv_bytes));
