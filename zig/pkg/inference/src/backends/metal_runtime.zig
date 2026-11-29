@@ -35022,6 +35022,28 @@ test "metal native host FFN i2_s slots ABI matches reference" {
             if (slot == 2) h else d,
         ));
     }
+    // The standalone quantized projection grows both graph workspace cells.
+    // Keep the initialized weights across trim and rerun on fresh backing.
+    for ([_]usize{ 1, 3, 1 }) |rows| {
+        var input: [3 * h]f32 = @splat(1.0 / 128.0);
+        var output: [3 * d]f32 = @splat(-12345.0);
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_i2_s_linear_slot(
+            runtime,
+            0,
+            &input,
+            rows,
+            h,
+            d,
+            &output,
+        ));
+        for (output[0 .. rows * d]) |value| try std.testing.expectApproxEqAbs(@as(f32, 1), value, 1e-4);
+        for (output[rows * d ..]) |value| try std.testing.expectEqual(@as(f32, -12345), value);
+        try std.testing.expect(termite_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
+        if (rows == 3) {
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_trim_embedding_workspace(runtime));
+            try std.testing.expectEqual(@as(usize, 0), termite_metal_decode_runtime_embedding_workspace_bytes(runtime));
+        }
+    }
     for ([_]usize{ 1, 3 }) |rows| {
         var input: [3 * h]f32 = @splat(1.0 / 128.0);
         var residual: [3 * h]f32 = @splat(0.25);
@@ -44043,17 +44065,28 @@ test "metal native decoder runtime bf16 embedding lookup stages mmap rows" {
     var output = try MetalTensor.deviceAllocate(runtime, 2 * 4 * @sizeOf(f32), .private, &shape);
     defer output.deinit();
 
-    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
-        runtime,
-        weight_bytes.ptr,
-        weight_bytes.len,
-        ids[0..].ptr,
-        2,
-        4,
-        3,
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    ));
+    // Consecutive frames use opposite staging banks. Both remain in the
+    // idle census and both must be reclaimed by trim.
+    for (0..2) |_| {
+        try beginFrame(runtime);
+        errdefer cancelFrame(runtime) catch {};
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_embedding_lookup_bf16_staged_rows_device(
+            runtime,
+            weight_bytes.ptr,
+            weight_bytes.len,
+            ids[0..].ptr,
+            2,
+            4,
+            3,
+            output.deviceHandle(),
+            output.deviceByteOffset(),
+        ));
+        try submitFrame(runtime);
+        try waitFrame(runtime);
+    }
+    try std.testing.expect(termite_metal_decode_runtime_embedding_workspace_bytes(runtime) >= 2 * 16384);
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_trim_embedding_workspace(runtime));
+    try std.testing.expectEqual(@as(usize, 0), termite_metal_decode_runtime_embedding_workspace_bytes(runtime));
 
     var output_mut = try output.readView();
     defer output_mut.deinit();
