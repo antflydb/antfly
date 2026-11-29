@@ -5330,6 +5330,21 @@ pub const WhisperNativeDecoder = struct {
     pending_observation: @import("pending_observation.zig").Span = .{},
     encoded_position_pending: bool = false,
     submitted_step: bool = false,
+
+    /// Decoder-private reservations. The caller's encoder lease and shared
+    /// model/program residency are reported by their respective owners.
+    pub fn admittedRunAmounts(self: *const WhisperNativeDecoder) !runtime.tier.memory.AdmissionAmounts {
+        const Permit = @import("../backends/session.zig").RunPermit;
+        const permits: [3]*const ?Permit = .{ &self.base_permit, &self.cache_permit, &self.program_permit };
+        var amounts: runtime.tier.memory.AdmissionAmounts = .{};
+        for (permits) |owner| {
+            if (owner.*) |*permit| if (permit.lease) |*lease| {
+                amounts = try amounts.merge(lease.amounts);
+            };
+        }
+        return amounts;
+    }
+
     fn ensurePendingObservation(self: *WhisperNativeDecoder) void {
         if (self.pending_observation.source != null) return;
         const binding = self.diagnostics_binding orelse return;
@@ -22014,6 +22029,8 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
         if (decoder.program_permit) |permit| if (permit.lease) |lease| {
             exact = try exact.merge(lease.amounts);
         };
+        const private_leases = try decoder.admittedRunAmounts();
+        try std.testing.expectEqual(decoder.cache_permit.?.lease.?.amounts.kvTotalBytes(), private_leases.kvTotalBytes());
         try std.testing.expectEqualDeep(exact, domain.controller.snapshot());
         // Original ordinary semantic implementation on the exact same immutable
         // sources, including real nonzero self/cross/FFN projections.

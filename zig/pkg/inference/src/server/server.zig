@@ -4835,6 +4835,7 @@ pub const Node = struct {
         enable_thinking: ?bool = null,
         expected_model_revision: ?[32]u8 = null,
         cache_dtype: ?runtime.kv.pool.KvDType = null,
+        device_start: runtime.tier.memory.DeviceStart = .ordinary,
 
         fn kvDType(self: @This(), config: gpt_model_mod.Config, backend: runtime.kv.pool.BackendKind) runtime.kv.pool.KvDType {
             // Audio transcription keeps its source context at accelerator
@@ -7081,6 +7082,8 @@ pub const Node = struct {
                 .backend_class = budget_backend_class,
                 .limits = budget_limits,
                 .amounts = admission_amounts,
+                .device_start = preflight.device_start,
+                .failure = execution_control.admission_failure,
             },
         }});
         defer admission_lease.release();
@@ -10589,27 +10592,36 @@ pub const Node = struct {
             offset: usize,
             stride: usize,
             next_image: *std.atomic.Value(usize),
+            capacity_refused: *std.atomic.Value(bool),
             static_assignment: bool,
             fn run(task: *@This()) void {
                 // Short pages immediately claim the next pending page. Results
                 // retain their original indices regardless of completion order.
                 var i = if (task.static_assignment) task.offset else task.next_image.fetchAdd(1, .monotonic);
                 while (i < task.images.len) : (i = if (task.static_assignment) i + task.stride else task.next_image.fetchAdd(1, .monotonic)) {
+                    if (task.capacity_refused.load(.acquire)) return;
                     task.values[i] = task.node.readLightOnContinuousPage(task.model, task.model_path, task.images[i], task.prompt, task.max_tokens, task.control) catch |err| {
                         task.failures[i] = err;
+                        // This request cannot publish a partial response.
+                        // Let active pages retire and leave the rest unplanned.
+                        if (err == error.ResourceTemporarilyUnavailable) {
+                            task.capacity_refused.store(true, .release);
+                            return;
+                        }
                         continue;
                     };
                 }
             }
         };
         var next_image = std.atomic.Value(usize).init(0);
+        var capacity_refused = std.atomic.Value(bool).init(false);
         var tasks: [reader_execution_pool.Pool.max_capacity]Task = undefined;
         var threads: [reader_execution_pool.Pool.max_capacity]std.Thread = undefined;
         var spawned: usize = 0;
         const count = lightOnContinuousWorkerCount(images.len, self.lightOnReaderWindow());
         defer for (threads[0..spawned]) |thread| thread.join();
         for (0..count) |i| {
-            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = failures, .offset = i, .stride = count, .next_image = &next_image, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
+            tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
             if (count == 1) {
                 tasks[i].run();
             } else {
@@ -10723,7 +10735,7 @@ pub const Node = struct {
                 executeLightOnReadMicrobatch(raw, items[0..split]);
                 executeLightOnReadMicrobatch(raw, items[split..]);
             } else for (items) |item| if (!item.slot.completed) {
-                item.slot.fail(err);
+                item.slot.fail(if (err == error.ReaderDeviceStartQueued) error.ResourceTemporarilyUnavailable else err);
             };
         };
     }
@@ -10772,6 +10784,34 @@ pub const Node = struct {
     };
 
     const LightOnCohortMemory = @import("reader_admission.zig").CohortMemory(ReaderEpochHooks);
+
+    fn acquireLightOnCohortResources(
+        self: *Node,
+        session: backends_mod.Session,
+        limits: runtime.tier.memory.Limits,
+        amounts: runtime.tier.memory.AdmissionAmounts,
+        items: []const executor_microbatch.ExecuteItem,
+    ) !model_manager_mod.GenerationAdmissionLease {
+        var failure: runtime.tier.memory.AdmissionFailure = .{};
+        return self.model_manager.acquireGenerationResources(&.{.{ .session = session, .resources = .{
+            .backend_class = .gpu,
+            .device_start = .refill,
+            .limits = limits,
+            .amounts = amounts,
+            .failure = &failure,
+        } }}) catch |err| {
+            if (err == error.ResourceTemporarilyUnavailable) if (failure.contentionSnapshot()) |denial| {
+                if (denial.pressure == .device_queue) {
+                    for (items) |item| {
+                        if (item.payloadAs(LightOnReadPayload).control.admission_failure) |sink| sink.recordContention(denial);
+                    }
+                    // Splitting will not make any part of this cohort eligible.
+                    return error.ReaderDeviceStartQueued;
+                }
+            };
+            return err;
+        };
+    }
 
     fn runLightOnReadCohort(self: *Node, items: []const executor_microbatch.ExecuteItem) !void {
         if (items.len == 0) return;
@@ -10855,7 +10895,7 @@ pub const Node = struct {
             try budget.reserveEstimate(.{ .prompt_tokens = 0, .retained_tokens = 0, .kv_bytes = amounts.backend_kv_bytes, .kv_tier = .backend, .scratch_bytes = amounts.backend_scratch_bytes, .scratch_tier = .backend });
         }
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("LIGHTONOCR3 admission_items={d} host_scratch={d} backend_scratch={d} kv={d} scratch_limit={d} kv_limit={d}\n", .{ items.len, amounts.host_scratch_bytes, amounts.backend_scratch_bytes, amounts.kvTotalBytes(), limits.scratch_limit_bytes, limits.kv_limit_bytes });
-        var admission = try self.model_manager.acquireGenerationResources(&.{.{ .session = model.session, .resources = .{ .backend_class = .gpu, .limits = limits, .amounts = amounts } }});
+        var admission = try self.acquireLightOnCohortResources(model.session, limits, amounts, items);
         defer admission.release();
         const PreparedOcrRequest = if (build_options.enable_cuda) @import("../execution/architecture_session.zig").PreparedComputeAdmission.LockedRequest else struct {};
         var prepared_ocr: ?*PreparedOcrRequest = null;
@@ -11034,6 +11074,7 @@ pub const Node = struct {
             }};
             var preflight = try directGeneratePreflightForMessages(&messages);
             preflight.cache_dtype = control.reader_cache_dtype;
+            if (manifest.isLightOnOcr3()) preflight.device_start = .refill;
             const generation_units = estimateGenerateAdmissionUnitsFromShape(
                 preflight.text_bytes,
                 preflight.media_count,
@@ -33303,6 +33344,39 @@ fn lightOnPhysicalRowCeiling() usize {
 fn readerCacheOptionKey(max_tokens: i32, dtype: ?runtime.kv.pool.KvDType) u64 {
     const discriminator: u64 = @backingInt(dtype orelse .f16);
     return (@as(u64, @intCast(max_tokens)) << 8) | discriminator;
+}
+
+test "LightOn cohort admission reports a queue refusal without attempting subdivision" {
+    const allocator = std.testing.allocator;
+    const memory = runtime.tier.memory;
+    var node = try Node.init(allocator, .{});
+    defer node.deinit();
+    const lifetime = try node.model_manager.retainResourceLifetime();
+    defer lifetime.deinit();
+    const controller = lifetime.domain.admission;
+    var waiter: memory.DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&waiter);
+    defer controller.dequeueDeviceStart(&waiter);
+    var failures: [2]memory.AdmissionFailure = @splat(.{});
+    var read_payloads: [2]Node.LightOnReadPayload = undefined;
+    var slots: [2]executor_microbatch.ResultSlot = undefined;
+    var items: [2]executor_microbatch.ExecuteItem = undefined;
+    for (&read_payloads, &failures, &slots, &items) |*payload, *failure, *slot, *item| {
+        payload.* = .{ .model = undefined, .model_path = "", .prompt = "", .image = "", .max_tokens = 1, .control = .{ .admission_failure = failure } };
+        slot.* = .{ .output = undefined };
+        item.* = .{ .allocator = allocator, .identity = .{}, .payload = payload, .slot = slot };
+    }
+    const session: backends_mod.Session = .{ .ptr = undefined, .vtable = undefined };
+    const amounts: memory.AdmissionAmounts = .{ .backend_kv_bytes = 4096 };
+    try std.testing.expectError(error.ReaderDeviceStartQueued, node.acquireLightOnCohortResources(session, .{}, amounts, &items));
+    for (&failures) |*failure| {
+        const denial = failure.contentionSnapshot().?;
+        try std.testing.expect(denial.pressure == .device_queue);
+        try std.testing.expectEqual(amounts, denial.requested);
+    }
+    controller.dequeueDeviceStart(&waiter);
+    var lease = try node.acquireLightOnCohortResources(session, .{}, amounts, &items);
+    lease.release();
 }
 
 test "reader cache dtype separates broker identities and keeps the default f16 identity" {

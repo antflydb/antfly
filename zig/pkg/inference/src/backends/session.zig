@@ -2854,6 +2854,7 @@ pub const Session = struct {
         const amounts = try admission.estimateRequest(request, self.outputInfo());
         while (true) {
             try control.check();
+            if (waiter.queued and platform.time.monotonicNs() >= wait_limit) return error.ResourceTemporarilyUnavailable;
             const epoch = admission.controller.capacityEpoch();
             var pressure: ?memory.AdmissionPressure = null;
             var lease = admission.acquireAmountsForDeviceStart(amounts, .{}, .{}, .{ .ordered = if (waiter.queued) waiter else null }, &pressure) catch |err| {

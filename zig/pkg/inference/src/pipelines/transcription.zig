@@ -482,7 +482,6 @@ pub const TranscriptionPipeline = struct {
         var owned_input = try RootInput.OwnedIncrementalInput.take(allocator, &encoder_outputs, self.decoder, &input_cleanup);
         encoder_outputs_live = false;
         defer owned_input.deinit();
-        if (self.memory_trace_model_key) |key| session_factory.traceCudaMemoryPhase(self.decoder, key, .decode, .{});
 
         // 2. Decode, retrying at rising temperature when the greedy pass
         //    fails the reference guards (repetitive text or low confidence).
@@ -630,8 +629,9 @@ pub const TranscriptionPipeline = struct {
             .expected_initial_query_rows = initial_query_rows,
             .compiled_cache = self.config.pjrt_decoder_cache,
         };
+        const decoder = self.decoder.withAdmissionControl(self.execution_control);
         while (true) {
-            return decoder_stage.Decoder.initWithSource(self.allocator, self.decoder, encoder, enc_seq_len, enc_mask, self.config.vocab_size, self.execution_control, options, source) catch |err| {
+            return decoder_stage.Decoder.initWithSource(self.allocator, decoder, encoder, enc_seq_len, enc_mask, self.config.vocab_size, self.execution_control, options, source) catch |err| {
                 if (err != error.ResourceTemporarilyUnavailable or waiter.wait_deadline_ns == 0) return err;
                 const control = self.execution_control orelse return err;
                 const controller = (self.decoder.run_admission orelse return err).controller;
@@ -712,6 +712,11 @@ pub const TranscriptionPipeline = struct {
         const initial_query_rows: ?usize = if (dec_len < max_len and !(dec_len >= prompt_end and self.output_token_budget.remaining == 0)) dec_len else null;
         var decoder_runtime = try self.prepareDecoder(encoder_output, incremental_source, enc_seq_len, enc_mask, initial_query_rows, waiter);
         defer decoder_runtime.deinit();
+        if (self.memory_trace_model_key) |key| {
+            const held: @import("../runtime/tier/memory.zig").AdmissionAmounts =
+                if (decoder_runtime.native) |*native| native.admittedRunAmounts() catch .{} else .{};
+            session_factory.traceCudaMemoryPhase(self.decoder, key, .decode, held);
+        }
         timing.kv_cached = decoder_runtime.native != null or decoder_runtime.compiled != null;
         // Suppression list handed to the device token-choice kernel.
         var suppress_scratch = std.ArrayListUnmanaged(i32).empty;

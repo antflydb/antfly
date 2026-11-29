@@ -110,10 +110,11 @@ scratch residency prevents it from running.
 The memory controller coordinates a bounded FIFO for GPU Whisper window
 starts. A window that hits a temporary device limit can wait for a refund,
 subject to its caller deadline and a 60-second ceiling. While the queue is
-occupied, new continuous-reader pages cannot commit a refill. Existing
-execution and retirement remain eligible. A queued window that reaches the
-head can keep its turn until its encoder and decoder owners retire. This keeps
-reader refills from taking the continuation headroom between those phases.
+occupied, new LightOn GPU work cannot start, including a continuous-reader
+refill, a fixed cohort, or a serial read. Existing execution and retirement
+remain eligible. A queued window that reaches the head can keep its turn
+until its encoder and decoder owners retire. This keeps reader starts from
+taking the continuation headroom between those phases.
 If already-admitted OCR still holds capacity at decoder initialization, the
 head can wait on the same deadline and retry initialization with the encoder
 output still owned. A window that started without waiting can acquire the
@@ -133,7 +134,8 @@ declared plans.
 
 Enable `ANTFLY_INFERENCE_MEMORY_TRACE` to sample model-context allocation
 counters and report the corresponding request plan at stage boundaries.
-The log uses a hashed model key. The allocation field includes concurrent
+Whisper reports decoder-private leases after initialization succeeds. The log
+uses a hashed model key. The allocation field includes concurrent
 requests using that context. A phase snapshot cannot attribute every buffer
 to a single request or establish the peak between samples. Use request-local
 capacity records for the exact blocking policy and device-level telemetry for

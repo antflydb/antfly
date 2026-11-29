@@ -3177,6 +3177,7 @@ pub const ModelManager = struct {
             &pressure,
         ) catch |first_err| switch (first_err) {
             error.ResourceTemporarilyUnavailable => {
+                if (pressure) |cause| if (cause == .device_queue) return first_err;
                 spinLock(&self.eviction_lock);
                 defer self.eviction_lock.unlock();
                 while (true) {
