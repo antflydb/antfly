@@ -653,6 +653,8 @@ pub fn canonicalMappingAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
         const item = entry.value_ptr.*;
+        // Generated SDKs write null for absent optional members.
+        if (item == .null and (std.mem.eql(u8, key, "format") or std.mem.eql(u8, key, "on_missing"))) continue;
         if (item != .string) return error.InvalidArtifactSeed;
         if (std.mem.eql(u8, key, "field")) {
             mapping.field = item.string;
@@ -1702,4 +1704,40 @@ test "artifact seed extraction units carry pages and transcript phrases" {
     try std.testing.expectEqual(@as(u8, 3), try parseSpeaker(speakers.value.array.items[1]));
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[2]));
     try std.testing.expectError(error.InvalidArtifactSeed, parseSpeaker(speakers.value.array.items[3]));
+}
+
+/// Whether a persisted preparation packet is a leader's seed preparation
+/// (`PreparedEnrichments.mode == .seeds`) rather than a direct packet.
+pub fn seedsPacket(json: []const u8) bool {
+    var buffer: [4096]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
+    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), json);
+    defer scanner.deinit();
+    if ((scanner.next() catch return false) != .object_begin) return false;
+    var depth: usize = 0;
+    while (true) {
+        const token = scanner.next() catch return false;
+        switch (token) {
+            .end_of_document => return false,
+            .object_begin, .array_begin => depth += 1,
+            .object_end, .array_end => {
+                if (depth == 0) return false;
+                depth -= 1;
+            },
+            .string => |name| if (depth == 0 and std.mem.eql(u8, name, "mode")) {
+                const value = scanner.next() catch return false;
+                return value == .string and std.mem.eql(u8, value.string, "seeds");
+            } else if (depth == 0) {
+                scanner.skipValue() catch return false;
+            },
+            else => {},
+        }
+    }
+}
+
+test "seeds packets are told from direct packets by their mode" {
+    try std.testing.expect(seedsPacket("{\"request_digest\":[1,2],\"mode\":\"seeds\",\"seeds\":[]}"));
+    try std.testing.expect(!seedsPacket("{\"mode\":\"direct\"}"));
+    try std.testing.expect(!seedsPacket("{\"writes\":[{\"mode\":\"seeds\"}]}"));
+    try std.testing.expect(!seedsPacket("not json"));
 }

@@ -18,7 +18,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 import time
 from urllib.parse import quote
 
@@ -1007,21 +1009,102 @@ def test_session_mixed_read_write_delete_commit(stateful_api):
         stateful_api.lookup_key(table_name, "doc:2")
 
 
+def _put_enrichment(stateful_api, table: str, name: str, config: dict) -> None:
+    response = stateful_api.s.put(
+        f"{stateful_api.url}/tables/{table}/artifacts/{name}/enrichment",
+        json=config,
+        timeout=30,
+    )
+    assert response.ok, response.text
+
+
+def _seeded_value(stateful_api, table: str, key: str, name: str):
+    response = stateful_api.s.get(
+        f"{stateful_api.url}/tables/{table}/documents/{quote(key, safe='')}",
+        params={"fields": "_artifacts", "artifact_view": "seed"},
+        timeout=30,
+    )
+    if response.status_code == 404:
+        return None
+    assert response.ok, response.text
+    artifact = response.json().get("_artifacts", {}).get(name)
+    return artifact.get("value") if artifact else None
+
+
+def _assert_seeded(stateful_api, table: str, name: str, expected: dict) -> None:
+    def current():
+        return {key: _seeded_value(stateful_api, table, key, name) for key in expected}
+
+    wait_until(lambda: current() == expected, timeout_s=15.0, interval_s=0.1)
+    assert current() == expected
+
+
+def test_multi_shard_batch_carries_seeds_and_seed_transforms(stateful_api):
+    """Cross-shard 2PC participants prepare and resolve artifact seeds (#1791)."""
+    table = _create_table(stateful_api, "multi_shard_seeds")
+    # Maintained outside Antfly: only seeds write it.
+    _put_enrichment(
+        stateful_api, table, "notes", {"kind": "asset", "content_type": "text/plain"}
+    )
+    # A field mapping is the only seed source of `labels`.
+    _put_enrichment(
+        stateful_api,
+        table,
+        "labels",
+        {
+            "kind": "asset",
+            "content_type": "text/plain",
+            "seed": {"field": "legacy", "format": "text", "on_missing": "generate"},
+        },
+    )
+    stateful_api.batch_write(
+        table,
+        inserts={"8_c": {"n": 3}, "c_d": {"n": 4}},
+        sync_level="write",
+    )
+
+    # Four shards: explicit and mapped seeds on two, seed-only transforms of
+    # an external asset (no expected_version: they bind to no input) on two.
+    stateful_api.batch_write(
+        table,
+        inserts={
+            "0_a": {
+                "n": 1,
+                "legacy": "old a",
+                "_artifacts": {"notes": {"value": "note a"}},
+            },
+            "4_b": {"n": 2, "_artifacts": {"notes": {"value": "note b"}}},
+        },
+        transforms=[
+            _transform("8_c", _op("$set", "_artifacts.notes", {"value": "note c"})),
+            _transform("c_d", _op("$set", "_artifacts.notes", {"value": "note d"})),
+        ],
+        sync_level="write",
+    )
+    _assert_seeded(
+        stateful_api,
+        table,
+        "notes",
+        {"0_a": "note a", "4_b": "note b", "8_c": "note c", "c_d": "note d"},
+    )
+    _assert_seeded(stateful_api, table, "labels", {"0_a": "old a"})
+    assert stateful_api.lookup_key(table, "8_c")["n"] == 3
+    assert stateful_api.lookup_key(table, "c_d")["n"] == 4
+
+
 def test_multi_batch_carries_artifact_seeds_and_seed_transforms(stateful_api):
-    """A multi-shard 2PC batch prepares and resolves artifact seeds (#1791)."""
+    """A cross-table 2PC batch prepares and resolves artifact seeds (#1791)."""
     table_a, table_b = _create_tables(stateful_api, "multi_batch_seeds")
     for table in (table_a, table_b):
-        # Maintained outside Antfly: only seeds write it.
-        response = stateful_api.s.put(
-            f"{stateful_api.url}/tables/{table}/artifacts/notes/enrichment",
-            json={"kind": "asset", "content_type": "text/plain"},
-            timeout=30,
+        _put_enrichment(
+            stateful_api,
+            table,
+            "notes",
+            {"kind": "asset", "content_type": "text/plain"},
         )
-        assert response.ok, response.text
     stateful_api.batch_write(
         table_b, inserts={"order:1": {"item": "widget"}}, sync_level="write"
     )
-
     result = stateful_api.multi_batch(
         {
             table_a: {
@@ -1038,8 +1121,6 @@ def test_multi_batch_carries_artifact_seeds_and_seed_transforms(stateful_api):
                 "sync_level": "write",
             },
             table_b: {
-                # A seed-only transform of an external asset needs no
-                # expected_version: its seeds bind to no input.
                 "transforms": [
                     _transform(
                         "order:1",
@@ -1052,35 +1133,175 @@ def test_multi_batch_carries_artifact_seeds_and_seed_transforms(stateful_api):
     )
     assert result["tables"][table_a]["inserted"] == 2
     assert result["tables"][table_b]["transformed"] == 1
+    _assert_seeded(
+        stateful_api,
+        table_a,
+        "notes",
+        {"user:1": "prefers email", "user:2": "prefers phone"},
+    )
+    _assert_seeded(stateful_api, table_b, "notes", {"order:1": "gift wrap"})
+    assert stateful_api.lookup_key(table_b, "order:1")["item"] == "widget"
 
-    def seeded_note(table: str, key: str):
-        response = stateful_api.s.get(
-            f"{stateful_api.url}/tables/{table}/documents/{quote(key, safe='')}",
-            params={"fields": "_artifacts", "artifact_view": "seed"},
+
+@pytest.mark.parametrize("sync_level", ["write", "enrichments", "full_index"])
+def test_single_shard_seed_write_reports_outcomes(stateful_api, sync_level):
+    """The leader prepares explicit and mapped seeds at every sync level."""
+    table = _create_table(stateful_api, "seed_outcomes")
+    _put_enrichment(
+        stateful_api, table, "notes", {"kind": "asset", "content_type": "text/plain"}
+    )
+    _put_enrichment(
+        stateful_api,
+        table,
+        "labels",
+        {
+            "kind": "asset",
+            "content_type": "text/plain",
+            "seed": {"field": "legacy", "format": "text", "on_missing": "generate"},
+        },
+    )
+
+    def outcomes(result):
+        return {
+            item["name"]: (item["outcome"], item.get("via"))
+            for item in result.get("seeds") or []
+            if item["outcome"] != "missing"
+        }
+
+    raft = os.environ.get("ANTFLY_E2E_STATEFUL_RAFT") == "1"
+    # The standalone engine accepts seeds at apply and reports no outcomes. A
+    # Raft leader does too while the catalog it prepares against is still
+    # settling after DDL; once settled it reports every write's.
+    attempts = iter(range(200))
+
+    def settled():
+        n = next(attempts)
+        written = stateful_api.batch_write(
+            table,
+            inserts={f"warm:{n}": {"n": n, "_artifacts": {"notes": {"value": "w"}}}},
+            sync_level=sync_level,
+        )
+        return bool(outcomes(written)) or not raft
+
+    assert wait_until(settled, timeout_s=20.0, interval_s=0.2)
+    reported = 0
+    for n in range(5):
+        explicit = stateful_api.batch_write(
+            table,
+            inserts={f"a:{n}": {"n": n, "_artifacts": {"notes": {"value": "note"}}}},
+            sync_level=sync_level,
+        )
+        # No reserved field: only the table's mapping makes this a seed write.
+        mapped = stateful_api.batch_write(
+            table, inserts={f"b:{n}": {"legacy": "old"}}, sync_level=sync_level
+        )
+        # A write that lost its preparation races is still accepted, without
+        # outcomes; those reported are always exact.
+        for written, expected in (
+            (explicit, {"notes": ("accepted", "explicit")}),
+            (mapped, {"labels": ("accepted", "mapping")}),
+        ):
+            reported += bool(outcomes(written))
+            assert outcomes(written) in ({}, expected), written
+        _assert_seeded(stateful_api, table, "notes", {f"a:{n}": "note"})
+        _assert_seeded(stateful_api, table, "labels", {f"b:{n}": "old"})
+    if raft:
+        assert reported >= 5, f"{reported} of 10 writes reported outcomes"
+
+
+@pytest.mark.parametrize("sync_level", ["propose", "write"])
+def test_blind_concurrent_seed_writes_never_conflict(stateful_api, sync_level):
+    """A lost preparation race is retried, not reported or dropped."""
+    table = _create_table(stateful_api, "seed_races")
+    _put_enrichment(
+        stateful_api,
+        table,
+        "labels",
+        {
+            "kind": "asset",
+            "content_type": "text/plain",
+            "seed": {"field": "legacy", "format": "text", "on_missing": "generate"},
+        },
+    )
+    # A new table can reject a write with 409 or stall one for seconds in its
+    # first moments, seeds or not.
+    settled = iter(range(1000))
+    streak = 0
+
+    def ready():
+        nonlocal streak
+        n = next(settled)
+        response = requests.post(
+            f"{stateful_api.url}/tables/{table}/batch",
+            json={
+                "inserts": {f"{shard}_warm:{n}": {"legacy": "w"} for shard in "048ch"},
+                "sync_level": "write",
+            },
             timeout=30,
         )
-        if response.status_code == 404:
-            return None
-        assert response.ok, response.text
-        notes = response.json().get("_artifacts", {}).get("notes")
-        return notes.get("value") if notes else None
+        streak = streak + 1 if response.ok else 0
+        return streak >= 10
 
-    for table, key, expected in (
-        (table_a, "user:1", "prefers email"),
-        (table_a, "user:2", "prefers phone"),
-        (table_b, "order:1", "gift wrap"),
+    assert wait_until(ready, timeout_s=90.0, interval_s=0.1)
+    writers, rounds = 8, 6
+
+    def write(worker: int) -> None:
+        # The API fixture serializes its session; use one per writer.
+        with requests.Session() as session:
+            for n in range(rounds):
+                response = session.post(
+                    f"{stateful_api.url}/tables/{table}/batch",
+                    json={
+                        "inserts": {
+                            "hot": {"legacy": f"{worker}.{n}", "worker": worker},
+                            f"cold:{worker}:{n}": {"legacy": f"{worker}.{n}"},
+                        },
+                        "sync_level": sync_level,
+                    },
+                    timeout=30,
+                )
+                assert response.ok, response.text
+
+    with ThreadPoolExecutor(writers) as pool:
+        for outcome in [pool.submit(write, worker) for worker in range(writers)]:
+            outcome.result()
+    _assert_seeded(
+        stateful_api,
+        table,
+        "labels",
+        {
+            f"cold:{worker}:{n}": f"{worker}.{n}"
+            for worker in range(writers)
+            for n in range(rounds)
+        },
+    )
+    hot = stateful_api.lookup_key(table, "hot")
+    assert _seeded_value(stateful_api, table, "hot", "labels") == hot["legacy"]
+
+
+def test_rejected_seeds_are_client_errors_and_do_not_wedge_the_shard(stateful_api):
+    """A rejected seed is a 400, and the shard keeps applying writes."""
+    table = _create_table(stateful_api, "seed_rejections")
+    _put_enrichment(
+        stateful_api, table, "notes", {"kind": "asset", "content_type": "text/plain"}
+    )
+    for document in (
+        {"_artifacts": {"notes": {"value": "no source fields"}}},
+        {"n": 1, "_artifacts": {"undeclared": {"value": "x"}}},
+        {"n": 1, "_artifacts": {"notes": {"value": "x", "extra": 1}}},
     ):
-        assert (
-            wait_until(
-                lambda table=table, key=key, expected=expected: (
-                    seeded_note(table, key) == expected
-                ),
-                timeout_s=10.0,
-                interval_s=0.1,
+        with pytest.raises(requests.HTTPError) as rejected:
+            stateful_api.batch_write(
+                table, inserts={"doc:bad": document}, sync_level="write"
             )
-            is True
-        ), f"{table}/{key}: {seeded_note(table, key)!r}"
-    assert stateful_api.lookup_key(table_b, "order:1")["item"] == "widget"
+        assert rejected.value.response.status_code == 400, document
+    accepted = stateful_api.batch_write(
+        table,
+        inserts={"doc:a": {"n": 1, "_artifacts": {"notes": {"value": "ok"}}}},
+        sync_level="write",
+    )
+    assert accepted["inserted"] == 1
+    _assert_seeded(stateful_api, table, "notes", {"doc:a": "ok"})
 
 
 def _create_table(stateful_api, prefix: str) -> str:

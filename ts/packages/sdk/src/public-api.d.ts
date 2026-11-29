@@ -12526,10 +12526,10 @@ export interface components {
              *     did. Serverless tables and embedded databases report them. A
              *     distributed table reports them for a single-shard write whose
              *     seeds the Raft leader prepared (all replicas decode seed
-             *     preparation), at any sync level; multi-shard transactions report
-             *     no outcomes, and writes prepared before every replica decodes seed
-             *     preparation accept seeds at apply and omit `seeds` (plan those
-             *     with `validate_only`).
+             *     preparation). Multi-shard transactions, `sync_level: propose`,
+             *     standalone servers, and writes whose preparation kept losing
+             *     races accept seeds at apply and omit `seeds` (plan those with
+             *     `validate_only`).
              */
             seeds?: components["schemas"]["SeedOutcome"][];
         };

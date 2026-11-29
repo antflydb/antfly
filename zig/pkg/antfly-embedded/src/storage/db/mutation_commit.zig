@@ -6343,7 +6343,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .deletes = graph_batch.deletes,
                     .graph_writes = graph_writes.items,
                     .graph_deletes = graph_deletes.items,
-                    .commit_requires = if (intents.prepared_enrichments_json) |json| if (seedsPacket(json)) null else .direct_enrichments else null,
+                    .commit_requires = if (intents.prepared_enrichments_json) |json| if (@import("artifact_seeds.zig").seedsPacket(json)) null else .direct_enrichments else null,
                     .prepared_enrichments_json = intents.prepared_enrichments_json,
                     .timestamp_ns = commit_version,
                     .document_version_scheme = if (intents.document_revisions) .revision_v1 else .legacy,
@@ -7813,40 +7813,4 @@ fn inlineVectorWriteOnlyTouchesItself(batch: anytype, doc_key: []const u8, artif
         if (!std.mem.eql(u8, key, own)) return false;
     }
     return true;
-}
-
-/// Whether a persisted preparation packet is a leader's seed preparation
-/// (`PreparedEnrichments.mode == .seeds`) rather than a direct packet.
-fn seedsPacket(json: []const u8) bool {
-    var buffer: [4096]u8 = undefined;
-    var fixed = std.heap.FixedBufferAllocator.init(&buffer);
-    var scanner = std.json.Scanner.initCompleteInput(fixed.allocator(), json);
-    defer scanner.deinit();
-    if ((scanner.next() catch return false) != .object_begin) return false;
-    var depth: usize = 0;
-    while (true) {
-        const token = scanner.next() catch return false;
-        switch (token) {
-            .end_of_document => return false,
-            .object_begin, .array_begin => depth += 1,
-            .object_end, .array_end => {
-                if (depth == 0) return false;
-                depth -= 1;
-            },
-            .string => |name| if (depth == 0 and std.mem.eql(u8, name, "mode")) {
-                const value = scanner.next() catch return false;
-                return value == .string and std.mem.eql(u8, value.string, "seeds");
-            } else if (depth == 0) {
-                scanner.skipValue() catch return false;
-            },
-            else => {},
-        }
-    }
-}
-
-test "seeds packets are told from direct packets by their mode" {
-    try std.testing.expect(seedsPacket("{\"request_digest\":[1,2],\"mode\":\"seeds\",\"seeds\":[]}"));
-    try std.testing.expect(!seedsPacket("{\"mode\":\"direct\"}"));
-    try std.testing.expect(!seedsPacket("{\"writes\":[{\"mode\":\"seeds\"}]}"));
-    try std.testing.expect(!seedsPacket("not json"));
 }

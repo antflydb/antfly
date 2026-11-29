@@ -33839,13 +33839,13 @@ components:
 
             seeds the Raft leader prepared (all replicas decode seed
 
-            preparation), at any sync level; multi-shard transactions report
+            preparation). Multi-shard transactions, `sync_level: propose`,
 
-            no outcomes, and writes prepared before every replica decodes seed
+            standalone servers, and writes whose preparation kept losing
 
-            preparation accept seeds at apply and omit `seeds` (plan those
+            races accept seeds at apply and omit `seeds` (plan those with
 
-            with `validate_only`).
+            `validate_only`).
           items:
             $ref: '#/components/schemas/SeedOutcome'
     BatchCommittedFailure:

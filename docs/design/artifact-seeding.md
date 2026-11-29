@@ -469,8 +469,19 @@ without an embedder applies it byte for byte. Guards bind the packet to the
 state it was prepared against; a concurrent change fails the entry with
 `VersionConflict` on every replica alike.
 
-The packet requires Raft batch protocol 76. It is an optional upgrade: the
-leader prepares only once every applying peer can decode protocol 76, and
+Preparation is an optimization, never a precondition of the write. When a
+packet loses such a race (another write to the document, or a catalog change
+between preparation and apply) nothing was written, so the proposer prepares
+the write again and then proposes it without a packet, accepting its seeds at
+apply. A blind write therefore never reports a conflict it would not have had
+without seeds; a conflict the request asked for (`expected_version`) repeats
+and is reported. Writes at `sync_level: propose` are not prepared: they are
+acknowledged before the guards are checked, so a lost race would drop them.
+Writes with trigger receipts are not prepared either: the trigger proof signs
+the encoded body.
+
+The packet requires Raft batch protocol 77. It is an optional upgrade: the
+leader prepares only once every applying peer can decode protocol 77, and
 drops the packet if the proposal is encoded at an older version, in which case
 replicas accept the seeds at apply as before. `direct_enrichments` writes are
 leader-prepared already: their packet carries the seeded output beside the
@@ -486,7 +497,9 @@ The leader prepares seeds in three further shapes:
   (`prepared_enrichments_json`). Resolution replays the persisted packet
   without validating it again: the intents lock the keys, and a commit
   decision can't be refused afterwards. A retried PREPARE, on the leader or
-  a replica, returns the packet already stored for the transaction. PREPAREs
+  a replica, returns the packet already stored for the transaction. The packet
+  is left out of the PREPARE input a completion plan freezes
+  (`completionPrepareInput`), which is admitted before preparation. PREPAREs
   that carry a source-pipeline or publication-capture binding keep
   apply-time acceptance, because their digests bind the exact intent.
 - **Enrichment-level sync levels.** Preparation never runs inference. An
@@ -645,18 +658,8 @@ These fail with `ArtifactSeedNotAccepted` rather than regenerating:
 
 ## Remaining work
 
-The data runtime, storage kernel and server API test builds declare 15-22 GB
-and do not build on a 16.8 GB machine. These parts are written but not yet
-compiled or run:
-
-- The server tests of per-item outcomes and enrichment counts.
-- The data runtime's leader-preparation gating (`seedPreparationCandidate`)
-  and the owner preflight's seed-mapping flag. The embedded DB tests cover
-  the transaction and sync-level packets themselves, including an
-  `enrichments` write whose packet leaves unseeded outputs to the apply-side
-  wait.
-- End-to-end tests that need the server binary:
-  `test_multi_batch_carries_artifact_seeds_and_seed_transforms` (a multi-table
-  2PC batch with seeds and a seed-only transform) and
-  `test_artifact_seed_extraction.py` (a partial extraction seed over a real
-  PDF; PDF reading is compiled out of every Zig test build).
+- A standalone (non-Raft) server accepts seeds at apply and reports no
+  per-item outcomes: the storage owner's batch call has no reply for them.
+- A Raft leader reports no outcomes for a write whose seeds were accepted at
+  apply, as happens for moments after DDL while its catalog settles.
+- Windowed and sparse vector seeds of staged chunk collections are refused.

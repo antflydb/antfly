@@ -16504,7 +16504,7 @@ pub const DataServer = struct {
     /// persisted with the prepared intents and replayed at resolution. An
     /// enrichment-level sync level is prepared like `write` (no inference);
     /// the write still waits for its unseeded outputs at apply.
-    fn seedPreparationEligible(req: antfly.db.types.BatchRequest) bool {
+    pub fn seedPreparationEligible(req: antfly.db.types.BatchRequest) bool {
         if (!seedPreparationCandidate(req)) return false;
         for (req.writes) |write| {
             if (std.mem.indexOf(u8, write.value, "\"_artifacts\"") != null or std.mem.indexOf(u8, write.value, "\"_chunks\"") != null) return true;
@@ -16518,12 +16518,15 @@ pub const DataServer = struct {
     /// The request shapes a leader may prepare seeds for. Seeds that come only
     /// from enrichment field mappings need the table's mapping signal too
     /// (`ProvisionedKernelOwnerSource.hasSeedMappings`).
-    fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
+    pub fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
         if (req.prepared_enrichments_json != null or req.commit_requires == .direct_enrichments) return false;
         if (req.writes.len == 0 and req.transforms.len == 0) return false;
         // The trigger proof signs the encoded body, packet included
         // (`trigger_native_admission.scope`): nothing may join it afterwards.
         if (req.trigger_receipts.len != 0) return false;
+        // A packet's guards can fail at apply. `propose` acknowledges before
+        // that, so the write would be dropped with no one left to retry it.
+        if (req.sync_level == .propose) return false;
         if (req.transaction) |control| switch (control) {
             // Source-pipeline and publication-capture votes bind digests of
             // their exact intent; they keep apply-time acceptance.
@@ -18179,6 +18182,34 @@ pub const DataServer = struct {
         }
     }
 
+    /// One proposal's leader seed preparation (#1791).
+    const SeedPreparationAttempt = struct {
+        /// Cleared for the last attempt, which accepts the seeds at apply.
+        allowed: bool = true,
+        /// This server started preparing the write as its leader.
+        started: bool = false,
+
+        /// A seed packet binds the state it was prepared against, so another
+        /// write or a catalog change can invalidate it before it applies.
+        /// Nothing was written: these are definite rejections.
+        fn raced(err: anyerror) bool {
+            return switch (err) {
+                error.VersionConflict,
+                error.PreparedGenerationChanged,
+                error.PreparedReadSetChanged,
+                error.PreparedSchemaChanged,
+                error.ArtifactCatalogDrift,
+                error.EnrichmentSourceChanged,
+                => true,
+                else => false,
+            };
+        }
+    };
+
+    /// Leader seed preparation is an optimization, never a precondition of the
+    /// write: a write whose preparation lost a race is prepared again, then
+    /// proposed without a packet so its seeds are accepted at apply. A
+    /// conflict the request itself asked for repeats there and is reported.
     fn proposeRaftBatchGroupWithLeaderWait(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -18187,6 +18218,30 @@ pub const DataServer = struct {
         incoming_req: antfly.db.types.BatchRequest,
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
+    ) !void {
+        const max_seed_preparations = 2;
+        const started_ns = self.dataRaftMonotonicNs();
+        var attempts: usize = 0;
+        while (true) : (attempts += 1) {
+            var seeds: SeedPreparationAttempt = .{ .allowed = attempts < max_seed_preparations };
+            const remaining_ns = if (attempts == 0) leader_wait_ns else leader_wait_ns -| (self.dataRaftMonotonicNs() -| started_ns);
+            return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
+                if (!seeds.started or !SeedPreparationAttempt.raced(err)) return err;
+                try ensureDataRaftBatchRouteActive(route);
+                continue;
+            };
+        }
+    }
+
+    fn proposeRaftBatchGroupAttempt(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        incoming_req: antfly.db.types.BatchRequest,
+        route: DataRaftBatchRoute,
+        leader_wait_ns: u64,
+        seeds: *SeedPreparationAttempt,
     ) !void {
         var req = incoming_req;
         const source_permit = req.replicationSourcePermit();
@@ -18409,7 +18464,7 @@ pub const DataServer = struct {
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = seedPreparationEligible(req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name));
+                    if (seed_preparation == null) seed_preparation = seeds.allowed and (seedPreparationEligible(req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
@@ -18541,6 +18596,7 @@ pub const DataServer = struct {
                         const remaining_ns = deadline_ns -| self.dataRaftMonotonicNs();
                         if (remaining_ns == 0) return error.LeaderUnavailable;
                         const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
+                        seeds.started = true;
                         prepared_json = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
                         req.prepared_enrichments_json = prepared_json;
                         try ensureDataRaftBatchRouteActive(route);
