@@ -15,9 +15,42 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 
+import pytest
+
 from helpers import wait_until
+
+
+def read_units(api, table, key, expected):
+    def ready():
+        response = api.query_table(
+            table,
+            {
+                "fields": [
+                    "unit_id",
+                    "text",
+                    "source_path",
+                    "tables",
+                    "blocks",
+                    "findings",
+                    "extraction_warning",
+                ],
+                "hierarchy": {
+                    "children": {
+                        "parent": {"level": "source", "id": key},
+                        "level": "unit",
+                    }
+                },
+                "order_by": [{"field": "_hierarchy.position"}],
+                "limit": 5,
+            },
+        )
+        units = [hit["_source"] for hit in response["responses"][0]["hits"]["hits"]]
+        return units if len(units) == expected else None
+
+    return wait_until(ready, timeout_s=60, interval_s=0.2)
 
 
 def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
@@ -58,34 +91,7 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
         }
     api.batch_write(table, inserts=inputs, sync_level="write")
 
-    def read_units(key, expected):
-        def ready():
-            response = api.query_table(
-                table,
-                {
-                    "fields": [
-                        "unit_id",
-                        "text",
-                        "source_path",
-                        "tables",
-                        "extraction_warning",
-                    ],
-                    "hierarchy": {
-                        "children": {
-                            "parent": {"level": "source", "id": key},
-                            "level": "unit",
-                        }
-                    },
-                    "order_by": [{"field": "_hierarchy.position"}],
-                    "limit": 5,
-                },
-            )
-            units = [hit["_source"] for hit in response["responses"][0]["hits"]["hits"]]
-            return units if len(units) == expected else None
-
-        return wait_until(ready, timeout_s=60, interval_s=0.2)
-
-    (csv,) = read_units("csv", 1)
+    (csv,) = read_units(api, table, "csv", 1)
     (grid,) = csv["tables"]
     assert (grid["origin"], grid["rows"], grid["columns"]) == ("native", 2, 4)
     assert [(c["column"], c["text"]) for c in grid["cells"] if c["row"] == 1] == [
@@ -96,7 +102,7 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
     ]
     assert all(c["header"] for c in grid["cells"][:4])
 
-    items, notes = read_units("xlsx", 2)
+    items, notes = read_units(api, table, "xlsx", 2)
     assert [items["source_path"], notes["source_path"]] == ["Line Items", "Notes"]
     (grid,) = items["tables"]
     cells = {(c["row"], c["column"]): c for c in grid["cells"]}
@@ -105,3 +111,48 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
     assert (cells[6, 5]["formula"], cells[6, 5]["value"]) == ("3*4", 12)
     assert cells[6, 6]["formula"] == "A2" and "value" not in cells[6, 6]
     assert "Inventory" in items["text"]
+
+
+@pytest.mark.skipif(
+    not os.environ.get("ANTFLY_E2E_LIGHTON_MODEL"),
+    reason="requires an installed LightOnOCR reader on the target server",
+)
+def test_stored_ocr_table_matches_live_reader(stateful_api):
+    api = stateful_api
+    table = "scanned_inventory"
+    reader = {
+        "provider": "antfly",
+        "model": os.environ["ANTFLY_E2E_LIGHTON_MODEL"],
+        "max_tokens": 512,
+    }
+    api.create_table(table)
+    api.put(
+        f"/tables/{table}/artifacts/units/enrichment",
+        {
+            "kind": "asset",
+            "field": "url",
+            "content_type": "application/json",
+            "producer_json": json.dumps(
+                {"type": "document_extraction", "config": {"ocr": {"reader": reader}}}
+            ),
+        },
+    )
+    image = (
+        Path(__file__).resolve().parents[2]
+        / "pkg/inference/scripts/qwen3vl/fixtures/ocr/landscape_table.png"
+    )
+    url = "data:image/png;base64," + base64.b64encode(image.read_bytes()).decode()
+    api.batch_write(table, inserts={"scan": {"url": url}}, sync_level="write")
+    (unit,) = read_units(api, table, "scan", 1)
+    response = api.s.post(
+        api.url.removesuffix("/db/v1") + "/ai/v1/read",
+        json={"model": reader["model"], "images": [{"url": url}], "max_tokens": 512},
+        timeout=180,
+    )
+    response.raise_for_status()
+    (page,) = response.json()["data"]
+    assert page["status"] == "complete"
+    (grid,) = page["tables"]
+    assert (grid["rows"], grid["columns"], grid["origin"]) == (5, 3, "transcription")
+    for key in ("text", "tables", "blocks", "findings"):
+        assert unit[key] == page[key]

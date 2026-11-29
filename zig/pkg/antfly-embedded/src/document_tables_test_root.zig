@@ -54,11 +54,13 @@ test "document table publication round trips native cells and the shared OCR fix
             defer a.free(report);
             var read = try std.json.parseFromSlice(std.json.Value, a, report, .{});
             defer read.deinit();
-            const actual = try std.json.Stringify.valueAlloc(a, parsed.value.object.get("tables").?, .{});
-            defer a.free(actual);
-            const expected = try std.json.Stringify.valueAlloc(a, read.value.object.get("tables").?, .{});
-            defer a.free(expected);
-            try std.testing.expectEqualStrings(expected, actual);
+            for ([_][]const u8{ "tables", "blocks", "findings" }) |field| {
+                const actual = try std.json.Stringify.valueAlloc(a, parsed.value.object.get(field).?, .{});
+                defer a.free(actual);
+                const expected = try std.json.Stringify.valueAlloc(a, read.value.object.get(field).?, .{});
+                defer a.free(expected);
+                try std.testing.expectEqualStrings(expected, actual);
+            }
             try std.testing.expectEqualStrings("interpretation", tables[1].object.get("origin").?.string);
             try std.testing.expectEqualStrings(source, saved.unit.text);
         } else try std.testing.expectEqualStrings(unit.tables_json.?, saved.unit.tables_json.?);
