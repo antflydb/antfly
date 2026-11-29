@@ -7356,11 +7356,11 @@ pub const CudaCompute = struct {
         const hook = cb.embedding_stage;
         const observe = stats != null or (if (hook) |active| active.copy_fn != null else false);
         const clock = if (observe) platform.time.monotonicNs() else 0;
-        var device = try allocStageSnapshotBuffer(self, bytes);
+        var device = try allocRetainedDeviceBuffer(self, bytes);
         errdefer releaseDeviceBuffer(self, &device);
         var mirror: buffer_mod.DeviceBuffer = .{};
         errdefer releaseDeviceBuffer(self, &mirror);
-        if (mirror_bytes != 0) mirror = try allocStageSnapshotBuffer(self, mirror_bytes);
+        if (mirror_bytes != 0) mirror = try allocRetainedDeviceBuffer(self, mirror_bytes);
         // An error after an enqueue must establish completion before releasing
         // either independently allocated destination. No source replay follows.
         errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -7420,20 +7420,6 @@ pub const CudaCompute = struct {
         while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.temp_buffer_mutex.unlock();
         return self.independentlyOwnedStagePlane(input.buffer, primary) and self.independentlyOwnedStagePlane(input.bf16_mirror, mirror);
-    }
-
-    fn allocStageSnapshotBuffer(self: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
-        // Skip execution arenas and learned/pinned ordinals. The returned
-        // ordinary allocation leaves the idle cache until its final CT closes.
-        while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-        defer self.temp_buffer_mutex.unlock();
-        const sequence = self.temp_trace_seq;
-        self.temp_trace_seq +%= 1;
-        const buffer = try allocUnpinnedDeviceBufferUnlocked(self, bytes, sequence, true, .required);
-        // The ordinary cache cannot contain arena/pinned aliases. Fail closed
-        // on a corrupted provenance contract, rather than publishing one.
-        if (buffer.borrowed or buffer.allocation_bytes < bytes) platform.inference_process_supervisor.restartWorker();
-        return buffer;
     }
 
     pub const CacheRetirementSelection = union(enum) {
@@ -10468,7 +10454,7 @@ pub const CudaCompute = struct {
         plan: *const CudaA4bSourceLoadPlan,
     ) !void {
         for (plan.sources.items) |source| {
-            var device = try allocDeviceBuffer(self, source.raw_bytes.len);
+            var device = try allocRetainedDeviceBuffer(self, source.raw_bytes.len);
             errdefer discardUnpublishedDeviceBuffer(self, &device);
             if (source.mmap_offset != null) {
                 c_file.MmapRegion.adviseBytesSequential(source.raw_bytes);
@@ -10495,7 +10481,7 @@ pub const CudaCompute = struct {
         }
         try sources.ensureTotalCapacity(self.allocator, plan.sources.items.len);
         for (plan.sources.items) |source| {
-            var device = try allocDeviceBuffer(self, source.raw_bytes.len);
+            var device = try allocRetainedDeviceBuffer(self, source.raw_bytes.len);
             errdefer discardUnpublishedDeviceBuffer(self, &device);
             const owned_name = try self.allocator.dupe(u8, source.name);
             sources.appendAssumeCapacity(.{ .name = owned_name, .buffer = device });
@@ -10753,12 +10739,12 @@ pub const CudaCompute = struct {
         const route_capacity = try checkedMul(max_a4b_prefill_rows, @as(usize, config.geometry.top_k));
         const hidden: usize = @intCast(config.geometry.hidden_size);
         const intermediate: usize = @intCast(config.geometry.expert_intermediate_size);
-        runtime.route_ids = try allocDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(u32)));
-        runtime.route_weights = try allocDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(f32)));
-        runtime.input_q8 = try allocDeviceBuffer(self, try checkedMul(try checkedMul(max_a4b_prefill_rows, hidden / 32), 36));
-        runtime.activated = try allocDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate), @sizeOf(f32)));
-        runtime.activated_q8 = try allocDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate / 32), 36));
-        runtime.expert_output = try allocDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, hidden), @sizeOf(f32)));
+        runtime.route_ids = try allocRetainedDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(u32)));
+        runtime.route_weights = try allocRetainedDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(f32)));
+        runtime.input_q8 = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(max_a4b_prefill_rows, hidden / 32), 36));
+        runtime.activated = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate), @sizeOf(f32)));
+        runtime.activated_q8 = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate / 32), 36));
+        runtime.expert_output = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, hidden), @sizeOf(f32)));
 
         std.log.info("cuda_a4b: resident upload start sources={d} source_mib={d} mmap_sources={d} access=offset_sorted_sequential", .{
             source_plan.sources.items.len,
@@ -10885,7 +10871,7 @@ pub const CudaCompute = struct {
 
         const shape = try self.allocator.dupe(i64, storage.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
+        var device = try allocRetainedDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -10924,7 +10910,7 @@ pub const CudaCompute = struct {
 
                 const shape = try self.allocator.dupe(i64, storage.shape);
                 errdefer self.allocator.free(shape);
-                var device = try allocDeviceBuffer(self, data.len * @sizeOf(f32));
+                var device = try allocRetainedDeviceBuffer(self, data.len * @sizeOf(f32));
                 errdefer discardUnpublishedDeviceBuffer(self, &device);
                 try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
                 try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -10942,7 +10928,7 @@ pub const CudaCompute = struct {
             const elem_count = try elementCountFromShape(storage.shape);
             const shape = try self.allocator.dupe(i64, storage.shape);
             errdefer self.allocator.free(shape);
-            var device = try allocDeviceBuffer(self, storage.raw_bytes.len);
+            var device = try allocRetainedDeviceBuffer(self, storage.raw_bytes.len);
             errdefer discardUnpublishedDeviceBuffer(self, &device);
             try copyMappedWeightFromHostTracked(self, device, storage.raw_bytes, if (storage.raw_mmap_backed) storage.raw_mmap_source_bytes else null);
             const gliner_f16 = self.gliner_q8_f16_mirrors and canUseF16TensorCoreWeights(self) and
@@ -10951,21 +10937,21 @@ pub const CudaCompute = struct {
             var tc_quant = if (gliner_f16) null else try self.prepareTensorCoreQuantOnUpload(storage.tensor_type, storage.shape, device, storage.raw_bytes);
             errdefer if (tc_quant) |*packed_quant| releaseDeviceBuffer(self, &packed_quant.buffer);
             var gliner_mirror = buffer_mod.DeviceBuffer{};
-            errdefer gliner_mirror.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &gliner_mirror);
             if (gliner_f16) {
                 try self.gliner_boundary_f16_mirrors.ensureUnusedCapacity(self.allocator, 1);
                 const half = try decodeGlinerQ8F16(self.allocator, storage);
                 defer self.allocator.free(half);
-                gliner_mirror = try allocDeviceBuffer(self, std.mem.sliceAsBytes(half).len);
+                gliner_mirror = try allocRetainedDeviceBuffer(self, std.mem.sliceAsBytes(half).len);
                 try copyFromHostTracked(self, gliner_mirror, std.mem.sliceAsBytes(half));
                 // H2D is asynchronous: keep bounded host staging alive until
                 // its upload has completed, including on the mirror route.
                 try synchronizeAndDrainDeferredDeviceFrees(self);
             }
             var bf16_mirror = buffer_mod.DeviceBuffer{};
-            errdefer bf16_mirror.free(&self.ctx);
+            errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
             if (cudaShouldAttachBf16MirrorToQ4Weight(self, owned_key, storage)) {
-                bf16_mirror = try allocDeviceBuffer(self, elem_count * @sizeOf(u16));
+                bf16_mirror = try allocRetainedDeviceBuffer(self, elem_count * @sizeOf(u16));
                 // Dequantize on device from the raw Q4_0 bytes already
                 // uploaded above — bit-identical to the host path and skips
                 // both the single-threaded host dequant and a second PCIe
@@ -11119,7 +11105,7 @@ pub const CudaCompute = struct {
             const block_count = try checkedMul(out_dim, row_blocks);
             const packed_bytes = try checkedMul(block_count, Q8_0_BLOCK_BYTES);
             if (raw_bytes.len != packed_bytes) return error.InvalidShape;
-            var device = try allocDeviceBuffer(self, packed_bytes);
+            var device = try allocRetainedDeviceBuffer(self, packed_bytes);
             errdefer discardUnpublishedDeviceBuffer(self, &device);
             self.kernels.launchPackQ8_0TensorCore(&self.ctx, device, raw_device, block_count) catch |err| switch (err) {
                 error.CudaKernelUnavailable => {
@@ -11162,7 +11148,7 @@ pub const CudaCompute = struct {
         };
         defer self.allocator.free(packed_quant.bytes);
 
-        var device = try allocDeviceBuffer(self, packed_quant.bytes.len);
+        var device = try allocRetainedDeviceBuffer(self, packed_quant.bytes.len);
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, packed_quant.bytes);
         self.dispatch_stats.note(
@@ -11203,7 +11189,7 @@ pub const CudaCompute = struct {
         if (tensor.data.len != try checkedMul(count, tensor.dtype.byteSize())) return error.InvalidShape;
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, tensor.data.len);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         errdefer if (upload_pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -11227,7 +11213,7 @@ pub const CudaCompute = struct {
         if (tensor.data.len != elem_count * @sizeOf(u16)) return error.InvalidShape;
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, tensor.data.len);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
         errdefer releaseDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, tensor.data);
         try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -11248,7 +11234,7 @@ pub const CudaCompute = struct {
         if (tensor.data.len != elem_count * @sizeOf(u16)) return error.InvalidShape;
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, tensor.data.len);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         var upload_pending = true;
         // The caller may own temporary host bytes. A failed copy/wait must
@@ -11277,7 +11263,7 @@ pub const CudaCompute = struct {
         if (tensor.mmap_source_bytes != null) c_file.MmapRegion.adviseBytesSequential(tensor.data);
         const shape = try dupeShape(self.allocator, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, tensor.data.len);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
         errdefer releaseDeviceBuffer(self, &device);
         var upload_pending = true;
         errdefer if (upload_pending) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
@@ -11299,7 +11285,7 @@ pub const CudaCompute = struct {
         if (tensor.data.len != try checkedMul(count, element_bytes)) return error.InvalidShape;
         const shape = try dupeShape(self.allocator, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, tensor.data.len);
+        var device = try allocRetainedDeviceBuffer(self, tensor.data.len);
         errdefer releaseDeviceBuffer(self, &device);
         var scan = c_file.MmapRegion.SequentialRead.begin(tensor.mmap_source_bytes, tensor.data);
         defer scan.deinit();
@@ -11334,9 +11320,9 @@ pub const CudaCompute = struct {
         if (tensor.data.len != try checkedMul(count, @sizeOf(u16))) return error.InvalidShape;
         const shape = try dupeShape(self.allocator, tensor.shape);
         errdefer self.allocator.free(shape);
-        var compact = try allocDeviceBuffer(self, tensor.data.len);
+        var compact = try allocRetainedDeviceBuffer(self, tensor.data.len);
         defer releaseDeviceBuffer(self, &compact);
-        var device = try allocDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
+        var device = try allocRetainedDeviceBuffer(self, try checkedMul(count, @sizeOf(f32)));
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, compact, tensor.data);
         // Finish the host copy before its borrowed backing bytes may disappear.
@@ -11363,7 +11349,7 @@ pub const CudaCompute = struct {
             reduced.* = @floatCast(value);
             if (!std.math.isFinite(reduced.*)) return error.UnsupportedGlinerCudaPrecision;
         }
-        var device = try allocDeviceBuffer(self, std.mem.sliceAsBytes(half).len);
+        var device = try allocRetainedDeviceBuffer(self, std.mem.sliceAsBytes(half).len);
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(half));
         try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -11380,7 +11366,7 @@ pub const CudaCompute = struct {
 
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
+        var device = try allocRetainedDeviceBuffer(self, bf16_data.len * @sizeOf(u16));
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(bf16_data));
         try synchronizeAndDrainDeferredDeviceFrees(self);
@@ -11407,17 +11393,17 @@ pub const CudaCompute = struct {
         const data = tensor.asFloat32();
         const shape = try self.allocator.dupe(i64, tensor.shape);
         errdefer self.allocator.free(shape);
-        var device = try allocDeviceBuffer(self, data.len * @sizeOf(f32));
+        var device = try allocRetainedDeviceBuffer(self, data.len * @sizeOf(f32));
         errdefer discardUnpublishedDeviceBuffer(self, &device);
         try copyFromHostTracked(self, device, std.mem.sliceAsBytes(data));
         var bf16_mirror = buffer_mod.DeviceBuffer{};
-        errdefer bf16_mirror.free(&self.ctx);
+        errdefer discardUnpublishedDeviceBuffer(self, &bf16_mirror);
         if (cudaHybridQ4Bf16WeightsEnabled() and isPleModelProjectionWeightName(owned_key) and tensor.shape.len == 2) {
             // Hybrid residency for the F32 PLE projection: keep F32 for the
             // decode path (graph-capture friendly) and a BF16 copy for
             // prefill cuBLASLt. Converted on device from the F32 weight
             // uploaded above (bit-identical RNE); host fallback below.
-            bf16_mirror = try allocDeviceBuffer(self, data.len * @sizeOf(u16));
+            bf16_mirror = try allocRetainedDeviceBuffer(self, data.len * @sizeOf(u16));
             var device_converted = false;
             if (cudaDeviceMirrorDequantEnabled()) {
                 if (self.kernels.launchF32ToBf16(&self.ctx, bf16_mirror, device, data.len)) {
@@ -18604,6 +18590,23 @@ test "CUDA greedy graph output lease remains armed for retry and consumes on ten
     freeTensor(&self, token);
     try std.testing.expect(self.debug_cuda_graph_slots[1].outputAvailable());
     try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0x5678), self.debug_cuda_graph_slots[1].outputStorage().ptr);
+}
+
+// Model weights, prepared model storage and escaped stage planes outlive
+// decoder iterations. They can reuse an idle allocation without consuming a
+// replay slot, workspace event or decoder sequence number.
+fn allocRetainedDeviceBuffer(self: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
+    if (bytes == 0) return .{};
+    if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeTempAlloc;
+    if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) {
+        self.debug_cuda_graph_capture_disabled = true;
+        return error.CudaGraphCaptureUnsafeTempAlloc;
+    }
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
+    const buffer = try allocUnpinnedDeviceBufferUnlocked(self, bytes, self.temp_trace_seq, true, .required);
+    if (buffer.borrowed or buffer.allocation_bytes < bytes) platform.inference_process_supervisor.restartWorker();
+    return buffer;
 }
 
 fn allocDeviceBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
@@ -45479,6 +45482,30 @@ test "CUDA unpublished F32 outputs retire through their declared workspace" {
     try std.testing.expect(scope.complete());
 }
 
+test "CUDA resident weight publication is independent of decoder ordinals and survives reset" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    compute.temp_slot_config = .{ .autoplan_enabled = true, .configured_period = 1 };
+    const name = "test.retained";
+    var tensor = try tensor_mod.Tensor.initFloat32(a, name, &.{ 1, 4 }, &.{ 1, -2, 3, 4 });
+    defer tensor.deinit();
+    const seq = compute.temp_trace_seq;
+    try compute.insertWeightFromTensor(try a.dupe(u8, name), &tensor);
+    const root = tensorFromCt(try cb.getWeight(name)).buffer;
+    try std.testing.expectEqual(seq, compute.temp_trace_seq);
+    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    var ephemeral = try allocDeviceBuffer(&compute, root.len);
+    try std.testing.expect(ephemeral.ptr != root.ptr);
+    releaseDeviceBuffer(&compute, &ephemeral);
+    try cb.beginRequest();
+    const actual = try cb.toFloat32(try cb.getWeight(name), a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ 1, -2, 3, 4 }, actual);
+}
+
 test "CUDA unpublished outputs return their live replay slot before physical retirement" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     var compute = try CudaCompute.testing.init(std.testing.allocator);
@@ -58142,8 +58169,10 @@ test "CUDA stage input handoff keeps actual independent planes and copies actual
     try std.testing.expect(compute.temp_pinned_slots.items.len != 0 and compute.temp_pinned_slots.items[0].in_use);
     try std.testing.expect(!try CudaCompute.keepEmbeddingStageInput(&cb, &compute, pinned));
     const copy_before = compute.stats.d2d_bytes;
+    const seq_before = compute.temp_trace_seq;
     const escaped = try CudaCompute.escapeEmbeddingStage(&cb, pinned, null);
     defer cb.free(escaped);
+    try std.testing.expectEqual(seq_before, compute.temp_trace_seq);
     try std.testing.expectEqual(copy_before + 16, compute.stats.d2d_bytes);
     try std.testing.expect(tensorFromCt(escaped).buffer.ptr != tensorFromCt(pinned).buffer.ptr);
     cb.free(pinned);
