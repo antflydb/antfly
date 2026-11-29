@@ -324,7 +324,7 @@ components:
           properties:
             type:
               type: string
-              enum: [pdf, html, text, email, docx, pptx, xlsx, archive, ocr, image, audio, transcript, unsupported]
+              enum: [pdf, html, text, email, docx, pptx, xlsx, csv, archive, ocr, image, audio, transcript, unsupported]
               description: |-
                 Extractor for matching sources. `image` is an alias of `ocr` and `transcript` of `audio`. An `ocr` route requires an `ocr` block and an `audio` route requires a `transcription` block; otherwise the configuration is rejected with `DocumentExtractionModelRequired`.
             unit:

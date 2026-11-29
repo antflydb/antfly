@@ -188,3 +188,65 @@ test "completion header skips large retained payloads" {
     try std.testing.expect(header.complete());
     try std.testing.expectEqual(@as(u64, 7), header.generation);
 }
+
+// Only the number of retained keys and descriptors is needed for eligibility.
+const ArrayLength = struct {
+    len: usize = 0,
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        if (try source.next() != .array_begin) return error.UnexpectedToken;
+        var count: usize = 0;
+        while (try source.peekNextTokenType() != .array_end) {
+            try source.skipValue();
+            count += 1;
+        }
+        _ = try source.next();
+        return .{ .len = count };
+    }
+};
+
+/// Replay a completed pre-table generation through ordinary, fenced publication.
+/// Source identity includes both the file and the extraction recipe.
+pub fn retainedOcrRoute(a: std.mem.Allocator, state: ?[]const u8, manifest: ?[]const u8, fingerprint: []const u8) !?[]const u8 {
+    const bytes = state orelse return null;
+    const Header = struct {
+        fingerprint: []const u8 = "",
+        chunk_unit_fingerprint_version: u32 = 0,
+        children_pending: bool = false,
+        unit_keys: ArrayLength = .{},
+        unit_descriptors: ArrayLength = .{},
+    };
+    const stored = std.json.parseFromSlice(Header, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null,
+    };
+    defer stored.deinit();
+    const meta = stored.value;
+    if (meta.children_pending or !std.mem.eql(u8, meta.fingerprint, fingerprint) or
+        (meta.chunk_unit_fingerprint_version != 5 and meta.chunk_unit_fingerprint_version != 6) or
+        meta.unit_keys.len == 0 or meta.unit_keys.len != meta.unit_descriptors.len) return null;
+    const summary = manifest orelse return null;
+    const header = try parseHeader(a, summary);
+    defer header.deinit();
+    if (header.value.state() != .complete) return null;
+    const route = header.value.route_type orelse return null;
+    for ([_][]const u8{ "pdf", "image", "ocr" }) |supported|
+        if (std.mem.eql(u8, supported, route)) return supported;
+    return null;
+}
+
+test "retained OCR backfill requires complete matching pre-table state" {
+    const a = std.testing.allocator;
+    const state =
+        \\{"fingerprint":"file-and-recipe","chunk_unit_fingerprint_version":6,"unit_keys":["p"],"unit_descriptors":[{"key":"p","fingerprint":"f"}]}
+    ;
+    const manifest =
+        \\{"route_type":"pdf","merge_status":"converged","generation":1}
+    ;
+    try std.testing.expectEqualStrings("pdf", (try retainedOcrRoute(a, state, manifest, "file-and-recipe")).?);
+    const pending = try std.mem.replaceOwned(u8, a, state, "\"fingerprint\"", "\"children_pending\":true,\"fingerprint\"");
+    defer a.free(pending);
+    try std.testing.expect(try retainedOcrRoute(a, pending, manifest, "file-and-recipe") == null);
+    try std.testing.expect(try retainedOcrRoute(a, state, manifest, "changed-source") == null);
+    try std.testing.expect(try retainedOcrRoute(a, state, "{}", "file-and-recipe") == null);
+}

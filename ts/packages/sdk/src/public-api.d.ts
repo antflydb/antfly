@@ -19419,7 +19419,7 @@ export interface components {
                  * @description Extractor for matching sources. `image` is an alias of `ocr` and `transcript` of `audio`. An `ocr` route requires an `ocr` block and an `audio` route requires a `transcription` block; otherwise the configuration is rejected with `DocumentExtractionModelRequired`.
                  * @enum {string}
                  */
-                type: "pdf" | "html" | "text" | "email" | "docx" | "pptx" | "xlsx" | "archive" | "ocr" | "image" | "audio" | "transcript" | "unsupported";
+                type: "pdf" | "html" | "text" | "email" | "docx" | "pptx" | "xlsx" | "csv" | "archive" | "ocr" | "image" | "audio" | "transcript" | "unsupported";
                 /** @description Unit type recorded for the extracted units, such as `page` or `transcript_segment`. */
                 unit?: string;
             };
@@ -26555,9 +26555,7 @@ export interface components {
                 [key: string]: unknown;
             }[];
             /** @description Tables owned by this region, including cells and provenance. */
-            tables?: {
-                [key: string]: unknown;
-            }[];
+            tables?: components["schemas"]["InferenceDocumentTable"][];
             /** @description Structured output owned by this region. */
             fields?: {
                 [key: string]: unknown;
@@ -26570,6 +26568,46 @@ export interface components {
             confidence?: number;
             /** @description Semantic label from layout analysis (e.g., text, title, table) */
             label?: string;
+        };
+        InferenceDocumentTableCell: {
+            row: number;
+            column: number;
+            /** @default 1 */
+            row_span?: number;
+            /** @default 1 */
+            column_span?: number;
+            /** @description Literal transcription or displayed cell text. */
+            text: string;
+            header?: boolean;
+            formula?: string;
+            /** @description Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group. */
+            shared_formula_id?: number;
+            /** @description Native worksheet scalar or cached formula result. */
+            value?: string | number | boolean;
+            bbox?: number[] | null;
+        };
+        InferenceDocumentTable: {
+            id: number;
+            rows: number;
+            columns: number;
+            cells: components["schemas"]["InferenceDocumentTableCell"][];
+            /** @enum {string} */
+            origin?: "native" | "transcription" | "interpretation" | "derived" | "estimated";
+            region_id?: number | null;
+            projection?: boolean;
+        };
+        InferenceDocumentMarkupBlock: {
+            /** @enum {string} */
+            kind: "heading" | "paragraph" | "list" | "table" | "code";
+            /** @description Inclusive UTF-8 byte offset in text. */
+            start: number;
+            /** @description Exclusive UTF-8 byte offset in text. */
+            end: number;
+            table_id?: number;
+            /** @description Original reader-supplied region label. */
+            grounding_label?: string;
+            /** @description Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom). */
+            bbox_1000?: number[];
         };
         InferenceReadResult: {
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
@@ -26604,9 +26642,8 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** @description Tables and cells in source coordinates with provenance. */
-            tables?: {
-                [key: string]: unknown;
-            }[];
+            tables?: components["schemas"]["InferenceDocumentTable"][];
+            blocks?: components["schemas"]["InferenceDocumentMarkupBlock"][];
             findings?: string[];
             /**
              * @description Extracted text from the image

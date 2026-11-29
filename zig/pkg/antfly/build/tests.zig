@@ -7729,6 +7729,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_manager_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
 
     const db_test_mod = makeLmdbModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const tables_test_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/document_tables_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    antfly_imports.configureEmbedded(b, tables_test_module, true);
+    const tabular_tests = b.addTest(.{
+        .root_module = tables_test_module,
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5" },
+    });
+    b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
+        .dependOn(&b.addRunArtifact(tabular_tests).step);
     const document_quality_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "db minimum chunk content", "db document quality policy", "enrichment chunker omits short text" },

@@ -1176,6 +1176,11 @@ from .inference_document_job_request import InferenceDocumentJobRequest
 from .inference_document_job_request_request import InferenceDocumentJobRequestRequest
 from .inference_document_job_state import InferenceDocumentJobState
 from .inference_document_job_usage import InferenceDocumentJobUsage
+from .inference_document_markup_block import InferenceDocumentMarkupBlock
+from .inference_document_markup_block_kind import InferenceDocumentMarkupBlockKind
+from .inference_document_table import InferenceDocumentTable
+from .inference_document_table_cell import InferenceDocumentTableCell
+from .inference_document_table_origin import InferenceDocumentTableOrigin
 from .inference_embed_request import InferenceEmbedRequest
 from .inference_embed_request_encoding_format import InferenceEmbedRequestEncodingFormat
 from .inference_embed_request_error_policy import InferenceEmbedRequestErrorPolicy
@@ -1291,7 +1296,6 @@ from .inference_read_result_kind import InferenceReadResultKind
 from .inference_read_result_origin import InferenceReadResultOrigin
 from .inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
 from .inference_read_result_status import InferenceReadResultStatus
-from .inference_read_result_tables_item import InferenceReadResultTablesItem
 from .inference_read_result_transform import InferenceReadResultTransform
 from .inference_request_limits_config import InferenceRequestLimitsConfig
 from .inference_rerank_object import InferenceRerankObject
@@ -1316,7 +1320,6 @@ from .inference_text_region import InferenceTextRegion
 from .inference_text_region_children_item import InferenceTextRegionChildrenItem
 from .inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
 from .inference_text_region_origin import InferenceTextRegionOrigin
-from .inference_text_region_tables_item import InferenceTextRegionTablesItem
 from .inference_tool import InferenceTool
 from .inference_tool_call_delta import InferenceToolCallDelta
 from .inference_tool_call_delta_type import InferenceToolCallDeltaType
@@ -4042,6 +4045,11 @@ __all__ = (
     "InferenceDocumentJobRequestRequest",
     "InferenceDocumentJobState",
     "InferenceDocumentJobUsage",
+    "InferenceDocumentMarkupBlock",
+    "InferenceDocumentMarkupBlockKind",
+    "InferenceDocumentTable",
+    "InferenceDocumentTableCell",
+    "InferenceDocumentTableOrigin",
     "InferenceEmbeddingBatchSummary",
     "InferenceEmbeddingContentInput",
     "InferenceEmbeddingGroup",
@@ -4157,7 +4165,6 @@ __all__ = (
     "InferenceReadResultOrigin",
     "InferenceReadResultRasterToSourceType0",
     "InferenceReadResultStatus",
-    "InferenceReadResultTablesItem",
     "InferenceReadResultTransform",
     "InferenceRequestLimitsConfig",
     "InferenceRerankObject",
@@ -4182,7 +4189,6 @@ __all__ = (
     "InferenceTextRegionChildrenItem",
     "InferenceTextRegionFieldsType0",
     "InferenceTextRegionOrigin",
-    "InferenceTextRegionTablesItem",
     "InferenceTool",
     "InferenceToolCallDelta",
     "InferenceToolCallDeltaType",
