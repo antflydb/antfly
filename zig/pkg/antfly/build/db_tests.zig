@@ -210,6 +210,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db successful asset publication clears terminal debt",
         "db artifact repair kind",
         "source vector sealed backup",
+        "source vector checkpoint serves filtered dense reads",
         "db shared repair completion",
         "db repair completion cannot clear debt behind terminal coverage",
         "db resolver workers recover pending journal targets after reopen without new writes",
