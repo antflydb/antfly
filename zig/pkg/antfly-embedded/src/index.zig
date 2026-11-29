@@ -230,7 +230,14 @@ pub const SegmentShared = struct {
     const deletion_writer_bit: u32 = 1 << 31;
 
     /// Private visibility state may borrow an immutable physical reader.
+    /// On a fork's cell (private tombstones over a shared physical
+    /// segment): the physical segment's owner entry, through which this cell
+    /// holds one reference. Always the owner, never another fork, so
+    /// repeated forks do not chain.
     physical_parent: ?*SegmentEntry = null,
+    /// On a physical cell: the one owner entry its forks reference, made by
+    /// the first fork and freed with this cell.
+    owner: std.atomic.Value(?*SegmentEntry) = .init(null),
 
     ref_count: u32,
     /// Visibility cells and physical readers may have independent owners.
@@ -621,10 +628,14 @@ fn publishReplacementMissingLiveCounts(
     doc_count: u32,
     deleted: ?*const roaring.RoaringBitmap,
     publish_increases: bool,
+    /// Counts computed for `deleted` ahead of time, by coverage position;
+    /// null where a coverage was not initialized then.
+    precomputed: []const ?u32,
 ) void {
-    for (shared.typed_doc_values_coverage) |*coverage| {
+    for (shared.typed_doc_values_coverage, 0..) |*coverage, i| {
         if (!coverage.initialized.load(.acquire) or coverage.physical_status != .sparse_live_doc_values) continue;
-        const replacement = missingLiveCount(coverage, doc_count, deleted);
+        const known: ?u32 = if (i < precomputed.len) precomputed[i] else null;
+        const replacement = known orelse missingLiveCount(coverage, doc_count, deleted);
         const current = coverage.missing_live_count.load(.acquire);
         if ((publish_increases and replacement > current) or (!publish_increases and replacement <= current)) {
             coverage.missing_live_count.store(replacement, .release);
@@ -744,16 +755,46 @@ pub const SegmentEntry = struct {
         const seg_id = self.id;
         const cleanup = self.shared.retired_cleanup;
         if (self.shared.physical_parent) |parent| {
+            // A fork's own cell goes; its reference on the physical segment
+            // is released through the owner, whose final release frees the
+            // segment, the owner and runs any retirement cleanup.
             destroyShared(alloc, self.shared);
             parent.releaseRef();
-            alloc.destroy(parent);
             return;
         }
+        const owner = self.shared.owner.load(.acquire);
         self.data.madviseDiscardCleanPages();
         self.reader.deinit();
         self.data.deinit(alloc);
         destroyShared(alloc, self.shared);
+        // `self` may be the owner: nothing below reads it.
+        if (owner) |entry| alloc.destroy(entry);
         if (cleanup) |c| c.run(seg_id);
+    }
+
+    /// The cell holding this segment's physical data: its own, or its
+    /// owner's when this entry is a fork.
+    pub fn physicalShared(self: *const SegmentEntry) *SegmentShared {
+        return if (self.shared.physical_parent) |owner| owner.shared else self.shared;
+    }
+
+    /// The owner entry forks of this segment reference, made once per
+    /// physical segment from the physical cell's allocator, which frees it.
+    /// It takes no reference itself: each fork's cell holds one on the
+    /// physical cell through it.
+    fn physicalOwner(self: *const SegmentEntry) !*SegmentEntry {
+        const cell = self.physicalShared();
+        if (cell.owner.load(.acquire)) |owner| return owner;
+        const alloc = cell.allocator;
+        const owner = try alloc.create(SegmentEntry);
+        // Query-bound reader state belongs to the entry that bound it.
+        owner.* = self.physical();
+        owner.shared = cell;
+        if (cell.owner.cmpxchgStrong(null, owner, .acq_rel, .acquire)) |winner| {
+            alloc.destroy(owner);
+            return winner.?;
+        }
+        return owner;
     }
 
     /// Number of live (non-deleted) documents.
@@ -944,7 +985,30 @@ pub const ReplacementSegmentData = struct {
     /// the replacement data. The caller retains ownership; IndexWriter clones
     /// the bitmap into the replacement SegmentShared cell.
     deleted: ?*const roaring.RoaringBitmap = null,
+    /// Like `deleted`, but moved into the cell instead of cloned (allocated
+    /// with the writer allocator). Publication clears it; an unpublished
+    /// replacement still owns it.
+    deleted_owned: ?roaring.RoaringBitmap = null,
 };
+/// A kept segment's replacement tombstones, published with a segment
+/// replacement (`IndexWriter.prepareSegmentsAgainst`). The bitmap is moved
+/// into the replacement snapshot's private cell for the segment.
+pub const KeptDeletion = struct {
+    id: u64,
+    bitmap: ?roaring.RoaringBitmap,
+
+    pub fn deinit(self: *KeptDeletion) void {
+        if (self.bitmap) |*bitmap| bitmap.deinit();
+        self.bitmap = null;
+    }
+};
+
+/// Undoes an unpublished fork (`buildSegmentReplacement`): its private cell
+/// and the parent entry, which took no reference yet.
+fn destroyFork(alloc: Allocator, seg: *SegmentEntry, previous: *SegmentShared) void {
+    SegmentEntry.destroyShared(alloc, seg.shared);
+    seg.shared = previous;
+}
 
 pub const RetiredSegmentCleanup = struct {
     ptr: *anyopaque,
@@ -4077,19 +4141,64 @@ pub const IndexWriter = struct {
         retired: []SegmentEntry,
         staging_alloc: Allocator,
         carried_count: usize,
+        /// Positions among the carried segments whose tombstones this
+        /// replacement replaces: each holds a private shared cell over the
+        /// same physical segment (`KeptDeletion`), so the snapshot publishes
+        /// membership and liveness together while older snapshots keep
+        /// theirs. Sorted by position.
+        forks: []const Fork = &.{},
         next_segment_id: u64,
         active: bool = true,
+        /// Prepared under the writer lock, which it still holds. A
+        /// preparation against a pinned snapshot (`prepareSegmentsAgainst`)
+        /// holds no lock and publishes only through `publishIfCurrent`.
+        locked: bool = true,
+        /// The snapshot an unlocked preparation was built from.
+        base: ?*const IndexSnapshot = null,
+
+        /// A kept segment given a private cell, at its position among the
+        /// carried segments, with the cell it replaced (restored on abort).
+        pub const Fork = struct { position: u32, previous: *SegmentShared };
+
+        /// Publishes an unlocked preparation if the writer still serves the
+        /// snapshot it was built from; otherwise discards it. The lock is
+        /// held only for the check and the swap.
+        pub fn publishIfCurrent(self: *PreparedSegmentReplacement) bool {
+            std.debug.assert(self.active and !self.locked);
+            const writer = self.writer;
+            writer.lockMutex();
+            self.locked = true;
+            if (@atomicLoad(*IndexSnapshot, &writer.current, .acquire) != self.base.?) {
+                self.abort();
+                return false;
+            }
+            self.snapshot.epoch = writer.next_epoch;
+            self.publish();
+            return true;
+        }
 
         pub fn publish(self: *PreparedSegmentReplacement) void {
-            std.debug.assert(self.active);
+            std.debug.assert(self.active and self.locked);
             const writer = self.writer;
             const old = @atomicLoad(*IndexSnapshot, &writer.current, .acquire);
 
-            for (self.snapshot.segments[0..self.carried_count]) |*seg| seg.retain();
+            // `forks` is sorted: one pass. A fork's cell is the snapshot's;
+            // the reference a carried segment would take goes to the
+            // physical segment, through its owner.
+            var next_fork: usize = 0;
+            for (self.snapshot.segments[0..self.carried_count], 0..) |*seg, i| {
+                if (next_fork < self.forks.len and self.forks[next_fork].position == i) {
+                    seg.shared.physical_parent.?.retain();
+                    next_fork += 1;
+                } else seg.retain();
+            }
+            if (self.forks.len > 0) self.staging_alloc.free(self.forks);
             for (self.retired) |*seg| {
                 seg.data.madviseDiscardCleanPages();
-                std.debug.assert(seg.shared.retired_cleanup == null);
-                seg.shared.retired_cleanup = if (writer.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
+                // On the physical cell: a fork's release frees only its own.
+                const physical_cell = seg.physicalShared();
+                std.debug.assert(physical_cell.retired_cleanup == null);
+                physical_cell.retired_cleanup = if (writer.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
             }
             if (self.retired.len > 0) self.staging_alloc.free(self.retired);
 
@@ -4104,6 +4213,8 @@ pub const IndexWriter = struct {
         pub fn abort(self: *PreparedSegmentReplacement) void {
             if (!self.active) return;
             const writer = self.writer;
+            for (self.forks) |fork| destroyFork(writer.alloc, &self.snapshot.segments[fork.position], fork.previous);
+            if (self.forks.len > 0) self.staging_alloc.free(self.forks);
             for (self.snapshot.segments[self.carried_count..]) |*seg| {
                 SegmentEntry.destroyShared(writer.alloc, seg.shared);
                 seg.reader.deinit();
@@ -4112,7 +4223,7 @@ pub const IndexWriter = struct {
             self.snapshot.global_total_field_len.deinit(writer.alloc);
             writer.alloc.destroy(self.snapshot);
             if (self.retired.len > 0) self.staging_alloc.free(self.retired);
-            writer.mu.unlock();
+            if (self.locked) writer.mu.unlock();
             self.active = false;
         }
     };
@@ -4285,9 +4396,7 @@ pub const IndexWriter = struct {
         for (snapshot_ref.segments, excluded) |*segment, mask| {
             if (mask.cardinality() == 0) continue;
             if (segment.reader.doc_count == 0 or mask.rank(segment.reader.doc_count) != mask.cardinality()) return error.InvalidSegment;
-            const parent = try self.alloc.create(SegmentEntry);
-            errdefer self.alloc.destroy(parent);
-            parent.* = segment.*;
+            const parent = try segment.physicalOwner();
             const shared = try SegmentEntry.createShared(self.alloc, segment.data, segment.reader.encoded());
             errdefer SegmentEntry.destroyShared(self.alloc, shared);
             shared.deleted = try mask.clone(self.alloc);
@@ -4661,8 +4770,9 @@ pub const IndexWriter = struct {
         // concurrently for segments old references.
         for (new_segments[0..carried_count]) |*seg| seg.retain();
         for (retired) |*seg| {
-            std.debug.assert(seg.shared.retired_cleanup == null);
-            seg.shared.retired_cleanup = if (self.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
+            const physical_cell = seg.physicalShared();
+            std.debug.assert(physical_cell.retired_cleanup == null);
+            physical_cell.retired_cleanup = if (self.retired_segment_cleanup) |cleanup| cleanup.retained() else null;
         }
         if (retired.len > 0) self.alloc.free(retired);
 
@@ -4876,7 +4986,43 @@ pub const IndexWriter = struct {
 
         self.lockMutex();
         errdefer self.mu.unlock();
+        return try self.buildSegmentReplacement(@atomicLoad(*IndexSnapshot, &self.current, .acquire), scratch_alloc, old_ids, replacements, &.{}, true);
+    }
 
+    /// `prepareSegmentsManyData`, also replacing kept segments' tombstones
+    /// in the same snapshot (`KeptDeletion`).
+    pub fn prepareSegmentsManyDataWithKept(self: *IndexWriter, old_ids: []const u64, replacements: []ReplacementSegmentData, kept: []KeptDeletion) !PreparedSegmentReplacement {
+        if (old_ids.len == 0 and replacements.len == 0 and kept.len == 0) return error.EmptySegmentReplacement;
+        self.lockMutex();
+        errdefer self.mu.unlock();
+        return try self.buildSegmentReplacement(@atomicLoad(*IndexSnapshot, &self.current, .acquire), self.alloc, old_ids, replacements, kept, true);
+    }
+
+    /// `prepareSegmentsManyDataWithScratch` against `base`, a snapshot the
+    /// caller keeps pinned, without the writer lock: the replacement
+    /// snapshot, its segment metadata, layout and field statistics are all
+    /// built here. Publish with `publishIfCurrent`.
+    pub fn prepareSegmentsAgainst(
+        self: *IndexWriter,
+        base: *IndexSnapshot,
+        scratch_alloc: Allocator,
+        old_ids: []const u64,
+        replacements: []ReplacementSegmentData,
+        kept: []KeptDeletion,
+    ) !PreparedSegmentReplacement {
+        if (old_ids.len == 0 and replacements.len == 0 and kept.len == 0) return error.EmptySegmentReplacement;
+        return try self.buildSegmentReplacement(base, scratch_alloc, old_ids, replacements, kept, false);
+    }
+
+    fn buildSegmentReplacement(
+        self: *IndexWriter,
+        old: *IndexSnapshot,
+        scratch_alloc: Allocator,
+        old_ids: []const u64,
+        replacements: []ReplacementSegmentData,
+        kept: []KeptDeletion,
+        locked: bool,
+    ) !PreparedSegmentReplacement {
         const replacement_readers = try scratch_alloc.alloc(segment_mod.SegmentReader, replacements.len);
         var replacement_readers_initialized: usize = 0;
         defer scratch_alloc.free(replacement_readers);
@@ -4892,8 +5038,6 @@ pub const IndexWriter = struct {
             if (replacement.data == .owned_view) replacement_readers[i].postings_loader = replacement.data.owned_view.postings_loader;
             replacement_readers_initialized += 1;
         }
-
-        const old = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
 
         var retiring = std.AutoHashMapUnmanaged(u64, void).empty;
         defer retiring.deinit(scratch_alloc);
@@ -4926,17 +5070,66 @@ pub const IndexWriter = struct {
             }
         }
 
+        // Kept segments whose tombstones change get a private cell over the
+        // same physical segment (as `shareMaskedImmutableSegments` does), so
+        // the new tombstones are visible exactly in this snapshot.
+        const Fork = PreparedSegmentReplacement.Fork;
+        const forks = try scratch_alloc.alloc(Fork, kept.len);
+        var forks_created: usize = 0;
+        errdefer {
+            for (forks[0..forks_created]) |fork| destroyFork(self.alloc, &new_segments[fork.position], fork.previous);
+            scratch_alloc.free(forks);
+        }
+        if (kept.len != 0) {
+            // Positions resolved once, not searched per changed segment.
+            var positions = std.AutoHashMapUnmanaged(u64, u32).empty;
+            defer positions.deinit(scratch_alloc);
+            try positions.ensureTotalCapacity(scratch_alloc, @intCast(keep_count));
+            for (new_segments[0..keep_count], 0..) |seg, i| positions.putAssumeCapacity(seg.id, @intCast(i));
+            for (kept) |*deletion| {
+                const position = positions.get(deletion.id) orelse return error.InvalidSegment;
+                const seg = &new_segments[position];
+                const owner = try seg.physicalOwner();
+                const shared = try SegmentEntry.createShared(self.alloc, seg.data, seg.reader.encoded());
+                if (deletion.bitmap) |bitmap| {
+                    if (bitmap.isEmpty()) deletion.deinit() else {
+                        shared.deleted = bitmap;
+                        shared.deleted_count.store(@intCast(bitmap.cardinality()), .release);
+                        deletion.bitmap = null;
+                    }
+                }
+                shared.physical_parent = owner;
+                forks[forks_created] = .{ .position = position, .previous = seg.shared };
+                seg.shared = shared;
+                forks_created += 1;
+            }
+            std.mem.sort(Fork, forks[0..forks_created], {}, struct {
+                fn less(_: void, a: Fork, b: Fork) bool {
+                    return a.position < b.position;
+                }
+            }.less);
+        }
+
         var cells_created: usize = 0;
         errdefer for (new_segments[keep_count .. keep_count + cells_created]) |*seg| {
             SegmentEntry.destroyShared(self.alloc, seg.shared);
         };
-        for (replacements, 0..) |replacement, i| {
+        for (replacements, 0..) |*replacement, i| {
             const shared = try SegmentEntry.createShared(self.alloc, replacement.data, &replacement_readers[i]);
             var shared_initialized = false;
             errdefer if (!shared_initialized) {
                 SegmentEntry.destroyShared(self.alloc, shared);
             };
-            if (replacement.deleted) |deleted| {
+            if (replacement.deleted_owned) |owned| {
+                if (owned.isEmpty()) {
+                    var empty = owned;
+                    empty.deinit();
+                } else {
+                    shared.deleted = owned;
+                    shared.deleted_count.store(@intCast(owned.cardinality()), .release);
+                }
+                replacement.deleted_owned = null;
+            } else if (replacement.deleted) |deleted| {
                 if (!deleted.isEmpty()) {
                     shared.deleted = try deleted.clone(self.alloc);
                     shared.deleted_count.store(@intCast(deleted.cardinality()), .release);
@@ -4986,7 +5179,8 @@ pub const IndexWriter = struct {
         new_snap.* = .{
             .alloc = self.alloc,
             .ref_count = 1,
-            .epoch = self.next_epoch,
+            // Unlocked, `publishIfCurrent` stamps it under the lock.
+            .epoch = if (locked) self.next_epoch else 0,
             .segments = new_segments,
             .global_total_field_len = global_field_lens,
             .term_doc_freq_cache_mu = .unlocked,
@@ -4998,7 +5192,8 @@ pub const IndexWriter = struct {
         };
         replacement_readers_initialized = 0;
         cells_created = 0;
-        var next_segment_id = self.next_segment_id;
+        // Publication takes the larger of this and the writer's own.
+        var next_segment_id: u64 = if (locked) self.next_segment_id else 0;
         for (replacements) |replacement| {
             if (!isLevel0SegmentId(replacement.id) and replacement.id >= next_segment_id) next_segment_id = replacement.id + 1;
         }
@@ -5008,7 +5203,10 @@ pub const IndexWriter = struct {
             .retired = retired,
             .staging_alloc = scratch_alloc,
             .carried_count = keep_count,
+            .forks = forks,
             .next_segment_id = next_segment_id,
+            .locked = locked,
+            .base = if (locked) null else old,
         };
     }
 
@@ -5027,41 +5225,44 @@ pub const IndexWriter = struct {
         var owned_bitmap = bitmap;
         const snap = @atomicLoad(*IndexSnapshot, &self.current, .acquire);
         for (snap.segments) |*seg| {
-            if (seg.id == seg_id) {
-                const replacement_deleted: u32 = @intCast(owned_bitmap.cardinality());
-                const current_deleted = seg.shared.deleted_count.load(.acquire);
-                // Restoring a document that lacks a value must make coverage
-                // non-queryable before its tombstone disappears. Additional
-                // deletions become queryable only after their tombstones are
-                // visible to executors.
-                publishReplacementMissingLiveCounts(seg.shared, seg.reader.doc_count, &owned_bitmap, true);
-                // When documents are restored, publish the larger count first;
-                // readers may over-fetch while the bitmap is replaced but can
-                // never under-fetch newly visible documents. For additional
-                // deletions, publish the tombstone first and lower the count
-                // afterward.
-                if (replacement_deleted < current_deleted) {
-                    seg.shared.deleted_count.store(replacement_deleted, .release);
-                }
-                {
-                    seg.shared.lockDeletionExclusive();
-                    defer seg.shared.unlockDeletionExclusive();
-                    if (seg.shared.deleted) |*d| {
-                        var old_del = d.*;
-                        old_del.deinit();
-                    }
-                    seg.shared.deleted = owned_bitmap;
-                }
-                if (replacement_deleted >= current_deleted) {
-                    seg.shared.deleted_count.store(replacement_deleted, .release);
-                }
-                publishReplacementMissingLiveCounts(seg.shared, seg.reader.doc_count, &seg.shared.deleted.?, false);
-                return;
-            }
+            if (seg.id == seg_id) return replaceDeletionLocked(seg, owned_bitmap, &.{});
         }
         // Ownership is transferred to this API even when recovery references
         // a segment that is no longer active.
         owned_bitmap.deinit();
+    }
+
+    /// Under the writer lock. Takes `bitmap`.
+    fn replaceDeletionLocked(seg: *SegmentEntry, bitmap: roaring.RoaringBitmap, missing_live: []const ?u32) void {
+        var owned_bitmap = bitmap;
+        const replacement_deleted: u32 = @intCast(owned_bitmap.cardinality());
+        const current_deleted = seg.shared.deleted_count.load(.acquire);
+        // Restoring a document that lacks a value must make coverage
+        // non-queryable before its tombstone disappears. Additional
+        // deletions become queryable only after their tombstones are
+        // visible to executors.
+        publishReplacementMissingLiveCounts(seg.shared, seg.reader.doc_count, &owned_bitmap, true, missing_live);
+        // When documents are restored, publish the larger count first;
+        // readers may over-fetch while the bitmap is replaced but can
+        // never under-fetch newly visible documents. For additional
+        // deletions, publish the tombstone first and lower the count
+        // afterward.
+        if (replacement_deleted < current_deleted) {
+            seg.shared.deleted_count.store(replacement_deleted, .release);
+        }
+        {
+            seg.shared.lockDeletionExclusive();
+            defer seg.shared.unlockDeletionExclusive();
+            if (seg.shared.deleted) |*d| {
+                var old_del = d.*;
+                old_del.deinit();
+            }
+            seg.shared.deleted = owned_bitmap;
+        }
+        if (replacement_deleted >= current_deleted) {
+            seg.shared.deleted_count.store(replacement_deleted, .release);
+        }
+        publishReplacementMissingLiveCounts(seg.shared, seg.reader.doc_count, &seg.shared.deleted.?, false, missing_live);
     }
 
     /// Delete a document by its external ID.
@@ -5331,6 +5532,9 @@ test "typed doc values coverage is lazy and retains compact sparse membership" {
     try std.testing.expectEqual(@as(u32, 62), cached.missing_live_count.load(.acquire));
 }
 
+// A refresh prepares the deletions of the segments it keeps, with their
+// coverage counts, outside the writer lock, and installs them in one pass:
+// each found at its prepared position, or searched for when it moved.
 test "typed doc values coverage admission honors cancellation deadline and contention" {
     const alloc = std.testing.allocator;
     const segment_bytes = try buildSparseTypedDocValuesTestSegment(alloc, 64);
@@ -5707,6 +5911,149 @@ test "retained snapshot remains readable after segment replacement" {
     defer alloc.free(current_results.hits);
     try std.testing.expectEqual(@as(usize, 2), current_results.hits.len);
     try std.testing.expectEqual(@as(usize, 1), writer.snapshot().segments.len);
+}
+
+// A replacement built without the writer lock against a pinned snapshot
+// publishes only while the writer still serves that snapshot.
+test "replacement prepared against a pinned snapshot publishes only if current" {
+    const alloc = std.testing.allocator;
+    const seg1 = try buildTestSegmentWithIds(alloc, &.{
+        .{ .id = "a", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+    });
+    defer alloc.free(seg1);
+    const seg2 = try buildTestSegmentWithIds(alloc, &.{
+        .{ .id = "b", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+    });
+    defer alloc.free(seg2);
+    var writer = try IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegment(seg1);
+
+    {
+        const base = writer.acquireSnapshot();
+        defer base.release();
+        var replacements = [_]ReplacementSegmentData{.{ .id = 10, .data = SegmentData.fromOwnedHeap(try alloc.dupe(u8, seg2)) }};
+        defer replacements[0].data.deinit(alloc);
+        var prepared = try writer.prepareSegmentsAgainst(base, alloc, &.{1}, &replacements, &.{});
+        defer prepared.abort();
+        // The writer moves on before the replacement publishes.
+        try writer.addSegment(seg2);
+        try std.testing.expect(!prepared.publishIfCurrent());
+        try std.testing.expectEqual(@as(usize, 2), writer.snapshot().segments.len);
+    }
+
+    const base = writer.acquireSnapshot();
+    defer base.release();
+    const epoch = base.epoch;
+    var replacements = [_]ReplacementSegmentData{.{ .id = 10, .data = SegmentData.fromOwnedHeap(try alloc.dupe(u8, seg2)) }};
+    var published = false;
+    defer if (!published) replacements[0].data.deinit(alloc);
+    var prepared = try writer.prepareSegmentsAgainst(base, alloc, &.{1}, &replacements, &.{});
+    defer prepared.abort();
+    published = prepared.publishIfCurrent();
+    try std.testing.expect(published);
+    const current = writer.snapshot();
+    try std.testing.expect(current.epoch > epoch);
+    try std.testing.expectEqual(@as(usize, 2), current.segments.len);
+    try std.testing.expectEqual(@as(u64, 10), current.segments[1].id);
+    try std.testing.expect(writer.next_segment_id > 10);
+    const results = try current.search(alloc, "body", &.{"alpha"}, 10);
+    defer alloc.free(results.hits);
+    try std.testing.expectEqual(@as(usize, 2), results.hits.len);
+}
+
+// A replacement publishes kept segments' new tombstones with its new
+// segments, in one snapshot: an older snapshot keeps its own tombstones, and
+// no reader of the new one sees the new copy without the old copy's death.
+test "replacement publishes kept tombstones with its segments" {
+    const alloc = std.testing.allocator;
+    const seg1 = try buildTestSegmentWithIds(alloc, &.{
+        .{ .id = "a", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+        .{ .id = "b", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+    });
+    defer alloc.free(seg1);
+    const seg2 = try buildTestSegmentWithIds(alloc, &.{
+        .{ .id = "a", .terms = &.{.{ .term = "beta", .freq = 1, .norm = 10 }} },
+    });
+    defer alloc.free(seg2);
+    var writer = try IndexWriter.init(alloc);
+    defer writer.deinit();
+    try writer.addSegment(seg1);
+
+    const before = writer.acquireSnapshot();
+    defer before.release();
+    var dead = roaring.RoaringBitmap.init(alloc);
+    try dead.add(0);
+    var kept = [_]KeptDeletion{.{ .id = before.segments[0].id, .bitmap = dead }};
+    defer for (&kept) |*item| item.deinit();
+    var replacements = [_]ReplacementSegmentData{.{ .id = 10, .data = SegmentData.fromOwnedHeap(try alloc.dupe(u8, seg2)) }};
+    var published = false;
+    defer if (!published) replacements[0].data.deinit(alloc);
+    var prepared = try writer.prepareSegmentsAgainst(before, alloc, &.{}, &replacements, &kept);
+    defer prepared.abort();
+    try std.testing.expectEqual(@as(u32, 2), before.liveDocCount());
+    published = prepared.publishIfCurrent();
+    try std.testing.expect(published);
+
+    // The overwrite: the old copy is dead exactly where the new one is live.
+    try std.testing.expectEqual(@as(u32, 2), before.liveDocCount());
+    const after = writer.acquireSnapshot();
+    defer after.release();
+    try std.testing.expectEqual(@as(usize, 2), after.segments.len);
+    try std.testing.expectEqual(@as(u32, 2), after.liveDocCount());
+    const alpha = try after.search(alloc, "body", &.{"alpha"}, 10);
+    defer alloc.free(alpha.hits);
+    try std.testing.expectEqual(@as(usize, 1), alpha.hits.len);
+    const old_alpha = try before.search(alloc, "body", &.{"alpha"}, 10);
+    defer alloc.free(old_alpha.hits);
+    try std.testing.expectEqual(@as(usize, 2), old_alpha.hits.len);
+}
+
+// Each refresh forks a segment's tombstones over its one physical owner, never
+// over the previous fork, so released generations go; and retiring a forked
+// segment runs its cleanup once, when its physical data is last released.
+test "forked segment tombstones share one physical owner and retire once" {
+    const alloc = std.testing.allocator;
+    const Deleted = struct {
+        var count: usize = 0;
+        fn delete(_: *anyopaque, _: u64) void {
+            count += 1;
+        }
+    };
+    Deleted.count = 0;
+    const seg1 = try buildTestSegmentWithIds(alloc, &.{
+        .{ .id = "a", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+        .{ .id = "b", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+        .{ .id = "c", .terms = &.{.{ .term = "alpha", .freq = 1, .norm = 10 }} },
+    });
+    defer alloc.free(seg1);
+    var writer = try IndexWriter.init(alloc);
+    defer writer.deinit();
+    var token: u8 = 0;
+    writer.setRetiredSegmentCleanup(.{ .ptr = &token, .delete = Deleted.delete });
+    try writer.addSegment(seg1);
+    const physical = writer.snapshot().segments[0].shared;
+    const id = writer.snapshot().segments[0].id;
+
+    for (0..3) |round| {
+        const base = writer.acquireSnapshot();
+        defer base.release();
+        var dead = roaring.RoaringBitmap.init(alloc);
+        try dead.add(@intCast(round));
+        var kept = [_]KeptDeletion{.{ .id = id, .bitmap = dead }};
+        defer for (&kept) |*item| item.deinit();
+        var prepared = try writer.prepareSegmentsAgainst(base, alloc, &.{}, &.{}, &kept);
+        defer prepared.abort();
+        try std.testing.expect(prepared.publishIfCurrent());
+        const forked = &writer.snapshot().segments[0];
+        try std.testing.expect(forked.shared != physical);
+        try std.testing.expectEqual(physical, forked.physicalShared());
+        try std.testing.expectEqual(physical, forked.shared.physical_parent.?.shared);
+        try std.testing.expectEqual(@as(u32, 2), writer.snapshot().liveDocCount());
+    }
+    // Retire the forked segment; its file goes once, with its data.
+    try writer.removeSegments(&.{id});
+    try std.testing.expectEqual(@as(usize, 1), Deleted.count);
 }
 
 test "empty index search" {

@@ -67,6 +67,12 @@ pub const Mutation = struct {
     is_delete: bool = false,
 };
 
+/// `Sink.changesSince`'s result: every changed record's state at `through`.
+pub const Changes = struct {
+    through: u64,
+    mutations: []Mutation,
+};
+
 /// An outstanding, not-yet-waited-on commit of a `.ride_along` `Sink.submit`
 /// (see `Sink.submitDeferred`). Opaque: `Backend` never needs to know what
 /// concrete thing `ptr` is (a `lite/docstore.zig` `Store.Ticket`'s container,
@@ -131,6 +137,14 @@ pub const Sink = struct {
     /// Like loadAllAlloc, with empty values allocated by the same allocator.
     loadKeysAlloc: ?*const fn (ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]Entry = null,
     deleteScope: ?*const fn (ptr: *anyopaque, scope: []const u8) anyerror!void = null,
+    /// Optional, with `changesSince`: the file's committed sequence now. A
+    /// load issued after this call reads at least through it.
+    committedSequence: ?*const fn (ptr: *anyopaque) u64 = null,
+    /// Optional: the records of `scope` other writers changed after
+    /// committed sequence `since`, with their values, enumerated and read
+    /// at one cut, and that cut's sequence. Null when the history from
+    /// `since` is no longer complete (a full load is needed).
+    changesSince: ?*const fn (ptr: *anyopaque, allocator: Allocator, scope: []const u8, since: u64) anyerror!?Changes = null,
     /// Optional (`null` for a `Sink` with no deferred path, e.g. the test
     /// fakes below): like `submit`, but for `durable = false` only, and
     /// never blocks waiting for the underlying group commit to apply --
@@ -390,6 +404,15 @@ pub const Options = struct {
 pub const Backend = struct {
     serialized_write_mutex: std.atomic.Mutex = .unlocked,
     allocator: Allocator,
+    /// Advances each time the mirror's state is replaced, under `mutex`:
+    /// work prepared against one state can tell whether it is still current.
+    state_epoch: std.atomic.Value(u64) = .init(0),
+    /// The committed sequence through which the mirror holds every other
+    /// writer's records (its own are applied as it commits): set by a full
+    /// load and advanced by a change refresh.
+    synced_through: std.atomic.Value(u64) = .init(0),
+    /// The sink keeps a change history, so `synced_through` means something.
+    synced_known: bool = false,
     sink: Sink,
     scope: []const u8,
     open_options: backend_types.OpenOptions,
@@ -432,6 +455,8 @@ pub const Backend = struct {
         const scope = try allocator.dupe(u8, options.scope);
         errdefer allocator.free(scope);
 
+        // Before the load: everything committed by then is in it.
+        const synced = sinkCommittedSequence(options.sink);
         var tree = try loadTree(allocator, options.sink, scope);
         errdefer tree.release(allocator);
 
@@ -443,7 +468,54 @@ pub const Backend = struct {
             .sink = options.sink,
             .open_options = options.backend,
             .state = rc,
+            .synced_through = .init(synced orelse 0),
+            .synced_known = synced != null,
         };
+    }
+
+    fn sinkCommittedSequence(sink: Sink) ?u64 {
+        const committed = sink.committedSequence orelse return null;
+        if (sink.changesSince == null) return null;
+        return committed(sink.ptr);
+    }
+
+    /// Other writers' records of this scope committed since the mirror was
+    /// last synced, with their current values: a refresh sized by the
+    /// change. Null when the sink keeps no such history or it is no longer
+    /// complete, so only a full load can refresh.
+    pub const SyncedChanges = struct {
+        arena: std.heap.ArenaAllocator,
+        mutations: []Mutation,
+        /// The committed sequence the changes run through.
+        through: u64,
+        /// The mirror's epoch before the values were read.
+        mirror_epoch: u64,
+
+        pub fn deinit(self: *SyncedChanges) void {
+            self.arena.deinit();
+            self.* = undefined;
+        }
+    };
+
+    pub fn changesSinceSync(self: *Backend, allocator: Allocator) !?SyncedChanges {
+        const changes_since = self.sink.changesSince orelse return null;
+        if (!self.synced_known) return null;
+        const since = self.synced_through.load(.acquire);
+        // Before the read: anything published into the mirror after it
+        // makes these changes stale.
+        const mirror_epoch = self.state_epoch.load(.acquire);
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const changes = (try changes_since(self.sink.ptr, arena.allocator(), self.scope, since)) orelse {
+            arena.deinit();
+            return null;
+        };
+        return .{ .arena = arena, .mutations = changes.mutations, .through = changes.through, .mirror_epoch = mirror_epoch };
+    }
+
+    /// The mirror now holds other writers' records through `through`.
+    pub fn noteSyncedThrough(self: *Backend, through: u64) void {
+        _ = self.synced_through.fetchMax(through, .acq_rel);
     }
 
     /// Fork the durable mirror for ordered preparation. The immutable tree
@@ -539,6 +611,7 @@ pub const Backend = struct {
     /// transactions keep the state they retained. Clears an invalidated
     /// mirror: it is current again.
     pub fn reloadMirror(self: *Backend) !void {
+        const synced = sinkCommittedSequence(self.sink);
         var tree = try loadTree(self.allocator, self.sink, self.scope);
         errdefer tree.release(self.allocator);
         const rc = try self.allocator.create(RcState);
@@ -546,9 +619,51 @@ pub const Backend = struct {
         lockBackend(self);
         const old = self.state;
         self.state = rc;
+        _ = self.state_epoch.fetchAdd(1, .acq_rel);
         releaseState(self.allocator, old);
         self.mutex.unlock();
+        if (synced) |through| self.synced_through.store(through, .release);
         self.mirror_invalid.store(false, .release);
+    }
+
+    /// A private, read-only backend over the same sink and scope, loaded
+    /// from the file's tip now. Reads of it never touch this mirror.
+    pub fn openTipView(self: *Backend, allocator: Allocator) !*Backend {
+        const view = try allocator.create(Backend);
+        errdefer allocator.destroy(view);
+        view.* = try Backend.init(allocator, .{ .sink = self.sink, .scope = self.scope, .backend = .{ .read_only = true } });
+        return view;
+    }
+
+    pub fn closeTipView(allocator: Allocator, view: *Backend) void {
+        view.close();
+        allocator.destroy(view);
+    }
+
+    /// Replaces this mirror's state with `view`'s, if the mirror is still
+    /// at `expected_epoch`: nothing was published into it since the view
+    /// was taken.
+    pub fn adoptTipView(self: *Backend, view: *Backend, expected_epoch: u64) bool {
+        lockBackend(view);
+        const next = view.state;
+        retainState(next);
+        view.mutex.unlock();
+        lockBackend(self);
+        if (self.state_epoch.load(.acquire) != expected_epoch) {
+            self.mutex.unlock();
+            lockBackend(view);
+            releaseState(view.allocator, next);
+            view.mutex.unlock();
+            return false;
+        }
+        const old = self.state;
+        self.state = next;
+        _ = self.state_epoch.fetchAdd(1, .acq_rel);
+        releaseState(self.allocator, old);
+        self.mutex.unlock();
+        self.synced_through.store(view.synced_through.load(.acquire), .release);
+        self.mirror_invalid.store(false, .release);
+        return true;
     }
 
     pub fn close(self: *Backend) void {
@@ -762,7 +877,10 @@ pub const Backend = struct {
         }
 
         pub fn publishDurable(self: *@This()) void {
-            self.inner.publishMirror();
+            // A bound batch stages no resolver, so it publishes no stamps,
+            // and publishing without stamps allocates nothing.
+            std.debug.assert(self.inner.staged_stamps.count() == 0);
+            self.inner.publishMirror() catch unreachable;
         }
 
         pub fn getManySorted(self: *@This(), keys: []const []const u8, values: []?[]const u8) !void {
@@ -895,7 +1013,7 @@ pub const Backend = struct {
         defer arena.deinit();
         const a = arena.allocator();
         var latest = std.ArrayListUnmanaged(Mutation).empty;
-        var keys = std.ArrayListUnmanaged([]const u8).empty;
+        var staged = std.ArrayListUnmanaged(StagedStamp).empty;
         const record = stamp != 0 and self.decisionsPending();
         {
             lockBackend(self);
@@ -905,13 +1023,89 @@ pub const Backend = struct {
                 if (stamp != 0 and epochTracked(m.namespace)) {
                     const key = try epochKeyAlloc(a, m.namespace, m.key);
                     if ((self.applied_stamps.get(key) orelse 0) > stamp) continue;
-                    if (record) try keys.append(a, key);
+                    if (record) try staged.append(a, .{ .key = key, .stamp = stamp });
                 }
                 try latest.append(a, m);
             }
         }
+        // Everything the stamps need is allocated before the mirror changes.
+        var owned = try self.ownStamps(staged.items);
+        defer owned.deinit(self.allocator);
+        {
+            lockBackend(self);
+            defer self.mutex.unlock();
+            try self.applied_stamps.ensureUnusedCapacity(self.allocator, @intCast(owned.keys.len));
+        }
         try self.applyExternallyCommittedMutations(latest.items);
-        if (keys.items.len != 0) try self.recordStamps(keys.items, stamp);
+        lockBackend(self);
+        defer self.mutex.unlock();
+        // Callers hold the index's apply guard, so nothing else records
+        // stamps in between; a failure here still leaves the mirror ahead of
+        // its stamps, which only a reload can repair.
+        self.insertStampsLocked(&owned) catch |err| {
+            self.invalidateMirror();
+            return err;
+        };
+    }
+
+    /// A key whose mirror value a decision at `stamp` set, staged with the
+    /// tree or mutations that apply it.
+    const StagedStamp = struct {
+        key: []const u8,
+        stamp: u64,
+    };
+
+    /// Backend-owned copies of staged stamp keys.
+    const OwnedStamps = struct {
+        keys: [][]u8 = &.{},
+        stamps: []u64 = &.{},
+
+        fn deinit(self: *OwnedStamps, allocator: Allocator) void {
+            for (self.keys) |key| allocator.free(key);
+            allocator.free(self.keys);
+            allocator.free(self.stamps);
+            self.* = .{};
+        }
+    };
+
+    fn ownStamps(self: *Backend, staged: []const StagedStamp) !OwnedStamps {
+        if (staged.len == 0) return .{};
+        var owned: OwnedStamps = .{};
+        errdefer owned.deinit(self.allocator);
+        owned.keys = try self.allocator.alloc([]u8, staged.len);
+        var made: usize = 0;
+        errdefer {
+            for (owned.keys[0..made]) |key| self.allocator.free(key);
+            self.allocator.free(owned.keys);
+            owned.keys = &.{};
+        }
+        for (staged, owned.keys) |item, *slot| {
+            slot.* = try self.allocator.dupe(u8, item.key);
+            made += 1;
+        }
+        owned.stamps = try self.allocator.alloc(u64, staged.len);
+        for (staged, owned.stamps) |item, *slot| slot.* = item.stamp;
+        return owned;
+    }
+
+    /// Under `mutex`. On success the map owns every key and `owned` is
+    /// empty; on failure the map is unchanged and `owned` keeps its keys.
+    fn insertStampsLocked(self: *Backend, owned: *OwnedStamps) !void {
+        if (owned.keys.len == 0) return;
+        try self.applied_stamps.ensureUnusedCapacity(self.allocator, @intCast(owned.keys.len));
+        for (owned.keys, owned.stamps) |key, stamp| {
+            const entry = self.applied_stamps.getOrPutAssumeCapacity(key);
+            if (entry.found_existing) {
+                self.allocator.free(key);
+                entry.value_ptr.* = @max(entry.value_ptr.*, stamp);
+            } else {
+                entry.key_ptr.* = key;
+                entry.value_ptr.* = stamp;
+            }
+        }
+        self.allocator.free(owned.keys);
+        self.allocator.free(owned.stamps);
+        owned.* = .{};
     }
 
     /// Whether mutations from a decision at `stamp` may overwrite `m`'s key.
@@ -926,28 +1120,14 @@ pub const Backend = struct {
     /// Owned keys and capacity are allocated before the map changes, so a
     /// failure leaves it as it was.
     fn recordStamps(self: *Backend, keys: []const []const u8, stamp: u64) !void {
-        const owned = try self.allocator.alloc([]u8, keys.len);
-        defer self.allocator.free(owned);
-        var made: usize = 0;
-        errdefer for (owned[0..made]) |key| self.allocator.free(key);
-        for (keys, owned) |key, *slot| {
-            slot.* = try self.allocator.dupe(u8, key);
-            made += 1;
-        }
+        const staged = try self.allocator.alloc(StagedStamp, keys.len);
+        defer self.allocator.free(staged);
+        for (keys, staged) |key, *item| item.* = .{ .key = key, .stamp = stamp };
+        var owned = try self.ownStamps(staged);
+        defer owned.deinit(self.allocator);
         lockBackend(self);
         defer self.mutex.unlock();
-        try self.applied_stamps.ensureUnusedCapacity(self.allocator, @intCast(keys.len));
-        for (owned) |key| {
-            const entry = self.applied_stamps.getOrPutAssumeCapacity(key);
-            if (entry.found_existing) {
-                self.allocator.free(key);
-                entry.value_ptr.* = @max(entry.value_ptr.*, stamp);
-            } else {
-                entry.key_ptr.* = key;
-                entry.value_ptr.* = stamp;
-            }
-        }
-        made = 0;
+        try self.insertStampsLocked(&owned);
     }
 
     /// No install can still be older than a recorded decision: drop them.
@@ -1005,11 +1185,26 @@ pub const Backend = struct {
             return state.state.get(namespace, key);
         }
 
+        /// `publish`, if the mirror is still at `expected_epoch`: the
+        /// replacement was built from that state.
+        pub fn publishIfEpoch(self: *PreparedMirror, expected_epoch: u64) bool {
+            const replacement = self.replacement orelse return self.backend.state_epoch.load(.acquire) == expected_epoch;
+            lockBackend(self.backend);
+            defer self.backend.mutex.unlock();
+            if (self.backend.state_epoch.load(.acquire) != expected_epoch) return false;
+            const old = self.backend.state;
+            self.backend.state = replacement;
+            _ = self.backend.state_epoch.fetchAdd(1, .acq_rel);
+            self.replacement = old;
+            return true;
+        }
+
         pub fn publish(self: *PreparedMirror) void {
             const replacement = self.replacement orelse return;
             lockBackend(self.backend);
             const old = self.backend.state;
             self.backend.state = replacement;
+            _ = self.backend.state_epoch.fetchAdd(1, .acq_rel);
             self.replacement = old;
             self.backend.mutex.unlock();
         }
@@ -1072,6 +1267,11 @@ pub const Backend = struct {
         // transaction ends, which is as long as a `get` result may be used.
         read_since_write: bool = false,
         borrowed_trees: std.ArrayListUnmanaged(ordered.Tree) = .empty,
+        // Stamps of the decisions this transaction's tree applies, keyed in
+        // `pending_arena`. They reach the backend only with the tree, in
+        // `publishMirror`: a tree that is never published leaves none.
+        // Keyed by namespace and key, with the newest stamp staged for it.
+        staged_stamps: std.StringHashMapUnmanaged(u64) = .empty,
 
         fn open(backend: *Backend, read_only: bool) !NamespaceTxn {
             if (backend.mirror_invalid.load(.acquire)) return error.IndexMirrorInvalid;
@@ -1237,20 +1437,37 @@ pub const Backend = struct {
                 // publishes, and that publish is what gets counted.
             }
 
+            // Committed: a mirror that cannot take this commit no longer
+            // matches the catalog, and must be reloaded before it serves.
+            errdefer self.backend.invalidateMirror();
+
             // The sink resolved at the tip: its decisions join the mirror.
             if (self.backend.sink.resolves) for (self.pending.items) |m| {
                 if (!isResolution(m.namespace)) continue;
                 try self.mirrorResolved(try resolverOf(m));
             };
 
-            self.publishMirror();
+            try self.publishMirror();
         }
 
-        fn publishMirror(self: *NamespaceTxn) void {
+        /// Swaps in this transaction's tree together with the stamps of the
+        /// decisions it applies, or neither.
+        fn publishMirror(self: *NamespaceTxn) !void {
             const rc = self.rc.?;
+            const staged = try self.pending_arena.allocator().alloc(StagedStamp, self.staged_stamps.count());
+            var entries = self.staged_stamps.iterator();
+            var i: usize = 0;
+            while (entries.next()) |entry| : (i += 1) staged[i] = .{ .key = entry.key_ptr.*, .stamp = entry.value_ptr.* };
+            var owned = try self.backend.ownStamps(staged);
+            defer owned.deinit(self.allocator);
             lockBackend(self.backend);
+            self.backend.insertStampsLocked(&owned) catch |err| {
+                self.backend.mutex.unlock();
+                return err;
+            };
             const old = self.backend.state;
             self.backend.state = rc;
+            _ = self.backend.state_epoch.fetchAdd(1, .acq_rel);
             releaseState(self.allocator, old);
             self.backend.mutex.unlock();
             self.rc = null;
@@ -1273,11 +1490,8 @@ pub const Backend = struct {
         }
 
         fn mirrorResolved(self: *NamespaceTxn, resolver: *Resolver) !void {
-            var arena = std.heap.ArenaAllocator.init(self.allocator);
-            defer arena.deinit();
-            var keys = std.ArrayListUnmanaged([]const u8).empty;
+            const arena = self.pending_arena.allocator();
             const record = resolver.stamp_backend != null and resolver.stamp != 0 and self.backend.decisionsPending();
-            defer if (keys.items.len != 0) self.backend.recordStamps(keys.items, resolver.stamp) catch self.backend.invalidateMirror();
             for (resolver.outputs.items) |m| {
                 if ((self.backend.tipReads() and isTipNamespace(m.namespace)) or isStagedOnly(m.namespace)) continue;
                 if (resolver.stamp_backend != null) {
@@ -1285,7 +1499,15 @@ pub const Backend = struct {
                     const latest = self.backend.decidedLatestLocked(m, resolver.stamp);
                     self.backend.mutex.unlock();
                     if (!latest) continue;
-                    if (record and epochTracked(m.namespace)) try keys.append(arena.allocator(), try epochKeyAlloc(arena.allocator(), m.namespace, m.key));
+                    if (epochTracked(m.namespace)) {
+                        const key = try epochKeyAlloc(arena, m.namespace, m.key);
+                        // A newer decision earlier in this commit set the key.
+                        if ((self.staged_stamps.get(key) orelse 0) > resolver.stamp) continue;
+                        if (record) {
+                            const entry = try self.staged_stamps.getOrPut(arena, key);
+                            entry.value_ptr.* = if (entry.found_existing) @max(entry.value_ptr.*, resolver.stamp) else resolver.stamp;
+                        }
+                    }
                 }
                 if (self.read_since_write) try self.borrowed_trees.ensureUnusedCapacity(self.allocator, 1);
                 const namespace: backend_types.Namespace = .{ .name = m.namespace };
@@ -1636,6 +1858,116 @@ test "native catalog backend records a key's first decision stamp as is and keep
     try backend.recordStamps(&.{"b"}, 2);
     try std.testing.expectEqual(@as(?u64, 5), backend.applied_stamps.get("a"));
     try std.testing.expectEqual(@as(?u64, 3), backend.applied_stamps.get("b"));
+}
+
+/// A `TestSink` that runs each commit's resolvers against its entries, as
+/// Lite's sink does at the file's tip, so the mirror applies them after the
+/// commit.
+const ResolvingTestSink = struct {
+    inner: TestSink,
+
+    fn submit(ptr: *anyopaque, scope: []const u8, mutations: []const Mutation, durable: bool) anyerror!void {
+        const self: *ResolvingTestSink = @ptrCast(@alignCast(ptr));
+        for (mutations) |m| {
+            if (isResolution(m.namespace)) {
+                const resolver = try resolverOf(m);
+                try resolver.run(.{ .ptr = self, .getFn = tipGet });
+                try TestSink.submit(&self.inner, scope, resolver.outputs.items, durable);
+                continue;
+            }
+            try TestSink.submit(&self.inner, scope, &.{m}, durable);
+        }
+    }
+
+    fn tipGet(ptr: *anyopaque, allocator: Allocator, namespace: ?[]const u8, key: []const u8) anyerror!?[]u8 {
+        const self: *ResolvingTestSink = @ptrCast(@alignCast(ptr));
+        const i = self.inner.findIndex(namespace, key) orelse return null;
+        return try allocator.dupe(u8, self.inner.entries.items[i].value);
+    }
+
+    fn loadAllAlloc(ptr: *anyopaque, allocator: Allocator, scope: []const u8) anyerror![]Entry {
+        const self: *ResolvingTestSink = @ptrCast(@alignCast(ptr));
+        return TestSink.loadAllAlloc(&self.inner, allocator, scope);
+    }
+
+    fn sink(self: *ResolvingTestSink) Sink {
+        return .{ .ptr = self, .submit = submit, .loadAllAlloc = loadAllAlloc, .resolves = true };
+    }
+};
+
+// Stamps describe published mirror state only. Whatever allocation fails
+// once the sink has committed a resolver's decision, the backend records no
+// stamp for the discarded tree, and a mirror left behind the catalog fails
+// closed. With no failure the decision's stamp lands with its value.
+test "native catalog backend publishes decision stamps only with the mirror that applies them" {
+    const a = std.testing.allocator;
+    const Decide = struct {
+        fn resolve(_: *anyopaque, _: TipReader, resolver: *Resolver) anyerror!void {
+            try resolver.put("doc_map", "doc:a", "v2");
+        }
+    };
+    var context: u8 = 0;
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = fail_index });
+        var sink_impl = ResolvingTestSink{ .inner = .{ .allocator = a } };
+        defer sink_impl.inner.deinit();
+        var backend = Backend.init(failing.allocator(), .{ .sink = sink_impl.sink(), .scope = "idx1" }) catch continue;
+        defer backend.close();
+        backend.beginPendingDecision();
+        defer backend.finishPendingDecision();
+        var resolver = Resolver.init(a, &context, Decide.resolve);
+        defer resolver.deinit();
+        resolver.stamp_backend = &backend;
+        var txn = backend.beginWrite() catch continue;
+        txn.stageResolver(&resolver) catch {
+            txn.abort();
+            continue;
+        };
+        txn.commit() catch {
+            txn.abort();
+            try std.testing.expectEqual(@as(u32, 0), backend.applied_stamps.count());
+            if (sink_impl.inner.findIndex("doc_map", "doc:a") != null) {
+                try std.testing.expect(backend.mirror_invalid.load(.acquire));
+            }
+            continue;
+        };
+        try std.testing.expectEqual(@as(?u64, resolver.stamp), backend.applied_stamps.get("doc_map\x00doc:a"));
+        var read = try backend.beginRead();
+        defer read.abort();
+        try std.testing.expectEqualStrings("v2", try read.get(.{ .name = "doc_map" }, "doc:a"));
+        break;
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+// One resolver deciding many keys stages each key's stamp once, in a map
+// keyed by namespace and key, rather than scanning what it staged so far.
+test "native catalog backend stages one stamp per key for a resolver with many outputs" {
+    const a = std.testing.allocator;
+    const key_count = 4096;
+    const Decide = struct {
+        fn resolve(_: *anyopaque, _: TipReader, resolver: *Resolver) anyerror!void {
+            var buf: [32]u8 = undefined;
+            for (0..key_count) |i| try resolver.put("doc_map", try std.fmt.bufPrint(&buf, "doc:{d}", .{i}), "v");
+        }
+    };
+    var sink_impl = ResolvingTestSink{ .inner = .{ .allocator = a } };
+    defer sink_impl.inner.deinit();
+    var backend = try Backend.init(a, .{ .sink = sink_impl.sink(), .scope = "idx1" });
+    defer backend.close();
+    backend.beginPendingDecision();
+    defer backend.finishPendingDecision();
+    var context: u8 = 0;
+    var resolver = Resolver.init(a, &context, Decide.resolve);
+    defer resolver.deinit();
+    resolver.stamp_backend = &backend;
+    var txn = try backend.beginWrite();
+    errdefer txn.abort();
+    try txn.stageResolver(&resolver);
+    try txn.commit();
+    try std.testing.expectEqual(@as(u32, key_count), backend.applied_stamps.count());
+    try std.testing.expectEqual(@as(?u64, resolver.stamp), backend.applied_stamps.get("doc_map\x00doc:4095"));
 }
 
 test "native catalog backend supports prefix cursors over a namespace" {

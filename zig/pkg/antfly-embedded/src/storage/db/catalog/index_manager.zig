@@ -947,15 +947,17 @@ const TextMergeScheduler = struct {
     }
 
     fn noteComplete(entry: *IndexManager.TextIndex) void {
+        // Merge debt measured on a stale view says nothing about the tip.
+        if (entry.tipRefreshRequired()) return;
         entry.compaction_pending.store(false, .release);
     }
 
-    fn select(self: *TextMergeScheduler, entries: []IndexManager.TextIndex) ?usize {
+    fn select(self: *TextMergeScheduler, entries: []IndexManager.TextIndex, now_ns: u64) ?usize {
         if (entries.len == 0) return null;
         const start = if (self.next_index < entries.len) self.next_index else 0;
         for (0..entries.len) |offset| {
             const idx = (start + offset) % entries.len;
-            if (entries[idx].compaction_pending.load(.acquire)) {
+            if (entries[idx].compaction_pending.load(.acquire) and entries[idx].merge_retry_after_ns.load(.acquire) <= now_ns) {
                 self.next_index = (idx + 1) % entries.len;
                 return idx;
             }
@@ -1983,6 +1985,22 @@ pub const IndexManager = struct {
         // producer admission sample this bit without taking every index's
         // apply mutex, so it must not be a plain concurrently-mutated bool.
         compaction_pending: std.atomic.Value(bool) = .init(false),
+        // A merge refused at the tip whose refresh could not run keeps the
+        // index pending; the scheduler skips it until this monotonic time.
+        // An inline publication that finishes clears it, so a deferred
+        // refresh is retried as soon as the view can advance.
+        merge_retry_after_ns: std.atomic.Value(u64) = .init(0),
+        merge_refresh_failures: std.atomic.Value(u32) = .init(0),
+        // The view is behind the tip: a merge was refused there and its
+        // refresh did not run. The next plan refreshes first, and the index
+        // stays pending until a refresh succeeds.
+        //
+        // Requests and coverage are generations: a refused merge adds a
+        // request, and a refresh covers the requests made before it read the
+        // tip. A request made while a refresh prepares stays pending.
+        tip_refresh_requested: std.atomic.Value(u64) = .init(0),
+        tip_refresh_covered: std.atomic.Value(u64) = .init(0),
+
         // A merge's byte reservation is sized from a point-in-time estimate,
         // but deletion deltas that commit while the merge builds also compete
         // inside that same fixed ceiling (see TextMergeBudgetAllocator). Under
@@ -1994,6 +2012,18 @@ pub const IndexManager = struct {
         // and has a narrower window to accumulate deltas in, and let it grow
         // back on success so steady state is unaffected.
         merge_segment_cap: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+
+        pub fn tipRefreshRequired(self: *const TextIndex) bool {
+            return self.tip_refresh_requested.load(.acquire) > self.tip_refresh_covered.load(.acquire);
+        }
+
+        pub fn requestTipRefresh(self: *TextIndex) void {
+            _ = self.tip_refresh_requested.fetchAdd(1, .acq_rel);
+        }
+
+        fn coverTipRefresh(self: *TextIndex, generation: u64) void {
+            _ = self.tip_refresh_covered.fetchMax(generation, .acq_rel);
+        }
 
         /// Default projections retain a native identity for every primary row,
         /// including rows with no text. Field and artifact projections have
@@ -7039,6 +7069,15 @@ pub const IndexManager = struct {
         }
         const generated_templates = try self.planGeneratedEnrichments(alloc, "", "{}", &.{}, &.{});
         errdefer enrichment_types.deinitGeneratedRequests(alloc, generated_templates);
+        for (generated_templates) |*template| {
+            if (template.kind != .dense_embedding or template.input_kind != .materialized_chunks or template.chunker_json.len == 0) continue;
+            var chunker = chunking_types.parseConfigFromSlice(alloc, template.chunker_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue, // Classification does not replace execution-time validation.
+            };
+            defer chunker.deinit(alloc);
+            template.model_aware_chunking = chunker.isModelAware();
+        }
         var group_sources = try @import("../group_source_mutations.zig").Plan.init(alloc, generated_templates);
         errdefer group_sources.deinit();
         const chunk_dependents = try alloc.alloc([]u32, generated_templates.len);
@@ -15588,6 +15627,24 @@ pub const IndexManager = struct {
         // finalization succeeds, so checkpoint and filesystem I/O need not hold
         // the catalog lock used by unrelated indexes.
         try apply_state.clearAppliedSequence(store, name);
+        // A native-catalog text backend keeps its records in the database
+        // file under each generation path's scope, not in the directories
+        // below. Delete them first, while the canonical directory's root
+        // pointer still names the active generation: a finalization
+        // interrupted after the directories went could no longer find it.
+        // Each step is idempotent, so a retry redoes whatever remains. The
+        // deletion is a new commit: reads pinned at an earlier checkpoint
+        // keep the retired generation until they end.
+        if (self.text_main_backend == .native_catalog) if (self.text_main_native_catalog_sink) |sink| {
+            if (active_path) |path| {
+                if (!std.mem.eql(u8, path, canonical_path)) try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, path);
+            }
+            try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, canonical_path);
+        };
+        if (builtin.is_test and test_interrupt_retired_storage_finalization.load(.acquire)) {
+            _ = test_retired_storage_finalization_interrupts.fetchAdd(1, .acq_rel);
+            return error.TestInterruptedFinalization;
+        }
         // Algebraic keyspaces are drained in bounded, cursor-backed outbox
         // phases before finalization reaches this filesystem-only tail.
         if (active_path) |path| {
@@ -15595,6 +15652,12 @@ pub const IndexManager = struct {
         }
         try self.deleteIndexDirUsingIoIfPresentFallible(canonical_path);
     }
+
+    /// Stops `finalizeRetiredIndexStorage` between its native-catalog scope
+    /// deletions and its directory deletions, as a crash there would.
+    /// Atomic: the cleanup job runs on a background thread.
+    pub var test_interrupt_retired_storage_finalization: std.atomic.Value(bool) = .init(false);
+    pub var test_retired_storage_finalization_interrupts: std.atomic.Value(usize) = .init(0);
 
     fn removeWithAtomicMutation(
         self: *IndexManager,
@@ -17797,18 +17860,36 @@ pub const IndexManager = struct {
             return .not_loaded;
         };
         defer self.alloc.free(name);
-        var guard = try self.lockManagedIndexApply(.{ .name = name, .kind = .full_text });
-        defer guard.unlock();
+        // The delta is read and built with only the catalog held, as the
+        // index's appliers hold it; the apply guard is taken to validate and
+        // install, and a delta made stale meanwhile is built again.
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
         const entry = self.textIndexEntry(name) orelse return .reopen;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const delta = try readScopeDelta(arena.allocator(), file, scope, keys);
-        entry.persistent.refreshPeerDelta(delta) catch |err| switch (err) {
-            error.UnsupportedRefresh => return .reopen,
-            else => return err,
-        };
-        return .refreshed;
+        for (0..4) |_| {
+            var prepared = (entry.persistent.preparePeerDelta(delta) catch |err| switch (err) {
+                error.UnsupportedRefresh => return .reopen,
+                else => return err,
+            }) orelse return .refreshed;
+            defer prepared.deinit(entry.persistent.alloc);
+            if (builtin.is_test) if (test_after_peer_delta_prepared) |hook| hook(entry);
+            self.lockAtomicWithBackoff(entry.apply_mutex);
+            defer entry.apply_mutex.unlock();
+            const installed = entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
+                error.UnsupportedRefresh => return .reopen,
+                else => return err,
+            };
+            if (installed) return .refreshed;
+        }
+        return .reopen;
     }
+
+    /// Runs between a connection refresh's preparation and its install,
+    /// with no lock of the index held.
+    pub var test_after_peer_delta_prepared: ?*const fn (entry: *TextIndex) void = null;
 
     /// Caller holds the catalog shared; this takes the index's own mutex.
     fn refreshSparseIndexFromTipCatalogLocked(self: *IndexManager, name: []const u8, scope: []const u8, keys: []const native_catalog_backend.Mutation, file: *RefreshFile) !ScopeRefresh {
@@ -18326,6 +18407,48 @@ pub const IndexManager = struct {
 
     /// A replicated LEANN index's write position at the time a `full_index`
     /// wait started.
+    /// Fingerprints the catalog inputs a `full_index` or `enrichments` wait
+    /// reads from the serving runtime rather than from the write's own
+    /// targets: group sources, whether a generated template is rooted in
+    /// primary documents, and the replicated LEANN graphs. A write admitted
+    /// under one fingerprint cannot prove its obligations under another.
+    pub fn visibilityObligationDigest(self: *IndexManager) !u64 {
+        var hash = std.hash.Wyhash.init(0x5649534f424c4947);
+        var pinned = try self.acquireWritePlanSnapshot();
+        defer pinned.release();
+        const plan = pinned.plan();
+        if (plan.group_sources) |group_plan| for (group_plan.entries) |entry| {
+            hash.update(entry.name);
+            hash.update(&entry.configuration);
+        };
+        var primary_rooted = false;
+        for (plan.generated_templates) |request| {
+            if (request.group_source_json.len == 0 and request.group_artifact_name.len == 0) primary_rooted = true;
+        }
+        hash.update(&.{ @intFromBool(self.hasGroupSources()), @intFromBool(primary_rooted), @intFromBool(self.leann_replication) });
+        if (self.leann_replication) {
+            self.catalog_mutex.lockShared();
+            defer self.catalog_mutex.unlockShared();
+            for (self.dense_indexes.items) |*entry| {
+                if (entry.index.leann == null) continue;
+                hash.update(entry.config.name);
+                hash.update(std.mem.asBytes(&internal_keys.derivedCoverageGenerationForConfig(entry.config.coverage_generation, entry.config.config_json)));
+            }
+        }
+        return hash.final();
+    }
+
+    /// Whether a write waiting at `sync_level` waits for replicated LEANN
+    /// graph coverage: only `full_index` does, and only with a replicated
+    /// LEANN index to cover.
+    pub fn waitOwesLeannCoverage(self: *IndexManager, sync_level: types.SyncLevel) bool {
+        if (sync_level != .full_index or !self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| if (entry.index.leann != null) return true;
+        return false;
+    }
+
     pub const LeannCoverageTarget = struct { name: []u8, seq: u64 };
 
     pub fn freeLeannCoverageTargets(alloc: Allocator, targets: []LeannCoverageTarget) void {
@@ -22510,7 +22633,22 @@ pub const IndexManager = struct {
         return stats;
     }
 
+    /// A deadline a caller's synchronous merge work runs within: checked
+    /// before each refresh and each merge attempt, a refused one included.
+    pub const WorkBudget = struct {
+        context: *const anyopaque,
+        check: *const fn (context: *const anyopaque) anyerror!void,
+
+        fn checkWithin(budget: ?WorkBudget) !void {
+            if (budget) |b| try b.check(b.context);
+        }
+    };
+
     pub fn runTextMergeScheduler(self: *IndexManager, max_steps: usize) !usize {
+        return self.runTextMergeSchedulerWithin(max_steps, null);
+    }
+
+    pub fn runTextMergeSchedulerWithin(self: *IndexManager, max_steps: usize, budget: ?WorkBudget) !usize {
         var completed: usize = 0;
         // Indexes whose publication was refused this pass. A refusal
         // (`EnrichmentWaitCanceled`) can be scoped to one index whose inputs
@@ -22524,6 +22662,7 @@ pub const IndexManager = struct {
             refused.deinit(self.alloc);
         }
         while (completed < max_steps) {
+            try WorkBudget.checkWithin(budget);
             var task = (try self.beginTextMergeTask()) orelse break;
             defer task.deinit(self.alloc);
             errdefer self.cancelTextMergeTask(&task);
@@ -27485,7 +27624,7 @@ pub const IndexManager = struct {
         }
         var attempts: usize = 0;
         while (attempts < self.text_indexes.items.len) : (attempts += 1) {
-            const idx = self.text_merge_scheduler.select(self.text_indexes.items) orelse return null;
+            const idx = self.text_merge_scheduler.select(self.text_indexes.items, now_ns) orelse return null;
             const entry = &self.text_indexes.items[idx];
             const has_in_flight = self.text_merge_scheduler.indexHasInFlight(entry.config.name);
             const maybe_task = self.beginTextMergeTaskForEntryWithPressure(entry, segment_cap, producer_waiting) catch |err| switch (err) {
@@ -27864,34 +28003,33 @@ pub const IndexManager = struct {
         };
         // Another process committed under this index (most often its own
         // merge of these inputs). Planned again from this view, the merge
-        // would fail the same way while a producer waits for it: take the
-        // index as committed first. The index is held here, by this merge or
-        // by the producer lending it. While this process's own inline
-        // installs are pending the refresh is refused; the view advances
-        // when they land, and their install schedules the next merge
-        // (`noteInlineTextPublicationSegments`), so none is scheduled here.
-        var replan = true;
-        if (scope_changed) {
+        // would fail the same way while a producer waits for it: the index
+        // is taken from the tip first. That reload can be long, and the
+        // caller may hold the database-wide apply lock, so it is only
+        // recorded here; `refreshTextIndexesBehindTip` runs it without that
+        // lock, and nothing is planned for the index until it has.
+        const refresh: TextMergeRefresh = if (scope_changed) refresh: {
             write_stage_profile.add(.merge_scope_changed, 0);
-            entry.persistent.refreshFromTip() catch |err| switch (err) {
-                error.UnsupportedRefresh => replan = false,
-                else => {
-                    logTextMergeFailure("refresh", task.index_name, err);
-                    replan = false;
-                },
-            };
-        }
+            entry.requestTipRefresh();
+            break :refresh .deferred;
+        } else .current;
         entry.merge_delta_mutex.unlock(entry.io);
         merge_delta_locked = false;
         if (index_apply_locked) entry.apply_mutex.unlock();
         index_apply_locked = false;
 
-        if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
-            TextMergeScheduler.noteComplete(entry);
-        } else if (replan) {
-            TextMergeScheduler.schedule(entry);
-        } else {
-            TextMergeScheduler.noteComplete(entry);
+        switch (refresh) {
+            .current => if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
+                TextMergeScheduler.noteComplete(entry);
+            } else {
+                TextMergeScheduler.schedule(entry);
+            },
+            // The view stays stale, so the index stays pending: planned
+            // again now, the merge would be refused the same way.
+            .deferred, .failed => TextMergeScheduler.schedule(entry),
+            // Only a versioned native-catalog index can refresh from the
+            // tip; any other sees no peer commits to catch up with.
+            .unsupported => TextMergeScheduler.noteComplete(entry),
         }
         if (applied) {
             self.text_merge_scheduler.noteAppliedMerge(
@@ -27909,6 +28047,142 @@ pub const IndexManager = struct {
             entry.merge_segment_cap.store(std.math.maxInt(u32), .release);
         }
         return applied;
+    }
+
+    const TextMergeRefresh = union(enum) {
+        current,
+        /// This process's inline installs are between commit and install;
+        /// the view advances when they land.
+        deferred,
+        /// The refresh itself failed; the payload counts consecutive failures.
+        failed: u32,
+        unsupported,
+    };
+
+    const text_merge_refresh_deferred_retry_ns: u64 = 10 * std.time.ns_per_ms;
+    const text_merge_refresh_max_backoff_ns: u64 = std.time.ns_per_s;
+
+    fn textMergeRefreshFailureBackoffNs(failures: u32) u64 {
+        const shift: u6 = @intCast(@min(failures -| 1, 7));
+        return @min(text_merge_refresh_deferred_retry_ns << shift, text_merge_refresh_max_backoff_ns);
+    }
+
+    /// Takes the index from the tip in two steps: the tip is read and the
+    /// refresh planned with none of the index's locks held, then validated
+    /// and installed under its apply and merge-delta locks. Until that
+    /// succeeds the index keeps its refresh request, behind a retry
+    /// backoff: 10 ms while this process's inline installs are in flight or
+    /// the index moved during preparation, exponential up to 1 s for a
+    /// refresh that failed. The catalog pins the index throughout.
+    fn refreshTextIndexForReplan(entry: *TextIndex, index_name: []const u8) TextMergeRefresh {
+        const now_ns = platform_time.monotonicNs();
+        // The requests this refresh answers: those made before it reads the tip.
+        const covers = entry.tip_refresh_requested.load(.acquire);
+        // From the changed records when their history is complete; the
+        // tip is read whole only when it is not.
+        if (entry.persistent.prepareRefreshFromChanges()) |maybe_changes| changes: {
+            var changes = maybe_changes orelse break :changes;
+            defer changes.deinit(entry.persistent.alloc);
+            if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
+            if (!entry.apply_mutex.tryLock()) {
+                entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+                return .deferred;
+            }
+            defer entry.apply_mutex.unlock();
+            entry.merge_delta_mutex.lockUncancelable(entry.io);
+            defer entry.merge_delta_mutex.unlock(entry.io);
+            switch (entry.persistent.installRefreshFromChanges(&changes) catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers)) {
+                .installed => {
+                    if (builtin.is_test) _ = text_change_refreshes.fetchAdd(1, .monotonic);
+                    entry.merge_refresh_failures.store(0, .release);
+                    entry.merge_retry_after_ns.store(0, .release);
+                    entry.coverTipRefresh(covers);
+                    return .current;
+                },
+                .stale => {
+                    entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+                    return .deferred;
+                },
+                .needs_tip => {},
+            }
+        } else |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        var prepared = entry.persistent.prepareRefreshFromTip() catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        defer prepared.deinit(entry.persistent.alloc);
+        if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
+        // A busy index is not waited on: the plan is discarded and retried.
+        if (!entry.apply_mutex.tryLock()) {
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        defer entry.apply_mutex.unlock();
+        // As at merge publication: in-flight merges see one deletion state.
+        entry.merge_delta_mutex.lockUncancelable(entry.io);
+        defer entry.merge_delta_mutex.unlock(entry.io);
+        const installed = entry.persistent.installPreparedRefreshFromTip(&prepared) catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        if (!installed) {
+            // Something reached the index while the plan was built.
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        entry.merge_refresh_failures.store(0, .release);
+        entry.merge_retry_after_ns.store(0, .release);
+        entry.coverTipRefresh(covers);
+        return .current;
+    }
+
+    /// Refreshes taken from changed records rather than the whole tip.
+    pub var text_change_refreshes: std.atomic.Value(u64) = .init(0);
+
+    /// Runs between a refresh's preparation and its install.
+    pub var test_after_tip_refresh_prepared: ?*const fn (entry: *TextIndex) void = null;
+
+    fn recordTipRefreshFailure(entry: *TextIndex, index_name: []const u8, err: anyerror, now_ns: u64, covers: u64) TextMergeRefresh {
+        if (err == error.UnsupportedRefresh and !entry.persistent.inlinePublicationsPending() and !entry.persistent.refreshesFromTip()) {
+            // No refresh can ever run: nothing it would answer stays owed.
+            entry.coverTipRefresh(covers);
+            return .unsupported;
+        }
+        if (err == error.UnsupportedRefresh and entry.persistent.inlinePublicationsPending()) {
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        logTextMergeFailure("refresh", index_name, err);
+        const failures = entry.merge_refresh_failures.fetchAdd(1, .acq_rel) +| 1;
+        entry.merge_retry_after_ns.store(now_ns +| textMergeRefreshFailureBackoffNs(failures), .release);
+        return .{ .failed = failures };
+    }
+
+    /// Takes every index a refused merge left behind the tip from the tip,
+    /// when its retry is due. Runs without the database-wide apply lock, and
+    /// holds an index's own locks only to install a refresh already read
+    /// and planned, so the reload stalls neither other indexes nor this
+    /// one's appliers. Callers run it before they plan merges.
+    pub fn refreshTextIndexesBehindTip(self: *IndexManager) void {
+        self.refreshTextIndexesBehindTipWithin(null) catch {};
+    }
+
+    pub fn refreshTextIndexesBehindTipWithin(self: *IndexManager, budget: ?WorkBudget) !void {
+        const now_ns = platform_time.monotonicNs();
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.text_indexes.items) |*entry| {
+            if (!entry.tipRefreshRequired()) continue;
+            try WorkBudget.checkWithin(budget);
+            if (entry.merge_retry_after_ns.load(.acquire) > now_ns) continue;
+            switch (refreshTextIndexForReplan(entry, entry.config.name)) {
+                .current, .unsupported => TextMergeScheduler.schedule(entry),
+                .deferred, .failed => {},
+            }
+        }
+    }
+
+    /// Some index still owes a refresh from the tip: merges planned for it
+    /// wait, and a synchronous drain is not done.
+    pub fn textTipRefreshPending(self: *IndexManager) bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.text_indexes.items) |*entry| if (entry.tipRefreshRequired()) return true;
+        return false;
     }
 
     pub fn cancelTextMergeTask(self: *IndexManager, task: *const TextMergeTask) void {
@@ -27966,6 +28240,11 @@ pub const IndexManager = struct {
         // index scheduled and let replay's completion notification retry it.
         if (!entry.apply_mutex.tryLock()) return error.IndexApplyBusy;
         defer entry.apply_mutex.unlock();
+        // A plan from a view known to be behind the tip would only be
+        // refused there again. The planner runs under the database-wide
+        // apply lock, so the reload is not done here but by
+        // `refreshTextIndexesBehindTip` first; until then, plan nothing.
+        if (entry.tipRefreshRequired()) return null;
 
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
@@ -28022,6 +28301,7 @@ pub const IndexManager = struct {
         };
         // Waiting level-0 records stay out of the tiered and forced plans,
         // which would otherwise fold them a few at a time.
+        var waiting_level0: usize = 0;
         if (level0_plan == null and !pressure) {
             var kept: usize = 0;
             for (infos.items) |info| {
@@ -28029,6 +28309,7 @@ pub const IndexManager = struct {
                 infos.items[kept] = info;
                 kept += 1;
             }
+            waiting_level0 = infos.items.len - kept;
             infos.shrinkRetainingCapacity(kept);
             if (infos.items.len < 2) return null;
         }
@@ -28042,9 +28323,11 @@ pub const IndexManager = struct {
             // segments so producer admission always has a merge in flight to
             // wait on instead of retrying TextMergeBackpressureTimeout
             // against a scheduler that gave up.
-            // Count only what the plan may take: waiting level-0 records would
-            // otherwise keep re-draining the same few merged segments.
-            if (!pressure and infos.items.len <= policy.max_segments_per_tier) return null;
+            // Debt is the index's live segment count, less waiting level-0
+            // records, which would otherwise keep re-draining the same few
+            // merged segments. Segments in flight or quarantined still count:
+            // the healthy rest is what can drain it.
+            if (!pressure and snap.segments.len - waiting_level0 <= policy.max_segments_per_tier) return null;
             self.text_merge_scheduler.forced_drains += 1;
             break :blk try text_index_maintenance.planForceDrainFromInfos(
                 self.alloc,
@@ -28543,11 +28826,22 @@ pub const IndexManager = struct {
     /// sequence; never compacts synchronously here, since that would
     /// defeat the inline path's whole point.
     pub fn noteInlineTextPublicationSegments(self: *IndexManager, entry: *TextIndex) !void {
+        // The view advanced: a merge waiting on it may plan again now.
+        entry.merge_retry_after_ns.store(0, .release);
         if (try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
             TextMergeScheduler.schedule(entry);
         } else {
             TextMergeScheduler.noteComplete(entry);
         }
+    }
+
+    /// An inline publication finished, installed or not. A merge whose
+    /// refresh it deferred may retry now; an aborted publication leaves no
+    /// install to schedule that retry.
+    pub fn noteInlineTextPublicationFinished(_: *IndexManager, entry: *TextIndex) void {
+        if (entry.merge_retry_after_ns.load(.acquire) == 0) return;
+        if (entry.persistent.inlinePublicationsPending()) return;
+        entry.merge_retry_after_ns.store(0, .release);
     }
 
     fn forceCompactTextIndexWithOptions(
@@ -37780,6 +38074,14 @@ pub fn configUsesExternalCoverage(alloc: Allocator, cfg: types.IndexConfig) !boo
     };
 }
 
+pub fn denseGeneratorChunkerJson(alloc: Allocator, raw: []const u8) ![]const u8 {
+    var generator = (try parseDenseGeneratorConfig(alloc, raw)) orelse return "";
+    defer generator.deinit(alloc);
+    const chunker = generator.chunker_json;
+    generator.chunker_json = &.{};
+    return chunker;
+}
+
 pub fn denseConfigDimensions(alloc: Allocator, cfg: types.IndexConfig) !u32 {
     if (cfg.kind != .dense_vector) return error.InvalidIndexConfiguration;
     const dense_cfg = try parseDenseConfig(alloc, cfg.config_json);
@@ -44053,6 +44355,64 @@ test "shorthand chunk and embedding enrichment compatibility includes source_tem
         .source_artifact_name = "body_chunks",
         .expected_dims = 384,
     }));
+}
+
+// A committed write that finishes on a replacement runtime compares this
+// digest with the one it was admitted under. An unrelated index leaves it
+// alone; a generated enrichment the wait would now include changes it.
+// Only a full_index wait covers replicated LEANN graphs, and only when there
+// is one: a write at any other level, or with none, keeps its continuation.
+test "a wait owes LEANN coverage only at full_index with a replicated LEANN index" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "leann-coverage-owed");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.initWithOptions(alloc, std.mem.span(path), .{ .leann_replication = true });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.full_index));
+
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "leann_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"algorithm\":\"leann\",\"leann\":{\"max_degree\":16,\"quantizer\":\"rabitq\",\"search_ef\":0,\"bound_scale\":1,\"batch_size\":0}}",
+    }});
+    try std.testing.expect((manager.denseIndex("leann_idx") orelse return error.IndexNotFound).index.leann != null);
+    try std.testing.expect(manager.waitOwesLeannCoverage(.full_index));
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.full_text));
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.enrichments));
+}
+
+test "visibility obligation digest covers generated enrichment templates and nothing else" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "visibility-obligation-digest");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    const empty = try manager.visibilityObligationDigest();
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "body_text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" }});
+    try std.testing.expectEqual(empty, try manager.visibilityObligationDigest());
+
+    try std.testing.expect(try manager.ensureEmbeddingEnrichment(.{
+        .name = "sparse_terms_v1",
+        .kind = .embedding,
+        .source_field = "title",
+        .vector_space = "test:sparse-terms-v1",
+    }));
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "sparse_union",
+        .kind = .sparse_vector,
+        .config_json = "{\"field\":\"embedding\",\"sources\":[{\"artifact\":\"sparse_terms_v1\"}]}",
+    }});
+    try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
+    try std.testing.expect(empty != try manager.visibilityObligationDigest());
 }
 
 test "generated target cache detects sparse and graph artifact consumers independently" {
@@ -50805,6 +51165,354 @@ test "text merge task carries concurrent deletes into publication" {
     const published = text_entry.persistent.snapshot();
     try std.testing.expect(published.segments.len < 12);
     try std.testing.expectEqual(@as(u64, 11), published.liveDocCount());
+}
+
+const StaleTextMergeFixture = struct {
+    alloc: Allocator,
+    sink: persistent_mod.InlinePublicationTestSink,
+    path_z: [:0]u8,
+    store: docstore_mod.DocStore,
+    manager: IndexManager,
+    peer: persistent_mod.PersistentIndex,
+    own_feed: persistent_mod.InlinePublicationTestSink.Feed,
+    peer_feed: persistent_mod.InlinePublicationTestSink.Feed,
+
+    /// One native-catalog text index with four single-document segments,
+    /// plus a second index on the same catalog standing in for a peer
+    /// process. The merge policy merges two segments at a time.
+    fn init(self: *StaleTextMergeFixture, alloc: Allocator, tmp: *std.testing.TmpDir) !void {
+        try self.initWith(alloc, tmp, false);
+    }
+
+    /// With `feed`, the catalog keeps a change history, as Lite's redo log.
+    fn initWith(self: *StaleTextMergeFixture, alloc: Allocator, tmp: *std.testing.TmpDir, feed: bool) !void {
+        self.alloc = alloc;
+        self.sink = .{ .allocator = alloc };
+        errdefer self.sink.deinit(alloc);
+        self.own_feed = .{ .sink = &self.sink, .origin = 1 };
+        self.peer_feed = .{ .sink = &self.sink, .origin = 2 };
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        self.path_z = try alloc.dupeSentinel(u8, path, 0);
+        errdefer alloc.free(self.path_z);
+        self.store = try docstore_mod.DocStore.open(alloc, self.path_z, .{});
+        errdefer self.store.close();
+        self.manager = try IndexManager.initWithOptions(alloc, path, .{
+            .text_main_backend = .native_catalog,
+            .text_main_native_catalog_sink = if (feed) self.own_feed.catalogSink() else self.sink.resolvingSink(),
+        });
+        errdefer self.manager.deinit();
+        self.manager.updateRange(.{ .start = "", .end = "" });
+        try self.manager.addAllNoBackfill(&self.store, &.{.{ .name = "ft", .kind = .full_text, .config_json = "{\"field\":\"title\"}" }});
+        const opts: IndexBatchOptions = .{ .compact_text = false, .defer_text_compaction = true };
+        for (0..4) |i| {
+            var key_buf: [32]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "doc:{d}", .{i});
+            var value_buf: [64]u8 = undefined;
+            const value = try std.fmt.bufPrint(&value_buf, "{{\"title\":\"stale merge {d}\"}}", .{i});
+            try self.store.putBatch(&.{.{ .key = key, .value = value }}, &.{});
+            try self.manager.indexTextBatchByNameWithOptions(&self.store, "ft", &.{.{ .key = key, .value = value }}, opts);
+        }
+        const entry = self.textEntry();
+        try std.testing.expect(entry.persistent.refreshesFromTip());
+        try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+        var peer_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}/peer", .{path}, 0);
+        self.peer = try persistent_mod.PersistentIndex.open(alloc, .{
+            .path = peer_path,
+            .main_backend = .native_catalog,
+            .main_native_catalog_sink = if (feed) self.peer_feed.catalogSink() else self.sink.resolvingSink(),
+        });
+        errdefer self.peer.close();
+        try self.peer.refreshFromTip();
+    }
+
+    fn deinit(self: *StaleTextMergeFixture) void {
+        self.peer.close();
+        self.manager.deinit();
+        self.store.close();
+        self.alloc.free(self.path_z);
+        self.sink.deinit(self.alloc);
+    }
+
+    fn textEntry(self: *StaleTextMergeFixture) *IndexManager.TextIndex {
+        return self.manager.textIndexEntry("ft").?;
+    }
+
+    /// The peer retires the task's inputs, as its own merge of them would.
+    fn peerRetiresInputs(self: *StaleTextMergeFixture, task: *const IndexManager.TextMergeTask) !void {
+        const ids = try IndexManager.textMergeSourceIds(self.alloc, task.source);
+        defer self.alloc.free(ids);
+        try std.testing.expect(try self.peer.removeSegmentsIfActive(ids));
+    }
+
+    /// The index serves exactly the peer's active segments.
+    fn expectPeerActiveSet(self: *StaleTextMergeFixture) !void {
+        const ours = self.textEntry().persistent.snapshot();
+        const theirs = self.peer.snapshot();
+        try std.testing.expectEqual(theirs.segments.len, ours.segments.len);
+        for (ours.segments, theirs.segments) |a, b| try std.testing.expectEqual(b.id, a.id);
+    }
+};
+
+// A merge whose inputs a peer retired is refused at the tip. Its completion,
+// which may hold the database-wide apply lock, only records that the index
+// is behind; nothing is planned until the refresh run outside that lock
+// takes the index from the tip, and the next plan starts from the peer's
+// segments instead of the stale inputs.
+test "text merge refused at a peer-advanced tip replans from the peer's segments" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    const stale_inputs = try IndexManager.textMergeSourceIds(alloc, task.source);
+    defer alloc.free(stale_inputs);
+    try fixture.peerRetiresInputs(&task);
+
+    // Built from the stale inputs, the output is refused at the tip.
+    var result = try IndexManager.executeTextMergeTask(alloc, &task);
+    defer result.deinit(alloc);
+    try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    const entry = fixture.textEntry();
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+    try std.testing.expect((try fixture.manager.beginTextMergeTask()) == null);
+
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expectEqual(@as(u64, 0), entry.merge_retry_after_ns.load(.acquire));
+
+    // The next plan names only segments the peer still serves.
+    if (try fixture.manager.beginTextMergeTask()) |next_value| {
+        var next = next_value;
+        defer next.deinit(alloc);
+        const next_inputs = try IndexManager.textMergeSourceIds(alloc, next.source);
+        defer alloc.free(next_inputs);
+        for (next_inputs) |id| for (stale_inputs) |stale| try std.testing.expect(id != stale);
+        fixture.manager.cancelTextMergeTask(&next);
+    }
+}
+
+// With the catalog's change history complete, the refresh reads only the
+// records the peer's merge changed: no full load of the catalog scope, and
+// the same active set as a refresh from the tip.
+// A synchronous drain's budget is checked before every attempt: once it is
+// spent, neither a refresh nor a merge starts, a refused merge (which
+// completes nothing) included.
+test "text merge work starts no attempt once its budget is spent" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const Spent = struct {
+        fn check(_: *const anyopaque) anyerror!void {
+            return error.EnrichmentWaitTimeout;
+        }
+    };
+    const spent: IndexManager.WorkBudget = .{ .context = &fixture, .check = Spent.check };
+    const entry = fixture.textEntry();
+    const segments = entry.persistent.snapshot().segments.len;
+
+    try std.testing.expectError(error.EnrichmentWaitTimeout, fixture.manager.runTextMergeSchedulerWithin(1, spent));
+    try std.testing.expectEqual(segments, entry.persistent.snapshot().segments.len);
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+
+    entry.requestTipRefresh();
+    try std.testing.expectError(error.EnrichmentWaitTimeout, fixture.manager.refreshTextIndexesBehindTipWithin(spent));
+    try std.testing.expect(entry.tipRefreshRequired());
+    // Within budget the same work runs.
+    try fixture.manager.refreshTextIndexesBehindTipWithin(null);
+    try std.testing.expect(!entry.tipRefreshRequired());
+}
+
+test "text merge refused at a peer-advanced tip refreshes from the changed records" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.initWith(alloc, &tmp, true);
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    try fixture.peerRetiresInputs(&task);
+    var result = try IndexManager.executeTextMergeTask(alloc, &task);
+    defer result.deinit(alloc);
+    try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    const entry = fixture.textEntry();
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    const loads = fixture.sink.full_loads;
+    const by_change = IndexManager.text_change_refreshes.load(.monotonic);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expectEqual(loads, fixture.sink.full_loads);
+    try std.testing.expectEqual(by_change + 1, IndexManager.text_change_refreshes.load(.monotonic));
+
+    // Once the history past the sync point is gone, the refresh reads the tip.
+    try fixture.sink.foreignPut("meta", "unrelated", "x");
+    fixture.sink.reclaimed_through = fixture.sink.sequence;
+    entry.requestTipRefresh();
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expect(fixture.sink.full_loads > loads);
+    try std.testing.expectEqual(by_change + 1, IndexManager.text_change_refreshes.load(.monotonic));
+}
+
+// While this process's own inline writes are between commit and install the
+// refresh is refused. The index keeps a required tip refresh: nothing clears
+// its pending state, and no merge is planned from the stale view. Once the
+// publication finishes, installed or aborted, the refresh runs and planning
+// resumes from the tip.
+test "text merge whose tip refresh is deferred refreshes before it plans again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+
+    var stale_inputs: []u64 = &.{};
+    defer alloc.free(stale_inputs);
+    {
+        var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+        defer task.deinit(alloc);
+        stale_inputs = try IndexManager.textMergeSourceIds(alloc, task.source);
+        try fixture.peerRetiresInputs(&task);
+        _ = entry.persistent.inline_in_flight.fetchAdd(1, .acq_rel);
+        var result = try IndexManager.executeTextMergeTask(alloc, &task);
+        defer result.deinit(alloc);
+        try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    }
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+
+    // Another inline publication installs; this one is still in flight. The
+    // install measures merge debt on the stale view and must not clear the
+    // pending state. The refresh it lets run is refused, and nothing is
+    // planned.
+    try fixture.manager.noteInlineTextPublicationSegments(entry);
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(entry.merge_retry_after_ns.load(.acquire) > platform_time.monotonicNs());
+    try std.testing.expect((try fixture.manager.beginTextMergeTask()) == null);
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+
+    // The publication is dropped without installing anything.
+    _ = entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
+    fixture.manager.noteInlineTextPublicationFinished(entry);
+    try std.testing.expectEqual(@as(u64, 0), entry.merge_retry_after_ns.load(.acquire));
+
+    // The refresh now takes the index from the tip, and the plan after it
+    // starts there.
+    fixture.manager.refreshTextIndexesBehindTip();
+    const next = try fixture.manager.beginTextMergeTask();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    if (next) |planned_value| {
+        var planned = planned_value;
+        defer planned.deinit(alloc);
+        const inputs = try IndexManager.textMergeSourceIds(alloc, planned.source);
+        defer alloc.free(inputs);
+        for (inputs) |id| for (stale_inputs) |stale| try std.testing.expect(id != stale);
+        fixture.manager.cancelTextMergeTask(&planned);
+    }
+}
+
+// The reload of an index from the tip is prepared without that index's
+// apply lock: with the lock held elsewhere, the refresh neither blocks nor
+// installs, and installs once the lock is free.
+test "text merge tip refresh never waits on the index apply lock" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+    {
+        var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+        defer task.deinit(alloc);
+        try fixture.peerRetiresInputs(&task);
+        var result = try IndexManager.executeTextMergeTask(alloc, &task);
+        defer result.deinit(alloc);
+        try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    }
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    // An applier holds the index.
+    try std.testing.expect(entry.apply_mutex.tryLock());
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+    entry.apply_mutex.unlock();
+
+    entry.merge_retry_after_ns.store(0, .release);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+}
+
+// A merge refused while a refresh prepares asks for a refresh of a newer
+// tip. The older plan can still install, but it answers only the requests
+// made before it read the tip: the newer one stays owed until a refresh
+// prepared after it lands.
+test "text merge tip refresh answers only the requests made before it read the tip" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+    entry.requestTipRefresh();
+
+    const Refusal = struct {
+        fn during(index: *IndexManager.TextIndex) void {
+            index.requestTipRefresh();
+        }
+    };
+    IndexManager.test_after_tip_refresh_prepared = Refusal.during;
+    fixture.manager.refreshTextIndexesBehindTip();
+    IndexManager.test_after_tip_refresh_prepared = null;
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    entry.merge_retry_after_ns.store(0, .release);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+}
+
+test "text merge refresh failures back off exponentially up to a second" {
+    try std.testing.expectEqual(IndexManager.text_merge_refresh_deferred_retry_ns, IndexManager.textMergeRefreshFailureBackoffNs(1));
+    try std.testing.expectEqual(4 * IndexManager.text_merge_refresh_deferred_retry_ns, IndexManager.textMergeRefreshFailureBackoffNs(3));
+    try std.testing.expectEqual(IndexManager.text_merge_refresh_max_backoff_ns, IndexManager.textMergeRefreshFailureBackoffNs(40));
 }
 
 test "text merge file provenance resolves deletion races off lock and retries read failures" {

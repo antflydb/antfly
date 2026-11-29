@@ -1223,6 +1223,7 @@ const EnrichmentAppendContext = struct {
     identity_visibility: ?*db_core.IdentityVisibilityState = null,
     cache_source: ?resolution_runtime_mod.CandidateSource = null,
     resolution_runtime: ?*resolution_runtime_mod.ResolutionRuntime = null,
+    resolution_encoding_admission: @import("artifact_publication_resolution.zig").EncodingAdmission = .{},
     promotion_runtime: ?*promotion_runtime_mod.PromotionRuntime = null,
 
     fn batchContext(self: *const EnrichmentAppendContext) BatchExecutionContext {
@@ -6587,6 +6588,7 @@ pub const DB = struct {
         const resources = self.core.batchExecutionResources();
         const context_value: EnrichmentAppendContext = .{
             .cache_source = self.resolution_candidate_source,
+            .resolution_encoding_admission = .{ .clock = self.backend_runtime.monotonicClock() },
             .alloc = self.runtime_alloc,
             .root_incarnation = self.root_incarnation,
             .artifact_publication_dispatcher = self.local_execution.artifact_publication_dispatcher,
@@ -8312,6 +8314,12 @@ pub const DB = struct {
         if (sequence != 0 and level != .propose and level != .write) {
             if (!self.executor.hasWorkers()) return error.EnrichmentSourceChanged;
             if (!self.replacementTargetsCurrent(continuation.targets)) return error.EnrichmentSourceChanged;
+            // Group sources, enrichment templates and LEANN graphs come from
+            // this runtime's catalog: they must be the ones the write was
+            // admitted under, or its wait could owe work it never had.
+            if (continuation.obligation_digest) |digest| {
+                if (digest != try self.core.index_manager.visibilityObligationDigest()) return error.EnrichmentSourceChanged;
+            }
             try self.executor.checkSyncLevelHealth(level);
             try self.markPrecomputedEnrichmentAppliedForSync(level, sequence);
             notifyExecutorForSyncLevelWithDenseBulkDeferral(self.async_context, self.executor, level, sequence, continuation.targets);
@@ -15165,6 +15173,12 @@ pub const DB = struct {
         return artifact;
     }
 
+    /// Metrics recorded by replay belong to the physical engine, which is
+    /// independently compiled in native server builds.
+    pub fn mergePhysicalPipelineMetrics(output: *@import("antfly_platform").document_pipeline_metrics.Snapshot) !void {
+        if (comptime storage_engine.enabled) try output.merge(storage_engine.pipelineMetricsSnapshot());
+    }
+
     pub fn getDocumentArtifactManifest(
         self: *DB,
         alloc: Allocator,
@@ -15204,6 +15218,22 @@ pub const DB = struct {
             stored_manifest = try self.core.getStoreValue(alloc, manifest_key);
         }
 
+        if (stored_manifest == null) {
+            if (try self.documentArtifactReprocessStatus(alloc, doc_key, artifact_name, 0, 0)) |reprocess| {
+                if (reprocess.status == .pending) {
+                    self.core.unlockApplyShared();
+                    apply_locked = false;
+                    if (replay_capture) |*lease| lease.release();
+                    if (primary_capture) |*lease| lease.release();
+                    var result = try producedAssetManifestAlloc(alloc, doc_key, artifact_name, try alloc.dupe(u8, ""), null, "");
+                    errdefer result.deinit(alloc);
+                    result.reprocess = reprocess;
+                    result.reprocess.?.worker = self.documentArtifactReprocessWorker();
+                    try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+                    return result;
+                }
+            }
+        }
         const manifest = stored_manifest orelse {
             var captured = (@import("dense_index_inspection.zig").capture(self, alloc, doc_key, artifact_name) catch |err| {
                 if (@import("privacy_read.zig").pending(err) or err == error.IndexRebuilding or err == error.DeadlineExceeded) return error.StorageReadTemporarilyUnavailable;
@@ -15235,10 +15265,69 @@ pub const DB = struct {
 
         manifest_owned = false;
         state_owned = false;
-        var result = try self.documentArtifactInspectionAlloc(alloc, doc_key, artifact_name, manifest, state);
+        var published_receipt: u64 = 0;
+        var result = try self.documentArtifactInspectionAlloc(alloc, doc_key, artifact_name, manifest, state, &published_receipt);
         errdefer result.deinit(alloc);
+        result.reprocess = try self.documentArtifactReprocessStatus(alloc, doc_key, artifact_name, result.generation, published_receipt);
+        self.core.unlockApplyShared();
+        apply_locked = false;
+        if (result.reprocess) |*reprocess| {
+            if (reprocess.status == .pending or reprocess.last_retry != null)
+                reprocess.worker = self.documentArtifactReprocessWorker();
+        }
         try row_policy_lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
         return result;
+    }
+
+    fn documentArtifactReprocessStatus(
+        self: *DB,
+        alloc: Allocator,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+        published_generation: u64,
+        published_receipt: u64,
+    ) !?types.DocumentArtifactReprocessStatus {
+        const intent = @import("artifact_reprocess_intent.zig");
+        const key = try intent.keyAlloc(alloc, doc_key, artifact_name);
+        defer alloc.free(key);
+        const raw = (try self.core.getStoreValue(alloc, key)) orelse return null;
+        defer alloc.free(raw);
+        const target = try intent.generation(raw);
+        const matches_config = blk: {
+            self.core.index_manager.catalog_mutex.lockShared();
+            defer self.core.index_manager.catalog_mutex.unlockShared();
+            const cfg = self.core.index_manager.getEnrichment(.asset, artifact_name) orelse break :blk false;
+            break :blk try intent.generationForConfig(raw, cfg.producer_json) != 0;
+        };
+        const receipt_key = try intent.receiptKeyAlloc(alloc, doc_key, artifact_name);
+        defer alloc.free(receipt_key);
+        const receipt = try self.core.getStoreValue(alloc, receipt_key);
+        defer if (receipt) |value| alloc.free(value);
+        const accepted_sequence = if (receipt) |value| intent.receiptSequence(value, raw) else null;
+        const status: @FieldType(types.DocumentArtifactReprocessStatus, "status") = if (accepted_sequence != null and intent.isPublished(accepted_sequence.?, target, published_receipt, published_generation))
+            .published
+        else if (!matches_config)
+            .superseded
+        else if (accepted_sequence == null and published_generation >= target)
+            .unverified
+        else
+            .pending;
+        return .{
+            .requested_generation = target,
+            .accepted_sequence = accepted_sequence,
+            .status = status,
+            .last_retry = if (accepted_sequence != null) intent.observeRetry(receipt.?) else null,
+        };
+    }
+
+    fn documentArtifactReprocessWorker(self: *DB) ?types.DocumentArtifactReprocessStatus.Worker {
+        // Optional telemetry must remain available during a blocked worker
+        // shutdown. Lifecycle owns the future, including its stop/join.
+        const mutex = &self.async_context.enrichment_lifecycle_mutex;
+        if (!mutex.tryLock()) return null;
+        defer mutex.unlock();
+        const runtime = self.enrichment_owner.bundle.runtime orelse return null;
+        return runtime.tryReprocessWorkerProgress(runtime.isStarted());
     }
 
     /// Builds the inspection entry for one stored asset value. Only document
@@ -15254,12 +15343,13 @@ pub const DB = struct {
         artifact_name: []const u8,
         value: []u8,
         state: ?[]u8,
+        receipt_out: ?*u64,
     ) !types.DocumentArtifactManifest {
         const content_type = (self.producedAssetContentTypeAlloc(alloc, artifact_name) catch |err| {
             alloc.free(value);
             if (state) |bytes| alloc.free(bytes);
             return err;
-        }) orelse return documentArtifactManifestFromJsonAlloc(alloc, doc_key, artifact_name, value, state);
+        }) orelse return documentArtifactManifestFromJsonAlloc(alloc, doc_key, artifact_name, value, state, receipt_out);
         return producedAssetManifestAlloc(alloc, doc_key, artifact_name, value, state, content_type);
     }
 
@@ -15321,7 +15411,7 @@ pub const DB = struct {
             };
             // Ownership of manifest_json and state moves into the inspection,
             // which frees both itself when it fails.
-            var artifact = try self.documentArtifactInspectionAlloc(alloc, doc_key, artifact_ref.name, manifest_json, state);
+            var artifact = try self.documentArtifactInspectionAlloc(alloc, doc_key, artifact_ref.name, manifest_json, state, null);
             errdefer artifact.deinit(alloc);
             try artifacts.append(alloc, artifact);
         }
@@ -15442,6 +15532,18 @@ pub const DB = struct {
         return self.reprocessDocumentArtifactWithCompletionWait(alloc, doc_key, artifact_name, false, false);
     }
 
+    pub fn reprocessDocumentArtifactAcceptance(
+        self: *DB,
+        alloc: Allocator,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+    ) !types.DocumentArtifactReprocessAcceptance {
+        if (comptime storage_engine.enabled) return storage_engine.call("reprocessDocumentArtifactAcceptance", .{ self, alloc, doc_key, artifact_name });
+        var sequence: u64 = 0;
+        const handled = try self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, false, false, &sequence);
+        return .{ .handled = handled, .accepted_sequence = if (sequence != 0) sequence else null };
+    }
+
     fn reprocessDocumentArtifactWithCompletionWait(
         self: *DB,
         alloc: Allocator,
@@ -15449,6 +15551,18 @@ pub const DB = struct {
         artifact_name: []const u8,
         wait_for_completion: bool,
         only_incomplete: bool,
+    ) !bool {
+        return self.reprocessDocumentArtifactWithSequence(alloc, doc_key, artifact_name, wait_for_completion, only_incomplete, null);
+    }
+
+    fn reprocessDocumentArtifactWithSequence(
+        self: *DB,
+        alloc: Allocator,
+        doc_key: []const u8,
+        artifact_name: []const u8,
+        wait_for_completion: bool,
+        only_incomplete: bool,
+        sequence_out: ?*u64,
     ) !bool {
         var cfg = (try self.getEnrichment(alloc, .asset, artifact_name)) orelse {
             if (only_incomplete) return error.InvalidArgument;
@@ -15483,6 +15597,7 @@ pub const DB = struct {
             .wait_for_sync_level = wait_for_completion,
             .force_generated_artifact_names = &force_artifacts,
             .force_only_incomplete_assets = only_incomplete,
+            .reprocess_sequence_out = sequence_out,
         });
         return true;
     }
@@ -27564,7 +27679,7 @@ pub const DB = struct {
             } else {
                 // Never drain a producer while the distributed cohort freezes
                 // replay. Admission must converge before capturing fences.
-                if (selected_indexes == null or selected_indexes.?.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture();
+                if (selected_indexes == null or selected_indexes.?.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
                 const managed = try self.core.managedIndexes(self.alloc);
                 defer {
                     for (managed) |index| self.alloc.free(@constCast(index.name));
@@ -36538,7 +36653,7 @@ pub const DB = struct {
                             null;
                         defer if (input_budget) |*budget| budget.deinit();
                         const input_alloc = if (input_budget) |*budget| budget.allocator() else self.alloc;
-                        fence.bind(input_alloc, &read, command) catch |err| {
+                        fence.bind(input_alloc, &read, command, anticipated.?.value.command.binding.effect_protocol >= inventory.scalar_window_retirement_protocol) catch |err| {
                             if (err == error.OutOfMemory) if (input_budget) |*budget| if (budget.denied()) return error.ResourceBudgetExceeded;
                             preparation_error = err;
                             input_preparation_error = true;
@@ -36621,7 +36736,7 @@ pub const DB = struct {
         if (ordered_value.value.command.binding.epoch != command.authority_epoch or
             !std.mem.eql(u8, &ordered_value.value.command.binding.digest, &command.catalog_digest) or
             !std.mem.eql(u8, &ordered_value.value.command.namespace, &namespace)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_catalog, &apply_held);
-        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < @as(u16, if (command.producer_scope_key.len == 0) 17 else 18)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held);
+        if (command.execution_identity != null and ordered_value.value.command.binding.effect_protocol < publication.executionIdentityEffectProtocol(command.producer_scope_key, command.mutations.len)) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .invalid_output, &apply_held);
         if (command.mode != .publish) {
             var txn = try self.core.store.beginWriteTxn();
             var txn_open = true;
@@ -36848,7 +36963,11 @@ pub const DB = struct {
                 try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.artifact_sources);
                 try publication.validateArtifactSources(alloc, txn, guard.command.namespace, guard.command.sources, guard.command.mutation_preconditions);
                 if (guard.chunk_fence) |fence| try fence.requireCurrent(txn);
-                if (guard.chunk_vector_fence) |fence| try fence.requireCurrent(txn);
+                if (guard.chunk_vector_fence) |fence| {
+                    try fence.requireCurrent(txn);
+                    if (fence.revalidate_window_plan) try fence.validateWindowPlan(alloc, txn, guard.command);
+                    try fence.stageWindowWitness(txn);
+                }
                 for (guard.asset_upstream_fences) |fence| try fence.requireCurrent(txn);
                 try publication.stageCoverage(alloc, txn, guard.command, guard.coverage);
                 try publication.stageReceipts(txn, guard.command, guard.sequence);
@@ -37916,7 +38035,7 @@ pub const DB = struct {
         if (fence.owner != @as(*const anyopaque, self) or !fence.primary.active or !fence.replay.active or fence.primary.admission != self.core.snapshot_admission or fence.replay.admission != self.core.snapshot_replay_admission) return error.CypherSnapshotRequired;
         try cancellation.check();
         try self.enforcePortableRuntimeGate();
-        if (names.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture();
+        if (names.len != 0) if (self.enrichment_runtime) |runtime| try runtime.requireHealthyForQueryCapture(true);
         const target = self.currentMaintenanceTargetSequence();
         for (names) |name| if (try self.core.loadAppliedSequence(alloc, name) < target) return error.CypherSnapshotNotReady;
         if (self.loadIndexRepairState(alloc)) |value| {
@@ -41214,12 +41333,95 @@ pub const DB = struct {
     }
 
     pub fn drainScheduledTextMerges(self: *DB) !void {
+        return self.drainScheduledTextMergesWithin(self.defaultVisibilityWait(.none));
+    }
+
+    /// Runs every scheduled text merge. A merge refused at the tip leaves
+    /// its index owing a refresh, which runs outside the apply lock; until
+    /// it lands nothing more is planned for that index, so the drain is not
+    /// done. Each pass releases the lock and retries within `wait`.
+    /// The budget is checked before each pass, while waiting for the apply
+    /// lock, and after each merge, so no pass starts past it.
+    pub fn drainScheduledTextMergesWithin(self: *DB, wait: derived_executor_mod.VisibilityWait) !void {
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
-        var snapshot_replay = try self.acquireSnapshotReplayMutation();
-        defer snapshot_replay.release();
-        try self.lockApplyForPortableRuntime();
-        defer self.core.unlockApply();
-        try self.core.drainScheduledTextMerges();
+        // A runtime without an Io still drains: it waits for the lock, and
+        // yields between passes, without timed slices.
+        const io = self.backend_runtime.controlIo() orelse self.backend_runtime.io();
+        while (true) {
+            try wait.check();
+            {
+                var snapshot_replay = try self.acquireSnapshotReplayMutationWithin(io, wait);
+                defer snapshot_replay.release();
+                // Every refresh and merge attempt starts within the budget, a
+                // refused merge (which completes nothing) included.
+                const budget = IndexManagerWorkBudget.of(&wait);
+                try self.core.index_manager.refreshTextIndexesBehindTipWithin(budget);
+                try wait.check();
+                try self.lockApplyForPortableRuntimeWithin(io, wait);
+                defer self.core.unlockApply();
+                while (try self.core.index_manager.runTextMergeSchedulerWithin(1, budget) != 0) {}
+            }
+            if (!self.core.index_manager.textTipRefreshPending()) return;
+            if (io) |runtime_io| try runtime_io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
+        }
+    }
+
+    const IndexManagerWorkBudget = struct {
+        fn of(wait: *const derived_executor_mod.VisibilityWait) index_manager_mod.IndexManager.WorkBudget {
+            return .{ .context = wait, .check = check };
+        }
+
+        fn check(context: *const anyopaque) anyerror!void {
+            const wait: *const derived_executor_mod.VisibilityWait = @ptrCast(@alignCast(context));
+            try wait.check();
+        }
+    };
+
+    /// `lockApplyForPortableRuntime`, retrying the lock in short slices
+    /// that each recheck `wait` (timed waits with an Io, yields without),
+    /// and failing rather than holding the lock past it.
+    pub fn lockApplyForPortableRuntimeWithin(self: *DB, maybe_io: ?std.Io, wait: derived_executor_mod.VisibilityWait) !void {
+        try self.enforcePortableRuntimeGate();
+        while (!self.core.tryLockApplyExclusive()) {
+            try wait.check();
+            const io = maybe_io orelse {
+                std.Thread.yield() catch {};
+                continue;
+            };
+            self.core.apply_mutex.lockExclusiveDeadlineIo(io, .fromNow(io, .{ .raw = .fromMilliseconds(10), .clock = .awake })) catch |err| switch (err) {
+                error.Timeout => continue,
+                else => return err,
+            };
+            break;
+        }
+        errdefer self.core.unlockApply();
+        try self.enforcePortableRuntimeGate();
+        // The last slice may have ended past the deadline.
+        try wait.check();
+    }
+
+    /// `acquireSnapshotReplayMutation`, waiting in short slices that each
+    /// recheck `wait`, and failing rather than holding a lease past it.
+    fn acquireSnapshotReplayMutationWithin(self: *DB, maybe_io: ?std.Io, wait: derived_executor_mod.VisibilityWait) !snapshot_admission_mod.SnapshotAdmission.MutationLease {
+        const admission = self.core.snapshot_replay_admission;
+        while (true) {
+            try wait.check();
+            if (admission.tryAcquireMutation()) |lease| {
+                var held = lease;
+                errdefer held.release();
+                try wait.check();
+                return held;
+            }
+            if (maybe_io) |io| try io.sleep(.fromMilliseconds(1), .awake) else std.Thread.yield() catch {};
+        }
+    }
+
+    /// The budget a visibility wait gets when its caller set none.
+    fn defaultVisibilityWait(self: *DB, cancellation: types.CancellationToken) derived_executor_mod.VisibilityWait {
+        const timeout_ms = if (self.enrichment_runtime) |runtime| runtime.syncWaitTimeoutMs() else defaultVisibilityWaitTimeoutMs();
+        const timeout_ns = std.math.mul(u64, timeout_ms, std.time.ns_per_ms) catch std.math.maxInt(u64);
+        const clock = self.backend_runtime.monotonicClock();
+        return .{ .cancellation = cancellation, .deadline_ns = clock.nowRealtimeNs() +| timeout_ns, .clock = clock };
     }
 
     /// Internal search-kernel indexing boundary. Source documents are already
@@ -42480,7 +42682,7 @@ pub const DB = struct {
                 // request retries before reading already-visible documents.
                 // Replay/apply fences below exclude publication while pinning;
                 // derived indexes still catch up to this exact primary cut.
-                try runtime.requireHealthyForQueryCapture();
+                try runtime.requireHealthyForQueryCapture(completion != .published_requests);
             }
             try self.runDerivedUntilWithVisibilityWait(stable_target, wait);
 
@@ -42581,7 +42783,7 @@ pub const DB = struct {
             // `.text_merge_drain` doc comment.
             const wal_trace_scope = wal_trace.scope(.text_merge_drain);
             defer wal_trace_scope.end();
-            try self.drainScheduledTextMerges();
+            try self.drainScheduledTextMergesWithin(self.defaultVisibilityWait(cancellation));
         }
     }
 
@@ -47056,7 +47258,7 @@ pub const DB = struct {
                     // to.
                     const wal_trace_scope = wal_trace.scope(.text_merge_drain);
                     defer wal_trace_scope.end();
-                    try self.drainScheduledTextMerges();
+                    try self.drainScheduledTextMergesWithin(wait);
                     try wait.check();
                 }
                 try self.waitForLeannGraphCoverage(wait);
@@ -62133,7 +62335,7 @@ fn renderDocumentPdfPagePngAlloc(
         );
         return rendered.png;
     }
-    var render_deadline = document_extraction_mod.PdfRenderDeadline.init(render_timeout_ms);
+    var render_deadline = document_extraction_mod.PdfOperationDeadline.init(render_timeout_ms);
     var session = try document_extraction_mod.PdfRenderSession.initWithDecodeLimitsAndCancellation(
         alloc,
         pdf_bytes,
@@ -62145,7 +62347,7 @@ fn renderDocumentPdfPagePngAlloc(
     );
     defer session.deinit();
     // Parsing and rasterization have independent wall-clock budgets.
-    render_deadline = document_extraction_mod.PdfRenderDeadline.init(render_timeout_ms);
+    render_deadline = document_extraction_mod.PdfOperationDeadline.init(render_timeout_ms);
     session.setCancellationProbe(render_deadline.probe());
     const rendered = try session.renderPagePngAdaptiveAlloc(alloc, page_number, dpi, max_pixels, max_dimension);
     return rendered.png;
@@ -62671,6 +62873,7 @@ fn documentArtifactManifestFromJsonAlloc(
     artifact_name: []const u8,
     manifest_json: []u8,
     state_json: ?[]u8,
+    receipt_out: ?*u64,
 ) !types.DocumentArtifactManifest {
     errdefer alloc.free(manifest_json);
     errdefer if (state_json) |value| alloc.free(value);
@@ -62679,6 +62882,7 @@ fn documentArtifactManifestFromJsonAlloc(
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidDocumentExtractionManifest;
     const object = parsed.value.object;
+    if (receipt_out) |out| out.* = (try jsonObjectOptionalU64(object, "reprocess_sequence")) orelse 0;
 
     const artifact_id = try artifact_ids.artifactPublicIdAlloc(alloc, .{
         .document_id = @constCast(doc_key),
@@ -67890,7 +68094,8 @@ const NoopResolutionHandoffPublishHook = struct {
 
 fn processOrderedResolutions(ctx_ptr: *anyopaque, alloc: Allocator, resolvers: []const resolution_runtime_mod.ResolverConfig, store: resolver_lib.ArtifactStore, provider: ?resolver_lib.CandidateProvider, changed_keys: []const []const u8, candidate_source: ?resolution_runtime_mod.CandidateSource, embedder: ?embedder_mod.DenseEmbedder) !bool {
     const ctx: *EnrichmentAppendContext = @ptrCast(@alignCast(ctx_ptr));
-    return @import("artifact_publication_resolution.zig").process(alloc, ctx.store, ctx.artifact_publication_dispatcher, resolvers, store, provider, changed_keys, candidate_source, embedder);
+    defer if (ctx.resolution_runtime) |runtime| runtime.notePublicationLimit(ctx.resolution_encoding_admission.hard_limit_blocked);
+    return @import("artifact_publication_resolution.zig").process(alloc, ctx.store, ctx.artifact_publication_dispatcher, ctx.index_manager.resource_manager, &ctx.resolution_encoding_admission, resolvers, store, provider, changed_keys, candidate_source, embedder);
 }
 
 fn appendResolutionRecord(ctx_ptr: *anyopaque, write: resolution_runtime_mod.RecordWrite) !u64 {
@@ -68085,7 +68290,14 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
     );
     defer ctx.alloc.free(artifact_key);
 
-    try recordArtifactRepairIssueContextDetailed(
+    const Guard = struct {
+        fn validate(ptr: *anyopaque, alloc: Allocator, txn: *docstore_mod.DocStore.Batch.BatchTxn) !void {
+            const proof: *const enrichment_runtime_mod.MediaFailureProof = @ptrCast(@alignCast(ptr));
+            try proof.validate(alloc, txn);
+        }
+    };
+    var proof = failure.media_proof;
+    try local_mutation.recordArtifactRepairIssueContextDetailedGuarded(
         async_ctx,
         artifact_kind,
         failure.index_name,
@@ -68101,6 +68313,7 @@ fn recordEnrichmentRequestFailure(ctx_ptr: *anyopaque, failure: enrichment_runti
         .enrichment_failed,
         failure.attempts,
         failure.error_name,
+        if (proof) |*value| .{ .ptr = value, .validate = Guard.validate } else null,
     );
 }
 
@@ -101060,11 +101273,28 @@ test "db public artifact reprocess accepts durable work despite unrelated provid
 
     // Both public endpoints acknowledge the committed request without waiting
     // for the unrelated retry debt. The repair queue still uses full_index.
-    try std.testing.expect(try db.reprocessDocumentArtifact(alloc, "doc:repair", "document_units_v1"));
+    const acceptance = try db.reprocessDocumentArtifactAcceptance(alloc, "doc:repair", "document_units_v1");
+    try std.testing.expect(acceptance.handled);
+    const receipt = acceptance.accepted_sequence orelse return error.TestUnexpectedResult;
     {
         var accepted = (try db.getDocumentArtifactManifest(alloc, "doc:repair", "document_units_v1")) orelse return error.TestUnexpectedResult;
         defer accepted.deinit(alloc);
         try std.testing.expectEqual(before.generation, accepted.generation);
+        const reprocess = accepted.reprocess orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqual(.pending, reprocess.status);
+        try std.testing.expectEqual(before.generation + 1, reprocess.requested_generation);
+        try std.testing.expectEqual(receipt, reprocess.accepted_sequence.?);
+        try std.testing.expect(!reprocess.worker.?.background_running);
+        try std.testing.expect(reprocess.worker.?.target_sequence > reprocess.worker.?.applied_sequence);
+    }
+    {
+        const lifecycle = &db.async_context.enrichment_lifecycle_mutex;
+        try std.testing.expect(lifecycle.tryLock());
+        defer lifecycle.unlock();
+        var accepted = (try db.getDocumentArtifactManifest(alloc, "doc:repair", "document_units_v1")) orelse return error.TestUnexpectedResult;
+        defer accepted.deinit(alloc);
+        try std.testing.expect(accepted.reprocess.?.worker == null);
+        try std.testing.expectEqual(receipt, accepted.reprocess.?.accepted_sequence.?);
     }
     // Public acceptance commits the request without entering inference. Neither
     // unrelated retries nor rejection by the requested provider can erase it.
@@ -101077,6 +101307,20 @@ test "db public artifact reprocess accepts durable work despite unrelated provid
     try std.testing.expect(!try db.reprocessDocumentArtifact(alloc, "doc:repair", "missing"));
     try std.testing.expect(!try db.reprocessDocumentEmbeddingArtifact(alloc, "missing", "dense_v1"));
 
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:first", .value = "{\"url\":\"data:text/plain;base64,YWxwaGE=\"}" }},
+        .sync_level = .write,
+    });
+    try std.testing.expect((try db.getDocumentArtifactManifest(alloc, "doc:first", "document_units_v1")) == null);
+    try std.testing.expect(try db.reprocessDocumentArtifact(alloc, "doc:first", "document_units_v1"));
+    {
+        var accepted = (try db.getDocumentArtifactManifest(alloc, "doc:first", "document_units_v1")) orelse return error.TestUnexpectedResult;
+        defer accepted.deinit(alloc);
+        try std.testing.expectEqual(@as(u64, 0), accepted.generation);
+        try std.testing.expectEqual(@as(u64, 1), accepted.reprocess.?.requested_generation);
+        try std.testing.expectEqual(.pending, accepted.reprocess.?.status);
+    }
+
     // Provider recovery lets the queued work finish; success did not discard it.
     gated.allowed_successes.store(100, .release);
     sleepNs(550 * std.time.ns_per_ms);
@@ -101084,6 +101328,10 @@ test "db public artifact reprocess accepts durable work despite unrelated provid
     var after = (try db.getDocumentArtifactManifest(alloc, "doc:repair", "document_units_v1")) orelse return error.TestUnexpectedResult;
     defer after.deinit(alloc);
     try std.testing.expectEqual(before.generation + 1, after.generation);
+    try std.testing.expectEqual(.published, after.reprocess.?.status);
+    try std.testing.expectEqual(after.generation, after.reprocess.?.requested_generation);
+    try std.testing.expectEqual(receipt, after.reprocess.?.accepted_sequence.?);
+    try std.testing.expect(after.reprocess.?.worker == null);
     const embedding_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, "doc:retry", "dense_v1");
     defer alloc.free(embedding_key);
     const embedding = try db.core.store.get(alloc, embedding_key);
@@ -101278,6 +101526,25 @@ test "db document extraction manifest inspection and reprocess API" {
     var after = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")) orelse return error.TestUnexpectedResult;
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 2), after.generation);
+    // A published manifest can coexist with retry diagnostics for the same
+    // accepted attempt. Polling the artifact must still expose that history.
+    const intent = @import("artifact_reprocess_intent.zig");
+    const receipt_key = try intent.receiptKeyAlloc(alloc, "doc:a", "document_units_v1");
+    defer alloc.free(receipt_key);
+    const old_receipt = try db.core.store.get(alloc, receipt_key);
+    defer alloc.free(old_receipt);
+    const observation: intent.RetryObservation = .{
+        .retry_at_ms = 20_000,
+        .reason = .provider_retry_after,
+        .stage = .ocr,
+        .error_code = intent.RetryErrorCode.init("ReadRateLimited"),
+    };
+    const retry_receipt = intent.withRetry(old_receipt, after.reprocess.?.accepted_sequence.?, observation).?;
+    try db.core.store.put(receipt_key, &retry_receipt);
+    var with_retry_history = (try db.getDocumentArtifactManifest(alloc, "doc:a", "document_units_v1")).?;
+    defer with_retry_history.deinit(alloc);
+    try std.testing.expectEqual(.published, with_retry_history.reprocess.?.status);
+    try std.testing.expectEqual(observation, with_retry_history.reprocess.?.last_retry.?);
     try std.testing.expectEqualStrings("remote", after.child_ranges[0].placement);
     try std.testing.expectEqual(@as(?u64, 7001), after.child_ranges[0].owner_group_id);
     try std.testing.expectEqual(@as(?u64, 2), after.child_ranges[0].placement_generation);
@@ -113665,12 +113932,53 @@ test "db terminal enrichment sequence index survives coalescing and retires with
         );
     }
 
+    const append_ctx = db.enrichment_append_context.?;
+    const primary_key = try internal_keys.documentKeyAlloc(alloc, "doc:a");
+    defer alloc.free(primary_key);
+    const cursor_key = "\x00\x00__metadata__:media_pass:test-proof";
+    const captured_primary = "{\"text\":\"original\"}";
+    try db.core.store.put(primary_key, captured_primary);
+    try db.core.store.put(cursor_key, "cursor");
+    var captured_digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(captured_primary, &captured_digest, .{});
+    var failure: enrichment_runtime_mod.RequestFailure = .{
+        .kind = .asset,
+        .index_name = "relations_graph",
+        .artifact_name = "relations_v1",
+        .doc_key = "doc:a",
+        .error_name = "RequiredMediaOutputFailed",
+        .attempts = 1,
+        .sequence = 15,
+        .media_proof = .{
+            .cursor_key = cursor_key,
+            .cursor_value = "cursor",
+            .primary_key = primary_key,
+            .primary_digest = captured_digest,
+            .primary_revision = null,
+        },
+    };
+    try std.testing.expectError(error.EnrichmentSourceChanged, recordEnrichmentRequestFailure(append_ctx, failure));
+    failure.sequence = 25;
+    try db.core.store.put(primary_key, "{\"text\":\"new revision\"}");
+    try std.testing.expectError(error.EnrichmentSourceChanged, recordEnrichmentRequestFailure(append_ctx, failure));
+
+    try db.core.store.put(primary_key, captured_primary);
+    const lease_key = "\x00\x00__metadata__:media_pass:test-lease";
+    const replacement = try std.json.Stringify.valueAlloc(alloc, @import("lease.zig").LeaseRecord{
+        .owner_id = "successor",
+        .epoch = 2,
+        .expires_at_ms = std.math.maxInt(u64),
+    }, .{});
+    defer alloc.free(replacement);
+    try db.core.store.put(lease_key, replacement);
+    failure.media_proof.?.fence = .{ .lease_key = lease_key, .owner_id = "worker-a", .epoch = 1 };
+    try std.testing.expectError(error.EnrichmentLeaseFenceLost, recordEnrichmentRequestFailure(append_ctx, failure));
+
     const issues = try db.listArtifactRepairIssues(alloc, .asset, "relations_graph", 0);
     defer types.freeArtifactRepairIssues(alloc, issues);
     try std.testing.expectEqual(@as(usize, 1), issues.len);
     try std.testing.expectEqual(@as(u64, 20), issues[0].sequence);
 
-    const append_ctx = db.enrichment_append_context.?;
     try std.testing.expect(try enrichmentRequestFailureRangePending(append_ctx, 9, 10));
     try std.testing.expect(!try enrichmentRequestFailureRangePending(append_ctx, 10, 15));
     try std.testing.expect(try enrichmentRequestFailureRangePending(append_ctx, 15, 20));
@@ -161232,7 +161540,7 @@ test "db graph fact orphan stages recover after reopen with no replay debt" {
     defer tmp.cleanup();
     const prefix = "\x00\x00__graph_stage__:v1:";
     {
-        var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+        var db = try DB.open(alloc, tmp.path(), .{ .identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 }, .start_optional_runtimes = false, .start_index_workers = false });
         defer db.close();
         // More than two pages of abandoned preparations from earlier owners.
         // The legacy stage format has no manifest and remains recoverable.
@@ -161246,13 +161554,37 @@ test "db graph fact orphan stages recover after reopen with no replay debt" {
         try batch.put("unrelated", "keep");
         try batch.commit();
     }
-    var db = try DB.open(alloc, tmp.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    var db = try DB.open(alloc, tmp.path(), .{ .identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 }, .start_optional_runtimes = false, .start_index_workers = false });
     defer db.close();
     var config: enrichment_runtime_mod.Config = .{ .enable_without_producers = true };
     try db.initOptionalEnrichmentRuntime(&config);
     const runtime = db.enrichment_runtime.?;
     const before = runtime.stats();
     try std.testing.expect(runtime.graph_stage_recovery_pending);
+    try std.testing.expectError(error.EnrichmentRetryInProgress, runtime.requireHealthyForQueryCapture(true));
+    {
+        const cut_id: [64]u8 = @splat('a');
+        var retained = try db.openQueryCut(.{
+            .id = &cut_id,
+            .table_id = 1,
+            .expires_ms = @import("native_query_cut.zig").nowMs() + 60_000,
+            .create = true,
+        }, .none);
+        defer retained.close();
+        try std.testing.expect(retained.hasRetainedQueryCut());
+        try std.testing.expect(runtime.graph_stage_recovery_pending);
+    }
+    {
+        runtime.worker_failed = true;
+        defer runtime.worker_failed = false;
+        const cut_id: [64]u8 = @splat('b');
+        try std.testing.expectError(error.EnrichmentWorkerFailed, db.openQueryCut(.{
+            .id = &cut_id,
+            .table_id = 1,
+            .expires_ms = @import("native_query_cut.zig").nowMs() + 60_000,
+            .create = true,
+        }, .none));
+    }
     try std.testing.expectError(error.EnrichmentWaitTimeout, runtime.catchUpUntilWithVisibilityDeadline(0, .{}, 0));
     try std.testing.expect(runtime.graph_stage_recovery_pending);
     try runtime.catchUpUntil(0);
@@ -168200,32 +168532,67 @@ test "db scoped retry workset processes healthy batches across restart before a 
     try db.batch(.{ .deletes = &.{"gone"}, .sync_level = .write });
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
     try std.testing.expectEqual(before_delete, mock.bad_calls);
-    // Saturating the bounded workset applies backpressure to the unscanned
-    // tail. A deletion must release a slot before any long provider clock.
-    const capacity_writes = try a.alloc(types.BatchWrite, 129);
+    // Full active worksets move sleeping tickets to disk. A newer healthy
+    // document can publish while the oldest unresolved sequence pins replay.
+    try db.addEnrichment(.{ .name = "other_summary", .kind = .asset, .field = "other", .content_type = "application/json", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"independent-generator\"}}" });
+    const deferred_count = 260;
+    const capacity_writes = try a.alloc(types.BatchWrite, deferred_count);
     defer a.free(capacity_writes);
     var capacity_initialized: usize = 0;
     defer for (capacity_writes[0..capacity_initialized]) |write| a.free(write.key);
     for (capacity_writes, 0..) |*write, i| {
-        write.* = .{ .key = try std.fmt.allocPrint(a, "capacity-{d:0>3}", .{i}), .value = if (i < 128) "{\"body\":\"bad\"}" else "{\"body\":\"healthy\"}" };
+        write.* = .{ .key = try std.fmt.allocPrint(a, "capacity-{d:0>3}", .{i}), .value = "{\"body\":\"bad\"}" };
         capacity_initialized += 1;
     }
     const before_capacity = mock.bad_calls;
     const healthy_before_capacity = mock.healthy_calls;
     try db.batch(.{ .writes = capacity_writes, .sync_level = .write });
-    try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(db.core.nextEnrichmentSequence()));
-    try std.testing.expectEqual(before_capacity + 128, mock.bad_calls);
-    try std.testing.expectEqual(healthy_before_capacity, mock.healthy_calls);
-    try std.testing.expect(db.enrichment_runtime.?.scoped_retry_full);
-    try db.batch(.{ .deletes = &.{capacity_writes[0].key}, .sync_level = .write });
-    try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(db.core.nextEnrichmentSequence()));
-    try std.testing.expectEqual(before_capacity + 128, mock.bad_calls);
+    const blocked_target = db.core.nextEnrichmentSequence();
+    try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(blocked_target));
+    try std.testing.expectEqual(before_capacity + deferred_count, mock.bad_calls);
+    const blocked_deadline = db.enrichment_runtime.?.next_retry_at_ms;
+    {
+        var queue = try enrichment_state.loadScopedRetries(a, db.enrichment_runtime.?.store);
+        defer queue.deinit(a);
+        try std.testing.expect(queue.sleeping.entries.items.len > 128);
+        try std.testing.expect(queue.tickets.items.len <= 128);
+        try std.testing.expectEqual(queue.deadline(), blocked_deadline);
+    }
+    db.close();
+    opened = false;
+    clock.advanceMs(30_000);
+    db = try DB.open(a, tmp.path(), options);
+    opened = true;
+    try db.batch(.{ .writes = &.{.{ .key = "after-backlog", .value = "{\"other\":\"healthy\"}" }}, .sync_level = .write });
+    const later_target = db.core.nextEnrichmentSequence();
+    try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(later_target));
+    try std.testing.expectEqual(before_capacity + deferred_count, mock.bad_calls);
     try std.testing.expectEqual(healthy_before_capacity + 1, mock.healthy_calls);
-    var deletes: [127][]const u8 = undefined;
-    for (&deletes, capacity_writes[1..128]) |*delete_key, write| delete_key.* = write.key;
+    try std.testing.expectEqual(blocked_deadline, db.enrichment_runtime.?.next_retry_at_ms);
+    try std.testing.expect(db.enrichment_runtime.?.applied_sequence < blocked_target);
+    try std.testing.expect(db.enrichment_runtime.?.scoped_retry_scan_sequence >= later_target);
+    try std.testing.expect(!db.enrichment_runtime.?.scoped_retry_full);
+    const later_key = try internal_keys.artifactNamedPrefixAlloc(a, "after-backlog", "asset", "other_summary");
+    defer a.free(later_key);
+    const later_value = try db.core.store.get(a, later_key);
+    defer a.free(later_value);
+    try std.testing.expect(std.mem.indexOf(u8, later_value, "healthy") != null);
+
+    // Delete many sleepers and let the survivors retry at their deadline.
+    var deletes: [deferred_count - 2][]const u8 = undefined;
+    for (&deletes, capacity_writes[0..deletes.len]) |*delete_key, write| delete_key.* = write.key;
     try db.batch(.{ .deletes = &deletes, .sync_level = .write });
+    try std.testing.expectError(error.EnrichmentRetryInProgress, db.runEnrichmentUntil(db.core.nextEnrichmentSequence()));
+    {
+        var queue = try enrichment_state.loadScopedRetries(a, db.enrichment_runtime.?.store);
+        defer queue.deinit(a);
+        try std.testing.expectEqual(@as(usize, 2), queue.tickets.items.len + queue.sleeping.entries.items.len);
+    }
+    try std.testing.expectEqual(before_capacity + deferred_count, mock.bad_calls);
+    mock.recover = true;
+    clock.advanceMs(3_600_000);
     try db.runEnrichmentUntil(db.core.nextEnrichmentSequence());
-    try std.testing.expectEqual(before_capacity + 128, mock.bad_calls);
+    try std.testing.expectEqual(before_capacity + deferred_count + 2, mock.bad_calls);
 }
 
 test "db scoped retry workset never parks committed earlier chunk requests" {

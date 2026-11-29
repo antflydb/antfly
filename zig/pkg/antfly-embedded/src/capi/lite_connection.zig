@@ -47,14 +47,79 @@ fn actsForLaneHolder(holder: std.Thread.Id) bool {
     return if (open_delegate_for) |caller| caller == holder else false;
 }
 
+/// Set on a thread whose stack is `runtime_open_stack_size`: it opens a
+/// runtime inline instead of handing the open to another thread.
+threadlocal var on_open_stack: bool = false;
+
+/// A thread with `runtime_open_stack_size` that runs one runtime open at a
+/// time for its owner, so a writer's refresh does not create a thread per
+/// reopen. Started on first use and stopped when the owner goes.
+pub const OpenWorker = struct {
+    thread: ?std.Thread = null,
+    /// Held by one submitter from posting a job until it completes.
+    submit: std.Io.Mutex = .init,
+    posted: std.Io.Event = .unset,
+    job: ?*Job = null,
+    stopping: bool = false,
+
+    const Job = struct {
+        ctx: *anyopaque,
+        run: *const fn (*anyopaque) void,
+        done: std.Io.Event = .unset,
+    };
+
+    fn loop(self: *OpenWorker) void {
+        on_open_stack = true;
+        const io = h.handleLockIo();
+        while (true) {
+            self.posted.waitUncancelable(io);
+            self.posted.reset();
+            if (self.stopping) return;
+            const job = self.job.?;
+            self.job = null;
+            job.run(job.ctx);
+            job.done.set(io);
+        }
+    }
+
+    fn run(self: *OpenWorker, job: *Job) std.Thread.SpawnError!void {
+        const io = h.handleLockIo();
+        self.submit.lockUncancelable(io);
+        defer self.submit.unlock(io);
+        if (self.thread == null) self.thread = try std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, loop, .{self});
+        self.job = job;
+        self.posted.set(io);
+        job.done.waitUncancelable(io);
+    }
+
+    fn stop(self: *OpenWorker) void {
+        const io = h.handleLockIo();
+        self.submit.lockUncancelable(io);
+        const thread = self.thread;
+        self.thread = null;
+        self.stopping = true;
+        self.posted.set(io);
+        self.submit.unlock(io);
+        if (thread) |t| t.join();
+    }
+};
+
+fn OpenResult(comptime Func: type) type {
+    const info = @typeInfo(@typeInfo(Func).@"fn".return_type.?).error_union;
+    return (info.error_set || std.Thread.SpawnError)!info.payload;
+}
+
 /// Runs a runtime open (`DB.open` and the index opens under it) on a thread
 /// with `runtime_open_stack_size`, while the caller waits. Opens run on any
 /// C API caller's thread, whose stack the library does not control, and
-/// their Debug frames alone are megabytes. The helper acts for the caller's
-/// lane checkout (`open_delegate_for`). If no thread can be started, the
-/// open runs here.
-fn callOnOpenStack(comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) @typeInfo(@TypeOf(func)).@"fn".return_type.? {
+/// their Debug frames alone are megabytes. The open runs on `worker` when
+/// given, or on a thread started for it; a thread that already has the
+/// stack opens inline. The helper acts for the caller's lane checkout
+/// (`open_delegate_for`). If no thread can be started, the open fails with
+/// the spawn error rather than running on a stack it may overflow.
+pub fn callOnOpenStack(worker: ?*OpenWorker, comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func))) OpenResult(@TypeOf(func)) {
     if (comptime h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return @call(.auto, func, args);
+    if (on_open_stack) return @call(.auto, func, args);
     const Result = @typeInfo(@TypeOf(func)).@"fn".return_type.?;
     const receipts = @import("outcome_receipts.zig");
     const backend_types = @import("../storage/backend_types.zig");
@@ -72,6 +137,9 @@ fn callOnOpenStack(comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func
         error_detail: [2048]u8 = undefined,
         error_detail_len: usize = 0,
         fn run(job: *@This()) void {
+            const was_on_open_stack = on_open_stack;
+            on_open_stack = true;
+            defer on_open_stack = was_on_open_stack;
             open_delegate_for = job.caller;
             defer open_delegate_for = null;
             const scope = if (job.receipts) |writer| receipts.begin(writer) else null;
@@ -87,6 +155,9 @@ fn callOnOpenStack(comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func
                 @memcpy(job.error_detail[0..job.error_detail_len], detail[0..job.error_detail_len]);
             }
         }
+        fn runErased(ctx: *anyopaque) void {
+            run(@ptrCast(@alignCast(ctx)));
+        }
     };
     var job: Job = .{
         .args = args,
@@ -94,8 +165,13 @@ fn callOnOpenStack(comptime func: anytype, args: std.meta.ArgsTuple(@TypeOf(func
         .receipts = receipts.activeWriter(),
         .progress = backend_types.commit_progress,
     };
-    const thread = std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, Job.run, .{&job}) catch return @call(.auto, func, args);
-    thread.join();
+    if (worker) |open_worker| {
+        var posted: OpenWorker.Job = .{ .ctx = &job, .run = Job.runErased };
+        try open_worker.run(&posted);
+    } else {
+        const thread = try std.Thread.spawn(.{ .stack_size = runtime_open_stack_size }, Job.run, .{&job});
+        thread.join();
+    }
     if (job.error_code != .ok) _ = h.capi.recordError(job.error_code, job.error_detail[0..job.error_detail_len]);
     return job.result;
 }
@@ -2399,6 +2475,8 @@ pub const Owner = struct {
     maintenance_schedules: std.AutoHashMapUnmanaged(MaintenanceKey, MaintenanceSchedule) = .empty,
     maintenance_root_incarnation: ?u128 = null,
     wake: std.Io.Event = .unset,
+    /// Runs this owner's runtime opens on a stack that fits them.
+    open_worker: OpenWorker = .{},
     maintenance_activity: @import("maintenance_activity.zig").Activity = .{},
     current: ?*h.Handle = null,
     redo_recovery_cursor: ?native.RedoRecoveryCursor = null,
@@ -2882,7 +2960,7 @@ pub const Owner = struct {
                 if (!retained_turn) return error.MaintenanceTurnBusy;
             }
         }
-        const replacement = try callOnOpenStack(api.openLiteHandleAllocWithSharedInference, .{ alloc, self.path, options, false, h.handleLockIo(), null, self.current });
+        const replacement = try callOnOpenStack(&self.open_worker, api.openLiteHandleAllocWithSharedInference, .{ alloc, self.path, options, false, h.handleLockIo(), null, self.current });
         errdefer h.closeHandle(replacement);
         try self.bindGroupSourceState(replacement);
         if (self.current) |previous| {
@@ -4738,6 +4816,8 @@ pub const Owner = struct {
     }
 
     fn maintenanceLoop(self: *Owner) void {
+        // Spawned with `runtime_open_stack_size`: its turns open inline.
+        on_open_stack = true;
         const io = h.handleLockIo();
         // No durable consumer is known yet at spawn, so start parked; the
         // first notifyMutation()/notifyDemand() with a non-zero mask (or an
@@ -5111,6 +5191,7 @@ pub const Owner = struct {
 
     fn deinit(self: *Owner) void {
         if (self.worker) |worker| worker.join();
+        self.open_worker.stop();
         // `WriterLane.checkin` parks the kernel-level path lease
         // (`native.PathWriterLock`, a `flock`-style advisory lock held open
         // on its own file descriptor) between writers instead of releasing
@@ -5871,7 +5952,7 @@ pub fn open(path: []const u8, options: api.LiteResolvedOpenOptions, create: bool
     if (create) {
         var resolved = resolved_options;
         resolved.externally_locked = true;
-        initial = try callOnOpenStack(api.openLiteHandleAllocWithRuntime, .{ alloc, path, resolved, true, h.handleLockIo(), null });
+        initial = try callOnOpenStack(null, api.openLiteHandleAllocWithRuntime, .{ alloc, path, resolved, true, h.handleLockIo(), null });
         try initial.?.owned_lite_backend.?.native_docstore.?.file.releaseWriterOwnership();
         // Marks this instance subject to the `active_writer` backstop
         // (native.zig's `publishCheckpoint`/inode_lock.zig's own doc
@@ -8739,6 +8820,313 @@ test "capi native refresh during a lane-pinned write does not mark that generati
     owner.collectRetired();
 }
 
+// A slow write can go longer than the idle window without enqueueing. The
+// store is not idle while it runs: an idle redo fold waits for the write to
+// finish and for the window to pass after it.
+test "capi native idle redo fold waits for a foreground write in flight" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = h.handleLockIo();
+    var tmp = try api.TestDirectory.init("idle-fold-foreground");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, true);
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    {
+        var out: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free_zero(&out);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(
+            "{\"inserts\":{\"doc\":{\"text\":\"unfolded\"}},\"sync_level\":\"write\"}",
+        ), &out));
+    }
+    const store = wrapper.lite_connection.?.owner.current.?.owned_lite_backend.?.native_docstore.?;
+
+    // A write past its commit, waiting on its indexes: it no longer holds
+    // the writer lane, so nothing but its request keeps the store busy.
+    var guard = api.enterHandle(id, .write) orelse return error.TestUnexpectedResult;
+    var guard_left = false;
+    defer if (!guard_left) guard.leave();
+    try std.testing.expect(guard.entry_error == null);
+    guard.releaseWriterLaneBeforeWait();
+    const folded_before = store.last_redo_fold_ns;
+    store.redo_idle_checkpoint_ns = std.time.ns_per_ms;
+    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+    store.foldIdleRedoLog();
+    try std.testing.expectEqual(folded_before, store.last_redo_fold_ns);
+
+    guard.leave();
+    guard_left = true;
+    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+    store.foldIdleRedoLog();
+    try std.testing.expect(store.last_redo_fold_ns != folded_before);
+}
+
+// A synchronous drain is not done while an index still owes a refresh from
+// the tip: it retries outside the apply lock within its budget, reports the
+// budget running out, and returns once the refresh lands.
+test "capi native text merge drain waits for a required tip refresh" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = h.handleLockIo();
+    var tmp = try api.TestDirectory.init("drain-tip-refresh");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, true);
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(
+        "{\"name\":\"drained_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}",
+    )));
+    {
+        var out: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free_zero(&out);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(
+            "{\"inserts\":{\"doc\":{\"text\":\"quokka\"}},\"sync_level\":\"full_index\"}",
+        ), &out));
+    }
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
+
+    const connection = wrapper.lite_connection.?;
+    const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+    defer _ = root.lane_pins.fetchSub(1, .release);
+    defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+    const db = root.database();
+    // Only this drain refreshes the index here.
+    const paused = if (db.text_merge_runtime) |runtime| runtime.pause() else false;
+    defer if (paused) db.text_merge_runtime.?.resumeAfterPause() catch {};
+    const entry = db.core.index_manager.textIndexEntry("drained_text") orelse return error.IndexNotFound;
+    // A merge was refused at the tip while an inline write is in flight,
+    // which keeps the refresh from running.
+    _ = entry.persistent.inline_in_flight.fetchAdd(1, .acq_rel);
+    var in_flight = true;
+    defer if (in_flight) {
+        _ = entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
+    };
+    entry.requestTipRefresh();
+
+    const clock = db.backend_runtime.monotonicClock();
+    const short: @import("../storage/db/derived/derived_executor.zig").VisibilityWait = .{ .deadline_ns = clock.nowRealtimeNs() + 50 * std.time.ns_per_ms, .clock = clock };
+    try std.testing.expectError(error.EnrichmentWaitTimeout, db.drainScheduledTextMergesWithin(short));
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    _ = entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
+    in_flight = false;
+    entry.merge_retry_after_ns.store(0, .release);
+    // A snapshot capture holds the replay lease: the drain gives up at its
+    // deadline rather than waiting the capture out.
+    {
+        var capture = db.core.snapshot_replay_admission.acquireCapture();
+        defer capture.release();
+        const blocked: @import("../storage/db/derived/derived_executor.zig").VisibilityWait = .{ .deadline_ns = clock.nowRealtimeNs() + 50 * std.time.ns_per_ms, .clock = clock };
+        try std.testing.expectError(error.EnrichmentWaitTimeout, db.drainScheduledTextMergesWithin(blocked));
+        try std.testing.expect(entry.tipRefreshRequired());
+    }
+    // Without an Io the lock is retried, not waited on: a held apply lock
+    // still ends at the deadline.
+    {
+        db.core.lockApply();
+        defer db.core.unlockApply();
+        const held: @import("../storage/db/derived/derived_executor.zig").VisibilityWait = .{ .deadline_ns = clock.nowRealtimeNs() + 50 * std.time.ns_per_ms, .clock = clock };
+        try std.testing.expectError(error.EnrichmentWaitTimeout, db.lockApplyForPortableRuntimeWithin(null, held));
+    }
+    // A spent budget starts no pass, even with the refresh now able to run.
+    const spent: @import("../storage/db/derived/derived_executor.zig").VisibilityWait = .{ .deadline_ns = clock.nowRealtimeNs(), .clock = clock };
+    try std.testing.expectError(error.EnrichmentWaitTimeout, db.drainScheduledTextMergesWithin(spent));
+    try std.testing.expect(entry.tipRefreshRequired());
+    const long: @import("../storage/db/derived/derived_executor.zig").VisibilityWait = .{ .deadline_ns = clock.nowRealtimeNs() + 10 * std.time.ns_per_s, .clock = clock };
+    try db.drainScheduledTextMergesWithin(long);
+    try std.testing.expect(!entry.tipRefreshRequired());
+}
+
+test "capi native full-text index dropped and never recreated leaves no records in the database file" {
+    try testDropFullTextIndex();
+}
+
+fn testDropFullTextIndex() !void {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = h.handleLockIo();
+    var tmp = try api.TestDirectory.init("drop-full-text");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, true);
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(
+        "{\"name\":\"dropped_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}",
+    )));
+    {
+        var out: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free_zero(&out);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(
+            "{\"inserts\":{\"doc\":{\"text\":\"quokka\"}},\"sync_level\":\"full_index\"}",
+        ), &out));
+    }
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
+
+    const Records = struct {
+        fn count(connection: *Connection) !usize {
+            const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+            defer _ = root.lane_pins.fetchSub(1, .release);
+            defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            const sink = root.owned_lite_backend.?.native_catalog_sink.?.sink();
+            const records = try sink.loadKeysAlloc.?(sink.ptr, std.testing.allocator, "__antfly_lite/indexes/dropped_text/index");
+            defer @import("../storage/native_catalog_backend.zig").Backend.freeEntries(std.testing.allocator, records);
+            return records.len;
+        }
+    };
+    const connection = wrapper.lite_connection.?;
+    try std.testing.expect(try Records.count(connection) != 0);
+
+    var deleted = false;
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_delete_index(id, .fromSlice("dropped_text"), &deleted));
+    try std.testing.expect(deleted);
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
+    try std.testing.expectEqual(@as(usize, 0), try Records.count(connection));
+    // The cleanup finished: the name is free again.
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(
+        "{\"name\":\"dropped_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}",
+    )));
+}
+
+// A rebuilt index serves a generation at its own path, named by the root
+// pointer in the canonical directory. A drop interrupted after its records
+// went and before its directories still has that pointer and its cleanup
+// tombstone; the retry, here after a reopen, finds both generations' scopes
+// empty and frees the name.
+test "capi native full-text index drop interrupted after its records finishes on retry" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = h.handleLockIo();
+    const index_manager = @import("../storage/db/catalog/index_manager.zig");
+    const IndexManager = index_manager.IndexManager;
+    var tmp = try api.TestDirectory.init("drop-full-text-interrupted");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(io, tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const index_json = "{\"name\":\"dropped_text\",\"kind\":\"full_text\",\"config_json\":\"{}\"}";
+    const canonical_scope = "__antfly_lite/indexes/dropped_text/index";
+
+    const Records = struct {
+        fn count(connection: *Connection, scope: []const u8) !usize {
+            const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+            defer _ = root.lane_pins.fetchSub(1, .release);
+            defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            const sink = root.owned_lite_backend.?.native_catalog_sink.?.sink();
+            const records = try sink.loadKeysAlloc.?(sink.ptr, std.testing.allocator, scope);
+            defer @import("../storage/native_catalog_backend.zig").Backend.freeEntries(std.testing.allocator, records);
+            return records.len;
+        }
+    };
+
+    const cleanupPending = struct {
+        fn pending(connection: *Connection) !bool {
+            const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+            defer _ = root.lane_pins.fetchSub(1, .release);
+            defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            const prefix = try @import("../storage/internal_keys.zig").indexArtifactCleanupIndexPrefixAlloc(std.testing.allocator, "dropped_text");
+            defer std.testing.allocator.free(prefix);
+            const rows = try root.database().core.store.scanPrefixPage(std.testing.allocator, prefix, null, 1);
+            defer @import("../storage/docstore.zig").DocStore.freeResults(std.testing.allocator, rows);
+            return rows.len != 0;
+        }
+    }.pending;
+
+    var active_scope: []u8 = &.{};
+    defer a.free(active_scope);
+    defer IndexManager.test_interrupt_retired_storage_finalization.store(false, .release);
+    {
+        const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, true);
+        const id = try api.publishHandle(wrapper);
+        defer api.antfly_db_close(id);
+        const connection = wrapper.lite_connection.?;
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(index_json)));
+        {
+            var out: h.capi.Buffer = .{};
+            defer api.antfly_buffer_free_zero(&out);
+            try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(
+                "{\"inserts\":{\"doc\":{\"text\":\"quokka\"}},\"sync_level\":\"full_index\"}",
+            ), &out));
+        }
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
+
+        // Rebuild into a generation the root pointer selects.
+        {
+            const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+            defer _ = root.lane_pins.fetchSub(1, .release);
+            defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            const db = root.database();
+            const cfg = db.core.index_manager.get("dropped_text") orelse return error.IndexNotFound;
+            try db.core.saveProjectionCheckpoint("dropped_text", .{
+                .applied_sequence = 0,
+                .status = .repair_required,
+                .config_hash = h.db_mod.types.indexConfigHash(cfg.*),
+            });
+            var repair = try db.repairArtifactIssuesWithRequest(a, .{ .target = .index, .artifact_kind = .full_text, .index_name = "dropped_text", .limit = 1 });
+            defer repair.deinit(a);
+            try std.testing.expectEqual(@as(u64, 1), repair.indexes_rebuilt);
+            const active = try db.core.index_manager.activeIndexPath("dropped_text");
+            defer db.core.index_manager.alloc.free(active);
+            try std.testing.expect(!std.mem.eql(u8, active, "__antfly_lite/indexes/dropped_text"));
+            active_scope = try std.fmt.allocPrint(a, "{s}/index", .{active});
+        }
+        try std.testing.expect(try Records.count(connection, active_scope) != 0);
+
+        // The drop starts its cleanup job at once: arm the interruption first,
+        // and keep it armed until the state there has been checked.
+        const interrupts_before = IndexManager.test_retired_storage_finalization_interrupts.load(.acquire);
+        IndexManager.test_interrupt_retired_storage_finalization.store(true, .release);
+        var deleted = false;
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_delete_index(id, .fromSlice("dropped_text"), &deleted));
+        try std.testing.expect(deleted);
+        _ = api.antfly_db_run_until_idle(id);
+        const deadline = std.Io.Clock.awake.now(io).nanoseconds + 10 * std.time.ns_per_s;
+        while (IndexManager.test_retired_storage_finalization_interrupts.load(.acquire) == interrupts_before) {
+            if (std.Io.Clock.awake.now(io).nanoseconds > deadline) return error.TestFinalizationNeverReached;
+            try std.Io.sleep(io, .fromMilliseconds(5), .awake);
+        }
+
+        // Stopped there, the records are gone, and the pointer still names
+        // the rebuilt generation.
+        try std.testing.expectEqual(@as(usize, 0), try Records.count(connection, active_scope));
+        try std.testing.expectEqual(@as(usize, 0), try Records.count(connection, canonical_scope));
+        {
+            const root = try connection.owner.writer_lane.checkout(connection, .mutation);
+            defer _ = root.lane_pins.fetchSub(1, .release);
+            defer connection.owner.writer_lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+            const manager = root.database().core.index_manager;
+            const still_active = try manager.activeIndexPath("dropped_text");
+            defer manager.alloc.free(still_active);
+            try std.testing.expectEqualStrings(active_scope[0 .. active_scope.len - "/index".len], still_active);
+        }
+        // Its cleanup tombstone is still there for the next attempt.
+        try std.testing.expect(try cleanupPending(connection));
+    }
+    // The handle closed armed, so its runtime could not finish the cleanup:
+    // recovery is the reopened runtime's.
+    IndexManager.test_interrupt_retired_storage_finalization.store(false, .release);
+
+    // The next attempt, after a reopen, finishes the cleanup.
+    const wrapper = try open(path, .{ .profile = .native, .no_sync = true, .busy_timeout_ms = 10_000 }, false);
+    const id = try api.publishHandle(wrapper);
+    defer api.antfly_db_close(id);
+    const interrupts_at_close = IndexManager.test_retired_storage_finalization_interrupts.load(.acquire);
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_run_until_idle(id));
+    try std.testing.expectEqual(interrupts_at_close, IndexManager.test_retired_storage_finalization_interrupts.load(.acquire));
+    try std.testing.expect(!try cleanupPending(wrapper.lite_connection.?));
+    try std.testing.expectEqual(@as(usize, 0), try Records.count(wrapper.lite_connection.?, active_scope));
+    try std.testing.expectEqual(@as(usize, 0), try Records.count(wrapper.lite_connection.?, canonical_scope));
+    try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_add_index_json(id, .fromSlice(index_json)));
+}
+
 test "capi native full-text index recreated under its old name starts empty and indexes new writes" {
     if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -9208,6 +9596,83 @@ test "capi native two genuinely separate writer processes do not lose each other
 // processes overwrite their own keys at `full_index`. Every acknowledged
 // overwrite must have removed its old token, and every live token must be
 // found, from a fresh handle, before anything drains.
+// A detached writer adopts a peer's unfolded tail when its transaction
+// opens. A batch large enough to cross the large-transaction fallback then
+// writes its delete and overwrite of the peer's keys straight into the tree;
+// the peer's older overlay versions must not shadow them or be folded back
+// over them, before or after a reopen.
+test "capi native separate writer processes supersede a peer's unfolded tail with a large batch" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .windows) return error.SkipZigTest;
+    const peer_path_env = "ANTFLY_TEST_LARGE_BATCH_PEER_PATH";
+    if (std.c.getenv(peer_path_env)) |child_path| {
+        const child = try open(std.mem.span(child_path), .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
+        const child_owner = child.lite_connection.?.owner;
+        xprocStopMaintenance(child_owner);
+        const child_id = try api.publishHandle(child);
+        var out: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free_zero(&out);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(child_id, .fromSlice(
+            "{\"inserts\":{\"victim\":{\"text\":\"peer\"},\"overwritten\":{\"text\":\"peer\"}},\"sync_level\":\"write\"}",
+        ), &out));
+        xprocReleaseWithoutFold(child_owner);
+        // Closing could fold the very tail the parent must adopt.
+        std.c._exit(0);
+    }
+    const a = std.testing.allocator;
+    var tmp = try api.TestDirectory.init("xproc-large-batch-supersede");
+    defer tmp.cleanup();
+    try std.Io.Dir.cwd().createDirPath(h.handleLockIo(), tmp.path());
+    const path = try std.fmt.allocPrint(a, "{s}/database.aflite", .{tmp.path()});
+    defer a.free(path);
+    const Check = struct {
+        fn found(handle: anytype, key: []const u8) !?[]u8 {
+            var out: h.capi.Buffer = .{};
+            defer api.antfly_buffer_free_zero(&out);
+            if (api.antfly_db_lookup_json(handle, .fromSlice(key), &out) != .ok) return null;
+            return try std.testing.allocator.dupe(u8, out.ptr.?[0..out.len]);
+        }
+        fn expectSuperseded(handle: anytype) !void {
+            try std.testing.expect((try found(handle, "victim")) == null);
+            const overwritten = (try found(handle, "overwritten")).?;
+            defer std.testing.allocator.free(overwritten);
+            try std.testing.expect(std.mem.indexOf(u8, overwritten, "parent") != null);
+            const bulk = (try found(handle, "bulk-0599")).?;
+            std.testing.allocator.free(bulk);
+        }
+    };
+    {
+        const wrapper = try open(path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, true);
+        const owner = wrapper.lite_connection.?.owner;
+        xprocStopMaintenance(owner);
+        const id = try api.publishHandle(wrapper);
+        defer api.antfly_db_close(id);
+        {
+            var out: h.capi.Buffer = .{};
+            defer api.antfly_buffer_free_zero(&out);
+            try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice("{\"inserts\":{\"seed\":{\"text\":\"seed\"}},\"sync_level\":\"write\"}"), &out));
+        }
+        xprocReleaseWithoutFold(owner);
+        var environment = std.process.Environ.Map.init(a);
+        defer environment.deinit();
+        try environment.put(peer_path_env, path);
+        try xprocRunTest("capi native separate writer processes supersede a peer's unfolded tail with a large batch", &environment);
+
+        var request: std.ArrayList(u8) = .empty;
+        defer request.deinit(a);
+        try request.appendSlice(a, "{\"inserts\":{\"overwritten\":{\"text\":\"parent\"}");
+        for (0..600) |i| try request.print(a, ",\"bulk-{d:0>4}\":{{\"text\":\"bulk document {d} padded to cross the large transaction fallback\"}}", .{ i, i });
+        try request.appendSlice(a, "},\"deletes\":[\"victim\"],\"sync_level\":\"write\"}");
+        var out: h.capi.Buffer = .{};
+        defer api.antfly_buffer_free_zero(&out);
+        try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_db_batch_json(id, .fromSlice(request.items), &out));
+        try Check.expectSuperseded(id);
+    }
+    const reopened = try open(path, .{ .profile = .native, .busy_timeout_ms = 10_000 }, false);
+    const reopened_id = try api.publishHandle(reopened);
+    defer api.antfly_db_close(reopened_id);
+    try Check.expectSuperseded(reopened_id);
+}
+
 test "capi native separate writer processes keep full-text deletes at full_index" {
     if (h.builtin.single_threaded or h.builtin.os.tag == .windows) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -9418,6 +9883,18 @@ test "capi native separate writer processes refresh full-text in place" {
 
     const in_place_before = owner.test_in_place_refresh_count.load(.acquire);
     const runtime_before = owner.current.?;
+    // The refresh reads and builds the child's delta before taking the
+    // index's apply guard.
+    const PreparedOffGuard = struct {
+        var count = std.atomic.Value(usize).init(0);
+        var guard_free = std.atomic.Value(bool).init(true);
+        fn during(entry: *@import("../storage/db/catalog/index_manager.zig").IndexManager.TextIndex) void {
+            _ = count.fetchAdd(1, .monotonic);
+            if (entry.apply_mutex.tryLock()) entry.apply_mutex.unlock() else guard_free.store(false, .monotonic);
+        }
+    };
+    @import("../storage/db/catalog/index_manager.zig").IndexManager.test_after_peer_delta_prepared = PreparedOffGuard.during;
+    defer @import("../storage/db/catalog/index_manager.zig").IndexManager.test_after_peer_delta_prepared = null;
     xprocReleaseWithoutFold(owner);
     var environment = std.process.Environ.Map.init(a);
     defer environment.deinit();
@@ -9431,6 +9908,8 @@ test "capi native separate writer processes refresh full-text in place" {
     try std.testing.expect(!try Search.found(id, "parentfirst", "\"doc-0\""));
     try std.testing.expect(owner.test_in_place_refresh_count.load(.acquire) > in_place_before);
     try std.testing.expect(owner.current.? == runtime_before);
+    try std.testing.expect(PreparedOffGuard.count.load(.monotonic) > 0);
+    try std.testing.expect(PreparedOffGuard.guard_free.load(.monotonic));
     // This runtime still writes, and its write supersedes the child's. No
     // version the child overwrote comes back.
     try Search.write(id, "doc-0", "parentagain");

@@ -1143,6 +1143,11 @@ pub const ReplacementShape = struct {
     /// A derived replay with no workers: the wait applies the materialized
     /// batch, which only the write's own runtime holds.
     materialized_apply: bool = false,
+    /// Replicated LEANN coverage. Its write positions are in-memory counters
+    /// that a reopened graph renumbers, and the write's own LEANN work is
+    /// numbered only during derived replay, so no position this write could
+    /// carry means the same thing on another runtime.
+    leann_coverage: bool = false,
 };
 
 pub fn replacementContinuationEligible(shape: ReplacementShape) bool {
@@ -1171,6 +1176,9 @@ pub const ReplacementContinuation = struct {
     /// refresh from the committed store; the replacement repeats it.
     refresh_identity_visibility: bool = false,
     targets: ManagedSyncTargets,
+    /// `IndexManager.visibilityObligationDigest` at admission, for a wait
+    /// that reads group sources, enrichment templates or LEANN coverage.
+    obligation_digest: ?u64 = null,
 
     pub fn clone(self: *const ReplacementContinuation, alloc: Allocator) !ReplacementContinuation {
         var copy = self.*;
@@ -1339,6 +1347,8 @@ pub const BatchExecutionOptions = struct {
     prepared_commit_disposition: ?*PreparedCommitDisposition = null,
     force_generated_artifact_names: []const []const u8 = &.{},
     force_only_incomplete_assets: bool = false,
+    /// Attempt-local result populated from the stamped intent in this write.
+    reprocess_sequence_out: ?*u64 = null,
     document_child_range_dispatcher: ?DocumentArtifactChildRangeDispatcher = null,
     committed_batch_effects_observer: ?CommittedBatchEffectsObserver = null,
     bypass_replication_write_gate: bool = false,

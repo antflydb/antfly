@@ -3022,6 +3022,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 S.ownerField(self, "core").*.nextDerivedSequence()
             else
                 S.ownerField(self, "core").*.reserveDerivedAppendSequence();
+            var staged_reprocess_sequence: u64 = 0;
+            if (opts.force_generated_artifact_names.len != 0) {
+                for (precomputed_generated.artifact_writes) |write| {
+                    if (!internal_keys.isAssetReprocessReceiptKey(write.key)) continue;
+                    try @import("artifact_reprocess_intent.zig").stampReceipt(@constCast(write.value), sequence);
+                    staged_reprocess_sequence = sequence;
+                }
+            }
             if (group_plan) |plan| {
                 const overlay = &group_overlay;
                 const table = try group_mutations.tableIdentity(overlay, S.ownerField(self, "core").*.identity_namespace.table_id, S.ownerField(self, "root_incarnation").*);
@@ -4668,6 +4676,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const commit_participant = if (generated_acceptance) |*acceptance| acceptance.participant() else if (authored_acceptance.vectors.len != 0) authored_acceptance.participant() else null;
 
             if (opts.row_policy_lease) |lease| try lease.checkAt(@intCast(@divFloor(platform_time.realtimeNs(), std.time.ns_per_s)));
+            // What a replacement runtime must still match for this write to
+            // finish there (`ReplacementContinuation`), taken while its
+            // admission owns the catalog and before it commits, so nothing
+            // after the commit can fail on it.
+            const continuation_possible = opts.writer_lane_release_before_wait != null and opts.wait_for_sync_level and
+                (effective_req.sync_level == .enrichments or effective_req.sync_level == .full_index);
+            const admitted_obligation_digest: ?u64 = if (continuation_possible)
+                try S.ownerField(self, "core").*.index_manager.visibilityObligationDigest()
+            else
+                null;
             if (comptime @import("builtin").is_test) if (test_before_primary_commit) |hook| {
                 test_before_primary_commit = null;
                 try hook.run(hook.ptr);
@@ -4941,6 +4959,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     return err;
                 };
             }
+            if (opts.reprocess_sequence_out) |out| out.* = staged_reprocess_sequence;
             // WS4 phase 2: the primary commit is durable now, and every
             // inline text publication's mutations rode in that SAME
             // native transaction (commit_participant.List.stage ran
@@ -5045,6 +5064,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         (!opts.bypass_replication_write_gate and S.ownerField(self, "local_execution").*.replication_write_gate != null),
                     .caller_visibility_completion = opts.visibility_completion != null,
                     .materialized_apply = append_derived_replay and !S.ownerField(self, "executor").*.hasWorkers(),
+                    .leann_coverage = opts.wait_for_sync_level and S.ownerField(self, "core").*.index_manager.waitOwesLeannCoverage(effective_req.sync_level),
                 };
                 const replacement_continuation: execution_resources.ReplacementContinuation = .{
                     .replay_sequence = if (append_derived_replay) sequence else 0,
@@ -5052,6 +5072,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .enrichment_fully_precomputed = enrichment_fully_precomputed,
                     .refresh_identity_visibility = queued_index_publication and pending_identity_visibility_summary != null,
                     .targets = sync_targets,
+                    .obligation_digest = admitted_obligation_digest,
                 };
                 const continuation = if (execution_resources.replacementContinuationEligible(replacement_shape)) &replacement_continuation else null;
                 if (comptime @import("builtin").is_test) if (!finish_without_lane) if (execution_resources.test_before_indexed_resume) |test_hook|

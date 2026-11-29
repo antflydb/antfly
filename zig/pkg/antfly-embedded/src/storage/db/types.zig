@@ -1120,6 +1120,44 @@ pub const DocumentArtifactChildRangePlacementUpdate = struct {
     split_eligible: ?bool = null,
 };
 
+/// Durable intent read alongside the currently published artifact. Worker
+/// progress is scoped to the owning shard and is sampled independently.
+pub const DocumentArtifactReprocessAcceptance = struct {
+    handled: bool,
+    accepted_sequence: ?u64 = null,
+};
+
+pub const DocumentArtifactReprocessStatus = struct {
+    pub const AdmissionBlock = enum { document_workset, backlog_ticket_limit, backlog_byte_limit };
+
+    pub const Backlog = struct {
+        active_tickets: u32 = 0,
+        sleeping_tickets: u32 = 0,
+        oldest_unresolved_sequence: ?u64 = null,
+        admission_blocked_by: ?AdmissionBlock = null,
+    };
+
+    pub const Worker = struct {
+        scanned_sequence: u64,
+        applied_sequence: u64,
+        target_sequence: u64,
+        retry_queue_full: bool,
+        backlog: ?Backlog = null,
+        retrying: bool,
+        next_retry_at_ms: ?u64 = null,
+        failed: bool,
+        last_error_code: ?RuntimeErrorName = null,
+        last_progress_at_ms: ?u64 = null,
+        background_running: bool,
+    };
+
+    requested_generation: u64,
+    accepted_sequence: ?u64 = null,
+    status: enum { pending, published, superseded, unverified },
+    worker: ?Worker = null,
+    last_retry: ?@import("artifact_reprocess_intent.zig").RetryObservation = null,
+};
+
 pub const DocumentArtifactManifest = struct {
     document_id: []u8,
     artifact_name: []u8,
@@ -1150,6 +1188,8 @@ pub const DocumentArtifactManifest = struct {
     merge_operation_count: usize = 0,
     last_error_code: ?[]u8 = null,
     last_error_message: ?[]u8 = null,
+
+    reprocess: ?DocumentArtifactReprocessStatus = null,
 
     pub fn deinit(self: *DocumentArtifactManifest, alloc: Allocator) void {
         alloc.free(self.document_id);
@@ -6028,6 +6068,21 @@ pub const IndexTargetVisibility = struct {
     config_hash: u64,
     serving_set_effect: ServingSetEffect = .may_reduce,
 };
+
+/// Revision-bound scalar replacement changes the effect language even
+/// though it uses the existing batch envelope. A catalog with the new floor
+/// must pass the same all-member barrier before any opaque upload can use it.
+pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
+    const floor = @import("artifact_inventory.zig").scalar_window_retirement_protocol;
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
+    if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
+    if (req.online_source) |source| if (source == .admit) {
+        if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    };
+    if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    return false;
+}
 
 /// New dense envelopes use formerly reserved bits. Gate the complete transport
 /// before proposal, including fragmented uploads whose header is not visible.
