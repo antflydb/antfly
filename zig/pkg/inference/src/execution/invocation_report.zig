@@ -58,6 +58,7 @@ pub const Report = struct {
     /// The backend-context interval above is a separate, overlapping sample.
     cuda_host_waits: ?@import("runtime_observation.zig").CudaHostWaits = null,
     cuda_periodic_workspace: ?runtime.PeriodicWorkspace = null,
+    cuda_decoder_replay_scratch: ?runtime.DecoderReplayScratch = null,
     resolved_project_cuda_launches: ?@import("runtime_observation.zig").Kernels = null,
     resolved_project_metal_dispatches: ?@import("runtime_observation.zig").MetalDispatches = null,
     terminal_native_bodies: ?@import("runtime_observation.zig").NativeBodies = null,
@@ -153,6 +154,7 @@ pub const Report = struct {
         report.prefill_progress = value.prefill_progress;
         report.device_memory = value.runtime.device_memory;
         report.cuda_periodic_workspace = value.runtime.cuda_periodic_workspace;
+        report.cuda_decoder_replay_scratch = value.runtime.cuda_decoder_replay_scratch;
         report.metal_serial_workspace = value.runtime.metal_serial_workspace;
         report.cuda_audio_workspace = value.runtime.cuda_audio_workspace;
         report.cuda_vendor_convolution = value.runtime.cuda_vendor_convolution;
@@ -428,6 +430,7 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     source.configure(true);
     source.publish(.{});
     try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_workspace == null);
+    try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_replay_scratch == null);
     try std.testing.expect(source.snapshot().?.report.?.cuda_decoder_declines == null);
     const workspace: observation.CudaDecoderWorkspace = .{
         .route = .replayed,
@@ -483,7 +486,10 @@ test "uniform report retains bounded CUDA decoder workspace after completed publ
     _ = scope.finish();
     var sample: runtime.Snapshot = .{};
     sample.recordKernelInterval(&scope);
+    const replay_scratch: runtime.DecoderReplayScratch = .{ .projection_argmax_bytes = 0, .split_attention_bytes = 512 };
+    sample.cuda_decoder_replay_scratch = replay_scratch;
     source.publish(.{ .runtime = sample.since(.{}) });
+    try std.testing.expectEqual(replay_scratch, source.snapshot().?.report.?.cuda_decoder_replay_scratch.?);
     var expected = workspace;
     expected.completed_bursts = 3;
     expected.eager_bursts = 1;

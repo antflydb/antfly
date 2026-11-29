@@ -20835,6 +20835,10 @@ fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraph
 test "CUDA decoder replay with no periodic allocations needs no learned trace" {
     var compute = metadataOnlyTestCompute();
     compute.temp_slot_config.autoplan_enabled = true;
+    _ = compute.temp_arena_planner.beginDecodeIteration(0);
+    _ = compute.temp_arena_planner.beginDecodeIteration(0);
+    _ = compute.temp_arena_planner.beginDecodeIteration(0);
+    try std.testing.expectEqual(.capture_ready_empty, observePeriodicWorkspace(&compute).?.state);
     compute.temp_arena_generation = 2;
     var slot: CudaGraphReplaySlot = .{ .temp_arena_generation = 2 };
     try std.testing.expectEqual(.ready, cudaGraphReplayArenaStatusUnlocked(&compute, &slot, true));
@@ -28139,6 +28143,8 @@ fn decoderReplayScratchBudgetAvailable(self: *CudaCompute, required: usize) bool
 }
 
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
+    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+    defer self.temp_buffer_mutex.unlock();
     for ([_]*buffer_mod.DeviceBuffer{ &self.projection_argmax_replay_scratch, &self.split_attention_replay_scratch }) |bank| {
         if (try bank.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
@@ -28151,10 +28157,13 @@ fn borrowDecoderReplayScratch(self: *CudaCompute, owner: *buffer_mod.DeviceBuffe
     if (owner.ptr == 0 and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
         !self.temp_arena_planner.active and decoderReplayScratchBudgetAvailable(self, reserve_bytes))
     {
-        owner.* = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, reserve_bytes, .command_workspace) catch |err| switch (err) {
+        const backing = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, reserve_bytes, .command_workspace) catch |err| switch (err) {
             error.CudaMemoryLimitExceeded => return null,
             else => return err,
         };
+        while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+        owner.* = backing;
+        self.temp_buffer_mutex.unlock();
         self.stats.device_alloc_calls += 1;
         self.noteDeviceBytes(reserve_bytes);
     }
@@ -33971,13 +33980,17 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         const scratch_layout = SplitDecodeScratch.init(partition.chunk_count, num_heads, head_dim) catch break :split_attention_blk;
         // Both regions live through stage two. Give eager and captured
         // execution the same single operation scratch reservation.
-        const replay_scratch = if (warp_f16 and self.gemma4_request_replay_capacity != null) span: {
-            // Windowed and global layers share a bank. Bound both supported
-            // head widths and use the smallest eligible chunk for the bound.
-            const capacity = @max(full_capacity, self.gemma4_request_replay_capacity.?);
-            const chunks = @min(128, try std.math.divCeil(usize, capacity, @max(64, configured_chunk_size)));
-            const reserve = try SplitDecodeScratch.init(chunks, num_heads, 512);
-            break :span try borrowDecoderReplayScratch(self, &self.split_attention_replay_scratch, scratch_layout.bytes, reserve.bytes);
+        const replay_scratch = if (self.gemma4_request_replay_capacity) |request_capacity| span: {
+            // Windowed and global layers share a bank. Reserve for capture's
+            // physical extent even when ordinary compressed attention splits
+            // only its current logical prefix.
+            const owner = &self.split_attention_replay_scratch;
+            const reserve_bytes = if (owner.ptr == 0) bytes: {
+                const capacity = @max(full_capacity, layer.capacity_tokens, request_capacity);
+                const reserve = try SplitDecodeScratch.replayReservation(capacity, configured_chunk_size, warp_f16, num_heads, head_dim);
+                break :bytes reserve.bytes;
+            } else owner.len;
+            break :span try borrowDecoderReplayScratch(self, owner, scratch_layout.bytes, reserve_bytes);
         } else null;
         var scratch = replay_scratch orelse allocOperationScratch(self, scratch_layout.bytes) catch |err| switch (err) {
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
@@ -39236,7 +39249,7 @@ fn observePeriodicWorkspace(self: *CudaCompute) ?@import("../../execution/runtim
     }
     const learned = config.configured_period == 0;
     return .{
-        .state = if (!learned) .fixed else if (plan.disabled) .disabled else if (plan.installation_pending) .installing else if (plan.ready_for_capture and !plan.pinned_validation_failed and !plan.replay_validation_failed) .capture_ready else if (plan.active) .validating else if (plan.observing) .observing else .idle,
+        .state = if (!learned) .fixed else if (plan.disabled) .disabled else if (plan.installation_pending) .installing else if (plan.ready_for_capture and !plan.pinned_validation_failed and !plan.replay_validation_failed) .capture_ready else if (plan.active) .validating else if (plan.hasEmptyWorkspace()) .capture_ready_empty else if (plan.observing) .observing else .idle,
         .slots = period,
         .bound_slots = bound_slots,
         .bound_backing_bytes = bound_bytes,
@@ -39248,6 +39261,15 @@ fn observePeriodicWorkspace(self: *CudaCompute) ?@import("../../execution/runtim
         .invalidations = plan.invalidations,
         .admission_denials = plan.admission_denials,
         .capture_binding_denials = plan.capture_binding_denials,
+    };
+}
+
+fn observeDecoderReplayScratch(self: *CudaCompute) ?@import("../../execution/runtime_telemetry.zig").DecoderReplayScratch {
+    if (!self.temp_buffer_mutex.tryLock()) return null;
+    defer self.temp_buffer_mutex.unlock();
+    return .{
+        .projection_argmax_bytes = pinnedWorkspaceBytes(self.projection_argmax_replay_scratch),
+        .split_attention_bytes = pinnedWorkspaceBytes(self.split_attention_replay_scratch),
     };
 }
 
@@ -39265,7 +39287,7 @@ fn debugTimingSnapshotOp(ctx: *anyopaque) ops.BackendDebugTimingSnapshot {
     }
     const memory = self.ctx.device_allocations.snapshot();
     return .{
-        .runtime = .{ .cuda = self.ctx.runtimeObservation(), .cuda_periodic_workspace = observePeriodicWorkspace(self), .counters = .{ .kernel_dispatches = null, .graph_submissions = if (self.ctx.observation.load(.acquire)) |state| state.counterValue("known_graph_submissions") +| state.counterValue("opaque_graph_submissions") else null, .synchronizations = if (self.ctx.observation.load(.acquire)) |state| state.counterValue("host_stream_synchronizations") +| state.counterValue("host_event_synchronizations") else null, .physical_allocations = memory.allocations, .physical_frees = memory.frees }, .memory = .{ .scope = .backend_device_buffers, .excludes_detached_owners = true, .live_bytes = memory.physical_live, .lifetime_peak_bytes = memory.physical_peak } },
+        .runtime = .{ .cuda = self.ctx.runtimeObservation(), .cuda_periodic_workspace = observePeriodicWorkspace(self), .cuda_decoder_replay_scratch = observeDecoderReplayScratch(self), .counters = .{ .kernel_dispatches = null, .graph_submissions = if (self.ctx.observation.load(.acquire)) |state| state.counterValue("known_graph_submissions") +| state.counterValue("opaque_graph_submissions") else null, .synchronizations = if (self.ctx.observation.load(.acquire)) |state| state.counterValue("host_stream_synchronizations") +| state.counterValue("host_event_synchronizations") else null, .physical_allocations = memory.allocations, .physical_frees = memory.frees }, .memory = .{ .scope = .backend_device_buffers, .excludes_detached_owners = true, .live_bytes = memory.physical_live, .lifetime_peak_bytes = memory.physical_peak } },
         .native_quant_null = false,
         .provider = provider,
         .quant = .{},
@@ -43117,6 +43139,12 @@ const SplitDecodeScratch = struct {
         return .{ .acc_bytes = acc_bytes, .bytes = try std.math.add(usize, acc_bytes, metadata_bytes) };
     }
 
+    fn replayReservation(capacity: usize, configured_chunk: usize, warp_f16: bool, heads: usize, dimension: usize) !SplitDecodeScratch {
+        const min_chunk = if (warp_f16) @max(64, configured_chunk) else configured_chunk;
+        const chunks = @min(128, try std.math.divCeil(usize, capacity, min_chunk));
+        return init(chunks, heads, @max(512, dimension));
+    }
+
     fn bind(self: SplitDecodeScratch, scratch: buffer_mod.DeviceBuffer, offset: usize) !struct {
         acc: buffer_mod.DeviceBuffer,
         metadata: buffer_mod.DeviceBuffer,
@@ -45192,6 +45220,18 @@ test "CUDA projection argmax shares the temporary arena admission ceiling" {
     try std.testing.expect(!decoderReplayScratchBudgetAvailable(&compute, capacity - 256 - 128 - 512 + 1));
 }
 
+test "CUDA decoder replay reservation covers compressed and warp split schedules" {
+    const SplitAttention = @import("runtime_policy.zig").SplitAttention;
+    for ([_]bool{ false, true }) |warp_f16| {
+        const reserve = try SplitDecodeScratch.replayReservation(4096, 32, warp_f16, 8, 256);
+        for ([_]usize{ 512, 4096 }) |capacity| {
+            const partition = SplitAttention.select(capacity, 32, warp_f16, capacity == 512).?;
+            const actual = try SplitDecodeScratch.init(partition.chunk_count, 8, 512);
+            try std.testing.expect(actual.bytes <= reserve.bytes);
+        }
+    }
+}
+
 test "CUDA decoder split replay scratch has a fixed address and retires after capture" {
     if (comptime !cuda_enabled) return error.SkipZigTest;
     var compute = try CudaCompute.testing.init(std.testing.allocator);
@@ -45202,6 +45242,7 @@ test "CUDA decoder split replay scratch has a fixed address and retires after ca
     const layout = try SplitDecodeScratch.init(32, 8, 512);
     const trace = compute.temp_trace_seq;
     const span = (try borrowDecoderReplayScratch(&compute, owner, layout.bytes, layout.bytes)).?;
+    try std.testing.expectEqual(layout.bytes, observeDecoderReplayScratch(&compute).?.split_attention_bytes);
     const allocs = compute.stats.device_alloc_calls;
     try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
@@ -45220,6 +45261,7 @@ test "CUDA decoder split replay scratch has a fixed address and retires after ca
     try std.testing.expectEqual(trace, compute.temp_trace_seq);
     try beginRequest(&compute);
     try std.testing.expectEqual(@as(usize, 0), owner.len);
+    try std.testing.expectEqual(@as(usize, 0), observeDecoderReplayScratch(&compute).?.split_attention_bytes);
     try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
 }
 

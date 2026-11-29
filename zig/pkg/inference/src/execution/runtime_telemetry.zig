@@ -195,7 +195,7 @@ pub const DeviceMemory = struct {
 
 pub const PeriodicWorkspace = struct {
     scope: enum { cuda_context_pinned_allocations } = .cuda_context_pinned_allocations,
-    state: enum { fixed, idle, observing, installing, validating, capture_ready, disabled },
+    state: enum { fixed, idle, observing, installing, validating, capture_ready, capture_ready_empty, disabled },
     /// Published ordinals and their exact bound backing. Other live buffers
     /// can be retained for reuse while the current request has no active plan.
     slots: usize,
@@ -212,6 +212,12 @@ pub const PeriodicWorkspace = struct {
     admission_denials: usize,
     /// Recording declined because learned slots lacked exact owned backing.
     capture_binding_denials: usize,
+};
+
+/// Physical request-owned replay backing, separate from learned ordinals.
+pub const DecoderReplayScratch = struct {
+    projection_argmax_bytes: usize,
+    split_attention_bytes: usize,
 };
 
 pub const BatchIngress = struct {
@@ -246,6 +252,7 @@ pub const Snapshot = struct {
     device_owners: ?@import("device_owner_registry.zig").Summary = null,
     cuda: ?Cuda = null,
     cuda_periodic_workspace: ?PeriodicWorkspace = null,
+    cuda_decoder_replay_scratch: ?DecoderReplayScratch = null,
     metal_serial_workspace: ?@import("runtime_observation.zig").SerialWorkspaceObservation = null,
     cuda_audio_workspace: ?@import("runtime_observation.zig").CudaAudioWorkspace = null,
     cuda_vendor_convolution: ?@import("runtime_observation.zig").CudaVendorConvolution = null,
@@ -299,6 +306,7 @@ pub const Snapshot = struct {
             .counters = self.counters.since(before.counters),
             .memory = self.memory,
             .cuda_periodic_workspace = self.cuda_periodic_workspace,
+            .cuda_decoder_replay_scratch = self.cuda_decoder_replay_scratch,
             .metal_serial_workspace = self.metal_serial_workspace,
             .cuda_audio_workspace = self.cuda_audio_workspace,
             .cuda_vendor_convolution = self.cuda_vendor_convolution,
