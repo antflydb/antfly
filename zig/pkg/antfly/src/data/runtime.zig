@@ -21981,6 +21981,13 @@ pub const DataServer = struct {
                 continue;
             }
 
+            // Linked reads and writes share a writable owner. A speculative
+            // transient open replays that owner's WAL and immediately closes
+            // it, delaying the foreground open and the startup catch-up pass.
+            // Catch-up opens serving groups as needed. A retained donor has
+            // no serving route and must be prepared here for bounded cleanup.
+            if (linked_storage and !retained_donor) continue;
+
             const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, group_id);
             defer self.alloc.free(db_path);
 
@@ -21989,15 +21996,9 @@ pub const DataServer = struct {
                 else => return err,
             };
 
-            // Startup warmup should only preopen query/read handles. Writer
-            // opens still run recovery/replay work and can block loaded-state
-            // startup for large tables.
             if (comptime linked_storage) {
                 const owner_source = try self.ensureKernelOwnerSource();
-                if (retained_donor)
-                    try owner_source.prepareOnlineMergeOwner(group_id, table.name)
-                else
-                    try owner_source.warmTableGroup(group_id, table.name);
+                try owner_source.prepareOnlineMergeOwner(group_id, table.name);
             } else {
                 try self.read_source.warmTableGroup(self.alloc, group_id, table.name);
             }
@@ -53184,14 +53185,9 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
                 const owner_cache = owner_source.cacheStats();
                 try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                // A control-only consumer performs two deliberately transient owner
-                // opens. Startup reconciliation reuses its resident owner to replace
-                // the synthetic status placeholder with an authoritative snapshot.
-                // Once published, subsequent status reads do not reopen a cold owner.
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 2 else 1),
-                    owner_cache.miss_count,
-                );
+                // Startup catch-up inspects this cold group once. The
+                // speculative warmup must never open its writable owner.
+                try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
             } else {
                 try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
                 try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
@@ -53199,7 +53195,7 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_started.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.monotonic));
             try std.testing.expectEqual(@as(u64, 0), server.provisioned_warmup_failed.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_last_group_count.load(.monotonic));
+            try std.testing.expectEqual(@as(u64, if (linked_storage) 0 else 1), server.provisioned_warmup_last_group_count.load(.monotonic));
             try std.testing.expect(server.provisioned_warmup_last_duration_ns.load(.monotonic) > 0);
             if (comptime !linked_storage) {
                 const warmed_read_cache = server.provisioned_storage.read_cache.cacheStats();
@@ -53235,10 +53231,7 @@ fn implementationTests() type {
                 try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
                 const owner_cache = owner_source.cacheStats();
                 try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
+                try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
             } else {
                 const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
                 try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
@@ -53253,10 +53246,7 @@ fn implementationTests() type {
             if (comptime linked_storage) {
                 const owner_cache = server.kernel_owner_source.?.cacheStats();
                 try std.testing.expectEqual(@as(u64, 1), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
+                try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
             } else {
                 const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
                 try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
