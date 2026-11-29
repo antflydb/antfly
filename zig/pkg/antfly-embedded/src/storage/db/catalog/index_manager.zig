@@ -25205,874 +25205,914 @@ pub const IndexManager = struct {
         var cfg = cfg_input;
         try populateCoverageConfigFingerprint(self.alloc, &cfg);
         try self.ensureConfiguredIndexDir(cfg);
-        switch (cfg.kind) {
-            .full_text => {
-                const managed_admission_pending = self.managedAdmissionPending(cfg.name);
-                const allow_full_text_backfill = allow_backfill and !managed_admission_pending;
-                const started_ns = nowNs();
-                var backfill_ns: u64 = 0;
-                const text_cfg = try parseTextConfig(self.alloc, cfg.config_json);
-                defer text_cfg.deinit(self.alloc);
+        // One frame per kind: a debug build keeps every local of every arm.
+        return switch (cfg.kind) {
+            .full_text => self.openFullTextDetached(store, cfg, allow_backfill, read_only),
+            .dense_vector => self.openDenseDetached(store, cfg, allow_backfill, read_only, authorize_dense_native_candidate),
+            .sparse_vector => self.openSparseDetached(store, cfg, allow_backfill),
+            .graph => self.openGraphDetached(store, cfg, allow_backfill, read_only, ordered_graph_generation),
+            .algebraic => self.openAlgebraicDetached(store, cfg),
+        };
+    }
 
-                const path = try self.activeIndexPathForConfig(cfg);
-                defer self.alloc.free(path);
+    fn openFullTextDetached(
+        self: *IndexManager,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+    ) !OpenedIndex {
+        const managed_admission_pending = self.managedAdmissionPending(cfg.name);
+        const allow_full_text_backfill = allow_backfill and !managed_admission_pending;
+        const started_ns = nowNs();
+        var backfill_ns: u64 = 0;
+        const text_cfg = try parseTextConfig(self.alloc, cfg.config_json);
+        defer text_cfg.deinit(self.alloc);
 
-                const zpath = try self.alloc.dupeSentinel(u8, path, 0);
-                defer self.alloc.free(zpath);
+        const path = try self.activeIndexPathForConfig(cfg);
+        defer self.alloc.free(path);
 
-                // Index removal deletes a generation's directories, not the
-                // records a native-catalog text backend keeps under its path
-                // scope. A fresh same-name admission would otherwise open the
-                // retired generation's segments and provenance. As for dense
-                // indexes below, only a fresh admission may clear them.
-                if (self.text_main_backend == .native_catalog and
-                    self.fresh_admission_name != null and
-                    std.mem.eql(u8, self.fresh_admission_name.?, cfg.name))
-                {
-                    if (self.text_main_native_catalog_sink) |sink| {
-                        try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, path);
-                    }
-                }
+        const zpath = try self.alloc.dupeSentinel(u8, path, 0);
+        defer self.alloc.free(zpath);
 
-                const persistent_opts = persistent_mod.PersistentIndexOptions{
-                    .path = zpath,
-                    .io = self.io,
-                    .main_backend = self.text_main_backend,
-                    .main_native_catalog_sink = self.text_main_native_catalog_sink,
-                    .main_lsm_storage = self.effectiveTextMainStorage(),
-                    .wal_storage = self.effectiveTextWalStorage(),
-                    .main_lsm_options = self.text_main_lsm_options,
-                    .wal_lsm_options = self.text_wal_lsm_options,
-                    .lsm_cache = self.lsm_cache,
-                    .lsm_root_generation = self.lsm_root_generation,
-                    .read_only = read_only,
-                    .main_no_sync = self.relaxed_split_durability,
-                    .main_no_meta_sync = self.relaxed_split_durability,
-                    .wal_no_sync = self.relaxed_split_durability,
-                    .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
-                };
-                var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
-                    std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                if (self.resource_manager) |manager| persistent.attachResourceManager(manager);
-                var persistent_moved = false;
-                errdefer if (!persistent_moved) persistent.close();
-                const runtime_schema = loadRuntimeSchemaForPersistentTextIndex(self.alloc, store, cfg.name, &persistent) catch |err| {
-                    std.log.warn("full_text open failed step=runtime_schema name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                var runtime_schema_moved = false;
-                errdefer if (!runtime_schema_moved) {
-                    if (runtime_schema) |schema| schema_mod.freeSchema(self.alloc, schema);
-                };
-                const projection_provenance = try TextProjectionProvenance.fromRuntimeSchema(
-                    self.alloc,
-                    cfg,
-                    runtime_schema,
-                );
-                ensureTextProjectionProvenance(self.alloc, &persistent, projection_provenance, cfg, runtime_schema, read_only) catch |err| {
-                    std.log.warn("full_text open failed step=projection_provenance name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                var text_analysis = parseTextAnalysisForIndexConfig(self.alloc, cfg.config_json, runtime_schema) catch |err| {
-                    std.log.warn("full_text open failed step=text_analysis name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                var text_analysis_moved = false;
-                errdefer if (!text_analysis_moved) introducer_mod.freeTextAnalysisConfig(self.alloc, text_analysis);
-                const observed_field_analyzers = loadObservedTextFieldAnalyzers(self.alloc, store, cfg.name) catch |err| {
-                    std.log.warn("full_text open failed step=observed_field_analyzers name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                var observed_field_analyzers_moved = false;
-                errdefer if (!observed_field_analyzers_moved) freeObservedTextFieldAnalyzers(self.alloc, observed_field_analyzers);
-                try appendObservedFieldAnalyzers(self.alloc, &text_analysis, observed_field_analyzers);
-                if (!read_only) try publishFullTextDictionaryRegistry(store, self.alloc, cfg.name, text_analysis);
-                const apply_mutex = try self.allocIndexApplyMutex();
-                var apply_mutex_owned = true;
-                errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
-
-                var owned_config = try OwnedTextIndexConfig.init(self.alloc, cfg, text_cfg, path);
-                var owned_config_moved = false;
-                errdefer if (!owned_config_moved) owned_config.deinit(self.alloc);
-
-                var entry = TextIndex{
-                    .instance_id = self.allocateTextIndexInstanceId(),
-                    .apply_mutex = apply_mutex,
-                    .io = self.checkpointIo(),
-                    .config = owned_config.config,
-                    .chunk_name = owned_config.chunk_name,
-                    .source_artifact_names = owned_config.source_artifact_names,
-                    .source_selected_fields = owned_config.source_selected_fields,
-                    .selected_field = owned_config.selected_field,
-                    .text_analysis = text_analysis,
-                    .observed_field_analyzers = observed_field_analyzers,
-                    .runtime_schema = runtime_schema,
-                    .rebuild_root_path = owned_config.rebuild_root_path,
-                    .persistent = persistent,
-                };
-                owned_config_moved = true;
-                apply_mutex_owned = false;
-                persistent_moved = true;
-                runtime_schema_moved = true;
-                text_analysis_moved = true;
-                observed_field_analyzers_moved = true;
-                errdefer {
-                    self.freeTextIndexEntry(&entry);
-                }
-
-                const persisted_ranges = entry.persistent.activeSegmentRanges(self.alloc) catch |err| {
-                    std.log.warn("full_text open failed step=active_segment_ranges name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                defer {
-                    for (persisted_ranges) |*range| range.deinit(self.alloc);
-                    self.alloc.free(persisted_ranges);
-                }
-
-                const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
-                var resume_from = rebuild_state.checkWithIo(self.alloc, self.checkpointIo()) catch |err| {
-                    std.log.warn("full_text open failed step=rebuild_state_check name={s} err={s}", .{
-                        cfg.name,
-                        @errorName(err),
-                    });
-                    return err;
-                };
-                defer if (resume_from) |buf| self.alloc.free(buf);
-
-                var rebuild_from_scratch_after_interruption = false;
-                // An index from before per-copy versions is rebuilt from the
-                // primary rows (docs/design/lite-performance/lite-full-text-storage.md).
-                if (allow_full_text_backfill and resume_from == null and entry.persistent.needs_version_rebuild) {
-                    try apply_state.invalidateProjectionCompletion(self.alloc, store);
-                    try entry.persistent.resetAllForRebuild();
-                    rebuild_from_scratch_after_interruption = true;
-                }
-                if (allow_full_text_backfill and resume_from != null) {
-                    try apply_state.invalidateProjectionCompletion(self.alloc, store);
-                    try entry.persistent.resetAllForRebuild();
-                    self.alloc.free(resume_from.?);
-                    resume_from = null;
-                    rebuild_from_scratch_after_interruption = true;
-                }
-
-                if (allow_full_text_backfill and (rebuild_from_scratch_after_interruption or resume_from != null or (entry.persistent.snapshot().liveDocCount() == 0 and persisted_ranges.len == 0))) {
-                    const backfill_started_ns = nowNs();
-                    try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
-                    try self.backfillTextIndex(store, &entry, resume_from);
-                    try self.saveBackfilledAppliedSequence(store, cfg);
-                    backfill_ns += elapsedSince(backfill_started_ns);
-                }
-
-                entry.compaction_pending.store(
-                    try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy()),
-                    .release,
-                );
-                if (openProfileEnabled()) {
-                    logOpenIndexProfile(.{
-                        .kind = cfg.kind,
-                        .name = cfg.name,
-                        .open_ns = elapsedSince(started_ns) -| backfill_ns,
-                        .backfill_ns = backfill_ns,
-                    });
-                }
-                return .{ .full_text = entry };
-            },
-            .dense_vector => {
-                const started_ns = nowNs();
-                var backfill_ns: u64 = 0;
-                const dense_cfg = try parseDenseConfig(self.alloc, cfg.config_json);
-                defer dense_cfg.deinit(self.alloc);
-                const cache_limits = self.resource_manager.?.hbcCacheLimits(dense_cfg.dims, self.hbc_cache != null);
-                const dense_generator = try parseDenseGeneratorConfig(self.alloc, cfg.config_json);
-                defer if (dense_generator) |generator| generator.deinit(self.alloc);
-                const referenced_embedding = if (dense_generator == null and dense_cfg.embedding_name != null and !dense_cfg.external)
-                    self.getEnrichment(.embedding, dense_cfg.embedding_name.?)
-                else
-                    null;
-                if (dense_generator == null and dense_cfg.embedding_name != null and !dense_cfg.external and referenced_embedding == null) {
-                    return error.InvalidIndexConfig;
-                }
-                if (referenced_embedding) |embedding_cfg| {
-                    if (embedding_cfg.expected_dims > 0 and embedding_cfg.expected_dims != dense_cfg.dims) {
-                        return error.InvalidIndexConfig;
-                    }
-                }
-                var multi_source_supports_unit_grouping = dense_cfg.embedding_names.len > 0;
-                var multi_source_vector_space: ?[]const u8 = null;
-                var multi_source_has_implicit_vector_space = false;
-                var multi_source_implicit_producer: ?[]const u8 = null;
-                for (dense_cfg.embedding_names) |embedding_name| {
-                    const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
-                    if (embedding_cfg.expected_dims > 0 and embedding_cfg.expected_dims != dense_cfg.dims) return error.InvalidIndexConfig;
-                    if (dense_cfg.embedding_names.len > 1) {
-                        if (embedding_cfg.vector_space.len == 0) {
-                            multi_source_has_implicit_vector_space = true;
-                            if (embedding_cfg.producer_json.len == 0) return error.InvalidIndexConfig;
-                            if (multi_source_implicit_producer) |expected| {
-                                if (!try enrichment_config_validation.producerJsonValuesEqual(self.alloc, expected, embedding_cfg.producer_json)) return error.InvalidIndexConfig;
-                            } else {
-                                multi_source_implicit_producer = embedding_cfg.producer_json;
-                            }
-                        } else {
-                            if (multi_source_vector_space) |expected| {
-                                if (!std.mem.eql(u8, expected, embedding_cfg.vector_space)) return error.InvalidIndexConfig;
-                            } else {
-                                multi_source_vector_space = embedding_cfg.vector_space;
-                            }
-                        }
-                    }
-                    multi_source_supports_unit_grouping = multi_source_supports_unit_grouping and
-                        self.embeddingSourceSupportsUnitGrouping(embedding_cfg);
-                }
-                // Compatibility is either fully automatic (all vector_space
-                // values omitted) or an explicit assertion shared by every
-                // source. Mixing the two modes would make the contract
-                // ambiguous and is rejected.
-                if (multi_source_has_implicit_vector_space and multi_source_vector_space != null) return error.InvalidIndexConfig;
-
-                const path = try self.activeIndexPathForConfig(cfg);
-                defer self.alloc.free(path);
-                const native_physical_v2 = try self.activeIndexRootPointerUsesNativeV2(cfg.name);
-
-                const zpath = try self.alloc.dupeSentinel(u8, path, 0);
-                defer self.alloc.free(zpath);
-
-                // #1216 (creation side): a crash between a fresh admission's
-                // native-catalog metadata seed (just below, inside
-                // `HBCIndex.openWithLsmOptions`) and that admission's own
-                // catalog-config commit (back in `addWithOptions`, after
-                // this call returns) leaves scope records under this name
-                // with no catalog entry to own them. A later retry -- same
-                // name, any dims -- must not resurrect that orphaned
-                // generation's metadata as if it were live
-                // (`openWithLsmOptions`'s loaded-metadata path has no way
-                // to tell "orphan" from "legitimate", and a dims mismatch
-                // between the orphan and the retry's config surfaces as a
-                // spurious `DimensionMismatch`). Gated on
-                // `fresh_admission_name`, not `self.get`, precisely because
-                // a normal reopen reaches this same call with no way to
-                // tell it apart otherwise -- see that field's doc comment.
-                if (self.dense_storage_backend == .native_catalog and
-                    self.fresh_admission_name != null and
-                    std.mem.eql(u8, self.fresh_admission_name.?, cfg.name))
-                {
-                    if (self.dense_main_native_catalog_sink) |sink| {
-                        try native_catalog_backend.deleteAllForScope(self.alloc, sink, path);
-                    }
-                }
-
-                const index = try self.alloc.create(hbc_mod.HBCIndex);
-                var index_owned = true;
-                var index_open = false;
-                errdefer {
-                    if (index_owned) {
-                        if (index_open) index.close();
-                        self.alloc.destroy(index);
-                    }
-                }
-                index.* = try hbc_mod.HBCIndex.openWithLsmOptions(self.alloc, zpath, .{
-                    .storage_backend = self.dense_storage_backend,
-                    .dims = dense_cfg.dims,
-                    .metric = dense_cfg.metric,
-                    .split_algo = dense_cfg.split_algo,
-                    .search_width = dense_cfg.search_width,
-                    .epsilon = dense_cfg.epsilon,
-                    .branching_factor = dense_cfg.branching_factor,
-                    .leaf_size = dense_cfg.leaf_size,
-                    .bulk_build_algo = dense_cfg.bulk_build_algo,
-                    .kmeans_backend = dense_cfg.kmeans_backend,
-                    .kmeans_update_strategy = dense_cfg.kmeans_update_strategy,
-                    .use_quantization = dense_cfg.use_quantization,
-                    .rerank_policy = dense_cfg.rerank_policy,
-                    .quantizer_seed = dense_cfg.quantizer_seed,
-                    .use_random_ortho_trans = dense_cfg.use_random_ortho_trans or dense_cfg.quantization_bits > 1,
-                    .quantization_bits = dense_cfg.quantization_bits,
-                    .quantization_refine = dense_cfg.quantization_refine,
-                    .max_cached_nodes = cache_limits.max_cached_nodes,
-                    .max_cached_vectors = cache_limits.max_cached_vectors,
-                    .max_cached_metadata = cache_limits.max_cached_metadata,
-                    .lazy_posting_maintenance = dense_cfg.lazy_posting_maintenance,
-                    .stable_posting_origin_max_mutations = if (self.resource_manager) |rm| (if (rm.dense_posting_row_deltas and native_physical_v2) std.math.maxInt(u32) else if (rm.dense_stable_posting_origins) 64 else 0) else 0,
-                    .auto_posting_maintenance_max_postings = dense_cfg.auto_posting_maintenance_max_postings,
-                    .centroid_directory_mode = dense_cfg.centroid_directory_mode,
-                    .flat_exact_min_postings = dense_cfg.flat_exact_min_postings,
-                    .flat_centroid_block_size = dense_cfg.flat_centroid_block_size,
-                    .flat_centroid_probe_count = dense_cfg.flat_centroid_probe_count,
-                    .no_sync = self.relaxed_split_durability,
-                    .no_meta_sync = self.relaxed_split_durability,
-                }, .{
-                    .backend_options = self.dense_lsm_options,
-                    .storage = self.effectiveDenseStorage(),
-                    .cache = self.lsm_cache,
-                    .root_generation = self.lsm_root_generation,
-                    .native_catalog_sink = self.dense_main_native_catalog_sink,
-                    .retain_native_posting_startup_snapshot = dense_cfg.leann == null,
-                    .require_native_posting_authority = native_physical_v2,
-                });
-                index_open = true;
-                index.setIo(self.io);
-                index.setRetainedVectorCacheEnabled(self.retainedVectorCacheEnabled());
-                if (self.hbc_cache) |cache| index.attachSharedCache(cache);
-                if (self.resource_manager) |manager| {
-                    index.attachResourceManagerWithSharedCacheBinding(manager, self.bind_cache_resource_manager);
-                }
-                const configured_native_posting_store_supported =
-                    hbc_mod.storageBackendSupportsNativePostingStore(self.dense_storage_backend);
-                index.setExperimentalPostingAuthorityTransitionPermitted(
-                    self.denseNativeAuthorityTransitionPermitted(
-                        native_physical_v2,
-                        authorize_dense_native_candidate,
-                    ),
-                );
-                var index_moved = false;
-                const vector_loader_context = try self.alloc.create(DenseVectorLoadContext);
-                var vector_loader_context_initialized = false;
-                errdefer if (!index_moved) {
-                    if (vector_loader_context_initialized) {
-                        vector_loader_context.deinit(self.alloc);
-                    } else {
-                        self.alloc.destroy(vector_loader_context);
-                    }
-                };
-                vector_loader_context.* = .{
-                    .manager = self,
-                    .index_name = try self.alloc.dupe(u8, cfg.name),
-                };
-                vector_loader_context_initialized = true;
-                index.setExternalVectorLoader(vector_loader_context, loadDenseVectorForHbc);
-                index.setExternalVectorScratchLoader(vector_loader_context, loadDenseVectorForHbcIntoScratch);
-                index.setExternalPreviousVectorScratchLoader(vector_loader_context, loadPreviousDenseVectorForHbcIntoScratch);
-                index.setExternalVectorBatchScratchLoader(vector_loader_context, loadDenseVectorsForHbcBatch);
-                index.setExternalVectorBatchTransformedMatrixLoader(vector_loader_context, loadDenseVectorsForHbcBatchIntoTransformedMatrix);
-                index.setExternalVectorBatchDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatch);
-                index.setExternalVectorBatchBoundedDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatchBounded);
-                index.setExternalVectorBatchLocatedDistanceLoader(vector_loader_context, scoreDenseVectorsFromNativeLocations);
-                index.external_vector_batch_resolved_distance_loader = scoreDenseVectorsUnified;
-                index.setExternalVectorBoundedDistanceAvailable(vector_loader_context, denseVectorBoundedProjectionAvailable);
-                configureDensePostingProjectionBuild(index, vector_loader_context);
-                self.attachVectorBlockResidencyPolicy(index);
-                if (dense_cfg.leann) |leann_opts| {
-                    // LEANN persists its graph beside the empty HBC root
-                    // through the configured storage provider.
-                    const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
-                        .dims = dense_cfg.dims,
-                        .metric = dense_cfg.metric,
-                        .max_degree = leann_opts.max_degree,
-                        .quantizer = leann_opts.quantizer,
-                        .rabitq_bits = leann_opts.rabitq_bits,
-                        .search_ef = leann_opts.search_ef,
-                        .bound_scale = leann_opts.bound_scale,
-                        .batch_size = leann_opts.batch_size,
-                        .reembed_budget_ms = leann_opts.reembed_budget_ms,
-                        .storage = self.effectiveDenseStorage(),
-                        .replicated = self.leann_replication,
-                        .transient = leann_opts.vector_storage.elides(),
-                        .media_int8 = leann_opts.vector_storage.elides() and leann_opts.media_int8,
-                    });
-                    index.attachLeann(leann_store) catch |err| {
-                        leann_store.deinit();
-                        return err;
-                    };
-                    if (leann_store.loader) |base| {
-                        var batched = base;
-                        batched.load_batch_timed = loadDenseVectorsForLeann;
-                        batched.load_batch_session = loadDenseVectorsForLeannSession;
-                        batched.validate_digest = validateLeannRetainedDigest;
-                        leann_store.setLoader(batched);
-                    }
-                    // A replica that crashed between persisting records and
-                    // applying them would otherwise wait for the next record,
-                    // which an idle leader may never send. The store is not
-                    // published yet, so no lock is needed.
-                    if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
-                        if (self.leann_replication and !read_only) self.drainLeannRecordsFor(store, cfg.name, leannIncarnation(cfg), leann_store) catch |err| {
-                            std.log.warn("leann startup record drain deferred index={s} err={s}", .{ cfg.name, @errorName(err) });
-                        };
-                    }
-                }
-                if (dense_cfg.leann == null and (index.experimentalPostingWalAuthoritative() or
-                    (densePostingSidecarEnabled() and
-                        (native_physical_v2 or configured_native_posting_store_supported))))
-                {
-                    var posting_sequence: u64 = 0;
-                    if (index.experimentalPostingWalAuthoritative()) {
-                        // Native coverage is the dense applied watermark. The
-                        // generic checkpoint is only a compatibility/lifecycle
-                        // mirror and may be corrupt or ahead after a crash; it
-                        // must never veto a healthy authoritative generation.
-                        // Any source journal tail above this sequence is replayed
-                        // normally after the index has opened.
-                        posting_sequence = index.activateExperimentalPostingReadsAtOrAfter(0) catch |err| {
-                            if (isPostingStartupOperationalError(err)) return err;
-                            std.log.err("dense posting WAL startup validation failed index={s} err={s}", .{
-                                cfg.name,
-                                @errorName(err),
-                            });
-                            return error.PostingWalMutationStoreRequiresRebuild;
-                        };
-                        const primary_sequence = store.lastReplaySequence(0);
-                        // A split/restore image may have pruned every replay
-                        // row after transferring its already-covered native
-                        // generation. In that case zero is an unknown source
-                        // frontier, not proof that native coverage is ahead.
-                        if (primary_sequence != 0 and posting_sequence > primary_sequence) {
-                            std.log.err("dense posting WAL coverage is ahead of the authoritative source index={s} posting_sequence={} primary_sequence={}", .{
-                                cfg.name,
-                                posting_sequence,
-                                primary_sequence,
-                            });
-                            return error.PostingWalMutationStoreRequiresRebuild;
-                        }
-                    } else {
-                        const applied_sequence = try apply_state.loadAppliedSequence(
-                            self.alloc,
-                            store,
-                            cfg.name,
-                        );
-                        posting_sequence = applied_sequence;
-                        index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
-                            error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
-                                if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
-                                    std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
-                                };
-                            },
-                            else => {
-                                if (isPostingStartupOperationalError(err)) return err;
-                                std.log.warn("dense posting sidecar startup validation failed index={s} err={s}", .{ cfg.name, @errorName(err) });
-                                if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
-                                    std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
-                                };
-                            },
-                        };
-                    }
-                    if (index.experimentalPostingReadsEnabled()) {
-                        std.log.debug("dense posting sidecar activated index={s} sequence={}", .{ cfg.name, posting_sequence });
-                    }
-                }
-                // A legacy v1 index may maintain a posting sidecar, but its
-                // LSM remains the mutation and rollback authority until this
-                // entry is either an unpublished native candidate or selected
-                // by an incompatible v2 pointer. Enabling WAL-only routing on
-                // every v1 index makes an inverse delete join the same aborted
-                // capture it is supposed to roll back.
-                const native_mutation_store_permitted = self.denseNativeAuthorityTransitionPermitted(
-                    native_physical_v2,
-                    authorize_dense_native_candidate,
-                );
-                if (dense_cfg.leann == null and (index.experimentalPostingWalAuthoritative() or
-                    (densePostingWalMutationStoreEnabled() and native_mutation_store_permitted)))
-                {
-                    try index.enableNativePostingMutationStore();
-                }
-                // Re-embedding needs the index's own generator. Text chunks
-                // re-embed by re-chunking their parent; stored chunk inputs
-                // cannot, so only `auto` (which keeps their vectors) allows
-                // them.
-                const leann_storage: LeannVectorStorage = if (dense_cfg.leann) |leann_opts| leann_opts.vector_storage else .persistent;
-                const leann_transient = leann_storage.elides();
-                if (leann_transient and (dense_cfg.external or dense_generator == null))
-                    return error.InvalidIndexConfig;
-                if (leann_storage == .transient and embeddingInputKind(self, dense_generator.?) == .materialized_chunks)
-                    return error.InvalidIndexConfig;
-                const apply_mutex = try self.allocIndexApplyMutex();
-                var apply_mutex_owned = true;
-                errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
-
-                var entry = DenseIndex{
-                    .apply_mutex = apply_mutex,
-                    .capture_incarnation = self.allocateDenseCaptureIncarnation(),
-                    .config = try types.IndexConfig.clone(self.alloc, cfg),
-                    .field_name = try self.alloc.dupe(u8, dense_cfg.field_name),
-                    .dims = dense_cfg.dims,
-                    .metric = dense_cfg.metric,
-                    .external = dense_cfg.external,
-                    .managed_direct_field = !dense_cfg.external and dense_generator == null and referenced_embedding == null and dense_cfg.embedding_names.len == 0,
-                    .has_pdf_page_members = self.denseHasPdfPageMembers(dense_cfg, dense_generator),
-                    .leann_transient = leann_transient,
-                    .leann_text_only = leann_storage == .auto,
-                    .leann_media_int8 = leann_transient and if (dense_cfg.leann) |leann_opts| leann_opts.media_int8 else false,
-                    .chunk_name = if (self.denseChunkSourceName(dense_cfg, dense_generator)) |name| try self.alloc.dupe(u8, name) else null,
-                    .embedding_name = if (dense_generator) |generator|
-                        if (generator.embedding_name) |embedding_name| try self.alloc.dupe(u8, embedding_name) else try self.alloc.dupe(u8, cfg.name)
-                    else if (dense_cfg.embedding_name) |embedding_name|
-                        try self.alloc.dupe(u8, embedding_name)
-                    else
-                        null,
-                    .embedding_names = try cloneOwnedStrings(self.alloc, dense_cfg.embedding_names),
-                    .supports_unit_grouping = if (dense_cfg.embedding_names.len > 0)
-                        multi_source_supports_unit_grouping
-                    else if (dense_generator) |generator|
-                        generator.embedding_input == .pdf_page_images
-                    else if (referenced_embedding) |embedding_cfg|
-                        self.embeddingSourceSupportsUnitGrouping(embedding_cfg)
-                    else
-                        false,
-                    .native_physical_v2 = native_physical_v2,
-                    .native_candidate_build_authorized = authorize_dense_native_candidate,
-                    .index = index,
-                    .vector_loader_context = vector_loader_context,
-                };
-                apply_mutex_owned = false;
-                index_moved = true;
-                index_owned = false;
-                index_open = false;
-                errdefer self.freeDenseIndexEntry(&entry);
-
-                const dense_empty = if (entry.index.leann != null) entry.index.stats().active_count == 0 else entry.index.metadata.active_count == 0;
-                if (allow_backfill and dense_empty) {
-                    const backfill_started_ns = nowNs();
-                    _ = try self.backfillDenseIndex(store, &entry);
-                    backfill_ns += elapsedSince(backfill_started_ns);
-                }
-
-                if (openProfileEnabled()) {
-                    logOpenIndexProfile(.{
-                        .kind = cfg.kind,
-                        .name = cfg.name,
-                        .open_ns = elapsedSince(started_ns) -| backfill_ns,
-                        .backfill_ns = backfill_ns,
-                    });
-                }
-                return .{ .dense_vector = entry };
-            },
-            .sparse_vector => {
-                const started_ns = nowNs();
-                var backfill_ns: u64 = 0;
-                const sparse_cfg = try parseSparseConfig(self.alloc, cfg.config_json);
-                defer sparse_cfg.deinit(self.alloc);
-                const sparse_generator = try parseSparseGeneratorConfig(self.alloc, cfg.config_json);
-                defer if (sparse_generator) |generator| generator.deinit(self.alloc);
-                const referenced_embedding_name = sparse_cfg.embedding_name orelse cfg.name;
-                const referenced_embedding = if (sparse_generator == null and sparse_cfg.embedding_names.len == 0 and !sparse_cfg.external)
-                    self.getEnrichment(.embedding, referenced_embedding_name)
-                else
-                    null;
-                if (sparse_generator == null and sparse_cfg.embedding_name != null and referenced_embedding == null and !sparse_cfg.external) {
-                    return error.InvalidIndexConfig;
-                }
-                if (referenced_embedding) |embedding_cfg| {
-                    if (embedding_cfg.expected_dims != 0 or embedding_cfg.embedding_input != .text) return error.InvalidIndexConfig;
-                }
-                var first_multi_source_embedding: ?*const enrichment_catalog.EnrichmentConfig = null;
-                var multi_source_supports_unit_grouping = sparse_cfg.embedding_names.len > 0;
-                var multi_source_vector_space: ?[]const u8 = null;
-                var multi_source_has_implicit_vector_space = false;
-                var multi_source_implicit_producer: ?[]const u8 = null;
-                for (sparse_cfg.embedding_names) |embedding_name| {
-                    const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
-                    if (embedding_cfg.expected_dims != 0 or embedding_cfg.embedding_input != .text) return error.InvalidIndexConfig;
-                    if (sparse_cfg.embedding_names.len > 1) {
-                        if (embedding_cfg.vector_space.len == 0) {
-                            multi_source_has_implicit_vector_space = true;
-                            if (embedding_cfg.producer_json.len == 0) return error.InvalidIndexConfig;
-                            if (multi_source_implicit_producer) |expected| {
-                                if (!try enrichment_config_validation.producerJsonValuesEqual(self.alloc, expected, embedding_cfg.producer_json)) return error.InvalidIndexConfig;
-                            } else {
-                                multi_source_implicit_producer = embedding_cfg.producer_json;
-                            }
-                        } else {
-                            if (multi_source_vector_space) |expected| {
-                                if (!std.mem.eql(u8, expected, embedding_cfg.vector_space)) return error.InvalidIndexConfig;
-                            } else {
-                                multi_source_vector_space = embedding_cfg.vector_space;
-                            }
-                        }
-                    }
-                    if (first_multi_source_embedding == null and embedding_cfg.source_artifact_name.len > 0) {
-                        first_multi_source_embedding = embedding_cfg;
-                    }
-                    multi_source_supports_unit_grouping = multi_source_supports_unit_grouping and
-                        self.embeddingSourceSupportsUnitGrouping(embedding_cfg);
-                }
-                if (multi_source_has_implicit_vector_space and multi_source_vector_space != null) return error.InvalidIndexConfig;
-
-                const path = try self.activeIndexPathForConfig(cfg);
-                defer self.alloc.free(path);
-
-                const zpath = try self.alloc.dupeSentinel(u8, path, 0);
-                defer self.alloc.free(zpath);
-
-                var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
-                    .no_sync = self.relaxed_split_durability,
-                    .no_meta_sync = self.relaxed_split_durability,
-                    .backend = self.sparse_backend,
-                    .main_native_catalog_sink = self.sparse_main_native_catalog_sink,
-                    .lsm_storage = self.effectiveSparseStorage(),
-                    .lsm_cache = self.lsm_cache,
-                    .lsm_options = self.sparse_lsm_options,
-                    .lsm_root_generation = self.lsm_root_generation,
-                });
-                var index_moved = false;
-                errdefer if (!index_moved) index.close();
-                const apply_mutex = try self.allocIndexApplyMutex();
-                var apply_mutex_owned = true;
-                errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
-
-                var entry = SparseIndex{
-                    .apply_mutex = apply_mutex,
-                    .config = try types.IndexConfig.clone(self.alloc, cfg),
-                    .field_name = try self.alloc.dupe(u8, sparse_cfg.field_name),
-                    .external = sparse_cfg.external,
-                    .managed_direct_field = !sparse_cfg.external and sparse_generator == null and sparse_cfg.embedding_name == null and referenced_embedding == null and sparse_cfg.embedding_names.len == 0,
-                    .chunk_name = if (sparse_generator) |generator| blk: {
-                        const chunk_cfg = resolveChunkGenerator(self, generator);
-                        break :blk if (generatorHasChunking(chunk_cfg)) try self.alloc.dupe(u8, chunk_cfg.artifact_name) else null;
-                    } else if (referenced_embedding) |embedding_cfg|
-                        if (embedding_cfg.source_artifact_name.len > 0) try self.alloc.dupe(u8, embedding_cfg.source_artifact_name) else null
-                    else if (first_multi_source_embedding) |embedding_cfg|
-                        if (embedding_cfg.source_artifact_name.len > 0) try self.alloc.dupe(u8, embedding_cfg.source_artifact_name) else null
-                    else
-                        null,
-                    .embedding_name = if (sparse_cfg.embedding_names.len > 0)
-                        null
-                    else if (sparse_generator) |generator| blk: {
-                        break :blk if (generator.embedding_name) |embedding_name|
-                            try self.alloc.dupe(u8, embedding_name)
-                        else
-                            try self.alloc.dupe(u8, cfg.name);
-                    } else if (sparse_cfg.embedding_name) |embedding_name|
-                        try self.alloc.dupe(u8, embedding_name)
-                    else
-                        try self.alloc.dupe(u8, cfg.name),
-                    .embedding_names = try cloneOwnedStrings(self.alloc, sparse_cfg.embedding_names),
-                    .supports_unit_grouping = if (sparse_cfg.embedding_names.len > 0)
-                        multi_source_supports_unit_grouping
-                    else if (referenced_embedding) |embedding_cfg|
-                        self.embeddingSourceSupportsUnitGrouping(embedding_cfg)
-                    else
-                        false,
-                    .rebuild_root_path = try self.alloc.dupe(u8, path),
-                    .index = index,
-                };
-                apply_mutex_owned = false;
-                index_moved = true;
-                errdefer self.freeSparseIndexEntry(&entry);
-
-                const rebuild_state = self.rebuildState(.sparse_vector, entry.rebuild_root_path, entry.config);
-                const resume_from = try rebuild_state.checkWithIo(self.alloc, self.checkpointIo());
-                defer if (resume_from) |buf| self.alloc.free(buf);
-
-                if (allow_backfill and (resume_from != null or entry.index.next_doc_num == 0)) {
-                    const backfill_started_ns = nowNs();
-                    try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
-                    try self.backfillSparseIndex(store, &entry, resume_from);
-                    try self.saveBackfilledAppliedSequence(store, cfg);
-                    backfill_ns += elapsedSince(backfill_started_ns);
-                }
-
-                if (openProfileEnabled()) {
-                    logOpenIndexProfile(.{
-                        .kind = cfg.kind,
-                        .name = cfg.name,
-                        .open_ns = elapsedSince(started_ns) -| backfill_ns,
-                        .backfill_ns = backfill_ns,
-                    });
-                }
-                return .{ .sparse_vector = entry };
-            },
-            .graph => {
-                const started_ns = nowNs();
-                var backfill_ns: u64 = 0;
-                var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
-                var graph_cfg_moved = false;
-                errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                // Fence legacy writers before backfill or any prepared source
-                // can publish the new private expiry accelerator namespace.
-                if (!read_only and graph_cfg.ttl_duration_ns != 0)
-                    try self.aggregateReaderVersionNoLock(store, resolver_catalog.graph_expiration_namespace_reader_version);
-
-                for (graph_cfg.artifact_sources) |source| {
-                    if (self.getEnrichment(.asset, source.artifact_name) == null and
-                        self.getEnrichment(.chunk, source.artifact_name) == null)
-                    {
-                        return error.InvalidIndexConfig;
-                    }
-                }
-                if (graph_cfg.shorthand_asset) |*asset| {
-                    asset.deinit(self.alloc);
-                    graph_cfg.shorthand_asset = null;
-                }
-
-                const path = try self.activeIndexPathForConfig(cfg);
-                defer self.alloc.free(path);
-
-                const forward_path = try std.fmt.allocPrint(self.alloc, "{s}/forward", .{path});
-                defer self.alloc.free(forward_path);
-                const reverse_path = try std.fmt.allocPrint(self.alloc, "{s}/reverse", .{path});
-                defer self.alloc.free(reverse_path);
-                const reverse_store_missing = if (self.effectiveGraphStorage() != null) false else if (comptime builtin.os.tag == .freestanding) true else blk: {
-                    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
-                    defer io_impl.deinit();
-                    var reverse_dir = std.Io.Dir.cwd().openDir(io_impl.io(), reverse_path, .{}) catch |err| switch (err) {
-                        error.FileNotFound => break :blk true,
-                        else => return err,
-                    };
-                    reverse_dir.close(io_impl.io());
-                    break :blk false;
-                };
-                const zforward = try self.alloc.dupeSentinel(u8, forward_path, 0);
-                defer self.alloc.free(zforward);
-                const zreverse = try self.alloc.dupeSentinel(u8, reverse_path, 0);
-                defer self.alloc.free(zreverse);
-
-                var cloned_cfg = try types.IndexConfig.clone(self.alloc, cfg);
-                var cloned_cfg_moved = false;
-                errdefer if (!cloned_cfg_moved) cloned_cfg.deinit(self.alloc);
-
-                var index = try graph_mod.GraphIndex.openWithPrivateStores(self.alloc, zforward, zreverse, cloned_cfg.name, .{
-                    .managed_ownership_range = true,
-                    .no_sync = self.relaxed_split_durability,
-                    .no_meta_sync = self.relaxed_split_durability,
-                    .reverse_backend = self.graph_reverse_backend,
-                    .native_catalog_sink = self.graph_native_catalog_sink,
-                    .reverse_lsm_storage = self.effectiveGraphStorage(),
-                    .reverse_lsm_cache = self.lsm_cache,
-                    .reverse_lsm_options = self.graph_reverse_lsm_options,
-                    .reverse_lsm_root_generation = self.lsm_root_generation,
-                    .edge_type_configs = graph_cfg.edge_type_configs,
-                    .metric_configs = graph_cfg.metric_configs,
-                    .rebuild_root_path = path,
-                    .rebuild_owner_generation = coverageGenerationForConfig(cfg),
-                    .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
-                    .ttl_duration_ns = graph_cfg.ttl_duration_ns,
-                });
-                var index_moved = false;
-                errdefer if (!index_moved) index.close();
-                index.reconcileOwnershipRange(self.byte_range.start, self.byte_range.end);
-                const apply_mutex = try self.allocIndexApplyMutex();
-                var apply_mutex_owned = true;
-                errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
-
-                var entry = GraphIndex{
-                    .apply_mutex = apply_mutex,
-                    .config = cloned_cfg,
-                    .edge_type_configs = graph_cfg.edge_type_configs,
-                    .metric_configs = graph_cfg.metric_configs,
-                    .artifact_sources = graph_cfg.artifact_sources,
-                    .max_edges_per_document = graph_cfg.max_edges_per_document,
-                    .ttl_duration_ns = graph_cfg.ttl_duration_ns,
-                    .rebuild_root_path = try self.alloc.dupe(u8, path),
-                    .index = index,
-                };
-                apply_mutex_owned = false;
-                cloned_cfg_moved = true;
-                index_moved = true;
-                graph_cfg_moved = true;
-                errdefer self.freeGraphIndexEntry(&entry);
-
-                const rebuild_state = self.rebuildState(.graph, entry.rebuild_root_path, entry.config);
-                const resume_from = try rebuild_state.checkWithIo(self.alloc, self.checkpointIo());
-                defer if (resume_from) |buf| self.alloc.free(buf);
-                // Repair detection concerns physical presence, not the scoped
-                // logical count. A pending retirement is not an empty/corrupt
-                // projection and must not turn reopen into a full rebuild.
-                const reverse_edges = entry.index.edge_count;
-
-                const applied_sequence = try apply_state.loadAppliedSequence(self.alloc, store, cfg.name);
-                const latest_replay_sequence = store.nextReplaySequence(1) -| 1;
-                const graph_replay_pending = applied_sequence < latest_replay_sequence;
-                const has_replay_history = latest_replay_sequence != 0;
-                if (allow_backfill and (resume_from != null or (has_replay_history and (reverse_store_missing or (reverse_edges == 0 and !entry.index.ownershipTransitionPending())) and !graph_replay_pending))) {
-                    const backfill_started_ns = nowNs();
-                    try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
-                    _ = try entry.index.rebuildReverseFromOwnedOutgoingEdgesResumeWithIo(
-                        self.alloc,
-                        self.checkpointIo(),
-                        self.byte_range.start,
-                        self.byte_range.end,
-                        resume_from,
-                    );
-                    backfill_ns += elapsedSince(backfill_started_ns);
-                }
-
-                if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
-                    if (read_only) return error.GraphContributorMigrationRequired;
-                    const ordering_started_ns = nowNs();
-                    if (ordered_graph_generation) {
-                        try entry.index.publishContributionOrderingReady();
-                    } else {
-                        try self.backfillGraphContributorOrdering(self.primary_store orelse return error.MissingPrimaryStore, &entry);
-                    }
-                    backfill_ns += elapsedSince(ordering_started_ns);
-                }
-
-                if (openProfileEnabled()) {
-                    logOpenIndexProfile(.{
-                        .kind = cfg.kind,
-                        .name = cfg.name,
-                        .open_ns = elapsedSince(started_ns) -| backfill_ns,
-                        .backfill_ns = backfill_ns,
-                    });
-                }
-                return .{ .graph = entry };
-            },
-            .algebraic => {
-                const storage_namespace = try self.algebraicStorageNamespaceAlloc(cfg.name);
-                defer self.alloc.free(storage_namespace);
-                const index = try algebraic_mod.index.Index.createWithStorageNamespace(
-                    self.alloc,
-                    cfg.name,
-                    storage_namespace,
-                    cfg.config_json,
-                );
-                var index_moved = false;
-                errdefer if (!index_moved) index.destroy();
-                const ready_key = try index.projectionConfigReadyMarkerKeyAlloc();
-                defer self.alloc.free(ready_key);
-                var runtime_store = try initRuntimeStore(self.alloc, store);
-                defer runtime_store.deinit();
-                var ready_txn = try runtime_store.store.beginProbe();
-                defer ready_txn.abort();
-                const ready_value: ?[]const u8 = ready_txn.get(ready_key) catch |err| switch (err) {
-                    error.NotFound => null,
-                    else => return err,
-                };
-                if (ready_value) |value| {
-                    if (value.len == @sizeOf(u64) and
-                        std.mem.readInt(u64, value[0..@sizeOf(u64)], .little) == types.indexConfigHash(cfg))
-                    {
-                        index.markProjectionConfigReady();
-                    }
-                }
-                if (self.resource_manager) |manager| index.attachResourceManager(manager);
-                if (self.hll_maintenance_lane) |lane| {
-                    index.attachHllMaintenanceLane(lane, self.hll_maintenance_owner_id);
-                }
-                const apply_mutex = try self.allocIndexApplyMutex();
-                var apply_mutex_owned = true;
-                errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
-
-                var entry = AlgebraicIndex{
-                    .apply_mutex = apply_mutex,
-                    .config = try types.IndexConfig.clone(self.alloc, cfg),
-                    .index = index,
-                };
-                apply_mutex_owned = false;
-                index_moved = true;
-                errdefer self.freeAlgebraicIndexEntry(&entry);
-                return .{ .algebraic = entry };
-            },
+        // Index removal deletes a generation's directories, not the
+        // records a native-catalog text backend keeps under its path
+        // scope. A fresh same-name admission would otherwise open the
+        // retired generation's segments and provenance. As for dense
+        // indexes below, only a fresh admission may clear them.
+        if (self.text_main_backend == .native_catalog and
+            self.fresh_admission_name != null and
+            std.mem.eql(u8, self.fresh_admission_name.?, cfg.name))
+        {
+            if (self.text_main_native_catalog_sink) |sink| {
+                try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, path);
+            }
         }
+
+        const persistent_opts = persistent_mod.PersistentIndexOptions{
+            .path = zpath,
+            .io = self.io,
+            .main_backend = self.text_main_backend,
+            .main_native_catalog_sink = self.text_main_native_catalog_sink,
+            .main_lsm_storage = self.effectiveTextMainStorage(),
+            .wal_storage = self.effectiveTextWalStorage(),
+            .main_lsm_options = self.text_main_lsm_options,
+            .wal_lsm_options = self.text_wal_lsm_options,
+            .lsm_cache = self.lsm_cache,
+            .lsm_root_generation = self.lsm_root_generation,
+            .read_only = read_only,
+            .main_no_sync = self.relaxed_split_durability,
+            .main_no_meta_sync = self.relaxed_split_durability,
+            .wal_no_sync = self.relaxed_split_durability,
+            .scratch_dir = if (self.text_main_backend == .native_catalog) self.native_catalog_scratch_dir else null,
+        };
+        var persistent = openTextPersistentIndexWithRetry(self.alloc, persistent_opts) catch |err| {
+            std.log.warn("full_text open failed step=persistent_open name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        if (self.resource_manager) |manager| persistent.attachResourceManager(manager);
+        var persistent_moved = false;
+        errdefer if (!persistent_moved) persistent.close();
+        const runtime_schema = loadRuntimeSchemaForPersistentTextIndex(self.alloc, store, cfg.name, &persistent) catch |err| {
+            std.log.warn("full_text open failed step=runtime_schema name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        var runtime_schema_moved = false;
+        errdefer if (!runtime_schema_moved) {
+            if (runtime_schema) |schema| schema_mod.freeSchema(self.alloc, schema);
+        };
+        const projection_provenance = try TextProjectionProvenance.fromRuntimeSchema(
+            self.alloc,
+            cfg,
+            runtime_schema,
+        );
+        ensureTextProjectionProvenance(self.alloc, &persistent, projection_provenance, cfg, runtime_schema, read_only) catch |err| {
+            std.log.warn("full_text open failed step=projection_provenance name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        var text_analysis = parseTextAnalysisForIndexConfig(self.alloc, cfg.config_json, runtime_schema) catch |err| {
+            std.log.warn("full_text open failed step=text_analysis name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        var text_analysis_moved = false;
+        errdefer if (!text_analysis_moved) introducer_mod.freeTextAnalysisConfig(self.alloc, text_analysis);
+        const observed_field_analyzers = loadObservedTextFieldAnalyzers(self.alloc, store, cfg.name) catch |err| {
+            std.log.warn("full_text open failed step=observed_field_analyzers name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        var observed_field_analyzers_moved = false;
+        errdefer if (!observed_field_analyzers_moved) freeObservedTextFieldAnalyzers(self.alloc, observed_field_analyzers);
+        try appendObservedFieldAnalyzers(self.alloc, &text_analysis, observed_field_analyzers);
+        if (!read_only) try publishFullTextDictionaryRegistry(store, self.alloc, cfg.name, text_analysis);
+        const apply_mutex = try self.allocIndexApplyMutex();
+        var apply_mutex_owned = true;
+        errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
+
+        var owned_config = try OwnedTextIndexConfig.init(self.alloc, cfg, text_cfg, path);
+        var owned_config_moved = false;
+        errdefer if (!owned_config_moved) owned_config.deinit(self.alloc);
+
+        var entry = TextIndex{
+            .instance_id = self.allocateTextIndexInstanceId(),
+            .apply_mutex = apply_mutex,
+            .io = self.checkpointIo(),
+            .config = owned_config.config,
+            .chunk_name = owned_config.chunk_name,
+            .source_artifact_names = owned_config.source_artifact_names,
+            .source_selected_fields = owned_config.source_selected_fields,
+            .selected_field = owned_config.selected_field,
+            .text_analysis = text_analysis,
+            .observed_field_analyzers = observed_field_analyzers,
+            .runtime_schema = runtime_schema,
+            .rebuild_root_path = owned_config.rebuild_root_path,
+            .persistent = persistent,
+        };
+        owned_config_moved = true;
+        apply_mutex_owned = false;
+        persistent_moved = true;
+        runtime_schema_moved = true;
+        text_analysis_moved = true;
+        observed_field_analyzers_moved = true;
+        errdefer {
+            self.freeTextIndexEntry(&entry);
+        }
+
+        const persisted_ranges = entry.persistent.activeSegmentRanges(self.alloc) catch |err| {
+            std.log.warn("full_text open failed step=active_segment_ranges name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        defer {
+            for (persisted_ranges) |*range| range.deinit(self.alloc);
+            self.alloc.free(persisted_ranges);
+        }
+
+        const rebuild_state = self.rebuildState(.full_text, entry.rebuild_root_path, entry.config);
+        var resume_from = rebuild_state.checkWithIo(self.alloc, self.checkpointIo()) catch |err| {
+            std.log.warn("full_text open failed step=rebuild_state_check name={s} err={s}", .{
+                cfg.name,
+                @errorName(err),
+            });
+            return err;
+        };
+        defer if (resume_from) |buf| self.alloc.free(buf);
+
+        var rebuild_from_scratch_after_interruption = false;
+        // An index from before per-copy versions is rebuilt from the
+        // primary rows (docs/design/lite-performance/lite-full-text-storage.md).
+        if (allow_full_text_backfill and resume_from == null and entry.persistent.needs_version_rebuild) {
+            try apply_state.invalidateProjectionCompletion(self.alloc, store);
+            try entry.persistent.resetAllForRebuild();
+            rebuild_from_scratch_after_interruption = true;
+        }
+        if (allow_full_text_backfill and resume_from != null) {
+            try apply_state.invalidateProjectionCompletion(self.alloc, store);
+            try entry.persistent.resetAllForRebuild();
+            self.alloc.free(resume_from.?);
+            resume_from = null;
+            rebuild_from_scratch_after_interruption = true;
+        }
+
+        if (allow_full_text_backfill and (rebuild_from_scratch_after_interruption or resume_from != null or (entry.persistent.snapshot().liveDocCount() == 0 and persisted_ranges.len == 0))) {
+            const backfill_started_ns = nowNs();
+            try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
+            try self.backfillTextIndex(store, &entry, resume_from);
+            try self.saveBackfilledAppliedSequence(store, cfg);
+            backfill_ns += elapsedSince(backfill_started_ns);
+        }
+
+        entry.compaction_pending.store(
+            try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy()),
+            .release,
+        );
+        if (openProfileEnabled()) {
+            logOpenIndexProfile(.{
+                .kind = cfg.kind,
+                .name = cfg.name,
+                .open_ns = elapsedSince(started_ns) -| backfill_ns,
+                .backfill_ns = backfill_ns,
+            });
+        }
+        return .{ .full_text = entry };
+    }
+
+    fn openDenseDetached(
+        self: *IndexManager,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+        authorize_dense_native_candidate: bool,
+    ) !OpenedIndex {
+        const started_ns = nowNs();
+        var backfill_ns: u64 = 0;
+        const dense_cfg = try parseDenseConfig(self.alloc, cfg.config_json);
+        defer dense_cfg.deinit(self.alloc);
+        const cache_limits = self.resource_manager.?.hbcCacheLimits(dense_cfg.dims, self.hbc_cache != null);
+        const dense_generator = try parseDenseGeneratorConfig(self.alloc, cfg.config_json);
+        defer if (dense_generator) |generator| generator.deinit(self.alloc);
+        const referenced_embedding = if (dense_generator == null and dense_cfg.embedding_name != null and !dense_cfg.external)
+            self.getEnrichment(.embedding, dense_cfg.embedding_name.?)
+        else
+            null;
+        if (dense_generator == null and dense_cfg.embedding_name != null and !dense_cfg.external and referenced_embedding == null) {
+            return error.InvalidIndexConfig;
+        }
+        if (referenced_embedding) |embedding_cfg| {
+            if (embedding_cfg.expected_dims > 0 and embedding_cfg.expected_dims != dense_cfg.dims) {
+                return error.InvalidIndexConfig;
+            }
+        }
+        var multi_source_supports_unit_grouping = dense_cfg.embedding_names.len > 0;
+        var multi_source_vector_space: ?[]const u8 = null;
+        var multi_source_has_implicit_vector_space = false;
+        var multi_source_implicit_producer: ?[]const u8 = null;
+        for (dense_cfg.embedding_names) |embedding_name| {
+            const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
+            if (embedding_cfg.expected_dims > 0 and embedding_cfg.expected_dims != dense_cfg.dims) return error.InvalidIndexConfig;
+            if (dense_cfg.embedding_names.len > 1) {
+                if (embedding_cfg.vector_space.len == 0) {
+                    multi_source_has_implicit_vector_space = true;
+                    if (embedding_cfg.producer_json.len == 0) return error.InvalidIndexConfig;
+                    if (multi_source_implicit_producer) |expected| {
+                        if (!try enrichment_config_validation.producerJsonValuesEqual(self.alloc, expected, embedding_cfg.producer_json)) return error.InvalidIndexConfig;
+                    } else {
+                        multi_source_implicit_producer = embedding_cfg.producer_json;
+                    }
+                } else {
+                    if (multi_source_vector_space) |expected| {
+                        if (!std.mem.eql(u8, expected, embedding_cfg.vector_space)) return error.InvalidIndexConfig;
+                    } else {
+                        multi_source_vector_space = embedding_cfg.vector_space;
+                    }
+                }
+            }
+            multi_source_supports_unit_grouping = multi_source_supports_unit_grouping and
+                self.embeddingSourceSupportsUnitGrouping(embedding_cfg);
+        }
+        // Compatibility is either fully automatic (all vector_space
+        // values omitted) or an explicit assertion shared by every
+        // source. Mixing the two modes would make the contract
+        // ambiguous and is rejected.
+        if (multi_source_has_implicit_vector_space and multi_source_vector_space != null) return error.InvalidIndexConfig;
+
+        const path = try self.activeIndexPathForConfig(cfg);
+        defer self.alloc.free(path);
+        const native_physical_v2 = try self.activeIndexRootPointerUsesNativeV2(cfg.name);
+
+        const zpath = try self.alloc.dupeSentinel(u8, path, 0);
+        defer self.alloc.free(zpath);
+
+        // #1216 (creation side): a crash between a fresh admission's
+        // native-catalog metadata seed (just below, inside
+        // `HBCIndex.openWithLsmOptions`) and that admission's own
+        // catalog-config commit (back in `addWithOptions`, after
+        // this call returns) leaves scope records under this name
+        // with no catalog entry to own them. A later retry -- same
+        // name, any dims -- must not resurrect that orphaned
+        // generation's metadata as if it were live
+        // (`openWithLsmOptions`'s loaded-metadata path has no way
+        // to tell "orphan" from "legitimate", and a dims mismatch
+        // between the orphan and the retry's config surfaces as a
+        // spurious `DimensionMismatch`). Gated on
+        // `fresh_admission_name`, not `self.get`, precisely because
+        // a normal reopen reaches this same call with no way to
+        // tell it apart otherwise -- see that field's doc comment.
+        if (self.dense_storage_backend == .native_catalog and
+            self.fresh_admission_name != null and
+            std.mem.eql(u8, self.fresh_admission_name.?, cfg.name))
+        {
+            if (self.dense_main_native_catalog_sink) |sink| {
+                try native_catalog_backend.deleteAllForScope(self.alloc, sink, path);
+            }
+        }
+
+        const index = try self.alloc.create(hbc_mod.HBCIndex);
+        var index_owned = true;
+        var index_open = false;
+        errdefer {
+            if (index_owned) {
+                if (index_open) index.close();
+                self.alloc.destroy(index);
+            }
+        }
+        index.* = try hbc_mod.HBCIndex.openWithLsmOptions(self.alloc, zpath, .{
+            .storage_backend = self.dense_storage_backend,
+            .dims = dense_cfg.dims,
+            .metric = dense_cfg.metric,
+            .split_algo = dense_cfg.split_algo,
+            .search_width = dense_cfg.search_width,
+            .epsilon = dense_cfg.epsilon,
+            .branching_factor = dense_cfg.branching_factor,
+            .leaf_size = dense_cfg.leaf_size,
+            .bulk_build_algo = dense_cfg.bulk_build_algo,
+            .kmeans_backend = dense_cfg.kmeans_backend,
+            .kmeans_update_strategy = dense_cfg.kmeans_update_strategy,
+            .use_quantization = dense_cfg.use_quantization,
+            .rerank_policy = dense_cfg.rerank_policy,
+            .quantizer_seed = dense_cfg.quantizer_seed,
+            .use_random_ortho_trans = dense_cfg.use_random_ortho_trans or dense_cfg.quantization_bits > 1,
+            .quantization_bits = dense_cfg.quantization_bits,
+            .quantization_refine = dense_cfg.quantization_refine,
+            .max_cached_nodes = cache_limits.max_cached_nodes,
+            .max_cached_vectors = cache_limits.max_cached_vectors,
+            .max_cached_metadata = cache_limits.max_cached_metadata,
+            .lazy_posting_maintenance = dense_cfg.lazy_posting_maintenance,
+            .stable_posting_origin_max_mutations = if (self.resource_manager) |rm| (if (rm.dense_posting_row_deltas and native_physical_v2) std.math.maxInt(u32) else if (rm.dense_stable_posting_origins) 64 else 0) else 0,
+            .auto_posting_maintenance_max_postings = dense_cfg.auto_posting_maintenance_max_postings,
+            .centroid_directory_mode = dense_cfg.centroid_directory_mode,
+            .flat_exact_min_postings = dense_cfg.flat_exact_min_postings,
+            .flat_centroid_block_size = dense_cfg.flat_centroid_block_size,
+            .flat_centroid_probe_count = dense_cfg.flat_centroid_probe_count,
+            .no_sync = self.relaxed_split_durability,
+            .no_meta_sync = self.relaxed_split_durability,
+        }, .{
+            .backend_options = self.dense_lsm_options,
+            .storage = self.effectiveDenseStorage(),
+            .cache = self.lsm_cache,
+            .root_generation = self.lsm_root_generation,
+            .native_catalog_sink = self.dense_main_native_catalog_sink,
+            .retain_native_posting_startup_snapshot = dense_cfg.leann == null,
+            .require_native_posting_authority = native_physical_v2,
+        });
+        index_open = true;
+        index.setIo(self.io);
+        index.setRetainedVectorCacheEnabled(self.retainedVectorCacheEnabled());
+        if (self.hbc_cache) |cache| index.attachSharedCache(cache);
+        if (self.resource_manager) |manager| {
+            index.attachResourceManagerWithSharedCacheBinding(manager, self.bind_cache_resource_manager);
+        }
+        const configured_native_posting_store_supported =
+            hbc_mod.storageBackendSupportsNativePostingStore(self.dense_storage_backend);
+        index.setExperimentalPostingAuthorityTransitionPermitted(
+            self.denseNativeAuthorityTransitionPermitted(
+                native_physical_v2,
+                authorize_dense_native_candidate,
+            ),
+        );
+        var index_moved = false;
+        const vector_loader_context = try self.alloc.create(DenseVectorLoadContext);
+        var vector_loader_context_initialized = false;
+        errdefer if (!index_moved) {
+            if (vector_loader_context_initialized) {
+                vector_loader_context.deinit(self.alloc);
+            } else {
+                self.alloc.destroy(vector_loader_context);
+            }
+        };
+        vector_loader_context.* = .{
+            .manager = self,
+            .index_name = try self.alloc.dupe(u8, cfg.name),
+        };
+        vector_loader_context_initialized = true;
+        index.setExternalVectorLoader(vector_loader_context, loadDenseVectorForHbc);
+        index.setExternalVectorScratchLoader(vector_loader_context, loadDenseVectorForHbcIntoScratch);
+        index.setExternalPreviousVectorScratchLoader(vector_loader_context, loadPreviousDenseVectorForHbcIntoScratch);
+        index.setExternalVectorBatchScratchLoader(vector_loader_context, loadDenseVectorsForHbcBatch);
+        index.setExternalVectorBatchTransformedMatrixLoader(vector_loader_context, loadDenseVectorsForHbcBatchIntoTransformedMatrix);
+        index.setExternalVectorBatchDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatch);
+        index.setExternalVectorBatchBoundedDistanceLoader(vector_loader_context, scoreDenseVectorsForHbcBatchBounded);
+        index.setExternalVectorBatchLocatedDistanceLoader(vector_loader_context, scoreDenseVectorsFromNativeLocations);
+        index.external_vector_batch_resolved_distance_loader = scoreDenseVectorsUnified;
+        index.setExternalVectorBoundedDistanceAvailable(vector_loader_context, denseVectorBoundedProjectionAvailable);
+        configureDensePostingProjectionBuild(index, vector_loader_context);
+        self.attachVectorBlockResidencyPolicy(index);
+        if (dense_cfg.leann) |leann_opts| {
+            // LEANN persists its graph beside the empty HBC root
+            // through the configured storage provider.
+            const leann_store = try leann_store_mod.LeannStore.open(self.alloc, self.checkpointIo(), path, .{
+                .dims = dense_cfg.dims,
+                .metric = dense_cfg.metric,
+                .max_degree = leann_opts.max_degree,
+                .quantizer = leann_opts.quantizer,
+                .rabitq_bits = leann_opts.rabitq_bits,
+                .search_ef = leann_opts.search_ef,
+                .bound_scale = leann_opts.bound_scale,
+                .batch_size = leann_opts.batch_size,
+                .reembed_budget_ms = leann_opts.reembed_budget_ms,
+                .storage = self.effectiveDenseStorage(),
+                .replicated = self.leann_replication,
+                .transient = leann_opts.vector_storage.elides(),
+                .media_int8 = leann_opts.vector_storage.elides() and leann_opts.media_int8,
+            });
+            index.attachLeann(leann_store) catch |err| {
+                leann_store.deinit();
+                return err;
+            };
+            if (leann_store.loader) |base| {
+                var batched = base;
+                batched.load_batch_timed = loadDenseVectorsForLeann;
+                batched.load_batch_session = loadDenseVectorsForLeannSession;
+                batched.validate_digest = validateLeannRetainedDigest;
+                leann_store.setLoader(batched);
+            }
+            // A replica that crashed between persisting records and
+            // applying them would otherwise wait for the next record,
+            // which an idle leader may never send. The store is not
+            // published yet, so no lock is needed.
+            if (comptime @TypeOf(store) == *docstore_mod.DocStore) {
+                if (self.leann_replication and !read_only) self.drainLeannRecordsFor(store, cfg.name, leannIncarnation(cfg), leann_store) catch |err| {
+                    std.log.warn("leann startup record drain deferred index={s} err={s}", .{ cfg.name, @errorName(err) });
+                };
+            }
+        }
+        if (dense_cfg.leann == null and (index.experimentalPostingWalAuthoritative() or
+            (densePostingSidecarEnabled() and
+                (native_physical_v2 or configured_native_posting_store_supported))))
+        {
+            var posting_sequence: u64 = 0;
+            if (index.experimentalPostingWalAuthoritative()) {
+                // Native coverage is the dense applied watermark. The
+                // generic checkpoint is only a compatibility/lifecycle
+                // mirror and may be corrupt or ahead after a crash; it
+                // must never veto a healthy authoritative generation.
+                // Any source journal tail above this sequence is replayed
+                // normally after the index has opened.
+                posting_sequence = index.activateExperimentalPostingReadsAtOrAfter(0) catch |err| {
+                    if (isPostingStartupOperationalError(err)) return err;
+                    std.log.err("dense posting WAL startup validation failed index={s} err={s}", .{
+                        cfg.name,
+                        @errorName(err),
+                    });
+                    return error.PostingWalMutationStoreRequiresRebuild;
+                };
+                const primary_sequence = store.lastReplaySequence(0);
+                // A split/restore image may have pruned every replay
+                // row after transferring its already-covered native
+                // generation. In that case zero is an unknown source
+                // frontier, not proof that native coverage is ahead.
+                if (primary_sequence != 0 and posting_sequence > primary_sequence) {
+                    std.log.err("dense posting WAL coverage is ahead of the authoritative source index={s} posting_sequence={} primary_sequence={}", .{
+                        cfg.name,
+                        posting_sequence,
+                        primary_sequence,
+                    });
+                    return error.PostingWalMutationStoreRequiresRebuild;
+                }
+            } else {
+                const applied_sequence = try apply_state.loadAppliedSequence(
+                    self.alloc,
+                    store,
+                    cfg.name,
+                );
+                posting_sequence = applied_sequence;
+                index.activateExperimentalPostingReads(applied_sequence) catch |err| switch (err) {
+                    error.MissingPostingCheckpoint, error.PostingCheckpointSequenceMismatch => {
+                        if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
+                            std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
+                        };
+                    },
+                    else => {
+                        if (isPostingStartupOperationalError(err)) return err;
+                        std.log.warn("dense posting sidecar startup validation failed index={s} err={s}", .{ cfg.name, @errorName(err) });
+                        if (!read_only) index.invalidateExperimentalPostingSidecar() catch |invalidate_err| {
+                            std.log.warn("dense posting sidecar startup invalidation failed index={s} err={s}", .{ cfg.name, @errorName(invalidate_err) });
+                        };
+                    },
+                };
+            }
+            if (index.experimentalPostingReadsEnabled()) {
+                std.log.debug("dense posting sidecar activated index={s} sequence={}", .{ cfg.name, posting_sequence });
+            }
+        }
+        // A legacy v1 index may maintain a posting sidecar, but its
+        // LSM remains the mutation and rollback authority until this
+        // entry is either an unpublished native candidate or selected
+        // by an incompatible v2 pointer. Enabling WAL-only routing on
+        // every v1 index makes an inverse delete join the same aborted
+        // capture it is supposed to roll back.
+        const native_mutation_store_permitted = self.denseNativeAuthorityTransitionPermitted(
+            native_physical_v2,
+            authorize_dense_native_candidate,
+        );
+        if (dense_cfg.leann == null and (index.experimentalPostingWalAuthoritative() or
+            (densePostingWalMutationStoreEnabled() and native_mutation_store_permitted)))
+        {
+            try index.enableNativePostingMutationStore();
+        }
+        // Re-embedding needs the index's own generator. Text chunks
+        // re-embed by re-chunking their parent; stored chunk inputs
+        // cannot, so only `auto` (which keeps their vectors) allows
+        // them.
+        const leann_storage: LeannVectorStorage = if (dense_cfg.leann) |leann_opts| leann_opts.vector_storage else .persistent;
+        const leann_transient = leann_storage.elides();
+        if (leann_transient and (dense_cfg.external or dense_generator == null))
+            return error.InvalidIndexConfig;
+        if (leann_storage == .transient and embeddingInputKind(self, dense_generator.?) == .materialized_chunks)
+            return error.InvalidIndexConfig;
+        const apply_mutex = try self.allocIndexApplyMutex();
+        var apply_mutex_owned = true;
+        errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
+
+        var entry = DenseIndex{
+            .apply_mutex = apply_mutex,
+            .capture_incarnation = self.allocateDenseCaptureIncarnation(),
+            .config = try types.IndexConfig.clone(self.alloc, cfg),
+            .field_name = try self.alloc.dupe(u8, dense_cfg.field_name),
+            .dims = dense_cfg.dims,
+            .metric = dense_cfg.metric,
+            .external = dense_cfg.external,
+            .managed_direct_field = !dense_cfg.external and dense_generator == null and referenced_embedding == null and dense_cfg.embedding_names.len == 0,
+            .has_pdf_page_members = self.denseHasPdfPageMembers(dense_cfg, dense_generator),
+            .leann_transient = leann_transient,
+            .leann_text_only = leann_storage == .auto,
+            .leann_media_int8 = leann_transient and if (dense_cfg.leann) |leann_opts| leann_opts.media_int8 else false,
+            .chunk_name = if (self.denseChunkSourceName(dense_cfg, dense_generator)) |name| try self.alloc.dupe(u8, name) else null,
+            .embedding_name = if (dense_generator) |generator|
+                if (generator.embedding_name) |embedding_name| try self.alloc.dupe(u8, embedding_name) else try self.alloc.dupe(u8, cfg.name)
+            else if (dense_cfg.embedding_name) |embedding_name|
+                try self.alloc.dupe(u8, embedding_name)
+            else
+                null,
+            .embedding_names = try cloneOwnedStrings(self.alloc, dense_cfg.embedding_names),
+            .supports_unit_grouping = if (dense_cfg.embedding_names.len > 0)
+                multi_source_supports_unit_grouping
+            else if (dense_generator) |generator|
+                generator.embedding_input == .pdf_page_images
+            else if (referenced_embedding) |embedding_cfg|
+                self.embeddingSourceSupportsUnitGrouping(embedding_cfg)
+            else
+                false,
+            .native_physical_v2 = native_physical_v2,
+            .native_candidate_build_authorized = authorize_dense_native_candidate,
+            .index = index,
+            .vector_loader_context = vector_loader_context,
+        };
+        apply_mutex_owned = false;
+        index_moved = true;
+        index_owned = false;
+        index_open = false;
+        errdefer self.freeDenseIndexEntry(&entry);
+
+        const dense_empty = if (entry.index.leann != null) entry.index.stats().active_count == 0 else entry.index.metadata.active_count == 0;
+        if (allow_backfill and dense_empty) {
+            const backfill_started_ns = nowNs();
+            _ = try self.backfillDenseIndex(store, &entry);
+            backfill_ns += elapsedSince(backfill_started_ns);
+        }
+
+        if (openProfileEnabled()) {
+            logOpenIndexProfile(.{
+                .kind = cfg.kind,
+                .name = cfg.name,
+                .open_ns = elapsedSince(started_ns) -| backfill_ns,
+                .backfill_ns = backfill_ns,
+            });
+        }
+        return .{ .dense_vector = entry };
+    }
+
+    fn openSparseDetached(
+        self: *IndexManager,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+    ) !OpenedIndex {
+        const started_ns = nowNs();
+        var backfill_ns: u64 = 0;
+        const sparse_cfg = try parseSparseConfig(self.alloc, cfg.config_json);
+        defer sparse_cfg.deinit(self.alloc);
+        const sparse_generator = try parseSparseGeneratorConfig(self.alloc, cfg.config_json);
+        defer if (sparse_generator) |generator| generator.deinit(self.alloc);
+        const referenced_embedding_name = sparse_cfg.embedding_name orelse cfg.name;
+        const referenced_embedding = if (sparse_generator == null and sparse_cfg.embedding_names.len == 0 and !sparse_cfg.external)
+            self.getEnrichment(.embedding, referenced_embedding_name)
+        else
+            null;
+        if (sparse_generator == null and sparse_cfg.embedding_name != null and referenced_embedding == null and !sparse_cfg.external) {
+            return error.InvalidIndexConfig;
+        }
+        if (referenced_embedding) |embedding_cfg| {
+            if (embedding_cfg.expected_dims != 0 or embedding_cfg.embedding_input != .text) return error.InvalidIndexConfig;
+        }
+        var first_multi_source_embedding: ?*const enrichment_catalog.EnrichmentConfig = null;
+        var multi_source_supports_unit_grouping = sparse_cfg.embedding_names.len > 0;
+        var multi_source_vector_space: ?[]const u8 = null;
+        var multi_source_has_implicit_vector_space = false;
+        var multi_source_implicit_producer: ?[]const u8 = null;
+        for (sparse_cfg.embedding_names) |embedding_name| {
+            const embedding_cfg = self.getEnrichment(.embedding, embedding_name) orelse return error.InvalidIndexConfig;
+            if (embedding_cfg.expected_dims != 0 or embedding_cfg.embedding_input != .text) return error.InvalidIndexConfig;
+            if (sparse_cfg.embedding_names.len > 1) {
+                if (embedding_cfg.vector_space.len == 0) {
+                    multi_source_has_implicit_vector_space = true;
+                    if (embedding_cfg.producer_json.len == 0) return error.InvalidIndexConfig;
+                    if (multi_source_implicit_producer) |expected| {
+                        if (!try enrichment_config_validation.producerJsonValuesEqual(self.alloc, expected, embedding_cfg.producer_json)) return error.InvalidIndexConfig;
+                    } else {
+                        multi_source_implicit_producer = embedding_cfg.producer_json;
+                    }
+                } else {
+                    if (multi_source_vector_space) |expected| {
+                        if (!std.mem.eql(u8, expected, embedding_cfg.vector_space)) return error.InvalidIndexConfig;
+                    } else {
+                        multi_source_vector_space = embedding_cfg.vector_space;
+                    }
+                }
+            }
+            if (first_multi_source_embedding == null and embedding_cfg.source_artifact_name.len > 0) {
+                first_multi_source_embedding = embedding_cfg;
+            }
+            multi_source_supports_unit_grouping = multi_source_supports_unit_grouping and
+                self.embeddingSourceSupportsUnitGrouping(embedding_cfg);
+        }
+        if (multi_source_has_implicit_vector_space and multi_source_vector_space != null) return error.InvalidIndexConfig;
+
+        const path = try self.activeIndexPathForConfig(cfg);
+        defer self.alloc.free(path);
+
+        const zpath = try self.alloc.dupeSentinel(u8, path, 0);
+        defer self.alloc.free(zpath);
+
+        var index = try sparse_mod.SparseIndex.open(self.alloc, zpath, .{
+            .no_sync = self.relaxed_split_durability,
+            .no_meta_sync = self.relaxed_split_durability,
+            .backend = self.sparse_backend,
+            .main_native_catalog_sink = self.sparse_main_native_catalog_sink,
+            .lsm_storage = self.effectiveSparseStorage(),
+            .lsm_cache = self.lsm_cache,
+            .lsm_options = self.sparse_lsm_options,
+            .lsm_root_generation = self.lsm_root_generation,
+        });
+        var index_moved = false;
+        errdefer if (!index_moved) index.close();
+        const apply_mutex = try self.allocIndexApplyMutex();
+        var apply_mutex_owned = true;
+        errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
+
+        var entry = SparseIndex{
+            .apply_mutex = apply_mutex,
+            .config = try types.IndexConfig.clone(self.alloc, cfg),
+            .field_name = try self.alloc.dupe(u8, sparse_cfg.field_name),
+            .external = sparse_cfg.external,
+            .managed_direct_field = !sparse_cfg.external and sparse_generator == null and sparse_cfg.embedding_name == null and referenced_embedding == null and sparse_cfg.embedding_names.len == 0,
+            .chunk_name = if (sparse_generator) |generator| blk: {
+                const chunk_cfg = resolveChunkGenerator(self, generator);
+                break :blk if (generatorHasChunking(chunk_cfg)) try self.alloc.dupe(u8, chunk_cfg.artifact_name) else null;
+            } else if (referenced_embedding) |embedding_cfg|
+                if (embedding_cfg.source_artifact_name.len > 0) try self.alloc.dupe(u8, embedding_cfg.source_artifact_name) else null
+            else if (first_multi_source_embedding) |embedding_cfg|
+                if (embedding_cfg.source_artifact_name.len > 0) try self.alloc.dupe(u8, embedding_cfg.source_artifact_name) else null
+            else
+                null,
+            .embedding_name = if (sparse_cfg.embedding_names.len > 0)
+                null
+            else if (sparse_generator) |generator| blk: {
+                break :blk if (generator.embedding_name) |embedding_name|
+                    try self.alloc.dupe(u8, embedding_name)
+                else
+                    try self.alloc.dupe(u8, cfg.name);
+            } else if (sparse_cfg.embedding_name) |embedding_name|
+                try self.alloc.dupe(u8, embedding_name)
+            else
+                try self.alloc.dupe(u8, cfg.name),
+            .embedding_names = try cloneOwnedStrings(self.alloc, sparse_cfg.embedding_names),
+            .supports_unit_grouping = if (sparse_cfg.embedding_names.len > 0)
+                multi_source_supports_unit_grouping
+            else if (referenced_embedding) |embedding_cfg|
+                self.embeddingSourceSupportsUnitGrouping(embedding_cfg)
+            else
+                false,
+            .rebuild_root_path = try self.alloc.dupe(u8, path),
+            .index = index,
+        };
+        apply_mutex_owned = false;
+        index_moved = true;
+        errdefer self.freeSparseIndexEntry(&entry);
+
+        const rebuild_state = self.rebuildState(.sparse_vector, entry.rebuild_root_path, entry.config);
+        const resume_from = try rebuild_state.checkWithIo(self.alloc, self.checkpointIo());
+        defer if (resume_from) |buf| self.alloc.free(buf);
+
+        if (allow_backfill and (resume_from != null or entry.index.next_doc_num == 0)) {
+            const backfill_started_ns = nowNs();
+            try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
+            try self.backfillSparseIndex(store, &entry, resume_from);
+            try self.saveBackfilledAppliedSequence(store, cfg);
+            backfill_ns += elapsedSince(backfill_started_ns);
+        }
+
+        if (openProfileEnabled()) {
+            logOpenIndexProfile(.{
+                .kind = cfg.kind,
+                .name = cfg.name,
+                .open_ns = elapsedSince(started_ns) -| backfill_ns,
+                .backfill_ns = backfill_ns,
+            });
+        }
+        return .{ .sparse_vector = entry };
+    }
+
+    fn openGraphDetached(
+        self: *IndexManager,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+        ordered_graph_generation: bool,
+    ) !OpenedIndex {
+        const started_ns = nowNs();
+        var backfill_ns: u64 = 0;
+        var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
+        var graph_cfg_moved = false;
+        errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
+        // Fence legacy writers before backfill or any prepared source
+        // can publish the new private expiry accelerator namespace.
+        if (!read_only and graph_cfg.ttl_duration_ns != 0)
+            try self.aggregateReaderVersionNoLock(store, resolver_catalog.graph_expiration_namespace_reader_version);
+
+        for (graph_cfg.artifact_sources) |source| {
+            if (self.getEnrichment(.asset, source.artifact_name) == null and
+                self.getEnrichment(.chunk, source.artifact_name) == null)
+            {
+                return error.InvalidIndexConfig;
+            }
+        }
+        if (graph_cfg.shorthand_asset) |*asset| {
+            asset.deinit(self.alloc);
+            graph_cfg.shorthand_asset = null;
+        }
+
+        const path = try self.activeIndexPathForConfig(cfg);
+        defer self.alloc.free(path);
+
+        const forward_path = try std.fmt.allocPrint(self.alloc, "{s}/forward", .{path});
+        defer self.alloc.free(forward_path);
+        const reverse_path = try std.fmt.allocPrint(self.alloc, "{s}/reverse", .{path});
+        defer self.alloc.free(reverse_path);
+        const reverse_store_missing = if (self.effectiveGraphStorage() != null) false else if (comptime builtin.os.tag == .freestanding) true else blk: {
+            var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+            defer io_impl.deinit();
+            var reverse_dir = std.Io.Dir.cwd().openDir(io_impl.io(), reverse_path, .{}) catch |err| switch (err) {
+                error.FileNotFound => break :blk true,
+                else => return err,
+            };
+            reverse_dir.close(io_impl.io());
+            break :blk false;
+        };
+        const zforward = try self.alloc.dupeSentinel(u8, forward_path, 0);
+        defer self.alloc.free(zforward);
+        const zreverse = try self.alloc.dupeSentinel(u8, reverse_path, 0);
+        defer self.alloc.free(zreverse);
+
+        var cloned_cfg = try types.IndexConfig.clone(self.alloc, cfg);
+        var cloned_cfg_moved = false;
+        errdefer if (!cloned_cfg_moved) cloned_cfg.deinit(self.alloc);
+
+        var index = try graph_mod.GraphIndex.openWithPrivateStores(self.alloc, zforward, zreverse, cloned_cfg.name, .{
+            .managed_ownership_range = true,
+            .no_sync = self.relaxed_split_durability,
+            .no_meta_sync = self.relaxed_split_durability,
+            .reverse_backend = self.graph_reverse_backend,
+            .native_catalog_sink = self.graph_native_catalog_sink,
+            .reverse_lsm_storage = self.effectiveGraphStorage(),
+            .reverse_lsm_cache = self.lsm_cache,
+            .reverse_lsm_options = self.graph_reverse_lsm_options,
+            .reverse_lsm_root_generation = self.lsm_root_generation,
+            .edge_type_configs = graph_cfg.edge_type_configs,
+            .metric_configs = graph_cfg.metric_configs,
+            .rebuild_root_path = path,
+            .rebuild_owner_generation = coverageGenerationForConfig(cfg),
+            .algebraic_semiring_traversal = graph_cfg.algebraic_semiring_traversal,
+            .ttl_duration_ns = graph_cfg.ttl_duration_ns,
+        });
+        var index_moved = false;
+        errdefer if (!index_moved) index.close();
+        index.reconcileOwnershipRange(self.byte_range.start, self.byte_range.end);
+        const apply_mutex = try self.allocIndexApplyMutex();
+        var apply_mutex_owned = true;
+        errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
+
+        var entry = GraphIndex{
+            .apply_mutex = apply_mutex,
+            .config = cloned_cfg,
+            .edge_type_configs = graph_cfg.edge_type_configs,
+            .metric_configs = graph_cfg.metric_configs,
+            .artifact_sources = graph_cfg.artifact_sources,
+            .max_edges_per_document = graph_cfg.max_edges_per_document,
+            .ttl_duration_ns = graph_cfg.ttl_duration_ns,
+            .rebuild_root_path = try self.alloc.dupe(u8, path),
+            .index = index,
+        };
+        apply_mutex_owned = false;
+        cloned_cfg_moved = true;
+        index_moved = true;
+        graph_cfg_moved = true;
+        errdefer self.freeGraphIndexEntry(&entry);
+
+        const rebuild_state = self.rebuildState(.graph, entry.rebuild_root_path, entry.config);
+        const resume_from = try rebuild_state.checkWithIo(self.alloc, self.checkpointIo());
+        defer if (resume_from) |buf| self.alloc.free(buf);
+        // Repair detection concerns physical presence, not the scoped
+        // logical count. A pending retirement is not an empty/corrupt
+        // projection and must not turn reopen into a full rebuild.
+        const reverse_edges = entry.index.edge_count;
+
+        const applied_sequence = try apply_state.loadAppliedSequence(self.alloc, store, cfg.name);
+        const latest_replay_sequence = store.nextReplaySequence(1) -| 1;
+        const graph_replay_pending = applied_sequence < latest_replay_sequence;
+        const has_replay_history = latest_replay_sequence != 0;
+        if (allow_backfill and (resume_from != null or (has_replay_history and (reverse_store_missing or (reverse_edges == 0 and !entry.index.ownershipTransitionPending())) and !graph_replay_pending))) {
+            const backfill_started_ns = nowNs();
+            try rebuild_state.updateWithIo(self.checkpointIo(), if (resume_from) |buf| buf else "");
+            _ = try entry.index.rebuildReverseFromOwnedOutgoingEdgesResumeWithIo(
+                self.alloc,
+                self.checkpointIo(),
+                self.byte_range.start,
+                self.byte_range.end,
+                resume_from,
+            );
+            backfill_ns += elapsedSince(backfill_started_ns);
+        }
+
+        if (graphEntryHasContributors(&entry) and !try entry.index.contributionOrderingReady()) {
+            if (read_only) return error.GraphContributorMigrationRequired;
+            const ordering_started_ns = nowNs();
+            if (ordered_graph_generation) {
+                try entry.index.publishContributionOrderingReady();
+            } else {
+                try self.backfillGraphContributorOrdering(self.primary_store orelse return error.MissingPrimaryStore, &entry);
+            }
+            backfill_ns += elapsedSince(ordering_started_ns);
+        }
+
+        if (openProfileEnabled()) {
+            logOpenIndexProfile(.{
+                .kind = cfg.kind,
+                .name = cfg.name,
+                .open_ns = elapsedSince(started_ns) -| backfill_ns,
+                .backfill_ns = backfill_ns,
+            });
+        }
+        return .{ .graph = entry };
+    }
+
+    fn openAlgebraicDetached(
+        self: *IndexManager,
+        store: anytype,
+        cfg: types.IndexConfig,
+    ) !OpenedIndex {
+        const storage_namespace = try self.algebraicStorageNamespaceAlloc(cfg.name);
+        defer self.alloc.free(storage_namespace);
+        const index = try algebraic_mod.index.Index.createWithStorageNamespace(
+            self.alloc,
+            cfg.name,
+            storage_namespace,
+            cfg.config_json,
+        );
+        var index_moved = false;
+        errdefer if (!index_moved) index.destroy();
+        const ready_key = try index.projectionConfigReadyMarkerKeyAlloc();
+        defer self.alloc.free(ready_key);
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        var ready_txn = try runtime_store.store.beginProbe();
+        defer ready_txn.abort();
+        const ready_value: ?[]const u8 = ready_txn.get(ready_key) catch |err| switch (err) {
+            error.NotFound => null,
+            else => return err,
+        };
+        if (ready_value) |value| {
+            if (value.len == @sizeOf(u64) and
+                std.mem.readInt(u64, value[0..@sizeOf(u64)], .little) == types.indexConfigHash(cfg))
+            {
+                index.markProjectionConfigReady();
+            }
+        }
+        if (self.resource_manager) |manager| index.attachResourceManager(manager);
+        if (self.hll_maintenance_lane) |lane| {
+            index.attachHllMaintenanceLane(lane, self.hll_maintenance_owner_id);
+        }
+        const apply_mutex = try self.allocIndexApplyMutex();
+        var apply_mutex_owned = true;
+        errdefer if (apply_mutex_owned) self.destroyIndexApplyMutex(apply_mutex);
+
+        var entry = AlgebraicIndex{
+            .apply_mutex = apply_mutex,
+            .config = try types.IndexConfig.clone(self.alloc, cfg),
+            .index = index,
+        };
+        apply_mutex_owned = false;
+        index_moved = true;
+        errdefer self.freeAlgebraicIndexEntry(&entry);
+        return .{ .algebraic = entry };
     }
 
     /// The caller holds catalog_mutex from before opening txn through commit

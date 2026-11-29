@@ -23543,12 +23543,15 @@ pub const DataServer = struct {
 
     fn qualifyReplicatedMergeCutover(self: *DataServer, op: @FieldType(antfly.metadata.TransitionAction, "finalize_merge")) !bool {
         const store = self.localTransitionApplyStore() orelse return error.MissingMergeSourceStore;
-        var receipt = (try store.currentMergeReceiverState(self.alloc, op.receiver_group_id)) orelse
-            return error.MergeReceiverProjectionNotReady;
+        // The receiver's leader can commit its finalize before this donor's
+        // receiver replica applies it. Qualification waits for a later dispatch:
+        // the transition is observed as cutover-ready until it is recorded.
+        var receipt = (try store.currentMergeReceiverState(self.alloc, op.receiver_group_id)) orelse return false;
         defer receipt.deinit(self.alloc);
-        if (receipt.phase != .finalized or receipt.transition_id != op.transition_id or
+        if (receipt.transition_id != op.transition_id or
             receipt.donor_group_id != op.donor_group_id or receipt.receiver_group_id != op.receiver_group_id)
             return error.MergeReceiverProjectionNotReady;
+        if (receipt.phase != .finalized) return false;
         if (receipt.cutover_qualified) return false;
         if (!try self.mergeHistoryRetirementReady(op.donor_group_id, op.receiver_group_id, op.transition_id, op.table_contract))
             return false;

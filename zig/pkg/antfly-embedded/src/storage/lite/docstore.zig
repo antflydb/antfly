@@ -6207,6 +6207,7 @@ pub const Store = struct {
     /// stay undurable indefinitely.
     fn rideAlongFlushLoop(self: *Store) void {
         const io = self.file.runtime();
+        var cede_at = std.Io.Clock.awake.now(io).nanoseconds;
         while (!self.ride_along_flush_cancel.requested.load(.acquire)) {
             self.ride_along_wake.waitTimeout(io, .{ .duration = .{
                 .raw = std.Io.Duration.fromMilliseconds(@intCast(self.ride_along_idle_ns / std.time.ns_per_ms)),
@@ -6244,6 +6245,14 @@ pub const Store = struct {
             // opportunistic bound well before the emergency backpressure
             // would fire, regardless of idle state).
             self.maybeCheckpointRedoLogOnIdleTurn();
+            // Let another process read the file while this one is idle.
+            const now = std.Io.Clock.awake.now(io).nanoseconds;
+            if (now >= cede_at) {
+                cede_at = now + inode_lock.fairness_quantum_ns;
+                lockStore(self);
+                defer self.mutex.unlock();
+                if (self.file.inode_lock_ref.load(.acquire)) |entry| inode_lock.cedeIdle(entry, io);
+            }
         }
     }
 

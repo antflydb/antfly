@@ -1131,6 +1131,18 @@ pub fn cedeParked(entry: *Entry, io: Io) void {
     entry.last_transition_ns = Io.Clock.awake.now(io).nanoseconds;
 }
 
+/// `cedeParked` once the lock has been parked for a fairness quantum. The
+/// release-time probe never runs in a process that has gone idle, so its
+/// background turn bounds how long a foreign process can be kept out.
+pub fn cedeIdle(entry: *Entry, io: Io) void {
+    {
+        entry.mutex.lockUncancelable(io);
+        defer entry.mutex.unlock(io);
+        if (Io.Clock.awake.now(io).nanoseconds - entry.last_transition_ns < fairness_quantum_ns) return;
+    }
+    cedeParked(entry, io);
+}
+
 fn ensureFd(entry: *Entry, io: Io) !Io.File {
     if (entry.fd) |fd| return fd;
     // No `.lock` here: every acquisition above takes the lock explicitly,
@@ -1153,6 +1165,35 @@ test "inode_lock separates equal inodes on different devices" {
     defer unref(again, io);
     try std.testing.expect(first != second);
     try std.testing.expect(first == again);
+}
+
+test "an idle process cedes its parked lock after the fairness quantum" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/idle-cede.data", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    // A second descriptor conflicts exactly as another process's would.
+    const foreign = try Io.Dir.cwd().createFile(io, path, .{ .read = true });
+    defer foreign.close(io);
+    const entry = try openIdentity(io, path, try file_identity.nativeFileIdentity(foreign.handle));
+    defer unref(entry, io);
+
+    const held = try acquire(entry, io, .exclusive, false, false, "test");
+    entry.last_transition_ns -= fairness_quantum_ns;
+    cedeIdle(entry, io);
+    try std.testing.expect(!try foreign.tryLock(io, .shared)); // Still in use.
+    entry.last_transition_ns = Io.Clock.awake.now(io).nanoseconds;
+    held.release(io);
+    cedeIdle(entry, io);
+    try std.testing.expect(!try foreign.tryLock(io, .shared)); // Parked, not yet idle.
+    entry.last_transition_ns -= fairness_quantum_ns;
+    cedeIdle(entry, io);
+    try std.testing.expect(try foreign.tryLock(io, .shared));
+    try std.testing.expectError(error.WouldBlock, acquire(entry, io, .exclusive, false, false, "test"));
+    foreign.unlock(io);
+    const again = try acquire(entry, io, .exclusive, false, false, "test");
+    again.release(io);
 }
 
 test "ensureRegion opens the shared lock region once and shares it across references" {
