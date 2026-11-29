@@ -16161,11 +16161,15 @@ test "model selection chunk planning rejects root replacement during constructio
         var manager = ModelManager.init(a, backends.SessionManager.initWithIo(a, io));
         defer manager.deinit();
         manager.admission_enabled = true;
-        // Trace the final callback on a successful load, then replace at that
-        // same checkpoint after parsing and retaining tokenizer admission.
-        var baseline = try manager.loadChunkPlanningAssets(root, io, .{ .ptr = &probe, .check_fn = Probe.check });
-        baseline.deinit();
-        probe.switch_at = replacement_check orelse probe.checks;
+        // Match the cache state of the interrupted call. The first successful
+        // load can spend extra checkpoints authenticating uncached artifacts.
+        var warmup = try manager.loadChunkPlanningAssets(root, io, .{});
+        warmup.deinit();
+        probe.switch_at = replacement_check orelse checkpoint: {
+            var baseline = try manager.loadChunkPlanningAssets(root, io, .{ .ptr = &probe, .check_fn = Probe.check });
+            baseline.deinit();
+            break :checkpoint probe.checks;
+        };
         probe.checks = 0;
         if (manager.loadChunkPlanningAssets(root, io, .{ .ptr = &probe, .check_fn = Probe.check })) |returned| {
             var unexpected = returned;
