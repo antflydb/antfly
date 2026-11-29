@@ -1550,13 +1550,29 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const descriptor = entry.tensor_ref.gguf_dense orelse return null;
         if (descriptor.store != source or entry.quantize_q8_0 or entry.quantized_storage != null or self.data.jina_lora_adapter != null) return null;
         const mapped = store.mappedGgufDense(&entry.tensor_ref) orelse return null;
-        if ((mapped.dtype != .bf16 and mapped.dtype != .f16) or mapped.dimensions.len != 2) return null;
-        const rows = std.math.cast(i64, mapped.dimensions[1]) orelse return error.InvalidTensorShape;
-        const cols = std.math.cast(i64, mapped.dimensions[0]) orelse return error.InvalidTensorShape;
-        const shape = try self.allocator.dupe(i64, &.{ rows, cols });
+        // A resident materialization may have been converted or replaced.
+        // Only borrow the artifact if the current value is still that extent.
+        if (entry.host_loaded) |loaded| {
+            const tensor = loaded.tensor;
+            if (tensor.dtype != mapped.dtype or tensor.owns_data or tensor.data.ptr != mapped.payload.ptr or
+                tensor.data.len != mapped.payload.len or tensor.shape.len != mapped.dimensions.len or
+                loaded.quantized or loaded.quantized_storage != null) return null;
+            for (tensor.shape, 0..) |axis, i| {
+                if ((std.math.cast(u64, axis) orelse return null) != mapped.dimensions[tensor.shape.len - 1 - i]) return null;
+            }
+        }
+        if (mapped.dtype == .f32) {
+            if (self.data.f32_weight_borrow == .copy_only) return null;
+        } else if (!nativeDenseLinearEligible(name, mapped.dtype, mapped.dimensions.len, if (mapped.dimensions.len == 0) 0 else mapped.dimensions[mapped.dimensions.len - 1])) return null;
+        const shape = try self.allocator.alloc(i64, mapped.dimensions.len);
         errdefer self.allocator.free(shape);
+        for (shape, 0..) |*axis, i| axis.* = std.math.cast(i64, mapped.dimensions[shape.len - 1 - i]) orelse return error.InvalidTensorShape;
         entry.pin_count += 1;
         errdefer entry.pin_count -= 1;
+        if (mapped.dtype == .f32) {
+            const values: []align(@alignOf(f32)) const u8 = @alignCast(mapped.payload);
+            return self.makeWeightBuf(@constCast(std.mem.bytesAsSlice(f32, values)), false, shape, entry, null, null);
+        }
         const handle = try self.makeWeightBuf(&.{}, false, shape, entry, null, null);
         const buf = toBuf(handle);
         buf.native_dense_bytes = mapped.payload;
@@ -6718,10 +6734,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.allocator.dupe(i64, tensor.shape);
     }
 
+    fn nativeDenseLinearEligible(name: []const u8, dtype: tensor_mod.DType, rank: usize, first_axis: u64) bool {
+        if (dtype != .bf16 and dtype != .f16) return false;
+        return rank == 2 or (rank == 3 and first_axis == 2 and std.mem.eql(u8, name, "vision_tower.patch_embedder.position_embedding_table"));
+    }
+
     fn nativeDenseLinearBytesForRuntime(self: *MetalCompute, name: []const u8, tensor: *const tensor_mod.Tensor) !?NativeDenseBytes {
         _ = self;
-        const position_table = std.mem.eql(u8, name, "vision_tower.patch_embedder.position_embedding_table") and tensor.shape.len == 3 and tensor.shape[0] == 2;
-        const eligible = (tensor.dtype == .bf16 or tensor.dtype == .f16) and (tensor.shape.len == 2 or position_table);
+        const eligible = nativeDenseLinearEligible(name, tensor.dtype, tensor.shape.len, if (tensor.shape.len == 0) 0 else std.math.cast(u64, tensor.shape[0]) orelse 0);
         if (getenvBool("TERMITE_METAL_TRACE_DENSE_LINEAR_PREPARE") and (eligible or tensor.shape.len == 2)) {
             std.debug.print(
                 "metal_dense_native_candidate: name={s} dtype={s} rank={d} bytes={d} eligible={}\n",

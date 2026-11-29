@@ -28133,7 +28133,7 @@ fn tryLinearQ4_0Q8_1ArgmaxE2BDevice(
     const input_bytes = try checkedMul(try checkedMul(rows, in_dim), @sizeOf(f32));
     if (input_tensor.buffer.len < input_bytes or weight_tensor.buffer.len < bounds.weight_bytes) return error.InvalidShape;
     const layout = try ProjectionArgmaxScratch.Layout.init(bounds.partial_bytes, bounds.q8_input_bytes, suppress_token_ids.len);
-    var scratch = ProjectionArgmaxScratch.acquireForGeneratedReplay(self, layout, suppress_token_ids) catch |err| switch (err) {
+    var scratch = ProjectionArgmaxScratch.acquireForDecoderReplay(self, layout, suppress_token_ids) catch |err| switch (err) {
         error.CudaGraphCaptureUnsafeTempAlloc, error.CudaGraphCaptureUnsafeHostCopy => {
             noteQ4_0Q8_1ArgmaxFallback(self, @errorName(err), rows, in_dim, out_dim);
             return null;
@@ -28266,7 +28266,7 @@ const ProjectionArgmaxScratch = struct {
         }
     };
 
-    fn acquireForGeneratedReplay(self: *CudaCompute, layout: Layout, suppressed: []const i32) !ProjectionArgmaxScratch {
+    fn acquireForDecoderReplay(self: *CudaCompute, layout: Layout, suppressed: []const i32) !ProjectionArgmaxScratch {
         if (suppressed.len == 0) {
             if (try borrowDecoderReplayScratch(self, &self.projection_argmax_replay_scratch, layout.bytes, layout.bytes)) |span| {
                 var scratch = try bind(span, layout);
@@ -28395,7 +28395,7 @@ fn linearNoBiasArgmaxLastRowSuppressTensor(ctx: *anyopaque, input: CT, weight: C
     }
 
     const layout = try ProjectionArgmaxScratch.Layout.tile4(1, out_dim, suppress_token_ids.len);
-    var scratch = try ProjectionArgmaxScratch.acquire(self, layout, suppress_token_ids);
+    var scratch = try ProjectionArgmaxScratch.acquireForDecoderReplay(self, layout, suppress_token_ids);
     defer scratch.deinit(self);
 
     var token_device = try allocGreedyTokenDeviceBuffer(self, @sizeOf(i32));
@@ -28516,10 +28516,14 @@ fn linearNoBiasArgmaxRowsSuppressDevice(
     defer if (profile_scope) |*scope| scope.end();
 
     const layout = try ProjectionArgmaxScratch.Layout.tile4(rows, out_dim, suppress_token_ids.len);
-    var scratch = try ProjectionArgmaxScratch.acquire(self, layout, suppress_token_ids);
+    const replay_output = rows == 1 and allow_prepared_greedy_output;
+    var scratch = if (replay_output)
+        try ProjectionArgmaxScratch.acquireForDecoderReplay(self, layout, suppress_token_ids)
+    else
+        try ProjectionArgmaxScratch.acquire(self, layout, suppress_token_ids);
     defer scratch.deinit(self);
 
-    var token_device = if (rows == 1 and allow_prepared_greedy_output)
+    var token_device = if (replay_output)
         try allocGreedyTokenDeviceBuffer(self, @sizeOf(u32))
     else
         DeviceBufferLease{
@@ -45446,12 +45450,16 @@ test "CUDA projection argmax shares scratch across scalar and batched tails" {
     const input = try cb.fromFloat32Shape(&values, &.{ 2, 32 });
     defer cb.free(input);
 
+    compute.temp_slot_config.configured_period = 0;
+    compute.gemma4_request_replay_capacity = 128;
     for ([_][]const i32{ &.{}, &.{8} }, [_]u32{ 8, 3 }, [_]u32{ 8, 5 }) |suppressed, last, first| {
         const token = (try cb.linearNoBiasArgmaxLastRowSuppressTensor(input, &weight, 2, 32, 9, suppressed)) orelse return error.ExpectedFusedArgmax;
         defer cb.free(token);
         const scalar = try cb.toFloat32(token, a);
         defer a.free(scalar);
         try std.testing.expectEqual(@as(f32, @floatFromInt(last)), scalar[0]);
+        const layout = try ProjectionArgmaxScratch.Layout.tile4(1, 9, 0);
+        try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.len);
         const batch = (try cb.linearNoBiasArgmaxRowsSuppress(input, &weight, 2, 32, 9, suppressed, a)) orelse return error.ExpectedFusedArgmax;
         defer a.free(batch);
         try std.testing.expectEqualSlices(u32, &.{ first, last }, batch);
@@ -45560,7 +45568,7 @@ test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
     const owner = compute.projection_argmax_replay_scratch;
     const smaller = try ProjectionArgmaxScratch.Layout.init(@sizeOf(f32), 0, 0);
     try std.testing.expect(smaller.bytes < owner.len);
-    var reused = try ProjectionArgmaxScratch.acquireForGeneratedReplay(&compute, smaller, &.{});
+    var reused = try ProjectionArgmaxScratch.acquireForDecoderReplay(&compute, smaller, &.{});
     defer reused.deinit(&compute);
     try std.testing.expectEqual(owner.ptr, reused.partial_values.ptr);
     try std.testing.expectEqual(owner.ptr + smaller.indices_offset, reused.partial_indices.ptr);
