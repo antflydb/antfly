@@ -254,6 +254,7 @@ pub const Module = struct {
     /// Reorder owned packed checkpoint tensors into contiguous Tensor Core
     /// fragments once at residency time. Both buffers retain their byte size.
     pub fn interleaveWeights(self: *Module, ctx: *Context, weights: *PackedWeights, format: Format, k: u32, n: u32, experts: u32) !void {
+        if (format == .q8_0) return error.UnsupportedWeightFormat;
         const group: u32 = if (format == .nvfp4) 64 else 32;
         if (weights.interleaved or !sm120(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
         if (weights.values.borrowed or weights.scales.borrowed) return error.InvalidShape;
@@ -282,6 +283,7 @@ pub const Module = struct {
     }
 
     pub fn run(self: *Module, ctx: *Context, r: Request) !void {
+        if (r.format == .q8_0) return error.UnsupportedWeightFormat;
         try validate(r);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         var addresses = [7]u64{
@@ -303,12 +305,14 @@ pub const Module = struct {
         try self.program.launch(ctx, switch (r.format) {
             .nvfp4 => .nvfp4,
             .mxfp8 => .mxfp8,
+            .q8_0 => unreachable,
         }, columns, r.rows, threads, &args);
     }
 
     /// Multiply BF16 activations by weights expanded from packed checkpoint
     /// fragments to BF16 at the Tensor Core input, with F32 accumulation.
     pub fn runBf16(self: *Module, ctx: *Context, r: Bf16Request) !void {
+        if (r.format == .q8_0) return error.UnsupportedWeightFormat;
         const fp4 = r.format == .nvfp4;
         const tile_width: u32 = if (fp4) 64 else 32;
         const scale_group: u32 = if (fp4) 16 else 32;

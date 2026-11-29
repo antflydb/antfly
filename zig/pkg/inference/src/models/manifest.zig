@@ -1780,7 +1780,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
 
 /// Load only the metadata needed to list a model in server discovery results.
 ///
-/// This intentionally avoids tokenizer parsing and GGUF metadata inspection. It
+/// This reads a GGUF architecture hint without parsing its tokenizer or tensor inventory. It
 /// still records enough artifact paths to hide obviously unloadable bundles and
 /// to expose text/image/audio listing metadata.
 pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
@@ -1792,6 +1792,8 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         defer direct.deinit();
         manifest.gguf_path = direct.takePath();
         manifest.managed_publication = if (direct.catalog.receipt) |receipt| receipt.publication_generation else null;
+        try applyListingGgufArchitecture(&manifest);
+        try applyImplicitModelTypeHints(&manifest, model_dir_path);
         return manifest;
     }
 
@@ -1905,9 +1907,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
     if (manifest.preprocessor_config_path == null) manifest.preprocessor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"preprocessor_config.json"}, &.{""});
     if (manifest.processor_config_path == null) manifest.processor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"processor_config.json"}, &.{""});
     try fillAutoDetectedGgufPaths(&manifest, allocator, &catalog);
-    if (manifest.gguf_path != null and manifest.gguf_projector_path != null and manifest.config_model_arch.len == 0) {
-        manifest.gguf_generator_gemma4 = ggufMetadataIsGemma4(manifest.gguf_path.?);
-    }
+    try applyListingGgufArchitecture(&manifest);
 
     try applyImplicitSparseOutputLayout(&manifest, &catalog);
     try applySentenceTransformersTaskSidecars(&manifest, allocator, &catalog);
@@ -2512,6 +2512,14 @@ fn applyGgufTokenizerMetadata(
             if (manifest.config_model_arch.len == 0) {
                 manifest.config_model_arch = try allocator.dupe(u8, arch);
             }
+            if (std.mem.eql(u8, arch, "inkling2_loop")) {
+                inline for (.{ .{ "embedding_length", "hidden_size" }, .{ "context_length", "max_position_embeddings" }, .{ "block_count", "num_hidden_layers" }, .{ "expert_feed_forward_length", "intermediate_size" } }) |field| {
+                    if (view.getU64("inkling2_loop." ++ field[0])) |value| {
+                        if (std.math.cast(@TypeOf(@field(manifest, field[1])), value)) |geometry|
+                            @field(manifest, field[1]) = geometry;
+                    }
+                }
+            }
             if (std.mem.eql(u8, arch, "qwen3")) {
                 var key_buf: [64]u8 = undefined;
                 // Decoder GGUFs are not parsed by the BERT metadata reader.
@@ -2619,15 +2627,22 @@ fn artifactExists(
     return c_file.fileExistsInDirChecked(allocator, model_dir_path, relative_path);
 }
 
-fn ggufMetadataIsGemma4(path: []const u8) bool {
-    // Architecture metadata has no prescribed position. Skip unrelated values
-    // without materializing them; stop before tensor data, even for large files.
-    var region = c_file.MmapRegion.init(std.heap.smp_allocator, path) catch return false;
-    // Listing runs beside loaded models, whose pages must stay cached.
+fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
+    if (manifest.config_model_arch.len != 0 or !manifest.usesGgufWeights()) return;
+    const path = manifest.gguf_path orelse return;
+    // Inspect only the architecture key without materializing the tokenizer.
+    var region = c_file.MmapRegion.init(manifest.allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
-    const architecture = gguf_format.readArchitectureFromPrefix(region.data) orelse return false;
-    return std.mem.eql(u8, architecture, "gemma4");
+    const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
+    if (std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+        manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
+    } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
+        manifest.gguf_generator_gemma4 = true;
+    }
 }
 
 fn supportsGgufSentencePieceFallback(model_name: []const u8) bool {

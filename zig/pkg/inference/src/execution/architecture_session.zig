@@ -4843,9 +4843,10 @@ fn archExecutionCapabilities(raw: *anyopaque) @import("../backends/session.zig")
 pub fn getEagerCudaMediaResidentBytes(session: Session) ?usize {
     if (comptime !build_options.enable_cuda) return null;
     if (session.vtable != &arch_vtable) return null;
-    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    // Accounting snapshots lock the original ledger; do not copy the compute.
+    const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.backend_type != .cuda) return null;
-    const compute = owner.backend_data.cuda.compute;
+    const compute: *cuda_compute_mod.CudaCompute = owner.backend_data.cuda.compute;
     const eager = (owner.arch_config == .whisper and compute.capability_profile == .transformer_seq2seq) or
         (owner.arch_config == .gpt and compute.capability_profile == .lightonocr3 and !owner.arch_config.gpt.usesMoe());
     if (!eager or compute.lazy_host_store != null or compute.a4b_inference != null or
@@ -4861,7 +4862,7 @@ pub const CudaMemoryPhase = enum { load, vision, prefill, decode, encoder, retir
 pub fn traceCudaMemoryPhase(session: Session, model_key: u64, phase: CudaMemoryPhase, request: runtime.tier.memory.AdmissionAmounts) void {
     if (comptime !build_options.enable_cuda) return;
     if (session.vtable != &arch_vtable) return;
-    const owner: *const ArchSession = @ptrCast(@alignCast(session.ptr));
+    const owner: *ArchSession = @ptrCast(@alignCast(session.ptr));
     if (owner.backend_type != .cuda) return;
     const allocated = owner.backend_data.cuda.compute.ctx.device_allocations.snapshot();
     const residency = if (session.run_admission) |admission| admission.requiredResidency().total() catch runtime.tier.memory.AdmissionAmounts{} else runtime.tier.memory.AdmissionAmounts{};
@@ -22281,7 +22282,7 @@ pub fn createSessionFromManifestWithCudaOptions(
             if (backend == .metal)
                 return @import("../architectures/inkling2_session_metal.zig").Runtime.load(allocator, manifest);
         }
-        if (backend != .cuda) return error.UnsupportedBackend;
+        if (backend != .cuda or manifest.usesGgufWeights()) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
     }

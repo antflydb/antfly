@@ -16,6 +16,7 @@
 //! Resident Inkling text decoder using the shared checkpoint visit schedule.
 const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
+const GgufModel = @import("inkling2_gguf.zig").Model;
 const attention = @import("inkling2_attention_metal.zig");
 const moe = @import("inkling2_moe_metal.zig");
 const Controller = @import("inkling2_controller_metal.zig").Controller;
@@ -45,6 +46,40 @@ fn row(tensor: *const Tensor, index: usize, count: usize) !Tensor {
     return tensor.retainedView(index * bytes, bytes, &.{@intCast(count)});
 }
 
+const Source = union(enum) {
+    safetensors: *const checkpoint.Checkpoint,
+    gguf: *const GgufModel,
+
+    fn textConfig(self: Source) checkpoint.TextConfig {
+        return switch (self) {
+            .safetensors => |source| source.config.value.text_config,
+            .gguf => |source| source.text,
+        };
+    }
+
+    fn queryBank(self: Source, a: std.mem.Allocator, kv_bank: bool) ![]const u8 {
+        return switch (self) {
+            .safetensors => |source| source.reader.rawTensorBytes(if (kv_bank)
+                "model.llm.middle_cycle_cross_pass_kv_queries"
+            else
+                "model.llm.middle_cycle_cross_pass_queries"),
+            .gguf => |source| source.queryBank(a, kv_bank),
+        };
+    }
+};
+
+fn loadGgufExperts(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel, layer: usize) !moe.Layer {
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    const router = try source.router(scratch.allocator(), layer);
+    const text = source.text;
+    var gate = try source.reader.projection(layer, .w13, text);
+    defer gate.deinit();
+    var down = try source.reader.projection(layer, .w2, text);
+    defer down.deinit();
+    return moe.Layer.fromWeights(a, runtime, router, gate.weights(), down.weights());
+}
+
 const Layer = struct {
     attention: attention.Layer,
     experts: moe.Layer,
@@ -59,22 +94,39 @@ const Layer = struct {
         return if (self.weights[@backingInt(key)]) |*value| value else unreachable;
     }
 
-    fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint, layer: usize) !Layer {
-        var at = try attention.Layer.load(a, runtime, source, layer);
-        const experts = moe.Layer.load(a, runtime, source, layer) catch |err| {
+    fn load(a: std.mem.Allocator, runtime: *Runtime, source: Source, layer: usize) !Layer {
+        var at = try switch (source) {
+            .safetensors => |weights| attention.Layer.load(a, runtime, weights, layer),
+            .gguf => |weights| attention.Layer.loadGguf(a, runtime, weights, layer),
+        };
+        const experts = switch (source) {
+            .safetensors => |weights| moe.Layer.load(a, runtime, weights, layer),
+            .gguf => |weights| loadGgufExperts(a, runtime, weights, layer),
+        } catch |err| {
             at.deinit();
             return err;
         };
         var result: Layer = .{ .attention = at, .experts = experts };
         errdefer result.deinit();
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const scratch = arena.allocator();
         for (std.enums.values(Weight), &result.weights) |weight_key, *destination| {
-            if (try source.residualWeight(layer, at.local, weight_key)) |bytes|
-                destination.* = try upload(a, runtime, if (weight_key.isF32()) .f32 else .i16, bytes);
+            const bytes = try switch (source) {
+                .safetensors => |weights| weights.residualWeight(layer, at.local, weight_key),
+                .gguf => |weights| weights.residualWeight(scratch, layer, at.local, weight_key),
+            };
+            if (bytes) |payload| destination.* = try upload(a, runtime, if (weight_key.isF32()) .f32 else .i16, payload);
         }
-        const loop = source.config.value.text_config.loop_config;
+        const text = source.textConfig();
+        const loop = text.loop_config;
         if (layer >= loop.core_start and layer < loop.core_end) {
-            for (std.enums.values(checkpoint.ControllerStream), &result.controllers) |stream, *controller|
-                controller.* = try Controller.load(a, runtime, source, layer, stream);
+            for (std.enums.values(checkpoint.ControllerStream), &result.controllers) |stream, *controller| {
+                controller.* = try switch (source) {
+                    .safetensors => |model| Controller.load(a, runtime, model, layer, stream),
+                    .gguf => |model| Controller.fromWeights(a, runtime, text.hidden_size, loop.gate_rank, try model.controller(scratch, layer, stream)),
+                };
+            }
         }
         return result;
     }
@@ -114,20 +166,33 @@ pub const Decoder = struct {
     controller_queries: [2]Tensor,
 
     pub fn load(a: std.mem.Allocator, runtime: *Runtime, source: *const checkpoint.Checkpoint) !Decoder {
-        var text = source.config.value.text_config;
+        return loadFrom(a, runtime, .{ .safetensors = source });
+    }
+
+    pub fn loadGguf(a: std.mem.Allocator, runtime: *Runtime, source: *const GgufModel) !Decoder {
+        return loadFrom(a, runtime, .{ .gguf = source });
+    }
+
+    fn loadFrom(a: std.mem.Allocator, runtime: *Runtime, source: Source) !Decoder {
+        var text = source.textConfig();
         text.model_type = "inkling2_loop_text";
         var result: Decoder = .{
             .runtime = runtime,
             .text = text,
-            .schedule = source.schedule,
-            .endpoints = try Endpoints.load(a, runtime, source),
+            .schedule = try checkpoint.compileVisits(text),
+            .endpoints = try switch (source) {
+                .safetensors => |weights| Endpoints.load(a, runtime, weights),
+                .gguf => |weights| Endpoints.loadGguf(a, runtime, weights),
+            },
             .layers = undefined,
             .controller_queries = undefined,
         };
         errdefer result.endpoints.deinit();
-        result.controller_queries[0] = try upload(a, runtime, .f32, try source.reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_queries"));
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
+        result.controller_queries[0] = try upload(a, runtime, .f32, try source.queryBank(scratch.allocator(), false));
         errdefer result.controller_queries[0].deinit();
-        result.controller_queries[1] = try upload(a, runtime, .f32, try source.reader.rawTensorBytes("model.llm.middle_cycle_cross_pass_kv_queries"));
+        result.controller_queries[1] = try upload(a, runtime, .f32, try source.queryBank(scratch.allocator(), true));
         errdefer result.controller_queries[1].deinit();
         var count: usize = 0;
         errdefer for (result.layers[0..count]) |*layer| layer.deinit();
@@ -201,6 +266,20 @@ fn groupedPrefillEnabled() bool {
 
 pub fn preferredPrefillRows() u32 {
     return if (groupedPrefillEnabled()) grouped_prefill_chunk_rows else prefill_chunk_rows;
+}
+
+pub fn preferredPromptBatchRows(prompt_tokens: usize) u32 {
+    const rows = preferredPrefillRows();
+    // Wider batches amortize routed projections at medium lengths.
+    // Keep the smaller batch where global attention dominates.
+    if (rows == grouped_prefill_chunk_rows and prompt_tokens >= attention.RequestWorkspace.max_rows and prompt_tokens <= 16_384 and
+        @import("antfly_platform").env.getenvBool("ANTFLY_METAL_ROUTED_EXPERT_MMA"))
+        return attention.RequestWorkspace.max_rows;
+    return rows;
+}
+
+pub fn preferredReductionRows(batch_rows: u32) u32 {
+    return if (batch_rows > grouped_prefill_chunk_rows) 128 else batch_rows;
 }
 
 const TempArena = struct {
@@ -334,7 +413,7 @@ pub const RequestPlan = struct {
     fn initForGeometry(text: checkpoint.TextConfig, experts: checkpoint.ExpertFormat, max_tokens: u32, prefill_rows: u32, reduction_rows: u32, format: kv.PlaneFormat) !RequestPlan {
         if (max_tokens == 0 or max_tokens > text.model_max_length or prefill_rows == 0 or
             reduction_rows == 0 or reduction_rows > prefill_rows or
-            prefill_rows > @min(grouped_prefill_chunk_rows, max_tokens)) return error.InvalidInkling2Context;
+            prefill_rows > @min(attention.RequestWorkspace.max_rows, max_tokens)) return error.InvalidInkling2Context;
         return .{
             .width = text.hidden_size,
             .host_logit_count = text.unpadded_vocab_size,
@@ -920,7 +999,8 @@ test "Inkling Metal resident decoder runs the released text checkpoint" {
     var pixels: [image_width * image_height * 3]u8 = undefined;
     for (&pixels, 0..) |*value, i| value.* = @truncate(i * 17);
     const vision_start = time.monotonicNs();
-    var image = try resident.vision.encodeRgb(a, decoder.runtime, &pixels, image_width, image_height);
+    const vision = if (resident.vision) |*encoder| encoder else return error.Inkling2FixtureRequired;
+    var image = try vision.encodeRgb(a, decoder.runtime, &pixels, image_width, image_height);
     defer image.tensor.deinit();
     const vision_ns = time.monotonicNs() - vision_start;
     try std.testing.expectEqual(@as(u32, 4), image.rows);
@@ -1304,4 +1384,103 @@ test "Inkling Metal resident decoder executes the full visit schedule on a synth
     try std.testing.expectEqual(@as(u64, @sizeOf(u32)), measured.runtime.transfers.?.download_bytes);
     try std.testing.expectEqual(.unavailable, measured.context_runtime_scope);
     try std.testing.expectEqual(weights_before, model.residentBytes());
+}
+
+test {
+    _ = @import("inkling2_gguf.zig");
+}
+
+test "Inkling Metal catalog prefill benchmark" {
+    const platform = @import("antfly_platform");
+    if (!@import("build_options").enable_metal or !metal.metalDeviceAvailable()) return error.SkipZigTest;
+    const gguf_path = platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_GGUF");
+    const model_dir = platform.env.getenv("ANTFLY_INKLING2_METAL_MODEL_DIR");
+    if (gguf_path == null and model_dir == null) return error.SkipZigTest;
+    const prompts = platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_PROMPTS") orelse return error.SkipZigTest;
+    const batch_rows = if (platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_BATCH_ROWS")) |value|
+        try std.fmt.parseInt(u32, value, 10)
+    else
+        null;
+    const reduction_rows = if (platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_REDUCTION_ROWS")) |value|
+        try std.fmt.parseInt(u32, value, 10)
+    else
+        null;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cwd = std.Io.Dir.cwd();
+    const MetalSession = @import("inkling2_session_metal.zig").Runtime;
+    const session = load: {
+        if (gguf_path) |path|
+            break :load try MetalSession.load(allocator, &.{ .allocator = allocator, .gguf_path = path });
+        var source = try checkpoint.Checkpoint.open(allocator, model_dir.?);
+        defer source.deinit();
+        break :load try MetalSession.loadCheckpoint(allocator, &source);
+    };
+    defer session.close();
+    const resident = MetalSession.fromSession(session) orelse return error.Inkling2FixtureRequired;
+    const model = &resident.model;
+
+    if (platform.env.getenv("ANTFLY_INKLING2_BENCHMARK_GGUF_NVFP4")) |overlay_path| {
+        if (gguf_path != null) return error.InvalidInkling2Benchmark;
+        var reader = try @import("inkling2_gguf.zig").Reader.open(allocator, overlay_path);
+        defer reader.deinit();
+        var source = try checkpoint.Checkpoint.open(allocator, model_dir.?);
+        defer source.deinit();
+        for (model.layers[0..checkpoint.nvfp4_layers], 0..) |*layer, index| {
+            var gate = try reader.projection(index, .w13, model.text);
+            defer gate.deinit();
+            var down = try reader.projection(index, .w2, model.text);
+            defer down.deinit();
+            const replacement = try moe.Layer.fromWeights(allocator, model.runtime, try source.router(index), gate.weights(), down.weights());
+            layer.experts.deinit();
+            layer.experts = replacement;
+        }
+    }
+
+    var paths = std.mem.splitScalar(u8, prompts, ',');
+    while (paths.next()) |path| {
+        const raw = try cwd.readFileAlloc(io, path, allocator, .limited(16 * 1024 * 1024));
+        defer allocator.free(raw);
+        const parsed = try std.json.parseFromSlice([]i32, allocator, raw, .{});
+        defer parsed.deinit();
+        const ids = parsed.value;
+        const count = std.math.cast(u32, ids.len) orelse return error.InvalidInkling2Context;
+        if (count == 0 or count > model.text.model_max_length - 8) return error.InvalidInkling2Context;
+        const rows = @min(batch_rows orelse preferredPromptBatchRows(count), count);
+        const shape = try RequestPlan.initWithReductionRows(model, count + 8, rows, @min(reduction_rows orelse preferredReductionRows(rows), rows), .bf16);
+        const plan = (try shape.withPrefillTail(model, count % rows)).withDeviceSelection();
+        {
+            var warm: Request = undefined;
+            try warm.initWithPlan(allocator, model, plan);
+            defer warm.deinit();
+            _ = try warm.appendPrefixGreedy(&.{.{ .tokens = ids[0..rows] }});
+        }
+        var request: Request = undefined;
+        try request.initWithPlan(allocator, model, plan);
+        defer request.deinit();
+        const start = platform.time.monotonicNs();
+        var first: usize = 0;
+        var next: u32 = undefined;
+        var device_ns: u64 = 0;
+        while (first < count) {
+            const end = @min(first + rows, count);
+            if (end == count)
+                next = try request.appendPrefixGreedy(&.{.{ .tokens = ids[first..end] }})
+            else
+                try request.appendTokens(ids[first..end]);
+            device_ns += metal.lastFrameGpuNanos(model.runtime);
+            if (first / 4096 < end / 4096) std.debug.print("inkling_bench progress count={d} rows={d} gpu_ms={d:.3}\n", .{
+                count, end, @as(f64, @floatFromInt(device_ns)) / 1e6,
+            });
+            first = end;
+        }
+        const elapsed = platform.time.monotonicNs() - start;
+        request.releasePrefill();
+        const second = try request.stepGreedy(next);
+        const third = try request.stepGreedy(second);
+        std.debug.print("inkling_bench count={d} prefill_ms={d:.3} gpu_ms={d:.3} ids={any}\n", .{
+            count, @as(f64, @floatFromInt(elapsed)) / 1e6, @as(f64, @floatFromInt(device_ns)) / 1e6, [_]u32{ next, second, third },
+        });
+        try std.testing.expectEqual([_]u32{ 82049, 200010, 200006 }, .{ next, second, third });
+    }
 }

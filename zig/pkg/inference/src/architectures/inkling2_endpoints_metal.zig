@@ -40,19 +40,32 @@ pub const Endpoints = struct {
 
     pub fn fromBytes(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, width: u32, vocab: u32, epsilon: f32, softcap: f32, payloads: [5][]const u8) !Endpoints {
         if (width == 0 or vocab == 0) return error.InvalidShape;
+        return loadFrom(a, runtime, width, vocab, epsilon, softcap, payloads);
+    }
+
+    pub fn loadGguf(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const @import("inkling2_gguf.zig").Model) !Endpoints {
+        const text = source.text;
+        return loadFrom(a, runtime, text.hidden_size, text.unpadded_vocab_size, text.rms_norm_eps, text.final_logit_softcapping, source);
+    }
+
+    fn loadFrom(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, width: u32, vocab: u32, epsilon: f32, softcap: f32, source: anytype) !Endpoints {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         const matrix = try std.math.mul(usize, width, vocab);
         const elements = [5]usize{ matrix, width, width, width, matrix };
         const dtypes: [5]tensors.DType = .{ .i16, .i16, .f32, .i16, .i16 };
         var result: Endpoints = .{ .weights = undefined, .width = width, .vocab = vocab, .epsilon = epsilon, .softcap = softcap };
         var count: usize = 0;
         errdefer for (result.weights[0..count]) |*weight| weight.deinit();
-        for (&result.weights, dtypes, elements, payloads) |*weight, dtype, len, bytes| {
+        for (&result.weights, dtypes, elements, 0..) |*weight, dtype, len, index| {
+            const bytes = if (@TypeOf(source) == [5][]const u8) source[index] else try source.endpoint(scratch.allocator(), index);
             const extent = std.math.cast(i32, len) orelse return error.InvalidShape;
             const size = try std.math.mul(usize, len, dtype.byteSize());
             if (bytes.len < size) return error.InvalidShape;
             weight.* = try Tensor.deviceAllocateTyped(a, runtime, dtype, .shared, &.{extent});
             count += 1;
             try weight.uploadBytes(bytes[0..size]);
+            _ = scratch.reset(.free_all);
         }
         return result;
     }

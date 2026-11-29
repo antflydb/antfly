@@ -817,7 +817,7 @@ pub const BoundDirectoryManifest = struct {
                 } else self.allocator.free(path);
             }
         }
-        if (result.manifest.isInkling2()) {
+        if (result.manifest.isInkling2() and !result.manifest.usesGgufWeights()) {
             const inkling = @import("../architectures/inkling2_checkpoint.zig");
             const index = result.manifest.safetensors_index_path orelse return error.NoModelFileFound;
             try proof.artifacts().verifyPath(index);
@@ -967,7 +967,7 @@ pub const BoundModelSource = struct {
         if (self.kind != .directory) return self.view();
         const directory = &self.directory_manifest.?;
         const man = &directory.manifest;
-        if (man.isInkling2() and backend != .cuda and backend != .metal) return null;
+        if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
         if (backend == .wasm or !manifestHasNativeAssets(man.*)) {
             if (man.onnx_path) |selected| {
                 if (self.onnx_binding == null) {

@@ -3449,6 +3449,7 @@ pub const DB = struct {
     relational_column_maintenance: relational_columns.Maintenance = .{},
     artifact_repair_metadata_due_ns: u64 = 0,
     artifact_repair_metadata_pending: bool = true,
+    source_vector_refresh_pending: bool = false,
     artifact_footprint_pending: std.atomic.Value(bool) = .init(true),
     artifact_producer_baseline_pending: std.atomic.Value(bool) = .init(true),
     artifact_producer_scheduler: @import("artifact_producer_scheduler.zig").Scheduler = .{},
@@ -28023,12 +28024,19 @@ pub const DB = struct {
     pub fn sync(self: *DB, full: bool) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("sync", .{ self, full });
         if (full) if (self.local_execution.source_vectors.load(.acquire)) |source| try source.advanceMarkingSnapshot();
-        lockApply(self);
-        defer self.core.unlockApply();
-        try self.core.syncStore(full);
+        {
+            lockApply(self);
+            defer self.core.unlockApply();
+            try self.core.syncStore(full);
+        }
         if (self.local_execution.source_vectors.load(.acquire)) |source| {
-            try source.checkpoint();
+            // Payload WAL entries are durable before primary references commit.
+            // The source store owns its cut and preserves concurrent suffixes;
+            // filtered searches need the primary apply lease while it stages.
+            try source.checkpointOnline();
             if (full) {
+                lockApply(self);
+                defer self.core.unlockApply();
                 try self.refreshSourceVectorOwnershipScopes();
                 if (try source.collectDeferredMark(&self.core.store.runtime_store)) try self.core.index_manager.refreshSourcePayloadGeneration();
             }
@@ -43108,6 +43116,10 @@ pub const DB = struct {
             },
             .producer => return self.advanceArtifactProducerWorkPage(),
             .footprint => return self.advanceArtifactFootprintPage(),
+            .source_consolidation => {
+                if (!independentSourceRecoveryCancelled(self)) try self.runSourceVectorConsolidation();
+                return false;
+            },
             .repair => {
                 const pending = self.advanceGraphReplacement() catch self.hasPendingGraphReplacements();
                 try self.runArtifactRepairMaintenanceTurn();
@@ -44057,6 +44069,22 @@ pub const DB = struct {
     }
 
     const portableActivationRetryDelayNs = portable_activation_recovery.Owner.portableActivationRetryDelayNs;
+
+    fn runSourceVectorConsolidation(self: *DB) !void {
+        const source = self.local_execution.source_vectors.load(.acquire) orelse return;
+        if (!self.source_vector_refresh_pending)
+            self.source_vector_refresh_pending = try source.runRequestedConsolidation();
+        if (!self.source_vector_refresh_pending) return;
+        const previous = blk: {
+            try self.lockApplyForPortableRuntime();
+            defer self.core.unlockApply();
+            break :blk try self.core.index_manager.replaceSourcePayloadGeneration();
+        };
+        self.source_vector_refresh_pending = false;
+        // In-flight readers keep their leases. If this is the last lease,
+        // retire the old source mappings and WAL outside the apply fence.
+        if (previous) |lease| lease.release();
+    }
 
     fn runArtifactRepairMaintenanceTurn(self: *DB) !void {
         if (self.local_execution.source_vectors.load(.acquire)) |source| try source.checkpointMaintenance();
@@ -157000,6 +157028,83 @@ test "db prepared posting refresh rejects index replacement and releases capture
     const result = try db.core.index_manager.publishPreparedDensePostingRefresh(prepared);
     try std.testing.expect(result.pending);
     try std.testing.expectEqual(@as(usize, 0), result.repaired);
+}
+
+test "source vector checkpoint serves filtered dense reads and retries snapshot replacement independently" {
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("source-checkpoint-serving");
+    defer tmp.cleanup();
+    var db = try DB.open(alloc, std.mem.span(tmp.path().ptr), .{
+        .table_storage = .{ .dense_embeddings = .vector_store },
+        .start_index_workers = false,
+        .start_optional_runtimes = false,
+    });
+    defer db.close();
+    try db.addIndex(.{ .name = "vec", .kind = .dense_vector, .config_json = "{\"field\":\"embedding\",\"dims\":3,\"metric\":\"l2_squared\",\"external\":true}" });
+    try db.batch(.{ .writes = &.{
+        .{ .key = "outside", .value = "{\"tenant\":\"outside\",\"_embeddings\":{\"vec\":[1,0,0]}}" },
+        .{ .key = "eligible", .value = "{\"tenant\":\"archive\",\"_embeddings\":{\"vec\":[0,1,0]}}" },
+    }, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(u64, 2), db.core.denseIndex("vec").?.index.stats().active_count);
+
+    // Force a fresh source WAL cut without changing the two indexed documents.
+    const source = db.local_execution.source_vectors.load(.acquire).?;
+    const value = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 0, 0, 1 });
+    defer alloc.free(value);
+    const store = source.interface();
+    const PayloadReference = @import("../artifact_payload.zig").Reference;
+    try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("extra", value), .artifact = value }});
+    const Probe = struct {
+        var owner: *DB = undefined;
+        var stages: usize = 0;
+        fn run(_: *vector_payload_store_mod.Store, phase: vector_payload_store_mod.Store.CheckpointPhase) !void {
+            if (phase != .stage) return;
+            // Detect a regression immediately instead of hanging on the read.
+            if (!owner.core.tryLockApplyShared()) return error.FilteredReadBlockedByCheckpoint;
+            owner.core.unlockApplyShared();
+            var result = try owner.search(std.testing.allocator, .{
+                .index_name = "vec",
+                .dense = .{ .vector = &.{ 1, 0, 0 }, .k = 2 },
+                .filter_doc_ids_positive = true,
+                .filter_doc_ids = &.{"eligible"},
+                .limit = 2,
+            });
+            defer result.deinit();
+            try std.testing.expectEqual(@as(usize, 1), result.hits.len);
+            try std.testing.expectEqualStrings("eligible", result.hits[0].id);
+            stages += 1;
+        }
+    };
+    Probe.owner = &db;
+    Probe.stages = 0;
+    // Serialized source reads still need the checkpoint to release SourceLock
+    // during staging. ANN keeps using the immutable leases it already owns.
+    source.positional_batch_reads = false;
+    source.snapshot_reads = false;
+    source.unlocked_checkpoint = false;
+    source.checkpoint_test_hook = Probe.run;
+    defer source.checkpoint_test_hook = null;
+    try db.sync(true);
+    try std.testing.expect(Probe.stages > 0);
+    source.checkpoint_test_hook = null;
+    source.cancelMarking();
+
+    try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("before-refresh", value), .artifact = value }});
+    source.requestConsolidation();
+    const before = source.currentGeneration();
+    db.async_context.portable_runtime_activation_pending.store(true, .release);
+    defer db.async_context.portable_runtime_activation_pending.store(false, .release);
+    try std.testing.expectError(error.PortableRuntimeActivationPending, db.runSourceVectorConsolidation());
+    const consolidated = source.currentGeneration();
+    try std.testing.expect(consolidated > before);
+    try std.testing.expect(db.source_vector_refresh_pending);
+
+    db.async_context.portable_runtime_activation_pending.store(false, .release);
+    try store.vtable.prepare(store.ptr, &.{.{ .reference = try PayloadReference.forArtifact("after-refresh", value), .artifact = value }});
+    try db.runSourceVectorConsolidation();
+    try std.testing.expect(!db.source_vector_refresh_pending);
+    try std.testing.expectEqual(consolidated, source.currentGeneration());
 }
 
 test "source vector table defers reopen GC and bounded maintenance preserves readers writes and cancellation" {
