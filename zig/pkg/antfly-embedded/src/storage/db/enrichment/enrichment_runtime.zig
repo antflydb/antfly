@@ -22167,6 +22167,23 @@ fn skipRuntimeDocumentExtractionByFingerprint(
     return true;
 }
 
+fn replayRetainedOcrUnits(runtime: *EnrichmentRuntime, a: Allocator, doc_key: []const u8, artifact: []const u8, state: []const u8, info: document_extraction_mod.StreamInfo, sink: document_extraction_mod.UnitSink) !void {
+    const descriptors = try documentExtractionStateUnitDescriptorsAlloc(a, state);
+    defer freeDocumentExtractionUnitDescriptors(a, descriptors);
+    try sink.on_begin(sink.ptr, info);
+    for (descriptors) |descriptor| {
+        var ref = (try artifact_ids.decodeArtifactRefAlloc(a, descriptor.key)) orelse return error.InvalidDocumentExtractionState;
+        defer ref.deinit(a);
+        if (ref.kind != .asset or !std.mem.eql(u8, ref.document_id, doc_key) or !std.mem.eql(u8, ref.name, artifact)) return error.InvalidDocumentExtractionState;
+        const bytes = (try storeGetOptionalWithAllocator(runtime, a, descriptor.key, false)) orelse return error.InvalidDocumentExtractionState;
+        defer a.free(bytes);
+        var saved = try @import("document_unit_payload.zig").decodeAlloc(a, bytes, .{ .document = doc_key, .producer = artifact, .unit = ref.unit_id orelse return error.InvalidDocumentExtractionState, .fingerprint = descriptor.fingerprint });
+        defer saved.deinit();
+        try sink.on_unit(sink.ptr, &saved.unit);
+    }
+    try sink.on_end(sink.ptr);
+}
+
 fn processDocumentExtractionAsset(
     runtime: *EnrichmentRuntime,
     request: enrichment_types.GeneratedEnrichmentRequest,
@@ -22403,6 +22420,7 @@ fn processDocumentExtractionAsset(
     const collection_alloc = if (collection_budgeted) |*allocator| allocator.allocator() else runtime.alloc;
 
     const source_is_pdf = document_extraction_mod.resolvesToPdf(config, source_url, if (config.content_type.len > 0) config.content_type else downloaded.content_type, downloaded.data);
+    const retained_route = if (request.execution_json.len == 0) try @import("document_extraction_completion.zig").retainedOcrRoute(collection_alloc, existing_state, existing_manifest, source_fingerprint) else null;
     // Any remote asset producer (PDF/image OCR, audio transcription, or a
     // future document transform) can exceed the ordinary lease TTL. Keep the
     // current tenure alive through materialization and publication;
@@ -22435,7 +22453,7 @@ fn processDocumentExtractionAsset(
     // at its live size, while each render/provider window owns a short-lived
     // atomic lease below.
     const preparation_cancellation = enrichmentSourceCancellation(runtime);
-    var prepared_pdf_source_lease: ?PreparedDocumentSourceCache.PreparedPdfLease = if (source_is_pdf)
+    var prepared_pdf_source_lease: ?PreparedDocumentSourceCache.PreparedPdfLease = if (source_is_pdf and retained_route == null)
         prepared_sources.preparePdf(
             &prepared_source_lease,
             configured_pdf_decode_limits,
@@ -22519,7 +22537,7 @@ fn processDocumentExtractionAsset(
         runtime.activity_epoch,
     });
     defer collection_alloc.free(extraction_attempt_id);
-    var unit_spool: ?RuntimeDocumentUnitSpool = if (source_is_pdf)
+    var unit_spool: ?RuntimeDocumentUnitSpool = if (source_is_pdf or retained_route != null)
         try RuntimeDocumentUnitSpool.init(
             runtime,
             &runtime.store,
@@ -22572,7 +22590,9 @@ fn processDocumentExtractionAsset(
         .timeout_error = error.PdfInspectionTimeout,
         .owner = preparedSourceOwnerProbe(&inspection_owner),
     };
-    const extraction_result = if (prepared_pdf_source) |source| pdf: {
+    const extraction_result = if (retained_route) |route|
+        replayRetainedOcrUnits(runtime, collection_alloc, request.doc_key, artifact_name, existing_state.?, .{ .content_type = if (config.content_type.len > 0) config.content_type else downloaded.content_type, .route_type = route }, collect_ctx.sink())
+    else if (prepared_pdf_source) |source| pdf: {
         prepared_pdf_session = document_extraction_mod.PdfRenderSession.initFromFrozen(
             document_extraction_alloc,
             source,
@@ -28774,6 +28794,7 @@ fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) u
     if (unit.ocr_failure_stage) |value| total = addUsizeSaturating(total, value.len);
     if (unit.page_label) |value| total = addUsizeSaturating(total, value.len);
     total = addUsizeSaturating(total, unit.transcript_spans.len * @sizeOf(document_extraction_mod.TranscriptSpan));
+    if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.text_regions.len * @sizeOf(document_extraction_mod.TextRegion));
     total = addUsizeSaturating(total, unit.text_blocks.len * @sizeOf(document_extraction_mod.TextBlock));
     return total;
@@ -28808,6 +28829,8 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (ocr_output_quality) |value| alloc.free(value);
     var ocr_failure_stage = try cloneOptionalBytes(alloc, unit.ocr_failure_stage);
     errdefer if (ocr_failure_stage) |value| alloc.free(value);
+    const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
+    errdefer if (tables_json) |value| alloc.free(value);
     var page_label = try cloneOptionalBytes(alloc, unit.page_label);
     errdefer if (page_label) |value| alloc.free(value);
     var text_regions: []document_extraction_mod.TextRegion = if (unit.text_regions.len > 0) try alloc.dupe(document_extraction_mod.TextRegion, unit.text_regions) else &.{};
@@ -28818,6 +28841,7 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
     const cloned = document_extraction_mod.Unit{
+        .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,
         .text = text.?,
@@ -57276,7 +57300,7 @@ test "OCR sampling reuse gate requires current state before skipping extraction"
     defer a.free(stored);
     var decoded = try @import("document_unit_payload.zig").decodeAlloc(a, stored, .{ .document = "doc", .producer = "units", .unit = unit_id });
     defer decoded.deinit();
-    try std.testing.expect(std.mem.startsWith(u8, decoded.fingerprint, "duf6:"));
+    try std.testing.expect(std.mem.startsWith(u8, decoded.fingerprint, document_unit_fingerprint.current_prefix));
     try std.testing.expectEqualStrings(source, decoded.unit.text);
 }
 

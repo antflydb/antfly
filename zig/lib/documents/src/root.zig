@@ -15,6 +15,8 @@
 
 //! Checked document formats and native display compilation, independent of inference.
 const builtin = @import("builtin");
+pub const tabular = @import("tabular.zig");
+pub const workbook = @import("workbook.zig");
 pub const types = @import("types.zig");
 pub const ooxml = @import("ooxml.zig");
 pub const slides = @import("slides.zig");
@@ -26,6 +28,8 @@ pub const output = @import("output.zig");
 pub const fixtures = if (builtin.is_test) @import("fixtures.zig") else struct {};
 
 test {
+    _ = tabular;
+    _ = workbook;
     _ = types;
     _ = ooxml;
     _ = slides;

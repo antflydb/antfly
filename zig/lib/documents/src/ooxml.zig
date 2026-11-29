@@ -193,6 +193,8 @@ const Attributes = struct {
 
 pub const Token = union(enum) { tag: Tag, text: []const u8 };
 pub const Xml = struct {
+    /// Transcription tables use HTML void elements and case-insensitive tag names.
+    html: bool = false,
     bytes: []const u8,
     index: usize = 0,
     stack: [256][]const u8 = undefined,
@@ -230,13 +232,18 @@ pub const Xml = struct {
             if (raw[0] == '?') continue;
             const closing = raw[0] == '/';
             if (closing) raw = raw[1..];
-            const empty = std.mem.endsWith(u8, raw, "/");
+            var empty = std.mem.endsWith(u8, raw, "/");
             if (empty) raw = raw[0 .. raw.len - 1];
             const end = std.mem.indexOfAny(u8, raw, " \r\n\t") orelse raw.len;
             const name = raw[0..end];
             if (name.len == 0) return error.InvalidDocumentXml;
+            if (self.html and !closing) {
+                for ([_][]const u8{ "br", "hr", "img", "col", "wbr", "input" }) |void_tag| {
+                    if (std.ascii.eqlIgnoreCase(name, void_tag)) empty = true;
+                }
+            }
             if (closing) {
-                if (empty or self.depth == 0 or !std.mem.eql(u8, self.stack[self.depth - 1], name)) return error.InvalidDocumentXml;
+                if (empty or self.depth == 0 or !(if (self.html) std.ascii.eqlIgnoreCase(self.stack[self.depth - 1], name) else std.mem.eql(u8, self.stack[self.depth - 1], name))) return error.InvalidDocumentXml;
                 self.depth -= 1;
             } else if (!empty) {
                 if (self.depth == self.stack.len) return error.InvalidDocumentXml;

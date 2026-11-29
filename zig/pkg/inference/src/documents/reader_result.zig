@@ -163,14 +163,12 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
     const items = (value orelse return &.{}).array.items;
     const tables = try a.alloc(c.Table, items.len);
     const Shape = struct { id: usize, region_id: ?usize = null, projection: bool = false, rows: usize, columns: usize };
-    const Cell = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null };
     for (items, tables) |item, *table| {
         const shape = try typed(Shape, a, item);
         const raw_cells = field(item, "cells").?.array.items;
         const cells = try a.alloc(c.Cell, raw_cells.len);
         for (raw_cells, cells) |raw, *cell| {
-            const decoded = try typed(Cell, a, raw);
-            cell.* = .{ .row = decoded.row, .column = decoded.column, .row_span = decoded.row_span, .column_span = decoded.column_span, .bbox = decoded.bbox, .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult) };
+            cell.* = try typed(c.Cell, a, raw);
         }
         table.* = .{ .id = shape.id, .region_id = shape.region_id, .projection = shape.projection, .rows = shape.rows, .columns = shape.columns, .cells = cells, .origin = try origin(a, item, parent_origin) };
         try table.validate();

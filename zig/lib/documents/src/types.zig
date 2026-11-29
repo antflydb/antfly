@@ -74,6 +74,9 @@ pub const Region = struct {
     fields: ?std.json.Value = null,
 };
 pub const Cell = struct {
+    header: ?bool = null,
+    value: ?std.json.Value = null,
+    formula: ?[]const u8 = null,
     row: usize,
     column: usize,
     row_span: usize = 1,
@@ -97,6 +100,10 @@ pub const Table = struct {
     pub fn validate(self: Table) error{InvalidDocumentModelResult}!void {
         if (self.rows == 0 or self.columns == 0) return error.InvalidDocumentModelResult;
         for (self.cells) |cell| {
+            if (cell.value) |value| switch (value) {
+                .integer, .number_string, .float, .bool, .string => {},
+                else => return error.InvalidDocumentModelResult,
+            };
             if (cell.row >= self.rows or cell.column >= self.columns or cell.row_span == 0 or cell.column_span == 0 or
                 cell.row_span > self.rows - cell.row or cell.column_span > self.columns - cell.column) return error.InvalidDocumentModelResult;
         }

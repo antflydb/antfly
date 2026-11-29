@@ -103,7 +103,11 @@ fn cloneTablesUnchecked(a: A, tables: []const c.Table) ![]c.Table {
     const out = try a.dupe(c.Table, tables);
     for (out) |*table| {
         const copied = try a.dupe(c.Cell, table.cells);
-        for (copied) |*cell| cell.text = try a.dupe(u8, cell.text);
+        for (copied) |*cell| {
+            cell.text = try a.dupe(u8, cell.text);
+            if (cell.formula) |f| cell.formula = try a.dupe(u8, f);
+            cell.value = try cloneValue(a, cell.value);
+        }
         table.cells = copied;
     }
     return out;

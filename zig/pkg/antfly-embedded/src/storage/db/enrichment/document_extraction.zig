@@ -18,6 +18,7 @@ const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const platform_time = @import("antfly_platform").time;
+const documents = @import("antfly_documents");
 const reader_config = @import("antfly_reader_config");
 // The PDF package has a dedicated test artifact. Keeping it out of the already
 // large Antfly unit-test root prevents the Zig compiler and test process from
@@ -1245,6 +1246,8 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
 pub const Unit = struct {
+    /// Canonical JSON for the native grid. Owned like the other unit payloads.
+    tables_json: ?[]u8 = null,
     unit_id: []u8,
     unit_type: []u8,
     text: []u8,
@@ -1285,6 +1288,7 @@ pub const Unit = struct {
     char_end: ?u32 = null,
 
     pub fn deinit(self: *Unit, alloc: Allocator) void {
+        if (self.tables_json) |bytes| alloc.free(bytes);
         alloc.free(self.unit_id);
         alloc.free(self.unit_type);
         alloc.free(self.text);
@@ -2210,6 +2214,7 @@ const ExtractorType = enum {
     docx,
     pptx,
     xlsx,
+    csv,
     archive,
     ocr,
     audio,
@@ -2222,6 +2227,7 @@ const ExtractorType = enum {
         if (std.mem.eql(u8, value, "email")) return .email;
         if (std.mem.eql(u8, value, "docx")) return .docx;
         if (std.mem.eql(u8, value, "pptx")) return .pptx;
+        if (std.mem.eql(u8, value, "csv")) return .csv;
         if (std.mem.eql(u8, value, "xlsx")) return .xlsx;
         if (std.mem.eql(u8, value, "archive")) return .archive;
         if (std.mem.eql(u8, value, "ocr") or std.mem.eql(u8, value, "image")) return .ocr;
@@ -2852,6 +2858,7 @@ fn metadataFingerprintResolvedAlloc(alloc: Allocator, source_url: []const u8, co
                 isAudioContent(config.content_type, config.filename, source_url, ""),
                 isTextContent(config.content_type, config.filename, source_url, ""),
             };
+            if (isCsvContent(config.content_type, config.filename, source_url)) hashField(&hasher, "native_csv", "1");
             for (routing) |matched| hashField(&hasher, "url_route", if (matched) "1" else "0");
             for (config.routes) |route| {
                 hashField(&hasher, "url_route_match", if (routeMatches(route.match, config.content_type, config.filename, source_url, "")) "1" else "0");
@@ -3036,6 +3043,9 @@ fn extractDownloadedUnmarkedAlloc(
     if (isPptxContent(content_type, config.filename, source_url)) {
         return try extractPptxAlloc(alloc, downloaded.data, content_type);
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return extractCsvAlloc(alloc, downloaded.data, content_type);
+    }
     if (isXlsxContent(content_type, config.filename, source_url)) {
         return try extractXlsxAlloc(alloc, downloaded.data, content_type);
     }
@@ -3097,6 +3107,9 @@ fn extractDownloadedStreamingUnmarked(
     if (isPptxContent(content_type, config.filename, source_url)) {
         return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, downloaded.data, content_type), sink);
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, downloaded.data, content_type), sink);
+    }
     if (isXlsxContent(content_type, config.filename, source_url)) {
         return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, downloaded.data, content_type), sink);
     }
@@ -3134,6 +3147,7 @@ fn extractWithRouteStreaming(
         .email => return try streamBufferedExtraction(alloc, try extractEmailAlloc(alloc, bytes, content_type, if (route.unit.len > 0) route.unit else "email"), sink),
         .docx => return try streamBufferedExtraction(alloc, try extractDocxAlloc(alloc, bytes, content_type), sink),
         .pptx => return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, bytes, content_type), sink),
+        .csv => return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, bytes, content_type), sink),
         .xlsx => return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, bytes, content_type), sink),
         .archive => return try streamBufferedExtraction(alloc, try extractZipArchiveAlloc(alloc, bytes, content_type), sink),
         .ocr => return try streamBufferedExtraction(alloc, try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "image", route.unit, "image", "ocr_pending", "pending_ocr"), sink),
@@ -3237,6 +3251,7 @@ fn extractWithRouteAlloc(
         .email => try extractEmailAlloc(alloc, bytes, content_type, if (route.unit.len > 0) route.unit else "email"),
         .docx => try extractDocxAlloc(alloc, bytes, content_type),
         .pptx => try extractPptxAlloc(alloc, bytes, content_type),
+        .csv => try extractCsvAlloc(alloc, bytes, content_type),
         .xlsx => try extractXlsxAlloc(alloc, bytes, content_type),
         .archive => try extractZipArchiveAlloc(alloc, bytes, content_type),
         .ocr => try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "image", route.unit, "image", "ocr_pending", "pending_ocr"),
@@ -4038,7 +4053,7 @@ fn extractSingleTextUnitAlloc(
     };
     return .{
         .content_type = try alloc.dupe(u8, content_type),
-        .route_type = try alloc.dupe(u8, if (strip_html) "html" else "text"),
+        .route_type = try alloc.dupe(u8, if (strip_html) "html" else if (std.mem.eql(u8, method, "csv")) "csv" else "text"),
         .units = units,
     };
 }
@@ -4175,52 +4190,50 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
     };
 }
 
-fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
-    var shared_strings: [][]u8 = &.{};
-    defer freeStringList(alloc, shared_strings);
-    if (try zipEntryDataAlloc(alloc, bytes, "xl/sharedStrings.xml")) |shared_xml| {
-        defer alloc.free(shared_xml);
-        shared_strings = try xlsxSharedStringsAlloc(alloc, shared_xml);
-    }
+fn isCsvContent(content_type: []const u8, filename: []const u8, url: []const u8) bool {
+    return contentTypeEquals(content_type, "text/csv") or hasExtension(filename, ".csv") or hasExtension(url, ".csv");
+}
 
-    const entries = try zipEntriesAlloc(alloc, bytes);
-    defer alloc.free(entries);
-
-    var parts = std.ArrayListUnmanaged(OoxmlPart).empty;
-    defer {
-        for (parts.items) |*part| part.deinit(alloc);
-        parts.deinit(alloc);
-    }
-    for (entries) |entry| {
-        const sheet_index = xlsxSheetIndex(entry.name) orelse continue;
-        const xml = try zipEntryDataFromEntryAlloc(alloc, bytes, entry);
-        defer alloc.free(xml);
-        const text = try xlsxSheetTextAlloc(alloc, xml, shared_strings);
-        errdefer alloc.free(text);
-        if (text.len == 0) {
-            alloc.free(text);
-            continue;
+fn extractCsvAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var params = std.mem.splitScalar(u8, content_type, ';');
+    var header = false;
+    while (params.next()) |param| {
+        if (std.mem.indexOfScalar(u8, param, '=')) |eq| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, param[0..eq], " "), "header"))
+                header = std.ascii.eqlIgnoreCase(std.mem.trim(u8, param[eq + 1 ..], " \""), "present");
         }
-        try parts.append(alloc, .{ .index = sheet_index, .text = text });
     }
-    std.mem.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
+    var result = try extractSingleTextUnitAlloc(alloc, bytes, content_type, "document:000001", "document", "csv", false);
+    errdefer result.deinit(alloc);
+    if (result.units.len != 0) {
+        const structure = try documents.tabular.csv(arena.allocator(), bytes, header);
+        result.units[0].tables_json = try std.json.Stringify.valueAlloc(alloc, structure.tables, .{ .emit_null_optional_fields = false });
+    }
+    return result;
+}
 
+fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const sheets = try documents.workbook.extract(arena.allocator(), bytes);
     var units = std.ArrayListUnmanaged(Unit).empty;
     errdefer {
         for (units.items) |*unit| unit.deinit(alloc);
         units.deinit(alloc);
     }
-    for (parts.items, 1..) |*part, ordinal| {
-        const text = part.text;
-        part.text = &.{};
-        try appendOwnedUnit(alloc, &units, "sheet:{d:0>6}", .{ordinal}, "sheet", "xlsx_text", text, null);
+    for (sheets, 1..) |sheet, ordinal| {
+        try appendOwnedUnit(alloc, &units, "sheet:{d:0>6}", .{ordinal}, "sheet", "xlsx_text", try alloc.dupe(u8, sheet.text), sheet.name);
+        const unit = &units.items[units.items.len - 1];
+        unit.tables_json = try std.json.Stringify.valueAlloc(alloc, sheet.tables, .{ .emit_null_optional_fields = false });
+        if (sheet.findings.len > 0) unit.extraction_warning = try alloc.dupe(u8, sheet.findings[0]);
     }
-
-    return .{
-        .content_type = try alloc.dupe(u8, content_type),
-        .route_type = try alloc.dupe(u8, "xlsx"),
-        .units = try units.toOwnedSlice(alloc),
-    };
+    const mime = try alloc.dupe(u8, content_type);
+    errdefer alloc.free(mime);
+    const route = try alloc.dupe(u8, "xlsx");
+    errdefer alloc.free(route);
+    return .{ .content_type = mime, .route_type = route, .units = try units.toOwnedSlice(alloc) };
 }
 
 fn extractZipArchiveAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
@@ -4660,104 +4673,6 @@ fn pptxSlideIndex(name: []const u8) ?usize {
     if (!std.mem.startsWith(u8, name, "ppt/slides/slide") or !std.mem.endsWith(u8, name, ".xml")) return null;
     const start = "ppt/slides/slide".len;
     return std.fmt.parseInt(usize, name[start .. name.len - ".xml".len], 10) catch null;
-}
-
-fn xlsxSheetIndex(name: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, name, "xl/worksheets/sheet") or !std.mem.endsWith(u8, name, ".xml")) return null;
-    const start = "xl/worksheets/sheet".len;
-    return std.fmt.parseInt(usize, name[start .. name.len - ".xml".len], 10) catch null;
-}
-
-fn xlsxSharedStringsAlloc(alloc: Allocator, xml: []const u8) ![][]u8 {
-    var strings = std.ArrayListUnmanaged([]u8).empty;
-    errdefer {
-        for (strings.items) |string| alloc.free(string);
-        strings.deinit(alloc);
-    }
-    var cursor: usize = 0;
-    while (findXmlTagStart(xml, cursor, "si")) |si_start| {
-        const si_start_end = xmlTagEnd(xml, si_start) orelse break;
-        const si_end = findXmlEndTagAfter(xml, si_start_end, "si") orelse break;
-        const text = try ooxmlXmlTextAlloc(alloc, xml[si_start_end .. si_end - "</si>".len], .word);
-        errdefer alloc.free(text);
-        try strings.append(alloc, text);
-        cursor = si_end;
-    }
-    return try strings.toOwnedSlice(alloc);
-}
-
-fn freeStringList(alloc: Allocator, strings: [][]u8) void {
-    for (strings) |string| alloc.free(string);
-    if (strings.len > 0) alloc.free(strings);
-}
-
-fn xlsxSheetTextAlloc(alloc: Allocator, xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    var cursor: usize = 0;
-    var first_row = true;
-    while (findXmlTagStart(xml, cursor, "row")) |row_start| {
-        const row_start_end = xmlTagEnd(xml, row_start) orelse break;
-        const row_end = findXmlEndTagAfter(xml, row_start_end, "row") orelse break;
-        const row = xml[row_start_end .. row_end - "</row>".len];
-        const row_text = try xlsxRowTextAlloc(alloc, row, shared_strings);
-        defer alloc.free(row_text);
-        if (row_text.len > 0) {
-            if (!first_row) try out.append(alloc, '\n');
-            first_row = false;
-            try out.appendSlice(alloc, row_text);
-        }
-        cursor = row_end;
-    }
-    trimTrailingAsciiWhitespace(&out);
-    return try out.toOwnedSlice(alloc);
-}
-
-fn xlsxRowTextAlloc(alloc: Allocator, row_xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    var cursor: usize = 0;
-    var first_cell = true;
-    while (findXmlTagStart(row_xml, cursor, "c")) |cell_start| {
-        const cell_start_end = xmlTagEnd(row_xml, cell_start) orelse break;
-        const cell_end = findXmlEndTagAfter(row_xml, cell_start_end, "c") orelse break;
-        const start_tag = row_xml[cell_start + 1 .. cell_start_end - 1];
-        const cell = row_xml[cell_start_end .. cell_end - "</c>".len];
-        const cell_text = try xlsxCellTextAlloc(alloc, start_tag, cell, shared_strings);
-        defer alloc.free(cell_text);
-        if (cell_text.len > 0) {
-            if (!first_cell) try out.append(alloc, '\t');
-            first_cell = false;
-            try out.appendSlice(alloc, cell_text);
-        }
-        cursor = cell_end;
-    }
-    return try out.toOwnedSlice(alloc);
-}
-
-fn xlsxCellTextAlloc(alloc: Allocator, start_tag: []const u8, cell_xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    if (xmlTagHasAttrValue(start_tag, "t", "s")) {
-        const value = try xmlFirstElementTextAlloc(alloc, cell_xml, "v");
-        defer alloc.free(value);
-        const index = std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t\r\n"), 10) catch return try alloc.alloc(u8, 0);
-        if (index >= shared_strings.len) return try alloc.alloc(u8, 0);
-        return try alloc.dupe(u8, shared_strings[index]);
-    }
-    if (xmlTagHasAttrValue(start_tag, "t", "inlineStr")) {
-        return try ooxmlXmlTextAlloc(alloc, cell_xml, .word);
-    }
-    return try xmlFirstElementTextAlloc(alloc, cell_xml, "v");
-}
-
-fn xmlFirstElementTextAlloc(alloc: Allocator, xml: []const u8, local_name: []const u8) ![]u8 {
-    const start = findXmlTagStart(xml, 0, local_name) orelse return try alloc.alloc(u8, 0);
-    const start_end = xmlTagEnd(xml, start) orelse return try alloc.alloc(u8, 0);
-    const end = findXmlEndTagAfter(xml, start_end, local_name) orelse return try alloc.alloc(u8, 0);
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    try appendXmlDecodedText(alloc, &out, xml[start_end .. end - (local_name.len + 3)]);
-    trimTrailingAsciiWhitespace(&out);
-    return try out.toOwnedSlice(alloc);
 }
 
 fn xmlTagHasAttrValue(tag: []const u8, attr_name: []const u8, expected: []const u8) bool {

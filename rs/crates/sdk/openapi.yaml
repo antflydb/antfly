@@ -45042,6 +45042,7 @@ components:
                 - docx
                 - pptx
                 - xlsx
+                - csv
                 - archive
                 - ocr
                 - image
@@ -58986,8 +58987,7 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/InferenceDocumentTable'
           description: Tables owned by this region, including cells and provenance.
         fields:
           type: object
@@ -59013,6 +59013,121 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+    InferenceDocumentTableCell:
+      type: object
+      required:
+        - row
+        - column
+        - text
+      properties:
+        row:
+          type: integer
+          minimum: 0
+        column:
+          type: integer
+          minimum: 0
+        row_span:
+          type: integer
+          minimum: 1
+          default: 1
+        column_span:
+          type: integer
+          minimum: 1
+          default: 1
+        text:
+          type: string
+          description: Literal transcription or displayed cell text.
+        header:
+          type: boolean
+        formula:
+          type: string
+        value:
+          description: Native worksheet scalar or cached formula result.
+          oneOf:
+            - type: string
+            - type: number
+            - type: boolean
+        bbox:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+    InferenceDocumentTable:
+      type: object
+      required:
+        - id
+        - rows
+        - columns
+        - cells
+      properties:
+        id:
+          type: integer
+          minimum: 0
+        rows:
+          type: integer
+          minimum: 1
+        columns:
+          type: integer
+          minimum: 1
+        cells:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceDocumentTableCell'
+        origin:
+          type: string
+          enum:
+            - native
+            - transcription
+            - interpretation
+            - derived
+            - estimated
+        region_id:
+          type: integer
+          minimum: 0
+          nullable: true
+        projection:
+          type: boolean
+    InferenceDocumentMarkupBlock:
+      type: object
+      required:
+        - kind
+        - start
+        - end
+      properties:
+        kind:
+          type: string
+          enum:
+            - heading
+            - paragraph
+            - list
+            - table
+            - code
+        start:
+          type: integer
+          minimum: 0
+          description: Inclusive UTF-8 byte offset in text.
+        end:
+          type: integer
+          minimum: 0
+          description: Exclusive UTF-8 byte offset in text.
+        table_id:
+          type: integer
+          minimum: 0
+        grounding_label:
+          type: string
+          description: Original reader-supplied region label.
+        bbox_1000:
+          type: array
+          description: Reader-supplied block bounds in normalized page coordinates (left, top, right,
+            bottom).
+          minItems: 4
+          maxItems: 4
+          items:
+            type: integer
+            minimum: 0
+            maximum: 1000
     InferenceReadResult:
       type: object
       required:
@@ -59080,9 +59195,12 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/InferenceDocumentTable'
           description: Tables and cells in source coordinates with provenance.
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceDocumentMarkupBlock'
         findings:
           type: array
           items:

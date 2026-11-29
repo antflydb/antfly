@@ -361,3 +361,63 @@ Then prompt it with the outcome, for example "Index the scanned PDFs in my contr
 - [Artifact-Backed Indexes](/docs/guides/artifact-indexes) to search whole documents and their extracted chunks in one index.
 - [LightOnOCR-3](/docs/guides/models/lightonocr3) for the model's request options and grounding output.
 - [Multimodal Embeddings](/docs/guides/multimodal) to search images by what they show rather than the text they contain.
+
+## Retrieve structured tables
+
+Select `unit_id`, `source_path`, `text`, `tables`, `blocks`, and `findings` in the
+unit query from step 4. A CSV produces one document unit, an XLSX workbook
+produces a unit per worksheet in workbook order, and a scanned PDF produces
+page units. To fetch a whole table after a chunk matches, look up its parent
+unit. Table IDs are local to that unit.
+
+Each table has `rows`, `columns`, and a `cells` array. Each cell has a zero-based
+`row` and `column`, its displayed `text`, and optional spans. An omitted span
+covers one cell. Column names live in header cells, so blank and repeated labels
+retain their positions. For CSV, set the source MIME type to
+`text/csv; header=present` to mark the first record as headers. With no header
+declaration, every record is data. CSV fields retain quoting semantics, embedded
+newlines, empty fields, and leading zeros.
+
+XLSX cells may also carry a native scalar `value` and a `formula`. For example,
+a cell at C7 with a four-digit number format has `row: 6`, `column: 2`,
+`text: "0012"`, and `value: 12`. Missing coordinates represent sparse cells.
+A formula with no cached result has no value. Antfly reads the workbook's cache
+without executing the formula. Check `extraction_warning` for a number format
+that the extractor could not render. The unit's `source_path` names the sheet.
+
+Completed LightOnOCR reads expose the same table shape in `data[i].tables` at
+`POST /ai/v1/read`. Native files use `origin: "native"`. OCR tables use
+`"transcription"`, or `"interpretation"` for a chart labeled by the reader.
+The original markup remains in `text`. An unresolved table produces a finding.
+Ordered `blocks` identify headings, paragraphs, lists, code, and table references
+by half-open UTF-8 byte ranges in that text. Grounded blocks retain the reader's
+label and its normalized page bounds in `bbox_1000`. On reprocessing eligible retained
+page units with the same source and recipe, Antfly can build these fields from
+their stored transcription.
+
+### Import known columns as typed records
+
+The Python SDK can map a unit into an existing destination document schema. For
+a schema with a keyword `sku`, an integer `quantity`, and an object `source`,
+select columns by position or unique header. The generated keys include the
+source document, artifact, unit, table, and row so repeating the import updates
+the same records.
+
+```python
+from antfly import project_table_rows
+
+rows = project_table_rows(
+    unit,  # the _source from the unit query
+    document="invoice-42",
+    artifact="document_units_v1",
+    header_row=0,
+    columns={"sku": (0, str), "quantity": ("Qty", int)},
+)
+client.batch("invoice_lines", inserts={
+    key: {"_type": "invoice_line", **record} for key, record in rows
+})
+```
+
+Each record includes the source location in `source`. Use `source_field` to
+choose the provenance field declared by your schema. The converter receives
+displayed text, so a string SKU preserves its leading zeros.

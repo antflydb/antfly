@@ -188,3 +188,40 @@ test "completion header skips large retained payloads" {
     try std.testing.expect(header.complete());
     try std.testing.expectEqual(@as(u64, 7), header.generation);
 }
+
+/// Replay a completed pre-table generation through ordinary, fenced publication.
+/// Source identity includes both the file and the extraction recipe.
+pub fn retainedOcrRoute(a: std.mem.Allocator, state: ?[]const u8, manifest: ?[]const u8, fingerprint: []const u8) !?[]const u8 {
+    const bytes = state orelse return null;
+    const stored = try std.json.parseFromSlice(std.json.Value, a, bytes, .{});
+    defer stored.deinit();
+    if (stored.value != .object) return null;
+    const source = stored.value.object.get("fingerprint") orelse return null;
+    if (source != .string or !std.mem.eql(u8, source.string, fingerprint)) return null;
+    const version = stored.value.object.get("chunk_unit_fingerprint_version") orelse return null;
+    if (version != .integer or (version.integer != 5 and version.integer != 6)) return null;
+    const descriptors = stored.value.object.get("unit_descriptors") orelse return null;
+    const keys = stored.value.object.get("unit_keys") orelse return null;
+    if (descriptors != .array or keys != .array or descriptors.array.items.len == 0 or keys.array.items.len != descriptors.array.items.len) return null;
+    const summary = manifest orelse return null;
+    const header = try parseHeader(a, summary);
+    defer header.deinit();
+    if (header.value.state() != .complete) return null;
+    const route = header.value.route_type orelse return null;
+    for ([_][]const u8{ "pdf", "image", "ocr" }) |supported|
+        if (std.mem.eql(u8, supported, route)) return supported;
+    return null;
+}
+
+test "retained OCR backfill requires complete matching pre-table state" {
+    const a = std.testing.allocator;
+    const state =
+        \\{"fingerprint":"file-and-recipe","chunk_unit_fingerprint_version":6,"unit_keys":["p"],"unit_descriptors":[{"key":"p","fingerprint":"f"}]}
+    ;
+    const manifest =
+        \\{"route_type":"pdf","merge_status":"converged","generation":1}
+    ;
+    try std.testing.expectEqualStrings("pdf", (try retainedOcrRoute(a, state, manifest, "file-and-recipe")).?);
+    try std.testing.expect(try retainedOcrRoute(a, state, manifest, "changed-source") == null);
+    try std.testing.expect(try retainedOcrRoute(a, state, "{}", "file-and-recipe") == null);
+}

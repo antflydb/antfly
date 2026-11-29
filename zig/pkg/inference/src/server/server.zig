@@ -9277,6 +9277,7 @@ pub const Node = struct {
         allocator: std.mem.Allocator,
         results: []const Qwen3VlReadResult,
         images: []const readers_api.EncodedImage,
+        parse_markup: bool,
     ) !readers_api.BatchResult {
         if (results.len != images.len) return error.InvalidReadResultCount;
         const out = try allocator.alloc(readers_api.Result, results.len);
@@ -9291,6 +9292,7 @@ pub const Node = struct {
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
+            if (parse_markup and !result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -11286,6 +11288,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 out[i] = .{ .text = try allocator.dupe(u8, result.text) };
                 initialized += 1;
+                if (admission_manifest.isLightOnOcr3() and !result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
             }
             return out;
         }
@@ -11585,7 +11588,7 @@ pub const Node = struct {
                     allocator.free(results);
                 }
                 try execution_control.check();
-                return qwen3VlEncodedReadBatchResult(allocator, results, request.images);
+                return qwen3VlEncodedReadBatchResult(allocator, results, request.images, manifest.isLightOnOcr3());
             }
         }
 
@@ -24681,6 +24684,7 @@ pub const Node = struct {
                 completion_tokens = std.math.add(i64, completion_tokens, usage.completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
             } else measured = false;
             result.* = .{ .object = "read", .status = "complete", .index = @intCast(index), .text = reply.items[0].text };
+            if (std.ascii.findIgnoreCase(cfg.model orelse "", "lighton") != null or std.ascii.findIgnoreCase(body.model, "lighton") != null) try addTranscriptionStructure(alloc, result);
         }
         const usage = checkedHostedReadUsage(prompt_tokens, completion_tokens) catch return ctx.status(502).json(.{ .@"error" = "INVALID_READER_USAGE" });
         const result: api.ReadResponse = .{
@@ -25088,6 +25092,7 @@ pub const Node = struct {
                     .text = result.text,
                     .completion = if (result.truncated) .length else .complete,
                 }, i);
+                if (admission_manifest.isLightOnOcr3() and !result.truncated) try addTranscriptionStructure(alloc, &results_out[i]);
                 filled = i + 1;
             }
             return ctx.json(api.ReadResponse{
@@ -25216,6 +25221,14 @@ pub const Node = struct {
                 .fallback_reason = if (batch.fallback_reason) |reason| .{ .value = reason } else .{ .value = "reader_fallback" },
             },
         };
+    }
+
+    fn addTranscriptionStructure(a: std.mem.Allocator, result: *api.ReadObject) !void {
+        const json = try @import("antfly_documents").tabular.reportAlloc(a, result.text);
+        const parsed = try std.json.parseFromSliceLeaky(api.ReadResult, a, json, .{});
+        result.tables = parsed.tables;
+        result.blocks = parsed.blocks;
+        result.findings = parsed.findings;
     }
 
     fn toApiReadObject(alloc: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
@@ -38334,7 +38347,7 @@ test "Qwen3-VL encoded read results own page identities and report serial execut
                 .{ .bytes = "image", .mime_type = "image/png", .item_id = &item_id, .source_fingerprint = &fingerprint, .page_number = 2 },
                 .{ .bytes = "image", .mime_type = "image/png", .page_number = 1 },
             };
-            var batch = try Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images);
+            var batch = try Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images, false);
             defer batch.deinit(allocator);
             try std.testing.expectEqual(@as(i64, 21), batch.usage.?.prompt_tokens);
             try std.testing.expectEqual(@as(i64, 4), batch.usage.?.completion_tokens);
@@ -60722,4 +60735,20 @@ test "warm generator admission metadata reuses only exact CUDA compatibility ass
     changed[0] ^= 1;
     const changed_signature = compatibilitySignatureForBackends(changed, &.{.cuda});
     try std.testing.expect(!std.mem.eql(u8, &cuda, &changed_signature));
+}
+
+test "LightOn read response exposes ordered tables from the ingestion fixture" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const text = @import("antfly_documents").fixtures.get("inventory-ocr.md");
+    var item: api.ReadObject = .{ .index = 0, .object = "read", .text = text };
+    try Node.addTranscriptionStructure(arena.allocator(), &item);
+    const tables = item.tables.?;
+    try std.testing.expectEqual(@as(usize, 2), tables.len);
+    try std.testing.expectEqualStrings("0012", tables[0].cells[1].text);
+    try std.testing.expectEqualStrings("", tables[0].cells[2].text);
+    try std.testing.expectEqual(true, tables[0].cells[0].header.?);
+    try std.testing.expectEqualStrings("interpretation", tables[1].origin.?);
+    try std.testing.expectEqualStrings(text, item.text);
+    try std.testing.expectEqual(@as(usize, 0), item.findings.?.len);
 }

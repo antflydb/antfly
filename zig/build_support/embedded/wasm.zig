@@ -324,6 +324,13 @@ pub fn add(b: *std.Build, sentencepiece_proto_source: std.Build.LazyPath) Result
     inference_execution_context_mod.addImport("antfly_cancellation", wasm_cancellation_mod);
     inference_execution_context_mod.addImport("antfly_inference_execution_control", inference_execution_control_mod);
     embedded_support_wasm_mod.addImport("antfly_inference_execution_context", inference_execution_context_mod);
+    const wasm_documents = b.createModule(.{
+        .root_source_file = b.path("lib/documents/src/root.zig"),
+        .target = wasm_target,
+        .optimize = optimize,
+    });
+    wasm_documents.addImport("antfly_hash", wasm_hash_mod);
+    embedded_support_wasm_mod.addImport("antfly_documents", wasm_documents);
     const wasm_reader_config = b.createModule(.{
         .root_source_file = b.path("lib/readers/src/config.zig"),
         .target = wasm_target,

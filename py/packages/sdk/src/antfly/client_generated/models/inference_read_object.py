@@ -14,10 +14,11 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.inference_audio_read_metadata import InferenceAudioReadMetadata
+    from ..models.inference_document_markup_block import InferenceDocumentMarkupBlock
+    from ..models.inference_document_table import InferenceDocumentTable
     from ..models.inference_read_result_fields_type_0 import InferenceReadResultFieldsType0
     from ..models.inference_read_result_inherited_parts_item import InferenceReadResultInheritedPartsItem
     from ..models.inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
-    from ..models.inference_read_result_tables_item import InferenceReadResultTablesItem
     from ..models.inference_read_result_transform import InferenceReadResultTransform
     from ..models.inference_text_region import InferenceTextRegion
 
@@ -46,7 +47,8 @@ class InferenceReadObject:
         transform (InferenceReadResultTransform | Unset): Projective source transform.
         raster_to_source (InferenceReadResultRasterToSourceType0 | None | Unset): Mapping from rendered pixels to
             original source coordinates, including page rotation and actual render DPI.
-        tables (list[InferenceReadResultTablesItem] | Unset): Tables and cells in source coordinates with provenance.
+        tables (list[InferenceDocumentTable] | Unset): Tables and cells in source coordinates with provenance.
+        blocks (list[InferenceDocumentMarkupBlock] | Unset):
         findings (list[str] | Unset):
         fields (InferenceReadResultFieldsType0 | None | Unset): Structured fields extracted by document understanding
             models (Donut, Florence-2).
@@ -72,7 +74,8 @@ class InferenceReadObject:
     coordinate_space: str | Unset = UNSET
     transform: InferenceReadResultTransform | Unset = UNSET
     raster_to_source: InferenceReadResultRasterToSourceType0 | None | Unset = UNSET
-    tables: list[InferenceReadResultTablesItem] | Unset = UNSET
+    tables: list[InferenceDocumentTable] | Unset = UNSET
+    blocks: list[InferenceDocumentMarkupBlock] | Unset = UNSET
     findings: list[str] | Unset = UNSET
     fields: InferenceReadResultFieldsType0 | None | Unset = UNSET
     regions: list[InferenceTextRegion] | Unset = UNSET
@@ -145,6 +148,13 @@ class InferenceReadObject:
                 tables_item = tables_item_data.to_dict()
                 tables.append(tables_item)
 
+        blocks: list[dict[str, Any]] | Unset = UNSET
+        if not isinstance(self.blocks, Unset):
+            blocks = []
+            for blocks_item_data in self.blocks:
+                blocks_item = blocks_item_data.to_dict()
+                blocks.append(blocks_item)
+
         findings: list[str] | Unset = UNSET
         if not isinstance(self.findings, Unset):
             findings = self.findings
@@ -199,6 +209,8 @@ class InferenceReadObject:
             field_dict["raster_to_source"] = raster_to_source
         if tables is not UNSET:
             field_dict["tables"] = tables
+        if blocks is not UNSET:
+            field_dict["blocks"] = blocks
         if findings is not UNSET:
             field_dict["findings"] = findings
         if fields is not UNSET:
@@ -211,10 +223,11 @@ class InferenceReadObject:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.inference_audio_read_metadata import InferenceAudioReadMetadata
+        from ..models.inference_document_markup_block import InferenceDocumentMarkupBlock
+        from ..models.inference_document_table import InferenceDocumentTable
         from ..models.inference_read_result_fields_type_0 import InferenceReadResultFieldsType0
         from ..models.inference_read_result_inherited_parts_item import InferenceReadResultInheritedPartsItem
         from ..models.inference_read_result_raster_to_source_type_0 import InferenceReadResultRasterToSourceType0
-        from ..models.inference_read_result_tables_item import InferenceReadResultTablesItem
         from ..models.inference_read_result_transform import InferenceReadResultTransform
         from ..models.inference_text_region import InferenceTextRegion
 
@@ -307,13 +320,22 @@ class InferenceReadObject:
         raster_to_source = _parse_raster_to_source(d.pop("raster_to_source", UNSET))
 
         _tables = d.pop("tables", UNSET)
-        tables: list[InferenceReadResultTablesItem] | Unset = UNSET
+        tables: list[InferenceDocumentTable] | Unset = UNSET
         if _tables is not UNSET:
             tables = []
             for tables_item_data in _tables:
-                tables_item = InferenceReadResultTablesItem.from_dict(tables_item_data)
+                tables_item = InferenceDocumentTable.from_dict(tables_item_data)
 
                 tables.append(tables_item)
+
+        _blocks = d.pop("blocks", UNSET)
+        blocks: list[InferenceDocumentMarkupBlock] | Unset = UNSET
+        if _blocks is not UNSET:
+            blocks = []
+            for blocks_item_data in _blocks:
+                blocks_item = InferenceDocumentMarkupBlock.from_dict(blocks_item_data)
+
+                blocks.append(blocks_item)
 
         findings = cast(list[str], d.pop("findings", UNSET))
 
@@ -360,6 +382,7 @@ class InferenceReadObject:
             transform=transform,
             raster_to_source=raster_to_source,
             tables=tables,
+            blocks=blocks,
             findings=findings,
             fields=fields,
             regions=regions,

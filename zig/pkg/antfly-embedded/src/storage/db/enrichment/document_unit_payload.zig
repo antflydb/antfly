@@ -19,6 +19,35 @@ const std = @import("std");
 const extraction = @import("document_extraction.zig");
 const fingerprints = @import("document_unit_fingerprint.zig");
 const Allocator = std.mem.Allocator;
+const documents = @import("antfly_documents");
+
+/// Only the new structure omits absent fields. Existing metadata still emits
+/// the explicit nulls that older unit readers authenticate.
+fn Compact(comptime T: type) type {
+    return struct {
+        value: T,
+        pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+            const previous = jw.options.emit_null_optional_fields;
+            jw.options.emit_null_optional_fields = false;
+            defer jw.options.emit_null_optional_fields = previous;
+            try jw.write(self.value);
+        }
+    };
+}
+
+const PublishedTables = union(enum) {
+    native: std.json.Value,
+    transcription: []const documents.types.Table,
+    absent,
+
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        switch (self) {
+            .native => |value| try jw.write(value),
+            .transcription => |value| try jw.write(Compact([]const documents.types.Table){ .value = value }),
+            .absent => try jw.write(null),
+        }
+    }
+};
 
 pub const Route = struct {
     range_id: []const u8,
@@ -109,7 +138,7 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     var arena = std.heap.ArenaAllocator.init(alloc);
     errdefer arena.deinit();
     const owned = arena.allocator();
-    const value = std.json.parseFromSliceLeaky(std.json.Value, owned, raw, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, owned, raw, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidDocumentExtractionManifest,
     };
@@ -128,6 +157,15 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     if (version == .v5 and (object.contains("ocr_render_policy") or provenance.contains("ocr_render_policy"))) return error.InvalidDocumentExtractionManifest;
     var unit: extraction.Unit = .{ .unit_id = undefined, .unit_type = undefined, .text = undefined, .method = undefined };
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
+        if (comptime std.mem.eql(u8, reflected_name, "tables_json")) {
+            if (!unitFromOcr(provenance)) {
+                if (object.get("tables")) |tables| if (tables != .null) {
+                    if (tables != .array) return error.InvalidDocumentExtractionManifest;
+                    unit.tables_json = try std.json.Stringify.valueAlloc(owned, tables, .{});
+                };
+            }
+            continue;
+        }
         const root = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or std.mem.eql(u8, reflected_name, "text");
         if (root and provenance.contains(reflected_name)) return error.InvalidDocumentExtractionManifest;
         const selected = (if (root) object else provenance).get(reflected_name);
@@ -155,6 +193,11 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     return .{ .arena = arena, .unit = unit, .fingerprint = fingerprint, .route = route };
 }
 
+fn unitFromOcr(provenance: std.json.ObjectMap) bool {
+    const used = provenance.get("ocr_used") orelse return false;
+    return used == .bool and used.bool;
+}
+
 fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.ObjectMap, unit: extraction.Unit, version: fingerprints.PersistedVersion) !void {
     const format_value = provenance.get("format_provenance") orelse return error.InvalidDocumentExtractionManifest;
     if (format_value != .object) return error.InvalidDocumentExtractionManifest;
@@ -171,11 +214,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
     }
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types) |reflected_name, field_type| {
         const excluded = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or
-            std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
+            std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
             if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
-                if (version == .v6 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
+                if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
         }
     }
@@ -211,6 +254,16 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
     try route.validate();
     const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
     const confidence = unit.ocr_confidence orelse unit.transcript_confidence;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const structure = if (unit.ocr_used) try documents.tabular.transcription(scratch, unit.text) else documents.tabular.Structure{};
+    const tables: PublishedTables = if (unit.tables_json) |raw|
+        .{ .native = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{ .parse_numbers = false }) }
+    else if (unit.ocr_used)
+        .{ .transcription = structure.tables }
+    else
+        .absent;
     return std.json.Stringify.valueAlloc(alloc, .{
         ._parent_doc_key = doc_key,
         ._artifact_name = artifact_name,
@@ -224,6 +277,9 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .text = unit.text,
         .content_type = "text/plain",
         .language = "",
+        .tables = tables,
+        .blocks = Compact([]const documents.tabular.Block){ .value = structure.blocks },
+        .findings = structure.findings,
         .source_path = unit.source_path,
         .extraction_status = unit.extraction_status,
         .source_sha256 = unit.source_sha256,
