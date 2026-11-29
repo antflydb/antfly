@@ -345,12 +345,15 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 try factory.control.check();
                 const actual = ctx.pageAmounts(factory, page.amounts);
                 var admission_wait = @import("../execution/reader_pool.zig").AdmissionWait{ .last_progress_ns = platform.time.monotonicNs() };
+                const admission_controller = if (factory.model.session.run_admission) |admission| admission.controller else null;
                 ctx.creator_admission = while (true) {
                     try factory.control.check();
+                    const observed_capacity = if (admission_controller) |controller| controller.capacityEpoch() else 0;
                     const admitted = ctx.admitPageInternal(factory, null, page.peak, page.host_peak, actual, true) catch |err| {
                         if (err != error.ResourceTemporarilyUnavailable) return err;
-                        if (admission_wait.expired(platform.time.monotonicNs(), null)) return err;
-                        platform.time.sleepNs(admission_wait.nextRetryDelayNs());
+                        const now = platform.time.monotonicNs();
+                        if (!admission_wait.canRetry(now, null, factory.control.deadline_ns)) return err;
+                        try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now);
                         continue;
                     };
                     break admitted;
@@ -1154,8 +1157,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 const old_workspace = ctx.decoder_workspace;
                 const old_vision = ctx.vision_per_item_peak;
                 const old_host = ctx.vision_host_per_item_peak;
+                var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
                 defer if (!committed) {
+                    if (new_auxiliary) |*lease| lease.release();
                     // No GPU consumer can use these increments before this
                     // gate returns. A denied page must not strand shared leases
                     // that keep all pending pages from ever entering the epoch.
@@ -1169,10 +1174,8 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                     if (decoder_mark != null) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 };
-                if (!ctx.auxiliary_ready.load(.acquire)) {
-                    ctx.auxiliary_lease = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
-                    ctx.auxiliary_acquisitions += 1;
-                    ctx.auxiliary_ready.store(true, .release);
+                if (needs_auxiliary) {
+                    new_auxiliary = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
                 }
                 const ActivePlan = struct { pages: usize, vision: usize, host: usize, decoder: ?@import("reader_workspace.zig").Decoder };
                 const active: ActivePlan = blk: {
@@ -1218,6 +1221,11 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (ctx.phase_wait_ns != 0) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                 }
                 const page_lease = try ctx.acquirePageOutside(factory, amounts, unpublished);
+                if (new_auxiliary) |lease| {
+                    ctx.auxiliary_lease = lease;
+                    ctx.auxiliary_acquisitions += 1;
+                    ctx.auxiliary_ready.store(true, .release);
+                }
                 committed = true;
                 break :admitted page_lease;
             } else try ctx.acquirePageOutside(factory, amounts, unpublished);

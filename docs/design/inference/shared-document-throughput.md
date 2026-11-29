@@ -72,6 +72,34 @@ their owning compiled-unit ABIs, so the data metrics endpoint does not report a
 host-side duplicate of their counters. Snapshot buffers follow existing owner
 buffer destruction contracts.
 
+## Inference memory accounting
+
+The dedicated inference worker exposes these gauges at `/ml/v1/metrics`.
+
+| Gauge | Measurement |
+| --- | --- |
+| `antfly_inference_admission_backend_{weight,kv,scratch}_bytes` | Outstanding inference leases, including estimated capacity for later request phases |
+| `antfly_inference_cuda_managed_live_bytes` | Outstanding process CUDA allocation quota, including in-flight driver allocations |
+| `antfly_inference_cuda_allocation_pending_bytes` | CUDA quota reserved before driver allocation succeeds |
+| `antfly_inference_cuda_allocated_bytes` | Live Antfly-owned CUDA allocation bytes confirmed by the driver |
+| `antfly_inference_cuda_allocated_{kv_state,model_cache,command_workspace,unclassified}_bytes` | Confirmed allocations grouped by the allocation owner's recorded purpose |
+
+Allocation purposes reflect physical buffer ownership. A shared workspace can
+serve several execution phases, and model transformations and base weights can
+appear in the unclassified bucket. The driver, vendor libraries, and other
+processes can also own device memory outside these counters. Use device-level
+telemetry for total usage. The admission and allocation gauges are sampled
+independently and cover different owners, so subtracting them is insufficient
+to estimate free device capacity. A failed allocation refunds pending quota,
+while a failed driver free retains its allocated charge until cleanup is
+confirmed.
+
+For a mixed OCR and transcription qualification, capture quiet, warmed, peak,
+and drained samples, including an interrupted OCR request. Record the model
+revision, page and audio completions, and phase timings from the same worker.
+Compare post-drain samples against the same warmed state and distinguish
+reusable model and workspace residency from memory retained by a request.
+
 ## Reproduction and limits
 
 Run the native PDF orchestration smoke (real PDF parser/rendering, deterministic

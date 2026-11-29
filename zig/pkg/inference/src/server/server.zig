@@ -10346,8 +10346,7 @@ pub const Node = struct {
                 } else null;
                 // A known capacity refusal should reach the caller before
                 // the outer request turns it into an untyped timeout.
-                const time_left_ns = if (control.deadline_ns) |deadline| deadline -| now else std.math.maxInt(u64);
-                if (admission_wait.expired(now, progress) or time_left_ns <= 100 * std.time.ns_per_ms) return err;
+                if (!admission_wait.canRetry(now, progress, control.deadline_ns)) return err;
                 if (!logged_wait and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
                     std.debug.print("LIGHTONOCR3 stream_admission_wait=1 reason={s}\n", .{@errorName(err)});
                     const denial = self.model_manager.memoryAdmissionDiagnostic();
@@ -10362,16 +10361,7 @@ pub const Node = struct {
                     });
                     logged_wait = true;
                 }
-                if (capacity) |controller| {
-                    if (control.io) |io| {
-                        // Also sample cancellation, execution progress, and
-                        // external host pressure that cannot signal this epoch.
-                        const wait_ns = @min(100 * std.time.ns_per_ms, time_left_ns - 100 * std.time.ns_per_ms);
-                        try controller.waitForCapacityChange(io, observed_capacity, wait_ns);
-                        continue;
-                    }
-                }
-                platform.time.sleepNs(admission_wait.nextRetryDelayNs());
+                try admission_wait.waitForRetry(control, capacity, observed_capacity, now);
                 continue;
             };
             break admitted;
@@ -29590,10 +29580,17 @@ pub const Node = struct {
         try appendPromMetric(&writer.writer, "antfly_inference_admission_host_total_bytes", "gauge", "Live host bytes reserved by inference owners", admitted.hostTotalBytes());
         try appendPromMetric(&writer.writer, "antfly_inference_admission_backend_total_bytes", "gauge", "Live backend bytes reserved by inference owners", admitted.backendTotalBytes());
         if (build_options.enable_cuda) {
-            const physical = @import("../ops/cuda/allocation_budget.zig").process_device_allocations.snapshot();
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_live_bytes", "gauge", "Physical DeviceBuffer allocations across model contexts including cached scratch and KV; excludes vendor-private allocations", physical.live);
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_peak_bytes", "gauge", "Worker lifetime peak physical DeviceBuffer allocation bytes", physical.peak);
-            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_limit_bytes", "gauge", "Worker process physical DeviceBuffer allocation ceiling", physical.limit);
+            const cuda_memory = @import("../ops/cuda/allocation_budget.zig");
+            const allocation = cuda_memory.process_device_allocations.snapshot();
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_live_bytes", "gauge", "Outstanding CUDA allocation quota including in-flight reservations", allocation.live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_peak_bytes", "gauge", "Worker lifetime peak outstanding CUDA allocation quota", allocation.peak);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_managed_limit_bytes", "gauge", "Worker CUDA allocation quota ceiling", allocation.limit);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocation_pending_bytes", "gauge", "CUDA allocation quota awaiting successful driver allocation", allocation.live - allocation.physical_live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_bytes", "gauge", "Live owned CUDA buffers after successful driver allocation; excludes vendor-private allocations", allocation.physical_live);
+            try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_peak_bytes", "gauge", "Worker lifetime peak live owned CUDA buffers", allocation.physical_peak);
+            inline for (std.meta.tags(cuda_memory.OwnedPurpose), 0..) |purpose, index| {
+                try appendPromMetric(&writer.writer, "antfly_inference_cuda_allocated_" ++ @tagName(purpose) ++ "_bytes", "gauge", "Live owned CUDA buffers classified by allocation purpose", allocation.purpose_live[index]);
+            }
         }
 
         // Scheduler metrics (computed on-the-fly from loaded models)
@@ -51733,6 +51730,19 @@ test "LightOnOCR3 epoch admission owns shared scratch across page retirement and
     try std.testing.expectEqual(@as(usize, 0), ctx.auxiliary_acquisitions);
     try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
     factory.limits = limits;
+    // Auxiliary scratch fits while a peer occupies the two page slots, but
+    // a denied page must refund it before exposing the epoch to later work.
+    {
+        var occupied = memory.AdmissionAmounts{ .backend_scratch_bytes = 2 * page.backend_scratch_bytes };
+        var peer = try workspace.acquire(&occupied);
+        defer peer.release();
+        const before = controller.snapshot();
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.admitPage(&factory, null, 0, page));
+        try std.testing.expect(ctx.auxiliary_lease == null);
+        try std.testing.expect(!ctx.auxiliary_ready.load(.acquire));
+        try std.testing.expectEqualDeep(before, controller.snapshot());
+        try std.testing.expectEqual(2 * page.backend_scratch_bytes, workspace.borrowed.snapshot().backend_scratch_bytes);
+    }
     var first = try ctx.admitPage(&factory, null, 0, page);
     defer first.release();
     var second = try ctx.admitPage(&factory, null, 0, page);
