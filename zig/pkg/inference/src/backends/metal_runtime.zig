@@ -50311,6 +50311,12 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     const rows: usize = 4;
     const hidden_size: usize = 256;
     const intermediate_size: usize = 1024;
+    {
+        try beginFrame(runtime);
+        defer cancelFrame(runtime) catch unreachable;
+        try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size) != 0);
+        try std.testing.expectEqual(@as(u64, 0), runtimeMemorySnapshot(runtime).graph_plan_allocations);
+    }
     try std.testing.expectEqual(
         @as(c_int, 0),
         termite_metal_decode_runtime_reserve_gated_ffn_scratch(
@@ -50325,6 +50331,12 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     try std.testing.expectEqual(@as(u64, 1), snapshot.graph_plan_count);
     try std.testing.expectEqual(@as(u64, 9), snapshot.graph_plan_slots);
     try std.testing.expectEqual(@as(u64, 9), snapshot.graph_plan_allocations);
+    {
+        try beginFrame(runtime);
+        defer cancelFrame(runtime) catch unreachable;
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows, hidden_size, intermediate_size));
+        try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size) != 0);
+    }
 
     try std.testing.expectEqual(
         @as(c_int, 0),
@@ -50339,6 +50351,10 @@ test "metal native graph planner reserves gated ffn scratch up front" {
     try std.testing.expectEqual(snapshot.graph_plan_count, reused_snapshot.graph_plan_count);
     try std.testing.expectEqual(snapshot.graph_plan_slots, reused_snapshot.graph_plan_slots);
     try std.testing.expectEqual(snapshot.graph_plan_allocations, reused_snapshot.graph_plan_allocations);
+    const oversized_rows = std.math.maxInt(usize) / (intermediate_size * @sizeOf(f32));
+    try std.testing.expect(termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, oversized_rows, hidden_size, intermediate_size) != 0);
+    try std.testing.expectEqual(snapshot.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_gated_ffn_scratch(runtime, rows * 4, hidden_size, intermediate_size));
 }
 
 fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *const [bytes.len * repetitions:0]u8 {

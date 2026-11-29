@@ -2342,8 +2342,6 @@ typedef struct termite_metal_decode_runtime {
     size_t moe_route_slot_capacity;
     size_t moe_route_miss_rows_capacity;
     uint32_t moe_expert_slot_map_counts[TERMITE_METAL_MOE_LAYER_SLOT_CAPACITY];
-    size_t hot_hidden_capacity;
-    size_t hot_intermediate_capacity;
     size_t direct_block_hidden_capacity;
     size_t direct_block_shared_capacities[TERMITE_METAL_DIRECT_BLOCK_SHARED_BUFFER_COUNT];
     size_t direct_block_q_capacity;
@@ -34724,8 +34722,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->whisper_stats_partials_capacity = 0;
     runtime->moe_route_capacity = 0;
     runtime->moe_selected_expert_prefetch_scratch_capacity = 0;
-    runtime->hot_hidden_capacity = 0;
-    runtime->hot_intermediate_capacity = 0;
     runtime->direct_block_hidden_capacity = 0;
     runtime->direct_block_q_capacity = 0;
     for (size_t i = 0; i < 6; ++i) runtime->active_layer_projection_capacities[i] = 0;
@@ -35107,14 +35103,22 @@ static int termite_metal_decode_runtime_reserve_graph_plan_slots(
         }
     }
     if (all_ready) return 0;
+    size_t previous_requests[TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY];
+    memcpy(previous_requests, runtime->graph_plan_requested_bytes, sizeof(previous_requests));
     if (runtime->graph_plan_active == 0) {
         if (termite_metal_decode_runtime_begin_graph_plan(runtime) != 0) return -3;
     }
     for (size_t i = 0; i < count; ++i) {
         if (bytes[i] == 0) continue;
-        if (termite_metal_decode_runtime_reserve_graph_plan_slot(runtime, slots[i], bytes[i]) != 0) return -4;
+        if (termite_metal_decode_runtime_reserve_graph_plan_slot(runtime, slots[i], bytes[i]) != 0) {
+            memcpy(runtime->graph_plan_requested_bytes, previous_requests, sizeof(previous_requests));
+            return -4;
+        }
     }
-    if (termite_metal_decode_runtime_commit_graph_plan(runtime) != 0) return -5;
+    if (termite_metal_decode_runtime_commit_graph_plan(runtime) != 0) {
+        memcpy(runtime->graph_plan_requested_bytes, previous_requests, sizeof(previous_requests));
+        return -5;
+    }
     for (size_t i = 0; i < count; ++i) {
         if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -6;
     }
@@ -35128,13 +35132,11 @@ static void termite_metal_bind_planned_hot_buffers(
         for (size_t i = 0; i < 4; ++i) {
             runtime->hot_hidden_buffers[i] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i];
         }
-        runtime->hot_hidden_capacity = hidden_bytes;
     }
     if (intermediate_bytes > 0) {
         for (size_t i = 0; i < 5; ++i) {
             runtime->hot_intermediate_buffers[i] = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + i];
         }
-        runtime->hot_intermediate_capacity = intermediate_bytes;
     }
 }
 
@@ -35240,31 +35242,7 @@ int termite_metal_decode_runtime_reserve_gated_ffn_scratch(
     size_t hidden_bytes, intermediate_bytes;
     if (!termite_metal_size_mul3(rows, hidden_size, sizeof(float), &hidden_bytes) ||
         !termite_metal_size_mul3(rows, intermediate_size, sizeof(float), &intermediate_bytes)) return -2;
-    size_t slots[9] = {
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2,
-        TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 0,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 1,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 2,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 3,
-        TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + 4,
-    };
-    size_t bytes[9] = {
-        hidden_bytes,
-        hidden_bytes,
-        hidden_bytes,
-        hidden_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-        intermediate_bytes,
-    };
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 9) != 0) return -3;
-    termite_metal_bind_planned_hot_buffers(runtime, hidden_bytes, intermediate_bytes);
-    return 0;
+    return termite_metal_decode_runtime_ensure_hot_buffers(runtime, hidden_bytes, intermediate_bytes) == 0 ? 0 : -3;
 }
 
 int termite_metal_decode_runtime_embed_absolute_position(
@@ -40151,76 +40129,28 @@ static int termite_metal_decode_runtime_ensure_hot_buffers(
     size_t intermediate_bytes
 ) {
     if (runtime == NULL) return -1;
-    bool hidden_planned_ready = true;
-    if (hidden_bytes > 0) {
-        for (size_t i = 0; i < 4; ++i) {
-            const size_t slot = TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + i;
-            const size_t planned_bytes = runtime->graph_plan_requested_bytes[slot] > hidden_bytes
-                ? runtime->graph_plan_requested_bytes[slot]
-                : hidden_bytes;
-            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slot, planned_bytes)) {
-                hidden_planned_ready = false;
-                break;
-            }
+    const size_t bases[2] = { TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE, TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE };
+    const size_t counts[2] = { 4, 5 };
+    const size_t requested[2] = { hidden_bytes, intermediate_bytes };
+    size_t slots[9], bytes[9];
+    size_t count = 0;
+    bool ready = true;
+    for (size_t group = 0; group < 2; ++group) {
+        if (requested[group] == 0) continue;
+        for (size_t i = 0; i < counts[group]; ++i) {
+            const size_t slot = bases[group] + i;
+            slots[count] = slot;
+            bytes[count] = MAX(runtime->graph_plan_requested_bytes[slot], requested[group]);
+            ready = ready && termite_metal_decode_runtime_graph_slot_ready(runtime, slot, bytes[count]);
+            ++count;
         }
     }
-    bool intermediate_planned_ready = true;
-    if (intermediate_bytes > 0) {
-        for (size_t i = 0; i < 5; ++i) {
-            const size_t slot = TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE + i;
-            const size_t planned_bytes = runtime->graph_plan_requested_bytes[slot] > intermediate_bytes
-                ? runtime->graph_plan_requested_bytes[slot]
-                : intermediate_bytes;
-            if (!termite_metal_decode_runtime_graph_slot_ready(runtime, slot, planned_bytes)) {
-                intermediate_planned_ready = false;
-                break;
-            }
-        }
+    if (!ready) {
+        if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) return -6;
+        if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, count) != 0) return -2;
     }
-    if (hidden_planned_ready && intermediate_planned_ready) {
-        termite_metal_bind_planned_hot_buffers(runtime, hidden_bytes, intermediate_bytes);
-        return 0;
-    }
-    if (runtime->active_frame_cb != nil) return -6;
-    @autoreleasepool {
-        if (hidden_bytes > 0) {
-            if (hidden_bytes > runtime->hot_hidden_capacity) {
-                for (size_t i = 0; i < 4; ++i) {
-                    id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, hidden_bytes, MTLResourceStorageModePrivate);
-                    if (buffer == nil) return -2;
-                    runtime->hot_hidden_buffers[i] = buffer;
-                }
-                runtime->hot_hidden_capacity = hidden_bytes;
-            } else {
-                for (size_t i = 0; i < 4; ++i) {
-                    if (runtime->hot_hidden_buffers[i] == nil) {
-                        id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, hidden_bytes, MTLResourceStorageModePrivate);
-                        if (buffer == nil) return -3;
-                        runtime->hot_hidden_buffers[i] = buffer;
-                    }
-                }
-            }
-        }
-        if (intermediate_bytes > 0) {
-            if (intermediate_bytes > runtime->hot_intermediate_capacity) {
-                for (size_t i = 0; i < 5; ++i) {
-                    id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, intermediate_bytes, MTLResourceStorageModePrivate);
-                    if (buffer == nil) return -4;
-                    runtime->hot_intermediate_buffers[i] = buffer;
-                }
-                runtime->hot_intermediate_capacity = intermediate_bytes;
-            } else {
-                for (size_t i = 0; i < 5; ++i) {
-                    if (runtime->hot_intermediate_buffers[i] == nil) {
-                        id<MTLBuffer> buffer = termite_metal_workspace_buffer(runtime, intermediate_bytes, MTLResourceStorageModePrivate);
-                        if (buffer == nil) return -5;
-                        runtime->hot_intermediate_buffers[i] = buffer;
-                    }
-                }
-            }
-        }
-        return 0;
-    }
+    termite_metal_bind_planned_hot_buffers(runtime, hidden_bytes, intermediate_bytes);
+    return 0;
 }
 
 static int termite_metal_decode_runtime_ensure_i2s_quantize_buffers(
@@ -72672,8 +72602,6 @@ int termite_metal_decode_runtime_trim_embedding_workspace(termite_metal_decode_r
     runtime->active_frame_host_staging_offset = 0;
     runtime->token_buffer = nil;
     runtime->token_capacity = 0;
-    runtime->hot_hidden_capacity = 0;
-    runtime->hot_intermediate_capacity = 0;
     runtime->direct_block_hidden_capacity = 0;
     runtime->direct_block_q_capacity = 0;
     runtime->graph_plan_active = 0;
