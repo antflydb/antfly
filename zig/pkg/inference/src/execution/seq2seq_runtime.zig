@@ -219,13 +219,20 @@ pub const State = struct {
         return .{ .data = @constCast(data), .shape = shape, .dtype = info.dtype, .name = info.name, .allocator = self.allocator, .owns_data = false, .owns_shape = false };
     }
 
+    /// One published cache binding per input role. The second half of the
+    /// allocation stages the next step until every replacement is ready.
+    pub fn publishedCacheSlots(self: *const State) ?[]const ?ResidentSlot {
+        const slots = self.resident_slots orelse return null;
+        return slots[0..self.roles.len];
+    }
+
     /// Return permission to retire the caller's original output after prefill.
     /// No retained cache may still depend on the producer or its frame banks.
     pub fn detachEncoderPayload(self: *State) bool {
         if (self.position == 0 or self.retired_encoder_shape != null or
             !@import("../backends/imported_onnx_session.zig").cachedEncoderShapeOnly(self.session)) return false;
-        const slots = self.resident_slots orelse return false;
-        for (self.roles, slots[0..self.roles.len]) |role, slot| {
+        const slots = self.publishedCacheSlots() orelse return false;
+        for (self.roles, slots) |role, slot| {
             if (role == .past and (slot == null or !slot.?.independent)) return false;
         }
         const shape = switch (self.encoder) {

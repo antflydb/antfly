@@ -107,14 +107,6 @@ static inline int antfly_workspace_geometry_dense_f16kv(
     *out = bytes;
     return 0;
 }
-// One transaction replaces BOTH members, even if only one member is absent.
-// An existing other member still owns its old SDK/root; it earns no reuse
-// credit for the replacement. This predicate grants no allocation authority.
-static inline bool antfly_workspace_geometry_dense_f16kv_replace(
-    size_t capacity, size_t required, bool key_present, bool value_present
-) {
-    return required && (capacity < required || !key_present || !value_present);
-}
 
 // SAME fixed scratch roles reserved by the authored dense causal prefill
 // block. Logical sizes only; concrete device bounds and current roots remain

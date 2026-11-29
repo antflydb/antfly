@@ -1917,16 +1917,13 @@ const CudaGraphReplaySlot = struct {
     input_bank: ?*ops.physical_storage.Lease = null,
     aux_input_bank: ?*ops.physical_storage.Lease = null,
     output_bank: ?*ops.physical_storage.Lease = null,
-    input: buffer_mod.DeviceBuffer = .{},
-    aux_input: buffer_mod.DeviceBuffer = .{},
-    output: buffer_mod.DeviceBuffer = .{},
+    output_bytes: usize = 0,
     shape: ?[]i64 = null,
     input_shape: ?[]i64 = null,
     aux_input_shape: ?[]i64 = null,
     elem_count: usize = 0,
     dtype: tensor_mod.DType = .f32,
     input_valid: bool = false,
-    aux_input_valid: bool = false,
     aux_input_required: bool = false,
     aux_input_prepared: bool = false,
     valid: bool = false,
@@ -1953,6 +1950,11 @@ const CudaGraphReplaySlot = struct {
 
     fn outputStorage(self: *const CudaGraphReplaySlot) buffer_mod.DeviceBuffer {
         return bankStorage(self.output_bank);
+    }
+
+    fn ownsInput(bank: ?*ops.physical_storage.Lease, input: *const CudaTensor) bool {
+        const root = tensorFromCt((bank orelse return false).tensor);
+        return input.resident_parent == root and input.buffer.ptr == root.buffer.ptr and input.buffer.len == root.buffer.len;
     }
 
     fn inputAvailable(bank: ?*ops.physical_storage.Lease) bool {
@@ -6683,7 +6685,7 @@ pub const CudaCompute = struct {
     // device-resident encodes make one H2D upload per request rather than one
     // per layer. The retained host copy prevents stale masks across requests.
     attention_mask_scratch: scratch_mod.DeviceScratch = .{},
-    cross_attention_split_scratch: scratch_mod.DeviceScratch = .{},
+    cross_attention_split_scratch: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
     attention_mask_cache_host: std.ArrayListUnmanaged(i64) = .empty,
     bf16_activation_scratch: scratch_mod.DeviceScratch = .{},
     f16_activation_scratch: scratch_mod.DeviceScratch = .{},
@@ -6718,8 +6720,8 @@ pub const CudaCompute = struct {
     bf16_blas: ?@import("libraries.zig").Cublas = null,
     source_reduction_threads_per_sm: u32 = 0,
     // The exclusive decode request may capture this fixed projection span.
-    projection_argmax_replay_scratch: buffer_mod.DeviceBuffer = .{},
-    split_attention_replay_scratch: buffer_mod.DeviceBuffer = .{},
+    projection_argmax_replay_scratch: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
+    split_attention_replay_scratch: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
     source_linear_scratch: struct {
         active: bool = false,
         in_use: bool = false,
@@ -7385,14 +7387,16 @@ pub const CudaCompute = struct {
     }
     fn independentlyOwnedStagePlane(self: *const CudaCompute, plane: buffer_mod.DeviceBuffer, bytes: usize) bool {
         if (bytes == 0) return plane.ptr == 0;
-        if (plane.ptr == 0 or plane.borrowed or plane.len < bytes or plane.allocation_bytes < plane.len) return false;
+        if (plane.ptr == 0 or plane.borrowed or plane.len < bytes or plane.allocation_bytes < plane.len or
+            plane.allocation_bytes > std.math.maxInt(u64) - plane.ptr) return false;
         for (self.temp_buffers.buffers.items) |cached| if (stageBufferOverlap(plane, cached)) return false;
         for (self.deferred_device_frees.items) |pending| if (stageBufferOverlap(plane, pending)) return false;
         for (self.temp_pinned_slots.items) |slot| if (stageBufferOverlap(plane, slot.buffer)) return false;
         for (self.embedding_gemma2_execution.arenas) |arena| for (arena.buffers) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
         for (self.embedding_gemma2_resize.plans) |entry| if (entry) |plan| for (plan.device) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
+        if (stageBufferOverlap(plane, self.split_attention_replay_scratch.buffer) or stageBufferOverlap(plane, self.projection_argmax_replay_scratch.buffer)) return false;
         for (self.debug_cuda_graph_slots) |slot| {
-            const spans = [_]buffer_mod.DeviceBuffer{ slot.inputStorage(), slot.auxInputStorage(), slot.outputStorage(), slot.input, slot.aux_input, slot.output };
+            const spans = [_]buffer_mod.DeviceBuffer{ slot.inputStorage(), slot.auxInputStorage(), slot.outputStorage() };
             for (spans) |span| if (stageBufferOverlap(plane, span)) return false;
         }
         return true;
@@ -9293,7 +9297,7 @@ pub const CudaCompute = struct {
             self.capturing_physical_storage.deinitWithCleanup(self.allocator, current);
         }
         for (&self.debug_cuda_graph_slots) |*slot| deinitCudaGraphReplaySlot(self, slot, current);
-        if (self.projection_argmax_replay_scratch.ptr != 0 or self.split_attention_replay_scratch.ptr != 0)
+        if (self.projection_argmax_replay_scratch.buffer.ptr != 0 or self.split_attention_replay_scratch.buffer.ptr != 0)
             self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         retireDecoderReplayScratch(self) catch platform.inference_process_supervisor.restartWorker();
         self.audio_plans.clearWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -17413,7 +17417,7 @@ fn cudaTempArenaAdmissionBudgetBytes(self: *const CudaCompute) usize {
     return periodic_workspace.admissionBudget(
         cudaConfiguredTempArenaAdmissionBudgetBytes(),
         self.run_budget,
-    ) -| pinnedWorkspaceBytes(self.projection_argmax_replay_scratch) -| pinnedWorkspaceBytes(self.split_attention_replay_scratch);
+    ) -| pinnedWorkspaceBytes(self.projection_argmax_replay_scratch.buffer) -| pinnedWorkspaceBytes(self.split_attention_replay_scratch.buffer);
 }
 
 fn cudaDeferredFreeEnabled() bool {
@@ -19712,7 +19716,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     self.debug_cuda_graph_active_slot = active_slot_idx;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance = false;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance_delta = auto_decode_scalars_delta;
-    self.debug_cuda_graph_slots[active_slot_idx].aux_input_valid = false;
+    self.debug_cuda_graph_slots[active_slot_idx].input_valid = false;
     self.debug_cuda_graph_slots[active_slot_idx].aux_input_required = false;
     if (cudaDebugGraphPersistentReplayEnabled(self)) {
         const slot = &self.debug_cuda_graph_slots[self.debug_cuda_graph_active_slot.?];
@@ -19918,13 +19922,10 @@ fn resetCudaGraphReplaySlotMetadataKeepExec(self: *CudaCompute, slot: *CudaGraph
     if (slot.aux_input_shape) |shape| self.allocator.free(shape);
     slot.input_shape = null;
     slot.aux_input_shape = null;
-    slot.input = .{};
-    slot.aux_input = .{};
-    slot.output = .{};
+    slot.output_bytes = 0;
     slot.elem_count = 0;
     slot.dtype = .f32;
     slot.input_valid = false;
-    slot.aux_input_valid = false;
     slot.aux_input_required = false;
     slot.aux_input_prepared = false;
     slot.valid = false;
@@ -20132,9 +20133,10 @@ test "CUDA graph request reset clears stale capture and scalar state" {
 }
 
 test "CUDA decoder workspace recycling does not grow a full cache" {
-    const a = std.testing.allocator;
-    var arena_limit = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB");
-    defer arena_limit.restore(a);
+    var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const a = failing.allocator();
+    var arena_limit = try TestEnvGuard.captureAndClear(std.testing.allocator, "ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB");
+    defer arena_limit.restore(std.testing.allocator);
     var compute = metadataOnlyTestCompute();
     compute.runtime_policy = .{ .max_temp_buffers = 1, .temp_cache_mb = 1 };
     defer compute.temp_buffers.deinit(a);
@@ -20145,7 +20147,9 @@ test "CUDA decoder workspace recycling does not grow a full cache" {
     try compute.temp_pinned_slots.ensureTotalCapacityPrecise(a, 1);
     try compute.temp_pinned_slots.append(a, .{ .buffer = .{ .ptr = 0x2000, .len = 128 }, .requested_len = 128 });
     try compute.temp_arena_planner.candidate_lengths.appendSlice(a, &.{ 128, 256 });
-    compute.allocator = std.testing.failing_allocator;
+    compute.allocator = a;
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
 
     try recycleTempPinnedSlotsUnlocked(&compute, .idle);
 
@@ -20746,49 +20750,35 @@ fn debugCudaGraphPrepareFinalHiddenReplayAuxInput(ctx: *anyopaque, input: CT) !?
     return tensor;
 }
 
-fn debugCudaGraphRegisterFinalHiddenReplayInput(ctx: *anyopaque, input: CT) !void {
+fn registerDecodeReplayInput(ctx: *anyopaque, input: CT, comptime auxiliary: bool) !void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!cudaDebugGraphPersistentReplayEnabled(self)) return;
-    if (!self.debug_cuda_graph_capture_active) return;
+    if (!cudaDebugGraphPersistentReplayEnabled(self) or !self.debug_cuda_graph_capture_active) return;
     const slot_idx = self.debug_cuda_graph_active_slot orelse return;
     const slot = &self.debug_cuda_graph_slots[slot_idx];
-
-    const input_tensor = tensorFromCt(input);
-    const shape = try dupeShape(self.allocator, input_tensor.shape);
-    if (slot.input_shape) |old| self.allocator.free(old);
-    slot.input_shape = shape;
-    slot.input = input_tensor.buffer;
-    slot.input_valid = true;
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: persistent_input slot={d} input=0x{x} len={d}", .{
-            slot_idx,
-            input_tensor.buffer.ptr,
-            input_tensor.buffer.len,
-        });
+    const tensor = tensorFromCt(input);
+    if (!CudaGraphReplaySlot.ownsInput(if (auxiliary) slot.aux_input_bank else slot.input_bank, tensor)) {
+        // Execute the recording once. An address outside the prepared input
+        // lease has no lifetime guarantee for the next request.
+        self.debug_cuda_graph_capture_disabled = true;
+        return;
     }
+    const shape = try dupeShape(self.allocator, tensor.shape);
+    const saved = if (auxiliary) &slot.aux_input_shape else &slot.input_shape;
+    if (saved.*) |old| self.allocator.free(old);
+    saved.* = shape;
+    if (auxiliary) slot.aux_input_required = true else slot.input_valid = true;
+    if (cudaDebugGraphCaptureProbeTraceEnabled())
+        std.log.info("cuda_graph_capture_probe: persistent_{s}input slot={d} input=0x{x} len={d}", .{
+            if (auxiliary) "aux_" else "", slot_idx, tensor.buffer.ptr, tensor.buffer.len,
+        });
+}
+
+fn debugCudaGraphRegisterFinalHiddenReplayInput(ctx: *anyopaque, input: CT) !void {
+    return registerDecodeReplayInput(ctx, input, false);
 }
 
 fn debugCudaGraphRegisterFinalHiddenReplayAuxInput(ctx: *anyopaque, input: CT) !void {
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (!cudaDebugGraphPersistentReplayEnabled(self)) return;
-    if (!self.debug_cuda_graph_capture_active) return;
-    const slot_idx = self.debug_cuda_graph_active_slot orelse return;
-    const slot = &self.debug_cuda_graph_slots[slot_idx];
-
-    const input_tensor = tensorFromCt(input);
-    const shape = try dupeShape(self.allocator, input_tensor.shape);
-    if (slot.aux_input_shape) |old| self.allocator.free(old);
-    slot.aux_input_shape = shape;
-    slot.aux_input = input_tensor.buffer;
-    slot.aux_input_valid = true;
-    slot.aux_input_required = true;
-    if (cudaDebugGraphCaptureProbeTraceEnabled()) {
-        std.log.info("cuda_graph_capture_probe: persistent_aux_input slot={d} input=0x{x} len={d}", .{
-            slot_idx,
-            input_tensor.buffer.ptr,
-            input_tensor.buffer.len,
-        });
-    }
+    return registerDecodeReplayInput(ctx, input, true);
 }
 
 fn debugCudaGraphRegisterFinalHiddenReplayBoundary(ctx: *anyopaque, input: CT, output: CT) !void {
@@ -20817,7 +20807,7 @@ fn debugCudaGraphRegisterFinalHiddenReplayBoundary(ctx: *anyopaque, input: CT, o
         self.allocator.free(old_shape);
     }
     slot.shape = shape;
-    slot.output = .{ .ptr = storage.ptr, .len = byte_len, .borrowed = true };
+    slot.output_bytes = byte_len;
     slot.elem_count = output_tensor.elem_count;
     slot.dtype = output_tensor.dtype;
     slot.valid = true;
@@ -20825,8 +20815,8 @@ fn debugCudaGraphRegisterFinalHiddenReplayBoundary(ctx: *anyopaque, input: CT, o
     if (cudaDebugGraphCaptureProbeTraceEnabled()) {
         std.log.info("cuda_graph_capture_probe: persistent_boundary slot={d} input=0x{x} output=0x{x} temp_output=0x{x} elem_count={d} dtype={s} kv_capacity={d} shape={any}", .{
             slot_idx,
-            slot.input.ptr,
-            slot.output.ptr,
+            slot.inputStorage().ptr,
+            slot.outputStorage().ptr,
             output_tensor.buffer.ptr,
             output_tensor.elem_count,
             @tagName(output_tensor.dtype),
@@ -21033,8 +21023,10 @@ test "CUDA replay retains input storage while retiring an exec at its addressabl
     slot.temp_arena_generation = compute.temp_arena_generation;
     slot.shape = try a.dupe(i64, &changed_shape);
     slot.input_shape = try a.dupe(i64, &changed_shape);
-    slot.input = tensorFromCt(prepared).buffer;
-    slot.output = slot.outputStorage();
+    const prepared_tensor = tensorFromCt(prepared);
+    try std.testing.expect(CudaGraphReplaySlot.ownsInput(slot.input_bank, prepared_tensor));
+    try std.testing.expect(!CudaGraphReplaySlot.ownsInput(slot.output_bank, prepared_tensor));
+    slot.output_bytes = slot.outputStorage().len;
     try std.testing.expectEqual(@as(?usize, 0), try qualifiedPersistentDecodeGraph(&compute, prepared));
     // A configured period can have indistinguishable sizes in adjacent
     // slots. Replay must still start at the captured physical ordinal.
@@ -21142,37 +21134,20 @@ fn findCompatibleDecodeReplaySlot(self: *CudaCompute, input: CT) !?usize {
     if (!cudaGraphReplayCapacityReady(self, slot_idx)) return null;
 
     const input_tensor = tensorFromCt(input);
-    const input_bank = slot.input_bank orelse return null;
-    if (input_tensor.resident_parent != tensorFromCt(input_bank.tensor) or
-        input_tensor.buffer.ptr != slot.input.ptr or input_tensor.buffer.len != slot.input.len or
+    if (!CudaGraphReplaySlot.ownsInput(slot.input_bank, input_tensor) or
         !std.mem.eql(i64, slot.input_shape orelse &.{}, input_tensor.shape))
     {
         std.log.warn("cuda_graph_capture_probe: persistent_replay_input_mismatch slot={d} expected=0x{x}/{d} actual=0x{x}/{d}", .{
             slot_idx,
-            slot.input.ptr,
-            slot.input.len,
+            slot.inputStorage().ptr,
+            slot.inputStorage().len,
             input_tensor.buffer.ptr,
             input_tensor.buffer.len,
         });
         return null;
     }
     if (slot.aux_input_required != slot.aux_input_prepared) return null;
-    if (slot.aux_input_required) {
-        if (!slot.aux_input_valid or slot.aux_input_shape == null) return null;
-        if (slot.auxInputStorage().ptr != slot.aux_input.ptr or slot.auxInputStorage().len != slot.aux_input.len) {
-            std.log.warn("cuda_graph_capture_probe: persistent_replay_aux_input_mismatch slot={d} expected=0x{x}/{d} actual=0x{x}/{d}", .{
-                slot_idx,
-                slot.aux_input.ptr,
-                slot.aux_input.len,
-                slot.auxInputStorage().ptr,
-                slot.auxInputStorage().len,
-            });
-            return null;
-        }
-    }
-
-    if (slot.output.ptr == 0) return null;
-
+    if (slot.output_bytes == 0 or slot.output_bytes > slot.outputStorage().len) return null;
     return slot_idx;
 }
 
@@ -21180,7 +21155,7 @@ fn debugCudaGraphReplayFinalHidden(ctx: *anyopaque, input: CT) !?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const slot_idx = (try qualifiedPersistentDecodeGraph(self, input)) orelse return null;
     const slot = &self.debug_cuda_graph_slots[slot_idx];
-    const output = slot.output;
+    const output = try slot.outputStorage().borrowRange(0, slot.output_bytes);
     const shape_src = slot.shape.?;
     const shape = try dupeShape(self.allocator, shape_src);
     errdefer self.allocator.free(shape);
@@ -21194,7 +21169,7 @@ fn debugCudaGraphReplayFinalHidden(ctx: *anyopaque, input: CT) !?CT {
     if (cudaDebugGraphCaptureProbeTraceEnabled()) {
         std.log.info("cuda_graph_capture_probe: persistent_replayed slot={d} input=0x{x} output=0x{x} kv_seq_len={d} kv_capacity={d}", .{
             slot_idx,
-            slot.input.ptr,
+            slot.inputStorage().ptr,
             output.ptr,
             self.debug_cuda_graph_decode_kv_seq_len,
             if (slot.kv_replay_capacity_valid) slot.kv_replay_capacity_tokens else 0,
@@ -21224,8 +21199,8 @@ fn debugCudaGraphReplayFinalHiddenDiscard(ctx: *anyopaque, input: CT) !bool {
     if (cudaDebugGraphCaptureProbeTraceEnabled()) {
         std.log.info("cuda_graph_capture_probe: persistent_replayed_discard slot={d} input=0x{x} output=0x{x} kv_seq_len={d} kv_capacity={d}", .{
             slot_idx,
-            slot.input.ptr,
-            slot.output.ptr,
+            slot.inputStorage().ptr,
+            slot.outputStorage().ptr,
             self.debug_cuda_graph_decode_kv_seq_len,
             if (slot.kv_replay_capacity_valid) slot.kv_replay_capacity_tokens else 0,
         });
@@ -21383,6 +21358,36 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
         if (cudaDebugGraphCaptureProbeTraceEnabled()) {
             std.log.info("cuda_graph_capture_probe: discarded", .{});
         }
+    }
+}
+
+test "CUDA decoder capture rejects a foreign input lease and executes it once" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = try CudaCompute.testing.init(std.testing.allocator);
+    defer compute.deinit();
+    compute.capture_gates.persistent_replay = true;
+    compute.capture_gates.update_exec = true;
+    const slot = &compute.debug_cuda_graph_slots[0];
+    try ensureCudaGraphReplaySlotStorage(&compute, slot, 16);
+    try ensureCudaGraphReplayAuxInputStorage(&compute, slot, 16);
+    const source = tensorFromCt(slot.input_bank.?.tensor);
+    // The address matches the primary bank but this tensor is not the
+    // prepared child. The auxiliary bank also has the same byte count.
+    for ([_]bool{ false, true }) |auxiliary| {
+        try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
+        compute.debug_cuda_graph_capture_active = true;
+        compute.debug_cuda_graph_active_slot = 0;
+        compute.debug_cuda_graph_capture_workspace = CaptureWorkspace.snapshot(&compute);
+        errdefer debugCudaGraphCaptureEnd(&compute, false) catch {};
+        if (auxiliary) try debugCudaGraphRegisterFinalHiddenReplayAuxInput(&compute, source) else try debugCudaGraphRegisterFinalHiddenReplayInput(&compute, source);
+        try std.testing.expect(compute.debug_cuda_graph_capture_disabled);
+        const value: f32 = if (auxiliary) 17 else 13;
+        try compute.kernels.launchFillF32(&compute.ctx, source.buffer, 4, value);
+        try debugCudaGraphCaptureEnd(&compute, true);
+        try std.testing.expect(slot.exec == null);
+        var values: [4]f32 = undefined;
+        try copyToHostTrackedAndSync(&compute, source.buffer, std.mem.sliceAsBytes(&values));
+        try std.testing.expectEqualSlices(f32, &@as([4]f32, @splat(value)), &values);
     }
 }
 
@@ -27855,11 +27860,13 @@ fn linearNoBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_t
                     // decoding, which needs the whole distribution.
                     if (cudaQuantizedDecodeRowsEligible(rows, self.cooperative_decode_rows) and in_dim == 2560 and out_dim >= 32768 and out_dim % 8 == 0 and cudaQ6KLmHeadQ8_1Enabled(self)) q6_q8_blk: {
                         const row_bytes = (in_dim / 32) * 36;
-                        var q8_input = allocDeviceBuffer(self, try checkedMul(rows, row_bytes)) catch |err| switch (err) {
+                        const packing = try ProjectionArgmaxScratch.Layout.init(0, try checkedMul(rows, row_bytes), 0);
+                        var scratch = ProjectionArgmaxScratch.acquireForDecoderReplay(self, packing, &.{}) catch |err| switch (err) {
                             error.CudaGraphCaptureUnsafeTempAlloc => break :q6_q8_blk,
                             else => return err,
                         };
-                        defer releaseDeviceBuffer(self, &q8_input);
+                        defer scratch.deinit(self);
+                        const q8_input = scratch.quantized_input;
                         self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, q8_input, input_tensor.buffer, rows, in_dim) catch |err| switch (err) {
                             error.CudaKernelUnavailable, error.InvalidCudaState => break :q6_q8_blk,
                             else => return err,
@@ -28194,9 +28201,9 @@ fn tryLinearQ4_0Q8_1ArgmaxE2BDevice(
     return token_device;
 }
 
-fn decoderReplayScratchBudgetAvailable(self: *CudaCompute, required: usize) bool {
-    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-    defer self.temp_buffer_mutex.unlock();
+// Pinned ordinals and replay-private banks share a single cold admission budget.
+// The caller holds temp_buffer_mutex through the first bank publication.
+fn decoderReplayScratchBudgetAvailable(self: *const CudaCompute, required: usize) bool {
     var room = cudaTempArenaAdmissionBudgetBytes(self);
     for (self.temp_pinned_slots.items) |slot| {
         room -|= pinnedWorkspaceBytes(slot.buffer);
@@ -28207,30 +28214,34 @@ fn decoderReplayScratchBudgetAvailable(self: *CudaCompute, required: usize) bool
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    for ([_]*buffer_mod.DeviceBuffer{ &self.projection_argmax_replay_scratch, &self.split_attention_replay_scratch }) |bank| {
+    for ([_]*buffer_mod.DeviceBuffer{ &self.projection_argmax_replay_scratch.buffer, &self.split_attention_replay_scratch.buffer }) |bank| {
         if (try bank.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
 }
 
 // Request-private scratch stays at a fixed address until graph retirement.
-fn borrowDecoderReplayScratch(self: *CudaCompute, owner: *buffer_mod.DeviceBuffer, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
+fn borrowDecoderReplayScratch(self: *CudaCompute, owner: *scratch_mod.DeviceScratch, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
     if (self.gemma4_request_replay_capacity == null or self.gemma4_request_replay_disabled or
         self.execution_scope != null or self.temp_slot_config.configured_period != 0) return null;
-    if (owner.ptr == 0 and !self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active and
-        !self.temp_arena_planner.active and decoderReplayScratchBudgetAvailable(self, reserve_bytes))
-    {
-        const backing = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, reserve_bytes, .command_workspace) catch |err| switch (err) {
-            error.CudaMemoryLimitExceeded => return null,
-            else => return err,
-        };
+    if (owner.buffer.ptr == 0) {
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            self.temp_arena_planner.active or reserve_bytes < bytes) return null;
         while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-        owner.* = backing;
-        self.temp_buffer_mutex.unlock();
-        self.stats.device_alloc_calls += 1;
-        self.noteDeviceBytes(reserve_bytes);
+        defer self.temp_buffer_mutex.unlock();
+        if (owner.buffer.ptr == 0) {
+            if (!decoderReplayScratchBudgetAvailable(self, reserve_bytes)) return null;
+            _ = owner.acquire(&self.ctx, reserve_bytes) catch |err| switch (err) {
+                error.CudaMemoryLimitExceeded => return null,
+                else => return err,
+            };
+            self.stats.device_alloc_calls += 1;
+            self.noteDeviceBytes(reserve_bytes);
+        }
     }
-    if (owner.ptr == 0 or bytes > owner.len) return null;
-    return try owner.borrowRange(0, bytes);
+    // A published bank can already be captured. Only request retirement may
+    // replace it; a larger operation must select its ordinary workspace.
+    if (bytes > owner.buffer.len) return null;
+    return try owner.buffer.borrowRange(0, bytes);
 }
 
 // Projection reductions and any input packing share one scratch lifetime.
@@ -29013,23 +29024,26 @@ fn gemma4MtpMaskedSelectFromHidden(ctx: *anyopaque, request: *const ops.Gemma4Mt
         return null;
     }
 
-    var token_device = try allocDeviceBuffer(self, @sizeOf(u32));
-    defer releaseDeviceBuffer(self, &token_device);
-    var centroid_scores = try allocDeviceBuffer(self, try checkedMul(request.num_centroids, @sizeOf(f32)));
-    defer releaseDeviceBuffer(self, &centroid_scores);
-    var top_centroids = try allocDeviceBuffer(self, try checkedMul(request.top_k, @sizeOf(u32)));
-    defer releaseDeviceBuffer(self, &top_centroids);
-    var partial_values = try allocDeviceBuffer(self, try checkedMul(candidate_count, @sizeOf(f32)));
-    defer releaseDeviceBuffer(self, &partial_values);
-    var partial_tokens = try allocDeviceBuffer(self, try checkedMul(candidate_count, @sizeOf(u32)));
-    defer releaseDeviceBuffer(self, &partial_tokens);
+    // This API publishes a host token. A bound device-only operation cannot
+    // perform that readback. Reject it before spending a scratch event.
+    if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
+    // All five word arrays live until the selected token is read. The bounds
+    // above cap centroids at 4096, top_k at 128 and candidates at 65536.
+    const top = request.num_centroids;
+    const values = top + request.top_k;
+    const tokens = values + candidate_count;
+    const result = tokens + candidate_count;
+    const word = @sizeOf(u32);
+    var bank = try allocOperationScratch(self, (result + 1) * word);
+    defer releaseDeviceBuffer(self, &bank);
+    const token_device = try bank.borrowRange(result * word, word);
     const launched = try self.kernels.launchGemma4MtpMaskedSelectHiddenMultiF32(
         &self.ctx,
         token_device,
-        centroid_scores,
-        top_centroids,
-        partial_values,
-        partial_tokens,
+        try bank.borrowRange(0, top * word),
+        try bank.borrowRange(top * word, request.top_k * word),
+        try bank.borrowRange(values * word, candidate_count * word),
+        try bank.borrowRange(tokens * word, candidate_count * word),
         hidden_tensor.buffer,
         lm_head_tensor.buffer,
         centroid_weight_tensor.buffer,
@@ -29053,6 +29067,57 @@ fn gemma4MtpMaskedSelectFromHidden(ctx: *anyopaque, request: *const ops.Gemma4Mt
     var token: u32 = 0;
     try copyToHostTrackedAndSync(self, token_device, std.mem.asBytes(&token));
     return token;
+}
+
+test "CUDA restricted projection selects independent tokens from one scratch bank" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const key = "ANTFLY_GEMMA4_MTP_MASKED_SELECT_HIDDEN_FUSION";
+    var setting = try TestEnvGuard.captureAndClear(a, key);
+    defer setting.restore(a);
+    if (setenv(key, "1", 1) != 0) return error.TestEnvironmentUnavailable;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const centroids = try cb.fromFloat32Shape(&.{ 4, 0, 1, 1, 0, 4 }, &.{ 3, 2 });
+    defer cb.free(centroids);
+    const weights = try cb.fromFloat32Shape(&.{ 0, 1, 1, 0, 3, 3, 3, 3, 0, 4, 5, 0 }, &.{ 6, 2 });
+    defer cb.free(weights);
+    const order = try cb.fromFloat32Shape(&.{ 1, 5, 2, 3, 4, 0 }, &.{6});
+    defer cb.free(order);
+    const workspace = @import("../../execution/stream_workspace.zig");
+    for ([_][2]f32{ .{ 1, 0 }, .{ 0, 1 } }, [_]u32{ 5, 4 }) |row, expected| {
+        const hidden = try cb.fromFloat32Shape(&row, &.{ 1, 2 });
+        defer cb.free(hidden);
+        const request = ops.Gemma4MtpMaskedSelectFromHiddenRequest{
+            .assistant_hidden = hidden,
+            .lm_head_weight = weights,
+            .centroid_weight = centroids,
+            .token_ordering = order,
+            .hidden_size = 2,
+            .vocab_size = 6,
+            .num_centroids = 3,
+            .top_k = 1,
+        };
+        var plan: workspace.Plan = .{};
+        var scope = workspace.Scope.observe(&plan);
+        compute.execution_scope = &scope;
+        defer compute.execution_scope = null;
+        const actual = try cb.gemma4MtpMaskedSelectFromHidden(&request);
+        try std.testing.expectEqual(expected, actual orelse return error.ExpectedRestrictedProjection);
+        try std.testing.expect(plan.finishNoOutput());
+        try std.testing.expectEqual(@as(usize, 1), plan.count);
+        try std.testing.expect(plan.events[0].operation_scratch);
+        try std.testing.expectEqual(@as(u32, 9 * @sizeOf(u32)), plan.allocations[0].bytes);
+        const layout = try plan.layout(0);
+        var arena = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, layout.bytes);
+        defer arena.free(&compute.ctx);
+        var bound = try workspace.Scope.bind(&plan, layout, arena.ptr, arena.len);
+        compute.execution_scope = &bound;
+        const hits = compute.stats.mtp_masked_select_hidden_fused_hits;
+        try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, cb.gemma4MtpMaskedSelectFromHidden(&request));
+        try std.testing.expectEqual(hits, compute.stats.mtp_masked_select_hidden_fused_hits);
+    }
 }
 
 fn gemma4MtpMaskedArgmax(ctx: *anyopaque, request: *const ops.Gemma4MtpMaskedArgmaxRequest) anyerror!?u32 {
@@ -34051,11 +34116,11 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             // physical extent even when ordinary compressed attention splits
             // only its current logical prefix.
             const owner = &self.split_attention_replay_scratch;
-            const reserve_bytes = if (owner.ptr == 0) bytes: {
+            const reserve_bytes = if (owner.buffer.ptr == 0) bytes: {
                 const capacity = @max(full_capacity, layer.capacity_tokens, request_capacity);
                 const reserve = try SplitDecodeScratch.replayReservation(capacity, configured_chunk_size, warp_f16, num_heads, head_dim);
                 break :bytes reserve.bytes;
-            } else owner.len;
+            } else owner.buffer.len;
             break :span try borrowDecoderReplayScratch(self, owner, scratch_layout.bytes, reserve_bytes);
         } else null;
         var scratch = replay_scratch orelse allocOperationScratch(self, scratch_layout.bytes) catch |err| switch (err) {
@@ -35001,17 +35066,14 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
 }
 
 fn cachedDenseCrossWorkspace(self: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
-    const owner = &self.cross_attention_split_scratch.buffer;
-    if (owner.len < bytes) {
+    const scratch = &self.cross_attention_split_scratch;
+    if (bytes > scratch.buffer.len) {
         if (self.run_budget) |budget| {
             const limit = budget.limits.scratch_limit_bytes;
-            if (limit != 0 and bytes - owner.len > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
+            if (limit != 0 and bytes - scratch.buffer.len > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
         }
-        try self.ctx.synchronize();
-        _ = try owner.freeChecked(&self.ctx);
-        owner.* = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace);
     }
-    return owner.borrowRange(0, bytes);
+    return scratch.acquire(&self.ctx, bytes);
 }
 
 fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]const i64, batch: usize, dec_seq: usize, enc_seq: usize, num_heads: usize, head_dim: usize) anyerror!CT {
@@ -39332,8 +39394,8 @@ fn observeDecoderReplayScratch(self: *CudaCompute) ?@import("../../execution/run
     if (!self.temp_buffer_mutex.tryLock()) return null;
     defer self.temp_buffer_mutex.unlock();
     return .{
-        .projection_argmax_bytes = pinnedWorkspaceBytes(self.projection_argmax_replay_scratch),
-        .split_attention_bytes = pinnedWorkspaceBytes(self.split_attention_replay_scratch),
+        .projection_argmax_bytes = pinnedWorkspaceBytes(self.projection_argmax_replay_scratch.buffer),
+        .split_attention_bytes = pinnedWorkspaceBytes(self.split_attention_replay_scratch.buffer),
     };
 }
 
@@ -45320,8 +45382,8 @@ test "CUDA projection argmax shares the temporary arena admission ceiling" {
     defer limit.restore(a);
     _ = setenv("ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB", "1", 1);
     const capacity = 1024 * 1024;
-    compute.projection_argmax_replay_scratch = .{ .ptr = 0x1000, .len = 64, .allocation_bytes = 256 };
-    compute.split_attention_replay_scratch = .{ .ptr = 0x3000, .len = 64, .allocation_bytes = 128 };
+    compute.projection_argmax_replay_scratch.buffer = .{ .ptr = 0x1000, .len = 64, .allocation_bytes = 256 };
+    compute.split_attention_replay_scratch.buffer = .{ .ptr = 0x3000, .len = 64, .allocation_bytes = 128 };
     try std.testing.expectEqual(@as(usize, capacity - 256 - 128), cudaTempArenaAdmissionBudgetBytes(&compute));
     defer compute.temp_pinned_slots.deinit(a);
     try compute.temp_pinned_slots.append(a, .{ .buffer = .{ .ptr = 0x2000, .len = 64, .allocation_bytes = 512 } });
@@ -45369,7 +45431,7 @@ test "CUDA decoder split replay scratch has a fixed address and retires after ca
     try std.testing.expectEqual(allocs, compute.stats.device_alloc_calls);
     try std.testing.expectEqual(trace, compute.temp_trace_seq);
     try beginRequest(&compute);
-    try std.testing.expectEqual(@as(usize, 0), owner.len);
+    try std.testing.expectEqual(@as(usize, 0), owner.buffer.len);
     try std.testing.expectEqual(@as(usize, 0), observeDecoderReplayScratch(&compute).?.split_attention_bytes);
     try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
 }
@@ -45415,6 +45477,56 @@ test "CUDA projection argmax binds declared scratch without advancing rejected e
     try std.testing.expectEqual(@as(u64, 0), compute.stats.device_alloc_calls);
 }
 
+test "CUDA sampled Q6_K full logits pack fresh input into declared workspace" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.tuned_route_gates.q6_k_lm_head_q8_1 = true;
+    const width = 2560;
+    const columns = 32768;
+    const blocks = width / 256;
+    const data = try a.alloc(u8, columns * blocks * 210);
+    defer a.free(data);
+    @memset(data, 0);
+    // Zero Q6 codes decode to -32. Give two vocabulary rows opposite
+    // subblock scales and leave every remaining row's superblock scale zero.
+    for (0..2 * blocks) |i| {
+        const block = data[i * 210 ..][0..210];
+        @memset(block[192..208], if (i < blocks) 1 else 255);
+        std.mem.writeInt(u16, block[208..210], 0x3c00, .little);
+    }
+    var weights = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, data.len);
+    defer weights.free(&compute.ctx);
+    try weights.copyFromHost(&compute.ctx, data);
+    var weight_shape = [_]i64{ columns, width };
+    const weight = CudaTensor{ .dtype = .u8, .shape = &weight_shape, .elem_count = columns * width, .buffer = weights, .quant_type = .{ .known = .Q6_K } };
+    var output = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, columns * @sizeOf(f32));
+    defer output.free(&compute.ctx);
+    const workspace = @import("../../execution/stream_workspace.zig");
+    var plan: workspace.Plan = .{};
+    try plan.declareScratch(width / 32 * 36);
+    const layout = try plan.layout(0);
+    var arena = try buffer_mod.DeviceBuffer.allocWithPurpose(&compute.ctx, layout.bytes, .command_workspace);
+    defer arena.free(&compute.ctx);
+    const cb = compute.computeBackend();
+    for ([_]f32{ 127, -127 }) |value| {
+        const input = try cb.fromFloat32Shape(&@as([width]f32, @splat(value)), &.{ 1, width });
+        defer cb.free(input);
+        var scope = try workspace.Scope.bind(&plan, layout, arena.ptr, arena.len);
+        compute.execution_scope = &scope;
+        defer compute.execution_scope = null;
+        const allocations = compute.stats.device_alloc_calls;
+        try linearNoBiasInto(&compute, output, tensorFromCt(input), &weight, 1, width, columns, false);
+        try std.testing.expect(scope.complete());
+        compute.execution_scope = null;
+        var row: [3]f32 = undefined;
+        try copyToHostTrackedAndSync(&compute, output, std.mem.sliceAsBytes(&row));
+        try std.testing.expectEqualSlices(f32, &.{ -32 * value * width, 32 * value * width, 0 }, &row);
+        try std.testing.expectEqual(allocations, compute.stats.device_alloc_calls);
+    }
+}
+
 test "CUDA projection argmax shares scratch across scalar and batched tails" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -45457,7 +45569,7 @@ test "CUDA projection argmax shares scratch across scalar and batched tails" {
         defer a.free(scalar);
         try std.testing.expectEqual(@as(f32, @floatFromInt(last)), scalar[0]);
         const layout = try ProjectionArgmaxScratch.Layout.tile4(1, 9, 0);
-        try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.len);
+        try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.buffer.len);
         const batch = (try cb.linearNoBiasArgmaxRowsSuppress(input, &weight, 2, 32, 9, suppressed, a)) orelse return error.ExpectedFusedArgmax;
         defer a.free(batch);
         try std.testing.expectEqualSlices(u32, &.{ first, last }, batch);
@@ -45557,13 +45669,13 @@ test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
         }
         try copyToHostTrackedAndSync(&compute, result.buffer, std.mem.sliceAsBytes(&token));
         try std.testing.expectEqual(@as(u32, 0), token[0]);
-        try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.len);
+        try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.buffer.len);
         try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     }
     try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
     // Keep the larger bank alive while the existing exec still references it.
     // A smaller declared layout must use a bounded view of the same bank.
-    const owner = compute.projection_argmax_replay_scratch;
+    const owner = compute.projection_argmax_replay_scratch.buffer;
     const smaller = try ProjectionArgmaxScratch.Layout.init(@sizeOf(f32), 0, 0);
     try std.testing.expect(smaller.bytes < owner.len);
     var reused = try ProjectionArgmaxScratch.acquireForDecoderReplay(&compute, smaller, &.{});
@@ -45574,7 +45686,7 @@ test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
     try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
     try beginRequest(&compute);
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.projection_argmax_replay_scratch.ptr);
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.projection_argmax_replay_scratch.buffer.ptr);
     try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
 }
 
@@ -54315,26 +54427,14 @@ fn prepareAsyncForeignTensorCopyPolicy(comptime failure_policy: ColdCopyFailureP
     if (logical_view.shape.len > 8) return null;
     if (source.run_budget != null or source.execution_scope != null) return null;
     if (tensor.elem_count > std.math.maxInt(usize) / 4 or tensor.buffer.len != tensor.elem_count * 4) return null;
-    if (tensor.dtype != .f32 or tensor.quant_type != null or tensor.buffer.len == 0 or tensor.buffer.allocation_bytes != tensor.buffer.len or tensor.buffer.borrowed or !tensor.owned_by_tensor or !tensor.owns_buffer or tensor.resident_references.load(.acquire) != 1 or tensor.resident_parent != null or tensor.resident_owner != null or tensor.storage_retirement != null or tensor.foreign_clone_owner != null or tensor.physical_lease != null or tensor.model_constant or tensor.retained_quota.hasLease() or tensor.immutable_cache_backing or tensor.strict_resident_training or tensor.tc_quant != null or tensor.bf16_mirror.ptr != 0 or tensor.training_upload_host.ptr != null or tensor.resident_indices != null) return null;
-    // Metadata was prefunded using exclusive source/base lease borrows before
-    // any model/provider gate. Only exact declared logical spans can consume it.
+    if (tensor.dtype != .f32 or tensor.buffer.len == 0 or tensor.buffer.allocation_bytes != tensor.buffer.len) return null;
     if (funded.bytes != tensor.buffer.len) return null;
-    for (tensor.auxiliary_leases) |auxiliary| if (auxiliary != null) return null;
-    for (source.temp_buffers.buffers.items) |cached| if (cached.ptr == tensor.buffer.ptr) return null;
-    for (source.deferred_device_frees.items) |pending| if (pending.ptr == tensor.buffer.ptr) return null;
-    // Captures/pinned arenas may own an address independently of a tensor's
-    // metadata reference count. Never transfer that physical cleanup authority.
-    const root_end = std.math.add(u64, tensor.buffer.ptr, @intCast(tensor.buffer.len)) catch return null;
-    for (source.temp_pinned_slots.items) |slot| {
-        const end = std.math.add(u64, slot.buffer.ptr, @intCast(slot.buffer.len)) catch return null;
-        if (slot.buffer.ptr != 0 and tensor.buffer.ptr < end and slot.buffer.ptr < root_end) return null;
-    }
-    for (source.debug_cuda_graph_slots) |slot| {
-        const spans = [_]buffer_mod.DeviceBuffer{ slot.inputStorage(), slot.auxInputStorage(), slot.outputStorage(), slot.input, slot.aux_input, slot.output };
-        for (spans) |span| {
-            const end = std.math.add(u64, span.ptr, @intCast(span.len)) catch return null;
-            if (span.ptr != 0 and tensor.buffer.ptr < end and span.ptr < root_end) return null;
-        }
+    // The unique metadata chain above establishes tensor ownership. Use the
+    // same physical exclusion as an in-process stage handoff, under its lock.
+    {
+        while (!source.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+        defer source.temp_buffer_mutex.unlock();
+        if (!source.independentlyOwnedStagePlane(tensor.buffer, funded.bytes)) return null;
     }
     if (source.debug_cuda_graph_capture_active or source.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeHostCopy;
     // Bounded capacity and all fallible CPU records precede source SDK work.
@@ -57937,6 +58037,12 @@ test "CUDA stage input handoff keeps actual independent planes and copies actual
     try std.testing.expect(try CudaCompute.keepEmbeddingStageInput(&cb, &compute, input));
     try std.testing.expectEqual(original, root.buffer.ptr);
     try std.testing.expectEqual(before, compute.stats.d2d_bytes);
+    compute.gemma4_request_replay_capacity = 128;
+    const bank = (try borrowDecoderReplayScratch(&compute, &compute.projection_argmax_replay_scratch, 64, 64)) orelse return error.ExpectedDecoderScratch;
+    // Even an owning-looking interior descriptor cannot publish bytes from a
+    // request-private replay bank as an independently retired stage payload.
+    try std.testing.expect(!compute.independentlyOwnedStagePlane(.{ .ptr = bank.ptr + 4, .len = 16, .allocation_bytes = 16 }, 16));
+    try std.testing.expect(!compute.independentlyOwnedStagePlane(.{ .ptr = std.math.maxInt(u64) - 7, .len = 16, .allocation_bytes = 16 }, 16));
     // SAME actual request boundary leaves live ordinary allocations intact.
     try cb.beginRequest();
     const host = try cb.toFloat32(input, a);

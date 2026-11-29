@@ -25,7 +25,11 @@ const backing = @import("../execution/backing_retirement.zig");
 
 pub const geometry = @import("metal_workspace_geometry.zig");
 
-pub const capacity = 46; // TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
+pub const capacity = 48; // TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
+const dense_f16_key_slot = 46;
+const dense_f16_value_slot = 47;
+extern fn antfly_metal_dense_f16kv_capabilities(runtime: *anyopaque) u32;
+
 pub const Requirements = struct {
     bytes: [capacity]usize = @splat(0),
 
@@ -40,13 +44,24 @@ pub const Requirements = struct {
         }
         return result;
     }
+    fn includeAttention(self: *Requirements, attention: geometry.DenseAttention, capabilities: u32) !void {
+        const bytes = try geometry.denseF16Kv(attention, capabilities);
+        for ([_]usize{ dense_f16_key_slot, dense_f16_value_slot }) |slot|
+            self.bytes[slot] = @max(self.bytes[slot], bytes);
+    }
+
+    pub fn fromProviderDensePrefill(runtime: *anyopaque, plan: commands.GraphCommandPlanView, request: anytype) !Requirements {
+        return fromSelectedDensePrefill(plan, request.rows, request.hidden_size, request.num_attention_heads, request.seq_len, antfly_metal_dense_f16kv_capabilities(runtime), request.layers);
+    }
+
     /// The selected dense executor calls the existing fixed-slot C block,
     /// in addition to command-plan declarations. Max-union their SAME logical
     /// requests before capture/reserve, so a first frame never grows a smaller
     /// already-published slot and consumes a second unplanned allocation.
-    pub fn fromSelectedDensePrefill(plan: commands.GraphCommandPlanView, rows: usize, hidden: usize, heads: usize, layers: anytype) !Requirements {
+    fn fromSelectedDensePrefill(plan: commands.GraphCommandPlanView, rows: usize, hidden: usize, heads: usize, sequence: usize, capabilities: u32, layers: anytype) !Requirements {
         var result = try fromSelectedPlan(plan);
         for (layers) |layer| {
+            try result.includeAttention(.{ .sequence = sequence, .heads = heads, .kv_heads = layer.kv_heads, .head_dim = layer.head_dim }, capabilities);
             const scratch = try geometry.prefillScratch(.{ .rows = rows, .hidden = hidden, .heads = heads, .kv_heads = layer.kv_heads, .head_dim = layer.head_dim, .intermediate = layer.intermediate_size });
             for (scratch.slots, scratch.bytes) |slot, bytes| {
                 if (slot >= capacity) return error.UnsupportedWorkspaceRole;
@@ -85,42 +100,36 @@ pub const Capture = [capacity]CapturedRole;
 pub extern fn antfly_metal_graph_workspace_capture(runtime: *anyopaque, required: *const [capacity]usize, roles: *Capture, count: usize) c_int;
 
 pub extern fn antfly_metal_workspace_allocation_bound(runtime: *anyopaque, bytes: usize, shared: c_int) usize;
-extern fn antfly_metal_qwen_aux_workspace_capture(runtime: *anyopaque, scratch_bytes: usize, token_bytes: usize, host_ids_bytes: usize, attention: *const geometry.DenseAttention, roles: *[5]CapturedRole, staging_required: *usize, f16kv_required: *usize) c_int;
+extern fn antfly_metal_qwen_aux_workspace_capture(runtime: *anyopaque, scratch_bytes: usize, token_bytes: usize, host_ids_bytes: usize, roles: *[3]CapturedRole, staging_required: *usize) c_int;
 
-/// Exactly five non-graph persistent field roles, not an arbitrary extra
-/// activation allowance. Metadata/physical bounds are captured with the same
+/// Greedy tail and host upload roles outside the selected prefill plan. Metadata/physical bounds are captured with the same
 /// actual provider exclusion as the full SDK census and validated pre-math.
 pub const Auxiliary = struct {
     greedy: geometry.Greedy,
     host_ids_bytes: usize,
-    attention: geometry.DenseAttention,
     plan: Plan,
 
-    pub fn capture(runtime: *anyopaque, greedy: geometry.Greedy, host_ids_bytes: usize, attention: geometry.DenseAttention) !Auxiliary {
-        var capture5: [5]CapturedRole = undefined;
+    pub fn capture(runtime: *anyopaque, greedy: geometry.Greedy, host_ids_bytes: usize) !Auxiliary {
+        var extra: [3]CapturedRole = undefined;
         var required_staging: usize = 0;
-        var required_f16kv: usize = 0;
-        if (antfly_metal_qwen_aux_workspace_capture(runtime, greedy.scratch_bytes, greedy.token_bytes, host_ids_bytes, &attention, &capture5, &required_staging, &required_f16kv) != 0)
+        if (antfly_metal_qwen_aux_workspace_capture(runtime, greedy.scratch_bytes, greedy.token_bytes, host_ids_bytes, &extra, &required_staging) != 0)
             return error.WorkspaceRoleCaptureUnavailable;
         var requirements: Requirements = .{};
         requirements.bytes[0] = greedy.scratch_bytes;
         requirements.bytes[1] = greedy.token_bytes;
         requirements.bytes[2] = required_staging;
-        requirements.bytes[3] = required_f16kv;
-        requirements.bytes[4] = required_f16kv;
         var roles: Capture = @splat(.{});
-        @memcpy(roles[0..5], &capture5);
-        return .{ .greedy = greedy, .host_ids_bytes = host_ids_bytes, .attention = attention, .plan = try Plan.capture(requirements, roles) };
+        @memcpy(roles[0..extra.len], &extra);
+        return .{ .greedy = greedy, .host_ids_bytes = host_ids_bytes, .plan = try Plan.capture(requirements, roles) };
     }
     pub fn validate(self: *const Auxiliary, runtime: *anyopaque) !void {
-        var capture5: [5]CapturedRole = undefined;
+        var extra: [3]CapturedRole = undefined;
         var required_staging: usize = 0;
-        var required_f16kv: usize = 0;
-        if (antfly_metal_qwen_aux_workspace_capture(runtime, self.greedy.scratch_bytes, self.greedy.token_bytes, self.host_ids_bytes, &self.attention, &capture5, &required_staging, &required_f16kv) != 0)
+        if (antfly_metal_qwen_aux_workspace_capture(runtime, self.greedy.scratch_bytes, self.greedy.token_bytes, self.host_ids_bytes, &extra, &required_staging) != 0)
             return error.WorkspaceRoleCaptureUnavailable;
-        if (required_staging != self.plan.requirements.bytes[2] or required_f16kv != self.plan.requirements.bytes[3] or required_f16kv != self.plan.requirements.bytes[4]) return error.WorkspaceRoleChanged;
+        if (required_staging != self.plan.requirements.bytes[2]) return error.WorkspaceRoleChanged;
         var current: Capture = @splat(.{});
-        @memcpy(current[0..5], &capture5);
+        @memcpy(current[0..extra.len], &extra);
         try self.plan.validate(current);
     }
     pub fn deinitOutsideExecution(self: *Auxiliary) void {
@@ -632,34 +641,34 @@ test "dense prefill cold declaration merges actual fixed hot banks before first 
     const Layer = struct { kv_heads: usize, head_dim: usize, intermediate_size: usize };
     const layers = [_]Layer{.{ .kv_heads = 1, .head_dim = 128, .intermediate_size = 256 }};
     const plain = try Requirements.fromSelectedPlan(selected);
-    const merged = try Requirements.fromSelectedDensePrefill(selected, 32, 128, 1, &layers);
+    const merged = try Requirements.fromSelectedDensePrefill(selected, 32, 128, 1, 32, 0, &layers);
     try std.testing.expectEqual(@as(usize, 8192), plain.bytes[21]);
     for (merged.bytes[21..26]) |bytes| try std.testing.expectEqual(@as(usize, 32768), bytes);
     try std.testing.expectEqual(@as(usize, 65536), merged.bytes[0]); // larger selected role survives
     try std.testing.expectEqual(@as(usize, 17), merged.bytes[26]); // unrelated selected role survives
     try std.testing.expectEqual(@as(usize, 0), merged.bytes[11]); // no decoder logits tail invented
     const varied = [_]Layer{ layers[0], .{ .kv_heads = 1, .head_dim = 128, .intermediate_size = 512 } };
-    const across_layers = try Requirements.fromSelectedDensePrefill(selected, 32, 128, 1, &varied);
+    const across_layers = try Requirements.fromSelectedDensePrefill(selected, 32, 128, 1, 32, 0, &varied);
     for (across_layers.bytes[21..26]) |bytes| try std.testing.expectEqual(@as(usize, 65536), bytes);
-    try std.testing.expectError(error.WorkspaceGeometryOverflow, Requirements.fromSelectedDensePrefill(selected, std.math.maxInt(usize), 128, 1, &layers));
+    try std.testing.expectError(error.WorkspaceGeometryOverflow, Requirements.fromSelectedDensePrefill(selected, std.math.maxInt(usize), 128, 1, 32, 0, &layers));
 }
 
-test "workspace dense F16 pair joint replacement reserves both roles without lending the surviving member" {
+test "workspace dense F16 pair reserves only the missing graph slots" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     const required = try geometry.denseF16Kv(.{ .sequence = 16, .heads = 2, .kv_heads = 1, .head_dim = 128 }, 15);
     for ([_][2]bool{ .{ true, true }, .{ true, false }, .{ false, true }, .{ false, false } }) |present| {
-        const replace = geometry.denseF16KvReplaces(required, required, present[0], present[1]);
+        const missing = @as(usize, @intFromBool(!present[0])) + @intFromBool(!present[1]);
         var requirements: Requirements = .{};
-        requirements.bytes[3] = required;
-        requirements.bytes[4] = required;
+        requirements.bytes[dense_f16_key_slot] = required;
+        requirements.bytes[dense_f16_value_slot] = required;
         var captured: Capture = @splat(.{});
-        for (present, 3..) |exists, index| {
-            captured[index] = .{ .buffer_identity = if (exists) index + 1 else 0, .birth = if (exists) 1 else 0, .capacity_bytes = if (replace) 0 else required, .allocated_bytes = if (exists) required else 0, .fresh_allocation_bound = if (replace) 16384 else 0 };
+        for (present, [_]usize{ dense_f16_key_slot, dense_f16_value_slot }) |exists, index| {
+            captured[index] = .{ .buffer_identity = if (exists) index + 1 else 0, .birth = if (exists) 1 else 0, .capacity_bytes = if (exists) required else 0, .allocated_bytes = if (exists) required else 0, .fresh_allocation_bound = if (exists) 0 else 16384 };
         }
         var plan = try Plan.capture(requirements, captured);
         defer plan.deinitOutsideExecution();
-        try std.testing.expectEqual(@as(usize, if (replace) 2 else 0), plan.fresh_slots);
-        try std.testing.expectEqual(@as(usize, if (replace) 32768 else 0), plan.fresh_bytes);
+        try std.testing.expectEqual(missing, plan.fresh_slots);
+        try std.testing.expectEqual(missing * 16384, plan.fresh_bytes);
         try std.testing.expectEqual(@as(usize, 0), plan.compatible_root_bytes); // raw existence is zero credit
     }
 }
@@ -673,6 +682,15 @@ test "Metal dense F16 attention pair actual cold warm growth captures exact SDK 
     if (runtime.termite_metal_decode_runtime_ready(raw) == 0) return error.SkipZigTest;
     const provider = .{ .raw_decode_runtime = @as(?*runtime.RawMetalDecodeRuntime, raw) };
     const Produce = struct {
+        fn capture(runtime_ptr: *anyopaque, attention: geometry.DenseAttention) !Plan {
+            var requirements: Requirements = .{};
+            try requirements.includeAttention(attention, antfly_metal_dense_f16kv_capabilities(runtime_ptr));
+            var current: Capture = undefined;
+            if (antfly_metal_graph_workspace_capture(runtime_ptr, &requirements.bytes, &current, capacity) != 0)
+                return error.WorkspaceRoleCaptureUnavailable;
+            return Plan.capture(requirements, current);
+        }
+
         fn run(actual: anytype, sequence: usize) !void {
             const a = std.testing.allocator;
             const count = sequence * 128;
@@ -687,20 +705,20 @@ test "Metal dense F16 attention pair actual cold warm growth captures exact SDK 
         }
     };
     const first: geometry.DenseAttention = .{ .sequence = 16, .heads = 1, .kv_heads = 1, .head_dim = 128 };
-    var cold = try Auxiliary.capture(@ptrCast(raw), .{ .scratch_bytes = 0, .token_bytes = 0 }, 0, first);
+    var cold = try Produce.capture(@ptrCast(raw), first);
     defer cold.deinitOutsideExecution();
     // An explicitly disabled/unavailable F16 pipeline selects another real
     // kernel; it must not receive invented unused staging admission.
-    if (cold.plan.requirements.bytes[3] == 0) return error.SkipZigTest;
-    try std.testing.expectEqual(@as(usize, 4096), cold.plan.requirements.bytes[3]);
-    try std.testing.expectEqual(cold.plan.requirements.bytes[3], cold.plan.requirements.bytes[4]);
-    try std.testing.expectEqual(@as(usize, 2), cold.plan.fresh_slots);
+    if (cold.requirements.bytes[dense_f16_key_slot] == 0) return error.SkipZigTest;
+    try std.testing.expectEqual(@as(usize, 4096), cold.requirements.bytes[dense_f16_key_slot]);
+    try std.testing.expectEqual(cold.requirements.bytes[dense_f16_key_slot], cold.requirements.bytes[dense_f16_value_slot]);
+    try std.testing.expectEqual(@as(usize, 2), cold.fresh_slots);
     try Produce.run(&provider, first.sequence);
-    var warm = try Auxiliary.capture(@ptrCast(raw), .{ .scratch_bytes = 0, .token_bytes = 0 }, 0, first);
+    var warm = try Produce.capture(@ptrCast(raw), first);
     defer warm.deinitOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 0), warm.plan.fresh_slots);
-    const key = warm.plan.captured[3].buffer_identity;
-    const value = warm.plan.captured[4].buffer_identity;
+    try std.testing.expectEqual(@as(usize, 0), warm.fresh_slots);
+    const key = warm.captured[dense_f16_key_slot].buffer_identity;
+    const value = warm.captured[dense_f16_value_slot].buffer_identity;
     try std.testing.expect(key != 0 and value != 0 and key != value);
     {
         var snapshot = try Snapshot.prepare(antfly_metal_workspace_snapshot_capacity(@ptrCast(raw)));
@@ -715,20 +733,40 @@ test "Metal dense F16 attention pair actual cold warm growth captures exact SDK 
         try std.testing.expect(found_key and found_value);
     }
     try Produce.run(&provider, first.sequence);
-    try warm.validate(@ptrCast(raw)); // same SDK pair, no warm replacement
+    var reused = try Produce.capture(@ptrCast(raw), first);
+    defer reused.deinitOutsideExecution();
+    try warm.validate(reused.captured);
     var bigger = first;
     bigger.sequence = 32;
-    var growing = try Auxiliary.capture(@ptrCast(raw), .{ .scratch_bytes = 0, .token_bytes = 0 }, 0, bigger);
+    var growing = try Produce.capture(@ptrCast(raw), bigger);
     defer growing.deinitOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 2), growing.plan.fresh_slots);
-    try std.testing.expectEqual(@as(usize, 0), growing.plan.captured[3].capacity_bytes);
-    try std.testing.expectEqual(@as(usize, 0), growing.plan.captured[4].capacity_bytes);
-    try std.testing.expectEqual(key, growing.plan.captured[3].buffer_identity);
-    try std.testing.expectEqual(value, growing.plan.captured[4].buffer_identity);
+    try std.testing.expectEqual(@as(usize, 2), growing.fresh_slots);
+    try std.testing.expectEqual(warm.captured[dense_f16_key_slot].capacity_bytes, growing.captured[dense_f16_key_slot].capacity_bytes);
+    try std.testing.expectEqual(warm.captured[dense_f16_value_slot].capacity_bytes, growing.captured[dense_f16_value_slot].capacity_bytes);
+    try std.testing.expectEqual(key, growing.captured[dense_f16_key_slot].buffer_identity);
+    try std.testing.expectEqual(value, growing.captured[dense_f16_value_slot].buffer_identity);
     try Produce.run(&provider, bigger.sequence);
-    var grown = try Auxiliary.capture(@ptrCast(raw), .{ .scratch_bytes = 0, .token_bytes = 0 }, 0, bigger);
+    var grown = try Produce.capture(@ptrCast(raw), bigger);
     defer grown.deinitOutsideExecution();
-    try std.testing.expectEqual(@as(usize, 0), grown.plan.fresh_slots);
-    try std.testing.expectEqual(@as(usize, 8192), grown.plan.requirements.bytes[3]);
-    try std.testing.expect(grown.plan.captured[3].buffer_identity != key and grown.plan.captured[4].buffer_identity != value);
+    try std.testing.expectEqual(@as(usize, 0), grown.fresh_slots);
+    try std.testing.expectEqual(@as(usize, 8192), grown.requirements.bytes[dense_f16_key_slot]);
+    try std.testing.expect(grown.captured[dense_f16_key_slot].buffer_identity != key and grown.captured[dense_f16_value_slot].buffer_identity != value);
+
+    // A separate graph preparation can satisfy just K. The next eager
+    // attention must adopt that exact slot and grow V only.
+    var longer = bigger;
+    longer.sequence = 64;
+    try runtime.beginGraphPlan(raw);
+    try runtime.reserveGraphPlanSlot(raw, dense_f16_key_slot, 16384);
+    try runtime.commitGraphPlan(raw);
+    var partial = try Produce.capture(@ptrCast(raw), longer);
+    defer partial.deinitOutsideExecution();
+    try std.testing.expectEqual(@as(usize, 1), partial.fresh_slots);
+    const adopted_key = partial.captured[dense_f16_key_slot].buffer_identity;
+    try Produce.run(&provider, longer.sequence);
+    var complete = try Produce.capture(@ptrCast(raw), longer);
+    defer complete.deinitOutsideExecution();
+    try std.testing.expectEqual(@as(usize, 0), complete.fresh_slots);
+    try std.testing.expectEqual(adopted_key, complete.captured[dense_f16_key_slot].buffer_identity);
+    try std.testing.expect(complete.captured[dense_f16_value_slot].buffer_identity != partial.captured[dense_f16_value_slot].buffer_identity);
 }

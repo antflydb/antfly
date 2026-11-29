@@ -410,19 +410,14 @@ pub const DenseAttention = extern struct {
     head_dim: usize = 0,
 };
 extern fn antfly_metal_dense_f16kv_geometry(request: *const DenseAttention, capabilities: u32, output: *usize) c_int;
-extern fn antfly_metal_dense_f16kv_replace(capacity: usize, required: usize, key_present: bool, value_present: bool) bool;
 pub fn denseF16Kv(input: DenseAttention, capabilities: u32) !usize {
     if (comptime !build_options.enable_metal) return error.UnsupportedBackend;
     var result: usize = undefined;
     try checked(antfly_metal_dense_f16kv_geometry(&input, capabilities, &result));
     return result;
 }
-pub fn denseF16KvReplaces(capacity_bytes: usize, required: usize, key_present: bool, value_present: bool) bool {
-    if (comptime !build_options.enable_metal) return false;
-    return antfly_metal_dense_f16kv_replace(capacity_bytes, required, key_present, value_present);
-}
 
-test "Metal dense attention F16 pair geometry preserves exact selector and joint member replacement" {
+test "Metal dense attention F16 pair geometry preserves exact selector" {
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     try std.testing.expectEqual(4 * @sizeOf(usize), @sizeOf(DenseAttention));
     const selected: DenseAttention = .{ .sequence = 16, .heads = 2, .kv_heads = 1, .head_dim = 128 };
@@ -441,12 +436,6 @@ test "Metal dense attention F16 pair geometry preserves exact selector and joint
     other.head_dim = 48;
     try std.testing.expectEqual(@as(usize, 0), try denseF16Kv(other, 15));
     try std.testing.expectEqual(@as(usize, 0), try denseF16Kv(.{}, 15));
-    try std.testing.expect(!denseF16KvReplaces(4096, 4096, true, true));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, true, false));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, false, true));
-    try std.testing.expect(denseF16KvReplaces(4096, 4096, false, false));
-    try std.testing.expect(denseF16KvReplaces(4095, 4096, true, true));
-    try std.testing.expect(!denseF16KvReplaces(0, 0, false, false));
     other = selected;
     other.sequence = std.math.maxInt(usize);
     var preserved: usize = 17;

@@ -4662,7 +4662,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         try tail.validate(self);
         try metadata.validate(self.provider_impl, request);
         try reference.validate(self.provider_impl, request, metadata.selected_layers);
-        const actual_requirements = try roles.Requirements.fromSelectedDensePrefill(metadata.selected.?.view(), request.rows, request.hidden_size, request.num_attention_heads, request.layers);
+        const actual_requirements = try roles.Requirements.fromProviderDensePrefill(@ptrCast(runtime), metadata.selected.?.view(), request);
         if (!std.meta.eql(actual_requirements.bytes, selected_roles.requirements.bytes)) return error.WorkspaceRoleChanged;
         if (self.active_prefill_frame_plan != null or self.active_prefill_frame_contract_storage.command_ops.len != 0)
             return error.WorkspaceReceiverAlreadyPrepared;

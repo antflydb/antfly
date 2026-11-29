@@ -7746,7 +7746,7 @@ fn qualifyT5CachedRows(a: std.mem.Allocator, session: Session, selected: []const
                     rows[offset] = row;
                     row_count += 1;
                     if (session.run_admission != null) {
-                        const slots = state.resident_slots orelse return error.MissingResidentT5Cache;
+                        const slots = state.publishedCacheSlots() orelse return error.MissingResidentT5Cache;
                         var independent_self: usize = 0;
                         var independent_cross: usize = 0;
                         for (state.roles, slots) |role, slot| switch (role) {

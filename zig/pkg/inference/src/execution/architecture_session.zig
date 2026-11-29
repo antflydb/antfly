@@ -3832,7 +3832,7 @@ pub fn describeQwenWorkspaceAuxiliaryOutsideExecution(session: Session, host_ids
             MetalCompute.antfly_metal_workspace_decoder_custody_compatible(target.runtime) != 0) return null;
         try validation.capture(target.runtime);
         try census.physical.validate(&validation);
-        break :blk try roles.Auxiliary.capture(target.runtime, greedy, host_ids_bytes, .{});
+        break :blk try roles.Auxiliary.capture(target.runtime, greedy, host_ids_bytes);
     };
     owned = false;
     return .{ .census = census, .auxiliary = auxiliary };
@@ -3907,7 +3907,6 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
     var selected_owned = true;
     defer if (selected_owned) selected.deinitOutsideExecution();
     const role_types = @import("../backends/metal_workspace_roles.zig");
-    const requirements = try role_types.Requirements.fromSelectedDensePrefill(selected.selected.?.view(), request.rows, request.hidden_size, request.num_attention_heads, request.layers);
     var validation = try role_types.Snapshot.prepare(census.physical.entries.len);
     defer validation.deinitOutsideExecution();
     if (control) |active| try active.check();
@@ -3934,6 +3933,7 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
         for (layers, current) |before, now| if (!std.meta.eql(before, now)) return error.WorkspaceRoleChanged;
         try validation.capture(target.runtime);
         try census.physical.validate(&validation);
+        const requirements = try role_types.Requirements.fromProviderDensePrefill(target.runtime, selected.selected.?.view(), request);
         var captured: role_types.Capture = undefined;
         if (role_types.antfly_metal_graph_workspace_capture(target.runtime, &requirements.bytes, &captured, role_types.capacity) != 0)
             return error.WorkspaceRoleCaptureUnavailable;
@@ -3942,12 +3942,7 @@ pub fn describeQwenWorkspaceOutsideExecution(session: Session, request: *const o
         // Standalone embedding upload precedes begin_frame in the actual GPT
         // body. Its bank and the SAME family greedy banks are separate roles;
         // neither can borrow graph-slot capacity or credit.
-        var auxiliary = try role_types.Auxiliary.capture(target.runtime, greedy, ids_bytes, .{
-            .sequence = request.seq_len,
-            .heads = cfg.num_attention_heads,
-            .kv_heads = cfg.effectiveKVHeads(),
-            .head_dim = cfg.headDim(),
-        });
+        var auxiliary = try role_types.Auxiliary.capture(target.runtime, greedy, ids_bytes);
         errdefer auxiliary.deinitOutsideExecution();
         var tail = try MetalCompute.WorkspaceTailDeclaration.capture(provider, tail_request);
         errdefer tail.deinitOutsideExecution();

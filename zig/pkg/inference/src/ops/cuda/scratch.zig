@@ -19,6 +19,7 @@ const driver_mod = @import("driver.zig");
 
 pub const DeviceScratch = struct {
     buffer: buffer_mod.DeviceBuffer = .{},
+    purpose: buffer_mod.DeviceBuffer.Purpose = .unclassified,
 
     pub fn deinit(self: *DeviceScratch, ctx: *context_mod.CudaContext) void {
         self.buffer.free(ctx);
@@ -29,10 +30,10 @@ pub const DeviceScratch = struct {
         if (self.buffer.len < len) {
             if (self.buffer.ptr != 0) {
                 try ctx.synchronize();
-                self.buffer.free(ctx);
+                _ = try self.buffer.freeChecked(ctx);
             }
-            self.buffer = try buffer_mod.DeviceBuffer.alloc(ctx, len);
+            self.buffer = try buffer_mod.DeviceBuffer.allocWithPurpose(ctx, len, self.purpose);
         }
-        return .{ .ptr = self.buffer.ptr, .len = len };
+        return .{ .ptr = self.buffer.ptr, .len = len, .borrowed = true };
     }
 };
