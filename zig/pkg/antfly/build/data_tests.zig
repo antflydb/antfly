@@ -84,6 +84,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "db replicated merge checkpoints persist phase range and watermark across reopen",
         "lsm backend physical split preserves L0 overwrite and tombstone order",
         "data runtime health metrics include replay debt and provisioned warmup counters",
+        "data runtime provisioned cache warmup",
         "data runtime kernel resource metrics",
         "data runtime status refresh uses control metadata to publish synthetic missing status",
         "data runtime local group status does not open roots owned by transitions",
