@@ -63,6 +63,7 @@ fn mxfp8RoundTripUniform(value: f64) f64 {
 fn expand(format: projection.Format, data: []const u8, scales: []const u8, i: usize) f64 {
     return switch (format) {
         .nvfp4 => e2m1(if (i % 2 == 0) data[i / 2] else data[i / 2] >> 4) * e4m3(scales[i / 16]),
+        .q8_0 => unreachable,
         .mxfp8 => blk: {
             const scale = @exp2(@as(f64, @floatFromInt(scales[i / 32])) - 127);
             break :blk widen(bf16(e4m3(data[i]) * scale));

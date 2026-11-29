@@ -22281,7 +22281,7 @@ pub fn createSessionFromManifestWithCudaOptions(
             if (backend == .metal)
                 return @import("../architectures/inkling2_session_metal.zig").Runtime.load(allocator, manifest);
         }
-        if (backend != .cuda) return error.UnsupportedBackend;
+        if (backend != .cuda or manifest.usesGgufWeights()) return error.UnsupportedBackend;
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
         return @import("../architectures/inkling2_session.zig").Runtime.load(allocator, manifest);
     }

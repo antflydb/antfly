@@ -53,7 +53,7 @@ pub fn artifactCandidateForBackend(
     man: manifest_mod.ModelManifest,
     backend: backends.BackendType,
 ) ?ArtifactCandidateKind {
-    if (man.isInkling2() and backend != .cuda and backend != .metal) return null;
+    if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
     if (backend == .wasm) return if (man.onnx_path != null) .onnx else null;
     if (man.nativeWeightArtifactKind()) |artifact| {
         return switch (artifact) {
@@ -116,6 +116,7 @@ pub const ProjectorDecoderFamily = enum {
     gemma3,
     gemma4,
     qwen3vl,
+    inkling2,
     unsupported,
 };
 
@@ -128,6 +129,7 @@ pub const ProjectorDecoderContract = struct {
 };
 
 pub fn projectorDecoderFamilyForArchitecture(architecture: []const u8) ProjectorDecoderFamily {
+    if (std.mem.eql(u8, architecture, "inkling2_loop")) return .inkling2;
     if (std.mem.eql(u8, architecture, "gemma3")) return .gemma3;
     if (std.mem.eql(u8, architecture, "qwen3_vl") or
         std.mem.eql(u8, architecture, "qwen3vl")) return .qwen3vl;
@@ -146,6 +148,7 @@ pub fn projectorMatchesDecoder(
     return switch (projector) {
         .antfly_gemma3 => decoder.family == .gemma3,
         .clip_qwen3vl_image => decoder.family == .qwen3vl,
+        .clip_inkling2v_image => decoder.family == .inkling2,
         .clip_gemma4_image,
         .clip_gemma4_audio,
         .clip_gemma4_image_audio,
@@ -203,7 +206,7 @@ pub fn validateGgufCompanionForBackend(
             return .{
                 .level = .incompatible,
                 .code = .unsupported_backend,
-                .message = "a projector GGUF does not declare a supported Antfly Gemma 3, Gemma 4, or Qwen3-VL CLIP projector format",
+                .message = "a projector GGUF does not declare a supported projector format",
             };
         }
         const contract = projector_format_mod.inspectFileContract(&file) catch {
@@ -512,6 +515,26 @@ fn compatibilitySummaryForBackendWithControl(allocator: std.mem.Allocator, model
     defer inspection.deinit(allocator);
     const assessment = model_compatibility.assessInspection(&candidate_manifest, inspection);
     if (assessment.level == .incompatible) return summaryFromAssessment(assessment);
+    if (candidate == .gguf and man.isInkling2()) {
+        const InklingGguf = @import("../architectures/inkling2_gguf.zig").Model;
+        var model = InklingGguf.open(allocator, man.gguf_path.?) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            return .{
+                .level = .incompatible,
+                .code = .artifact_unreadable,
+                .message = "the Inkling GGUF decoder geometry or tensor data ranges are invalid",
+            };
+        };
+        defer model.deinit();
+        model.reader.mapped.preserveFileCacheOnDeinit();
+        if (try validateNativeCompanionsForBackend(allocator, man, candidate, backend, .{
+            .family = .inkling2,
+            .hidden_size = model.text.hidden_size,
+            .requires_image = manifestRequiresInput(man, "image"),
+            .requires_audio = manifestRequiresInput(man, "audio"),
+        })) |summary| return summary;
+        return summaryFromAssessment(assessment);
+    }
     var projector_decoder = ProjectorDecoderContract{
         .family = projectorDecoderFamilyForArchitecture(man.config_model_arch),
         .hidden_size = man.hidden_size,

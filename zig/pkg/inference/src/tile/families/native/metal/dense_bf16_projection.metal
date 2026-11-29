@@ -133,3 +133,93 @@ kernel void antfly_dense_bf16_projection_reuse4_full(
 ) {
     antfly_dense_bf16_projection_four_rows<true>(input, weight, output, bias, p, group, warp, lane);
 }
+
+template<uint depth, uint rows>
+inline void antfly_dense_bf16_matrix_tile(
+    device const bfloat *input, device const bfloat *weight,
+    device uchar *output, device const bfloat *bias,
+    constant DenseBf16ProjectionParams &p, uint2 group, uint tid, uint warp,
+    threadgroup bfloat *activations, threadgroup bfloat *weights, threadgroup float *results
+) {
+    constexpr uint columns = 32u;
+    constexpr uint row_tiles = rows / 8u;
+    const uint row = group.y * rows;
+    const uint column = group.x * columns;
+    simdgroup_float8x8 accumulators[row_tiles];
+    #pragma unroll
+    for (uint m = 0; m < row_tiles; ++m)
+        accumulators[m] = make_filled_simdgroup_matrix<float, 8>(0.0f);
+    for (uint start = 0; start < p.input_width; start += depth) {
+        #pragma unroll
+        for (uint index = tid * 4u; index < rows * depth; index += 128u * 4u) {
+            const uint r = row + index / depth;
+            const ulong offset = ulong(r) * p.input_width + start + index % depth;
+            reinterpret_cast<threadgroup bfloat4 *>(activations)[index / 4u] =
+                r < p.rows ? *reinterpret_cast<const device bfloat4 *>(input + offset) : bfloat4(0);
+        }
+        #pragma unroll
+        for (uint index = tid * 4u; index < columns * depth; index += 128u * 4u) {
+            const uint c = column + index / depth;
+            const ulong offset = ulong(c) * p.input_width + start + index % depth;
+            reinterpret_cast<threadgroup bfloat4 *>(weights)[index / 4u] =
+                c < p.output_width ? *reinterpret_cast<const device bfloat4 *>(weight + offset) : bfloat4(0);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint k = 0; k < depth; k += 8u) {
+            simdgroup_matrix<bfloat, 8, 8> right;
+            simdgroup_load(right, weights + warp * 8u * depth + k, depth, ulong2(0), true);
+            #pragma unroll
+            for (uint m = 0; m < row_tiles; ++m) {
+                simdgroup_matrix<bfloat, 8, 8> left;
+                simdgroup_load(left, activations + m * 8u * depth + k, depth);
+                simdgroup_multiply_accumulate(accumulators[m], left, right, accumulators[m]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (uint m = 0; m < row_tiles; ++m)
+        simdgroup_store(accumulators[m], results + m * 8u * columns + warp * 8u, columns);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint index = tid; index < rows * columns; index += 128u) {
+        const uint r = row + index / columns;
+        const uint c = column + index % columns;
+        if (r < p.rows && c < p.output_width)
+            antfly_dense_bf16_store(output, bias, p, r, c, results[index]);
+    }
+}
+
+// native-program:entry antfly_dense_bf16_projection_matrix16x32
+kernel void antfly_dense_bf16_projection_matrix16x32(
+    device const bfloat *input [[buffer(0)]], device const bfloat *weight [[buffer(1)]],
+    device uchar *output [[buffer(2)]], device const bfloat *bias [[buffer(3)]],
+    constant DenseBf16ProjectionParams &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(8) threadgroup bfloat activations[16 * 64];
+    alignas(8) threadgroup bfloat weights[32 * 64];
+    threadgroup float results[16 * 32];
+    if (p.input_width == 16u)
+        antfly_dense_bf16_matrix_tile<16u, 16u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
+    else
+        antfly_dense_bf16_matrix_tile<64u, 16u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
+}
+
+// native-program:entry antfly_dense_bf16_projection_matrix32x32
+kernel void antfly_dense_bf16_projection_matrix32x32(
+    device const bfloat *input [[buffer(0)]], device const bfloat *weight [[buffer(1)]],
+    device uchar *output [[buffer(2)]], device const bfloat *bias [[buffer(3)]],
+    constant DenseBf16ProjectionParams &p [[buffer(4)]],
+    uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
+    uint warp [[simdgroup_index_in_threadgroup]]
+) {
+    alignas(8) threadgroup bfloat activations[32 * 32];
+    alignas(8) threadgroup bfloat weights[32 * 32];
+    threadgroup float results[32 * 32];
+    if (p.input_width == 16u)
+        antfly_dense_bf16_matrix_tile<16u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
+    else
+        antfly_dense_bf16_matrix_tile<32u, 32u>(input, weight, output, bias, p, group, tid, warp, activations, weights, results);
+}

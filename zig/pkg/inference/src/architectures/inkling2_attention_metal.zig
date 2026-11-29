@@ -16,6 +16,7 @@
 //! Resident Metal attention weights in the shared Inkling checkpoint layout.
 const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
+const GgufModel = @import("inkling2_gguf.zig").Model;
 const layout = @import("inkling2_attention_weights.zig");
 const metal = @import("../backends/metal_runtime.zig");
 const Tensor = @import("../backends/metal_tensor.zig").MetalTensor;
@@ -35,6 +36,16 @@ pub const Layer = struct {
     }
 
     pub fn loadTensors(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: anytype, text: checkpoint.TextConfig, layer: usize) !Layer {
+        return loadFrom(a, runtime, source, text, layer);
+    }
+
+    pub fn loadGguf(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: *const GgufModel, layer: usize) !Layer {
+        return loadFrom(a, runtime, source, source.text, layer);
+    }
+
+    fn loadFrom(a: std.mem.Allocator, runtime: *metal.RawMetalDecodeRuntime, source: anytype, text: checkpoint.TextConfig, layer: usize) !Layer {
+        var scratch = std.heap.ArenaAllocator.init(a);
+        defer scratch.deinit();
         const local = try layout.isLocal(text, layer);
         const hidden: usize = text.hidden_size;
         const keys: []const Weight = if (local) &layout.projection_weights else &dynamic_projection_weights;
@@ -47,9 +58,10 @@ pub const Layer = struct {
             const bytes = count * 2;
             var destination = try result.projections.retainedView(offset, bytes, &.{@intCast(count)});
             errdefer destination.deinit();
-            try destination.uploadBytes(try source.layerTensor(layer, layout.tensorName(key, local)));
+            try destination.uploadBytes(try payload(source, scratch.allocator(), layer, key, local));
             result.weights[@backingInt(key)] = destination;
             offset += bytes;
+            _ = scratch.reset(.free_all);
         }
         if (!local) {
             const query_bytes = hidden * layout.projectionSize(text, &layout.query_weights) * 2;
@@ -61,13 +73,18 @@ pub const Layer = struct {
             result.kv_groups = .{ key_group, value_group };
         }
         for ([_]Weight{ .out, .q_scale, .r_scale, .k_taps, .v_taps }) |key| {
-            result.weights[@backingInt(key)] = try upload(a, runtime, try source.layerTensor(layer, layout.tensorName(key, local)));
+            result.weights[@backingInt(key)] = try upload(a, runtime, try payload(source, scratch.allocator(), layer, key, local));
+            _ = scratch.reset(.free_all);
         }
-        const basis = try source.layerTensor(layer, layout.tensorName(.relative_basis, local));
-        const transposed = try layout.transposeRelative(a, basis, text.d_rel, text.rel_extent);
-        defer a.free(transposed);
-        result.weights[@backingInt(Weight.relative_basis)] = try upload(a, runtime, transposed);
+        const basis = try payload(source, scratch.allocator(), layer, .relative_basis, local);
+        const output_major = if (@TypeOf(source) == *const GgufModel) basis else try layout.transposeRelative(scratch.allocator(), basis, text.d_rel, text.rel_extent);
+        result.weights[@backingInt(Weight.relative_basis)] = try upload(a, runtime, output_major);
         return result;
+    }
+
+    fn payload(source: anytype, scratch: std.mem.Allocator, layer: usize, key: Weight, local: bool) ![]const u8 {
+        if (@TypeOf(source) == *const GgufModel) return source.attentionWeight(scratch, layer, key, local);
+        return source.layerTensor(layer, layout.tensorName(key, local));
     }
 
     pub const Inputs = struct { query: *const Tensor, key: *const Tensor, value: *const Tensor };
@@ -256,6 +273,7 @@ pub const Layer = struct {
 
 /// One BF16 arena and one reduction plane, reusable across all visits.
 pub const RequestWorkspace = struct {
+    pub const max_rows = 512;
     const Plane = enum {
         query,
         relative,
@@ -284,7 +302,7 @@ pub const RequestWorkspace = struct {
         reduction_elements: i32,
 
         pub fn init(text: checkpoint.TextConfig, rows: u32, max_tokens: u32, reduction_rows: u32) !Plan {
-            if (rows == 0 or rows > max_tokens or rows > 256 or reduction_rows == 0 or reduction_rows > rows)
+            if (rows == 0 or rows > max_tokens or rows > RequestWorkspace.max_rows or reduction_rows == 0 or reduction_rows > rows)
                 return error.InvalidShape;
             const query = layout.projectionWidth(text, .q);
             const key = layout.projectionWidth(text, .k);

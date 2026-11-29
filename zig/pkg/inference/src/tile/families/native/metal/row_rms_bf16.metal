@@ -51,7 +51,7 @@ kernel void antfly_row_rms_to_bf16(
 }
 
 // native-program:entry antfly_indexed_row_rms_to_bf16
-struct IndexedRowRmsBf16Params { uint width; float epsilon; uint ids[256]; };
+struct IndexedRowRmsBf16Params { uint width; float epsilon; uint ids[512]; };
 
 kernel void antfly_indexed_row_rms_to_bf16(
     device const uchar *source [[buffer(0)]],
