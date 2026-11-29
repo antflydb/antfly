@@ -1869,7 +1869,13 @@ pub const WriterLane = struct {
     /// because a holder on `checkout`'s cold path takes the gate before it
     /// checks in. `unconditional` waits out a local holder with no
     /// deadline (see `checkout`); it never bounds a foreign wait.
-    pub fn borrowLease(self: *WriterLane, owner: *Owner, gate: *QueuedMutex, deadline: i96, unconditional: bool, connection: ?*Connection) !Borrowed {
+    /// `join`: a maintenance admission in progress on that root. While it
+    /// waits without the gate, another admission there can begin a hold
+    /// that outlasts this wait (a lane-holding writer's commit, which this
+    /// caller's own group may complete). Then it returns
+    /// `error.AdmissionJoinable`, without the gate, instead of waiting for
+    /// the gate behind that hold.
+    pub fn borrowLease(self: *WriterLane, owner: *Owner, gate: *QueuedMutex, deadline: i96, unconditional: bool, connection: ?*Connection, join: ?*h.Handle) !Borrowed {
         const io = h.handleLockIo();
         var backoff_ns: i96 = poll_initial_ns;
         while (true) {
@@ -1915,7 +1921,12 @@ pub const WriterLane = struct {
                     const epoch = self.release_epoch.load(.acquire);
                     gate.unlock(io);
                     io.futexWaitTimeout(u32, &self.release_epoch.raw, epoch, .{ .duration = .{ .raw = .fromNanoseconds(@intCast(wait_ns)), .clock = .awake } }) catch {};
-                    gate.lockUncancelable(io);
+                    if (join) |root| {
+                        while (!gate.tryLock()) {
+                            if (Owner.admissionHeld(root)) return error.AdmissionJoinable;
+                            io.sleep(.fromMicroseconds(50), .awake) catch {};
+                        }
+                    } else gate.lockUncancelable(io);
                     backoff_ns = @min(backoff_ns * 2, poll_max_ns);
                     if (owner.stopping.load(.acquire)) return error.Canceled;
                 },
@@ -3685,6 +3696,11 @@ pub const Owner = struct {
     /// The lease is borrowed from the writer lane (`WriterLane.borrowLease`,
     /// lite-writer-authority.md W2), so closing it parks it back there.
     fn acquireMaintenancePathLeaseAssumeLocked(self: *Owner) !native.PathWriterLock {
+        return self.acquireMaintenancePathLeaseJoining(null);
+    }
+
+    /// `join`: see `WriterLane.borrowLease`.
+    fn acquireMaintenancePathLeaseJoining(self: *Owner, join: ?*h.Handle) !native.PathWriterLock {
         if (self.stopping.load(.acquire)) return error.Canceled;
         const io = h.handleLockIo();
         const stats = &self.publication_stats.maintenance_lease;
@@ -3692,7 +3708,7 @@ pub const Owner = struct {
         const default_budget = 5 * std.time.ns_per_s;
         const budget = if (h.builtin.is_test) self.test_maintenance_wait_ns orelse default_budget else default_budget;
         const lease_span = write_stage_profile.begin(.merge_lease_wait);
-        var borrowed = self.writer_lane.borrowLease(self, &self.gate.mutex, started + budget, false, null) catch |err| {
+        var borrowed = self.writer_lane.borrowLease(self, &self.gate.mutex, started + budget, false, null, join) catch |err| {
             lease_span.end();
             if (err == error.FileBusy) {
                 self.publication_stats.maintenance_queue_timeouts +|= 1;
@@ -3825,6 +3841,34 @@ pub const Owner = struct {
         try enterMaintenanceWriter(ptr, .index);
     }
 
+    /// Joins an active hold on `root` as a nested one. False when none is
+    /// active.
+    fn joinHeldAdmission(root: *h.Handle, self: *Owner, scope: PublicationScope) !bool {
+        root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
+        defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
+        // A resolver publication can change index inputs before its replay
+        // watermark is saved. Fence subsequent immutable index work, while
+        // allowing primary transactions to read the rebased checkpoint and
+        // persist that completed progress. Otherwise replay repeats its own
+        // output forever without advancing its durable watermark. Checked
+        // before the nested shortcut: an index commit inside an outer hold
+        // must still be refused once that hold found its inputs changed.
+        if (scope == .index) if (root.maintenance_publication) |p| if (p.index_inputs_changed.load(.acquire)) {
+            self.publication_stats.index_input_refusals +|= 1;
+            return error.EnrichmentWaitCanceled;
+        };
+        if (root.maintenance_writer_references == 0) return false;
+        root.maintenance_writer_references += 1;
+        return true;
+    }
+
+    /// Whether a hold is active on `root`. See `WriterLane.borrowLease`.
+    fn admissionHeld(root: *h.Handle) bool {
+        root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
+        defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
+        return root.maintenance_writer_references != 0;
+    }
+
     /// The admission checks, under the gate. Run again after any wait that
     /// released it. Returns whether this is a hosted foreground write.
     fn admissionState(root: *h.Handle, self: *Owner, scope: PublicationScope) !bool {
@@ -3844,7 +3888,7 @@ pub const Owner = struct {
         return hosted_foreground;
     }
 
-    fn enterMaintenanceWriter(ptr: *anyopaque, scope: PublicationScope) !void {
+    fn enterMaintenanceWriter(ptr: *anyopaque, scope: PublicationScope) anyerror!void {
         const root: *h.Handle = @ptrCast(@alignCast(ptr));
         // A hosted turn installs this admission on the serving store. A
         // foreground writer can read it just before the turn withdraws it.
@@ -3852,28 +3896,22 @@ pub const Owner = struct {
         // Lock order: the gate, then the admission mutex. Nothing takes the
         // gate while holding the admission mutex, which guards only the
         // nested-hold bookkeeping and the input fence below.
-        {
-            root.maintenance_admission_mutex.lockUncancelable(h.handleLockIo());
-            defer root.maintenance_admission_mutex.unlock(h.handleLockIo());
-            // A resolver publication can change index inputs before its replay
-            // watermark is saved. Fence subsequent immutable index work, while
-            // allowing primary transactions to read the rebased checkpoint and
-            // persist that completed progress. Otherwise replay repeats its own
-            // output forever without advancing its durable watermark. Checked
-            // before the nested shortcut: an index commit inside an outer hold
-            // must still be refused once that hold found its inputs changed.
-            if (scope == .index) if (root.maintenance_publication) |p| if (p.index_inputs_changed.load(.acquire)) {
-                self.publication_stats.index_input_refusals +|= 1;
-                return error.EnrichmentWaitCanceled;
-            };
-            if (root.maintenance_writer_references != 0) {
-                root.maintenance_writer_references += 1;
-                return;
-            }
-        }
+        if (try joinHeldAdmission(root, self, scope)) return;
         if (self.stopping.load(.acquire)) return error.Canceled;
-        if (scope != .reclamation) self.gate.mutex.lockUncancelable(h.handleLockIo()) else if (!self.gate.mutex.tryLock()) return error.EnrichmentWaitCanceled;
-        errdefer self.gate.mutex.unlock(h.handleLockIo());
+        // A group leader never blocks on the gate: a hold that began after
+        // the check above may be waiting for the group this leader applies.
+        const group_leader = @import("../storage/lite/docstore.zig").applying_group;
+        if (scope == .reclamation) {
+            if (!self.gate.mutex.tryLock()) return error.EnrichmentWaitCanceled;
+        } else if (group_leader) {
+            while (!self.gate.mutex.tryLock()) {
+                if (try joinHeldAdmission(root, self, scope)) return;
+                if (self.stopping.load(.acquire)) return error.Canceled;
+                h.handleLockIo().sleep(.fromMicroseconds(50), .awake) catch {};
+            }
+        } else self.gate.mutex.lockUncancelable(h.handleLockIo());
+        var gate_held = true;
+        errdefer if (gate_held) self.gate.mutex.unlock(h.handleLockIo());
         // Every hold takes the gate, so none is active now.
         std.debug.assert(root.maintenance_writer_references == 0);
         _ = try admissionState(root, self, scope);
@@ -3884,9 +3922,20 @@ pub const Owner = struct {
         self.skip_reuse_drain = self.current == root;
         defer self.skip_reuse_drain = false;
         // The lane wait releases the gate: a local writer that holds the lane
-        // enters this admission before checking in.
-        var lease = (if (scope == .reclamation) self.tryWriterLeaseAssumeLocked() else self.acquireMaintenancePathLeaseAssumeLocked()) catch |err| switch (err) {
+        // enters this admission before checking in. When that writer's hold
+        // begins meanwhile, it can last until a group this caller leads
+        // completes: join it rather than wait for the gate behind it.
+        // Only a group leader may join: another caller's hold never depends
+        // on it, and joining would skip this admission's own validation.
+        const join: ?*h.Handle = if (group_leader) root else null;
+        var lease = (if (scope == .reclamation) self.tryWriterLeaseAssumeLocked() else self.acquireMaintenancePathLeaseJoining(join)) catch |err| switch (err) {
             error.FileBusy, error.WouldBlock => return error.EnrichmentWaitCanceled,
+            error.AdmissionJoinable => {
+                gate_held = false;
+                if (try joinHeldAdmission(root, self, scope)) return;
+                // That hold ended meanwhile: start again.
+                return enterMaintenanceWriter(ptr, scope);
+            },
             else => return err,
         };
         errdefer lease.close();
@@ -5539,7 +5588,7 @@ pub const Connection = struct {
             if (!skip_lane_wait) {
                 const started = std.Io.Clock.awake.now(io).nanoseconds;
                 const unconditional = self.admission_deadline_ns == null and self.options.busy_timeout_ms == 0;
-                var borrowed = self.owner.writer_lane.borrowLease(self.owner, &self.gate.mutex, deadline, unconditional, self) catch |err| {
+                var borrowed = self.owner.writer_lane.borrowLease(self.owner, &self.gate.mutex, deadline, unconditional, self, null) catch |err| {
                     if (err == error.FileBusy) stats.recordBusy(@intCast(@max(0, std.Io.Clock.awake.now(io).nanoseconds - started)));
                     return err;
                 };

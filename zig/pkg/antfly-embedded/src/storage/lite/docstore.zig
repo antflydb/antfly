@@ -3180,6 +3180,11 @@ var next_score_cache_owner: std.atomic.Value(u64) = .init(1);
 /// writer lease; admission must validate its checkpoint before mutation.
 pub const PublicationScope = enum { primary, index, reclamation, artifact_lease, allocator_service };
 
+/// Set while a group leader enters admission for the group it applies. Its
+/// members may include a commit whose admission hold lasts until this
+/// group completes, so the admission may join that hold rather than wait.
+pub threadlocal var applying_group: bool = false;
+
 pub const WriterAdmission = struct {
     ptr: *anyopaque,
     enter: *const fn (*anyopaque, PublicationScope) anyerror!void,
@@ -7258,7 +7263,11 @@ pub const Store = struct {
             index_only = index_only and item.index_only;
             artifact_lease_only = artifact_lease_only and item.artifact_lease;
         }
-        const admission = try self.enterWriterAdmission(if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
+        const admission = admission: {
+            applying_group = true;
+            defer applying_group = false;
+            break :admission try self.enterWriterAdmission(if (artifact_lease_only) .artifact_lease else if (index_only) .index else .primary);
+        };
         defer leaveWriterAdmission(admission);
         lockStore(self);
         defer self.mutex.unlock();
