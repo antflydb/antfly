@@ -1077,22 +1077,31 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
             for (result.items, data, 0..) |item, *out, i| {
                 // A reading adapter's complete row carries source identity,
                 // temporal evidence and provenance in addition to its text.
-                if (item.document_json) |json| {
-                    out.* = try std.json.parseFromSliceLeaky(Json, a, json, .{});
-                    continue;
+                out.* = if (item.document_json) |json|
+                    try std.json.parseFromSliceLeaky(Json, a, json, .{ .parse_numbers = false })
+                else
+                    try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, Item{
+                        .index = i,
+                        .text = item.text,
+                        .status = switch (item.completion) {
+                            .complete => "complete",
+                            .length => "truncated",
+                            .unresolved => "unresolved",
+                        },
+                        .origin = if (audio != null) "transcription" else null,
+                        .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
+                        .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
+                    }, .{}), .{});
+                if (out.* != .object) return error.InvalidInferenceResponse;
+                const completed_report = if (out.object.get("status")) |status| status == .string and std.mem.eql(u8, status.string, "complete") else true;
+                if (images != null and completed_report and item.completion == .complete and !out.object.contains("tables")) {
+                    const structure = try @import("antfly_documents").tabular.TextFormat.ocr_markup.structure(a, item.text);
+                    const encoded = try std.json.Stringify.valueAlloc(a, structure, .{ .emit_null_optional_fields = false });
+                    const fields = try std.json.parseFromSliceLeaky(Json, a, encoded, .{});
+                    for (fields.object.keys(), fields.object.values()) |key, value| {
+                        if (!out.object.contains(key)) try out.object.put(a, key, value);
+                    }
                 }
-                out.* = try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, Item{
-                    .index = i,
-                    .text = item.text,
-                    .status = switch (item.completion) {
-                        .complete => "complete",
-                        .length => "truncated",
-                        .unresolved => "unresolved",
-                    },
-                    .origin = if (audio != null) "transcription" else null,
-                    .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
-                    .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
-                }, .{}), .{});
             }
             return ctx.json(.{ .object = "list", .model = model, .data = data, .usage = result.usage, .execution = result.execution });
         },

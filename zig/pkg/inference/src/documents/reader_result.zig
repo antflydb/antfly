@@ -63,9 +63,7 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
     if (!root.object.contains("regions")) if (result.regions_json) |json| try root.object.put(a, "regions", try parse(a, json));
     if (!root.object.contains("fields")) if (result.fields_json) |json| try root.object.put(a, "fields", try parse(a, json));
     _ = try output.measure(root, byte_limit);
-    var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
-    try budget.checkRegions(present(field(root, "regions")), 0);
-    try budget.checkTables(present(field(root, "tables")));
+    try validateStructures(root, limit);
     const content = try text(field(root, "text").?);
     if (!std.mem.eql(u8, content, result.text)) return error.InvalidDocumentModelResult;
     const parent_origin = try origin(a, root, binding.output_origin);
@@ -80,6 +78,8 @@ pub fn decode(a: A, result: readers.Result, binding: c.Binding, limit: usize, by
         .origin = parent_origin,
         .regions = regions,
         .tables = tables,
+        .blocks = if (present(field(root, "blocks"))) |items| try typed([]const @import("antfly_documents").tabular.Block, a, items) else &.{},
+        .findings = if (present(field(root, "findings"))) |items| try typed([]const []const u8, a, items) else &.{},
         .fields = present(field(root, "fields")),
         // Neither a flattened completion nor a structured status may upgrade
         // an incomplete report supplied by the other representation.
@@ -93,6 +93,10 @@ pub fn validateStructures(root: V, limit: usize) !void {
     var budget = Budget{ .regions = limit, .tables = limit, .cells = limit };
     try budget.checkRegions(present(field(root, "regions")), 0);
     try budget.checkTables(present(field(root, "tables")));
+    for ([_][]const u8{ "blocks", "findings" }) |key| if (present(field(root, key))) |items| {
+        if (items != .array) return error.InvalidDocumentModelResult;
+        if (items.array.items.len > limit) return error.DocumentRegionLimitExceeded;
+    };
 }
 
 const Budget = struct {
@@ -163,14 +167,25 @@ fn decodeTables(a: A, value: ?V, parent_origin: c.Origin) error{ OutOfMemory, In
     const items = (value orelse return &.{}).array.items;
     const tables = try a.alloc(c.Table, items.len);
     const Shape = struct { id: usize, region_id: ?usize = null, projection: bool = false, rows: usize, columns: usize };
-    const Cell = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null };
+    const CellShape = struct { row: usize, column: usize, row_span: usize = 1, column_span: usize = 1, bbox: ?[4]f64 = null, header: ?bool = null, shared_formula_id: ?u32 = null };
     for (items, tables) |item, *table| {
         const shape = try typed(Shape, a, item);
         const raw_cells = field(item, "cells").?.array.items;
         const cells = try a.alloc(c.Cell, raw_cells.len);
         for (raw_cells, cells) |raw, *cell| {
-            const decoded = try typed(Cell, a, raw);
-            cell.* = .{ .row = decoded.row, .column = decoded.column, .row_span = decoded.row_span, .column_span = decoded.column_span, .bbox = decoded.bbox, .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult) };
+            const geometry = try typed(CellShape, a, raw);
+            cell.* = .{
+                .row = geometry.row,
+                .column = geometry.column,
+                .row_span = geometry.row_span,
+                .column_span = geometry.column_span,
+                .bbox = geometry.bbox,
+                .header = geometry.header,
+                .text = try text(field(raw, "text") orelse return error.InvalidDocumentModelResult),
+                .shared_formula_id = geometry.shared_formula_id,
+                .formula = try optionalText(field(raw, "formula")),
+                .value = present(field(raw, "value")),
+            };
         }
         table.* = .{ .id = shape.id, .region_id = shape.region_id, .projection = shape.projection, .rows = shape.rows, .columns = shape.columns, .cells = cells, .origin = try origin(a, item, parent_origin) };
         try table.validate();

@@ -1739,6 +1739,205 @@ pub const DocumentClassificationResult = struct {
     score: f32,
 };
 
+pub const DocumentMarkupBlock = struct {
+    kind: []const u8,
+    /// Inclusive UTF-8 byte offset in text.
+    start: i64,
+    /// Exclusive UTF-8 byte offset in text.
+    end: i64,
+    table_id: ?i64 = null,
+    /// Original reader-supplied region label.
+    grounding_label: ?[]const u8 = null,
+    /// Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom).
+    bbox_1000: ?[]const i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "kind", "kind", false },
+        .{ "start", "start", false },
+        .{ "end", "end", false },
+        .{ "table_id", "table_id", true },
+        .{ "grounding_label", "grounding_label", true },
+        .{ "bbox_1000", "bbox_1000", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        try jw.objectField("start");
+        try jw.write(self.start);
+        try jw.objectField("end");
+        try jw.write(self.end);
+        if (self.table_id) |value| {
+            try jw.objectField("table_id");
+            try jw.write(value);
+        }
+        if (self.grounding_label) |value| {
+            try jw.objectField("grounding_label");
+            try jw.write(value);
+        }
+        if (self.bbox_1000) |value| {
+            try jw.objectField("bbox_1000");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const DocumentTable = struct {
+    id: i64,
+    rows: i64,
+    columns: i64,
+    cells: []const DocumentTableCell,
+    origin: ?[]const u8 = null,
+    region_id: OpenApiOptionalNullable(i64) = .absent,
+    projection: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "rows", "rows", false },
+        .{ "columns", "columns", false },
+        .{ "cells", "cells", false },
+        .{ "origin", "origin", true },
+        .{ "region_id", "region_id", false },
+        .{ "projection", "projection", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        try jw.objectField("rows");
+        try jw.write(self.rows);
+        try jw.objectField("columns");
+        try jw.write(self.columns);
+        try jw.objectField("cells");
+        try jw.write(self.cells);
+        if (self.origin) |value| {
+            try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.region_id) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("region_id");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("region_id");
+                try jw.write(value);
+            },
+        }
+        if (self.projection) |value| {
+            try jw.objectField("projection");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const DocumentTableCell = struct {
+    row: i64,
+    column: i64,
+    row_span: ?i64 = null,
+    column_span: ?i64 = null,
+    /// Literal transcription or displayed cell text.
+    text: []const u8,
+    header: ?bool = null,
+    formula: ?[]const u8 = null,
+    /// Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+    shared_formula_id: ?i64 = null,
+    /// Native worksheet scalar or cached formula result.
+    value: ?std.json.Value = null,
+    bbox: OpenApiOptionalNullable([]const f64) = .absent,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "row", "row", false },
+        .{ "column", "column", false },
+        .{ "row_span", "row_span", true },
+        .{ "column_span", "column_span", true },
+        .{ "text", "text", false },
+        .{ "header", "header", true },
+        .{ "formula", "formula", true },
+        .{ "shared_formula_id", "shared_formula_id", true },
+        .{ "value", "value", true },
+        .{ "bbox", "bbox", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("row");
+        try jw.write(self.row);
+        try jw.objectField("column");
+        try jw.write(self.column);
+        if (self.row_span) |value| {
+            try jw.objectField("row_span");
+            try jw.write(value);
+        }
+        if (self.column_span) |value| {
+            try jw.objectField("column_span");
+            try jw.write(value);
+        }
+        try jw.objectField("text");
+        try jw.write(self.text);
+        if (self.header) |value| {
+            try jw.objectField("header");
+            try jw.write(value);
+        }
+        if (self.formula) |value| {
+            try jw.objectField("formula");
+            try jw.write(value);
+        }
+        if (self.shared_formula_id) |value| {
+            try jw.objectField("shared_formula_id");
+            try jw.write(value);
+        }
+        if (self.value) |value| {
+            try jw.objectField("value");
+            try jw.write(value);
+        }
+        switch (self.bbox) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("bbox");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("bbox");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 pub const DocumentTokenBox = struct {
     text: []const u8,
     /// Bounding box normalized to the same 0-1000 layout space used by training
@@ -4266,7 +4465,8 @@ pub const ReadObject = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
+    blocks: ?[]const DocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -4293,6 +4493,7 @@ pub const ReadObject = struct {
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -4375,6 +4576,10 @@ pub const ReadObject = struct {
         }
         if (self.tables) |value| {
             try jw.objectField("tables");
+            try jw.write(value);
+        }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
             try jw.write(value);
         }
         if (self.findings) |value| {
@@ -4573,7 +4778,8 @@ pub const ReadResult = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
+    blocks: ?[]const DocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -4597,6 +4803,7 @@ pub const ReadResult = struct {
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -4677,6 +4884,10 @@ pub const ReadResult = struct {
         }
         if (self.tables) |value| {
             try jw.objectField("tables");
+            try jw.write(value);
+        }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
             try jw.write(value);
         }
         if (self.findings) |value| {
@@ -4934,7 +5145,7 @@ pub const TextRegion = struct {
     /// Accepted subregions in the same source coordinate space and page text offsets.
     children: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
     /// Tables owned by this region, including cells and provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const DocumentTable = null,
     /// Structured output owned by this region.
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
