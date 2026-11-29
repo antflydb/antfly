@@ -426,6 +426,11 @@ pub fn invokeInferenceConnectionWithRequest(
             .cookies_enabled = false,
         }, &transport, null, null);
         defer response.deinit();
+        if (transport.capacityRefused(null)) {
+            const response_body = try alloc.dupe(u8, transport.refusal_body.items);
+            errdefer alloc.free(response_body);
+            return .{ .status = 503, .body = response_body, .retry_after = if (response.header("Retry-After")) |value| try alloc.dupe(u8, value) else null };
+        }
         const final = transport.final orelse return error.InferenceTransportUnavailable;
         if (!transport.parser.complete()) return error.InvalidDocumentCheckpoint;
         const response_body = try alloc.dupe(u8, final.body());
