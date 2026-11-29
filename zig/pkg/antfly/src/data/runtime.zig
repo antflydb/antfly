@@ -35126,7 +35126,14 @@ fn checkProvisionedCacheWarmup() !void {
         fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
     };
 
+    // Run the initial status refresh and catch-up in submission order.
+    var runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+        .backend = .manual,
+        .borrowed_io = .{ .general = std.testing.io },
+    });
+    defer runtime.deinit();
     var server: DataServer = .{
+        .backend_runtime = runtime.ptr(),
         .alloc = alloc,
         .store_registration = .{
             .node_id = 9,
@@ -35187,7 +35194,10 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
     }
 
-    var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
+    // Closing the transient catch-up owner can invalidate the first status.
+    // Observe the next refresh after that lifecycle change.
+    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
+    var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
     defer snapshot_statuses.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
     try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
@@ -35219,6 +35229,7 @@ fn checkProvisionedCacheWarmup() !void {
         try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
     }
 
+    const hits_before_batch = if (comptime linked_storage) server.kernel_owner_source.?.cacheStats().hit_count else 0;
     _ = try server.write_source.source().batch(alloc, "docs", .{
         .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
         .timestamp_ns = 2,
@@ -35226,7 +35237,7 @@ fn checkProvisionedCacheWarmup() !void {
     });
     if (comptime linked_storage) {
         const owner_cache = server.kernel_owner_source.?.cacheStats();
-        try std.testing.expectEqual(@as(u64, 1), owner_cache.hit_count);
+        try std.testing.expect(owner_cache.hit_count > hits_before_batch);
         try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
     } else {
         const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
