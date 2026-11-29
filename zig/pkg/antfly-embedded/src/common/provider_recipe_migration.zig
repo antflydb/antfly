@@ -46,6 +46,10 @@ fn modelIsPinned(model: []const u8) bool {
 
 // Only visit adapter-owned configuration. An object describing a schema,
 // remote source, or a prompt may itself contain `provider`, `model` and `url`.
+fn endpointField(value: Value) []const u8 {
+    return if (value == .object and value.object.contains("url")) "url" else "api_url";
+}
+
 fn compareProvider(prior: *Value, next: Value, binding: Binding, url_key: []const u8) bool {
     if (!eq(u8, stringField(prior.*, "provider") orelse return false, "antfly") or
         !modelIsPinned(stringField(prior.*, "model") orelse return false) or
@@ -65,7 +69,7 @@ fn compareProvider(prior: *Value, next: Value, binding: Binding, url_key: []cons
 }
 
 fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
-    if (eq(u8, kind, "embedding")) return compareProvider(prior, next, binding, if (prior.* == .object and prior.object.contains("endpoint")) "endpoint" else "url");
+    if (eq(u8, kind, "embedding")) return compareProvider(prior, next, binding, if (prior.* == .object and prior.object.contains("endpoint")) "endpoint" else endpointField(prior.*));
     if (eq(u8, kind, "chunk")) return compareProvider(prior, next, binding, "api_url");
     if (!eq(u8, kind, "asset") or prior.* != .object or next != .object) return false;
     const producer_type = stringField(prior.*, "type") orelse return false;
@@ -80,7 +84,7 @@ fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
             if (previous.* != .object or updated != .object) continue;
             const old_provider = previous.object.getPtr(path[1]) orelse continue;
             const new_provider = updated.object.get(path[1]) orelse continue;
-            changed = compareProvider(old_provider, new_provider, binding, if (old_provider.* == .object and old_provider.object.contains("url")) "url" else "api_url") or changed;
+            changed = compareProvider(old_provider, new_provider, binding, endpointField(old_provider.*)) or changed;
         }
         return changed;
     }
@@ -90,7 +94,7 @@ fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
         }
     }
     for ([_][]const u8{ "reader", "generator", "extractor", "transcriber" }) |tag| {
-        if (eq(u8, tag, producer_type)) return compareProvider(before, after, binding, if (before.* == .object and before.object.contains("url")) "url" else "api_url");
+        if (eq(u8, tag, producer_type)) return compareProvider(before, after, binding, endpointField(before.*));
     }
     return false;
 }
@@ -103,12 +107,12 @@ pub fn sameEmbeddingOwner(alloc: std.mem.Allocator, installed: Value, requested:
     if (!eq(u8, stringField(installed, "type") orelse return false, "embeddings")) return false;
     const current = requested.object.get("embedder") orelse return false;
     const prior = installed.object.get("embedder") orelse return false;
-    if (prior != .object or prior.object.get("url") == null) return false;
+    if (prior != .object or prior.object.get(endpointField(prior)) == null) return false;
     const copy = try std.json.Stringify.valueAlloc(alloc, installed, .{});
     defer alloc.free(copy);
     var parsed = try std.json.parseFromSlice(Value, alloc, copy, .{});
     defer parsed.deinit();
-    if (!compareProvider(parsed.value.object.getPtr("embedder").?, current, binding, "url")) return false;
+    if (!compareProvider(parsed.value.object.getPtr("embedder").?, current, binding, endpointField(prior))) return false;
     _ = parsed.value.object.orderedRemove("semantic_producer");
     // Admission can materialize a dimension omitted from the public request.
     // With an unchanged pinned computation and no new dimension declaration,
@@ -167,6 +171,17 @@ test "equivalent embedding owner preserves catalog identity only for an unchange
     defer next.deinit();
     const route = Binding{ .logical = "https://public.test/ai/v1", .transport = "https://private.test/ai/v1" };
     try std.testing.expect(try sameEmbeddingOwner(a, old.value, next.value, route));
+    const alias_raw = try std.mem.replaceOwned(u8, a, raw, "\"url\"", "\"api_url\"");
+    defer a.free(alias_raw);
+    var alias = try std.json.parseFromSlice(Value, a, alias_raw, .{});
+    defer alias.deinit();
+    try std.testing.expect(try sameEmbeddingOwner(a, alias.value, next.value, route));
+    const shadowed = try std.mem.replaceOwned(u8, a, raw, "\"url\"", "\"api_url\":\"https://other.test/ai/v1\",\"url\"");
+    defer a.free(shadowed);
+    var ambiguous = try std.json.parseFromSlice(Value, a, shadowed, .{});
+    defer ambiguous.deinit();
+    try std.testing.expect(!try sameEmbeddingOwner(a, ambiguous.value, next.value, route));
+
     next.value.object.getPtr("dimension").?.* = .{ .integer = 4 };
     try std.testing.expect(!try sameEmbeddingOwner(a, old.value, next.value, route));
 }
