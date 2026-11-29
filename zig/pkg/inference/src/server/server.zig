@@ -18700,15 +18700,11 @@ pub const Node = struct {
         if (native_host_reservation != 0 and !native_resume) {
             admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(.{ .host_scratch_bytes = native_host_reservation });
         }
-        if (generateMessagesHaveMedia(effective_messages)) {
-            admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(
-                try model_manager_mod.projectorRunAdmissionAmounts(
-                    model.manifest,
-                    backend_kind,
-                    prompt_estimate.?.media_admission,
-                ),
-            );
-        }
+        const projector_amounts = if (generateMessagesHaveMedia(effective_messages))
+            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend_kind, prompt_estimate.?.media_admission)
+        else
+            runtime.tier.memory.AdmissionAmounts{};
+        admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(projector_amounts);
         const admission_request_count: usize = if (draft_resource_estimate) |estimate| blk: {
             const draft_backend_class: runtime.tier.memory.BackendClass =
                 if (draft_backend_kind.? == .native) .cpu else .gpu;
@@ -19167,6 +19163,13 @@ pub const Node = struct {
             .model_dir = model_path,
             .gguf_projector_path = model.manifest.gguf_projector_path,
             .projector_store = projector_store,
+            .projector_mapping_admission = if (backend_kind == .metal and projector_amounts.host_weight_bytes != 0)
+                if (admission_lease.resources) |*lease| .{
+                    .lease = lease,
+                    .mapped_bytes = projector_amounts.host_weight_bytes,
+                } else null
+            else
+                null,
             .projector_store_error = projector_store_error,
             .decode_state = &decode_state,
             .scheduler = if (use_scheduler) model.native_generate_coordinator else null,

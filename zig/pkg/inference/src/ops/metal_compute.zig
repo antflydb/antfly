@@ -1515,13 +1515,73 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         _ = preparedBackendIdentity(cb) orelse return null;
         return parameterIdentity(toBuf(tensor));
     }
+    pub const ProjectorMappingScope = struct {
+        compute: *MetalCompute,
+
+        pub fn deinit(self: ProjectorMappingScope) void {
+            self.compute.admitted_projector_mapping = null;
+        }
+    };
+
+    /// The request retains both the lease and the model through this scope.
+    pub fn bindAdmittedProjectorMapping(
+        cb: *const ops.ComputeBackend,
+        source: *@import("../models/tensor_store.zig").GgufStore,
+        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
+        admitted_mapping_bytes: usize,
+    ) ?ProjectorMappingScope {
+        _ = preparedBackendIdentity(cb) orelse return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const store = self.data.tensor_store orelse return null;
+        const cache = self.data.tier_cache orelse return null;
+        const admission = cache.admission orelse return null;
+        if (self.admitted_projector_mapping != null or store.auxiliaryGgufStore() != source or
+            lease.controller != admission.controller or source.mmap_region == null) return null;
+        const mapping = source.tensorStore().ggufArtifactBytes() orelse return null;
+        if (mapping.len == 0 or mapping.len != admitted_mapping_bytes or lease.amounts.host_weight_bytes < admitted_mapping_bytes) return null;
+        self.admitted_projector_mapping = source;
+        return .{ .compute = self };
+    }
+
+    fn borrowAdmittedNativeProjectorWeight(self: *MetalCompute, store: @import("../models/tensor_store.zig").TensorStore, source: *const @import("../models/tensor_store.zig").GgufStore, name: []const u8) !?CT {
+        self.data.prefetch.lock();
+        defer self.data.prefetch.unlock();
+        const entry = self.data.lazy_weights.getPtr(name) orelse return null;
+        const descriptor = entry.tensor_ref.gguf_dense orelse return null;
+        if (descriptor.store != source or entry.quantize_q8_0 or entry.quantized_storage != null or self.data.jina_lora_adapter != null) return null;
+        const mapped = store.mappedGgufDense(&entry.tensor_ref) orelse return null;
+        if ((mapped.dtype != .bf16 and mapped.dtype != .f16) or mapped.dimensions.len != 2) return null;
+        const rows = std.math.cast(i64, mapped.dimensions[1]) orelse return error.InvalidTensorShape;
+        const cols = std.math.cast(i64, mapped.dimensions[0]) orelse return error.InvalidTensorShape;
+        const shape = try self.allocator.dupe(i64, &.{ rows, cols });
+        errdefer self.allocator.free(shape);
+        entry.pin_count += 1;
+        errdefer entry.pin_count -= 1;
+        const handle = try self.makeWeightBuf(&.{}, false, shape, entry, null, null);
+        const buf = toBuf(handle);
+        buf.native_dense_bytes = mapped.payload;
+        buf.native_dense_dtype = mapped.dtype;
+        buf.native_dense_mmap_source_bytes = mapped.mapping;
+        return handle;
+    }
+
     pub fn borrowProjectorWeight(cb: *const ops.ComputeBackend, source: *const @import("../models/tensor_store.zig").GgufStore, name: []const u8) !?CT {
         _ = preparedBackendIdentity(cb) orelse return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const store = self.data.tensor_store orelse return null;
         if (!store.resolvesAuxiliaryTensor(source, name)) return null;
+        if (self.admitted_projector_mapping == source) {
+            try cb.checkExecutionControl();
+            if (try self.borrowAdmittedNativeProjectorWeight(store, source, name)) |weight| return weight;
+        }
         return cb.getWeight(name) catch |err| switch (err) {
             error.MissingWeight => null,
+            error.ResourceTemporarilyUnavailable => {
+                if (getenvBool("TERMITE_METAL_TRACE_DENSE_LINEAR_PREPARE")) {
+                    std.debug.print("metal_projector_weight_admission_denied: name={s}\n", .{name});
+                }
+                return err;
+            },
             else => return err,
         };
     }
@@ -2020,6 +2080,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     embedding_bindings_enabled: bool = false,
     embedding_workspace: ?*@import("metal_embedding_bindings.zig").Workspace = null,
     embedding_vision_workspace: ?*@import("metal_embedding_bindings.zig").VisionWorkspace = null,
+    admitted_projector_mapping: ?*const @import("../models/tensor_store.zig").GgufStore = null,
     data: *WeightStore,
     provider: if (false) ?mlx_quant.Provider else void =
         if (false) null else {},

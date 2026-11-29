@@ -64,7 +64,7 @@ pub const LazyTensorRef = struct {
     /// For fused gate+up tensors: 0 = first half (w1/gate), 1 = second half (w3/up).
     fused_gate_up_index: u8 = 0,
 
-    gguf_f32: ?struct { store: *const GgufStore, index: usize } = null,
+    gguf_dense: ?struct { store: *const GgufStore, index: usize } = null,
 
     pub fn deinit(self: *LazyTensorRef, allocator: std.mem.Allocator) void {
         allocator.free(self.name);
@@ -238,37 +238,53 @@ pub const TensorStore = struct {
         return owner.projector == source and owner.hasProjectorTensor(name);
     }
 
-    /// Verify the payload and layout of an exact read-only GGUF mapping.
-    pub fn matchesMappedGgufF32(self: TensorStore, ref: *const LazyTensorRef, actual: *const @import("../backends/tensor.zig").Tensor) bool {
-        if (actual.dtype != .f32 or actual.owns_data or ref.quantized or
-            ref.packed_expert_index != null or ref.packed_expert_count != 0 or
-            ref.fused_gate_up or ref.fused_gate_up_index != 0) return false;
+    pub const MappedGgufDense = struct {
+        mapping: []const u8,
+        payload: []const u8,
+        dimensions: []const u64,
+        dtype: DType,
+    };
+
+    /// Resolve one exact immutable GGUF extent without a catalog scan or
+    /// payload materialization. The caller retains this store during use.
+    pub fn mappedGgufDense(self: TensorStore, ref: *const LazyTensorRef) ?MappedGgufDense {
+        if (ref.quantized or ref.packed_expert_index != null or ref.packed_expert_count != 0 or
+            ref.fused_gate_up or ref.fused_gate_up_index != 0) return null;
         const name = ref.source_name orelse ref.name;
-        if (!std.mem.eql(u8, name, ref.name) or !std.mem.eql(u8, name, actual.name)) return false;
-        const descriptor = ref.gguf_f32 orelse return false;
+        if (!std.mem.eql(u8, name, ref.name)) return null;
+        const descriptor = ref.gguf_dense orelse return null;
         const source = descriptor.store;
         if (self.vtable == &GgufStore.vtable) {
-            if (self.ptr != @as(*const anyopaque, @ptrCast(source))) return false;
+            if (self.ptr != @as(*const anyopaque, @ptrCast(source))) return null;
         } else if (self.vtable == &CompositeProjectorStore.vtable) {
             const composite: *const CompositeProjectorStore = @ptrCast(@alignCast(self.ptr));
-            if (source != composite.primary and source != composite.projector) return false;
-        } else return false;
-        if (source.mmap_region == null) return false;
-        const mapped = actual.mmap_source_bytes orelse return false;
-        const raw = source.rawData();
-        if (mapped.ptr != raw.ptr or mapped.len != raw.len) return false;
-        if (descriptor.index >= source.parsed.tensors.len) return false;
+            if (source != composite.primary and source != composite.projector) return null;
+        } else return null;
+        if (source.mmap_region == null or descriptor.index >= source.parsed.tensors.len) return null;
         const tensor = &source.parsed.tensors[descriptor.index];
-        if (!std.mem.eql(u8, tensor.name, name)) return false;
-        if (tensor.tensor_type != .known or tensor.tensor_type.known != .F32 or actual.shape.len != tensor.dimensions.len) return false;
+        if (!std.mem.eql(u8, tensor.name, name)) return null;
+        const dtype = ggufDenseTensorDType(tensor.tensor_type) orelse return null;
+        const bytes = gguf_mod.tensor_types.byteLen(tensor.tensor_type, tensor.dimensions) orelse return null;
+        if (ref.byte_len != bytes) return null;
+        const offset = std.math.cast(usize, tensor.data_offset) orelse return null;
+        const raw = source.rawData();
+        if (offset > raw.len or ref.byte_len > raw.len - offset) return null;
+        const payload = raw[offset..][0..ref.byte_len];
+        if (@intFromPtr(payload.ptr) % dtype.byteSize() != 0) return null;
+        return .{ .mapping = raw, .payload = payload, .dimensions = tensor.dimensions, .dtype = dtype };
+    }
+
+    pub fn matchesMappedGgufF32(self: TensorStore, ref: *const LazyTensorRef, actual: *const @import("../backends/tensor.zig").Tensor) bool {
+        if (actual.dtype != .f32 or actual.owns_data or !std.mem.eql(u8, ref.name, actual.name)) return false;
+        const expected = self.mappedGgufDense(ref) orelse return false;
+        const mapped = actual.mmap_source_bytes orelse return false;
+        if (expected.dtype != .f32 or mapped.ptr != expected.mapping.ptr or mapped.len != expected.mapping.len or
+            actual.data.ptr != expected.payload.ptr or actual.data.len != expected.payload.len or
+            actual.shape.len != expected.dimensions.len) return false;
         for (actual.shape, 0..) |axis, i| {
-            if ((std.math.cast(u64, axis) orelse return false) != tensor.dimensions[tensor.dimensions.len - 1 - i]) return false;
+            if ((std.math.cast(u64, axis) orelse return false) != expected.dimensions[expected.dimensions.len - 1 - i]) return false;
         }
-        const bytes = gguf_mod.tensor_types.byteLen(tensor.tensor_type, tensor.dimensions) orelse return false;
-        if (actual.data.len != bytes or ref.byte_len != bytes) return false;
-        const offset = std.math.cast(usize, tensor.data_offset) orelse return false;
-        if (offset > raw.len or actual.data.len > raw.len - offset) return false;
-        return actual.data.ptr == raw[offset..].ptr and actual.asFloat32IfAligned() != null;
+        return true;
     }
 
     pub fn kind(self: TensorStore) StoreKind {
@@ -743,7 +759,7 @@ pub const GgufStore = struct {
             .name = try allocator.dupe(u8, name),
             .byte_len = @intCast(byte_len_u64),
             .quantized = tensor.tensor_type.isQuantized(),
-            .gguf_f32 = if (self.mmap_region != null and tensor.tensor_type == .known and tensor.tensor_type.known == .F32) .{
+            .gguf_dense = if (self.mmap_region != null and ggufDenseTensorDType(tensor.tensor_type) != null) .{
                 .store = self,
                 .index = (@intFromPtr(tensor) - @intFromPtr(self.parsed.tensors.ptr)) / @sizeOf(gguf_mod.format.TensorInfo),
             } else null,
@@ -1912,9 +1928,9 @@ test "open gguf checkpoint with its gemma4 audio projector from manifest" {
     foreign_payload.data = primary_loaded.tensor.data;
     try std.testing.expect(!store.matchesMappedGgufF32(&audio_ref, &foreign_payload));
     var wrong_index = audio_ref;
-    wrong_index.gguf_f32.?.index += 1;
+    wrong_index.gguf_dense.?.index += 1;
     try std.testing.expect(!store.matchesMappedGgufF32(&wrong_index, &audio.tensor));
-    wrong_index.gguf_f32.?.index = std.math.maxInt(usize);
+    wrong_index.gguf_dense.?.index = std.math.maxInt(usize);
     try std.testing.expect(!store.matchesMappedGgufF32(&wrong_index, &audio.tensor));
     const auxiliary = (try store.auxiliaryTensorNames(allocator)) orelse return error.TestUnexpectedResult;
     defer allocator.free(auxiliary);

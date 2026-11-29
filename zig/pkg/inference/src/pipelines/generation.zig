@@ -2560,6 +2560,10 @@ pub const NativeGenerationPipeline = struct {
     /// The model's open projector file for Gemma media prompts. Null makes
     /// the pipeline open (and parse) the projector for the request.
     projector_store: ?*gemma4_projector.ProjectorStore = null,
+    projector_mapping_admission: ?struct {
+        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
+        mapped_bytes: usize,
+    } = null,
     /// Preserve cached acquisition failures for media without penalizing a
     /// text-only request or retrying through an unbound pathname fallback.
     projector_store_error: ?anyerror = null,
@@ -3310,6 +3314,15 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (request_projector) |store| store.close();
                     const projector = if (self.projector_store != null) self.projector_store else request_projector;
+                    const mapping_scope = if (comptime @import("build_options").enable_metal) scoped: {
+                        const store = projector orelse break :scoped null;
+                        const admission = self.projector_mapping_admission orelse break :scoped null;
+                        if (store.owns_gguf) break :scoped null;
+                        break :scoped @import("../ops/metal_compute.zig").MetalCompute.bindAdmittedProjectorMapping(&self.cb, store.gguf, admission.lease, admission.mapped_bytes);
+                    } else null;
+                    defer if (comptime @import("build_options").enable_metal) {
+                        if (mapping_scope) |scope| scope.deinit();
+                    };
                     var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&self.cb, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
                     defer if (projected_video) |*video| video.deinit();
                     var compiled_images = if (pjrt_session != null and images.len != 0)

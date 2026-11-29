@@ -1937,6 +1937,7 @@ const CudaGraphReplaySlot = struct {
     temp_arena_generation: u64 = 0,
     captured_temp_allocation_count: usize = 0,
     captured_temp_slot_start: ?usize = null,
+    captured_temp_period: usize = 0,
 
     fn bankStorage(bank: ?*ops.physical_storage.Lease) buffer_mod.DeviceBuffer {
         return if (bank) |lease| tensorFromCt(lease.tensor).buffer else .{};
@@ -6656,7 +6657,7 @@ pub const CudaCompute = struct {
     debug_cuda_decode_scalars_auto_advance_blocked: bool = false,
     debug_cuda_decode_scalars_upload_deferred: bool = false,
     debug_cuda_graph_decode_kv_seq_len: usize = 0,
-    debug_cuda_graph_capture_temp_seq_begin: usize = 0,
+    debug_cuda_graph_capture_workspace: CaptureWorkspace = .{},
     debug_cuda_graph_capture_used_ordinary_scratch: bool = false,
     generated_gqa_score_prework_templates: std.ArrayListUnmanaged(kernels_mod.GeneratedGqaScorePreworkRequest) = .empty,
     debug_cuda_graph_prepared_attention_topology: [3]u8 = .{ 0, 0, 0 },
@@ -17482,6 +17483,28 @@ fn cudaTempArenaAutoplanEnabled(capture_gates: CudaCaptureGateConfig) bool {
 
 // Resolved once at CudaCompute.init: these settings gate every temporary
 // allocation under temp_buffer_mutex and getenv is a linear scan of environ.
+const CaptureWorkspace = struct {
+    sequence: usize = 0,
+    generation: u64 = 0,
+    period: usize = 0,
+    skip: usize = 0,
+
+    fn snapshot(self: *const CudaCompute) CaptureWorkspace {
+        return .{
+            .sequence = self.temp_trace_seq,
+            .generation = self.temp_arena_generation,
+            .period = cudaEffectiveTempSlotPeriod(self),
+            .skip = cudaEffectiveTempSlotSkip(self),
+        };
+    }
+
+    fn matches(self: CaptureWorkspace, compute: *const CudaCompute) bool {
+        return self.generation == compute.temp_arena_generation and
+            self.period == cudaEffectiveTempSlotPeriod(compute) and
+            self.skip == cudaEffectiveTempSlotSkip(compute);
+    }
+};
+
 const CudaTempSlotConfig = struct {
     autoplan_enabled: bool = false,
     configured_period: usize = 0,
@@ -19671,7 +19694,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     try self.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     capture_started = true;
     self.debug_cuda_graph_capture_active = true;
-    self.debug_cuda_graph_capture_temp_seq_begin = self.temp_trace_seq;
+    self.debug_cuda_graph_capture_workspace = CaptureWorkspace.snapshot(self);
     self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_active_slot = active_slot_idx;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance = false;
@@ -19870,6 +19893,7 @@ fn resetCudaGraphReplaySlotMetadataWithCleanup(self: *CudaCompute, slot: *CudaGr
     slot.temp_arena_generation = 0;
     slot.captured_temp_allocation_count = 0;
     slot.captured_temp_slot_start = null;
+    slot.captured_temp_period = 0;
 }
 
 fn resetCudaGraphReplaySlotMetadataKeepExec(self: *CudaCompute, slot: *CudaGraphReplaySlot) void {
@@ -20036,7 +20060,7 @@ fn clearDebugCudaGraphCaptureState(self: *CudaCompute) void {
     self.debug_cuda_graph_capture_active = false;
     self.debug_cuda_graph_capture_disabled = false;
     self.debug_cuda_graph_active_slot = null;
-    self.debug_cuda_graph_capture_temp_seq_begin = 0;
+    self.debug_cuda_graph_capture_workspace = .{};
     self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_prepared_output_kind = .tensor;
 }
@@ -20284,7 +20308,7 @@ fn resetDebugCudaGraphRequestStateWithCleanup(self: *CudaCompute, current: Cache
     self.debug_cuda_decode_scalars_upload_deferred = false;
     self.debug_cuda_graph_decode_kv_seq_len = 0;
     self.debug_cuda_graph_capture_inhibit_once = false;
-    self.debug_cuda_graph_capture_temp_seq_begin = 0;
+    self.debug_cuda_graph_capture_workspace = .{};
     self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_prepared_attention_topology = .{ 0, 0, 0 };
     self.generated_gqa_score_prework_templates.clearRetainingCapacity();
@@ -20833,7 +20857,7 @@ fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraph
         // The ordinary scratch cache cannot attest a stable address, even
         // when both the recorded and current pinned ordinals are absent.
         const current_start = pinnedTempSlotIndex(self, self.temp_trace_seq) orelse return .stale;
-        if (slot.captured_temp_slot_start != current_start) return .stale;
+        if (slot.captured_temp_period != cudaEffectiveTempSlotPeriod(self) or slot.captured_temp_slot_start != current_start) return .stale;
         if (!pinnedTempReplayRangeIdle(self, current_start, slot.captured_temp_allocation_count)) return .borrowed;
     }
     if (check_trace and slot.captured_temp_allocation_count != 0 and self.temp_slot_config.autoplan_enabled and !self.temp_arena_planner.canGraphReplay(
@@ -21007,8 +21031,15 @@ test "CUDA replay retains input storage while retiring an exec at its addressabl
     compute.temp_slot_config.configured_skip = 10;
     slot.captured_temp_allocation_count = 1;
     slot.captured_temp_slot_start = 0;
+    slot.captured_temp_period = 2;
     compute.temp_trace_seq = 12;
     try std.testing.expectEqual(.ready, cudaGraphReplayArenaStatus(&compute, slot));
+    const capture_workspace = CaptureWorkspace.snapshot(&compute);
+    compute.temp_slot_config.configured_period = 1;
+    try std.testing.expect(!capture_workspace.matches(&compute));
+    try std.testing.expectEqual(.stale, cudaGraphReplayArenaStatus(&compute, slot));
+    compute.temp_slot_config.configured_period = 2;
+    try std.testing.expect(capture_workspace.matches(&compute));
     var busy_scratch = (try allocPinnedTempSlot(&compute, 12, 64)).?;
     defer _ = releasePinnedTempSlot(&compute, &busy_scratch);
     try std.testing.expectEqual(.borrowed, cudaGraphReplayArenaStatus(&compute, slot));
@@ -21252,14 +21283,16 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (!self.debug_cuda_graph_capture_active) return;
     const slot_idx = self.debug_cuda_graph_active_slot orelse 0;
-    const capture_sequence_valid = self.temp_trace_seq >= self.debug_cuda_graph_capture_temp_seq_begin;
+    const capture_workspace = self.debug_cuda_graph_capture_workspace;
+    const capture_sequence_valid = self.temp_trace_seq >= capture_workspace.sequence;
     const captured_temp_allocation_count = if (capture_sequence_valid)
-        self.temp_trace_seq - self.debug_cuda_graph_capture_temp_seq_begin
+        self.temp_trace_seq - capture_workspace.sequence
     else
         0;
-    const captured_temp_slot_start = pinnedTempSlotIndex(self, self.debug_cuda_graph_capture_temp_seq_begin);
+    const captured_temp_slot_start = pinnedTempSlotIndex(self, capture_workspace.sequence);
     const scratch_can_persist = !self.debug_cuda_graph_capture_used_ordinary_scratch and
-        (captured_temp_allocation_count == 0 or captured_temp_slot_start != null);
+        (captured_temp_allocation_count == 0 or
+            (captured_temp_slot_start != null and capture_workspace.matches(self)));
     const captured_attention_topology = generatedGqaAttentionTopology(self, self.debug_cuda_graph_decode_kv_seq_len);
     const attention_topology_stable = std.mem.eql(
         u8,
@@ -21310,6 +21343,7 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
                 slot.temp_arena_generation = self.temp_arena_generation;
                 slot.captured_temp_allocation_count = captured_temp_allocation_count;
                 slot.captured_temp_slot_start = captured_temp_slot_start;
+                slot.captured_temp_period = capture_workspace.period;
                 try replayCapturedDebugGraphWithUpdate(self, slot_idx, graph);
                 // Updating an exec may replace all of its addresses. Retire
                 // previous owners only after their last launch has completed.
@@ -21355,11 +21389,11 @@ test "CUDA decoder capture executes ordinary scratch once without publishing an 
         try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
         compute.debug_cuda_graph_capture_active = true;
         compute.debug_cuda_graph_active_slot = 0;
-        compute.debug_cuda_graph_capture_temp_seq_begin = compute.temp_trace_seq;
+        compute.debug_cuda_graph_capture_workspace = CaptureWorkspace.snapshot(&compute);
         compute.debug_cuda_graph_prepared_attention_topology = generatedGqaAttentionTopology(&compute, compute.debug_cuda_graph_decode_kv_seq_len);
         errdefer debugCudaGraphCaptureEnd(&compute, false) catch {};
         var scratch = try allocDeviceBufferOrdinaryWithPolicy(&compute, 16, policy);
-        try std.testing.expectEqual(@as(usize, @intFromBool(policy == .required)), compute.temp_trace_seq - compute.debug_cuda_graph_capture_temp_seq_begin);
+        try std.testing.expectEqual(@as(usize, @intFromBool(policy == .required)), compute.temp_trace_seq - compute.debug_cuda_graph_capture_workspace.sequence);
         defer releaseDeviceBuffer(&compute, &scratch);
         try std.testing.expectEqual(address, scratch.ptr);
         try compute.kernels.launchFillF32(&compute.ctx, scratch, 4, 7);
