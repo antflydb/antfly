@@ -1441,48 +1441,115 @@ pub const Store = struct {
     const InventoryTotals = struct { count: u64, bytes: u64 };
 
     fn inventoryRetainedPayloads(self: *Store) !void {
-        var unique = std.AutoHashMap(payload.Digest, u32).init(self.alloc);
-        defer unique.deinit();
-        const totals = try self.inventoryInto(&self.opened, &unique);
+        const totals = try self.physicalInventory(&self.opened);
         self.stats.retained_payloads = totals.count;
         self.stats.retained_payload_bytes = totals.bytes;
     }
 
-    fn inventoryInto(self: *Store, opened: *const native.Opened, unique: anytype) !InventoryTotals {
+    fn physicalInventory(self: *Store, opened: *const native.Opened) !InventoryTotals {
         const started = time.monotonicNs();
         defer self.stats.inventory_update_ns += time.monotonicNs() -| started;
         self.stats.inventory_updates += 1;
-        const FullInventory = struct {
-            fn put(map: @TypeOf(unique), key: []const u8, dims: u32) !void {
-                if (key.len != 32) return error.InvalidVectorReference;
-                try map.put(key[0..32].*, dims);
+        return InventoryMerge.count(self.alloc, opened, &self.stats.inventory_rows_scanned);
+    }
+
+    // Immutable blocks, the replay index and the persistent WAL tree are all
+    // ordered by (hash, full key). Merge metadata without retaining a digest
+    // per payload or reading the vector bodies. Count physical upserts even
+    // when a later tombstone hides them from logical reads.
+    const InventoryMerge = struct {
+        const Wal = @import("vector_wal_view.zig");
+        const Stream = union(enum) { block: usize, replay, tree };
+        const Head = struct {
+            stream: Stream,
+            pos: usize,
+            hash: u64,
+            key: []const u8,
+            dims: ?u32,
+
+            fn order(_: void, a: Head, b: Head) std.math.Order {
+                if (a.hash != b.hash) return std.math.order(a.hash, b.hash);
+                return std.mem.order(u8, a.key, b.key);
             }
-            fn tree(map: @TypeOf(unique), node: ?*@import("vector_wal_view.zig").Node) anyerror!void {
-                if (node) |n| {
-                    try tree(map, n.left);
-                    if (n.record.kind == .upsert) try put(map, n.record.key, n.record.dims);
-                    try tree(map, n.right);
+
+            fn block(opened: *const native.Opened, index: usize, pos: usize) Head {
+                const row = opened.readers[index].sourceIdentityAt(pos);
+                return .{ .stream = .{ .block = index }, .pos = pos, .hash = row.hash, .key = row.key, .dims = if (row.vector) row.dims else null };
+            }
+            fn wal(stream: Stream, pos: usize, row: Wal.Record) Head {
+                return .{ .stream = stream, .pos = pos, .hash = row.key_hash, .key = row.key, .dims = if (row.kind == .upsert) row.dims else null };
+            }
+        };
+
+        alloc: Allocator,
+        opened: *const native.Opened,
+        heads: std.PriorityQueue(Head, void, Head.order) = .empty,
+        parents: std.ArrayList(*Wal.Node) = .empty,
+        totals: InventoryTotals = .{ .count = 0, .bytes = 0 },
+
+        fn count(alloc: Allocator, opened: *const native.Opened, rows_scanned: *u64) !InventoryTotals {
+            var m = InventoryMerge{ .alloc = alloc, .opened = opened };
+            defer m.heads.deinit(alloc);
+            defer m.parents.deinit(alloc);
+            if (opened.wal_order.items.len == 0 and opened.wal_tree == null) {
+                // Shards have disjoint hash spaces. Most reopened stores have
+                // a checkpointed WAL, so only one shard's cursors are needed.
+                for (opened.shard_offsets[0 .. opened.shard_offsets.len - 1], opened.shard_offsets[1..]) |lo, hi| {
+                    try m.addBlocks(opened.reader_order[lo..hi]);
+                    try m.drain(rows_scanned);
+                }
+            } else {
+                try m.addBlocks(opened.reader_order);
+                try m.addReplay(0);
+                try m.addTree(opened.wal_tree);
+                try m.drain(rows_scanned);
+            }
+            return m.totals;
+        }
+
+        fn addBlocks(m: *InventoryMerge, readers: []const usize) !void {
+            for (readers) |i| {
+                if (m.opened.readers[i].count != 0) try m.heads.push(m.alloc, Head.block(m.opened, i, 0));
+            }
+        }
+
+        fn addReplay(m: *InventoryMerge, pos: usize) !void {
+            if (pos < m.opened.wal_order.items.len) {
+                const row = m.opened.wal.records.items[m.opened.wal_order.items[pos]];
+                try m.heads.push(m.alloc, Head.wal(.replay, pos, row));
+            }
+        }
+
+        fn addTree(m: *InventoryMerge, root: ?*Wal.Node) !void {
+            var next = root;
+            while (next) |n| : (next = n.left) try m.parents.append(m.alloc, n);
+            if (m.parents.getLastOrNull()) |n| try m.heads.push(m.alloc, Head.wal(.tree, 0, n.record));
+        }
+
+        fn drain(m: *InventoryMerge, rows_scanned: *u64) !void {
+            var previous: ?[]const u8 = null;
+            while (m.heads.pop()) |head| {
+                if (head.dims) |dims| {
+                    if (head.key.len != @sizeOf(payload.Digest)) return error.InvalidVectorReference;
+                    // The payload digest includes its envelope and dimensions.
+                    if (previous == null or !std.mem.eql(u8, previous.?, head.key)) {
+                        m.totals.count += 1;
+                        m.totals.bytes += @as(u64, dims) * 4;
+                        previous = head.key;
+                    }
+                }
+                switch (head.stream) {
+                    .block => |i| {
+                        rows_scanned.* += 1;
+                        if (head.pos + 1 < m.opened.readers[i].count)
+                            try m.heads.push(m.alloc, Head.block(m.opened, i, head.pos + 1));
+                    },
+                    .replay => try m.addReplay(head.pos + 1),
+                    .tree => try m.addTree(m.parents.pop().?.right),
                 }
             }
-        };
-        unique.clearRetainingCapacity();
-        if (@TypeOf(unique) == *LiveSet) {
-            if (self.bitmap_marking) try unique.enableBitmapsMode(opened, self.bitmap_locator);
         }
-        for (opened.readers) |reader| for (0..reader.count) |i| {
-            const entry = reader.sourceIdentityAt(i);
-            self.stats.inventory_rows_scanned += 1;
-            if (entry.vector) try FullInventory.put(unique, entry.key, entry.dims);
-        };
-        for (opened.wal.records.items) |record| {
-            if (record.kind == .upsert) try FullInventory.put(unique, record.key, record.dims);
-        }
-        try FullInventory.tree(unique, opened.wal_tree);
-        var bytes: u64 = 0;
-        var it = unique.valueIterator();
-        while (it.next()) |dims| bytes += @as(u64, dims.*) * 4;
-        return .{ .count = unique.count(), .bytes = bytes };
-    }
+    };
 
     pub fn deinit(self: *Store) void {
         std.debug.assert(self.active_sessions.load(.acquire) == 0);
@@ -3137,11 +3204,8 @@ pub const Store = struct {
         var next = try prepared.openReadersValidated(self.alloc, &self.opened, collection.validated.items);
         var next_owned = true;
         defer if (next_owned) next.deinit();
-        // The mark is no longer needed once copying completes. Reuse its
-        // capacity for control-mode physical accounting rather than allocate
-        // another corpus-sized map while retaining the original one.
         const totals = if (!self.incremental_inventory and collection.selected != null)
-            try self.inventoryInto(&next, &collection.live)
+            try self.physicalInventory(&next)
         else
             null;
         try self.prepareOpened(&next);
@@ -3625,6 +3689,61 @@ test "source vector payloads collect obsolete versions only after readers retire
     try txn.commit();
     try std.testing.expect(try source.collect(&raw));
     try std.testing.expectEqual(@as(u64, 0), source.statsSnapshot().live_payloads_at_collection);
+}
+
+test "source vector payloads physical inventory uses bounded scratch across segments, WAL and tombstones" {
+    const a = std.testing.allocator;
+    var memory = lsm.MemoryStorage.init(a);
+    defer memory.deinit();
+    const root = "/source-inventory";
+    var writer = try native.Store.open(a, memory.storage(), root);
+    defer writer.deinit();
+    try writer.publishEmptyBase(1, 0, .{ .shard_count = 2, .encoding = .float32 });
+
+    var keys: [1025]payload.Digest = undefined;
+    for (&keys, 0..) |*key, i| {
+        key.* = @splat(0);
+        std.mem.writeInt(u32, key[0..4], @intCast(i), .little);
+    }
+    var rows: [1024]native.BatchRecord = undefined;
+    for (&rows, keys[0..rows.len]) |*row, *key|
+        row.* = .{ .kind = .upsert, .key = key, .source_sequence = 1, .revision = 1, .vector = &.{ 1, 2 } };
+    try writer.appendBatch(1, &rows, 1, .{});
+    var opened = try native.Store.openWithBlocks(a, memory.storage(), root);
+    defer opened.deinit();
+    try std.testing.expect(try opened.checkpointWalToDeltaWithPolicy(true, true));
+    // A second immutable generation repeats an identity already in the first.
+    try opened.store.appendBatch(2, &.{.{ .kind = .upsert, .key = &keys[0], .source_sequence = 2, .revision = 1, .vector = &.{ 1, 2 } }}, 2, .{});
+    var second = try native.Store.openWithBlocks(a, memory.storage(), root);
+    defer second.deinit();
+    try std.testing.expect(try second.checkpointWalToDeltaWithPolicy(true, true));
+
+    const Check = struct {
+        fn run(snapshot: *const native.Opened, expected_count: u64, expected_bytes: u64) !void {
+            // The previous full digest map needs tens of KiB for this corpus.
+            var scratch: [4096]u8 = undefined;
+            var fixed = std.heap.FixedBufferAllocator.init(&scratch);
+            var scanned: u64 = 0;
+            const totals = try Store.InventoryMerge.count(fixed.allocator(), snapshot, &scanned);
+            try std.testing.expectEqual(expected_count, totals.count);
+            try std.testing.expectEqual(expected_bytes, totals.bytes);
+            try std.testing.expectEqual(@as(u64, 1025), scanned);
+        }
+    };
+    var immutable = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
+    defer immutable.deinit();
+    try Check.run(&immutable, 1024, 8192);
+    try second.store.appendBatch(3, &.{
+        .{ .kind = .upsert, .key = &keys[0], .source_sequence = 3, .revision = 1, .vector = &.{ 1, 2 } },
+        .{ .kind = .tombstone, .key = &keys[1], .source_sequence = 3, .revision = 1 },
+        .{ .kind = .upsert, .key = &keys[1024], .source_sequence = 3, .revision = 1, .vector = &.{ 1, 2, 3 } },
+    }, 3, .{});
+    var flat = try native.Store.openReadOnlyWithBlocks(a, memory.storage(), root);
+    defer flat.deinit();
+    try Check.run(&flat, 1025, 8204);
+    var tree = try flat.clone(a);
+    defer tree.deinit();
+    try Check.run(&tree, 1025, 8204);
 }
 
 test "source vector payloads retain accounting across reopen before collection observations" {
