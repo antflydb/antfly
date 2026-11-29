@@ -18188,6 +18188,8 @@ pub const DataServer = struct {
         allowed: bool = true,
         /// This server started preparing the write as its leader.
         started: bool = false,
+        /// The preparation itself is running: nothing has been proposed.
+        preparing: bool = false,
 
         /// A seed packet binds the state it was prepared against, so another
         /// write or a catalog change can invalidate it before it applies.
@@ -18204,6 +18206,14 @@ pub const DataServer = struct {
                 else => false,
             };
         }
+
+        /// The owner cannot prepare now (a catalog publication or reopen is in
+        /// progress). Replicas accept the seeds at apply instead.
+        fn unavailable(err: anyerror) bool {
+            const abi = @import("antfly_runtime_abi").error_abi;
+            const code = abi.statusFromError(err).code;
+            return code == @backingInt(abi.Code.retryable) or code == @backingInt(abi.Code.unavailable);
+        }
     };
 
     /// Leader seed preparation is an optimization, never a precondition of the
@@ -18219,14 +18229,21 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        if (!seedPreparationCandidate(incoming_req)) {
+            var none: SeedPreparationAttempt = .{ .allowed = false };
+            return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, leader_wait_ns, &none);
+        }
         const max_seed_preparations = 2;
         const started_ns = self.dataRaftMonotonicNs();
         var attempts: usize = 0;
+        var can_prepare = true;
         while (true) : (attempts += 1) {
-            var seeds: SeedPreparationAttempt = .{ .allowed = attempts < max_seed_preparations };
+            var seeds: SeedPreparationAttempt = .{ .allowed = can_prepare and attempts < max_seed_preparations };
             const remaining_ns = if (attempts == 0) leader_wait_ns else leader_wait_ns -| (self.dataRaftMonotonicNs() -| started_ns);
             return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
-                if (!seeds.started or !SeedPreparationAttempt.raced(err)) return err;
+                const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
+                if (unavailable) can_prepare = false;
+                if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
                 try ensureDataRaftBatchRouteActive(route);
                 continue;
             };
@@ -18597,7 +18614,9 @@ pub const DataServer = struct {
                         if (remaining_ns == 0) return error.LeaderUnavailable;
                         const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
                         seeds.started = true;
+                        seeds.preparing = true;
                         prepared_json = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
+                        seeds.preparing = false;
                         req.prepared_enrichments_json = prepared_json;
                         try ensureDataRaftBatchRouteActive(route);
                         if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;

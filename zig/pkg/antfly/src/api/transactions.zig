@@ -14257,12 +14257,29 @@ test "SQL transaction options update only the untouched owner session" {
     var registry = SessionRegistry.init(&durable);
     defer registry.deinit(alloc);
     const connection: [32]u8 = @splat('4');
-    const session = try registry.beginForPrincipalWithSettings(alloc, .{ .sql = .{
+    // The connection's beginning fence names the transaction before it exists.
+    const txn_id = newSessionTxnId(9);
+    {
+        var txn = try store.beginWrite();
+        errdefer txn.abort();
+        try sql_connection_record.putTxn(&txn, alloc, .{
+            .id = connection,
+            .principal = "alice",
+            .owner_node_id = 9,
+            .expires_at_ms = std.math.maxInt(u64),
+            .database = "app",
+            .namespace = "public",
+            .state = .beginning,
+            .active_txn = txn_id,
+        });
+        try txn.commit();
+    }
+    const session = try registry.beginForPrincipalWithSettingsAndId(alloc, .{ .sql = .{
         .database = "app",
         .namespace = "public",
         .isolation = .read_committed,
         .mode = .read_write,
-    } }, 9, "alice", &.{}, connection);
+    } }, 9, "alice", &.{}, connection, txn_id);
     const scope: @import("antfly_local_sources").sql_session.Scope = .{ .database = "app", .principal = "alice" };
     const guard = try registry.mutation(alloc, session.txn_id, 9);
     var invalid_guard = guard;

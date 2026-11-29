@@ -29460,6 +29460,31 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
             return error.UnexpectedTestCall;
         }
 
+        /// Excluded IDs may have no ordinal, so each candidate is checked by ID.
+        fn streamOrdinals(
+            ctx: ?*anyopaque,
+            alloc_inner: Allocator,
+            _: types.SearchRequest,
+            options: MatchAllCandidateCollectOptions,
+            consumer_ctx: ?*anyopaque,
+            consumer: MatchAllCandidateConsumer,
+        ) anyerror!MatchAllCandidateStreamStats {
+            const self: *@This() = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+            self.stream_count += 1;
+            const constraints = options.constraints orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualSlices(u32, &.{ 101, 103, 104 }, constraints.filter_doc_nums);
+            try std.testing.expectEqual(@as(usize, 1), constraints.exclude_doc_ids.len);
+            var accepted: usize = 0;
+            for ([_]struct { []const u8, u32 }{ .{ "doc:a", 101 }, .{ "doc:c", 103 }, .{ "doc:d", 104 } }) |row| {
+                var candidate = MatchAllCandidate{ .id = try alloc_inner.dupe(u8, row[0]), .ordinal = row[1] };
+                defer candidate.deinit(alloc_inner);
+                if (!matchAllCandidateAllowed(candidate, constraints)) continue;
+                try consumer(consumer_ctx, &candidate);
+                accepted += 1;
+            }
+            return .{ .accepted_count = accepted };
+        }
+
         /// Explicit IDs seed the collector; nothing else may be scanned.
         fn streamExactKeys(
             ctx: ?*anyopaque,
@@ -29674,7 +29699,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamOrdinals,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -29682,7 +29707,8 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer exclude_id_page.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), exclude_id_page.total_hits);
     try std.testing.expectEqual(@as(usize, 1), exclude_id_page.hits.len);
     try std.testing.expectEqualStrings("doc:a", exclude_id_page.hits[0].id);
@@ -29707,7 +29733,7 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     }, .{
         .ctx = &harness,
         .collect_candidates = Harness.collectCandidates,
-        .collect_candidates_stream = Harness.streamCandidates,
+        .collect_candidates_stream = Harness.streamOrdinals,
         .text_index_entry = Harness.textIndexEntry,
         .load_projected_document = Harness.loadProjectedDocument,
         .load_stored = testUnexpectedLoadStoredCallback,
@@ -29715,7 +29741,8 @@ test "match_all native doc values sort consumes selective ordinal candidates dir
     defer exclude_id_zero_limit.deinit();
 
     try std.testing.expectEqual(@as(usize, 0), harness.collect_count);
-    try std.testing.expectEqual(@as(usize, 0), harness.stream_count);
+    try std.testing.expectEqual(@as(usize, 1), harness.stream_count);
+    harness.stream_count = 0;
     try std.testing.expectEqual(@as(u32, 1), exclude_id_zero_limit.total_hits);
     try std.testing.expectEqual(@as(usize, 0), exclude_id_zero_limit.hits.len);
     const zero_profile = exclude_id_zero_limit.sort_profile orelse return error.TestUnexpectedResult;
