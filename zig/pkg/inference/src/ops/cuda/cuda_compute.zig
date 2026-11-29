@@ -58301,6 +58301,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
         const self_k = tensorFromCt(self_pair.k);
         const self_v = tensorFromCt(self_pair.v);
         try std.testing.expect(self_k.physical_lease != null and self_k.physical_lease == self_v.physical_lease);
+        try std.testing.expectEqual(self_bytes, self_k.physical_lease.?.backing_byte_size.?);
         try std.testing.expectEqual(self_k.buffer.ptr + geometry.self_tensor_bytes, self_v.buffer.ptr);
         cb.free(self_pair.k);
         try compute.kernels.launchFillF32(&compute.ctx, self_v.buffer, 1, 7);
@@ -58377,7 +58378,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
             try std.testing.expectEqual(kv_lease, tensorFromCt(selected_v).physical_lease.?);
             try std.testing.expectEqual(.kv_state, tensorFromCt(kv_lease.tensor).buffer.allocation_purpose);
             try std.testing.expect(physicalReplayTensorSupportedOp(&compute, selected_k));
-            try std.testing.expectEqual(eager_amounts.backend_kv_bytes - 2 * self_bytes, kv_lease.backing_byte_size.?);
+            try std.testing.expectEqual(eager_amounts.backend_kv_bytes - self_bytes, kv_lease.backing_byte_size.?);
             const before_mismatch = compute.ctx.device_allocations.snapshot();
             const launches_before_mismatch = compute.stats.launch_attention;
             try std.testing.expectError(error.UnsupportedTensorType, cb.crossAttention(qt, selected_k, vt, &mask, batch, queries, keys, heads, dim));
