@@ -35206,7 +35206,7 @@ fn checkProvisionedCacheWarmup() !void {
             runtime_status.RuntimeStatusFreshness.stale,
             snapshot_statuses.items[0].metadata.freshness,
         ),
-        .live_writer_publish => try std.testing.expectEqual(
+        .live_writer_publish, .cached_snapshot => try std.testing.expectEqual(
             runtime_status.RuntimeStatusFreshness.fresh,
             snapshot_statuses.items[0].metadata.freshness,
         ),
