@@ -346,6 +346,7 @@ pub fn artifactEnrichmentConfigsEqual(
         try enrichment_config_validation.producerJsonValuesEqual(alloc, a.producer_json, b.producer_json) and
         neighborContextConfigsEqual(a.neighbor_context, b.neighbor_context) and
         std.mem.eql(u8, a.context_sources_json, b.context_sources_json) and
+        std.mem.eql(u8, a.seed_json, b.seed_json) and
         std.meta.eql(a.execution, b.execution);
 }
 

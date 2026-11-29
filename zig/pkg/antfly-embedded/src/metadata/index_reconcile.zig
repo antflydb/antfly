@@ -750,6 +750,9 @@ pub fn enrichmentConfigsEqual(alloc: std.mem.Allocator, a: db_mod.types.Enrichme
         a.full_text_index == b.full_text_index and
         std.mem.eql(u8, a.content_type, b.content_type) and
         try enrichment_config_validation.producerJsonValuesEqual(alloc, a.producer_json, b.producer_json) and
+        // `seed_json` is deliberately absent: an unequal config is deleted
+        // with its output, and a mapping is not artifact identity. The upsert
+        // that follows replaces it in place.
         std.meta.eql(a.execution, b.execution);
 }
 

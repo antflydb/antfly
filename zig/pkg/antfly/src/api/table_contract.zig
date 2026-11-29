@@ -1119,6 +1119,9 @@ fn validatePublicArtifactEnrichmentField(field: []const u8, value: std.json.Valu
     if (std.mem.eql(u8, field, "neighbor_context")) {
         validatePublicCreatedShape(value, .enrichment_neighbor_context) catch return error.InvalidArtifactEnrichmentRequest;
     }
+    if (std.mem.eql(u8, field, "seed")) {
+        validatePublicCreatedShape(value, .enrichment_seed_mapping) catch return error.InvalidArtifactEnrichmentRequest;
+    }
 }
 
 test "resolver adjudication public policy validates and redacts frozen credentials" {
@@ -2314,6 +2317,22 @@ test "table contract normalizes public artifact enrichment request" {
     try std.testing.expect(std.mem.indexOf(u8, asset_config_json, "\"name\":\"document_units_v1\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset_config_json, "\"kind\":\"asset\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset_config_json, "\"full_text_index\":true") != null);
+
+    // Field mappings (#1791): the member is public and its shape is closed.
+    const seeded_config_json = try parseArtifactEnrichmentRequest(
+        std.testing.allocator,
+        "labels",
+        "{\"kind\":\"asset\",\"content_type\":\"text/plain\",\"seed\":{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":null}}",
+    );
+    defer std.testing.allocator.free(seeded_config_json);
+    try std.testing.expect(std.mem.indexOf(u8, seeded_config_json, "\"seed\":{\"field\":\"legacy\"") != null);
+    for ([_][]const u8{
+        "{\"kind\":\"asset\",\"seed\":\"legacy\"}",
+        "{\"kind\":\"asset\",\"seed\":{\"format\":\"text\"}}",
+        "{\"kind\":\"asset\",\"seed\":{\"field\":\"legacy\",\"on_missing\":\"ignore\"}}",
+        "{\"kind\":\"asset\",\"seed\":{\"field\":\"legacy\",\"fields\":1}}",
+        "{\"kind\":\"asset\",\"seed_json\":\"{}\"}",
+    }) |invalid| try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, parseArtifactEnrichmentRequest(std.testing.allocator, "labels", invalid));
 
     const embedding_config_json = try parseArtifactEnrichmentRequest(
         std.testing.allocator,

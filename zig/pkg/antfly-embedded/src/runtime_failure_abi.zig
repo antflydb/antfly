@@ -1079,6 +1079,14 @@ pub const Status = enum(u32) {
     invalid_schema_owner_control = 1125,
     invalid_schema_validation_page_command = 1126,
     invalid_nullability_replay = 1127,
+    invalid_artifact_seed = 1128,
+    unknown_artifact_seed = 1129,
+    artifact_seed_not_accepted = 1130,
+    artifact_seed_document_not_found = 1131,
+    artifact_seed_source_binding_required = 1132,
+    artifact_seed_conflict = 1133,
+    artifact_seed_missing = 1134,
+    artifact_seed_source_mismatch = 1135,
 };
 
 /// Lossless failure metadata for compiled operation and per-item boundaries.
