@@ -18092,7 +18092,7 @@ fn hasBoundPeriodicWorkspace(self: *CudaCompute) bool {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
     const lengths = self.temp_arena_planner.candidate_lengths.items;
-    if (lengths.len == 0 or lengths.len > self.temp_pinned_slots.items.len) return false;
+    if (lengths.len == 0 or lengths.len != self.temp_pinned_slots.items.len) return false;
     const root = self.periodic_workspace_buffer;
     if (root.ptr == 0 or root.borrowed or root.allocation_bytes != root.len) return false;
     var end: usize = 0;
@@ -18199,6 +18199,15 @@ fn recycleTempPinnedSlotsUnlocked(self: *CudaCompute, reuse: TempSlotReuse) !voi
     if (self.temp_arena_generation == 0) self.temp_arena_generation = 1;
 }
 
+fn observedPeriodicBanks(self: *CudaCompute, lengths: []const usize) !periodic_workspace.Banks {
+    const idle = self.temp_buffers.buffers.items;
+    if (idle.len == 0 or lengths.len != self.observed_temp_addresses.items.len) return .{};
+    const addresses = try self.allocator.alloc(u64, idle.len);
+    defer self.allocator.free(addresses);
+    for (idle, addresses) |buffer, *address| address.* = buffer.ptr;
+    return periodic_workspace.Banks.observe(self.allocator, lengths, self.observed_temp_addresses.items, addresses);
+}
+
 fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
     const proposal = proposal: {
         while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
@@ -18207,7 +18216,7 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
         const count = planner.candidate_lengths.items.len;
         if (!planner.active or !planner.installation_pending or count == 0 or count > max_temp_pinned_slots)
             return error.InvalidCudaState;
-        const banks = periodic_workspace.Banks.observe(self.allocator, planner.candidate_lengths.items, self.observed_temp_addresses.items) catch periodic_workspace.Banks{};
+        const banks = observedPeriodicBanks(self, planner.candidate_lengths.items) catch periodic_workspace.Banks{};
         self.observed_temp_addresses.clearRetainingCapacity();
         break :proposal .{
             .banks = banks,
@@ -20127,11 +20136,14 @@ test "CUDA learned decoder workspace binds one allocation and clears leases befo
     compute.runtime_policy.temp_cache_mb = 1;
     compute.runtime_policy.max_temp_buffers = 16;
     const planner = &compute.temp_arena_planner;
-    try planner.candidate_lengths.appendSlice(compute.allocator, &.{ 12, 516, 4, 12 });
+    try planner.candidate_lengths.appendSlice(compute.allocator, &.{ 12, 516, 4, 12, 516 });
+    var idle = try allocDeviceBufferOrdinaryWithPolicy(&compute, 12, .scoped);
+    const idle_ptr = idle.ptr;
+    releaseDeviceBuffer(&compute, &idle);
     const allocations = compute.stats.device_alloc_calls;
     var first_address: u64 = 0;
     for (0..2) |iteration| {
-        try compute.observed_temp_addresses.appendSlice(compute.allocator, &.{ 100, 200, 300, 100 });
+        try compute.observed_temp_addresses.appendSlice(compute.allocator, &.{ idle_ptr, 200, 300, idle_ptr, 200 });
         planner.active = true;
         planner.installation_pending = true;
         try std.testing.expect(try installLearnedTempArenaPlan(&compute));
@@ -20140,9 +20152,9 @@ test "CUDA learned decoder workspace binds one allocation and clears leases befo
         if (iteration == 0) first_address = compute.periodic_workspace_buffer.ptr;
         try std.testing.expectEqual(first_address, compute.periodic_workspace_buffer.ptr);
         const telemetry = observePeriodicWorkspace(&compute).?;
-        try std.testing.expectEqual(@as(usize, 3), compute.periodic_regions);
-        try std.testing.expectEqual(@as(usize, 4), telemetry.bound_slots);
-        try std.testing.expectEqual(@as(usize, 1028), telemetry.live_backing_bytes);
+        try std.testing.expectEqual(@as(usize, 4), compute.periodic_regions);
+        try std.testing.expectEqual(@as(usize, 5), telemetry.bound_slots);
+        try std.testing.expectEqual(@as(usize, 1796), telemetry.live_backing_bytes);
         try std.testing.expectEqual(telemetry.live_backing_bytes, telemetry.bound_backing_bytes);
         var a = (try allocPinnedTempSlot(&compute, 0, 12)).?;
         var b = (try allocPinnedTempSlot(&compute, 1, 516)).?;
@@ -20150,6 +20162,11 @@ test "CUDA learned decoder workspace binds one allocation and clears leases befo
         try std.testing.expectEqual(first_address + 256, b.ptr);
         try std.testing.expectEqual(first_address + 1024, c.ptr);
         try std.testing.expect(!pinnedTempReplayRangeIdle(&compute, 3, 1));
+        // The 516-byte tail is live at the eager boundary. Even though it
+        // used the same address as slot 1, that earlier region stays usable.
+        var tail = (try allocPinnedTempSlot(&compute, 4, 516)).?;
+        try std.testing.expect(tail.ptr != b.ptr);
+        releaseDeviceBuffer(&compute, &tail);
         try std.testing.expect((try allocPinnedTempSlot(&compute, 3, 12)) == null);
         var alias = try a.borrowRange(0, a.len);
         releaseDeviceBuffer(&compute, &alias);

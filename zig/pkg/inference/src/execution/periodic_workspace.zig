@@ -74,19 +74,28 @@ pub fn admissionBudget(
 pub const Banks = struct {
     first: []const u16 = &.{},
 
-    pub fn observe(allocator: std.mem.Allocator, lengths: []const usize, addresses: []const u64) !Banks {
-        if (lengths.len != addresses.len or lengths.len < 2 or lengths.len > std.math.maxInt(u16)) return .{};
-        const Key = struct { address: u64, bytes: usize };
-        var seen: std.AutoHashMapUnmanaged(Key, u16) = .empty;
+    pub fn observe(allocator: std.mem.Allocator, lengths: []const usize, addresses: []const u64, idle: []const u64) !Banks {
+        if (lengths.len != addresses.len or lengths.len < 2 or lengths.len > std.math.maxInt(u16) or idle.len == 0) return .{};
+        // A value produced at the tail can survive into the following
+        // iteration. Its eager address may have belonged to an early
+        // temporary in this iteration. Only idle addresses prove reuse
+        // across the wrap as well as within the observed iteration.
+        const Entry = struct { bytes: usize = 0, first: u16 = 0 };
+        var seen: std.AutoHashMapUnmanaged(u64, Entry) = .empty;
         defer seen.deinit(allocator);
-        try seen.ensureTotalCapacity(allocator, @intCast(lengths.len));
+        try seen.ensureTotalCapacity(allocator, @intCast(idle.len));
+        for (idle) |address| if (address != 0) {
+            seen.putAssumeCapacity(address, .{});
+        };
         const first = try allocator.alloc(u16, lengths.len);
         var shared = false;
         for (addresses, lengths, first, 0..) |address, bytes, *bank, i| {
-            const entry = seen.getOrPutAssumeCapacity(.{ .address = address, .bytes = bytes });
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(i);
-            bank.* = entry.value_ptr.*;
-            shared = shared or entry.found_existing;
+            bank.* = @intCast(i);
+            const entry = seen.getPtr(address) orelse continue;
+            if (bytes != 0 and bytes == entry.bytes) {
+                bank.* = entry.first;
+                shared = true;
+            } else entry.* = .{ .bytes = bytes, .first = bank.* };
         }
         if (shared) return .{ .first = first };
         allocator.free(first);
@@ -698,7 +707,7 @@ test "CUDA temp arena planner reconstructs replay and detects a missing tail" {
 
 test "CUDA temp arena reuses measured equal-size addresses and charges only distinct aligned regions" {
     const lengths = [_]usize{ 12, 516, 12, 4, 12 };
-    const banks = try Banks.observe(std.testing.allocator, &lengths, &.{ 100, 200, 100, 200, 300 });
+    const banks = try Banks.observe(std.testing.allocator, &lengths, &.{ 100, 200, 100, 200, 300 }, &.{ 100, 200 });
     defer banks.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 3, 4 }, banks.first);
     const shared = tempArenaAdmission(&lengths, banks, 1292);
@@ -706,7 +715,13 @@ test "CUDA temp arena reuses measured equal-size addresses and charges only dist
     try std.testing.expectEqual(@as(usize, 1292), shared.physical_high_water_bytes);
     try std.testing.expect(!tempArenaAdmission(&lengths, banks, 1291).admitted);
     try std.testing.expect(!tempArenaAdmission(&lengths, .{}, 1292).admitted);
-    try std.testing.expectEqual(@as(usize, 0), (try Banks.observe(std.testing.allocator, &lengths, &.{100})).first.len);
+    try std.testing.expectEqual(@as(usize, 0), (try Banks.observe(std.testing.allocator, &lengths, &.{100}, &.{100})).first.len);
+}
+
+test "CUDA temp arena keeps the previous iteration's surviving tail independent of its first slot" {
+    const banks = try Banks.observe(std.testing.allocator, &.{ 128, 64, 64, 128 }, &.{ 100, 200, 200, 100 }, &.{200});
+    defer banks.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(u16, &.{ 0, 1, 1, 3 }, banks.first);
 }
 
 test "CUDA temp arena admission accounts the simultaneous physical high water" {
