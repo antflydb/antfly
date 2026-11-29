@@ -196,11 +196,11 @@ pub const DeviceMemory = struct {
 pub const PeriodicWorkspace = struct {
     scope: enum { cuda_context_pinned_allocations } = .cuda_context_pinned_allocations,
     state: enum { fixed, idle, observing, installing, validating, capture_ready, capture_ready_empty, disabled },
-    /// Published ordinals and their exact bound backing. Other live buffers
+    /// Logical allocations and independently addressable physical regions. Other live buffers
     /// can be retained for reuse while the current request has no active plan.
     slots: usize,
     bound_slots: usize,
-    /// Operations whose width fully determines the available transient banks.
+    /// Operations served by transient size classes inside the decode step.
     interior_operations: usize = 0,
     bound_backing_bytes: usize,
     live_backing_bytes: usize,
