@@ -50214,10 +50214,18 @@ test "metal native graph planner reserves sampled tail scratch up front" {
 
     const vocab_size: usize = 1024;
     const top_k: usize = 40;
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve(runtime, top_k * @sizeOf(f32), 0));
+    try std.testing.expectEqual(@as(u64, 1), runtimeMemorySnapshot(runtime).graph_plan_allocations);
     try std.testing.expectEqual(
         @as(c_int, 0),
         termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k),
     );
+    {
+        try beginFrame(runtime);
+        defer cancelFrame(runtime) catch unreachable;
+        try std.testing.expect(termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size, top_k) == 0);
+        try std.testing.expect(termite_metal_decode_runtime_reserve_sample_tail_scratch(runtime, vocab_size * 8, top_k) != 0);
+    }
     const snapshot = runtimeMemorySnapshot(runtime);
     try std.testing.expectEqual(@as(u64, 1), snapshot.graph_plan_active);
     try std.testing.expectEqual(@as(u64, 1), snapshot.graph_plan_count);
