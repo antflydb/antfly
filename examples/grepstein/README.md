@@ -199,8 +199,13 @@ before semantic/graph enrichment; a successful receipt measures extraction
 coverage, not OCR transcription accuracy, source authorization or public readiness.
 
 The PDF OCR profile uses revision-pinned LightOnOCR-3-4B on shared Antfly
-inference. Qualify both reader sizes on the deployed pool and run a representative
-PDF pilot before backfill. Its native `/read` contract uses
+inference. For a throughput pilot, pass
+`--reader-config lightonocr-0.8b-reader.example.json` to select the revision-pinned
+0.8B checkpoint at the same 8192-token ceiling. Changing the reader checkpoint
+changes the extraction recipe. Use a separate pilot table or corpus before
+promoting it to a production profile. Qualify both sizes on the deployed pool
+and compare extraction quality across representative PDFs before backfill.
+The native `/read` contract uses
 an image-only prompt; the extraction producer sends no prompt to readers.
 The profile permits up to 8192 output tokens per page, matching the native
 reader's dense-page ceiling. Redacted DOJ call-detail tables can exceed 2048

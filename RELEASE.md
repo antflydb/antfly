@@ -163,7 +163,7 @@ for both, and makes the embedded archive library-only. Schema 5 retains its
 combined CLI/library archive layout and pkg-config metadata. Schema 3 retains
 the original combined archive/package contract. Schema 1 retains the
 historical server-only layout; schema 2 retains separate Lite and inference
-archives. The controller follows the immutable source contract and promotion
+archives. The controller follows the immutable source contract and full-profile promotion
 requires every declared runtime archive for each supported platform.
 
 Schemas 5 and 6 both require the independently fetchable Apache Zig source
@@ -226,6 +226,36 @@ The verification job checks snapshot hashes, licenses, native-archive equivalenc
 and registry preflight before any registry publisher starts. All registry
 approval gates remain in place; existing versions must still match their sealed
 checksums. Normal retries continue to consume the original retained snapshot.
+
+### Prerelease build profile
+
+New alpha, beta, and RC builds use the explicit `prerelease` build profile.
+They build Antfly executable and libantfly native library archives for GNU
+Linux x86-64 and ARM64 (glibc 2.28+) and macOS ARM64: six native archives across
+three targets. The Linux Antfly archives feed the two-architecture container
+image; libantfly archives remain available for embedded-consumer qualification.
+Prereleases skip portable musl targets, embedded Zig source assembly, CLI npm
+snapshots, and embedded registry package assembly.
+
+Stable releases (including maintenance patches) and nightlies use `full`: all
+five native targets, the source-declared runtime products, and their existing
+package qualification. Stable qualification must complete for that full set at
+the final stable source commit, even when an RC at the same commit passed.
+
+The build controller records the profile and selected platform inventory in
+`release-spec.json`, metadata, and the immutable ledger. Recovery uses that
+sealed inventory rather than recalculating it from the current platform policy. Payload assembly and verification require the exact
+profile archive set and reject missing GNU/Mac archives or unexpected package
+snapshots. Promotion and recovery omit the CLI scope only for a recorded
+`prerelease` profile. Historical specs and ledgers without a profile keep their
+original full-build behavior; they are never reinterpreted from their tag.
+The installer checks the published checksum list before selecting a download
+or musl fallback, so GNU-only releases give an explicit compatibility error on
+unsupported Linux systems without requesting absent musl archives.
+
+The active build and promotion controllers run from `main`, including for
+`v0.3.x` RCs. Merge the main controller PR before relying on the maintenance
+backport; the backport keeps source-side tooling and installers consistent.
 
 Linux has an explicit two-ABI contract:
 
@@ -310,7 +340,8 @@ credentials.
    exact scope membership, and every digest.
 5. Policy-selected package registries, the Homebrew formula, and the single
    multi-architecture container image consume those verified scopes. Stable
-   and RC releases publish npm packages; CLI PyPI publication is paused. Nightly
+   releases publish npm packages; RCs skip registry package assembly and
+   publication. CLI PyPI publication is paused. Nightly
    builds verify the same package snapshot but publish it only to R2 and the container registries. The
    container publisher is callable
    only by this controller, checks out the recorded controller commit, and

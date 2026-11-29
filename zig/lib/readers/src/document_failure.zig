@@ -56,6 +56,8 @@ const terminal = .{
     error.DocumentArtifactNotFound,
     error.DocumentArtifactExpired,
     error.UnsupportedAudioReadCapability,
+    error.InvalidReadCacheDType,
+    error.UnsupportedReadCacheDType,
     error.AudioTooLong,
     error.UnsupportedAudioInput,
     error.InvalidTranscriptionLanguage,

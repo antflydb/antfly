@@ -310,9 +310,26 @@ EOF
     DOWNLOAD_URL="https://releases.antfly.io/antfly/${TAG}/${ARCHIVE_NAME}"
     CHECKSUMS_URL="https://releases.antfly.io/antfly/${TAG}/antfly_zig_checksums.txt"
 
+    status "Downloading release checksums..."
+    if ! download_archive -fsSL "$CHECKSUMS_URL" -o "$TEMP_DIR/antfly_zig_checksums.txt"; then
+        error "Failed to download release checksums for $TAG. Installation was not changed."
+    fi
+    if ! awk -v archive="$ARCHIVE_NAME" '$2 == archive { found=1 } END { exit !found }' "$TEMP_DIR/antfly_zig_checksums.txt"; then
+        PORTABLE_ARCHIVE_NAME="antfly_${VERSION_NUM}_${OS}_${ARCH}.tar.gz"
+        if [ "$OS" = Linux ] && [ "${LINUX_ARCHIVE_LIBC:-}" = gnu ] && [ "${ANTFLY_LIBC:-auto}" = auto ] &&
+            awk -v archive="$PORTABLE_ARCHIVE_NAME" '$2 == archive { found=1 } END { exit !found }' "$TEMP_DIR/antfly_zig_checksums.txt"; then
+            warning "GNU archive is absent from release checksums; using the portable musl build"
+            ARCHIVE_NAME="$PORTABLE_ARCHIVE_NAME"
+            DOWNLOAD_URL="https://releases.antfly.io/antfly/${TAG}/${ARCHIVE_NAME}"
+        else
+            error "$TAG does not provide $ARCHIVE_NAME. Prerelease Linux downloads require glibc $ANTFLY_MIN_GLIBC or newer; use a stable release for portable musl builds."
+        fi
+    fi
+
     status "Downloading from $DOWNLOAD_URL..."
     if ! download_archive -fsSL "$DOWNLOAD_URL" -o "$TEMP_DIR/$ARCHIVE_NAME"; then
-        if [ "$OS" = "Linux" ] && [ "${LINUX_ARCHIVE_LIBC:-}" = "gnu" ] && [ "${ANTFLY_LIBC:-auto}" = "auto" ]; then
+        if [ "$OS" = "Linux" ] && [ "${LINUX_ARCHIVE_LIBC:-}" = "gnu" ] && [ "${ANTFLY_LIBC:-auto}" = "auto" ] &&
+            awk -v archive="antfly_${VERSION_NUM}_${OS}_${ARCH}.tar.gz" '$2 == archive { found=1 } END { exit !found }' "$TEMP_DIR/antfly_zig_checksums.txt"; then
             warning "GNU archive is unavailable; falling back to the portable musl build"
             ARCHIVE_NAME="antfly_${VERSION_NUM}_${OS}_${ARCH}.tar.gz"
             DOWNLOAD_URL="https://releases.antfly.io/antfly/${TAG}/${ARCHIVE_NAME}"
@@ -324,10 +341,6 @@ EOF
         fi
     fi
 
-    status "Downloading release checksums..."
-    if ! download_archive -fsSL "$CHECKSUMS_URL" -o "$TEMP_DIR/antfly_zig_checksums.txt"; then
-        error "Failed to download release checksums for $TAG. Installation was not changed."
-    fi
     verify_archive_checksum \
         "$TEMP_DIR/$ARCHIVE_NAME" \
         "$TEMP_DIR/antfly_zig_checksums.txt" \

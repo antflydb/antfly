@@ -194,7 +194,7 @@ pub const DeviceBuffer = struct {
             std.log.err("CUDA cuMemAlloc failed: bytes={d} error={s} ({s})", .{ len, ctx.driver.errorName(result), ctx.driver.errorString(result) });
             return error.CudaDriverError;
         }
-        allocation_ledger.process.publish(token, ptr);
+        allocation_ledger.process.publish(token, ptr, purpose);
         ctx.device_allocations.allocatedWithPurpose(len, purpose);
         return .{ .ptr = ptr, .len = len, .allocation_bytes = len, .allocation_purpose = purpose, .allocation_token = token };
     }

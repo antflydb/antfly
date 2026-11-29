@@ -2060,6 +2060,13 @@ pub const ModelManager = struct {
         return if (domain) |owner| owner.admission.snapshot() else .{};
     }
 
+    pub fn queuedDeviceStarts(self: *ModelManager) usize {
+        spinLock(&self.tokenizer_cache_config_mutex);
+        const domain = self.resource_domain;
+        self.tokenizer_cache_config_mutex.unlock();
+        return if (domain) |owner| owner.admission.queuedDeviceStarts() else 0;
+    }
+
     /// Install at the owner's stable address. Clearing the hook waits for any
     /// running callback before its borrowed cache context may be destroyed.
     pub fn setHostCacheReclaimer(self: *ModelManager, hook: ?HostCacheReclaimer) void {
@@ -2835,6 +2842,7 @@ pub const ModelManager = struct {
         pressure: runtime.tier.memory.AdmissionPressure,
     ) bool {
         return switch (pressure) {
+            .device_queue => false,
             .shared_host => amounts.hostTotalBytes() > 0,
             .shared_unified => admissionAmountsPresent(amounts),
             .shared_kv => amounts.kvTotalBytes() > 0,
@@ -2939,7 +2947,7 @@ pub const ModelManager = struct {
         return switch (pressure) {
             .shared_host, .shared_unified, .external_budget, .live_host => true,
             .domain_host, .domain_combined => true,
-            .domain_backend, .domain_kv, .domain_scratch, .shared_kv, .shared_scratch => false,
+            .domain_backend, .domain_kv, .domain_scratch, .shared_kv, .shared_scratch, .device_queue => false,
         };
     }
 
@@ -3058,6 +3066,7 @@ pub const ModelManager = struct {
         self: *ModelManager,
         pressure: runtime.tier.memory.AdmissionPressure,
     ) bool {
+        if (pressure == .device_queue) return false;
         if (pressureCanBeRelievedByHostCache(pressure) and self.reclaimRetiredCudaHostForAdmission()) return true;
         const cold_host_cache_can_help = switch (pressure) {
             .domain_scratch => true, // retained preflight/index leases
@@ -3168,6 +3177,7 @@ pub const ModelManager = struct {
             &pressure,
         ) catch |first_err| switch (first_err) {
             error.ResourceTemporarilyUnavailable => {
+                if (pressure) |cause| if (cause == .device_queue) return first_err;
                 spinLock(&self.eviction_lock);
                 defer self.eviction_lock.unlock();
                 while (true) {

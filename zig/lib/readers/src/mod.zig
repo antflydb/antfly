@@ -47,11 +47,25 @@ fn readAntflyHttpError(alloc: Allocator, status: u16, capability_stale: bool, bo
     if (document_failure.capacityRefusal(alloc, status, body)) return error.InferenceCapacityUnavailable;
     if (status == 400) {
         if (document_failure.recognized(alloc, body)) |failure| {
-            if (failure.cause) |cause|
-                if (cause == error.ReadOutputTruncated) return error.ReadOutputTruncated;
+            if (failure.cause) |cause| switch (cause) {
+                error.ReadOutputTruncated, error.InvalidReadCacheDType, error.UnsupportedReadCacheDType => return cause,
+                else => {},
+            };
         }
     }
     return readHttpStatusError(status, capability_stale);
+}
+
+fn readAntflyResponseError(alloc: Allocator, response: httpx.Response) anyerror {
+    const cause = readAntflyHttpError(alloc, response.status.code, responseCapabilityStale(response), response.body orelse "");
+    if (cause == error.InferenceCapacityUnavailable) {
+        if (response.headers.get("X-Request-ID")) |request_id| {
+            if (request_id.len != 32) return cause;
+            for (request_id) |byte| if (!std.ascii.isHex(byte)) return cause;
+            std.log.info("remote reader capacity refusal request_id={s}", .{request_id});
+        }
+    }
+    return cause;
 }
 
 test "reader preserves native OCR truncation across HTTP without accepting arbitrary errors" {
@@ -850,7 +864,7 @@ const AntflyReaderState = struct {
             defer wire_timer.finish();
             var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
             defer response.deinit();
-            if (!response.ok()) return readAntflyHttpError(alloc, response.status.code, responseCapabilityStale(response), response.body orelse "");
+            if (!response.ok()) return readAntflyResponseError(alloc, response);
             const response_body = response.body orelse return error.InvalidReadResultCount;
             var batch = try documentBatchResult(alloc, response_body);
             batch.response_body_bytes = response_body.len;
@@ -904,7 +918,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);
@@ -984,7 +998,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);

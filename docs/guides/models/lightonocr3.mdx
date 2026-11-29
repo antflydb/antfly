@@ -89,6 +89,34 @@ uses its reader profile; encoder-decoder readers use their decoder metadata;
 Moondream retains its caption budget; detection/recognition pipelines have no
 generative output-token default.
 
+## Compare attention cache formats
+
+Native CUDA LightOnOCR requests can set `"cache_dtype": "turbo3"` or
+`"cache_dtype": "polar4"` on `/ai/v1/read`. Use `"cache_dtype": "f16"` for
+the uncompressed GPU baseline. Omitting the field retains the current model
+and backend default. The compressed formats are experimental. They select
+ordinary paged CUDA attention, which can have different throughput from
+prepared f16 attention. They compress attention keys and values, while
+vision workspace and decoder recurrent state retain their existing formats.
+
+Use `"read_cache_dtype": "turbo3"` on `/ai/v1/extract` when a composed
+document extraction will call a native reader. Extraction from text or a
+retained reading has no new OCR to configure. Hosted and audio readers do not
+accept a reader cache override. Native `/ai/v1/generate` keeps its existing
+`cache_dtype` option, including `polar4` and `turbo3` where the selected
+generation path supports them.
+
+Compare formats on the same rendered pages with the same output ceiling and
+concurrency. Check completion, character error rate, table cell content and
+structure, page-tail text, GPU memory, and pages per second. Qualify dense
+tables separately from short pages. A smaller cache can improve concurrency,
+while compressed decode kernels and changed output can offset that gain.
+
+On contention, keep the existing memory and request limits in force. Pending
+pages wait for capacity while active pages advance. A reader response with
+`MODEL_RESOURCE_BUSY` includes `Retry-After`; use `X-Request-ID` to look up
+the matching server event.
+
 ## Run quantized models with llama.cpp
 
 Run a recent `llama-server` on the GPU host. Use the GGUF decoder and matching
