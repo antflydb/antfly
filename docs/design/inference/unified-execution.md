@@ -4388,3 +4388,65 @@ Spark GB10 passed all three focused CUDA checks at `50dab79666`.
 The tests covered missing and mismatched pinned scratch release
 registrations, replay without periodic allocations, and ordinary
 scratch execution that does not publish a persistent graph.
+
+### Paired Whisper cache, grouped audio and Metal decoder qualification
+
+Whisper self and prepared cross K/V each occupy two independently retained
+views of a single allocation on CUDA and Metal. Metal validates an interior
+view against its root extent before using the prepared decoder. At
+`57b77feee5`, 13 focused Native and M4 Max checks passed, including
+short and 128-token prepared prompts, a foreign encoder handoff, bounded
+writes, mapped projector identity and failed LightOnOCR admission rollback.
+
+After merging main at `eb6eeea787`, Spark passed all 21 selected CUDA
+checks and both released ONNX T5-small tests with zero skips. The
+decoder matched full-prefix results at 1, 8, 32 and 64 tokens, captured
+and replayed at each size, and batched suffixes after encoder retirement.
+The focused cohort exercised masked cross-attention with an independently
+retained V plane, grouped-audio declaration invalidation and admitted
+decoder scratch. The released T5 tests also passed on Native and Metal.
+
+Default-policy Spark HTTP comparisons used issue baseline `9e4af7f847`
+and candidate `e385555e0c`. All three workloads matched outputs. The first
+ABBA run had 12 warm samples per side. The alternating run kept both
+servers resident and timed 20 pairs after three warmup pairs.
+
+| Spark workload | ABBA median / p95, baseline → candidate (ms) | Alternating medians (ms) | Median paired change |
+| --- | ---: | ---: | ---: |
+| Whisper Small | 384.67 / 386.92 → 385.44 / 387.74 | 383.68 → 383.24 | −0.15% |
+| EmbeddingGemma 2 two-clip audio | 32.49 / 39.56 → 31.74 / 41.57 | 31.72 → 31.69 | −0.17% |
+| Gemma 4 E4B text | 222.70 / 231.48 → 221.55 / 249.66 | 221.82 → 218.83 | −1.38% |
+
+Spark was shared. During a separate repeat another inference process ran.
+The three baseline → candidate medians in table order were 587 → 746,
+33 → 73 and 332 → 461 ms. Even the same baseline moved from 48 to 84 ms
+for EG2 and from 225 to 456 ms for Gemma 4. Reduced F16 Whisper initially
+measured 117.74 → 121.16 ms median. Repeating with 32 samples per side
+gave 119.22 / 119.99 → 119.56 / 121.03 ms median / p95 with matching
+transcripts. Exclusive-GPU tail latency remains unqualified.
+
+The M4 Max comparison used the executable immediately preceding the
+embedding admission reorder and the candidate with bounded K/V views.
+All nine workloads matched across all arms with 16 measurements per side
+and zero HTTP errors. ABBA medians (ms) were Whisper 383.74 → 377.60,
+Gemma 4 E4B image 737.62 → 738.68, audio 312.71 → 284.68 and video
+706.71 → 704.01. Baseline-only audio medians varied from 300.36 to
+373.58 ms. EG2 text measured 11.28 → 11.79 ms in ABBA and 10.82 and
+11.03 ms in the two candidate controls.
+
+Separate M4 Max public serving checks repeated each input three times.
+Inkling 2 Mini safetensors returned the expected arithmetic answer and
+blue and red image labels. Warm text took 571–572 ms and images took
+668–669 ms. Google's official Gemma 4 E2B QAT Q4_0 GGUF returned stable
+text, image, audio and video answers with 514, 292, 79 and 305 input
+tokens respectively. Warm times were 342–343, 509–511, 211–212 and
+512–514 ms. These measurements cover short inputs.
+
+| Receipt | SHA-256 |
+| --- | --- |
+| CUDA ABBA | `fa38ac040458b6a0f742327f15c4c8089aff819be25b470e1112fa3928b0d656` |
+| CUDA shared repeat | `d5f52fe10e455c2e39751dc7027bae381b67ee1fc3805ff5983744f42ae79f55` |
+| CUDA alternating | `fe6dea07893f46fa78e7165edf2047b948d888da0eaa4ddade1dbdb5b108e7c3` |
+| CUDA reduced F16 repeat | `8a6d089739a46886bb8b136df7bcffdbf5e0438df7cfb5699433d83354e0f872` |
+| Metal ABBA | `50b390ac1c8993803ff98e37d007bf860116adf500c205970e009600bf1cf485` |
+| Metal short HTTP | `b032578e6473c3093c88bd4d2c6963b8d8abd34bd4b9ea713e6eae64685efa0a` |
