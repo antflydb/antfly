@@ -25,7 +25,7 @@ const backing = @import("../execution/backing_retirement.zig");
 
 pub const geometry = @import("metal_workspace_geometry.zig");
 
-pub const capacity = 42; // TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
+pub const capacity = 46; // TERMITE_METAL_GRAPH_PLAN_SLOT_CAPACITY, checked at concrete capture.
 pub const Requirements = struct {
     bytes: [capacity]usize = @splat(0),
 
