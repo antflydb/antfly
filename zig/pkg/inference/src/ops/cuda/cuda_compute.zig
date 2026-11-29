@@ -28192,8 +28192,9 @@ const ProjectionArgmaxScratch = struct {
                 self.stats.device_alloc_calls += 1;
                 self.noteDeviceBytes(layout.bytes);
             }
-            if (owner.len == layout.bytes and owner.ptr != 0) {
-                var scratch = try bind(owner.*, layout);
+            if (owner.ptr != 0 and layout.bytes <= owner.len) {
+                const span = try owner.borrowRange(0, layout.bytes);
+                var scratch = try bind(span, layout);
                 scratch.bank = .{}; // The request retires this address after its graph execs.
                 return scratch;
             }
@@ -45318,6 +45319,18 @@ test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
         try std.testing.expectEqual(layout.bytes, compute.projection_argmax_replay_scratch.len);
         try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     }
+    try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
+    // Keep the larger bank alive while the existing exec still references it.
+    // A smaller declared layout must use a bounded view of the same bank.
+    const owner = compute.projection_argmax_replay_scratch;
+    const smaller = try ProjectionArgmaxScratch.Layout.init(@sizeOf(f32), 0, 0);
+    try std.testing.expect(smaller.bytes < owner.len);
+    var reused = try ProjectionArgmaxScratch.acquireForGeneratedReplay(&compute, smaller, &.{});
+    defer reused.deinit(&compute);
+    try std.testing.expectEqual(owner.ptr, reused.partial_values.ptr);
+    try std.testing.expectEqual(owner.ptr + smaller.indices_offset, reused.partial_indices.ptr);
+    try std.testing.expectEqual(@as(usize, 0), reused.bank.len);
+    try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
     try beginRequest(&compute);
     try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.projection_argmax_replay_scratch.ptr);
