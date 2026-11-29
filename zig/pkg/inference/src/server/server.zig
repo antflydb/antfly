@@ -9285,13 +9285,13 @@ pub const Node = struct {
             for (out[0..initialized]) |*item| readers_api.deinitResult(allocator, item);
             allocator.free(out);
         }
-        for (results, images, out) |result, image, *item| {
+        for (results, images, out, 0..) |result, image, *item, i| {
             item.* = .{ .text = try allocator.dupe(u8, result.text), .completion = if (result.truncated) .length else .complete, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.completion_tokens };
             initialized += 1;
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
             item.page_number = image.page_number;
-            if (!result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
+            if (!result.truncated) item.document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
@@ -11287,7 +11287,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 out[i] = .{ .text = try allocator.dupe(u8, result.text), .completion = if (result.truncated) .length else .complete };
                 initialized += 1;
-                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text);
+                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
             }
             return out;
         }
@@ -51066,9 +51066,9 @@ test "hosted image reader routes the inference API alias to chat completions" {
     const reply = try std.json.parseFromSlice(api.ReadResponse, a, response.body.?, .{});
     defer reply.deinit();
     try std.testing.expectEqualStrings("readers/invoice-reader", reply.value.model);
-    const report = try @import("antfly_documents").tabular.reportAlloc(a, source);
+    const report = try @import("antfly_documents").tabular.reportAlloc(a, source, 0);
     defer a.free(report);
-    const expected = try std.json.parseFromSlice(api.ReadResult, a, report, .{});
+    const expected = try std.json.parseFromSlice(api.ReadObject, a, report, .{});
     defer expected.deinit();
     for (reply.value.data) |page| {
         try std.testing.expectEqualStrings(source, page.text);

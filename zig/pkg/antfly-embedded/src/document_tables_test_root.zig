@@ -50,7 +50,7 @@ test "document table publication round trips native cells and the shared OCR fix
         const tables = parsed.value.object.get("tables").?.array.items;
         try std.testing.expectEqualStrings(if (ocr) "transcription" else "native", tables[0].object.get("origin").?.string);
         if (ocr) {
-            const report = try docs.tabular.reportAlloc(a, source);
+            const report = try docs.tabular.reportAlloc(a, source, 0);
             defer a.free(report);
             var read = try std.json.parseFromSlice(std.json.Value, a, report, .{});
             defer read.deinit();
@@ -86,4 +86,19 @@ test "document table publication retains searchable CSV after the grid limit" {
     try std.testing.expectEqualStrings(bytes, record.get("text").?.string);
     try std.testing.expectEqual(@as(usize, 0), record.get("tables").?.array.items.len);
     try std.testing.expectEqualStrings("csv_cell_limit_exceeded", record.get("findings").?.array.items[0].string);
+}
+
+test "document table publication declared CSV cells take precedence over HTML and PDF sniffing" {
+    const std = @import("std");
+    const extraction = @import("storage/db/enrichment/document_extraction.zig");
+    const a = std.testing.allocator;
+    for ([_][]const u8{ "<html>,Value\r\nexample,1", "%PDF-,Value\r\nexample,1" }) |bytes| {
+        const mime = "text/csv; header=present";
+        try std.testing.expect(!extraction.resolvesToPdf(.{}, "upload", mime, bytes));
+        var result = try extraction.extractDownloadedAlloc(a, .{ .content_type = mime, .data = bytes }, "upload", .{});
+        defer result.deinit(a);
+        try std.testing.expectEqualStrings("csv", result.route_type);
+        try std.testing.expect(result.units[0].tables_json != null);
+        try std.testing.expectEqualStrings(bytes, result.units[0].text);
+    }
 }

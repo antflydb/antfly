@@ -3028,6 +3028,9 @@ fn extractDownloadedUnmarkedAlloc(
     if (config.route_preset == .explicit_only) {
         return try unsupportedResultAlloc(alloc, content_type, "no_configured_route_matched");
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return extractCsvAlloc(alloc, downloaded.data, content_type);
+    }
     if (isPdfContent(content_type, config.filename, source_url, downloaded.data)) {
         return try extractPdfAlloc(alloc, downloaded.data, content_type, config.native_text, config.ocr_mode, config.pdf_decode_limits);
     }
@@ -3042,9 +3045,6 @@ fn extractDownloadedUnmarkedAlloc(
     }
     if (isPptxContent(content_type, config.filename, source_url)) {
         return try extractPptxAlloc(alloc, downloaded.data, content_type);
-    }
-    if (isCsvContent(content_type, config.filename, source_url)) {
-        return extractCsvAlloc(alloc, downloaded.data, content_type);
     }
     if (isXlsxContent(content_type, config.filename, source_url)) {
         return try extractXlsxAlloc(alloc, downloaded.data, content_type);
@@ -3092,6 +3092,9 @@ fn extractDownloadedStreamingUnmarked(
         try streamUnsupportedResult(sink, content_type, "no_configured_route_matched");
         return;
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, downloaded.data, content_type), sink);
+    }
     if (isPdfContent(content_type, config.filename, source_url, downloaded.data)) {
         return try extractPdfStreaming(alloc, downloaded.data, content_type, config.native_text, config.ocr_mode, config.pdf_decode_limits, config.cancellation, sink);
     }
@@ -3107,11 +3110,8 @@ fn extractDownloadedStreamingUnmarked(
     if (isPptxContent(content_type, config.filename, source_url)) {
         return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, downloaded.data, content_type), sink);
     }
-    if (isCsvContent(content_type, config.filename, source_url)) {
-        return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, downloaded.data, content_type), sink);
-    }
     if (isXlsxContent(content_type, config.filename, source_url)) {
-        return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, downloaded.data, content_type), sink);
+        return streamXlsx(alloc, downloaded.data, content_type, config.cancellation, sink);
     }
     if (isZipArchiveContent(content_type, config.filename, source_url)) {
         return try streamBufferedExtraction(alloc, try extractZipArchiveAlloc(alloc, downloaded.data, content_type), sink);
@@ -3148,7 +3148,7 @@ fn extractWithRouteStreaming(
         .docx => return try streamBufferedExtraction(alloc, try extractDocxAlloc(alloc, bytes, content_type), sink),
         .pptx => return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, bytes, content_type), sink),
         .csv => return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, bytes, content_type), sink),
-        .xlsx => return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, bytes, content_type), sink),
+        .xlsx => return streamXlsx(alloc, bytes, content_type, cancellation, sink),
         .archive => return try streamBufferedExtraction(alloc, try extractZipArchiveAlloc(alloc, bytes, content_type), sink),
         .ocr => return try streamBufferedExtraction(alloc, try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "image", route.unit, "image", "ocr_pending", "pending_ocr"), sink),
         .audio => return try streamBufferedExtraction(alloc, try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "audio", route.unit, "audio", "transcript_pending", "pending_transcription"), sink),
@@ -3376,7 +3376,7 @@ pub fn resolvesToPdf(config: Config, source_url: []const u8, content_type: []con
         return route.extractor_type == .pdf;
     }
     if (config.route_preset == .explicit_only) return false;
-    return isPdfContent(content_type, config.filename, source_url, bytes);
+    return !isCsvContent(content_type, config.filename, source_url) and isPdfContent(content_type, config.filename, source_url, bytes);
 }
 
 const NativeTextAssessment = struct {
@@ -4036,26 +4036,20 @@ fn extractSingleTextUnitAlloc(
     method: []const u8,
     strip_html: bool,
 ) !Result {
-    var units = try alloc.alloc(Unit, 1);
-    errdefer alloc.free(units);
-    const text = if (strip_html)
-        try htmlToTextAlloc(alloc, bytes)
-    else
-        try alloc.dupe(u8, bytes);
-    errdefer alloc.free(text);
-    units[0] = .{
-        .unit_id = try alloc.dupe(u8, unit_id),
-        .unit_type = try alloc.dupe(u8, unit_type),
-        .text = text,
-        .method = try alloc.dupe(u8, method),
-        .char_start = 0,
-        .char_end = std.math.cast(u32, text.len),
-    };
-    return .{
-        .content_type = try alloc.dupe(u8, content_type),
-        .route_type = try alloc.dupe(u8, if (strip_html) "html" else if (std.mem.eql(u8, method, "csv")) "csv" else "text"),
-        .units = units,
-    };
+    const text = if (strip_html) try htmlToTextAlloc(alloc, bytes) else try alloc.dupe(u8, bytes);
+    var units: std.ArrayListUnmanaged(Unit) = .empty;
+    try appendOwnedUnit(alloc, &units, "{s}", .{unit_id}, unit_type, method, text, null);
+    errdefer {
+        units.items[0].deinit(alloc);
+        units.deinit(alloc);
+    }
+    units.items[0].char_start = 0;
+    units.items[0].char_end = std.math.cast(u32, text.len);
+    const mime = try alloc.dupe(u8, content_type);
+    errdefer alloc.free(mime);
+    const route = try alloc.dupe(u8, if (strip_html) "html" else if (std.mem.eql(u8, method, "csv")) "csv" else "text");
+    errdefer alloc.free(route);
+    return .{ .content_type = mime, .route_type = route, .units = try units.toOwnedSlice(alloc) };
 }
 
 fn extractEmailAlloc(
@@ -4191,12 +4185,12 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
 }
 
 fn isCsvContent(content_type: []const u8, filename: []const u8, url: []const u8) bool {
-    return contentTypeEquals(content_type, "text/csv") or hasExtension(filename, ".csv") or hasExtension(url, ".csv");
+    if (contentTypeEquals(content_type, "text/csv")) return true;
+    if (!contentTypeAllowsTextSniff(content_type) and !contentTypeEquals(content_type, "text/plain")) return false;
+    return hasExtension(filename, ".csv") or hasExtension(url, ".csv");
 }
 
 fn extractCsvAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
     var params = std.mem.splitScalar(u8, content_type, ';');
     var header = false;
     while (params.next()) |param| {
@@ -4208,36 +4202,78 @@ fn extractCsvAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
     var result = try extractSingleTextUnitAlloc(alloc, bytes, content_type, "document:000001", "document", "csv", false);
     errdefer result.deinit(alloc);
     if (result.units.len != 0) {
-        const structure = documents.tabular.csv(arena.allocator(), bytes, header) catch |err| switch (err) {
-            error.InvalidCsv => documents.tabular.Structure{ .findings = &.{"invalid_csv"} },
-            else => return err,
+        const limit = @import("../artifact_publication.zig").max_payload_bytes;
+        result.units[0].tables_json = documents.tabular.csvTablesAlloc(alloc, bytes, header, limit -| bytes.len) catch |err| fallback: {
+            const code = switch (err) {
+                error.InvalidCsv => "invalid_csv",
+                error.CsvCellLimitExceeded => "csv_cell_limit_exceeded",
+                error.DocumentOutputTooLarge => "csv_grid_byte_limit_exceeded",
+                else => return err,
+            };
+            result.units[0].extraction_warning = try alloc.dupe(u8, code);
+            break :fallback try alloc.dupe(u8, "[]");
         };
-        if (structure.findings.len > 0) result.units[0].extraction_warning = try alloc.dupe(u8, structure.findings[0]);
-        result.units[0].tables_json = try std.json.Stringify.valueAlloc(alloc, structure.tables, .{ .emit_null_optional_fields = false });
     }
     return result;
+}
+
+fn readSheetUnit(alloc: Allocator, book: documents.workbook.Reader, index: usize) !Unit {
+    var sheet_arena = std.heap.ArenaAllocator.init(alloc);
+    defer sheet_arena.deinit();
+    const limit = @import("../artifact_publication.zig").max_payload_bytes;
+    const sheet = try book.readSheet(sheet_arena.allocator(), index, limit);
+    var unit = try ownedUnit(alloc, "sheet:{d:0>6}", .{index + 1}, "sheet", "xlsx_text", try alloc.dupe(u8, sheet.text), sheet.name);
+    errdefer unit.deinit(alloc);
+    var grid = documents.output.Writer.init(alloc, limit -| sheet.text.len);
+    defer grid.deinit();
+    var findings: std.ArrayList([]const u8) = .empty;
+    defer findings.deinit(alloc);
+    try findings.appendSlice(alloc, sheet.findings);
+    unit.tables_json = encoded: {
+        grid.value(sheet.tables) catch |err| switch (err) {
+            error.DocumentOutputTooLarge => {
+                try findings.append(alloc, "xlsx_grid_byte_limit_exceeded");
+                break :encoded try alloc.dupe(u8, "[]");
+            },
+            else => return err,
+        };
+        break :encoded try grid.toOwnedSlice();
+    };
+    if (findings.items.len > 0) unit.extraction_warning = try std.mem.join(alloc, ", ", findings.items);
+    return unit;
+}
+
+fn streamXlsx(alloc: Allocator, bytes: []const u8, content_type: []const u8, cancellation: PdfCancellationProbe, sink: UnitSink) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const book = try documents.workbook.Reader.init(arena.allocator(), bytes);
+    try sink.on_begin(sink.ptr, .{ .content_type = content_type, .route_type = "xlsx" });
+    for (0..book.sheets.len) |index| {
+        try cancellation.check();
+        var unit = try readSheetUnit(alloc, book, index);
+        defer unit.deinit(alloc);
+        try sink.on_unit(sink.ptr, &unit);
+    }
+    try sink.on_end(sink.ptr);
 }
 
 fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
-    const sheets = try documents.workbook.extract(arena.allocator(), bytes);
-    var units = std.ArrayListUnmanaged(Unit).empty;
+    const book = try documents.workbook.Reader.init(arena.allocator(), bytes);
+    const units = try alloc.alloc(Unit, book.sheets.len);
+    var initialized: usize = 0;
     errdefer {
-        for (units.items) |*unit| unit.deinit(alloc);
-        units.deinit(alloc);
+        for (units[0..initialized]) |*unit| unit.deinit(alloc);
+        alloc.free(units);
     }
-    for (sheets, 1..) |sheet, ordinal| {
-        try appendOwnedUnit(alloc, &units, "sheet:{d:0>6}", .{ordinal}, "sheet", "xlsx_text", try alloc.dupe(u8, sheet.text), sheet.name);
-        const unit = &units.items[units.items.len - 1];
-        unit.tables_json = try std.json.Stringify.valueAlloc(alloc, sheet.tables, .{ .emit_null_optional_fields = false });
-        if (sheet.findings.len > 0) unit.extraction_warning = try std.mem.join(alloc, ", ", sheet.findings);
+    for (units, 0..) |*unit, index| {
+        unit.* = try readSheetUnit(alloc, book, index);
+        initialized += 1;
     }
     const mime = try alloc.dupe(u8, content_type);
     errdefer alloc.free(mime);
-    const route = try alloc.dupe(u8, "xlsx");
-    errdefer alloc.free(route);
-    return .{ .content_type = mime, .route_type = route, .units = try units.toOwnedSlice(alloc) };
+    return .{ .content_type = mime, .route_type = try alloc.dupe(u8, "xlsx"), .units = units };
 }
 
 fn extractZipArchiveAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
@@ -4340,6 +4376,20 @@ fn appendOwnedUnit(
     text: []u8,
     source_path: ?[]const u8,
 ) !void {
+    var unit = try ownedUnit(alloc, unit_id_fmt, unit_id_args, unit_type, method, text, source_path);
+    errdefer unit.deinit(alloc);
+    try units.append(alloc, unit);
+}
+
+fn ownedUnit(
+    alloc: Allocator,
+    comptime unit_id_fmt: []const u8,
+    unit_id_args: anytype,
+    unit_type: []const u8,
+    method: []const u8,
+    text: []u8,
+    source_path: ?[]const u8,
+) !Unit {
     errdefer alloc.free(text);
     const unit_id = try std.fmt.allocPrint(alloc, unit_id_fmt, unit_id_args);
     errdefer alloc.free(unit_id);
@@ -4349,13 +4399,13 @@ fn appendOwnedUnit(
     errdefer alloc.free(owned_method);
     const owned_source_path = if (source_path) |path| try alloc.dupe(u8, path) else null;
     errdefer if (owned_source_path) |path| alloc.free(path);
-    try units.append(alloc, .{
+    return .{
         .unit_id = unit_id,
         .unit_type = owned_type,
         .text = text,
         .method = owned_method,
         .source_path = owned_source_path,
-    });
+    };
 }
 
 const ZipEntry = struct {

@@ -93,7 +93,15 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
             "mime_type": mime,
             "url": f"data:{mime.split(';')[0]};base64,{data}",
         }
+    inputs["html-cell"] = {
+        "filename": "markup.csv",
+        "mime_type": "text/csv",
+        "url": "data:text/csv;base64,"
+        + base64.b64encode(b"<html>,count\nA,4").decode(),
+    }
     api.batch_write(table, inserts=inputs, sync_level="write")
+    (markup,) = read_units(partial(api.query_table, table), "html-cell", 1)
+    assert markup["tables"][0]["cells"][0]["text"] == "<html>"
 
     (csv,) = read_units(partial(api.query_table, table), "csv", 1)
     (grid,) = csv["tables"]
@@ -182,7 +190,7 @@ def test_stored_ocr_table_matches_live_reader(stateful_api):
 @pytest.mark.e2e_resource("antfly_process")
 def test_hosted_deployment_alias_matches_stored_ocr(tmp_path):
     fixtures = Path(__file__).resolve().parents[2] / "lib/documents/src/testdata"
-    markup = (fixtures / "inventory-ocr.md").read_text()
+    markup = (fixtures / "inventory-ocr.md").read_text().replace("Stock", "R&D &euro;5")
     models = []
 
     class Provider(BaseHTTPRequestHandler):
@@ -278,5 +286,6 @@ def test_hosted_deployment_alias_matches_stored_ocr(tmp_path):
         (unit,) = read_units(partial(call, "POST", table + "/query"), "scan", 1)
         assert models == ["vendor-private-deployment"] * 2
         assert page["status"] == "complete" and len(page["tables"]) == 2
+        assert page["tables"][0]["cells"][0]["text"] == "R&D €5"
         for field in ("text", "tables", "blocks", "findings"):
             assert page[field] == unit[field]

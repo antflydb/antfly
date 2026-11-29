@@ -36,13 +36,17 @@ fn Compact(comptime T: type) type {
 }
 
 const PublishedTables = union(enum) {
-    native: std.json.Value,
+    native: []const u8,
     transcription: []const documents.types.Table,
     absent,
 
     pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
         switch (self) {
-            .native => |value| try jw.write(value),
+            .native => |value| {
+                try jw.beginWriteRaw();
+                try jw.writer.writeAll(value);
+                jw.endWriteRaw();
+            },
             .transcription => |value| try jw.write(Compact([]const documents.types.Table){ .value = value }),
             .absent => try jw.write(null),
         }
@@ -267,9 +271,12 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             structure.findings = native_findings.items;
         }
     }
-    const tables: PublishedTables = if (unit.tables_json) |raw|
-        .{ .native = try std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{ .parse_numbers = false }) }
-    else if (unit.ocr_used)
+    const tables: PublishedTables = if (unit.tables_json) |raw| native: {
+        // Validate external compute results without retaining a JSON object for every cell.
+        const bytes = std.mem.trim(u8, raw, " \r\n\t");
+        if (bytes.len == 0 or bytes[0] != '[' or !try std.json.validate(scratch, bytes)) return error.InvalidDocumentExtractionManifest;
+        break :native .{ .native = bytes };
+    } else if (unit.ocr_used)
         .{ .transcription = structure.tables }
     else
         .absent;

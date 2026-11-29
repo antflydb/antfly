@@ -83,30 +83,69 @@ const CsvReader = struct {
     }
 };
 
+const CsvGrid = struct {
+    bytes: []const u8,
+    rows: usize = 0,
+    columns: usize = 0,
+    count: usize = 0,
+
+    fn scan(input: []const u8) !CsvGrid {
+        var grid: CsvGrid = .{ .bytes = if (std.mem.startsWith(u8, input, "\xef\xbb\xbf")) input[3..] else input };
+        var reader: CsvReader = .{ .bytes = grid.bytes };
+        while (try reader.next()) |field| {
+            if (grid.count == max_cells) return error.CsvCellLimitExceeded;
+            grid.count += 1;
+            grid.rows = field.row + 1;
+            grid.columns = @max(grid.columns, field.column + 1);
+        }
+        return grid;
+    }
+};
+
+fn csvCell(a: A, field: CsvField, header: bool) !Cell {
+    return .{
+        .row = field.row,
+        .column = field.column,
+        .header = if (header and field.row == 0) true else null,
+        .text = if (field.escaped) try std.mem.replaceOwned(u8, a, field.raw, "\"\"", "\"") else field.raw,
+    };
+}
+
 pub fn csv(a: A, input: []const u8, header: bool) !Structure {
-    const bytes = if (std.mem.startsWith(u8, input, "\xef\xbb\xbf")) input[3..] else input;
-    var reader: CsvReader = .{ .bytes = bytes };
-    var count: usize = 0;
-    var rows: usize = 0;
-    var columns: usize = 0;
-    // Count before allocating cells so oversized files can still publish text
-    // even when the enrichment worker has a small working-set allowance.
-    while (try reader.next()) |field| {
-        if (count == max_cells) return .{ .findings = &.{"csv_cell_limit_exceeded"} };
-        count += 1;
-        rows = field.row + 1;
-        columns = @max(columns, field.column + 1);
-    }
-    if (count == 0) return .{};
-    reader = .{ .bytes = bytes };
-    const cells = try a.alloc(Cell, count);
-    for (cells) |*cell| {
-        const field = (try reader.next()).?;
-        cell.* = .{ .row = field.row, .column = field.column, .header = if (header and field.row == 0) true else null, .text = if (field.escaped) try std.mem.replaceOwned(u8, a, field.raw, "\"\"", "\"") else field.raw };
-    }
+    const grid = CsvGrid.scan(input) catch |err| switch (err) {
+        error.CsvCellLimitExceeded => return .{ .findings = &.{"csv_cell_limit_exceeded"} },
+        else => return err,
+    };
+    if (grid.count == 0) return .{};
+    var reader: CsvReader = .{ .bytes = grid.bytes };
+    const cells = try a.alloc(Cell, grid.count);
+    for (cells) |*cell| cell.* = try csvCell(a, (try reader.next()).?, header);
     const tables = try a.alloc(Table, 1);
-    tables[0] = .{ .id = 0, .rows = rows, .columns = columns, .cells = cells };
+    tables[0] = .{ .id = 0, .rows = grid.rows, .columns = grid.columns, .cells = cells };
     return .{ .tables = tables };
+}
+
+/// Encode native publication directly, keeping at most one unescaped field
+/// alongside the bounded output buffer. Row/column extents come from preflight.
+pub fn csvTablesAlloc(a: A, input: []const u8, header: bool, limit: usize) ![]u8 {
+    const grid = try CsvGrid.scan(input);
+    if (grid.count == 0) return a.dupe(u8, "[]");
+    var out = @import("output.zig").Writer.init(a, limit);
+    defer out.deinit();
+    try out.raw("[{\"id\":0,\"projection\":false,\"rows\":");
+    try out.value(grid.rows);
+    try out.raw(",\"columns\":");
+    try out.value(grid.columns);
+    try out.raw(",\"cells\":[");
+    var reader: CsvReader = .{ .bytes = grid.bytes };
+    while (try reader.next()) |field| {
+        if (field.row != 0 or field.column != 0) try out.raw(",");
+        const cell = try csvCell(a, field, header);
+        defer if (field.escaped) a.free(cell.text);
+        try out.value(cell);
+    }
+    try out.raw("],\"origin\":\"native\"}]");
+    return out.toOwnedSlice();
 }
 
 fn span(tag: xml.Tag, name: []const u8) !usize {
@@ -139,6 +178,56 @@ fn span(tag: xml.Tag, name: []const u8) !usize {
     return value orelse 1;
 }
 
+// HTML data-state references differ from XML entities. Unknown names and bare
+// ampersands remain literal. Only a legacy subset accepts a missing semicolon.
+fn appendHtmlText(a: A, out: *std.ArrayList(u8), raw: []const u8) !void {
+    if (!std.unicode.utf8ValidateSlice(raw)) return error.InvalidDocumentTable;
+    var pos: usize = 0;
+    while (std.mem.indexOfScalarPos(u8, raw, pos, '&')) |amp| {
+        try out.appendSlice(a, raw[pos..amp]);
+        pos = amp + 1;
+        if (pos < raw.len and raw[pos] == '#') {
+            var end = pos + 1;
+            const hex = end < raw.len and std.ascii.toLower(raw[end]) == 'x';
+            if (hex) end += 1;
+            const start = end;
+            const base: u8 = if (hex) 16 else 10;
+            var scalar: u32 = 0;
+            while (end < raw.len) : (end += 1) {
+                const digit = std.fmt.charToDigit(raw[end], base) catch break;
+                scalar = scalar *| base +| digit;
+            }
+            if (end > start) {
+                // HTML's numeric reference replacements for Windows-1252.
+                const c1 = [_]u21{ 0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178 };
+                const cp: u21 = if (scalar == 0 or scalar > 0x10ffff or (scalar >= 0xd800 and scalar <= 0xdfff)) 0xfffd else if (scalar >= 0x80 and scalar <= 0x9f) c1[scalar - 0x80] else @intCast(scalar);
+                var buf: [4]u8 = undefined;
+                const len = try std.unicode.utf8Encode(cp, &buf);
+                try out.appendSlice(a, buf[0..len]);
+                pos = end + @intFromBool(end < raw.len and raw[end] == ';');
+                continue;
+            }
+        } else {
+            var end = pos;
+            // The longest standard name has 31 letters and a semicolon.
+            while (end < raw.len and end - pos < 31 and std.ascii.isAlphanumeric(raw[end])) end += 1;
+            if (end < raw.len and raw[end] == ';') end += 1;
+            while (end > pos) : (end -= 1) {
+                if (@import("html_named_references.zig").lookup(raw[pos..end])) |decoded| {
+                    try out.appendSlice(a, decoded);
+                    pos = end;
+                    break;
+                }
+            } else {
+                try out.append(a, '&');
+            }
+            continue;
+        }
+        try out.append(a, '&');
+    }
+    try out.appendSlice(a, raw[pos..]);
+}
+
 fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
     var parser: xml.Xml = .{ .bytes = raw, .html = true };
     var cells: std.ArrayList(Cell) = .empty;
@@ -151,8 +240,7 @@ fn htmlTable(a: A, raw: []const u8, id: usize, origin: types.Origin) !Table {
     var content: std.ArrayList(u8) = .empty;
     while (try parser.next()) |tok| switch (tok) {
         .text => |s| if (active != null) {
-            const normalized = if (std.mem.indexOf(u8, s, "&nbsp;") != null) try std.mem.replaceOwned(u8, a, s, "&nbsp;", "&#160;") else s;
-            try content.appendSlice(a, try xml.decodedText(a, normalized));
+            try appendHtmlText(a, &content, s);
         },
         .tag => |tag| {
             const name = tag.local();
@@ -208,11 +296,11 @@ pub const TextFormat = enum {
     }
 };
 
-pub fn reportAlloc(allocator: A, bytes: []const u8) ![]u8 {
+pub fn reportAlloc(allocator: A, bytes: []const u8, index: usize) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();
     const structure = try TextFormat.ocr_markup.structure(arena.allocator(), bytes);
-    return std.json.Stringify.valueAlloc(allocator, .{ .text = bytes, .tables = structure.tables, .blocks = structure.blocks, .findings = structure.findings }, .{ .emit_null_optional_fields = false });
+    return std.json.Stringify.valueAlloc(allocator, .{ .object = "read", .index = index, .status = "complete", .text = bytes, .tables = structure.tables, .blocks = structure.blocks, .findings = structure.findings }, .{ .emit_null_optional_fields = false });
 }
 
 fn lineEnd(bytes: []const u8, start: usize) usize {
@@ -267,7 +355,6 @@ fn separator(fields: []const []const u8) bool {
 }
 
 fn appendRow(a: A, cells: *std.ArrayList(Cell), fields: []const []const u8, width: usize, row: usize) !void {
-    if (width > max_cells - cells.items.len) return error.DocumentRegionLimitExceeded;
     for (0..width) |col| try cells.append(a, .{ .row = row, .column = col, .text = if (col < fields.len) fields[col] else "", .header = if (row == 0) true else null });
 }
 
@@ -290,7 +377,20 @@ const Grounding = struct {
     }
 };
 
+fn tableOpening(bytes: []const u8) ?usize {
+    var pos: usize = 0;
+    while (std.ascii.findIgnoreCase(bytes[pos..], "<table")) |offset| {
+        pos += offset + "<table".len;
+        if (pos < bytes.len and (bytes[pos] == '>' or std.ascii.isWhitespace(bytes[pos]))) return pos - "<table".len;
+    }
+    return null;
+}
+
 pub fn transcription(a: A, bytes: []const u8) !Structure {
+    return transcriptionWithCellLimit(a, bytes, max_cells);
+}
+
+fn transcriptionWithCellLimit(a: A, bytes: []const u8, markdown_cell_limit: usize) !Structure {
     var tables: std.ArrayList(Table) = .empty;
     var blocks: std.ArrayList(Block) = .empty;
     var pos: usize = 0;
@@ -321,7 +421,7 @@ pub fn transcription(a: A, bytes: []const u8) !Structure {
                 if (std.mem.startsWith(u8, closing, fence)) break;
             }
             block.kind = .code;
-        } else if (std.ascii.findIgnoreCase(bytes[start..pos], "<table")) |offset| {
+        } else if (tableOpening(bytes[start..pos])) |offset| {
             const open = start + offset;
             if (trim(u8, bytes[start..open], ws).len != 0) try blocks.append(a, .{ .kind = .paragraph, .start = start, .end = open });
             block.start = open;
@@ -342,21 +442,26 @@ pub fn transcription(a: A, bytes: []const u8) !Structure {
         } else if (pos < bytes.len and std.mem.indexOfScalar(u8, line, '|') != null and separator(try markdownRow(a, bytes[pos..lineEnd(bytes, pos)]))) {
             const header = try markdownRow(a, line);
             const divider = try markdownRow(a, bytes[pos..lineEnd(bytes, pos)]);
-            const valid = divider.len == header.len;
             pos = lineEnd(bytes, pos);
-            var cells: std.ArrayList(Cell) = .empty;
-            try appendRow(a, &cells, header, header.len, 0);
+            const body = pos;
             var rows: usize = 1;
-            while (pos < bytes.len) {
-                const next = lineEnd(bytes, pos);
-                const body_line = trim(u8, bytes[pos..next], ws);
-                if (endsMarkdownTable(body_line)) break;
-                const fields = try markdownRow(a, body_line);
-                try appendRow(a, &cells, fields, header.len, rows);
-                rows += 1;
-                pos = next;
+            if (divider.len == header.len) {
+                while (pos < bytes.len) {
+                    const next = lineEnd(bytes, pos);
+                    if (endsMarkdownTable(trim(u8, bytes[pos..next], ws))) break;
+                    rows += 1;
+                    pos = next;
+                }
             }
-            if (valid) {
+            if (divider.len == header.len and header.len <= markdown_cell_limit / rows) {
+                var cells = try std.ArrayList(Cell).initCapacity(a, rows * header.len);
+                try appendRow(a, &cells, header, header.len, 0);
+                var offset = body;
+                for (1..rows) |row| {
+                    const next = lineEnd(bytes, offset);
+                    try appendRow(a, &cells, try markdownRow(a, bytes[offset..next]), header.len, row);
+                    offset = next;
+                }
                 block.kind = .table;
                 block.table_id = tables.items.len;
                 try tables.append(a, .{ .id = tables.items.len, .rows = rows, .columns = header.len, .cells = cells.items, .origin = origin });
@@ -382,6 +487,11 @@ test "CSV preserves literals, duplicates, quoting and trailing cells" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const result = try csv(arena.allocator(), "A,A,,\r\n0012,\"a,\"\"b\r\nc\",,\r\n", true);
+    const source = "A,A,,\r\n0012,\"a,\"\"b\r\nc\",,\r\n";
+    const wire = try csvTablesAlloc(arena.allocator(), source, true, 4096);
+    const expected = try std.json.Stringify.valueAlloc(arena.allocator(), result.tables, .{});
+    try std.testing.expectEqualStrings(expected, wire);
+    try std.testing.expectError(error.DocumentOutputTooLarge, csvTablesAlloc(arena.allocator(), source, true, 16));
     const table = result.tables[0];
     try std.testing.expectEqual(@as(usize, 8), table.cells.len);
     try std.testing.expectEqualStrings("0012", table.cells[4].text);
@@ -435,4 +545,34 @@ test "Markdown table body rows use header width and preserve the source" {
     try std.testing.expectEqualStrings("0014", grid.cells[6].text);
     try std.testing.expectEqualStrings("", grid.cells[7].text);
     try std.testing.expectEqualStrings(source, source[result.blocks[0].start..result.blocks[0].end]);
+}
+
+test "HTML table text follows named and numeric reference rules" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "<table><tr><td>R&D &euro;5 &copy &#x80; &#0; &unknown; &NotEqualTilde;</td></tr></table>";
+    const result = try transcription(arena.allocator(), source);
+    try std.testing.expectEqual(@as(usize, 0), result.findings.len);
+    try std.testing.expectEqualStrings("R&D €5 © € � &unknown; ≂̸", result.tables[0].cells[0].text);
+    try std.testing.expectEqualStrings(source, source[result.blocks[0].start..result.blocks[0].end]);
+}
+
+test "HTML table name boundaries, implied ends and less-than signs preserve text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const result = try transcription(arena.allocator(), "<tableau>\n<table><thead><tr><th>Value<tbody><tr><td>2 < 3<tr><td>yes</table>");
+    try std.testing.expectEqual(@as(usize, 0), result.findings.len);
+    try std.testing.expectEqualStrings("2 < 3", result.tables[0].cells[1].text);
+    try std.testing.expectEqualStrings("yes", result.tables[0].cells[2].text);
+}
+
+test "oversized Markdown keeps text offsets and later valid tables" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const source = "a|b\n-| -\none\ntwo\n\nc|d\n-| -\n";
+    const parsed = try transcriptionWithCellLimit(arena.allocator(), source, 4);
+    try std.testing.expectEqualStrings("unresolved_table_markup", parsed.findings[0]);
+    try std.testing.expectEqual(@as(usize, 1), parsed.tables.len);
+    try std.testing.expectEqualStrings("c", parsed.tables[0].cells[0].text);
+    try std.testing.expectEqualStrings("a|b\n-| -\none\ntwo\n", source[parsed.blocks[0].start..parsed.blocks[0].end]);
 }

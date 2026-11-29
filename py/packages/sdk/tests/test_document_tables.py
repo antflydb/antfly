@@ -135,3 +135,57 @@ def test_document_units_reports_missing_or_failed_publication(monkeypatch):
         list(client.document_units("files", "book", artifact="units", wait_timeout=0))
     with pytest.raises(AntflyException, match="bad_workbook"):
         list(client.document_units("files", "book", artifact="units", wait_timeout=0))
+
+
+def test_named_worksheets_keep_independent_keys_and_current_provenance_after_swap():
+    def project(name, ordinal):
+        unit = {
+            "unit_id": f"sheet:{ordinal:06d}",
+            "source_path": name,
+            "tables": [{"id": 0, "columns": 1, "cells": [{"row": 1, "column": 0, "text": name}]}],
+        }
+        return dict(
+            project_table_rows(
+                unit,
+                source_table="files",
+                document="book",
+                artifact="units",
+                columns={"item": TableColumn(0)},
+                unit_key=name,
+            )
+        )
+
+    initial = [project("East", 1), project("West", 2)]
+    destination = initial[0] | initial[1]
+    for old, new in zip(initial, [project("East", 2), project("West", 1)], strict=True):
+        destination.update(new)
+        for key in old.keys() - new.keys():
+            del destination[key]
+    assert {row["item"]: row["source"]["unit"] for row in destination.values()} == {
+        "East": "sheet:000002",
+        "West": "sheet:000001",
+    }
+
+
+def test_expected_source_accepts_reuse_and_fences_first_page(monkeypatch):
+    from antfly.exceptions import AntflyResponseError
+
+    client = AntflyClient("http://localhost")
+    old = {"generation": 1, "merge_status": "converged", "source_url": "old"}
+    current = {**old, "source_url": "current", "generation": 2}
+    page = Mock(to_dict=lambda: {"responses": [{"status": 200, "hits": {"hits": []}}]})
+    monkeypatch.setattr(client, "query", Mock(return_value=page))
+    monkeypatch.setattr("antfly.client.time.sleep", lambda _: None)
+    manifest = Mock(side_effect=[old, current, current, current, current, current, old])
+    monkeypatch.setattr(client, "get_document_artifact", manifest)
+    for timeout in [1, 0]:
+        assert (
+            list(
+                client.document_units(
+                    "files", "book", artifact="units", expected_source_url="current", wait_timeout=timeout
+                )
+            )
+            == []
+        )
+    with pytest.raises(AntflyResponseError, match="Source changed"):
+        list(client.document_units("files", "book", artifact="units", expected_source_url="current", wait_timeout=0))

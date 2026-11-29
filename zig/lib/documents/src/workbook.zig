@@ -75,9 +75,11 @@ fn strings(a: A, bytes: []const u8) ![]const []const u8 {
     var list: std.ArrayList([]const u8) = .empty;
     var current: std.ArrayList(u8) = .empty;
     var text = false;
+    var phonetic = false;
     while (try parser.next()) |tok| switch (tok) {
         .tag => |tag| {
-            if (eql(u8, tag.local(), "t")) text = !tag.closing and !tag.empty;
+            if (eql(u8, tag.local(), "rPh")) phonetic = !tag.closing and !tag.empty;
+            if (eql(u8, tag.local(), "t")) text = !phonetic and !tag.closing and !tag.empty;
             if (eql(u8, tag.local(), "si") and (tag.closing or tag.empty)) {
                 try list.append(a, current.items);
                 current = .empty;
@@ -179,7 +181,7 @@ const Position = struct {
     }
 };
 
-fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const u8, styles: Styles) !Result {
+fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const u8, styles: Styles, text_limit: usize) !Result {
     var parser: xml.Xml = .{ .bytes = bytes };
     var cells: std.ArrayList(types.Cell) = .empty;
     var positions: std.AutoHashMapUnmanaged(Position, usize) = .empty;
@@ -191,6 +193,7 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
     var kind: []const u8 = "";
     var style: usize = 0;
     var active = false;
+    var phonetic = false;
     var formula: ?[]const u8 = null;
     var shared_formula_id: ?u32 = null;
     // An anchor can occur after a follower in the worksheet.
@@ -200,7 +203,8 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
     var raw_value: ?[]const u8 = null;
     var inline_text: std.ArrayList(u8) = .empty;
     var unresolved = false;
-    var plain: std.Io.Writer.Allocating = .init(a);
+    var plain = @import("output.zig").Writer.init(a, text_limit);
+    defer plain.deinit();
     var last_row: ?usize = null;
     while (try parser.next()) |tok| switch (tok) {
         .text => |raw| {
@@ -209,10 +213,11 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
             const local = if (std.mem.lastIndexOfScalar(u8, parent, ':')) |i| parent[i + 1 ..] else parent;
             if (eql(u8, local, "v")) raw_value = try xml.decodedText(a, raw);
             if (eql(u8, local, "f")) formula = try xml.decodedText(a, raw);
-            if (eql(u8, local, "t")) try inline_text.appendSlice(a, try xml.decodedText(a, raw));
+            if (!phonetic and eql(u8, local, "t")) try inline_text.appendSlice(a, try xml.decodedText(a, raw));
         },
         .tag => |tag| {
             const local = tag.local();
+            if (eql(u8, local, "rPh")) phonetic = !tag.closing and !tag.empty;
             if (eql(u8, local, "mergeCell") and !tag.closing) try merges.append(a, tag.attr("ref") orelse return error.InvalidWorkbook);
             if (eql(u8, local, "row")) {
                 if (!tag.closing) {
@@ -276,8 +281,8 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
                 } else cell.value = .{ .string = raw };
             }
             if (cell.text.len > 0) {
-                if (last_row) |prev| try plain.writer.writeByte(if (prev == row) '\t' else '\n');
-                try plain.writer.writeAll(cell.text);
+                if (last_row) |prev| try plain.raw(if (prev == row) "\t" else "\n");
+                try plain.raw(cell.text);
                 last_row = row;
             }
             const entry = try positions.getOrPut(a, .{ .row = row, .column = col });
@@ -297,6 +302,7 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
         if (start.row > end.row or start.column > end.column) return error.InvalidWorkbook;
         const entry = try positions.getOrPut(a, start);
         if (!entry.found_existing) {
+            if (cells.items.len >= 1_000_000) return error.InvalidWorkbook;
             entry.value_ptr.* = cells.items.len;
             try cells.append(a, .{ .row = start.row, .column = start.column, .text = "" });
         }
@@ -316,32 +322,44 @@ fn worksheet(a: A, name: []const u8, bytes: []const u8, shared: []const []const 
         if (!found.*) unresolved_shared_formula = true;
     }
     if (unresolved_shared_formula) try findings.append(a, "unresolved_shared_formula");
-    return .{ .name = name, .tables = tables, .text = plain.written(), .findings = findings.items };
+    return .{ .name = name, .tables = tables, .text = try plain.toOwnedSlice(), .findings = findings.items };
 }
 
-pub fn extract(a: A, bytes: []const u8) ![]const Result {
-    const archive = try xml.Archive.init(a, bytes, 256 << 20);
-    const sheets = try manifest(a, archive);
-    const shared = try strings(a, try optional(archive, a, "xl/sharedStrings.xml"));
-    var styles = try Styles.parse(a, try optional(archive, a, "xl/styles.xml"));
-    var book: xml.Xml = .{ .bytes = try optional(archive, a, "xl/workbook.xml") };
-    while (try book.next()) |tok| {
-        if (tok == .tag and !tok.tag.closing and eql(u8, tok.tag.local(), "workbookPr")) {
-            styles.date1904 = try tok.tag.booleanAttr("date1904", false);
-            break;
+/// Workbook metadata lives in the caller's arena. Each worksheet can use a
+/// separate arena that is released as soon as its unit has been consumed.
+pub const Reader = struct {
+    archive: xml.Archive,
+    sheets: []const Sheet,
+    shared: []const []const u8,
+    styles: Styles,
+
+    pub fn init(a: A, bytes: []const u8) !Reader {
+        const archive = try xml.Archive.init(a, bytes, 256 << 20);
+        const sheets = try manifest(a, archive);
+        const shared = try strings(a, try optional(archive, a, "xl/sharedStrings.xml"));
+        var styles = try Styles.parse(a, try optional(archive, a, "xl/styles.xml"));
+        var book: xml.Xml = .{ .bytes = try optional(archive, a, "xl/workbook.xml") };
+        while (try book.next()) |tok| {
+            if (tok == .tag and !tok.tag.closing and eql(u8, tok.tag.local(), "workbookPr")) {
+                styles.date1904 = try tok.tag.booleanAttr("date1904", false);
+                break;
+            }
         }
+        return .{ .archive = archive, .sheets = sheets, .shared = shared, .styles = styles };
     }
-    const result = try a.alloc(Result, sheets.len);
-    for (sheets, result) |sheet, *out| out.* = try worksheet(a, sheet.name, try archive.get(a, sheet.path), shared, styles);
-    return result;
-}
+
+    pub fn readSheet(self: Reader, a: A, index: usize, text_limit: usize) !Result {
+        const sheet = self.sheets[index];
+        return worksheet(a, sheet.name, try self.archive.get(a, sheet.path), self.shared, self.styles, text_limit);
+    }
+};
 
 test "sheet preserves sparse cells, merges, formula cache and numeric display" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
     const styles = try Styles.parse(a, "<styleSheet><numFmts><numFmt numFmtId=\"164\" formatCode=\"0000\"/></numFmts><cellXfs><xf/><xf numFmtId=\"164\"/></cellXfs></styleSheet>");
-    const s = try worksheet(a, "Sales", "<worksheet><row r=\"7\"><c r=\"C7\" s=\"1\"><f>3*4</f><v>12</v></c><c r=\"F7\"><f>A1</f></c></row><mergeCells><mergeCell ref=\"C7:D7\"/></mergeCells></worksheet>", &.{}, styles);
+    const s = try worksheet(a, "Sales", "<worksheet><row r=\"7\"><c r=\"C7\" s=\"1\"><f>3*4</f><v>12</v></c><c r=\"F7\"><f>A1</f></c></row><mergeCells><mergeCell ref=\"C7:D7\"/></mergeCells></worksheet>", &.{}, styles, 4096);
     const cells = s.tables[0].cells;
     try std.testing.expectEqualStrings("0012", cells[0].text);
     try std.testing.expectEqualStrings("12", cells[0].value.?.number_string);
@@ -355,8 +373,27 @@ test "worksheet preserves cached values for a shared formula missing its anchor"
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    const sheet = try worksheet(a, "Sheet", "<worksheet><row><c><f t='shared' si='1'/><v>2</v></c></row></worksheet>", &.{}, try Styles.parse(a, ""));
+    const sheet = try worksheet(a, "Sheet", "<worksheet><row><c><f t='shared' si='1'/><v>2</v></c></row></worksheet>", &.{}, try Styles.parse(a, ""), 4096);
     try std.testing.expectEqual(@as(u32, 1), sheet.tables[0].cells[0].shared_formula_id.?);
     try std.testing.expectEqualStrings("2", sheet.tables[0].cells[0].value.?.number_string);
     try std.testing.expectEqualStrings("unresolved_shared_formula", sheet.findings[1]);
+}
+
+test "phonetic guides stay out of shared and inline cell values" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const runs = "<r><t>東京</t></r><rPh sb='0' eb='2'><t>とうきょう</t></rPh>";
+    const shared = try strings(a, "<sst><si>" ++ runs ++ "</si></sst>");
+    const sheet = try worksheet(a, "Names", "<worksheet><row><c t='s'><v>0</v></c><c t='inlineStr'><is>" ++ runs ++ "</is></c></row></worksheet>", shared, try Styles.parse(a, ""), 4096);
+    for (sheet.tables[0].cells) |cell| try std.testing.expectEqualStrings("東京", cell.value.?.string);
+}
+
+test "worksheet bounds expanded shared-string text" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const sheet = "<worksheet><row><c t='s'><v>0</v></c><c t='s'><v>0</v></c></row></worksheet>";
+    try std.testing.expectError(error.DocumentOutputTooLarge, worksheet(a, "Sheet", sheet, &.{"label"}, .{}, 10));
+    try std.testing.expectEqualStrings("label\tlabel", (try worksheet(a, "Sheet", sheet, &.{"label"}, .{}, 11)).text);
 }

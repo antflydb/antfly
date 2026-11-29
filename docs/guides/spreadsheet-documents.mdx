@@ -91,7 +91,9 @@ Repeated or blank column labels retain their positions. CSV fields preserve
 empty strings, embedded newlines, and leading zeros. Setting
 `text/csv; header=present` marks the first record as headers. A CSV over the
 one-million-cell limit still publishes its text with an empty `tables` array
-and a `csv_cell_limit_exceeded` finding.
+and a `csv_cell_limit_exceeded` finding. If an encoded grid exceeds the byte
+budget left after the unit text, the unit reports `csv_grid_byte_limit_exceeded`
+or `xlsx_grid_byte_limit_exceeded` and publishes an empty grid array.
 
 ## Write typed inventory rows
 
@@ -118,6 +120,7 @@ scope = (files, "stock-xlsx", artifact, "Items", lines)
 def replace_items(unit):
     rows = dict(project_table_rows(
         unit, source_table=files, document="stock-xlsx", artifact=artifact, header_row=0,
+        unit_key=unit["source_path"],
         columns={"sku": TableColumn("SKU"), "quantity": TableColumn("Qty", source="value"),
                  "active": TableColumn("Active", source="value")},
     ))
@@ -134,10 +137,11 @@ row = next(iter(rows.values()))
 assert (row["sku"], row["quantity"], row["active"]) == ("0012", 4, False)
 ```
 
-The row key and its `source` include the source table, document key, artifact,
-unit, table ID, and row position. Reimporting the same positions updates the
-same keys. Choose a column by zero-based index when labels repeat. CSV and OCR
-supply displayed text. For a CSV integer, use `TableColumn("Qty", convert=int)`.
+The key includes the source table, document key, artifact, worksheet name,
+table ID, and row position. Using the worksheet name as `unit_key` keeps
+independent imports stable when worksheets move. The `source` object records
+the current worksheet ordinal and name. Choose a column by zero-based index
+when labels repeat. CSV and OCR supply displayed text. For a CSV integer, use `TableColumn("Qty", convert=int)`.
 
 A sparse coordinate omits the mapped field. An explicit cell without the
 requested native value raises a conversion error with its coordinates. XLSX
@@ -151,21 +155,24 @@ application.
 
 ## Replace rows after a workbook edit
 
-Capture the current artifact generation before overwriting the file. Waiting
-for a newer publication ensures the import reads the edited workbook. This
-edit removes the second inventory item. The same batch updates the surviving
-row and deletes the removed row from the destination table.
+The workbook's data URL identifies the exact bytes being imported. Waiting for
+that URL accepts a completed identical upload and waits for changed content.
+For remote files use an immutable, version-specific URL. Serialize source writes
+and imports when multiple workers can replace the same workbook.
 
 ```python
 from antfly.exceptions import AntflyNotFoundError
 
-generation = client.get_document_artifact(files, "stock-xlsx", artifact, detail="summary")["generation"]
+def upload_and_import(data):
+    upload = source("stock.xlsx", xlsx, data)
+    client.batch(files, inserts={"stock-xlsx": upload}, sync_level="write")
+    return replace_items(items_sheet(expected_source_url=upload["url"]))
+
 sheet.delete_rows(3)
+book.move_sheet(sheet, offset=-1)
 updated = BytesIO()
 book.save(updated)
-client.batch(files, inserts={"stock-xlsx": source("stock.xlsx", xlsx, updated.getvalue())},
-             sync_level="write")
-rows, removed = replace_items(items_sheet(after_generation=generation))
+rows, removed = upload_and_import(updated.getvalue())
 removed_key, = removed
 try:
     client.get(lines, removed_key)
@@ -174,6 +181,8 @@ except AntflyNotFoundError:
 else:
     raise AssertionError("Removed inventory row still exists")
 assert len(rows) == 1
+repeated, removed_again = upload_and_import(updated.getvalue())
+assert repeated == rows and not removed_again
 ```
 
 For recurring imports, persist the last successful key set per source,

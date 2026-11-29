@@ -1940,13 +1940,17 @@ class AntflyClient:
         page_size: int = 32,
         wait_timeout: float | None = None,
         after_generation: int | None = None,
+        expected_source_url: str | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Yield one extraction artifact's unit sources in hierarchy order.
 
         With wait_timeout (seconds), wait for a converged publication before
         browsing. Set after_generation when replacing a source to wait for a
-        strictly newer generation. A stale cursor raises the server error so
-        callers can discard a partial traversal and retry from the beginning.
+        strictly newer generation. For an immutable source URL (including data
+        URIs), expected_source_url accepts an already published copy of the
+        same input. Without wait_timeout the readiness check is immediate. A stale
+        cursor raises the server error so callers can discard a partial traversal
+        and retry from the beginning.
         """
         if not artifact or page_size < 1:
             raise ValueError("artifact must be nonempty and page_size must be positive")
@@ -1954,17 +1958,22 @@ class AntflyClient:
             raise ValueError("wait_timeout must be finite and nonnegative")
         if after_generation is not None and after_generation < 0:
             raise ValueError("after_generation must be nonnegative")
-        if wait_timeout is not None or after_generation is not None:
+        if expected_source_url == "":
+            raise ValueError("expected_source_url must be nonempty")
+        generation = None
+        if wait_timeout is not None or after_generation is not None or expected_source_url is not None:
             deadline = time.monotonic() + (wait_timeout or 0)
             while True:
                 try:
                     manifest = self.get_document_artifact(table, document, artifact, detail="summary")
                 except AntflyNotFoundError:
                     manifest = {}
-                if manifest.get("generation", 0) > (after_generation or 0):
+                same_source = expected_source_url is None or manifest.get("source_url") == expected_source_url
+                if same_source and manifest.get("generation", 0) > (after_generation or 0):
                     if manifest.get("last_error_code"):
                         raise AntflyException(f"{artifact} extraction failed: {manifest['last_error_code']}")
                     if manifest.get("merge_status") == "converged":
+                        generation = manifest["generation"]
                         break
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
@@ -1997,6 +2006,12 @@ class AntflyClient:
             ).to_dict()["responses"][0]
             if result.get("status") != 200:
                 raise AntflyResponseError(f"Document unit query failed: {result}")
+            # The first query acquires the source-fenced cursor. Check the
+            # manifest across that query before exposing any part of its snapshot.
+            if expected_source_url is not None and cursor is None:
+                current = self.get_document_artifact(table, document, artifact, detail="summary")
+                if current.get("source_url") != expected_source_url or current.get("generation") != generation:
+                    raise AntflyResponseError("Source changed while opening document units")
             hits = result["hits"]["hits"]
             for hit in hits:
                 if hit["hierarchy"]["artifact"]["name"] == artifact:

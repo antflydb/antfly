@@ -191,6 +191,17 @@ const Attributes = struct {
     }
 };
 
+fn htmlTableEndImplied(open: []const u8, next: []const u8, closing: bool) bool {
+    const eq = std.ascii.eqlIgnoreCase;
+    const section = eq(next, "tbody") or eq(next, "tfoot") or eq(next, "thead");
+    const table_end = closing and eq(next, "table");
+    if (eq(open, "td") or eq(open, "th"))
+        return (!closing and (eq(next, "td") or eq(next, "th"))) or eq(next, "tr") or section or table_end;
+    if (eq(open, "tr")) return (!closing and eq(next, "tr")) or section or table_end;
+    if (eq(open, "thead") or eq(open, "tbody") or eq(open, "tfoot")) return (!closing and section) or table_end;
+    return false;
+}
+
 pub const Token = union(enum) { tag: Tag, text: []const u8 };
 pub const Xml = struct {
     /// Transcription tables use HTML void elements and case-insensitive tag names.
@@ -206,8 +217,10 @@ pub const Xml = struct {
                 return null;
             }
             const start = self.index;
-            if (self.bytes[start] != '<') {
-                self.index = std.mem.indexOfScalarPos(u8, self.bytes, start, '<') orelse self.bytes.len;
+            const literal_less_than = self.html and (start + 1 == self.bytes.len or
+                (!std.ascii.isAlphabetic(self.bytes[start + 1]) and std.mem.indexOfScalar(u8, "/!?", self.bytes[start + 1]) == null));
+            if (self.bytes[start] != '<' or literal_less_than) {
+                self.index = std.mem.indexOfScalarPos(u8, self.bytes, start + 1, '<') orelse self.bytes.len;
                 return .{ .text = self.bytes[start..self.index] };
             }
             if (std.mem.startsWith(u8, self.bytes[start..], "<!--")) {
@@ -237,6 +250,12 @@ pub const Xml = struct {
             const end = std.mem.indexOfAny(u8, raw, " \r\n\t") orelse raw.len;
             const name = raw[0..end];
             if (name.len == 0) return error.InvalidDocumentXml;
+            if (self.html and self.depth > 0 and htmlTableEndImplied(self.stack[self.depth - 1], name, closing)) {
+                self.index = start;
+                self.depth -= 1;
+                const implied = self.stack[self.depth];
+                return .{ .tag = .{ .name = implied, .raw = implied, .closing = true, .empty = false } };
+            }
             if (self.html and !closing) {
                 for ([_][]const u8{ "br", "hr", "img", "col", "wbr", "input" }) |void_tag| {
                     if (std.ascii.eqlIgnoreCase(name, void_tag)) empty = true;

@@ -1078,7 +1078,7 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                 // A reading adapter's complete row carries source identity,
                 // temporal evidence and provenance in addition to its text.
                 out.* = if (item.document_json) |json|
-                    try std.json.parseFromSliceLeaky(Json, a, json, .{})
+                    try std.json.parseFromSliceLeaky(Json, a, json, .{ .parse_numbers = false })
                 else
                     try std.json.parseFromSliceLeaky(Json, a, try std.json.Stringify.valueAlloc(a, Item{
                         .index = i,
@@ -1092,7 +1092,9 @@ fn executeResolvedImpl(server: anytype, ctx: *httpx.Context, task: gateway.Task,
                         .fields = if (item.fields_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
                         .regions = if (item.regions_json) |v| try std.json.parseFromSliceLeaky(Json, a, v, .{}) else null,
                     }, .{}), .{});
-                if (images != null and item.completion == .complete and !out.object.contains("tables")) {
+                if (out.* != .object) return error.InvalidInferenceResponse;
+                const completed_report = if (out.object.get("status")) |status| status == .string and std.mem.eql(u8, status.string, "complete") else true;
+                if (images != null and completed_report and item.completion == .complete and !out.object.contains("tables")) {
                     const structure = try @import("antfly_documents").tabular.TextFormat.ocr_markup.structure(a, item.text);
                     const encoded = try std.json.Stringify.valueAlloc(a, structure, .{ .emit_null_optional_fields = false });
                     const fields = try std.json.parseFromSliceLeaky(Json, a, encoded, .{});

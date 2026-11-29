@@ -24,6 +24,7 @@ def project_table_rows(
     artifact: str,
     columns: Mapping[str, TableColumn | tuple[int | str, Callable[[str], Any]]],
     table_id: int = 0,
+    unit_key: str | None = None,
     header_row: int | None = None,
     source_field: str | None = "source",
     first_row: int | None = None,
@@ -37,10 +38,14 @@ def project_table_rows(
     TableColumn(source="value") requires a native scalar on each selected
     cell and preserves its type unless a converter is supplied. Only populated
     source rows are visited, even for a sparse worksheet. Use source_field=None for
-    closed destination schemas that have no provenance field.
+    closed destination schemas that have no provenance field. Keys use unit_id by
+    default. For independently imported worksheets, pass a unique stable unit_key
+    such as the sheet name. Provenance always records the current unit_id.
     """
     if not source_table:
         raise ValueError("source_table is required for row identity")
+    if unit_key == "":
+        raise ValueError("unit_key must be nonempty")
     if not columns or source_field in columns:
         raise ValueError("provide column mappings with distinct destination and source fields")
     if any(v is not None and v < 0 for v in (first_row, last_row, header_row)):
@@ -90,7 +95,13 @@ def project_table_rows(
         if not record:
             continue
         identity = [source_table, document, artifact, unit["unit_id"], table_id, row_index]
-        key = hashlib.sha256(json.dumps(identity, separators=(",", ":")).encode()).hexdigest()
+        # A tagged name cannot collide with an ordinal unit ID in the legacy key space.
+        key_parts = (
+            identity
+            if unit_key is None
+            else [source_table, document, artifact, {"unit_key": unit_key}, table_id, row_index]
+        )
+        key = hashlib.sha256(json.dumps(key_parts, separators=(",", ":")).encode()).hexdigest()
         if source_field is not None:
             record[source_field] = dict(
                 zip(("source_table", "document", "artifact", "unit", "table", "row"), identity, strict=True)
