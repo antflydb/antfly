@@ -3907,3 +3907,18 @@ side in each phase. Whisper ABBA p50/p95 was 673.43/675.93 ms versus
 The largest AA or BB p95 spread was 1.53% (GLiNER BB). This rerun
 isolates the two tail gaps in the mixed cohort. Its receipt is
 `779d4853162c596dfe54a5f9a66a2222fd7068ffb60d03e8d44772eaa6d65a32`.
+
+### Spark reduced Whisper HTTP comparison at `77dae93978`
+
+Whisper Small used CUDA on GB10 with
+`ANTFLY_INFERENCE_CUDA_SEQ2SEQ_F16=1` in both binaries. The frozen issue
+baseline `9e4af7f847` ran the identical request and model files. AA, ABBA,
+and BB each included 32 measured requests per side after six warmups
+per arm. Responses matched across all comparisons with zero failures.
+ABBA median/p95 was 119.56/120.31 ms versus 118.36/119.12 ms. The largest
+same-binary spread across both statistics was 0.80%. A separate 184 MiB
+CUDA context was present at both occupancy checks.
+
+This covers the reduced serving route and its cache lifetime for this
+HTTP request. The receipt SHA-256 is
+`3afd8a281289591ae63f062dba3a70af77431775bd897dfaab10499ec1659c50`.
