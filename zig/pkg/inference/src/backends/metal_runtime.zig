@@ -74,6 +74,13 @@ const PrimitiveDeviceOutput = struct {
 
     const Storage = union(enum) { pooled_f32, fresh_f32: std.mem.Allocator, typed: metal_tensor.DType };
 
+    fn writableRegion(runtime: *anyopaque, tensor: MetalTensor, dtype: metal_tensor.DType, bytes: usize) bool {
+        const device = tensor.device orelse return false;
+        return device.ref.runtime == runtime and tensor.dtype == dtype and !tensor.isReadOnlyPhysical() and
+            device.byte_offset % dtype.byteSize() == 0 and device.byte_len >= bytes and
+            device.byte_offset <= device.ref.byte_len and bytes <= device.ref.byte_len - device.byte_offset;
+    }
+
     fn bind(runtime: *anyopaque, assigned: ?MetalTensor, elements: usize, shape: []const i32, storage: Storage) !?PrimitiveDeviceOutput {
         const dtype: metal_tensor.DType = switch (storage) {
             .typed => |element_type| element_type,
@@ -81,8 +88,7 @@ const PrimitiveDeviceOutput = struct {
         };
         const bytes = std.math.mul(usize, elements, dtype.byteSize()) catch return null;
         if (assigned) |tensor| {
-            const device = tensor.device orelse return null;
-            if (device.ref.runtime != runtime or tensor.dtype != dtype or tensor.isReadOnlyPhysical() or device.byte_len != bytes) return null;
+            if (!writableRegion(runtime, tensor, dtype, bytes) or tensor.deviceByteLen() != bytes) return null;
             return .{ .tensor = tensor, .owned = false };
         }
         const tensor = switch (storage) {
@@ -4028,10 +4034,7 @@ pub fn decoderRuntimeApplyBatchedAttentionF32DevicePreallocated(self: anytype, r
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "output")) request.output else null;
     const cleanup: @import("../execution/cleanup_context.zig").Context = if (@hasField(@TypeOf(request), "cleanup")) request.cleanup else .{ .outside_execution = true };
     if (destination) |target| {
-        const device = target.device orelse return null;
-        const end = std.math.add(usize, device.byte_offset, output_byte_len) catch return null;
-        if (target.dtype != .f32 or target.isReadOnlyPhysical() or device.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or
-            !std.mem.eql(i32, target.shape(), &out_shape) or device.byte_len < output_byte_len or end > device.ref.byte_len) return null;
+        if (!PrimitiveDeviceOutput.writableRegion(runtime, target, .f32, output_byte_len) or !std.mem.eql(i32, target.shape(), &out_shape)) return null;
         // Whole-handle separation is deliberately stronger than range overlap;
         // no input may be overwritten before another sequence consumes it.
         for ([_]MetalTensor{ request.q, request.k, request.v }) |input| {
@@ -4072,6 +4075,8 @@ pub fn decoderRuntimeApplyBatchedAttentionF32DevicePreallocated(self: anytype, r
             if (destination != null) output.deinitWithCleanup(cleanup) else output.deinit();
             return null;
         }
+        // A later sequence may decline after the first one has written.
+        if (destination != null and b == 0) output.noteDeviceWrite();
     }
     return output;
 }
@@ -4126,20 +4131,38 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(self: anytype, reque
     return decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(runtime, request, false);
 }
 
+fn pagedAttentionShape(request: anytype) ?[2]i32 {
+    const q = request.q;
+    if (!q.isDevice() or q.dtype != .f32 or q.ndim() != 2 or q.dim(0) <= 0 or q.dim(1) <= 0) return null;
+    if (request.kv_tokens == 0 or request.num_kv_heads == 0 or request.num_heads % request.num_kv_heads != 0) return null;
+    const width = std.math.mul(usize, request.num_heads, request.head_dim) catch return null;
+    if (@as(usize, @intCast(q.dim(1))) != width) return null;
+    return .{ q.dim(0), q.dim(1) };
+}
+
+fn pagedAttentionOutput(runtime: *RawMetalDecodeRuntime, destination: ?MetalTensor, q: MetalTensor, shape: *const [2]i32) !MetalTensor {
+    const elements = try std.math.mul(usize, @intCast(shape[0]), @intCast(shape[1]));
+    const bytes = try std.math.mul(usize, elements, @sizeOf(f32));
+    const target = destination orelse return MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
+    if (!PrimitiveDeviceOutput.writableRegion(runtime, target, .f32, bytes) or target.elemCount() != elements or target.deviceByteLen() != bytes)
+        return error.InvalidAttentionShape;
+    if (target.deviceHandle() == q.deviceHandle()) {
+        // Q and the output may occupy disjoint spans of the same arena.
+        const q_start = q.deviceByteOffset();
+        const out_start = target.deviceByteOffset();
+        if (if (q_start <= out_start) out_start - q_start < q.deviceByteLen() else q_start - out_start < bytes) return error.InvalidAttentionShape;
+    }
+    return target.retainedView(0, bytes, shape);
+}
+
 fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     runtime: *RawMetalDecodeRuntime,
     request: anytype,
     flush_active_frame: bool,
 ) !?MetalTensor {
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!request.q.isDevice()) return null;
-    if (request.q.ndim() != 2) return null;
-    if (request.kv_tokens == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
-    if (request.num_heads % request.num_kv_heads != 0) return null;
-
-    const q_rows: usize = @intCast(request.q.dim(0));
-    const attention_input_size = request.num_heads * request.head_dim;
-    if (q_rows == 0 or @as(usize, @intCast(request.q.dim(1))) != attention_input_size) return null;
+    const attention_shape = pagedAttentionShape(request) orelse return null;
+    const q_rows: usize = @intCast(attention_shape[0]);
     if (@hasField(@TypeOf(request), "planned_layer_contract")) {
         if (!plannedContractAllowsPagedAttention(request.planned_layer_contract)) return null;
     }
@@ -4179,22 +4202,16 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
     const query_position_offset: usize = if (@hasField(Request, "query_position_offset"))
         request.query_position_offset
     else if (q_rows > 1) blk: {
-        if (request.query_position + 1 < q_rows) return null;
-        break :blk request.query_position + 1 - q_rows;
+        if (request.query_position < q_rows - 1) return null;
+        break :blk request.query_position - (q_rows - 1);
     } else request.query_position;
     const softcap: f32 = if (@hasField(Request, "softcap")) request.softcap else 0.0;
     const sinks: ?[]const f32 = if (@hasField(Request, "sinks")) request.sinks else null;
     const sinks_ptr: ?[*]const f32 = if (sinks) |slice| slice.ptr else null;
     const sink_count: usize = if (sinks) |slice| slice.len else 0;
 
-    const attention_shape = [_]i32{ @intCast(q_rows), @intCast(attention_input_size) };
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
-    const output_bytes = q_rows * attention_input_size * @sizeOf(f32);
-    var output = if (destination) |target| blk: {
-        if (!target.isDevice() or target.elemCount() != q_rows * attention_input_size or target.deviceByteLen() != output_bytes) return error.InvalidAttentionShape;
-        break :blk try target.retainedView(0, output_bytes, &attention_shape);
-    } else try MetalTensor.deviceAllocate(@ptrCast(runtime), output_bytes, .private, &attention_shape);
-    errdefer output.deinit();
+    var output = try pagedAttentionOutput(runtime, destination, request.q, &attention_shape);
 
     const rc = if (key_positions) |positions|
         termite_metal_decode_runtime_attention_paged_slot_device_selected(
@@ -4273,6 +4290,7 @@ fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntimeWithFlush(
         return null;
     }
 
+    if (destination != null) output.noteDeviceWrite();
     // Cross-runtime hazard: attention_paged_slot_device joins the KV OWNER
     // runtime's active frame (if any) and returns without waiting, but the
     // caller may consume `output` from a DIFFERENT runtime's queue with no
@@ -4310,24 +4328,12 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
         const key_positions: ?[]const u32 = request.key_positions;
         if (key_positions != null) return null;
     }
-    if (!request.q.isDevice()) return null;
-    if (request.q.ndim() != 2) return null;
-    if (request.kv_tokens == 0 or request.num_heads == 0 or request.num_kv_heads == 0 or request.head_dim == 0) return null;
-    if (request.num_heads % request.num_kv_heads != 0) return null;
-
-    const q_rows: usize = @intCast(request.q.dim(0));
-    const attention_input_size = request.num_heads * request.head_dim;
-    if (q_rows == 0 or @as(usize, @intCast(request.q.dim(1))) != attention_input_size) return null;
+    const attention_shape = pagedAttentionShape(request) orelse return null;
+    const q_rows: usize = @intCast(attention_shape[0]);
     if (request.page_size == 0 or request.block_token_offsets.len == 0) return null;
 
-    const attention_shape = [_]i32{ @intCast(q_rows), @intCast(attention_input_size) };
     const destination: ?MetalTensor = if (@hasField(@TypeOf(request), "destination")) request.destination else null;
-    const output_bytes = q_rows * attention_input_size * @sizeOf(f32);
-    var output = if (destination) |target| blk: {
-        if (!target.isDevice() or target.elemCount() != q_rows * attention_input_size or target.deviceByteLen() != output_bytes) return error.InvalidAttentionShape;
-        break :blk try target.retainedView(0, output_bytes, &attention_shape);
-    } else try MetalTensor.deviceAllocate(@ptrCast(frame_runtime), output_bytes, .private, &attention_shape);
-    errdefer output.deinit();
+    var output = try pagedAttentionOutput(frame_runtime, destination, request.q, &attention_shape);
 
     const rc = termite_metal_decode_runtime_attention_paged_slot_device_on_frame(
         kv_runtime,
@@ -4363,6 +4369,7 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnFrame(
         output.deinit();
         return null;
     }
+    if (destination != null) output.noteDeviceWrite();
     return output;
 }
 
@@ -48775,7 +48782,9 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     defer _ = termite_metal_decode_runtime_reset_state(runtime);
     if (termite_metal_decode_runtime_ready(runtime) == 0) return error.SkipZigTest;
 
-    var q = try testDeviceTensorFromSlice(runtime, &[_]f32{1.0}, &[_]i32{ 1, 1 });
+    var arena = try testDeviceTensorFromSlice(runtime, &.{ 1.0, -1.0 }, &.{2});
+    defer arena.deinit();
+    var q = try arena.retainedView(0, @sizeOf(f32), &.{ 1, 1 });
     defer q.deinit();
     var k = try testDeviceTensorFromSlice(runtime, &[_]f32{2.0}, &[_]i32{ 1, 1 });
     defer k.deinit();
@@ -48805,9 +48814,17 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
         16,
     ));
 
+    var destination = try arena.retainedView(@sizeOf(f32), @sizeOf(f32), &.{1});
+    defer destination.deinit();
+    try std.testing.expectEqual(@as(f32, -1.0), (try destination.toHostSlice())[0]);
+    var indices = try MetalTensor.deviceAllocateTyped(std.heap.c_allocator, runtime, .i32, .private, &.{1});
+    defer indices.deinit();
+    try std.testing.expectError(error.InvalidAttentionShape, pagedAttentionOutput(runtime, indices, q, &.{ 1, 1 }));
+    try std.testing.expectError(error.InvalidAttentionShape, pagedAttentionOutput(runtime, q, q, &.{ 1, 1 }));
     try beginFrame(runtime);
     const provider = .{ .raw_decode_runtime = @as(?*RawMetalDecodeRuntime, runtime) };
     var output = (try decoderRuntimeApplyPagedKvAttentionSlotOnActiveFrame(provider, .{
+        .destination = destination,
         .q = q,
         .slot = @as(usize, 0),
         .format = @as(u32, 2),
@@ -48823,12 +48840,14 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
         .query_position_offset = @as(usize, 0),
         .kv_position_offset = @as(usize, 0),
         .sliding_window = @as(usize, 0),
-    })) orelse return error.SkipZigTest;
+    })) orelse return error.TestExpectedEqual;
     defer output.deinit();
     try std.testing.expectEqual(@as(c_int, 1), termite_metal_decode_runtime_has_active_frame(runtime));
     try submitFrame(runtime);
     try waitFrame(runtime);
 
+    try std.testing.expectEqual(destination.deviceHandle(), output.deviceHandle());
+    try std.testing.expectEqual(@as(f32, 7.0), (try destination.toHostSlice())[0]);
     const actual = try tensorHostSlice(&output);
     try std.testing.expectEqual(@as(usize, 1), actual.len);
     try std.testing.expectApproxEqAbs(@as(f32, 7.0), actual[0], 1e-6);
