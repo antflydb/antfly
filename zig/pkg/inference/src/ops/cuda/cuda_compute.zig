@@ -33961,24 +33961,20 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         const partition = @import("runtime_policy.zig").SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0) orelse break :split_attention_blk;
         const chunk_size = partition.chunk_size;
         const chunk_count = partition.chunk_count;
-        const partitions = checkedMul(num_heads, chunk_count) catch break :split_attention_blk;
-        const acc_bytes = checkedMul(checkedMul(partitions, head_dim) catch break :split_attention_blk, @sizeOf(f32)) catch break :split_attention_blk;
-        const meta_bytes = checkedMul(partitions, 2 * @sizeOf(f32)) catch break :split_attention_blk;
-        const scratch_bytes = std.math.add(usize, acc_bytes, meta_bytes) catch break :split_attention_blk;
+        const scratch_layout = SplitDecodeScratch.init(partition, num_heads, head_dim) catch break :split_attention_blk;
         // Both regions live through stage two. Give eager and captured
         // execution the same single operation scratch reservation.
-        var scratch = allocOperationScratch(self, scratch_bytes) catch |err| switch (err) {
+        var scratch = allocOperationScratch(self, scratch_layout.bytes) catch |err| switch (err) {
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
             else => return err,
         };
         defer releaseDeviceBuffer(self, &scratch);
-        const partial_acc = try scratch.borrowRange(0, acc_bytes);
-        const partial_meta = try scratch.borrowRange(acc_bytes, meta_bytes);
+        const partials = try scratch_layout.bind(scratch, 0);
         const split_launched = self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(
             &self.ctx,
             output.buffer,
-            partial_acc,
-            partial_meta,
+            partials.acc,
+            partials.metadata,
             q_tensor.buffer,
             layer.k,
             layer.v,
@@ -43095,6 +43091,30 @@ const AssignedProjectionGroup = struct {
     }
 };
 
+const SplitDecodeScratch = struct {
+    acc_bytes: usize,
+    bytes: usize,
+
+    fn init(partition: @import("runtime_policy.zig").SplitAttention, heads: usize, dimension: usize) !SplitDecodeScratch {
+        const partitions = try checkedMul(heads, partition.chunk_count);
+        const acc_bytes = try checkedMul(try checkedMul(partitions, dimension), @sizeOf(f32));
+        const metadata_bytes = try checkedMul(partitions, 2 * @sizeOf(f32));
+        return .{ .acc_bytes = acc_bytes, .bytes = try std.math.add(usize, acc_bytes, metadata_bytes) };
+    }
+
+    fn bind(self: SplitDecodeScratch, scratch: buffer_mod.DeviceBuffer, offset: usize) !struct {
+        acc: buffer_mod.DeviceBuffer,
+        metadata: buffer_mod.DeviceBuffer,
+    } {
+        const region = try scratch.borrowRange(offset, self.bytes);
+        _ = try buffer_mod.validateRegion(region, self.bytes, @alignOf(f32));
+        return .{
+            .acc = try region.borrowRange(0, self.acc_bytes),
+            .metadata = try region.borrowRange(self.acc_bytes, self.bytes - self.acc_bytes),
+        };
+    }
+};
+
 const DenseAssignedAttention = struct {
     causal: bool,
     grouped: bool = false,
@@ -43103,7 +43123,7 @@ const DenseAssignedAttention = struct {
     compact_kv: bool = false,
     kv_bytes: usize = 0,
     warp_partition: ?@import("runtime_policy.zig").SplitAttention = null,
-    warp_acc_bytes: usize = 0,
+    warp_scratch: ?SplitDecodeScratch = null,
     queries: usize,
     keys: usize,
     heads: usize,
@@ -43168,9 +43188,9 @@ const DenseAssignedAttention = struct {
                     const visible = if (result.sliding_window == 0) result.keys else @min(result.keys, result.sliding_window);
                     result.warp_partition = @import("runtime_policy.zig").SplitAttention.select(visible, self.runtime_policy.split_attention_chunk orelse 64, true, result.sliding_window != 0);
                     if (result.warp_partition) |partition| {
-                        const partials = try checkedMul(result.heads, partition.chunk_count);
-                        result.warp_acc_bytes = try checkedMul(try checkedMul(partials, result.dimension), @sizeOf(f32));
-                        result.partial_bytes = try std.math.add(usize, result.warp_acc_bytes, try checkedMul(partials, 2 * @sizeOf(f32)));
+                        const layout = try SplitDecodeScratch.init(partition, result.heads, result.dimension);
+                        result.warp_scratch = layout;
+                        result.partial_bytes = layout.bytes;
                     }
                 }
             }
@@ -43280,8 +43300,9 @@ fn runAssignedDenseAttention(self: *CudaCompute, request: ops.kernel_descriptor.
             r.value_format = 2;
             r.physical_token_capacity = std.mem.alignForward(usize, keys, 16);
             if (plan.warp_partition) |partition| {
-                const partial_acc = buffer_mod.DeviceBuffer{ .ptr = scratch.ptr + plan.kv_bytes, .len = plan.warp_acc_bytes };
-                const partial_meta = buffer_mod.DeviceBuffer{ .ptr = partial_acc.ptr + partial_acc.len, .len = plan.partial_bytes - plan.warp_acc_bytes };
+                const partials = try plan.warp_scratch.?.bind(scratch, plan.kv_bytes);
+                const partial_acc = partials.acc;
+                const partial_meta = partials.metadata;
                 if (!try self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(&self.ctx, output.buffer, partial_acc, partial_meta, q, compact_key, compact_value, .{}, plan.heads * plan.dimension, keys, plan.heads, plan.kv_heads, plan.dimension, query_position, 0, plan.sliding_window, row_bytes, row_bytes, 0, 16, 2, 2, r.physical_token_capacity, .{}, partition.chunk_size, partition.chunk_count)) return error.UnsupportedDenseSchedule;
                 self.stats.launch_attention += 1;
                 self.stats.launch_attention_gqa_decode += 1;
