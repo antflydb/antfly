@@ -182,6 +182,10 @@ pub const DeviceBuffer = struct {
     /// Suballocations of a graph arena cannot be freed through an op's direct
     /// error cleanup. The arena owner alone releases their physical storage.
     borrowed: bool = false,
+    /// Only a descriptor handed out by the periodic workspace owns a lease.
+    /// A borrowed range, including a zero-offset range, carries neither field.
+    periodic_slot: u16 = 0,
+    periodic_ticket: u32 = 0,
 
     pub fn alloc(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
         return allocWithPurpose(ctx, len, .unclassified);

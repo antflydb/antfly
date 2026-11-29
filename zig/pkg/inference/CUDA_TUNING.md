@@ -193,16 +193,16 @@ architecture, kernel-schedule, and optional-fusion changes cannot silently
 reuse stale graph pointers. `ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN=0`
 disables this behavior. `ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD` and
 `ANTFLY_INFERENCE_CUDA_TEMP_SLOT_SKIP` remain diagnostic-only fixed-schedule
-overrides. Request reset retains the learned shape as a seed but requires each
-new request to prove it once before pinning addresses.
+overrides. They give a count and phase. CUDA measures operand sizes before
+binding the same workspace used by automatic replay. Request reset clears all
+view leases and can retain the backing allocation within the cache budget.
 Graph replay reconstructs the captured allocation interval from that learned
 shape and validates the complete iteration, including uncaptured prefix and
 tail work. A phase/count mismatch invalidates the graph before launch.
 
-Before installing learned slots, CUDA sums the byte length of every distinct
-pinned allocation ordinal. That sum is the current one-buffer-per-allocation
-arena's simultaneous physical high-water request and must fit the request's
-scratch, backend, and combined memory limits. With no request budget, the
+CUDA packs the replay operands into a single allocation with 256-byte aligned
+starts. Admission uses the full footprint including padding. The allocation
+must fit the request's scratch, backend and combined memory limits. With no request budget, the
 ceiling defaults to 512 MiB. `ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB` may
 narrow this ceiling but cannot widen request-level policy. An oversized or
 overflowed plan is disabled before any new pinned allocation: automatic graph
