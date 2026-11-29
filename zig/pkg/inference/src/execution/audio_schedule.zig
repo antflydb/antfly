@@ -185,10 +185,14 @@ pub const AudioRecipe = struct {
         return self.rowsAndSegments(null);
     }
 
-    pub fn rowsAndSegments(self: AudioRecipe, segments: ?[]usize) !usize {
+    pub fn groupedRows(self: AudioRecipe) !GroupedRows {
         if (self.count > self.frames.len) return error.InvalidPreparedAudioRecipe;
+        return GroupedRows.resolve(self.frames[0..self.count]);
+    }
+
+    pub fn rowsAndSegments(self: AudioRecipe, segments: ?[]usize) !usize {
         if (segments) |output| if (output.len != self.count) return error.InvalidPreparedAudioRecipe;
-        const grouping = try GroupedRows.resolve(self.frames[0..self.count]);
+        const grouping = try self.groupedRows();
         if (segments) |output| @memcpy(output, grouping.spans[0..self.count]);
         return grouping.total;
     }
@@ -216,9 +220,9 @@ pub const AudioRecipe = struct {
     /// Observed and declared plans both bind the full grouped encoder.
     pub fn matchesGroupedDispatch(self: AudioRecipe, dispatch_key: u64, segments: []const usize, row_count: usize, start: usize, end: usize) !bool {
         if (!self.allowsCudaGroupedGraph() or start != 0 or end != self.blocks or self.count != segments.len) return false;
-        var admitted: [GroupedRows.max_clips]usize = undefined;
-        const spans = admitted[0..self.count];
-        return (try self.rowsAndSegments(spans)) == row_count and
+        const grouping = try self.groupedRows();
+        const spans = grouping.spans[0..self.count];
+        return grouping.total == row_count and
             std.mem.eql(usize, spans, segments) and self.key(spans, start, end) == dispatch_key;
     }
 

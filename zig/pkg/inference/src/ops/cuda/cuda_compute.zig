@@ -8313,12 +8313,13 @@ pub const CudaCompute = struct {
         }
         const audio_schedule = @import("../../execution/audio_schedule.zig");
         if (!recipe.allowsCudaGroupedGraph() or !self.embedding_gemma2_policy.audio_graph) return;
-        var segments: [audio_schedule.GroupedRows.max_clips]usize = undefined;
-        const rows = try recipe.rowsAndSegments(segments[0..recipe.count]);
+        const grouping = try recipe.groupedRows();
+        const segments = grouping.spans[0..recipe.count];
+        const rows = grouping.total;
         const Inputs = audio_schedule.ExecutionInputs;
         var shapes: [Inputs.count][2]i64 = undefined;
         const inputs = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-        const execution_key = recipe.key(segments[0..recipe.count], 0, recipe.blocks);
+        const execution_key = recipe.key(segments, 0, recipe.blocks);
         const plan_key = if (recipe.workspace) |workspace| workspace.cacheKey(execution_key) else execution_key;
         const base = try self.audioCacheBase(plan_key, inputs[0..Inputs.cuda_count], null);
         const existing = self.audioPlanFor(base);
@@ -8327,7 +8328,7 @@ pub const CudaCompute = struct {
             try builder.add(audioArenaRequest(plan));
             return;
         };
-        if (!try audioWorkspaceLowerBoundFits(recipe, segments[0..recipe.count], rows, base)) return;
+        if (!try audioWorkspaceLowerBoundFits(recipe, segments, rows, base)) return;
         if (recipe.workspace) |workspace| {
             if (workspace.events.len == 0) return;
             // F32 vendor staging needs one real invocation to materialize.
@@ -21860,9 +21861,9 @@ fn runAudioWithWorkspace(
 fn groupedAudioWorkspaceChoice(ctx: *anyopaque, recipe: CudaCompute.CacheFunding.AudioRecipe) anyerror!ops.ComputeBackend.AudioWorkspaceChoice {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const schedule = @import("../../execution/audio_schedule.zig");
-    var segments: [schedule.GroupedRows.max_clips]usize = undefined;
-    const partition = segments[0..recipe.count];
-    const rows = try recipe.rowsAndSegments(partition);
+    const grouping = try recipe.groupedRows();
+    const partition = grouping.spans[0..recipe.count];
+    const rows = grouping.total;
     const Inputs = schedule.ExecutionInputs;
     var shapes: [Inputs.count][2]i64 = undefined;
     const metadata = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
@@ -33960,18 +33961,19 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         const partition = @import("runtime_policy.zig").SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0) orelse break :split_attention_blk;
         const chunk_size = partition.chunk_size;
         const chunk_count = partition.chunk_count;
-        const partial_acc_count = checkedMul(try checkedMul(num_heads, chunk_count), head_dim) catch break :split_attention_blk;
-        const partial_meta_count = checkedMul(try checkedMul(num_heads, chunk_count), @as(usize, 2)) catch break :split_attention_blk;
-        var partial_acc = allocDeviceBuffer(self, partial_acc_count * @sizeOf(f32)) catch |err| switch (err) {
+        const partitions = checkedMul(num_heads, chunk_count) catch break :split_attention_blk;
+        const acc_bytes = checkedMul(checkedMul(partitions, head_dim) catch break :split_attention_blk, @sizeOf(f32)) catch break :split_attention_blk;
+        const meta_bytes = checkedMul(partitions, 2 * @sizeOf(f32)) catch break :split_attention_blk;
+        const scratch_bytes = std.math.add(usize, acc_bytes, meta_bytes) catch break :split_attention_blk;
+        // Both regions live through stage two. Give eager and captured
+        // execution the same single operation scratch reservation.
+        var scratch = allocOperationScratch(self, scratch_bytes) catch |err| switch (err) {
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
             else => return err,
         };
-        defer releaseDeviceBuffer(self, &partial_acc);
-        var partial_meta = allocDeviceBuffer(self, partial_meta_count * @sizeOf(f32)) catch |err| switch (err) {
-            error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
-            else => return err,
-        };
-        defer releaseDeviceBuffer(self, &partial_meta);
+        defer releaseDeviceBuffer(self, &scratch);
+        const partial_acc = try scratch.borrowRange(0, acc_bytes);
+        const partial_meta = try scratch.borrowRange(acc_bytes, meta_bytes);
         const split_launched = self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(
             &self.ctx,
             output.buffer,
@@ -61754,6 +61756,9 @@ test "CUDA rejected audio declaration selects observed admission for its exact g
     const source_key = recipe.key(&segments, 0, recipe.blocks);
     const workspace = schedule.WorkspaceDeclaration.init(&.{.{ .allocate = rows * recipe.hidden * @sizeOf(f32) }}, 0);
     const base = try compute.audioCacheBase(workspace.cacheKey(source_key), metadata[0..schedule.ExecutionInputs.cuda_count], null);
+    var invalid = recipe;
+    invalid.count = @intCast(invalid.frames.len + 1);
+    try std.testing.expectError(error.InvalidPreparedAudioRecipe, groupedAudioWorkspaceChoice(&compute, invalid));
     try std.testing.expect((try groupedAudioWorkspaceChoice(&compute, recipe)) == .compile);
     compute.audio_plans.entries[0] = .{
         .key = base.key,

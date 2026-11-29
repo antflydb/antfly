@@ -5146,9 +5146,9 @@ const GroupedAudioDeclaration = struct {
             .observe => return null,
             .declared => |cached| return cached,
         };
-        var spans: [audio_schedule.GroupedRows.max_clips]usize = undefined;
-        const segments = spans[0..recipe.count];
-        const rows = try recipe.rowsAndSegments(segments);
+        const grouping = try recipe.groupedRows();
+        const segments = grouping.spans[0..recipe.count];
+        const rows = grouping.total;
         var self: GroupedAudioDeclaration = .{ .cb = cb, .allocator = a, .query = query, .recipe = recipe, .rows = rows, .segments = segments };
         defer self.events.deinit(a);
         var state: Value = .{ .width = recipe.hidden };
