@@ -13268,8 +13268,9 @@ test "lite busy enqueue queue defers an idle fold and permits a pressure fold" {
     defer tmp.cleanup();
     const path = try testPath(a, tmp, "redo-fold-queue-busy.aflite");
     defer a.free(path);
-    var store = try Store.createWithOptions(a, path, .{ .redo_idle_checkpoint_ns = 0, .reclamation = .{ .enabled = false } });
+    var store = try Store.createWithOptions(a, path, .{ .redo_idle_checkpoint_ns = 0 });
     defer store.close();
+    store.maintenance_start_suppressed = true;
     store.ride_along_flush_unavailable.store(true, .release);
     var write = try store.beginWrite();
     try write.put("doc", "value");
@@ -13659,10 +13660,11 @@ test "lite graph metric-build background passes ride along: N passes plus one fo
     defer tmp.cleanup();
     const path = try testPath(alloc, tmp, "graph-metric-ride-along.aflite");
     defer alloc.free(path);
-    var store = try Store.createWithOptions(alloc, path, .{ .reclamation = .{ .enabled = false } });
+    var store = try Store.createWithOptions(alloc, path, .{});
     defer store.close();
-    // Measure the graph passes and the foreground commit in isolation. An
-    // idle checkpoint can legitimately sync while a slow worker is paused.
+    // Each of these workers can legitimately sync during a graph pass. The
+    // allocator may service retirement debt even with reclamation disabled.
+    store.maintenance_start_suppressed = true;
     store.ride_along_flush_unavailable.store(true, .release);
 
     var sink_impl = native_catalog_sink.Sink{ .store = &store, .allocator = alloc };
