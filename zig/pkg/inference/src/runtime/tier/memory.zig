@@ -885,6 +885,7 @@ pub const DeviceStart = union(enum) {
 pub const DeviceWaiter = struct {
     next: ?*DeviceWaiter = null,
     queued: bool = false,
+    wait_deadline_ns: u64 = 0,
 };
 
 pub const AdmissionRequest = struct {

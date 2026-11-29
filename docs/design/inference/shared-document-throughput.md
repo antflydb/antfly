@@ -114,10 +114,13 @@ occupied, new continuous-reader pages cannot commit a refill. Existing
 execution and retirement remain eligible. A queued window that reaches the
 head can keep its turn until its encoder and decoder owners retire. This keeps
 reader refills from taking the continuation headroom between those phases.
-Waiters keep their order across retries, and cancellation removes the ticket.
-This queue covers contention at window admission. A cold model load, a
-continuation that needs an additional lease, and unrelated inference tasks
-retain their existing capacity contracts.
+If already-admitted OCR still holds capacity at decoder initialization, the
+head can wait on the same deadline and retry initialization with the encoder
+output still owned. A failed attempt releases its tentative decoder resources
+before waiting and consumes no output tokens. Waiters keep their order across
+retries, and cancellation removes the ticket. Cold model loads, allocations
+during token execution, and unrelated inference tasks retain their existing
+capacity contracts.
 
 The eager CUDA reader and transcriber can report their post-upload inventory
 to the load owner. The owner keeps the construction reservation until

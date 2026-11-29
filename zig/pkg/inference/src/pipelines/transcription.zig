@@ -492,7 +492,7 @@ pub const TranscriptionPipeline = struct {
         for (temperatures, 0..) |temperature, attempt_index| {
             if (attempt_index > 0 and (!self.config.temperature_fallback or self.output_token_budget.remaining == 0)) break;
             observation.beginAttempt();
-            var attempt = try self.decodeAttempt(&owned_input.encoder, if (owned_input.source) |*source| source else null, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing);
+            var attempt = try self.decodeAttempt(&owned_input.encoder, if (owned_input.source) |*source| source else null, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, device_waiter.wait_deadline_ns);
             observation.completeAttempt();
             errdefer attempt.deinit(allocator);
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
@@ -617,6 +617,43 @@ pub const TranscriptionPipeline = struct {
         chosen.* = next;
     }
 
+    fn prepareDecoder(
+        self: *TranscriptionPipeline,
+        encoder: *const stage_runtime.EncoderOutputs,
+        source: ?*const decoder_stage.RetainedEncoderSource,
+        enc_seq_len: usize,
+        enc_mask: []const i64,
+        initial_query_rows: ?usize,
+        wait_deadline_ns: u64,
+    ) !decoder_stage.Decoder {
+        const options: decoder_stage.Decoder.Options = .{
+            .expected_initial_query_rows = initial_query_rows,
+            .compiled_cache = self.config.pjrt_decoder_cache,
+        };
+        while (true) {
+            return decoder_stage.Decoder.initWithSource(self.allocator, self.decoder, encoder, enc_seq_len, enc_mask, self.config.vocab_size, self.execution_control, options, source) catch |err| {
+                if (err != error.ResourceTemporarilyUnavailable or wait_deadline_ns == 0) return err;
+                const control = self.execution_control orelse return err;
+                const controller = (self.decoder.run_admission orelse return err).controller;
+                // Init has unwound its tentative leases and provider gates.
+                // Observe after that unwind so our own refunds do not spin
+                // the loop. No tokens have run and the encoder stays owned.
+                const epoch = controller.capacityEpoch();
+                try control.check();
+                const remaining = wait_deadline_ns -| platform.time.monotonicNs();
+                if (remaining <= 100 * std.time.ns_per_ms) return err;
+                if (control.io) |io| {
+                    try controller.waitForCapacityChange(io, epoch, 100 * std.time.ns_per_ms);
+                } else {
+                    platform.time.sleepNs(100 * std.time.ns_per_ms);
+                }
+                try control.check();
+                if (platform.time.monotonicNs() >= wait_deadline_ns) return err;
+                continue;
+            };
+        }
+    }
+
     fn decodeAttempt(
         self: *TranscriptionPipeline,
         encoder_output: *const stage_runtime.EncoderOutputs,
@@ -627,6 +664,7 @@ pub const TranscriptionPipeline = struct {
         temperature: f32,
         seed: usize,
         timing: *Timing,
+        wait_deadline_ns: u64,
     ) !Attempt {
         try self.output_token_budget.check();
         const allocator = self.allocator;
@@ -670,7 +708,7 @@ pub const TranscriptionPipeline = struct {
         // exact same operation as later iterations. Dynamic slots stay pending.
         whisper_prompt.appendKnownForced(dec_ids, &dec_len, forced, &forced_index, offset);
         const initial_query_rows: ?usize = if (dec_len < max_len and !(dec_len >= prompt_end and self.output_token_budget.remaining == 0)) dec_len else null;
-        var decoder_runtime = try decoder_stage.Decoder.initWithSource(allocator, self.decoder, encoder_output, enc_seq_len, enc_mask, self.config.vocab_size, self.execution_control, .{ .expected_initial_query_rows = initial_query_rows, .compiled_cache = self.config.pjrt_decoder_cache }, incremental_source);
+        var decoder_runtime = try self.prepareDecoder(encoder_output, incremental_source, enc_seq_len, enc_mask, initial_query_rows, wait_deadline_ns);
         defer decoder_runtime.deinit();
         timing.kv_cached = decoder_runtime.native != null or decoder_runtime.compiled != null;
         // Suppression list handed to the device token-choice kernel.

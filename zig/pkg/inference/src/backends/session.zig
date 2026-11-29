@@ -2874,6 +2874,7 @@ pub const Session = struct {
                 } else return err;
                 if (!waiter.queued) {
                     try admission.controller.enqueueDeviceStart(waiter);
+                    waiter.wait_deadline_ns = wait_limit;
                     continue;
                 }
                 const sleep_ns = @min(100 * std.time.ns_per_ms, remaining - 100 * std.time.ns_per_ms);
