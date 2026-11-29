@@ -50341,6 +50341,29 @@ test "metal native graph planner reserves prefill layer scratch up front" {
     try std.testing.expectEqual(snapshot.graph_plan_allocations, reused_snapshot.graph_plan_allocations);
 }
 
+test "metal compressed attention span preserves live rows when a later reservation grows" {
+    if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+
+    const width = 64;
+    const key_bytes = CompressedKeyFormat.polar4.keyRowBytes(1, width);
+    const key: [key_bytes]u8 = @splat(0);
+    const query: [width]f32 = @splat(0);
+    const value: [width]f32 = @splat(2);
+    var output: [width]f32 = undefined;
+    for ([_]usize{ 1, 8 }) |capacity| {
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_attention_span_scratch(runtime, capacity, key_bytes, width));
+        if (capacity == 1) {
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_span(runtime, &key, &value, 1, key_bytes, width, 0));
+        }
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output));
+        try std.testing.expectEqualSlices(f32, &value, &output);
+    }
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reset_state(runtime));
+    try std.testing.expect(termite_metal_decode_runtime_attention_span(runtime, 0, &query, 1, 1, 1, width, key_bytes, key_bytes, 0, 0, 0, &output) != 0);
+}
+
 test "metal native graph planner binds exact mixed decode widths into the reserved slots" {
     if (!build_options.enable_metal or !metalDeviceAvailable()) return error.SkipZigTest;
     const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
