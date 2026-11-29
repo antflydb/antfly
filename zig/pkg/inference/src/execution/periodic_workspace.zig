@@ -13,9 +13,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Physical workspace for fixed-address iteration replay. Each ordinal has
-//! an independent bank with its own backing lifetime. Providers bind the
-//! admitted lengths before capture and own fence and allocation retirement.
+//! Physical workspace for fixed-address iteration replay. A provider binds aligned
+//! views of one admitted allocation before capture and owns its retirement.
 const std = @import("std");
 const run_memory = @import("../runtime/tier/memory.zig");
 
@@ -82,13 +81,25 @@ pub const TempArenaAdmission = struct {
     admitted: bool,
 };
 
+/// Match the CUDA allocation alignment for every captured kernel operand.
+pub fn slotOffset(previous_end: usize) !usize {
+    const alignment = @import("stream_workspace.zig").alignment;
+    const padding = (0 -% previous_end) & (alignment - 1);
+    return std.math.add(usize, previous_end, padding);
+}
+
 pub fn tempArenaAdmission(lengths: []const usize, budget_bytes: usize) TempArenaAdmission {
     var physical_high_water_bytes: usize = 0;
     var largest_slot_bytes: usize = 0;
     var overflowed = false;
     for (lengths) |byte_len| {
         largest_slot_bytes = @max(largest_slot_bytes, byte_len);
-        physical_high_water_bytes = std.math.add(usize, physical_high_water_bytes, byte_len) catch blk: {
+        const offset = slotOffset(physical_high_water_bytes) catch {
+            overflowed = true;
+            physical_high_water_bytes = std.math.maxInt(usize);
+            break;
+        };
+        physical_high_water_bytes = std.math.add(usize, offset, byte_len) catch blk: {
             overflowed = true;
             break :blk std.math.maxInt(usize);
         };
@@ -656,15 +667,15 @@ test "CUDA temp arena planner reconstructs replay and detects a missing tail" {
 }
 
 test "CUDA temp arena admission accounts the simultaneous physical high water" {
-    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, 448);
-    try std.testing.expectEqual(@as(usize, 448), admitted.physical_high_water_bytes);
+    const admitted = tempArenaAdmission(&.{ 64, 128, 256 }, 768);
+    try std.testing.expectEqual(@as(usize, 768), admitted.physical_high_water_bytes);
     try std.testing.expectEqual(@as(usize, 256), admitted.largest_slot_bytes);
-    try std.testing.expectEqual(@as(usize, 448), admitted.budget_bytes);
+    try std.testing.expectEqual(@as(usize, 768), admitted.budget_bytes);
     try std.testing.expect(!admitted.overflowed);
     try std.testing.expect(admitted.admitted);
 
-    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, 447);
-    try std.testing.expectEqual(@as(usize, 448), denied.physical_high_water_bytes);
+    const denied = tempArenaAdmission(&.{ 64, 128, 256 }, 767);
+    try std.testing.expectEqual(@as(usize, 768), denied.physical_high_water_bytes);
     try std.testing.expect(!denied.admitted);
 }
 
@@ -687,14 +698,14 @@ test "CUDA temp arena planner admission denial disables unsafe relearning" {
     planner.active = true;
     planner.ready_for_capture = true;
 
-    const denied = planner.admitCandidate(447);
+    const denied = planner.admitCandidate(767);
     try std.testing.expect(!denied.admitted);
     try std.testing.expect(planner.disabled);
     try std.testing.expect(!planner.active);
     try std.testing.expect(!planner.ready_for_capture);
-    try std.testing.expectEqual(@as(usize, 448), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 448), planner.peak_planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 447), planner.admission_budget_bytes);
+    try std.testing.expectEqual(@as(usize, 768), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 768), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 767), planner.admission_budget_bytes);
     try std.testing.expectEqual(@as(usize, 1), planner.admission_denials);
 
     planner.resetForRequest();
@@ -714,16 +725,16 @@ test "CUDA temp arena planner records admitted footprint and lifetime peak" {
     const first = planner.admitCandidate(1024);
     try std.testing.expect(first.admitted);
     try std.testing.expect(!planner.disabled);
-    try std.testing.expectEqual(@as(usize, 192), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 192), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.peak_planned_physical_high_water_bytes);
 
     planner.candidate_lengths.clearRetainingCapacity();
     try planner.candidate_lengths.appendSlice(std.testing.allocator, &.{ 32, 64 });
     planner.active = true;
     const second = planner.admitCandidate(1024);
     try std.testing.expect(second.admitted);
-    try std.testing.expectEqual(@as(usize, 96), planner.planned_physical_high_water_bytes);
-    try std.testing.expectEqual(@as(usize, 192), planner.peak_planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 320), planner.planned_physical_high_water_bytes);
+    try std.testing.expectEqual(@as(usize, 384), planner.peak_planned_physical_high_water_bytes);
 }
 
 test "CUDA temp arena planner exhausts the capture warmup budget on an unstable trace" {
