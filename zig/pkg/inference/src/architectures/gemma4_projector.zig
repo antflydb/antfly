@@ -7726,6 +7726,20 @@ fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.me
         return publishSourceStoredTensor(cb, storage, try cb.add(input, offsets));
     }
     if ((cb.kind() == .cuda or cb.kind() == .metal or cb.kind() == .graph) and cb.vtable.takeRows != null and cb.vtable.reshapeOp != null and cb.vtable.transposeOp != null) {
+        if (cb.kind() == .metal) if (store.gguf) |gguf| {
+            const name = "v.position_embd.weight";
+            const catalog = @import("../gguf/tensor_catalog.zig").Catalog.init(&gguf.parsed);
+            if (catalog.find(name)) |entry| {
+                if (gguf.mmap_region != null and entry.tensor_type == .known and entry.tensor_type.known == .F32) {
+                    var mapped = try loadTensorF32(gguf, name);
+                    defer mapped.deinit();
+                    // The store keeps the mapping. These image grids use only
+                    // its short x/y prefixes, so leave clean pages reclaimable.
+                    mapped.store = null;
+                    return addCompactMappedPositionRows(cb, allocator, mapped.data, mapped.shape, cfg.vision_hidden, input, geometry, batch);
+                }
+            }
+        };
         const table = try store.cachedWeightCt("v.position_embd.weight");
         return addPositionRowsResident(cb, allocator, table, cfg.vision_hidden, input, geometry, batch);
     }
@@ -7740,30 +7754,70 @@ fn addPositionEmbeddingsBatchTensor(cb: *const ComputeBackend, allocator: std.me
     return cb.add(input, offsets);
 }
 
+const PositionTableLayout = struct {
+    positions: usize,
+    hidden_first: bool,
+
+    fn init(shape: []const i64, hidden: usize, geometry: Geometry, batch: usize) !PositionTableLayout {
+        const hidden_first = shape.len == 3 and shape[0] == @as(i64, @intCast(hidden)) and shape[2] == 2;
+        const axis_first = shape.len == 3 and shape[0] == 2 and shape[2] == @as(i64, @intCast(hidden));
+        if ((!hidden_first and !axis_first) or shape[1] <= 0 or hidden == 0) return error.InvalidPositionEmbeddingShape;
+        const positions: usize = @intCast(shape[1]);
+        if (geometry.grid_x == 0 or geometry.grid_y == 0 or batch == 0 or
+            geometry.grid_x > positions or geometry.grid_y > positions or
+            positions > std.math.maxInt(u32) / 2) return error.InvalidPositionEmbeddingShape;
+        return .{ .positions = positions, .hidden_first = hidden_first };
+    }
+};
+
+fn addCompactMappedPositionRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, data: []const f32, shape: []const i64, hidden: usize, input: CT, geometry: Geometry, batch: usize) !CT {
+    const layout = try PositionTableLayout.init(shape, hidden, geometry, batch);
+    if (data.len != try std.math.mul(usize, 2 * layout.positions, hidden)) return error.InvalidPositionEmbeddingShape;
+    const count = try std.math.add(usize, geometry.grid_x, geometry.grid_y);
+    const rows = try allocator.alloc(f32, try std.math.mul(usize, count, hidden));
+    defer allocator.free(rows);
+    for ([_]usize{ geometry.grid_x, geometry.grid_y }, [_]usize{ 0, geometry.grid_x }, 0..) |length, offset, axis| {
+        const destination = rows[offset * hidden ..][0 .. length * hidden];
+        if (!layout.hidden_first) {
+            @memcpy(destination, data[axis * layout.positions * hidden ..][0..destination.len]);
+        } else {
+            for (0..length) |position| {
+                for (destination[position * hidden ..][0..hidden], 0..) |*value, h| {
+                    value.* = positionEmbeddingValue(data, hidden, layout.positions, axis, position, h, true);
+                }
+            }
+        }
+    }
+    const row_count = std.math.cast(i32, count) orelse return error.InvalidPositionEmbeddingShape;
+    const row_width = std.math.cast(i32, hidden) orelse return error.InvalidPositionEmbeddingShape;
+    const compact = try deviceResidentFromFloat32(cb, rows, &.{ row_count, row_width });
+    defer cb.free(compact);
+    return addPositionOffsetsFromRows(cb, allocator, compact, hidden, input, geometry, batch, geometry.grid_x);
+}
+
 fn addPositionRowsResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, table: CT, hidden: usize, input: CT, geometry: Geometry, batch: usize) !CT {
     const shape = try cb.tensorShape(table, allocator);
     defer allocator.free(shape);
-    const hidden_first = shape.len == 3 and shape[0] == @as(i64, @intCast(hidden)) and shape[2] == 2;
-    const axis_first = shape.len == 3 and shape[0] == 2 and shape[2] == @as(i64, @intCast(hidden));
-    if ((!hidden_first and !axis_first) or shape[1] <= 0) return error.InvalidPositionEmbeddingShape;
-    const positions_per_axis: usize = @intCast(shape[1]);
-    if (geometry.grid_x == 0 or geometry.grid_y == 0 or batch == 0 or
-        geometry.grid_x > positions_per_axis or geometry.grid_y > positions_per_axis or
-        positions_per_axis > std.math.maxInt(u32) / 2) return error.InvalidPositionEmbeddingShape;
+    const layout = try PositionTableLayout.init(shape, hidden, geometry, batch);
 
     // GGUF also permits [hidden, position, axis]; gathering needs contiguous
     // hidden rows, with x positions followed by y positions.
-    const transposed = if (hidden_first) try cb.primTranspose(table, &.{ 2, 1, 0 }, shape) else null;
+    const transposed = if (layout.hidden_first) try cb.primTranspose(table, &.{ 2, 1, 0 }, shape) else null;
     defer if (transposed) |tensor| cb.free(tensor);
-    const rows = try cb.primReshape(transposed orelse table, &.{ @intCast(2 * positions_per_axis), @intCast(hidden) });
+    const rows = try cb.primReshape(transposed orelse table, &.{ @intCast(2 * layout.positions), @intCast(hidden) });
     defer cb.free(rows);
-    const count = batch * geometry.grid_x * geometry.grid_y;
+    return addPositionOffsetsFromRows(cb, allocator, rows, hidden, input, geometry, batch, layout.positions);
+}
+
+fn addPositionOffsetsFromRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, rows: CT, hidden: usize, input: CT, geometry: Geometry, batch: usize, y_start: usize) !CT {
+    const grid = try std.math.mul(usize, geometry.grid_x, geometry.grid_y);
+    const count = try std.math.mul(usize, batch, grid);
     const indexes = try allocator.alloc(u32, count);
     defer allocator.free(indexes);
     for (indexes, 0..) |*index, row| index.* = @intCast(row % geometry.grid_x);
     const x = try cb.takeRows(rows, indexes, count, hidden) orelse return error.UnsupportedResidentGemma4Vision;
     defer cb.free(x);
-    for (indexes, 0..) |*index, row| index.* = @intCast(positions_per_axis + (row / geometry.grid_x) % geometry.grid_y);
+    for (indexes, 0..) |*index, row| index.* = @intCast(y_start + (row / geometry.grid_x) % geometry.grid_y);
     const y = try cb.takeRows(rows, indexes, count, hidden) orelse return error.UnsupportedResidentGemma4Vision;
     defer cb.free(y);
     const offsets = try cb.add(x, y);
@@ -7786,7 +7840,9 @@ fn checkGemma4ResidentPositions(cb: ComputeBackend, _: ComputeBackend) !void {
     guarded_table.toFloat32 = rejectGemma4VisionReadback;
     const guarded = ComputeBackend{ .ptr = cb.ptr, .vtable = &guarded_table };
     for ([_]bool{ false, true }) |hidden_first| {
-        const table = try deviceResidentFromFloat32(&cb, if (hidden_first) &hidden_data else &axis_data, if (hidden_first) &.{ hidden, positions, 2 } else &.{ 2, positions, hidden });
+        const shape: [3]i32 = if (hidden_first) .{ hidden, positions, 2 } else .{ 2, positions, hidden };
+        const shape_i64: [3]i64 = .{ shape[0], shape[1], shape[2] };
+        const table = try deviceResidentFromFloat32(&cb, if (hidden_first) &hidden_data else &axis_data, &shape);
         defer cb.free(table);
         for ([_]usize{ 1, 3 }) |batch| {
             for ([_]usize{ 4, 6 }) |grid_x| {
@@ -7801,8 +7857,13 @@ fn checkGemma4ResidentPositions(cb: ComputeBackend, _: ComputeBackend) !void {
                 const result = try addPositionRowsResident(&guarded, a, table, hidden, input, geometry, batch);
                 defer cb.free(result);
                 try before.expectUnchanged(cb);
+                const compact = try addCompactMappedPositionRows(&guarded, a, if (hidden_first) &hidden_data else &axis_data, &shape_i64, hidden, input, geometry, batch);
+                defer cb.free(compact);
                 const actual = try cb.toFloat32(result, a);
                 defer a.free(actual);
+                const compact_values = try cb.toFloat32(compact, a);
+                defer a.free(compact_values);
+                try std.testing.expectEqualSlices(f32, actual, compact_values);
                 for (actual, data, 0..) |value, original, i| {
                     const row = (i / hidden) % 24;
                     const x = row % grid_x;
