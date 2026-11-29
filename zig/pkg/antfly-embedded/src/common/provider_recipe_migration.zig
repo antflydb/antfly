@@ -20,6 +20,7 @@
 const std = @import("std");
 const Value = std.json.Value;
 const eq = std.mem.eql;
+const coverage_policy = @import("../api/coverage_policy.zig");
 const jsonEqual = @import("../api/json_helpers.zig").jsonValuesEqual;
 
 pub const Binding = struct {
@@ -103,7 +104,7 @@ fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
 /// declaration if every user-controlled setting matches. A changed dimension,
 /// source or index option must still go through ordinary DDL admission.
 pub fn sameEmbeddingOwner(alloc: std.mem.Allocator, installed: Value, requested: Value, binding: Binding) !bool {
-    if (installed != .object or requested != .object or requested.object.contains("semantic_producer")) return false;
+    if (installed != .object or requested != .object) return false;
     if (!eq(u8, stringField(installed, "type") orelse return false, "embeddings")) return false;
     const current = requested.object.get("embedder") orelse return false;
     const prior = installed.object.get("embedder") orelse return false;
@@ -113,7 +114,12 @@ pub fn sameEmbeddingOwner(alloc: std.mem.Allocator, installed: Value, requested:
     var parsed = try std.json.parseFromSlice(Value, alloc, copy, .{});
     defer parsed.deinit();
     if (!compareProvider(parsed.value.object.getPtr("embedder").?, current, binding, endpointField(prior))) return false;
-    _ = parsed.value.object.orderedRemove("semantic_producer");
+    // These are assigned by catalog admission. Public callers cannot supply
+    // them, and the original installed object retains them after comparison.
+    for ([_][]const u8{ "semantic_producer", coverage_policy.incarnation_field, coverage_policy.legacy_coverage_incarnation_field }) |key| {
+        if (requested.object.contains(key)) return false;
+        _ = parsed.value.object.orderedRemove(key);
+    }
     // Admission can materialize a dimension omitted from the public request.
     // With an unchanged pinned computation and no new dimension declaration,
     // its previously measured value remains authoritative.
@@ -163,7 +169,7 @@ test "pinned route migration compares only typed adapter fields and every output
 test "equivalent embedding owner preserves catalog identity only for an unchanged consumer" {
     const a = std.testing.allocator;
     const m = "embed@0123456789012345678901234567890123456789";
-    const raw = "{\"type\":\"embeddings\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"" ++ m ++ "\",\"url\":\"https://public.test/ai/v1\"},\"semantic_producer\":\"legacy\"}";
+    const raw = "{\"type\":\"embeddings\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"" ++ m ++ "\",\"url\":\"https://public.test/ai/v1\"},\"semantic_producer\":\"legacy\",\"_index_incarnation\":981}";
     const new = "{\"type\":\"embeddings\",\"dimension\":3,\"embedder\":{\"provider\":\"antfly\",\"model\":\"" ++ m ++ "\"}}";
     var old = try std.json.parseFromSlice(Value, a, raw, .{});
     defer old.deinit();
