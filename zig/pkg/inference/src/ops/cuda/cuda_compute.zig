@@ -7392,7 +7392,7 @@ pub const CudaCompute = struct {
         for (self.temp_pinned_slots.items) |slot| if (stageBufferOverlap(plane, slot.buffer)) return false;
         for (self.embedding_gemma2_execution.arenas) |arena| for (arena.buffers) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
         for (self.embedding_gemma2_resize.plans) |entry| if (entry) |plan| for (plan.device) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
-        inline for (std.meta.fields(DecoderReplayScratch)) |field| {
+        inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| {
             if (stageBufferOverlap(plane, @field(self.decoder_replay_scratch, field.name).buffer)) return false;
         }
         for (self.debug_cuda_graph_slots) |slot| {
@@ -23100,6 +23100,15 @@ const PreparedQ8Input = struct {
     buffer: buffer_mod.DeviceBuffer,
     owned: bool,
 
+    fn alloc(self: *CudaCompute, rows: usize, in_dim: usize) !PreparedQ8Input {
+        const bytes = try checkedMul(try checkedMul(rows, in_dim / 32), 36);
+        // Each consumer queues packing and its projection consecutively on the
+        // compute stream. The next projection may reuse the bank after that read.
+        // A tensor mirror already carries its own lifetime and bypasses the bank.
+        const replay = if (rows == 1) try borrowDecoderReplayScratch(self, &self.decoder_replay_scratch.quantized_input, bytes, bytes) else null;
+        return .{ .buffer = replay orelse try allocOperationScratch(self, bytes), .owned = replay == null };
+    }
+
     fn deinit(self: *@This(), compute: *CudaCompute) void {
         if (self.owned) releaseDeviceBuffer(compute, &self.buffer);
     }
@@ -23112,15 +23121,10 @@ fn prepareQ8Input(self: *CudaCompute, input: *const CudaTensor, rows: usize, in_
         self.stats.rms_norm_q8_1_mirror_hits += 1;
         return .{ .buffer = mirror, .owned = false };
     }
-    const bytes = try checkedMul(try checkedMul(rows, in_dim / 32), 36);
-    // Each consumer queues packing and its projection consecutively on the
-    // compute stream. The next projection may reuse the bank after that read.
-    // A tensor mirror already carries its own lifetime and bypasses the bank.
-    const replay = if (rows == 1) try borrowDecoderReplayScratch(self, &self.decoder_replay_scratch.quantized_input, bytes, bytes) else null;
-    var buffer = replay orelse try allocOperationScratch(self, bytes);
-    errdefer if (replay == null) releaseDeviceBuffer(self, &buffer);
-    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, buffer, input.buffer, rows, in_dim);
-    return .{ .buffer = buffer, .owned = replay == null };
+    var prepared = try PreparedQ8Input.alloc(self, rows, in_dim);
+    errdefer prepared.deinit(self);
+    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, prepared.buffer, input.buffer, rows, in_dim);
+    return prepared;
 }
 
 fn tryRmsQ8Mirror(
@@ -27369,73 +27373,37 @@ fn tryLinearNoBiasGatedDownQ8_1Dp4a(
     if (!isKnownQuant(weight_tensor, .Q4_0)) return null;
 
     const out_count = try checkedMul(rows, out_dim);
-    const shape = try allocShape2(self.allocator, rows, out_dim);
-    var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
-    var device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
-    var device_owned = false;
-    errdefer if (!device_owned) device.free(&self.ctx);
-
-    const row_blocks = in_dim / 32;
-    const q8_blocks = try checkedMul(rows, row_blocks);
-    const q8_bytes = try checkedMul(q8_blocks, 36);
-    var q8_input = allocDeviceBuffer(self, q8_bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => {
-            releaseDeviceBuffer(self, &device);
-            device_owned = true;
-            self.allocator.free(shape);
-            shape_owned = true;
-            return null;
-        },
+    var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_count);
+    defer output.deinit();
+    const device = output.buffer;
+    var prepared = PreparedQ8Input.alloc(self, rows, in_dim) catch |err| switch (err) {
+        error.CudaGraphCaptureUnsafeTempAlloc => return null,
         else => return err,
     };
-    defer releaseDeviceBuffer(self, &q8_input);
+    defer prepared.deinit(self);
+    const q8_input = prepared.buffer;
 
     self.kernels.launchQuantizeGatedF32Q8_1Rows(&self.ctx, q8_input, gate_tensor.buffer, up_tensor.buffer, rows, in_dim, @backingInt(activation)) catch |err| switch (err) {
-        error.CudaKernelUnavailable, error.InvalidCudaState => {
-            device.free(&self.ctx);
-            device_owned = true;
-            self.allocator.free(shape);
-            shape_owned = true;
-            return null;
-        },
+        error.CudaKernelUnavailable, error.InvalidCudaState => return null,
         else => return err,
     };
     var prefill_variant: kernels_mod.Q4_0Q8_1PrefillRowsVariant = .none;
     if (cudaQ4_0LinearQ8_1Tile8Enabled()) {
         self.kernels.launchLinearQ4_0Q8_1Tile8F32(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                device.free(&self.ctx);
-                device_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
-                return null;
-            },
+            error.CudaKernelUnavailable, error.InvalidCudaState => return null,
             else => return err,
         };
         prefill_variant = if (rows > 1) .tile8_rows else .single;
     } else if (cudaQ4_0LinearQ8_1Tile4W8Enabled(self, in_dim)) {
         const variant = self.kernels.q4_0Q8_1Tile4W8PrefillRowsVariant(rows, in_dim, out_dim);
         self.kernels.launchLinearQ4_0Q8_1Tile4W8F32(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                device.free(&self.ctx);
-                device_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
-                return null;
-            },
+            error.CudaKernelUnavailable, error.InvalidCudaState => return null,
             else => return err,
         };
         prefill_variant = variant;
     } else {
         self.kernels.launchLinearQ4_0Q8_1Tile4F32(&self.ctx, device, q8_input, weight_tensor.buffer, rows, in_dim, out_dim) catch |err| switch (err) {
-            error.CudaKernelUnavailable, error.InvalidCudaState => {
-                device.free(&self.ctx);
-                device_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
-                return null;
-            },
+            error.CudaKernelUnavailable, error.InvalidCudaState => return null,
             else => return err,
         };
         prefill_variant = if (rows > 1) .generic_rows else .single;
@@ -27443,10 +27411,7 @@ fn tryLinearNoBiasGatedDownQ8_1Dp4a(
 
     self.stats.launch_linear += 1;
     noteQ4_0Q8_1PrefillGatedDown(&self.stats, prefill_variant);
-    const result = try createTensor(self, device, shape, out_count);
-    shape_owned = true;
-    device_owned = true;
-    return result;
+    return output.intoTensor();
 }
 
 fn trainingBlas(self: *CudaCompute) !*@import("libraries.zig").Cublas {
@@ -28219,7 +28184,7 @@ const DecoderReplayScratch = struct {
 
     fn physicalBytes(self: *const DecoderReplayScratch) usize {
         var bytes: usize = 0;
-        inline for (std.meta.fields(DecoderReplayScratch)) |field| bytes +|= pinnedWorkspaceBytes(@field(self, field.name).buffer);
+        inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| bytes +|= pinnedWorkspaceBytes(@field(self, field.name).buffer);
         return bytes;
     }
 };
@@ -28227,7 +28192,7 @@ const DecoderReplayScratch = struct {
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    inline for (std.meta.fields(DecoderReplayScratch)) |field| {
+    inline for (@typeInfo(DecoderReplayScratch).@"struct".fields) |field| {
         if (try @field(self.decoder_replay_scratch, field.name).buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
 }
@@ -35272,15 +35237,11 @@ fn gliner25DenseFfnLayerNorm(ctx: *anyopaque, request: *const ops.DenseFfnLayerN
     const p = ffn.planWithFloatDot(request.rows, request.hidden_size, request.intermediate_size, self.gliner_bf16_reference and reference.flags & 131072 != 0 and reference.flags & 2097152 == 0) orelse return null;
     const shape = try allocShape2(self.allocator, request.rows, request.hidden_size);
     errdefer self.allocator.free(shape);
-    var temporary: [4]buffer_mod.DeviceBuffer = @splat(.{});
-    defer for (temporary[1..]) |value| {
-        var buffer = value;
-        releaseDeviceBuffer(self, &buffer);
-    };
     const output_mirror = if (self.kernels.gliner25_norm_bf16_mirror != null) try self.gliner_relative_cache.reserveNorm(&self.ctx, request.rows * request.hidden_size) else null;
     const input_mirror = gliner25NormInput(self, values[0]);
-    temporary[0] = input_mirror orelse try self.bf16_activation_scratch.acquire(&self.ctx, p.staged);
-    for (temporary[1..], [_]usize{ p.gemm_output_bytes, p.wide, p.narrow }, 1..) |_, n, i| temporary[i] = try allocDeviceBuffer(self, n);
+    var bank = try allocOperationScratch(self, p.temporary_bytes);
+    defer releaseDeviceBuffer(self, &bank);
+    const temporary = try p.bind(bank, input_mirror);
     var output = try allocDeviceBuffer(self, p.narrow);
     errdefer releaseDeviceBuffer(self, &output);
     const workspace = try self.cublaslt_workspace_scratch.acquire(&self.ctx, @import("gliner25_bf16_attention.zig").workspace_limit);
@@ -35466,7 +35427,7 @@ fn gliner25Bf16Projections(ctx: *anyopaque, request: *const ops.DebertaBf16Proje
     const native_input = gliner25NormInput(self, input) orelse buffer_mod.DeviceBuffer{};
     // A warm norm mirror and immutable bias cache already own every operand.
     // Avoid allocating an unused staging buffer on each encoder layer.
-    var temporary = if (helper.needsTemporary(native_input, cached_biases, request.count)) try allocDeviceBuffer(self, p.temporary_bytes) else buffer_mod.DeviceBuffer{};
+    var temporary = if (helper.needsTemporary(native_input, cached_biases, request.count)) try allocOperationScratch(self, p.temporary_bytes) else buffer_mod.DeviceBuffer{};
     defer releaseDeviceBuffer(self, &temporary);
     try helper.run(&self.ctx, &self.cublaslt.?, &self.kernels, workspace, outputs, temporary, input.buffer, weights, biases, cached_biases, native_input, request.rows, request.hidden, request.count);
     var result: ops.DebertaBf16ProjectionsResult = @splat(null);
