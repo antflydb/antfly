@@ -16,17 +16,21 @@
 import base64
 import json
 import os
+from contextlib import ExitStack
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import conftest as harness
 import pytest
+import requests
 
-from helpers import wait_until
+from helpers import start_http_server, wait_until
 
 
-def read_units(api, table, key, expected):
+def read_units(query, key, expected):
     def ready():
-        response = api.query_table(
-            table,
+        response = query(
             {
                 "fields": [
                     "unit_id",
@@ -91,7 +95,7 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
         }
     api.batch_write(table, inserts=inputs, sync_level="write")
 
-    (csv,) = read_units(api, table, "csv", 1)
+    (csv,) = read_units(partial(api.query_table, table), "csv", 1)
     (grid,) = csv["tables"]
     assert (grid["origin"], grid["rows"], grid["columns"]) == ("native", 2, 4)
     assert [(c["column"], c["text"]) for c in grid["cells"] if c["row"] == 1] == [
@@ -102,7 +106,7 @@ def test_document_table_units_retrieve_native_csv_and_workbook(stateful_api):
     ]
     assert all(c["header"] for c in grid["cells"][:4])
 
-    items, notes = read_units(api, table, "xlsx", 2)
+    items, notes = read_units(partial(api.query_table, table), "xlsx", 2)
     assert [items["source_path"], notes["source_path"]] == ["Line Items", "Notes"]
     (grid,) = items["tables"]
     cells = {(c["row"], c["column"]): c for c in grid["cells"]}
@@ -148,7 +152,7 @@ def test_stored_ocr_table_matches_live_reader(stateful_api):
     )
     url = "data:image/png;base64," + base64.b64encode(image.read_bytes()).decode()
     api.batch_write(table, inserts={"scan": {"url": url}}, sync_level="write")
-    (unit,) = read_units(api, table, "scan", 1)
+    (unit,) = read_units(partial(api.query_table, table), "scan", 1)
     response = api.s.post(
         api.url.removesuffix("/db/v1") + "/ai/v1/read",
         json={"model": reader["model"], "images": [{"url": url}], "max_tokens": 512},
@@ -161,3 +165,106 @@ def test_stored_ocr_table_matches_live_reader(stateful_api):
     assert (grid["rows"], grid["columns"], grid["origin"]) == (5, 3, "transcription")
     for key in ("text", "tables", "blocks", "findings"):
         assert unit[key] == page[key]
+
+
+@pytest.mark.e2e_resource("antfly_process")
+def test_hosted_deployment_alias_matches_stored_ocr(tmp_path):
+    fixtures = Path(__file__).resolve().parents[2] / "lib/documents/src/testdata"
+    markup = (fixtures / "inventory-ocr.md").read_text()
+    models = []
+
+    class Provider(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/v1/chat/completions":
+                return self.send_error(404)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            models.append(body["model"])
+            choice = {
+                "message": {"role": "assistant", "content": markup},
+                "finish_reason": "stop",
+            }
+            payload = json.dumps({"choices": [choice]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+        def log_message(self, *_args):
+            pass
+
+    with ExitStack() as stack:
+        provider = stack.enter_context(ThreadingHTTPServer(("127.0.0.1", 0), Provider))
+        thread = start_http_server(provider)
+        stack.callback(thread.join)
+        stack.callback(provider.shutdown)
+        reader = {
+            "provider": "openai",
+            "model": "vendor-private-deployment",
+            "base_url": f"http://127.0.0.1:{provider.server_port}/v1",
+            "max_tokens": 512,
+        }
+        config = tmp_path / "config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "public_inference": {"enabled": True},
+                    "readers": {"invoice-reader": reader},
+                }
+            )
+        )
+        server = harness.StandaloneAntflyServer(
+            os.environ.get("ANTFLY_BIN", str(harness.DEFAULT_ANTFLY_BIN)),
+            "127.0.0.1",
+            0,
+            config_path=config,
+        )
+        stack.callback(server.stop)
+
+        def call(method, path, body):
+            response = requests.request(
+                method, server.url + path, json=body, timeout=30
+            )
+            response.raise_for_status()
+            return response.json()
+
+        image = (
+            Path(__file__).resolve().parents[2]
+            / "pkg/inference/src/models/testdata/lightonocr3/invoice.png"
+        )
+        url = "data:image/png;base64," + base64.b64encode(image.read_bytes()).decode()
+        (page,) = call(
+            "POST",
+            "/ai/v1/read",
+            {
+                "model": "readers/invoice-reader",
+                "images": [{"url": url}],
+            },
+        )["data"]
+        table = "/db/v1/tables/scans"
+        call("POST", table, {"num_shards": 1})
+        call(
+            "PUT",
+            table + "/artifacts/units/enrichment",
+            {
+                "kind": "asset",
+                "field": "url",
+                "content_type": "application/json",
+                "producer_json": json.dumps(
+                    {
+                        "type": "document_extraction",
+                        "config": {"ocr": {"reader": reader}},
+                    }
+                ),
+            },
+        )
+        call(
+            "POST",
+            table + "/batch",
+            {"inserts": {"scan": {"url": url}}, "sync_level": "write"},
+        )
+        (unit,) = read_units(partial(call, "POST", table + "/query"), "scan", 1)
+        assert models == ["vendor-private-deployment"] * 2
+        assert page["status"] == "complete" and len(page["tables"]) == 2
+        for field in ("text", "tables", "blocks", "findings"):
+            assert page[field] == unit[field]
