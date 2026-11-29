@@ -67,43 +67,57 @@ pub fn admissionBudget(
     return admission_budget;
 }
 
-/// A complete eager iteration can prove that equal-size temporaries reused
-/// the same physical address. Each logical slot then names its first such
-/// slot. Providers must check the shared bank's live lease at dispatch and
-/// before replay. Missing observations keep all lifetimes independent.
+/// Color nonoverlapping decode lifetimes by physical byte width. An output
+/// still owned at the boundary has a dedicated region in the next iteration.
 pub const Banks = struct {
     first: []const u16 = &.{},
+    interior: []const bool = &.{},
+    pub const live = std.math.maxInt(u16);
 
-    pub fn observe(allocator: std.mem.Allocator, lengths: []const usize, addresses: []const u64, idle: []const u64) !Banks {
-        if (lengths.len != addresses.len or lengths.len < 2 or lengths.len > std.math.maxInt(u16) or idle.len == 0) return .{};
-        // A value produced at the tail can survive into the following
-        // iteration. Its eager address may have belonged to an early
-        // temporary in this iteration. Only idle addresses prove reuse
-        // across the wrap as well as within the observed iteration.
-        const Entry = struct { bytes: usize = 0, first: u16 = 0 };
-        var seen: std.AutoHashMapUnmanaged(u64, Entry) = .empty;
-        defer seen.deinit(allocator);
-        try seen.ensureTotalCapacity(allocator, @intCast(idle.len));
-        for (idle) |address| if (address != 0) {
-            seen.putAssumeCapacity(address, .{});
-        };
-        const first = try allocator.alloc(u16, lengths.len);
-        var shared = false;
-        for (addresses, lengths, first, 0..) |address, bytes, *bank, i| {
-            bank.* = @intCast(i);
-            const entry = seen.getPtr(address) orelse continue;
-            if (bytes != 0 and bytes == entry.bytes) {
-                bank.* = entry.first;
-                shared = true;
-            } else entry.* = .{ .bytes = bytes, .first = bank.* };
+    /// ends[i] is the number of allocations already issued at the point the
+    /// owning buffer was released. Borrowed views never close a lifetime.
+    pub fn fromLifetimes(a: std.mem.Allocator, lengths: []const usize, ends: []const u16) !Banks {
+        if (lengths.len == 0 or lengths.len != ends.len or lengths.len >= live) return .{};
+        for (ends, 0..) |end, i| if (end != live and (end <= i or end > lengths.len)) return error.InvalidExecutionPlan;
+        const first = try a.alloc(u16, lengths.len);
+        errdefer a.free(first);
+        const interior = try a.alloc(bool, lengths.len);
+        errdefer a.free(interior);
+        // Each operation enters a retirement list once. At its release it
+        // pushes its region onto the idle list for that width.
+        const Link = struct { retiring: u16 = live, next: u16 = live, next_idle: u16 = live };
+        const links = try a.alloc(Link, lengths.len + 1);
+        defer a.free(links);
+        @memset(links, .{});
+        var idle = std.AutoHashMapUnmanaged(usize, u16){};
+        defer idle.deinit(a);
+        for (lengths, ends, 0..) |bytes, end, i| {
+            var retired = links[i].retiring;
+            while (retired != live) {
+                const bank = first[retired];
+                const head = idle.getPtr(lengths[retired]).?;
+                links[bank].next_idle = head.*;
+                head.* = bank;
+                retired = links[retired].next;
+            }
+            first[i] = @intCast(i);
+            interior[i] = end != live;
+            if (!interior[i]) continue;
+            const entry = try idle.getOrPut(a, bytes);
+            if (!entry.found_existing) entry.value_ptr.* = live;
+            if (entry.value_ptr.* != live) {
+                first[i] = entry.value_ptr.*;
+                entry.value_ptr.* = links[first[i]].next_idle;
+            }
+            links[i].next = links[end].retiring;
+            links[end].retiring = @intCast(i);
         }
-        if (shared) return .{ .first = first };
-        allocator.free(first);
-        return .{};
+        return .{ .first = first, .interior = interior };
     }
 
     pub fn deinit(self: Banks, allocator: std.mem.Allocator) void {
         if (self.first.len != 0) allocator.free(self.first);
+        if (self.interior.len != 0) allocator.free(self.interior);
     }
 
     pub fn index(self: Banks, ordinal: usize) u16 {
@@ -705,9 +719,9 @@ test "CUDA temp arena planner reconstructs replay and detects a missing tail" {
     try std.testing.expect(!planner.active);
 }
 
-test "CUDA temp arena reuses measured equal-size addresses and charges only distinct aligned regions" {
+test "CUDA temp arena reuses disjoint equal-size lifetimes and charges only distinct aligned regions" {
     const lengths = [_]usize{ 12, 516, 12, 4, 12 };
-    const banks = try Banks.observe(std.testing.allocator, &lengths, &.{ 100, 200, 100, 200, 300 }, &.{ 100, 200 });
+    const banks = try Banks.fromLifetimes(std.testing.allocator, &lengths, &.{ 2, 3, 4, 5, Banks.live });
     defer banks.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 0, 3, 4 }, banks.first);
     const shared = tempArenaAdmission(&lengths, banks, 1292);
@@ -715,11 +729,11 @@ test "CUDA temp arena reuses measured equal-size addresses and charges only dist
     try std.testing.expectEqual(@as(usize, 1292), shared.physical_high_water_bytes);
     try std.testing.expect(!tempArenaAdmission(&lengths, banks, 1291).admitted);
     try std.testing.expect(!tempArenaAdmission(&lengths, .{}, 1292).admitted);
-    try std.testing.expectEqual(@as(usize, 0), (try Banks.observe(std.testing.allocator, &lengths, &.{100}, &.{100})).first.len);
+    try std.testing.expectEqual(@as(usize, 0), (try Banks.fromLifetimes(std.testing.allocator, &lengths, &.{1})).first.len);
 }
 
 test "CUDA temp arena keeps the previous iteration's surviving tail independent of its first slot" {
-    const banks = try Banks.observe(std.testing.allocator, &.{ 128, 64, 64, 128 }, &.{ 100, 200, 200, 100 }, &.{200});
+    const banks = try Banks.fromLifetimes(std.testing.allocator, &.{ 128, 64, 64, 128 }, &.{ 3, 2, 4, Banks.live });
     defer banks.deinit(std.testing.allocator);
     try std.testing.expectEqualSlices(u16, &.{ 0, 1, 1, 3 }, banks.first);
 }

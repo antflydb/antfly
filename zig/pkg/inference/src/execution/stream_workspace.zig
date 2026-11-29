@@ -412,7 +412,7 @@ pub const Plan = struct {
     }
 };
 pub const Scope = struct {
-    recipe: union(enum) { observing: *Plan, bound: *const Plan },
+    recipe: union(enum) { observing: *Plan, checking_empty: *const Plan, bound: *const Plan },
     base: DevicePointer = 0,
     empty_backing: bool = false,
     cursor: usize = 0,
@@ -428,13 +428,29 @@ pub const Scope = struct {
         return .{ .recipe = .{ .observing = plan } };
     }
 
+    /// Warm numerical code may initialize vendor handles. Any ordinary
+    /// workspace allocation disproves the predeclared empty event sequence,
+    /// but can finish eagerly without recording a second address schedule.
+    pub fn checkEmpty(plan: *const Plan) !Scope {
+        if (!plan.sealed or plan.origin != .declared or plan.event_count != 0 or plan.peak != 0) return error.InvalidExecutionPlan;
+        return .{ .recipe = .{ .checking_empty = plan } };
+    }
+
     pub fn recordAllocation(self: *Scope, bytes: usize, pointer: DevicePointer) void {
+        if (self.recipe == .checking_empty) {
+            self.valid = false;
+            return;
+        }
         std.debug.assert(!self.isBound());
         self.recipe.observing.allocate(bytes, pointer);
     }
 
     /// Observe scratch that stays live across other scoped allocations.
     pub fn recordScratchAllocation(self: *Scope, bytes: usize, pointer: DevicePointer) void {
+        if (self.recipe == .checking_empty) {
+            self.valid = false;
+            return;
+        }
         std.debug.assert(!self.isBound());
         const plan = self.recipe.observing;
         std.debug.assert(plan.origin == .observed);
@@ -515,6 +531,8 @@ pub const Scope = struct {
         return self.base + self.offset(e.slot);
     }
     pub fn release(self: *Scope, pointer: DevicePointer) void {
+        // Only an allocation made inside the scope can introduce a live slot.
+        if (self.recipe == .checking_empty) return;
         if (!self.isBound()) {
             self.recipe.observing.release(pointer);
             return;

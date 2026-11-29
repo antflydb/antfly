@@ -2083,6 +2083,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     audio_execution_control: ?@import("../execution_control.zig").InferenceExecutionControl = null,
     audio_capture: ?*audio_tape.Capture = null,
     audio_eager_plan: ?*const audio_tape.Plan = null,
+    audio_storage_depth: usize = 0,
+    audio_clamp_bank: ?MetalTensor = null,
+    audio_clamp_charge: usize = 0,
     audio_encoding_trial: ?AudioFrameTrial = null,
     audio_submitted_trial: ?AudioFrameTrial = null,
     embedding_bindings_enabled: bool = false,
@@ -4952,7 +4955,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     pub fn makeDeviceResident(cb: *const ops.ComputeBackend, tensor: CT) !?CT {
-        if (cb.kind() != .metal) return null;
+        if (!isCanonicalVTable(cb.vtable)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const buf = toBuf(tensor);
         if (buf.quantized_storage != null or
@@ -7208,6 +7211,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime;
         if (owns_provider and metal_runtime.hasActiveFrame(runtime)) metal_runtime.cancelFrame(runtime) catch {};
         if (owns_provider and metal_runtime.hasSubmittedFrame(runtime)) metal_runtime.waitFrame(runtime) catch {};
+        while (self.audio_storage_depth != 0) {
+            if (!(audioStorageOp(self, false) catch false)) platform.inference_process_supervisor.restartWorker();
+        }
         if (owns_provider and self.lighton_batch_attention) {
             const attention_release_rc = metal_runtime_mod.termite_metal_decode_runtime_lighton_attention_batch_release(runtime);
             std.debug.assert(attention_release_rc == 0);
@@ -10004,23 +10010,33 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
-        if (uploadFloat32InputsToDevice() and shouldUploadFloat32ShapeToMetal(data.len, shape)) {
-            if (self.provider_impl.raw_decode_runtime) |runtime| {
-                var device_tensor = try MetalTensor.deviceAllocate(
-                    @ptrCast(runtime),
-                    data.len * @sizeOf(f32),
-                    uploadStorageMode(data.len * @sizeOf(f32)),
-                    shape,
-                );
-                errdefer self.retireTemporaryWorkspaceValue(&device_tensor);
-                const host_tensor = MetalTensor.borrowed(@constCast(data.ptr), data.len, shape);
-                try host_tensor.copyInto(&device_tensor);
-                return self.ctFromOwnedMetalTensor(device_tensor);
-            }
-        }
+        if (uploadFloat32InputsToDevice() and shouldUploadFloat32ShapeToMetal(data.len, shape))
+            if (try self.uploadFloat32(data, shape)) |ct| return ct;
         const owned = try self.allocator.alloc(f32, data.len);
         @memcpy(owned, data);
         return denseBuf(self.allocator, owned, true, shape);
+    }
+
+    fn receiveFloat32Op(receiver: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, shape: []const i32, count: usize) !?CT {
+        if (!isCanonicalVTable(receiver.vtable)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(receiver.ptr));
+        if (self.provider_impl.raw_decode_runtime == null) return null;
+        const host = try source.hostFloat32Read(value);
+        const data = host orelse try source.downloadFloat32(value, self.allocator, count);
+        defer if (host == null) self.allocator.free(data);
+        if (data.len != count) return error.InvalidShape;
+        return self.uploadFloat32(data, shape);
+    }
+
+    fn uploadFloat32(self: *MetalCompute, data: []const f32, shape: []const i32) !?CT {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (shape.len > metal_tensor_mod.max_dims) return error.InvalidTensorShape;
+        const bytes = try std.math.mul(usize, data.len, @sizeOf(f32));
+        var device = try MetalTensor.deviceAllocate(runtime, bytes, uploadStorageMode(bytes), shape);
+        errdefer self.retireTemporaryWorkspaceValue(&device);
+        const host = MetalTensor.borrowed(@constCast(data.ptr), data.len, shape);
+        try host.copyInto(&device);
+        return try self.ctFromOwnedMetalTensor(device);
     }
 
     fn fromInt32ShapeOp(ctx: *anyopaque, data: []const i32, shape: []const i32) anyerror!?CT {
@@ -24096,6 +24112,41 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return null;
     }
 
+    fn retireAudioClampBank(self: *MetalCompute) void {
+        if (self.audio_clamp_bank) |*bank| {
+            self.retireTemporaryWorkspaceValue(bank);
+            audioStorageRelease(self.data, self.audio_clamp_charge);
+        }
+        self.audio_clamp_bank = null;
+        self.audio_clamp_charge = 0;
+    }
+
+    /// This loan is private to the active audio storage scope. The longer lived
+    /// prepared arena takes precedence whenever it can supply the operand.
+    fn borrowAudioClampBank(self: *MetalCompute, binding: AudioClampBinding) !?MetalTensor {
+        const bank = self.audio_clamp_bank orelse return null;
+        const runtime = self.provider_impl.raw_decode_runtime;
+        if (bank.deviceByteLen() < binding.bytes or metal_runtime.antfly_metal_can_reuse_ordered_scratch(runtime, bank.deviceHandle()) == 0) return null;
+        // Only the storage owner and private clamp operands can see this root.
+        if (bank.deviceHandle() == binding.input.deviceHandle() or bank.deviceHandle() == binding.output.deviceHandle()) return null;
+        return try bank.retainedView(0, binding.bytes, binding.input.shape());
+    }
+
+    fn retainAudioClampBank(self: *MetalCompute, tensor: *MetalTensor) !void {
+        if (self.audio_storage_depth == 0) return;
+        if (self.audio_clamp_bank) |bank| if (bank.deviceByteLen() >= tensor.deviceByteLen()) return;
+        if (metal_runtime.antfly_metal_can_reuse_ordered_scratch(self.provider_impl.raw_decode_runtime, tensor.deviceHandle()) == 0) return;
+        const bytes = @max(tensor.deviceByteLen(), metal_runtime.termite_metal_buffer_allocated_size(tensor.deviceHandle()));
+        // Retention is optional. Keep the original invocation allocation when
+        // the storage cache cannot additionally fund its lifetime across ops.
+        if (audioStorageAdmit(self.data, bytes) != 0) return;
+        errdefer audioStorageRelease(self.data, bytes);
+        const held = try tensor.retainedView(0, tensor.deviceByteLen(), tensor.shape());
+        self.retireAudioClampBank();
+        self.audio_clamp_bank = held;
+        self.audio_clamp_charge = bytes;
+    }
+
     const AudioLinearMode = enum { prefer_fused, fused_only, staged };
 
     fn encodeAudioLinear(self: *MetalCompute, ctx: *anyopaque, x: MetalTensor, request: *const ops.AudioPreparedLinearRequest, comptime mode: AudioLinearMode) !?CT {
@@ -24166,18 +24217,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     .output_bytes = output_bytes,
                 };
                 const input_workspace = request.input_workspace orelse self.audioEagerClampWorkspace(&binding);
+                var reused = false;
                 const target = if (input_workspace) |scratch| blk: {
                     const target = binding.view(scratch) orelse return error.InvalidPreparedProjectionWorkspace;
                     toBuf(scratch).metal_tensor.?.invalidateHostMirror();
                     break :blk target;
                 } else blk: {
                     if (disableRuntimeElementwise()) return error.AudioScheduleRouteChanged;
-                    owned_scratch = try MetalTensor.deviceAllocate(runtime, bytes, .private, x.shape());
+                    owned_scratch = try self.borrowAudioClampBank(binding);
+                    reused = owned_scratch != null;
+                    if (!reused) {
+                        owned_scratch = try MetalTensor.deviceAllocate(runtime, bytes, .private, x.shape());
+                        try self.retainAudioClampBank(&owned_scratch.?);
+                    }
                     break :blk owned_scratch.?;
                 };
                 if (!metal_runtime.decoderRuntimeAudioClampInto(self.provider_impl, x, target, p.flags & 3, p.input_min, p.input_max, false)) return error.MetalKernelFailed;
                 const observation = @import("../execution/runtime_observation.zig");
-                if (observation.kernelObservationActive()) observation.metalAudioClampScratch(bytes, owned_scratch == null);
+                if (observation.kernelObservationActive()) observation.metalAudioClampScratch(bytes, if (input_workspace != null) .planned else if (reused) .reused else .temporary);
                 operand = target;
             };
             if (!try metal_runtime.decoderRuntimeApplyAudioLinearInto(self.provider_impl, slot, operand, rows, in_dim, out_dim, mt)) return error.AudioSchedulePreparedSlotMissing;
@@ -24600,7 +24657,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const p = self.provider_impl;
         if (!begin) {
+            if (self.audio_storage_depth == 0) return false;
             const ended = metal_runtime.antfly_metal_audio_storage_scope(p.raw_decode_runtime, 0) == 0;
+            if (ended) {
+                self.audio_storage_depth -= 1;
+                if (self.audio_storage_depth == 0) self.retireAudioClampBank();
+            }
             self.data.prefetch.lock();
             defer self.data.prefetch.unlock();
             audioStorageReconcile(self.data, p);
@@ -24617,7 +24679,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         p.embeddinggemma2_cache_admission = cache;
         metal_runtime.antfly_metal_audio_storage_admission(p.raw_decode_runtime, self.data, audioStorageAdmit, audioStorageRelease);
-        return metal_runtime.antfly_metal_audio_storage_scope(p.raw_decode_runtime, 1) == 0;
+        if (metal_runtime.antfly_metal_audio_storage_scope(p.raw_decode_runtime, 1) != 0) return false;
+        self.audio_storage_depth += 1;
+        return true;
     }
     fn rmsNormClampedOp(ctx: *anyopaque, input: CT, weight: CT, p: ops.NormClampParams) anyerror!?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
@@ -42925,6 +42989,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.drainPrefetchBudget = drainPrefetchBudgetOp;
         vt.fromFloat32 = fromFloat32Op;
         vt.fromFloat32Shape = fromFloat32ShapeOp;
+        vt.receiveFloat32 = receiveFloat32Op;
         vt.fromInt32Shape = fromInt32ShapeOp;
         vt.fromConstantBytes = fromConstantBytesOp;
         vt.embeddingLookupTensor = embeddingLookupTensorOp;
@@ -43659,6 +43724,34 @@ test "metal_compute: shared provider execution lease rejects overlapping frames 
     defer second.deinit();
     try std.testing.expectEqual(provider, second.provider_impl);
     try metal_runtime.beginFrame(provider.raw_decode_runtime);
+}
+
+test "Metal partition transfer gives a small F32 activation independent resident storage and survives source retirement" {
+    if (comptime !build_options.enable_metal or !build_options.enable_native) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const transfer = @import("../execution/tensor_transfer.zig");
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    const a = std.testing.allocator;
+    var cpu_context = try Context.init(a, .native, std.testing.io);
+    defer cpu_context.deinit(a);
+    var gpu_context = try Context.init(a, .metal, null);
+    defer gpu_context.deinit(a);
+    const cpu = cpu_context.computeBackend();
+    const gpu = gpu_context.computeBackend();
+    const values = [_]f32{ -3, 1, 4, 9 };
+    const shape = &[_]i64{ 2, 2 };
+    const result = readback: {
+        const device = upload: {
+            const source = try cpu.fromFloat32Shape(&values, &.{ 2, 2 });
+            defer cpu.free(source);
+            break :upload try transfer.copyWithKnownShape(a, source, &cpu, &gpu, shape);
+        };
+        defer gpu.free(device);
+        try std.testing.expect(MetalCompute.denseDeviceF32(device) != null);
+        break :readback try transfer.copyWithKnownShape(a, device, &gpu, &cpu, shape);
+    };
+    defer cpu.free(result);
+    try std.testing.expectEqualSlices(f32, &values, (try cpu.hostFloat32Read(result)).?);
 }
 
 test "Metal peer copy verifies the provider and publishes pending producer work across queues" {
@@ -54098,7 +54191,21 @@ test "embeddinggemma2 Metal audio storage admission survives wrappers and yields
                 const y = try cb.add(x, x);
                 cb.free(y);
                 try cb.decoderRuntimeSubmitAndWaitFrame();
+                var bank = try MetalTensor.deviceAllocate(compute.provider_impl.raw_decode_runtime.?, 16384, .private, &.{4096});
+                defer bank.deinit();
+                try compute.retainAudioClampBank(&bank);
+                if (limit >= 16 * 1024 * 1024) {
+                    try std.testing.expect(try cb.audioStorage(true));
+                    const view = MetalCompute.denseDeviceF32(x).?;
+                    var loan = (try compute.borrowAudioClampBank(.{ .input = view, .output = view, .rows = 2, .width = 2, .bytes = 16, .output_bytes = 16 })).?;
+                    defer loan.deinit();
+                    try std.testing.expectEqual(bank.deviceHandle(), loan.deviceHandle());
+                    try std.testing.expectEqual(@as(usize, 16), loan.deviceByteLen());
+                    try std.testing.expect(try cb.audioStorage(false));
+                    try std.testing.expect(compute.audio_clamp_charge >= 16384);
+                } else try std.testing.expect(compute.audio_clamp_bank == null);
                 try std.testing.expect(try cb.audioStorage(false));
+                try std.testing.expect(compute.audio_clamp_bank == null and compute.audio_clamp_charge == 0);
                 const retained = metal_runtime_mod.antfly_metal_audio_storage_bytes(compute.provider_impl.raw_decode_runtime);
                 try std.testing.expect(if (limit < 16384) retained == 0 else retained > 0 and retained < limit);
                 try std.testing.expectEqual(retained, controller.snapshot().backend_weight_bytes);

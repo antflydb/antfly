@@ -8058,6 +8058,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .gqaPagedAttention = &gqaPagedAttentionOp,
     .fromFloat32 = &fromFloat32Op,
     .fromFloat32Shape = &fromFloat32ShapeOp,
+    .receiveFloat32 = &receiveFloat32Op,
     .fromBorrowedFloat32Shape = &fromBorrowedFloat32ShapeOp,
     .hostFloat32Read = &hostFloat32ReadOp,
     .hostFloat32Write = &hostFloat32WriteOp,
@@ -40345,7 +40346,22 @@ fn hostFloat32WriteOp(ctx: *anyopaque, tensor: CT) !?[]f32 {
 
 fn fromFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) anyerror!CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
-    const owned = try self.allocator.dupe(f32, data);
+    return takeFloat32Shape(self, try self.allocator.dupe(f32, data), shape);
+}
+
+fn receiveFloat32Op(receiver: *const ComputeBackend, source: *const ComputeBackend, value: CT, shape: []const i32, count: usize) !?CT {
+    if (!isCanonicalVTable(receiver.vtable)) return null;
+    const self: *NativeCompute = @ptrCast(@alignCast(receiver.ptr));
+    if (try source.hostFloat32Read(value)) |host| {
+        if (host.len != count) return error.InvalidShape;
+        return try fromFloat32ShapeOp(receiver.ptr, host, shape);
+    }
+    // The producer downloads directly into an allocation the receiver owns.
+    const owned = try source.downloadFloat32(value, self.allocator, count);
+    return try takeFloat32Shape(self, owned, shape);
+}
+
+fn takeFloat32Shape(self: *NativeCompute, owned: []f32, shape: []const i32) !CT {
     errdefer self.allocator.free(owned);
     const logical_shape = try self.allocator.alloc(i64, shape.len);
     errdefer self.allocator.free(logical_shape);

@@ -1152,11 +1152,8 @@ pub const Module = struct {
 
     /// The warmed path may prove that every temporary used a declared span.
     /// Discard any partial trace so compatibility learning starts from scratch.
-    pub fn finishDeclaredWarmup(plan: *plan_mod.Plan, matches_dispatch: bool) !bool {
-        if (matches_dispatch and plan.valid and plan.count == 0 and plan.event_count == 0) {
-            try plan.declare(&.{}, null);
-            return true;
-        }
+    pub fn finishDeclaredWarmup(plan: *plan_mod.Plan, matches_dispatch: bool) bool {
+        if (matches_dispatch and plan.sealed and plan.origin == .declared and plan.event_count == 0) return true;
         plan.* = .{};
         return false;
     }
@@ -1696,14 +1693,23 @@ test "bounded CUDA decoder shares declared attention and recurrent workspace" {
     try std.testing.expectEqual(owner.metadata.ptr + head.offset, (try owner.bindFusedHeadWorkspace()).ptr);
 }
 
-test "bounded CUDA decoder seals an empty declaration only after a complete warm burst" {
+test "bounded CUDA decoder verifies a predeclared empty workspace across a complete warm burst" {
     var plan: plan_mod.Plan = .{};
     plan.allocate(256, 0x10000);
-    try std.testing.expect(!try Module.finishDeclaredWarmup(&plan, true));
+    try std.testing.expect(!Module.finishDeclaredWarmup(&plan, true));
     try std.testing.expectEqual(@as(usize, 0), plan.count);
     try std.testing.expectEqual(plan_mod.Origin.observed, plan.origin);
-    try std.testing.expect(!try Module.finishDeclaredWarmup(&plan, false));
-    try std.testing.expect(try Module.finishDeclaredWarmup(&plan, true));
+    try std.testing.expect(!Module.finishDeclaredWarmup(&plan, false));
+    try plan.declare(&.{}, null);
+    var check = try plan_mod.Scope.checkEmpty(&plan);
+    check.release(0x20000);
+    try std.testing.expect(check.valid);
+    check.recordScratchAllocation(64, 0x10000);
+    try std.testing.expect(!check.valid);
+    try std.testing.expectEqual(@as(usize, 0), plan.count);
+    try std.testing.expect(!Module.finishDeclaredWarmup(&plan, check.valid));
+    try plan.declare(&.{}, null);
+    try std.testing.expect(Module.finishDeclaredWarmup(&plan, true));
     const declared = try plan.layout(0);
     try std.testing.expectEqual(plan_mod.Origin.declared, plan.origin);
     try std.testing.expectEqual(@as(usize, 0), declared.bytes);

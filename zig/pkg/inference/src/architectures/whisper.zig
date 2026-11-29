@@ -997,6 +997,20 @@ pub const CacheGeometry = struct {
         const prefill_activations = try mul(usize, initial_rows, activations);
         return mul(usize, @max(decode_peak, prefill_attention, prefill_activations), @sizeOf(f32));
     }
+
+    /// Largest initial causal block covered by the reservation taken before
+    /// entering the provider. Remaining rows use the admitted decode schedule.
+    pub fn admittedPrefix(self: CacheGeometry, config: Config, requested: usize, budget: usize) !usize {
+        if (try self.workspaceBytes(config, requested) <= budget) return requested;
+        if (try self.workspaceBytes(config, 1) > budget) return error.ResourceLimitExceeded;
+        var low: usize = 1;
+        var high = requested;
+        while (high - low > 1) {
+            const middle = low + (high - low) / 2;
+            if (try self.workspaceBytes(config, middle) <= budget) low = middle else high = middle;
+        }
+        return low;
+    }
 };
 
 /// K and V have identical lifetimes. Their shaped handles each retain the
@@ -1415,7 +1429,7 @@ pub const PreparedSingleToken = struct {
         }
     };
     pub fn supportsInitialRows(config: Config, query_rows: usize) bool {
-        return query_rows != 0 and query_rows <= config.max_target_positions and query_rows <= 2048;
+        return query_rows != 0 and query_rows <= config.max_target_positions and query_rows <= std.math.maxInt(i32);
     }
 
     pub fn specSource(cb: *const ComputeBackend, data: *const anyopaque, config: Config, rows: usize, weights: *const PreparedDecoderWeights, query_rows: usize, initial: bool) !?SpecSource {
@@ -1569,12 +1583,16 @@ pub const PreparedSingleToken = struct {
         try self.bindInputs(null, .{}, false);
         self.schedule.cursor = 0;
     }
+    pub fn retireInitial(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {
+        const phase = self.initial orelse return;
+        self.initial = null;
+        phase.schedule.deinit(current);
+        self.allocator.free(phase.tokens);
+        self.allocator.free(phase.positions);
+    }
+
     pub fn deinit(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {
-        if (self.initial) |phase| {
-            phase.schedule.deinit(current);
-            self.allocator.free(phase.tokens);
-            self.allocator.free(phase.positions);
-        }
+        self.retireInitial(current);
         self.schedule.deinit(current);
         if (!self.adopted) {
             for (self.self_slabs) |slab| {
@@ -1859,11 +1877,24 @@ pub fn decoderStepCached(
     cache: *DecodeCache,
     output: StepOutput,
 ) !StepResult {
+    return decoderStepCachedWithWorkspace(cb, allocator, config, tokens, cache, output, null);
+}
+
+pub fn decoderStepCachedWithWorkspace(cb: *const ComputeBackend, allocator: std.mem.Allocator, config: Config, tokens: []const i64, cache: *DecodeCache, output: StepOutput, workspace: ?usize) !StepResult {
     if (tokens.len == 0) return error.InvalidInputShape;
     const end = @import("../execution/decoder_position.zig").appendEnd(cache.positions, tokens.len) catch return error.SequenceTooLong;
     if (end > config.max_target_positions) return error.SequenceTooLong;
-    if (cache.positions == 0) return decodeBlockCached(cb, allocator, config, tokens, cache, output);
     var index: usize = 0;
+    if (cache.positions == 0) {
+        if (output == .pipelined and tokens.len != 1) return error.UnsupportedOperation;
+        const rows = if (workspace != null and tokens.len > 1)
+            try (try CacheGeometry.init(config, cache.enc_seq)).admittedPrefix(config, tokens.len, workspace.?)
+        else
+            tokens.len;
+        if (rows == tokens.len) return decodeBlockCached(cb, allocator, config, tokens, cache, output);
+        _ = try decodeBlockCached(cb, allocator, config, tokens[0..rows], cache, .none);
+        index = rows;
+    }
     while (index + 1 < tokens.len) : (index += 1) {
         _ = try decodeBlockCached(cb, allocator, config, tokens[index .. index + 1], cache, .none);
     }
@@ -1938,11 +1969,16 @@ fn stepAdd(cb: *const ComputeBackend, profile: ?*StepProfile, a: CT, b: CT) !CT 
     if (stepSchedule(profile)) |schedule| return schedule.execute(&.{ a, b }, null);
     return cb.add(a, b);
 }
+fn preparedEmbedding(schedule: *@import("../execution/dense_decoder_schedule.zig").Schedule, weight: CT, rows: usize) !CT {
+    const node = try schedule.nextNode();
+    if (node.op != .gather or node.output_shape.dims[0] != rows) return error.DenseScheduleOrderChanged;
+    return schedule.execute(&.{ weight, schedule.values[node.inputs[1]] orelse return error.MissingValue }, null);
+}
+
 fn stepEmbedding(cb: *const ComputeBackend, profile: *StepProfile, weight: CT, ids: []const i64, rows: usize, width: usize) !CT {
     if (profile.assigned) |schedule| {
-        const node = try schedule.nextNode();
-        if (rows != ids.len or node.op != .gather or node.output_shape.dims[0] != rows) return error.DenseScheduleOrderChanged;
-        return schedule.execute(&.{ weight, schedule.values[node.inputs[1]] orelse return error.MissingValue }, null);
+        if (rows != ids.len) return error.DenseScheduleOrderChanged;
+        return preparedEmbedding(schedule, weight, rows);
     }
     return cb.embeddingLookup(weight, ids, rows, width);
 }
@@ -2014,8 +2050,6 @@ fn decodeBlockCached(
     const n = tokens.len;
     const start = cache.positions;
     std.debug.assert(start == 0 or n == 1);
-    var pos_ids_buf: [2048]i64 = undefined;
-    if (n > pos_ids_buf.len) return error.SequenceTooLong;
     const weights = &cache.weights;
 
     // One submission for the whole step. Registered before any tensor so a
@@ -2055,9 +2089,15 @@ fn decodeBlockCached(
     var embedded_live = true;
     defer if (embedded_live) stepRelease(cb, &profile, embedded);
 
-    const pos_ids = pos_ids_buf[0..n];
-    for (0..n) |i| pos_ids[i] = @intCast(start + i);
-    const pos_emb = try stepEmbedding(cb, &profile, weights.positions, pos_ids, n, d_model);
+    const pos_emb = if (profile.assigned) |schedule|
+        try preparedEmbedding(schedule, weights.positions, n)
+    else pos: {
+        var inline_ids: [32]i64 = undefined;
+        const ids = if (n <= inline_ids.len) inline_ids[0..n] else try allocator.alloc(i64, n);
+        defer if (n > inline_ids.len) allocator.free(ids);
+        for (ids, start..) |*id, position| id.* = @intCast(position);
+        break :pos try cb.embeddingLookup(weights.positions, ids, n, d_model);
+    };
     defer stepRelease(cb, &profile, pos_emb);
     var stream = ResidualStream{ .sum = try stepAdd(cb, &profile, embedded, pos_emb), .assigned = profile.assigned };
     defer stream.deinit(cb);
@@ -2476,6 +2516,13 @@ test "incremental canonical cache geometry bounds full encoder constructor and r
     prefill_config.max_target_positions = 256;
     const prefill_geometry = try CacheGeometry.init(prefill_config, 32);
     try std.testing.expect(try prefill_geometry.workspaceBytes(prefill_config, 256) >= 256 * 256 * 2 * 3 * @sizeOf(f32));
+    const budget = try prefill_geometry.workspaceBytes(prefill_config, 192);
+    try std.testing.expectEqual(@as(usize, 192), try prefill_geometry.admittedPrefix(prefill_config, 256, budget));
+    try std.testing.expectEqual(@as(usize, 32), try prefill_geometry.admittedPrefix(prefill_config, 32, budget));
+    try std.testing.expectError(error.ResourceLimitExceeded, prefill_geometry.admittedPrefix(prefill_config, 2, 0));
+    prefill_config.max_target_positions = 4096;
+    try std.testing.expect(PreparedSingleToken.supportsInitialRows(prefill_config, 4096));
+    try std.testing.expect(!PreparedSingleToken.supportsInitialRows(prefill_config, 4097));
     try std.testing.expectError(error.ResourceLimitExceeded, geometry.workspaceBytes(config, std.math.maxInt(usize)));
     try std.testing.expectError(error.ResourceLimitExceeded, CacheGeometry.init(config, std.math.maxInt(usize)));
     try std.testing.expectError(error.InvalidInputShape, CacheGeometry.init(config, 0));

@@ -288,6 +288,8 @@ pub const SerialWorkspaceObservation = struct {
     /// usage totals, not physical backing sizes or simultaneous peaks.
     planned_clamp_bindings: u64 = 0,
     planned_clamp_bytes: u64 = 0,
+    reused_clamp_bindings: u64 = 0,
+    reused_clamp_bytes: u64 = 0,
     temporary_clamp_bindings: u64 = 0,
     temporary_clamp_bytes: u64 = 0,
     /// Gauges for the latest successful ready-plan callback.
@@ -342,17 +344,24 @@ pub noinline fn metalSerialWorkspace(replayed: bool, pending_frame: bool, banks:
     }
 }
 
-pub noinline fn metalAudioClampScratch(bytes: usize, planned: bool) void {
+pub noinline fn metalAudioClampScratch(bytes: usize, source: enum { planned, reused, temporary }) void {
     var active = active_kernels;
     while (active) |scope| : (active = scope.previous) {
         if (scope.metal_serial_workspace == null) scope.metal_serial_workspace = .{};
         const value = &scope.metal_serial_workspace.?;
-        if (planned) {
-            value.planned_clamp_bindings +|= 1;
-            value.planned_clamp_bytes +|= bytes;
-        } else {
-            value.temporary_clamp_bindings +|= 1;
-            value.temporary_clamp_bytes +|= bytes;
+        switch (source) {
+            .planned => {
+                value.planned_clamp_bindings +|= 1;
+                value.planned_clamp_bytes +|= bytes;
+            },
+            .reused => {
+                value.reused_clamp_bindings +|= 1;
+                value.reused_clamp_bytes +|= bytes;
+            },
+            .temporary => {
+                value.temporary_clamp_bindings +|= 1;
+                value.temporary_clamp_bytes +|= bytes;
+            },
         }
     }
 }

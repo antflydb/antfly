@@ -186,6 +186,8 @@ pub const DeviceBuffer = struct {
     /// A borrowed range, including a zero-offset range, carries neither field.
     periodic_slot: u16 = 0,
     periodic_ticket: u32 = 0,
+    /// Warm lifetime observations belong only to the allocated root.
+    observation_epoch: u32 = 0,
 
     pub fn alloc(ctx: *context_mod.CudaContext, len: usize) driver_mod.Error!DeviceBuffer {
         return allocWithPurpose(ctx, len, .unclassified);

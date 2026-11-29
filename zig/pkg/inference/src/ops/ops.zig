@@ -3845,6 +3845,9 @@ pub const ComputeBackend = struct {
         /// Copy a tensor from another backend instance into this backend
         /// without host materialization when the two backends are compatible.
         /// Backends return null when unsupported.
+        /// Receives an independently owned dense F32 result after peer copy
+        /// declined. The caller has resolved the runtime shape and checked its extent.
+        receiveFloat32: ?*const fn (*const ComputeBackend, *const ComputeBackend, CT, []const i32, usize) anyerror!?CT = null,
         copyTensorFromBackend: ?*const fn (ctx: *anyopaque, source: *const ComputeBackend, src_tensor: CT) anyerror!?CT = null,
 
         /// Return the logical tensor dtype when the backend can report it.
@@ -6403,6 +6406,20 @@ pub const ComputeBackend = struct {
 
     pub fn readFloat32Into(self: *const ComputeBackend, tensor: CT, output: []f32) !bool {
         return self.readFloat32SelectionInto(tensor, null, output);
+    }
+
+    /// Download exactly one dense activation into storage owned by its receiver.
+    pub fn downloadFloat32(self: *const ComputeBackend, tensor: CT, allocator: std.mem.Allocator, count: usize) ![]f32 {
+        if (self.vtable.kernels) |kernels| if (kernels.readFloat32Into != null) {
+            const output = try allocator.alloc(f32, count);
+            errdefer allocator.free(output);
+            if (try self.readFloat32Into(tensor, output)) return output;
+            allocator.free(output);
+        };
+        const output = try self.toFloat32(tensor, allocator);
+        errdefer allocator.free(output);
+        if (output.len != count) return error.InvalidShape;
+        return output;
     }
 
     pub fn readFloat32RangeInto(self: *const ComputeBackend, tensor: CT, offset: usize, output: []f32) !bool {

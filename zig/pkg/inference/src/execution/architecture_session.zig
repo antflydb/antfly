@@ -5371,9 +5371,10 @@ pub const WhisperNativeDecoder = struct {
     }
 
     fn stepImpl(self: *WhisperNativeDecoder, tokens: []const i64) ![]f32 {
-        if (self.encoded_position_pending) return error.FrameAlreadyActive;
-        if (self.cb.backend.execution_control) |control| try control.check();
-        return whisper_arch.decoderStepCachedLogits(&self.cb.backend, self.allocator, self.config, tokens, &self.cache);
+        return switch (try self.stepWithImpl(tokens, .logits)) {
+            .logits => |row| row,
+            else => error.InvalidInputShape,
+        };
     }
 
     /// Like `step`, choosing what the last token yields: the logits row, or
@@ -5391,9 +5392,23 @@ pub const WhisperNativeDecoder = struct {
     fn stepWithImpl(self: *WhisperNativeDecoder, tokens: []const i64, output: whisper_arch.StepOutput) !whisper_arch.StepResult {
         if (self.encoded_position_pending) return error.FrameAlreadyActive;
         if (self.cb.backend.execution_control) |control| try control.check();
-        const result = try whisper_arch.decoderStepCached(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output);
+        const workspace: ?usize = if (self.cache.positions == 0 and tokens.len > 1) budget: {
+            const base = if (self.base_permit) |*permit| permit else break :budget null;
+            if (base.lease == null) break :budget null;
+            const request = base.request orelse return error.MissingRunRequest;
+            break :budget request.workspace_bytes - try whisperSelectionWorkspace(self.config, base.session.backend());
+        } else null;
+        const result = try whisper_arch.decoderStepCachedWithWorkspace(&self.cb.backend, self.allocator, self.config, tokens, &self.cache, output, workspace);
         self.encoded_position_pending = result == .encoded;
+        if (!self.encoded_position_pending) self.retireCompletedInitial();
         return result;
+    }
+
+    fn retireCompletedInitial(self: *WhisperNativeDecoder) void {
+        const cleanup = if (self.receiver_cleanup) |*value| value else return;
+        const program = if (self.cache.native_program) |*value| value else return;
+        if (program.initial == null or self.cache.positions == 0 or self.cb.backend.decoderRuntimeHasActiveFrame()) return;
+        program.retireInitial(.{ .boundary = cleanup.boundary() });
     }
 
     /// Enter or leave pipelined decoding (`.pipelined` steps); false when
@@ -5442,6 +5457,7 @@ pub const WhisperNativeDecoder = struct {
         defer self.submitted_step = pending.active;
         try pending.wait();
         var stats: ops.WhisperLogitsStatsRaw = undefined;
+        defer self.retireCompletedInitial();
         return if (self.cb.backend.whisperLogitsStatsRead(slot, &stats)) stats else null;
     }
 
@@ -6194,16 +6210,17 @@ fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, contr
     return .{ .allocator = allocator, .cb = cb, .config = config, .encoder_hidden = encoder, .cache = cache, .gate = gate, .encoder_owned = owns_encoder, .source_resources = source_resources, .receiver_cleanup = cleanup.*, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .program_permit = bank_permit, .cold_metadata = metadata, .diagnostics_binding = session.invocation_diagnostics };
 }
 
+fn whisperSelectionWorkspace(config: whisper_mod.Config, backend: BackendType) !usize {
+    return if (backend == .cuda) (try @import("../ops/row_selection_stats.zig").Geometry.init(config.vocab_size, config.vocab_size)).workspace_bytes else 0;
+}
+
 fn incrementalBasePermit(session: Session, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, resident_input_held: bool, independent_device_copy: bool, declared_initial_rows: ?usize) !@import("../backends/session.zig").RunPermit {
     const hidden_bytes = std.math.mul(usize, geometry.encoder_rows, std.math.mul(usize, geometry.width, @sizeOf(f32)) catch return error.ResourceLimitExceeded) catch return error.ResourceLimitExceeded;
     const output_bytes = std.math.mul(usize, config.vocab_size, @sizeOf(f32)) catch return error.ResourceLimitExceeded;
     // CUDA row statistics retain no device workspace after encode. Bound the
     // actual supported maximum ids/partials/result before the model gate;
     // existing CPU/Metal budgets and schedules remain unchanged.
-    const selection_workspace: usize = if (session.backend() == .cuda)
-        (try @import("../ops/row_selection_stats.zig").Geometry.init(config.vocab_size, config.vocab_size)).workspace_bytes
-    else
-        0;
+    const selection_workspace = try whisperSelectionWorkspace(config, session.backend());
     const initial_rows = declared_initial_rows orelse 1;
     const workspace_rows = if (whisper_arch.PreparedSingleToken.supportsInitialRows(config, initial_rows)) initial_rows else 1;
     const workspace = std.math.add(usize, try geometry.workspaceBytes(config, workspace_rows), selection_workspace) catch return error.ResourceLimitExceeded;
@@ -13146,7 +13163,7 @@ test "Metal Whisper prepared initial rows and decode match ordinary execution" {
         try std.testing.expectEqual(expected.len, actual.len);
         for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
     }
-    try std.testing.expectEqual(initial.steps.len, initial.cursor);
+    try std.testing.expect(program.initial == null);
     try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
     try std.testing.expectEqual(@as(usize, 4), decoder.positions());
 }
@@ -22047,7 +22064,8 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
             var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
             compute.allocator = failing.allocator();
             defer compute.allocator = saved;
-            const values = try decoder.step(tokens[0..rows]);
+            // Keep the fixture frame live for the parameter substitution check below.
+            const values = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, tokens[0..rows], &decoder.cache);
             errdefer a.free(values);
             try std.testing.expect(!failing.has_induced_failure);
             break :block values;
@@ -22085,7 +22103,7 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
         defer a.free(later_expected);
         try std.testing.expectEqualSlices(f32, later_expected, later);
         try std.testing.expectEqualSlices(f32, expected, actual); // held host result
-        try std.testing.expectEqual(first_dispatches, initial.schedule.frame.?.stats.dispatches);
+        try std.testing.expect(program.initial == null);
         try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
     }
     // Both phase entries survive cache hits. The same exact declared N uses
@@ -22237,8 +22255,7 @@ test "Native Whisper wrong initial declaration declines before ingress while ini
     const actual = try decoder.step(&.{ 0, 1 });
     defer a.free(actual);
     try std.testing.expectEqualSlices(f32, expected, actual);
-    try std.testing.expectEqual(generation, initial.frame.?.host_input_generation);
-    try std.testing.expectEqual(before, initial.frame.?.stats.dispatches);
+    try std.testing.expect(decoder.cache.native_program.?.initial == null);
 }
 
 fn requireQualifiedGlinerCudaPrecision(precision: GlinerCudaPrecision, allow_unqualified: bool) !void {
