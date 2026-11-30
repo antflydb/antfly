@@ -231,8 +231,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
                         .host => |host| .{ .host = host },
                     };
                 }
-                observePlacement(encoder, decoder, .foreign_context, null);
-                return materializeEncoder(allocator, encoder, &values, shape, control);
+                return materializeEncoder(allocator, encoder, decoder, &values, shape, control);
             }
         };
         if (incremental == null) if (encoder.invocation_diagnostics) |binding| {
@@ -247,7 +246,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
     return encodeHost(allocator, encoder, inputs, dispatch, control, supplied);
 }
 
-fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control) !EncoderOutputs {
+fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control) !EncoderOutputs {
     if (control) |active| try active.check();
     const bytes = try session_mod.estimatedOutputBytes(&shape, encoder.outputInfo());
     var permit = try encoder.admitRetainedMedia(bytes, 0);
@@ -259,6 +258,7 @@ fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, v
     if (control) |active| try active.check();
     result.host = try permit.attachHostOutputs(result.host, allocator);
     values.deinit();
+    observePlacement(encoder, decoder, .foreign_context, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = 0 });
     return result;
 }
 

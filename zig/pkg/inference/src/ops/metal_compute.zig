@@ -4214,9 +4214,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// explicit NOWB reconciliation, and the prebound cells block all refunds.
     /// The final owned-only census ignores new uncharged legacy SDK temporaries;
     /// its bound is the actual cold old-root count, not a guessed fresh count.
-    pub fn finishExistingWorkspaceInvocation(binding: *WorkspaceInvocationBinding, final_owned: *@import("../backends/metal_workspace_roles.zig").Snapshot, root_storage: []*@import("../backends/metal_workspace_ownership.zig").Root) !void {
-        return (try finishExistingWorkspaceInvocationReported(binding, final_owned, root_storage)).check();
-    }
     pub fn finishExistingWorkspaceInvocationReported(binding: *WorkspaceInvocationBinding, final_owned: *@import("../backends/metal_workspace_roles.zig").Snapshot, root_storage: []*@import("../backends/metal_workspace_ownership.zig").Root) !WorkspaceCloseOutcome {
         const current = binding.context.cleanup;
         _ = try current.operationFor(binding.header);
@@ -62944,6 +62941,62 @@ test "Metal raw bounded Main keeps original byte guard while generic existing re
         try std.testing.expect(compute.workspace_invocation_context == null and cb.call_context == null);
         try std.testing.expect(uses.allocations == null and compute.provider_impl.workspace_creators.head == null);
     }
+}
+
+test "Metal receipt receiver verifies custody and releases its provider loan once" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const receipt = @import("../execution/existing_workspace_receipt.zig");
+    const roles = @import("../backends/metal_workspace_roles.zig");
+    const a = std.testing.allocator;
+    var store = testMetalWeightStoreInit(a);
+    defer {
+        deinitSharedNativeProvider(&store);
+        store.lazy_weights.deinit(a);
+    }
+    var sink = try @import("../execution/retirement_sink.zig").Ref.create();
+    defer sink.release();
+    var guard = try sink.enter();
+    defer guard.finish();
+    const capacity = query: {
+        var source = try MetalCompute.init(a, &store, null);
+        defer source.deinit();
+        const runtime = source.provider_impl.raw_decode_runtime orelse return error.ExpectedActualRuntime;
+        break :query roles.antfly_metal_workspace_snapshot_capacity(@ptrCast(runtime));
+    };
+    var snapshot = try roles.Snapshot.prepare(capacity);
+    var moved = false;
+    defer if (!moved) snapshot.deinitOutsideExecution();
+    const address = capture: {
+        var source = try MetalCompute.init(a, &store, null);
+        defer source.deinit();
+        const runtime = source.provider_impl.raw_decode_runtime orelse return error.ExpectedActualRuntime;
+        try snapshot.capture(@ptrCast(runtime));
+        break :capture @intFromPtr(runtime);
+    };
+    const owner = try receipt.Owner.prepareTake(&snapshot, address, &guard.epoch);
+    moved = true;
+    defer owner.retireWithCleanup(.{ .outside_execution = true }) catch @panic("receipt retirement failed");
+
+    var target = try MetalCompute.init(a, &store, null);
+    defer target.deinit();
+    try target.beginEngineOperation();
+    var cb = target.computeBackend();
+    cb.execution_control = .{ .native_call_policy = .in_process };
+    try std.testing.expect(try cb.bindCleanupEpoch(&guard.epoch));
+    var context: @import("../execution/invocation_context.zig").Context = .{
+        .cleanup = .{ .boundary = &guard.epoch, .operation = cb.operationToken() },
+    };
+    var retry = false;
+    try std.testing.expectError(error.ForeignWorkspaceUse, receipt.MetalReceiver.open(&cb, &context, owner, &retry));
+    try std.testing.expect(!retry and cb.call_context == null);
+    context.workspace_uses = try owner.receiverUses();
+    var loan = try receipt.MetalReceiver.open(&cb, &context, owner, &retry);
+    defer receipt.MetalReceiver.close(&loan) catch @panic("receipt close failed");
+    try std.testing.expect(loan != null and cb.call_context == &context);
+    try receipt.MetalReceiver.close(&loan);
+    try receipt.MetalReceiver.close(&loan);
+    try std.testing.expect(loan == null and cb.call_context == null and owner.receiver.bound_operation == null);
 }
 
 test "Qwen reference cold program distinguishes all dense neutral all quantized and mixed before math" {

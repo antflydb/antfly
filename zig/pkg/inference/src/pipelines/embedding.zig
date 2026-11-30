@@ -3703,31 +3703,16 @@ pub const EmbeddingPipeline = struct {
             scoped = &current;
         }
 
-        const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+        const Receiver = @import("../execution/existing_workspace_receipt.zig").MetalReceiver;
         var context: @import("../execution/invocation_context.zig").Context = .{ .cleanup = current };
-        var binding: ?Metal.WorkspaceInvocationBinding = null;
-        var binding_live = false;
-        defer if (binding_live) {
-            const owner = receipt.?;
-            Metal.finishExistingWorkspaceInvocation(&binding.?, &owner.final_owned, owner.roots) catch platform.inference_process_supervisor.restartWorker();
-        };
+        var binding: ?Receiver = null;
+        defer Receiver.close(&binding) catch platform.inference_process_supervisor.restartWorker();
         if (actual_canonical_provider) {
-            if (receipt) |owner| {
-                context.workspace_uses = try owner.receiverUses();
-                binding = Metal.bindExistingWorkspaceInvocation(cb, &context, owner.runtime_address, &owner.expected, &owner.validation) catch |err| {
-                    if (err == error.WorkspaceCensusChanged or err == error.WorkspaceCensusCapacityChanged or err == error.ForeignWorkspaceEndpoint) {
-                        if (pre_entry_refusal) |proof| proof.* = true;
-                        return error.WorkspaceReceiptChangedBeforeExecution;
-                    }
-                    return err;
-                };
-                binding_live = true;
-            } else Metal.validateNoWorkspaceInvocation(cb) catch |err| {
-                if (err == error.UnpreparedWorkspaceUses) {
-                    if (pre_entry_refusal) |proof| proof.* = true;
-                    return error.WorkspaceReceiptChangedBeforeExecution;
-                }
-                return err;
+            if (receipt) |owner| context.workspace_uses = try owner.receiverUses();
+            binding = Receiver.open(cb, &context, receipt, pre_entry_refusal) catch |err| switch (err) {
+                // The cold Qwen receiver may be reconstructed on another endpoint.
+                error.ForeignWorkspaceEndpoint => return Receiver.changed(pre_entry_refusal),
+                else => return err,
             };
             // Constructor-only path: original request setup occurs exactly
             // ONCE, after receiving identity/census/B are attested.
@@ -3735,11 +3720,7 @@ pub const EmbeddingPipeline = struct {
         }
         const result = try self.embedTextResidentQwen3OnBackend(cb, cfg, mask, input_ids, batch, seq_len, scoped);
         errdefer if (result) |vectors| freeEmbeddingSlices(self.allocator, vectors);
-        if (binding_live) {
-            binding_live = false;
-            const owner = receipt.?;
-            try Metal.finishExistingWorkspaceInvocation(&binding.?, &owner.final_owned, owner.roots);
-        }
+        try Receiver.close(&binding);
         return result;
     }
 

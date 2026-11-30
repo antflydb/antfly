@@ -8687,12 +8687,10 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
     var cb = try makeComputeBackend(self, allocator, null);
     var current_context = if (context) |value| @as(?@import("invocation_context.zig").Context, value.*) else null;
     defer if (current_context) |active| cb.deinitWithCleanup(active.cleanup) else cb.deinit();
-    var workspace_binding: if (build_options.enable_metal) ?MetalCompute.WorkspaceInvocationBinding else void = if (build_options.enable_metal) null else {};
+    const Receiver = @import("existing_workspace_receipt.zig").MetalReceiver;
+    var workspace_binding: if (build_options.enable_metal) ?Receiver else void = if (build_options.enable_metal) null else {};
     defer if (comptime build_options.enable_metal) {
-        if (workspace_binding) |*binding| {
-            // Unknown SDK death cannot return a dead local loan with live roots.
-            MetalCompute.finishExistingWorkspaceInvocation(binding, &receipt.?.final_owned, receipt.?.roots) catch platform.inference_process_supervisor.restartWorker();
-        }
+        Receiver.close(&workspace_binding) catch platform.inference_process_supervisor.restartWorker();
     };
     cb.execution_control = control;
     if (self.backend_type == .metal) {
@@ -8701,37 +8699,9 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 const epoch = active.cleanup.boundary orelse return error.MissingWorkspaceCleanupEpoch;
                 const bound = try cb.bindCleanupEpoch(epoch);
                 active.cleanup.operation = cb.operationToken(); // this NEW actual receiver, never source Engine A
-                if (receipt) |owner| {
-                    if (!bound or active.cleanup.operation == null) return error.BackendOperationCleanupUnavailable;
-                    workspace_binding = MetalCompute.bindExistingWorkspaceInvocation(&cb, active, owner.runtime_address, &owner.expected, &owner.validation) catch |err| switch (err) {
-                        error.WorkspaceCensusChanged, error.WorkspaceCensusCapacityChanged => {
-                            if (preentry) |marker| marker.* = true;
-                            return error.WorkspaceReceiptChangedBeforeExecution;
-                        },
-                        else => return err,
-                    };
-                } else {
-                    // A cold no-provider/no-tag result is NOT a permanent
-                    // permission: prove absence under this actual receiver.
-                    MetalCompute.validateNoWorkspaceInvocation(&cb) catch |err| {
-                        if (err == error.UnpreparedWorkspaceUses) {
-                            if (preentry) |marker| marker.* = true;
-                            return error.WorkspaceReceiptChangedBeforeExecution;
-                        }
-                        return err;
-                    };
-                }
-            } else {
-                // Explicit raw callbacks cannot silently borrow a new modern
-                // root. No-tag legacy/custom semantics remain unchanged.
-                MetalCompute.validateNoWorkspaceInvocation(&cb) catch |err| {
-                    if (err == error.UnpreparedWorkspaceUses) {
-                        if (preentry) |marker| marker.* = true;
-                        return error.WorkspaceReceiptChangedBeforeExecution;
-                    }
-                    return err;
-                };
+                if (receipt != null and (!bound or active.cleanup.operation == null)) return error.BackendOperationCleanupUnavailable;
             }
+            workspace_binding = try Receiver.open(&cb, if (current_context) |*active| active else null, receipt, preentry);
         } else return error.MetalNotEnabled;
     } else if (current_context) |*active| {
         cb.call_context = active;
