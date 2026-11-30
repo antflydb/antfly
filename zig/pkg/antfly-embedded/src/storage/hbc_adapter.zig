@@ -4999,12 +4999,8 @@ const ExperimentalPostingCheckpointBuild = struct {
 
     fn run(self: *ExperimentalPostingCheckpointBuild) void {
         const started_ns = nowNs();
-        yieldExperimentalCheckpointForForeground(
-            self.resource_manager,
-            &self.force_progress,
-        );
-        const admitted_ns = nowNs();
-        const cpu_start = platform.time.threadCpuNs();
+        var admitted_ns = started_ns;
+        var cpu_start: ?u64 = null;
         defer {
             self.completed_ns = nowNs();
             const cpu_end = platform.time.threadCpuNs();
@@ -5017,6 +5013,12 @@ const ExperimentalPostingCheckpointBuild = struct {
             self.completed.store(true, .release);
             if (self.resource_manager) |manager| manager.dense_checkpoint_ready.notify();
         }
+        yieldExperimentalCheckpointForForeground(self.resource_manager, &self.force_progress) catch |err| {
+            self.build_error = err;
+            return;
+        };
+        admitted_ns = nowNs();
+        cpu_start = platform.time.threadCpuNs();
         var budget = if (self.resource_manager) |manager|
             resource_manager_mod.BudgetedAllocator.initReclaiming(manager, .lsm_compaction_work, allocator(), 1)
         else
@@ -5206,9 +5208,11 @@ const ExperimentalPostingCheckpointBuild = struct {
 fn yieldExperimentalCheckpointForForeground(
     resource_manager: ?*resource_manager_mod.ResourceManager,
     force_progress: ?*const std.atomic.Value(bool),
-) void {
+) !void {
     const manager = resource_manager orelse return;
-    while (manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) {
+    while (true) {
+        if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
         if (force_progress) |force| if (force.load(.acquire)) return;
         platform.time.yieldBriefly();
     }
@@ -11717,7 +11721,7 @@ pub const HBCIndex = struct {
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
-                yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
+                try yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
             }
             var packed_node_value = (try experimentalPostingStreamingCheckpointValue(
                 alloc,
@@ -11797,7 +11801,7 @@ pub const HBCIndex = struct {
                 if (node_id % 256 == 0) {
                     base_reclaimer.reclaimObserved();
                     if (check) |active| try active(context.?);
-                    yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
+                    try yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
                 }
                 var resolved = (try experimentalPostingStreamingCheckpointValue(alloc, &latest, &deferred_patches, root, node_id, .base)) orelse continue;
                 defer resolved.deinit(alloc);
@@ -11865,7 +11869,7 @@ pub const HBCIndex = struct {
             if (node_id % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
-                yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
+                try yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
             }
             if (node_id == metadata.root_node) continue;
             var packed_node_value = (try experimentalPostingStreamingCheckpointValue(
@@ -12060,7 +12064,7 @@ pub const HBCIndex = struct {
             if (directory_items % 256 == 0) {
                 base_reclaimer.reclaimObserved();
                 if (check) |active| try active(context.?);
-                yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
+                try yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
             }
             try directory_writer.appendRow(sink, row.id, row.leaf, row.metadata);
             if (row.leaf) |value| base_reclaimer.observe(value);
@@ -12189,7 +12193,7 @@ pub const HBCIndex = struct {
         defer payload.deinit(alloc);
         var ids = changed.keyIterator();
         while (ids.next()) |id| {
-            yieldExperimentalCheckpointForForeground(manager, force_progress);
+            try yieldExperimentalCheckpointForForeground(manager, force_progress);
             if (try generation.rowView(id.*)) |_| continue;
             // A folded suffix retires its old files. Copy only a still-current
             // immutable row, retaining all encoded subgroup/projection planes.
@@ -12393,7 +12397,7 @@ pub const HBCIndex = struct {
         while (it.next()) |entry| {
             visited += 1;
             if (visited % 256 == 0) {
-                yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
+                try yieldExperimentalCheckpointForForeground(foreground_manager, force_progress);
             }
             const id = experimentalPostingValueKeyId(entry.key_ptr.*);
             const record_kind = try experimentalPostingValueKeyKind(entry.key_ptr.*);

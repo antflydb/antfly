@@ -219,7 +219,10 @@ pub const Store = struct {
         maintenance_stop: ?*const std.atomic.Value(bool),
 
         fn cancelled(self: *const @This()) bool {
-            if (self.maintenance_stop) |stop| if (stop.load(.acquire)) return true;
+            if (self.maintenance_stop) |stop| {
+                if (stop.load(.acquire)) return true;
+                if (self.source.preparation_manager) |manager| if (manager.physical_maintenance_stopping.load(.acquire)) return true;
+            }
             return self.yield_to_writers and self.source.checkpoint_write_waiters.load(.acquire) != 0;
         }
 
