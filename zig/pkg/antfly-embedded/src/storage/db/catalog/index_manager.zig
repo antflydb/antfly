@@ -52758,12 +52758,15 @@ test "ANN base publication serves exact source references before source consolid
             if (phase == .stage) stop.store(true, .release);
         }
     };
+    const prior_base = source.opened.store.manifest.?.base_generation;
     StopAtStage.stop.store(false, .release);
     source.checkpoint_test_hook = StopAtStage.hook;
     const interrupted = source.runRequestedConsolidation(&StopAtStage.stop);
     source.checkpoint_test_hook = null;
     try std.testing.expectError(error.Canceled, interrupted);
-    try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
+    // The preceding WAL checkpoint is independently durable. Only the new
+    // consolidated base is fenced by the maintenance cancellation.
+    try std.testing.expectEqual(prior_base, source.opened.store.manifest.?.base_generation);
     try std.testing.expect(try source.runRequestedConsolidation(&stopping));
     try std.testing.expect(source.opened.store.manifest.?.base_generation > source_tip);
     try std.testing.expect(!try source.runRequestedConsolidation(&stopping));
