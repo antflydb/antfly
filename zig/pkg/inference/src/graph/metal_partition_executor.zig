@@ -2778,8 +2778,7 @@ pub const MetalPartitionExecutor = struct {
             if (collect_loop_profile) loop_profile.alias_clone_ns += metalPartitionElapsedNs(alias_clone_start_ns, metalPartitionNowNs());
 
             const free_expired_start_ns = if (collect_loop_profile) metalPartitionNowNs() else 0;
-            const expired_free_stats = try freeExpiredInputs(
-                allocator,
+            const expired_free_stats = freeExpiredInputs(
                 graph,
                 cb,
                 values,
@@ -4755,13 +4754,13 @@ fn buildRuntimeRegionPlan(
         }
         if (matchGroupedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped)) |pattern| {
             regions[node_pos] = .{ .grouped_linear_qkv_slice = pattern };
-            markGroupedLinearQkvSkipped(skipped, pattern);
+            markLinearQkvSlicesSkipped(skipped, pattern);
             region_count += 1;
             continue;
         }
         if (matchPackedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped)) |pattern| {
             regions[node_pos] = .{ .packed_linear_qkv_slice = pattern };
-            markPackedLinearQkvSkipped(skipped, pattern);
+            markLinearQkvSlicesSkipped(skipped, pattern);
             region_count += 1;
             continue;
         }
@@ -5647,14 +5646,7 @@ fn debertaAttentionNodeFeedsOutsideConsumer(
     return false;
 }
 
-fn markGroupedLinearQkvSkipped(skipped: []bool, pattern: GroupedLinearQkvSlicePattern) void {
-    markSkipped(skipped, pattern.linear_id);
-    markSkipped(skipped, pattern.q_slice_id);
-    markSkipped(skipped, pattern.k_slice_id);
-    markSkipped(skipped, pattern.v_slice_id);
-}
-
-fn markPackedLinearQkvSkipped(skipped: []bool, pattern: PackedLinearQkvSlicePattern) void {
+fn markLinearQkvSlicesSkipped(skipped: []bool, pattern: anytype) void {
     markSkipped(skipped, pattern.linear_id);
     markSkipped(skipped, pattern.q_slice_id);
     markSkipped(skipped, pattern.k_slice_id);
@@ -5663,7 +5655,7 @@ fn markPackedLinearQkvSkipped(skipped: []bool, pattern: PackedLinearQkvSlicePatt
 
 fn markRmsNormGroupedLinearQkvSkipped(skipped: []bool, pattern: RmsNormGroupedLinearQkvSlicePattern) void {
     markSkipped(skipped, pattern.norm_id);
-    markGroupedLinearQkvSkipped(skipped, pattern.qkv);
+    markLinearQkvSlicesSkipped(skipped, pattern.qkv);
 }
 
 fn markAttentionOutputResidualSkipped(skipped: []bool, pattern: AttentionOutputResidualPattern) void {
@@ -5883,7 +5875,6 @@ fn tryExecuteFusedMetalGraphPattern(
         exec_ctx.stats,
     )) return true;
     if (try tryExecuteRmsNormGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -5899,7 +5890,6 @@ fn tryExecuteFusedMetalGraphPattern(
         donated,
     )) return true;
     if (try tryExecuteGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -6782,8 +6772,7 @@ fn tryExecutePlannedRuntimeRegion(
                 else => return false,
             },
         ),
-        .grouped_linear_qkv_slice => |pattern| executeGroupedLinearQkvSlicePattern(
-            allocator,
+        .grouped_linear_qkv_slice => |pattern| executeLinearQkvSlices(
             graph,
             cb,
             values,
@@ -6800,8 +6789,7 @@ fn tryExecutePlannedRuntimeRegion(
                 else => return false,
             },
         ),
-        .packed_linear_qkv_slice => |pattern| executePackedLinearQkvSlicePattern(
-            allocator,
+        .packed_linear_qkv_slice => |pattern| executeLinearQkvSlices(
             graph,
             cb,
             values,
@@ -6819,7 +6807,6 @@ fn tryExecutePlannedRuntimeRegion(
             },
         ),
         .rms_norm_grouped_linear_qkv_slice => |pattern| executeRmsNormGroupedLinearQkvSlicePattern(
-            allocator,
             graph,
             cb,
             values,
@@ -13002,7 +12989,6 @@ const RmsNormGroupedLinearQkvSlicePattern = struct {
 };
 
 fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -13020,7 +13006,6 @@ fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
     const pattern = matchRmsNormGroupedLinearQkvSlicePattern(graph, values, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
     const prepared = (try prepareRmsNormGroupedLinearQkvSliceRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
     return executeRmsNormGroupedLinearQkvSlicePattern(
-        allocator,
         graph,
         cb,
         values,
@@ -13037,7 +13022,6 @@ fn tryExecuteRmsNormGroupedLinearQkvSlicePattern(
 }
 
 fn executeRmsNormGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -13062,24 +13046,19 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return traceQkvRegionDeclined("rms_grouped_norm_unavailable", pattern.norm_id),
         else => return err,
     } orelse return traceQkvRegionDeclined("rms_grouped_norm_unavailable", pattern.norm_id);
-    const normed_ct = normed;
-    var normed_owned = true;
-    errdefer if (normed_owned) cb.free(normed_ct);
-    values[@intCast(pattern.norm_id)] = normed_ct;
-    value_device[@intCast(pattern.norm_id)] = device_id;
+    defer cb.free(normed);
 
     const qkv = (try cb.decoderRuntimeApplyLinearQkv(&.{
         .q_slot = prepared.qkv.q_slot,
         .k_slot = prepared.qkv.k_slot,
         .v_slot = prepared.qkv.v_slot,
-        .input = normed_ct,
+        .input = normed,
         .in_dim = pattern.qkv.in_dim,
         .q_out_dim = pattern.qkv.q_out_dim,
         .kv_out_dim = pattern.qkv.kv_out_dim,
     })) orelse return traceQkvRegionDeclined("rms_grouped_backend_returned_null", pattern.qkv.linear_id);
 
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -13092,8 +13071,7 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         donated,
         exec_ctx,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -13106,14 +13084,6 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         donated,
         exec_ctx,
     );
-
-    if (values[@intCast(pattern.norm_id)]) |maybe_normed| {
-        if (maybe_normed == normed_ct) {
-            cb.free(normed_ct);
-            values[@intCast(pattern.norm_id)] = null;
-        }
-    }
-    normed_owned = false;
 
     values[@intCast(pattern.norm_id)] = qkv.first;
     values[@intCast(pattern.qkv.linear_id)] = null;
@@ -13173,6 +13143,7 @@ fn matchRmsNormGroupedLinearQkvSlicePattern(
     skipped_nodes: []const bool,
 ) ?RmsNormGroupedLinearQkvSlicePattern {
     const norm_id = node_ids[node_pos];
+    if (values[norm_id] != null or graphOutputContains(graph, norm_id)) return null;
     const norm = graph.node(norm_id);
     const norm_attrs = switch (norm.op) {
         .fused_rms_norm => |attrs| attrs,
@@ -13198,7 +13169,6 @@ fn matchRmsNormGroupedLinearQkvSlicePattern(
 }
 
 fn tryExecuteGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -13215,8 +13185,7 @@ fn tryExecuteGroupedLinearQkvSlicePattern(
 ) !bool {
     const pattern = matchGroupedLinearQkvSlicePattern(graph, values, node_ids, node_pos, reachable, skipped_nodes) orelse return false;
     const prepared = (try prepareGroupedLinearQkvSliceRegion(&PreparationBackend{ .backend = cb, .nonce = metal_compute_mod.nextPreparationNonce() }, values, pattern, exec_ctx.stats)) orelse return false;
-    return executeGroupedLinearQkvSlicePattern(
-        allocator,
+    return executeLinearQkvSlices(
         graph,
         cb,
         values,
@@ -13232,8 +13201,7 @@ fn tryExecuteGroupedLinearQkvSlicePattern(
     );
 }
 
-fn executeGroupedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
+fn executeLinearQkvSlices(
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -13244,7 +13212,7 @@ fn executeGroupedLinearQkvSlicePattern(
     last_use: []const u32,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
-    pattern: GroupedLinearQkvSlicePattern,
+    pattern: anytype,
     prepared: PreparedQkvRegion,
 ) !bool {
     const input = valueFor(values, pattern.input_id) orelse return false;
@@ -13257,7 +13225,7 @@ fn executeGroupedLinearQkvSlicePattern(
         .in_dim = pattern.in_dim,
         .q_out_dim = pattern.q_out_dim,
         .kv_out_dim = pattern.kv_out_dim,
-    })) orelse return traceQkvRegionDeclined("grouped_backend_returned_null", pattern.linear_id);
+    })) orelse return traceQkvRegionDeclined("slice_projection_backend_returned_null", pattern.linear_id);
 
     values[@intCast(pattern.linear_id)] = qkv.first;
     values[@intCast(pattern.q_slice_id)] = qkv.first;
@@ -13295,8 +13263,7 @@ fn executeGroupedLinearQkvSlicePattern(
         }
     }
 
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -13312,94 +13279,7 @@ fn executeGroupedLinearQkvSlicePattern(
 
     if (traceMetalGraphFusionsEnabled()) {
         std.debug.print(
-            "metal_graph_fusion_trace: grouped_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
-            .{ pattern.linear_id, pattern.q_slice_id, pattern.k_slice_id, pattern.v_slice_id, pattern.rows, pattern.in_dim, pattern.q_out_dim, pattern.kv_out_dim },
-        );
-    }
-    return true;
-}
-
-fn executePackedLinearQkvSlicePattern(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
-    cb: *const ComputeBackend,
-    values: []?CT,
-    value_device: []DeviceId,
-    device_id: DeviceId,
-    exec_ctx: PartitionExecutor.ExecutionContext,
-    skipped_nodes: []bool,
-    last_use: []const u32,
-    rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
-    donated: std.AutoHashMapUnmanaged(NodeId, void),
-    pattern: PackedLinearQkvSlicePattern,
-    prepared: PreparedQkvRegion,
-) !bool {
-    const input = valueFor(values, pattern.input_id) orelse return false;
-
-    const qkv = (try cb.decoderRuntimeApplyLinearQkv(&.{
-        .q_slot = prepared.q_slot,
-        .k_slot = prepared.k_slot,
-        .v_slot = prepared.v_slot,
-        .input = input,
-        .in_dim = pattern.in_dim,
-        .q_out_dim = pattern.q_out_dim,
-        .kv_out_dim = pattern.kv_out_dim,
-    })) orelse return traceQkvRegionDeclined("packed_backend_returned_null", pattern.linear_id);
-
-    values[@intCast(pattern.linear_id)] = qkv.first;
-    values[@intCast(pattern.q_slice_id)] = qkv.first;
-    values[@intCast(pattern.k_slice_id)] = qkv.second;
-    values[@intCast(pattern.v_slice_id)] = qkv.third;
-    value_device[@intCast(pattern.linear_id)] = device_id;
-    value_device[@intCast(pattern.q_slice_id)] = device_id;
-    value_device[@intCast(pattern.k_slice_id)] = device_id;
-    value_device[@intCast(pattern.v_slice_id)] = device_id;
-    skipped_nodes[@intCast(pattern.linear_id)] = true;
-    skipped_nodes[@intCast(pattern.q_slice_id)] = true;
-    skipped_nodes[@intCast(pattern.k_slice_id)] = true;
-    skipped_nodes[@intCast(pattern.v_slice_id)] = true;
-
-    if (exec_ctx.stats) |stats| {
-        recordMetalGraphRegion(stats, .qkv, 4);
-        stats.fused_graph_pattern_dispatches += 1;
-        stats.fused_graph_nodes_elided += pattern.elidedNodeCount();
-        stats.gemma_qkv_hits += 3;
-        const k_resident = isMetalResidentOrQuantizedDescriptor(cb, qkv.second);
-        const v_resident = isMetalResidentOrQuantizedDescriptor(cb, qkv.third);
-        if (k_resident) {
-            stats.device_resident_outputs += 1;
-        } else {
-            stats.host_materialized_outputs += 1;
-            stats.host_materialized_runtime_region_outputs += 1;
-            if (traceMetalHostOutputsEnabled()) traceMetalHostOutput(graph, pattern.k_slice_id, "packed_qkv_region_k_host_output");
-        }
-        if (v_resident) {
-            stats.device_resident_outputs += 1;
-        } else {
-            stats.host_materialized_outputs += 1;
-            stats.host_materialized_runtime_region_outputs += 1;
-            if (traceMetalHostOutputsEnabled()) traceMetalHostOutput(graph, pattern.v_slice_id, "packed_qkv_region_v_host_output");
-        }
-    }
-
-    _ = try freeExpiredInputs(
-        allocator,
-        graph,
-        cb,
-        values,
-        value_device,
-        pattern.linear_id,
-        device_id,
-        last_use,
-        null,
-        rt_map,
-        donated,
-        exec_ctx,
-    );
-
-    if (traceMetalGraphFusionsEnabled()) {
-        std.debug.print(
-            "metal_graph_fusion_trace: packed_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
+            "metal_graph_fusion_trace: sliced_qkv_region executed linear={d} q={d} k={d} v={d} rows={d} in={d} q_out={d} kv_out={d}\n",
             .{ pattern.linear_id, pattern.q_slice_id, pattern.k_slice_id, pattern.v_slice_id, pattern.rows, pattern.in_dim, pattern.q_out_dim, pattern.kv_out_dim },
         );
     }
@@ -13446,7 +13326,7 @@ fn matchGroupedLinearQkvSlicePatternAt(
     const q_slice = head.outputs[0];
     const k_slice = head.outputs[1];
     const v_slice = head.outputs[2];
-    if (!hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
+    if (graphOutputContains(graph, linear_id) or !hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
     return .{
         .linear_id = linear_id,
         .q_slice_id = q_slice,
@@ -13506,7 +13386,7 @@ fn matchPackedLinearQkvSlicePattern(
     const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, projection_dim) orelse return null;
     const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim, projection_dim * 2) orelse return null;
     const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim * 2, projection_dim * 3) orelse return null;
-    if (!hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
+    if (graphOutputContains(graph, linear_id) or !hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
 
     return .{
         .linear_id = linear_id,
@@ -13553,16 +13433,7 @@ fn findLinearSliceCandidate(
         if (candidate_index >= reachable.len or !reachable[candidate_index]) continue;
         if (candidate_index < skipped_nodes.len and skipped_nodes[candidate_index]) continue;
         if (values[candidate_index] != null) continue;
-        const candidate = graph.node(candidate_id);
-        const attrs = switch (candidate.op) {
-            .slice => |slice_attrs| slice_attrs,
-            else => continue,
-        };
-        const inputs = candidate.getInputs();
-        if (inputs.len < 1 or inputs[0] != linear_id) continue;
-        if (attrs.num_axes != 2 or attrs.starts[0] != 0 or attrs.strides[0] != 1 or attrs.strides[1] != 1) continue;
-        if (std.math.cast(usize, attrs.starts[1]) orelse continue != start) continue;
-        if (std.math.cast(usize, attrs.limits[1]) orelse continue != limit) continue;
+        if (!@import("../ops/kernel_descriptor.zig").projectionSliceMatches(graph, candidate_id, linear_id, start, limit)) continue;
         return candidate_id;
     }
     return null;
@@ -13692,8 +13563,7 @@ fn executeLinearNoBiasQkvPattern(
         rt_map,
         donated,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -13706,8 +13576,7 @@ fn executeLinearNoBiasQkvPattern(
         donated,
         exec_ctx,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -13941,8 +13810,7 @@ fn tryExecuteLinearNoBiasPairPattern(
         rt_map,
         donated,
     );
-    _ = try freeExpiredInputs(
-        allocator,
+    _ = freeExpiredInputs(
         graph,
         cb,
         values,
@@ -16623,7 +16491,7 @@ fn testCompiledParameterWeightOwnership(allocator: std.mem.Allocator, lazy: bool
 
     // Both parameters die at the same consumer. The compiled executor's
     // pointer-deduplicating cleanup must release both acquisitions.
-    const freed = try freeExpiredInputs(allocator, &graph, &cb, &values, &devices, sum, 0, &last_use, null, .empty, .empty, .{});
+    const freed = freeExpiredInputs(&graph, &cb, &values, &devices, sum, 0, &last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 2), freed.count);
     try std.testing.expect(values[first] == null and values[second] == null);
     const actual = try cb.toFloat32(borrowed.?, allocator);
@@ -16690,7 +16558,6 @@ const ExpiredFreeStats = struct {
 };
 
 fn freeExpiredInputs(
-    allocator: std.mem.Allocator,
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
@@ -16702,11 +16569,11 @@ fn freeExpiredInputs(
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
-) !ExpiredFreeStats {
+) ExpiredFreeStats {
     const n = graph.node(node_id);
     const node_index: usize = @intCast(node_id);
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
+    var released: [n.inputs.len]usize = undefined;
+    var count: usize = 0;
     var stats = ExpiredFreeStats{};
     for (n.getInputs()) |input_id| {
         if (input_id == null_node or input_id >= values.len) continue;
@@ -16727,12 +16594,13 @@ fn freeExpiredInputs(
             }
         }
         const ct_key = @intFromPtr(ct);
-        if (released.contains(ct_key)) {
+        if (std.mem.indexOfScalar(usize, released[0..count], ct_key) != null) {
             traceMetalValueLifetime("free_expired_alias_clear", node_id, input_id);
             values[input_index] = null;
             continue;
         }
-        try released.put(allocator, ct_key, {});
+        released[count] = ct_key;
+        count += 1;
         if (exec_ctx.mesh) |mesh| {
             const inp_dev = value_device[input_index];
             if (mesh.device(inp_dev)) |entry| {
@@ -19400,6 +19268,13 @@ test "metal partition executor recognizes grouped qkv linear slice graph region"
         },
         else => return error.ExpectedPlannedGroupedQkvRegion,
     }
+    // A three-column split can replace the original linear only when every
+    // slice keeps every row and the full-width value is private.
+    g.nodeMut(k).op.slice.limits[0] -= 1;
+    try std.testing.expect(matchGroupedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    g.nodeMut(k).op.slice.limits[0] += 1;
+    try g.markOutput(qkv);
+    try std.testing.expect(matchGroupedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
 }
 
 test "metal partition executor recognizes gliner packed biased qkv slice graph region" {
@@ -19460,6 +19335,13 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
         },
         else => return error.ExpectedPlannedPackedQkvRegion,
     }
+    // A three-column split can replace the original linear only when every
+    // slice keeps every row and the full-width value is private.
+    g.nodeMut(k).op.slice.limits[0] -= 1;
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    g.nodeMut(k).op.slice.limits[0] += 1;
+    try g.markOutput(qkv);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
 }
 
 test "metal partition executor ignores non gliner packed biased qkv slice graph region" {

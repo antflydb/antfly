@@ -611,8 +611,8 @@ pub const ProjectionSliceSelection = struct {
     find: *const fn (*anyopaque, ml.graph.NodeId, usize, usize) ?ml.graph.NodeId,
 };
 
-fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
-    if (id >= graph.nodeCount()) return false;
+pub fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
+    if (id >= graph.nodeCount() or linear >= graph.nodeCount() or graph.node(linear).output_shape.rank() != 2) return false;
     const node = graph.node(id);
     if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear) return false;
     const slice = node.op.slice;

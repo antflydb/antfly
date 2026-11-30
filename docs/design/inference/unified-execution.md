@@ -4855,3 +4855,34 @@ the first and subsequent logits exactly against eager decoding. The Metal
 fixture checked actual assigned dispatches and matched the ordinary route
 within 0.0001 per logit. The Spark release at `05a71cbd57` also matched all
 17 recent-main HTTP goldens before this Whisper change.
+
+Packed-biased and grouped Metal QKV slices now share dispatch and retirement.
+The selector verifies the full row extent of each slice and preserves an
+externally published full-width linear or normalized activation. Expired
+operands are deduplicated in the node's four inline slots. The former hash
+allocation per retiring operation is gone. The normalized projection keeps
+its intermediate private through a backend decline. On M4 Max, 53 of 62
+selected tests passed and nine required CUDA. Ten additional device-view,
+host-transfer and independent parameter-retirement checks passed with no
+skips. A shared Metal F32 view can gather from a synchronized mapping into
+the receiver's final buffer, including from a nonzero device offset. Reading
+an indexed private view through ordinary output readback preserves its GPU
+storage and logical layout.
+
+On GB10, the model-isolated HTTP comparison below used the original
+`9e4af7f847` server and the `05a71cbd57` server, the same saved requests,
+and 24 measured responses per arm in the mixed order. Each family had
+separate AA and BB controls. All four workloads matched their frozen
+responses. Six further CUDA/Native tests at `a2f7cd9bca` passed, including
+capture retention across a failed replacement.
+
+| CUDA workload | Baseline median / p95, ms | Candidate median / p95, ms |
+| --- | ---: | ---: |
+| Gemma 4 E4B audio | 217.69 / 219.23 | 215.41 / 219.01 |
+| Gemma 4 E4B video | 253.34 / 254.33 | 253.24 / 254.78 |
+| GLiNER | 13.15 / 13.93 | 10.56 / 11.05 |
+| Qwen3 | 85.99 / 87.10 | 86.30 / 87.08 |
+
+These runs resolve the large median swings in the earlier mixed-model
+shared-GPU sweep. E2B audio still differs by one generated word from the
+issue baseline. Its current result agrees with recent main.

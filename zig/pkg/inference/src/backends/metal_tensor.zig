@@ -1524,6 +1524,20 @@ pub const MetalTensor = struct {
         transfer_audit.upload(byte_len);
     }
 
+    /// Borrow readable F32 storage for a synchronous logical gather. A
+    /// private buffer has no mapping and must use the download route.
+    pub fn mappedF32ForRead(self: *const MetalTensor) !?[]const f32 {
+        if (self.dtype != .f32) return null;
+        const dev = self.device orelse return self.slice();
+        if (dev.ref.released or dev.ref.ref_count.load(.acquire) == 0) return error.ReleasedDeviceBuffer;
+        if (dev.byte_offset % @alignOf(f32) != 0 or dev.byte_len % @sizeOf(f32) != 0) return error.InvalidTensorShape;
+        const raw = termite_metal_buffer_contents(dev.ref.handle) orelse return null;
+        try transfer_audit.hostAccess(dev.byte_len);
+        if (termite_metal_decode_runtime_flush_active_frame(dev.ref.runtime) != 0) return error.MetalFrameSyncFailed;
+        const words: [*]const f32 = @ptrCast(@alignCast(raw));
+        return words[dev.byte_offset / @sizeOf(f32) ..][0 .. dev.byte_len / @sizeOf(f32)];
+    }
+
     /// Explicit bounded readback into caller-owned memory. No persistent host
     /// mirror is allocated and no tensor storage/metadata is mutated.
     pub fn downloadF32Into(self: *const MetalTensor, output: []f32) !void {

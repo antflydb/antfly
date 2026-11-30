@@ -14739,12 +14739,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(tensor);
         if (buf.integer_storage or buf.lazy_multiply != null or buf.quantized_storage != null or buf.runtime_quantized_storage != null or buf.owned_quantized_storage != null) return false;
         if (hasHostView(buf)) {
-            if (buf.metal_tensor != null or buf.data.len == 0) return false;
-            try copyViewInto(buf, buf.data, start, output);
+            const source = if (buf.metal_tensor) |*metal|
+                (try metal.mappedF32ForRead()) orelse return false
+            else
+                buf.data;
+            if (source.len == 0) return false;
+            try copyViewInto(buf, source, start, output);
             return true;
         }
-        const source = buf.metal_tensor orelse return false;
-        if (!source.isDevice() or source.dtype != .f32) return false;
+        if (buf.metal_tensor == null or !buf.metal_tensor.?.isDevice()) {
+            const data = if (buf.metal_tensor) |*metal| (try metal.mappedF32ForRead()) orelse return false else buf.data;
+            if (data.len == 0) return false;
+            const count = if (buf.logical_shape) |shape| safeShapeNumel(shape) orelse return false else data.len;
+            if (count != data.len and !isWholeBufferRepeat(data.len, count)) return false;
+            try @import("antfly_tile").layout.copyAffineF32(.repeat_whole_buffer, data, 0, &.{@intCast(count)}, &.{1}, start, output);
+            return true;
+        }
+        const source = &buf.metal_tensor.?;
+        if (source.dtype != .f32) return false;
         const bytes = std.mem.sliceAsBytes(output);
         if (start == null and source.deviceByteLen() != bytes.len) return false;
         try source.downloadByteRangeInto(try std.math.mul(usize, start orelse 0, @sizeOf(f32)), bytes);
@@ -14802,26 +14814,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return out;
             }
         }
-        var host_view_slice: ?[]f32 = null;
-        if (hasHostView(buf)) {
-            if (buf.metal_tensor != null) {
-                // Device-backed view: hostSliceForBuf materializes through
-                // the view metadata (raw backing bytes are not in logical
-                // order) and drops the device tensor.
-                _ = try hostSliceForBuf(buf);
-            } else {
-                // Host view: read through the non-destructive cache —
-                // toFloat32 is a read-side query on live intermediates
-                // and must not mutate the buf (see note above).
-                host_view_slice = try materializedViewSlice(buf);
-            }
+        if (lazy_product == null and hasHostView(buf)) {
+            const shape = buf.logical_shape orelse return error.InvalidTensorShape;
+            const result = try allocator.alloc(f32, try shapeNumel(shape));
+            errdefer allocator.free(result);
+            const raw = if (buf.metal_tensor) |*metal|
+                (try metal.mappedF32ForRead()) orelse try metal.toHostSlice()
+            else
+                buf.data;
+            try copyViewInto(buf, raw, null, result);
+            return result;
         }
         const data = if (lazy_product) |*product|
             try product.toHostSlice()
         else if (buf.metal_tensor) |*metal_tensor|
             try metal_tensor.toHostSlice()
         else
-            (host_view_slice orelse buf.data);
+            buf.data;
         if (buf.logical_shape) |logical_shape| {
             if (safeShapeNumel(logical_shape)) |logical_numel| {
                 if (logical_numel > data.len and data.len > 0 and logical_numel % data.len == 0) {
@@ -48286,6 +48295,48 @@ test "metal_compute: view materialization traverses a transposed buffer in dense
     defer allocator.free(got);
     try std.testing.expectEqual(@as(usize, 24), got.len);
     try std.testing.expectEqualSlices(f32, &expected, got);
+}
+
+test "Metal mapped encoder activation gathers into final host storage and preserves the producer" {
+    if (!build_options.enable_metal or !metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var weights = testMetalWeightStoreInit(a);
+    defer weights.lazy_weights.deinit(a);
+    var compute = try MetalCompute.init(a, &weights, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    const input = [_]f32{ -1, 1, 2, 3, 4, 5, 6, -2 };
+    for ([_]metal_tensor_mod.StorageMode{ .shared, .private }) |mode| {
+        var root = try MetalTensor.deviceAllocate(runtime, @sizeOf(@TypeOf(input)), mode, &.{8});
+        defer root.deinit();
+        try root.uploadBytes(std.mem.asBytes(&input));
+        const view = try compute.takeTensor(try root.retainedView(@sizeOf(f32), 6 * @sizeOf(f32), &.{ 2, 3 }));
+        defer cb.free(view);
+        const buf = MetalCompute.toBuf(view);
+        buf.view_index_map = try a.dupe(usize, &.{ 0, 3, 1, 4, 2, 5 });
+        var range: [3]f32 = undefined;
+        const audit_mod = @import("../execution/transfer_audit.zig");
+        var audit = audit_mod.Audit{};
+        try audit_mod.begin(&audit);
+        {
+            defer audit_mod.end();
+            try std.testing.expectEqual(mode == .shared, try cb.readFloat32RangeInto(view, 1, &range));
+            if (mode == .shared) {
+                try std.testing.expectEqualSlices(f32, &.{ 4, 2, 5 }, &range);
+                try std.testing.expectEqual(@as(u64, 1), audit.host_accesses);
+                try std.testing.expectEqual(@as(u64, 0), audit.download_calls);
+                audit.forbid_device_host_access = true;
+                try std.testing.expectError(error.DeviceReadbackForbidden, cb.readFloat32RangeInto(view, 1, &range));
+            }
+        }
+        const expected = [_]f32{ 1, 4, 2, 5, 3, 6 };
+        const output = try cb.toFloat32(view, a);
+        defer a.free(output);
+        try std.testing.expectEqualSlices(f32, &expected, output);
+        try std.testing.expect(buf.metal_tensor.?.isDevice() and buf.view_index_map != null);
+        try std.testing.expect(buf.materialized_view_cache == null);
+    }
 }
 
 test "metal_compute: metal-backed view operand multiplies by logical contents on both read routes" {
