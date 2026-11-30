@@ -3054,13 +3054,10 @@ pub fn embedRasters(out: std.mem.Allocator, session: Session, tokenizer: Tokeniz
         const count = @min(imageCohortLimit(session), rasterBatchCount(lengths[0..candidates], rasters.len - initialized));
         var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = workspaceBackingAllocator(session.backend()), .limit = 512 * 1024 * 1024 };
         defer std.debug.assert(bounded.live == 0);
-        const temporary = embedRasterCohort(bounded.allocator(), session, tokenizer, cfg, rasters[initialized..][0..count], options, lock, effective) catch |err| return if (err == error.OutOfMemory and bounded.denied) error.MemoryBudgetExceeded else err;
-        defer {
-            for (temporary) |vector| bounded.allocator().free(vector);
-            bounded.allocator().free(temporary);
-        }
+        const temporary = embedRasterCohort(bounded.allocator(), out, session, tokenizer, cfg, rasters[initialized..][0..count], options, lock, effective) catch |err| return if (err == error.OutOfMemory and bounded.denied) error.MemoryBudgetExceeded else err;
+        defer out.free(temporary);
         for (temporary) |vector| {
-            vectors[initialized] = try out.dupe(f32, vector);
+            vectors[initialized] = vector;
             initialized += 1;
         }
         observation.record(count);
@@ -3097,14 +3094,11 @@ pub fn embedImages(out: std.mem.Allocator, session: Session, tokenizer: Tokenize
         var bounded = @import("../runtime/bounded_allocator.zig").BoundedAllocator{ .backing = workspaceBackingAllocator(session.backend()), .limit = 512 * 1024 * 1024 };
         defer std.debug.assert(bounded.live == 0);
         const errors = if (item_errors) |e| e[initialized..][0..count] else null;
-        const temporary = embedImageCohort(bounded.allocator(), session, tokenizer, cfg, images[initialized..][0..count], options, lock, effective, errors) catch |err| return if (err == error.OutOfMemory and bounded.denied) error.MemoryBudgetExceeded else err;
-        defer {
-            for (temporary) |vector| bounded.allocator().free(vector);
-            bounded.allocator().free(temporary);
-        }
+        const temporary = embedImageCohort(bounded.allocator(), out, session, tokenizer, cfg, images[initialized..][0..count], options, lock, effective, errors) catch |err| return if (err == error.OutOfMemory and bounded.denied) error.MemoryBudgetExceeded else err;
+        defer out.free(temporary);
         var valid: usize = 0;
         for (temporary) |vector| {
-            vectors[initialized] = try out.dupe(f32, vector);
+            vectors[initialized] = vector;
             initialized += 1;
             if (vector.len != 0) valid += 1;
         }
@@ -3493,14 +3487,11 @@ fn embedPreparedMedia(out: std.mem.Allocator, session: Session, tokenizer: Token
             }
         } else if (options.timings) |t| t.max_prepared_images = @max(t.max_prepared_images, count);
         {
-            const temporary = try consumePreparedMedia(slot, tokenizer, cfg, if (next_count != 0) &slots[next] else null, lock);
-            defer {
-                for (temporary) |vector| slot.allocator().free(vector);
-                slot.allocator().free(temporary);
-            }
+            const temporary = try consumePreparedMedia(out, slot, tokenizer, cfg, if (next_count != 0) &slots[next] else null, lock);
+            defer out.free(temporary);
             var valid: usize = 0;
             for (temporary) |vector| {
-                vectors[initialized] = try out.dupe(f32, vector);
+                vectors[initialized] = vector;
                 initialized += 1;
                 valid += @intFromBool(vector.len != 0);
             }
@@ -3690,16 +3681,16 @@ fn preparedVisionScratch(session: Session, images: []const projector.PreparedIma
 pub fn boundedVision(backend: @import("../backends/backends.zig").BackendType) bool {
     return backend == .metal and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_VISION_PLAN");
 }
-fn consumePreparedMedia(slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encoder.Config, lookahead: ?*PreparationSlot, lock: ?*std.atomic.Mutex) ![][]f32 {
+fn consumePreparedMedia(out: std.mem.Allocator, slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encoder.Config, lookahead: ?*PreparationSlot, lock: ?*std.atomic.Mutex) ![][]f32 {
     const a = slot.allocator();
     const session = slot.session;
     const options = slot.options;
     const control = slot.control;
-    const vectors = try a.alloc([]f32, slot.source.len());
+    const vectors = try out.alloc([]f32, slot.source.len());
     @memset(vectors, &.{});
     errdefer {
-        for (vectors) |vector| a.free(vector);
-        a.free(vectors);
+        for (vectors) |vector| out.free(vector);
+        out.free(vectors);
     }
     if (slot.retained == 0) return vectors;
     const vision_limit: usize = 2 * 1024 * 1024 * 1024;
@@ -3738,8 +3729,8 @@ fn consumePreparedMedia(slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encod
         if (options.timings) |t| t.vision_ns += mediaNow() - vision_started;
         try releaseImagePreparation(slot.pixels[0..slot.retained], &slot.permit.?, &permit, &lane);
         slot.retained_bytes = slot.input_bytes;
-        const compact = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
-        defer a.free(compact);
+        const compact = try runResidentMediaBatch(a, out, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
+        defer out.free(compact);
         for (slot.indexes[0..slot.retained], compact) |index, vector| vectors[index] = vector;
         try control.check();
         return vectors;
@@ -3764,14 +3755,14 @@ fn consumePreparedMedia(slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encod
         t.vision_ns += pack_started - vision_started;
         t.pack_ns += mediaNow() - pack_started;
     }
-    const compact = try runPreparedBatchTimed(a, &managed.backend, cfg, groups[0..initialized], options, &permit);
-    defer a.free(compact);
+    const compact = try runPreparedBatchTimed(a, out, &managed.backend, cfg, groups[0..initialized], options, &permit);
+    defer out.free(compact);
     for (slot.indexes[0..slot.retained], compact) |index, vector| vectors[index] = vector;
     try control.check();
     return vectors;
 }
 
-fn embedImageCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, cfg: encoder.Config, images: []const []const u8, options: Options, lock: ?*std.atomic.Mutex, control: Control, item_errors: ?[]?anyerror) ![][]f32 {
+fn embedImageCohort(a: std.mem.Allocator, out: std.mem.Allocator, session: Session, tokenizer: Tokenizer, cfg: encoder.Config, images: []const []const u8, options: Options, lock: ?*std.atomic.Mutex, control: Control, item_errors: ?[]?anyerror) ![][]f32 {
     var input_bytes: usize = 0;
     for (images, 0..) |bytes, index| {
         validateGroup(.{ .content = &.{.{ .image = bytes }} }, options) catch |err| {
@@ -3806,11 +3797,11 @@ fn embedImageCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer
         indexes[retained] = index;
         retained += 1;
     }
-    const vectors = try a.alloc([]f32, images.len);
+    const vectors = try out.alloc([]f32, images.len);
     @memset(vectors, &.{});
     errdefer {
-        for (vectors) |vector| a.free(vector);
-        a.free(vectors);
+        for (vectors) |vector| out.free(vector);
+        out.free(vectors);
     }
     if (options.timings) |t| t.preprocess_ns += mediaNow() - preprocess_started;
     if (retained == 0) return vectors;
@@ -3838,8 +3829,8 @@ fn embedImageCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer
         defer resident.deinit();
         if (options.timings) |t| t.vision_ns += mediaNow() - started;
         try releaseImagePreparation(pixels[0..retained], &host_permit, &permit, &lane);
-        const compact = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
-        defer a.free(compact);
+        const compact = try runResidentMediaBatch(a, out, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
+        defer out.free(compact);
         for (indexes[0..retained], compact) |index, vector| vectors[index] = vector;
         try control.check();
         return vectors;
@@ -3864,14 +3855,14 @@ fn embedImageCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer
         t.vision_ns += pack_started - vision_started;
         t.pack_ns += mediaNow() - pack_started;
     }
-    const compact = try runPreparedBatchTimed(a, &managed.backend, cfg, prepared[0..initialized], options, &permit);
-    defer a.free(compact);
+    const compact = try runPreparedBatchTimed(a, out, &managed.backend, cfg, prepared[0..initialized], options, &permit);
+    defer out.free(compact);
     for (indexes[0..retained], compact) |index, vector| vectors[index] = vector;
     try control.check();
     return vectors;
 }
 
-fn embedRasterCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer, cfg: encoder.Config, rasters: []const Raster, options: Options, lock: ?*std.atomic.Mutex, control: Control) ![][]f32 {
+fn embedRasterCohort(a: std.mem.Allocator, out: std.mem.Allocator, session: Session, tokenizer: Tokenizer, cfg: encoder.Config, rasters: []const Raster, options: Options, lock: ?*std.atomic.Mutex, control: Control) ![][]f32 {
     var input_bytes: usize = 0;
     for (rasters) |raster| {
         try validateGroup(.{ .content = &.{.{ .raster = raster }} }, options);
@@ -3917,10 +3908,10 @@ fn embedRasterCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenize
         defer resident.deinit();
         if (options.timings) |t| t.vision_ns += mediaNow() - started;
         try releaseImagePreparation(pixels[0..pixel_count], &host_permit, &permit, &lane);
-        const vectors = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
+        const vectors = try runResidentMediaBatch(a, out, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
         errdefer {
-            for (vectors) |vector| a.free(vector);
-            a.free(vectors);
+            for (vectors) |vector| out.free(vector);
+            out.free(vectors);
         }
         try control.check();
         return vectors;
@@ -3946,10 +3937,10 @@ fn embedRasterCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenize
         t.vision_ns += pack_started - vision_started;
         t.pack_ns += mediaNow() - pack_started;
     }
-    const vectors = try runPreparedBatchTimed(a, &managed.backend, cfg, prepared[0..initialized], options, &permit);
+    const vectors = try runPreparedBatchTimed(a, out, &managed.backend, cfg, prepared[0..initialized], options, &permit);
     errdefer {
-        for (vectors) |vector| a.free(vector);
-        a.free(vectors);
+        for (vectors) |vector| out.free(vector);
+        out.free(vectors);
     }
     try control.check();
     return vectors;
@@ -4202,7 +4193,8 @@ fn packResidentMediaRowsPolicy(a: std.mem.Allocator, cb: *const ComputeBackend, 
 }
 
 fn readPooledBatch(a: std.mem.Allocator, out: std.mem.Allocator, cb: *const ComputeBackend, output: CT, batch: usize, dimensions: usize) ![][]f32 {
-    return takePooledRows(a, out, try cb.toFloat32(output, a), batch, dimensions, true);
+    const readback_allocator = if (batch == 1) out else a;
+    return takePooledRows(readback_allocator, out, try cb.toFloat32(output, readback_allocator), batch, dimensions, true);
 }
 
 fn takePooledRows(source: std.mem.Allocator, out: std.mem.Allocator, data: []f32, batch: usize, dimensions: usize, comptime validate: bool) ![][]f32 {
@@ -4332,14 +4324,14 @@ fn packPreparedGroups(a: std.mem.Allocator, rows: []const PreparedGroup) !Packed
     return .{ .embeddings = embeddings, .mask = mask, .sequence = sequence };
 }
 
-fn runPreparedBatchTimed(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, rows: []const PreparedGroup, options: Options, permit: *RunPermit) ![][]f32 {
+fn runPreparedBatchTimed(a: std.mem.Allocator, out: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, rows: []const PreparedGroup, options: Options, permit: *RunPermit) ![][]f32 {
     if (encoder.compactRowsEnabled(cb.kind() == .metal)) {
         const packed_rows = try packCompactPreparedRows(a, cb, rows);
         defer packed_rows.deinit(a, cb);
         try retainPackedPhase(permit, rows.len, packed_rows);
         const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, rows.len, packed_rows.sequence, options.dimensions, true);
         defer cb.free(output);
-        return readPooledBatch(a, a, cb, output, rows.len, options.dimensions);
+        return readPooledBatch(a, out, cb, output, rows.len, options.dimensions);
     }
     const started = mediaNow();
     const batch_inputs = try packPreparedGroups(a, rows);
@@ -4354,7 +4346,7 @@ fn runPreparedBatchTimed(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: e
     defer cb.free(output);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     const pool_started = mediaNow();
-    const vectors = try readPooledBatch(a, a, cb, output, rows.len, options.dimensions);
+    const vectors = try readPooledBatch(a, out, cb, output, rows.len, options.dimensions);
     if (options.timings) |t| t.pool_readback_ns += mediaNow() - pool_started;
     return vectors;
 }
