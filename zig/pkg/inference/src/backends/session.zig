@@ -315,11 +315,16 @@ pub const ResidentOutputs = struct {
         }
         for (self.outputs, 0..) |output, index| {
             const shape = try self.backend.tensorShape(output, allocator);
-            defer allocator.free(shape);
-            const values = try self.backend.toFloat32(output, allocator);
-            errdefer allocator.free(values);
+            errdefer allocator.free(shape);
+            // A known F32 activation can be gathered directly into its final
+            // contiguous host payload. Unknown outputs keep provider conversion.
+            const values = if (index < info.len and info[index].dtype == .f32) read: {
+                const count = try Tensor.denseShapeElements(shape);
+                _ = try info[index].dtype.byteCount(count);
+                break :read try self.backend.downloadFloat32(output, allocator, count);
+            } else try self.backend.toFloat32(output, allocator);
             const name = if (index < info.len) info[index].name else "";
-            result[index] = try Tensor.initFloat32Owned(allocator, name, shape, values);
+            result[index] = Tensor.adoptFloat32(allocator, name, shape, values);
             initialized += 1;
         }
         return result;

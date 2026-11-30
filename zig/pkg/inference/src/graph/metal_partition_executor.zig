@@ -1169,13 +1169,12 @@ const MetalEagerArena = struct {
 
     fn reclaimDeadAliasesForNode(
         self: *MetalEagerArena,
-        allocator: std.mem.Allocator,
+        references: PartitionReferences,
         graph: *const Graph,
         cb: *const ComputeBackend,
         buffer_plan: *const buffer_plan_mod.BufferPlan,
         values: []?CT,
         value_device: []DeviceId,
-        node_ids: []const NodeId,
         node_pos: usize,
         node_id: NodeId,
         device_id: DeviceId,
@@ -1184,13 +1183,10 @@ const MetalEagerArena = struct {
         rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
         donated: std.AutoHashMapUnmanaged(NodeId, void),
         exec_ctx: PartitionExecutor.ExecutionContext,
-    ) !usize {
+    ) usize {
         if (!self.storage.built) return 0;
         const slot = buffer_plan.slotForNode(node_id) orelse return 0;
         if (slot.kind != .allocation or slot.allocation == buffer_plan_mod.invalid_allocation) return 0;
-
-        var released = std.AutoHashMapUnmanaged(usize, void).empty;
-        defer released.deinit(allocator);
 
         var reclaimed: usize = 0;
         const current_index: usize = @intCast(node_id);
@@ -1201,9 +1197,8 @@ const MetalEagerArena = struct {
             const other_slot = buffer_plan.slotForNode(other_node) orelse continue;
             if (other_slot.allocation != slot.allocation) continue;
             if (arenaAliasStillLive(
-                graph,
+                references,
                 buffer_plan,
-                node_ids,
                 node_pos,
                 other_node,
                 node_id,
@@ -1221,20 +1216,8 @@ const MetalEagerArena = struct {
             }
             traceMetalValueLifetime("eager_arena_alias_reclaim_clear", node_id, other_node);
 
-            const ct_key = @intFromPtr(ct);
-            if (released.contains(ct_key)) continue;
             if (ctStillReferenced(values, ct)) continue;
-            try released.put(allocator, ct_key, {});
-            if (exec_ctx.mesh) |mesh| {
-                const value_dev = if (raw_index < value_device.len) value_device[raw_index] else device_id;
-                if (mesh.device(value_dev)) |entry| {
-                    entry.backend.free(ct);
-                } else {
-                    cb.free(ct);
-                }
-            } else {
-                cb.free(ct);
-            }
+            freeDeviceValue(cb, exec_ctx, if (raw_index < value_device.len) value_device[raw_index] else device_id, ct);
             traceMetalValueLifetime("eager_arena_alias_reclaim_release", node_id, other_node);
             reclaimed += 1;
         }
@@ -1345,6 +1328,7 @@ const ChunkLocalOutputPool = struct {
         node_ids: []const NodeId,
         node_pos: usize,
         chunk_boundary_pos: usize,
+        references: PartitionReferences,
         node_id: NodeId,
     ) ?CT {
         if (node_pos > chunk_boundary_pos or chunk_boundary_pos >= node_ids.len) return null;
@@ -1354,7 +1338,7 @@ const ChunkLocalOutputPool = struct {
         if (!nodeCanConsumeOutputHint(graph, cb, values, node_id)) return null;
         const boundary_node_id = node_ids[chunk_boundary_pos];
         if (slot.last_use > buffer_plan.positionForNode(boundary_node_id)) return null;
-        if (valueReferencedAfterBoundary(graph, node_ids, chunk_boundary_pos, node_id)) return null;
+        if (references.usedFrom(node_id, chunk_boundary_pos + 1)) return null;
         if (byte_len < metalChunkLocalOutputsMinBytes()) return null;
         if (bank.capacity < byte_len) {
             self.storage.spill_bytes += byte_len;
@@ -2068,7 +2052,7 @@ pub const MetalPartitionExecutor = struct {
         defer if (attn_mask_cache.mask) |m| allocator.free(m);
         defer exec_state.freeMoeState();
 
-        const skipped_nodes = try allocator.alloc(bool, values.len);
+        const skipped_nodes: []bool = if (owned_frame) &.{} else try allocator.alloc(bool, values.len);
         defer allocator.free(skipped_nodes);
         @memset(skipped_nodes, false);
 
@@ -2094,14 +2078,14 @@ pub const MetalPartitionExecutor = struct {
         // materializes bottom-up. The element-count bound keeps the walk
         // from protecting real fusion targets: large interiors (hidden
         // states, attention scores, per-element losses) terminate it.
-        const elision_protected_nodes = try allocator.alloc(bool, values.len);
+        const elision_protected_nodes: []bool = if (owned_frame) &.{} else try allocator.alloc(bool, values.len);
         defer allocator.free(elision_protected_nodes);
         @memset(elision_protected_nodes, false);
         // TERMITE_DISABLE_GRAPH_OUTPUT_ELISION_OVERRIDE=1 leaves the
         // protection set empty, disabling every downstream use of the
         // mechanism (skip override, defer-heuristic exemption) at its
         // single source.
-        if (!graphOutputElisionOverrideDisabled()) {
+        if (!owned_frame and !graphOutputElisionOverrideDisabled()) {
             var protect_worklist = std.ArrayListUnmanaged(NodeId).empty;
             defer protect_worklist.deinit(allocator);
             for (graph.outputs.items) |output_id| {
@@ -2152,31 +2136,14 @@ pub const MetalPartitionExecutor = struct {
             );
         }
 
-        // Precompute per-node consumer counts (capped at 2) once so the mul-for-add
-        // deferral checks in the loop below are O(1) instead of an O(nodes) scan
-        // each — avoids an O(nodes^2) term on the per-step hot path.
-        const reachable_use_counts = try computeReachableUseCountsCapped(allocator, graph, reachable);
+        const reachable_use_counts: []const u8 = if (owned_frame) &.{} else try computeReachableUseCountsCapped(allocator, graph, reachable);
         defer allocator.free(reachable_use_counts);
-
-        // Precompute, per node, the last position in node_ids where it is consumed
-        // as an input (stored as pos+1; 0 = never) plus a graph-output flag, so the
-        // "referenced after this position" query in the skip path below is O(1)
-        // instead of an O(remaining-nodes) scan per skipped node.
-        const partition_last_ref_plus1 = try allocator.alloc(usize, graph.nodeCount());
-        defer allocator.free(partition_last_ref_plus1);
-        @memset(partition_last_ref_plus1, 0);
-        for (node_ids, 0..) |ref_node_id, ref_pos| {
-            for (graph.node(ref_node_id).getInputs()) |input_id| {
-                if (input_id == null_node or input_id >= graph.nodeCount()) continue;
-                partition_last_ref_plus1[@intCast(input_id)] = ref_pos + 1;
-            }
-        }
-        const partition_is_output = try allocator.alloc(bool, graph.nodeCount());
-        defer allocator.free(partition_is_output);
-        @memset(partition_is_output, false);
-        for (graph.outputs.items) |output_id| {
-            if (output_id != null_node and output_id < graph.nodeCount()) partition_is_output[@intCast(output_id)] = true;
-        }
+        const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
+        const references: PartitionReferences = if (!owned_frame or chunk_ops > 0 or expired_boundary_threshold > 0)
+            try .init(allocator, graph, node_ids, partition_view.transfers_out)
+        else
+            .{};
+        defer allocator.free(references.last);
 
         var node_pos: usize = 0;
         while (node_pos < node_ids.len) : (node_pos += 1) {
@@ -2199,9 +2166,7 @@ pub const MetalPartitionExecutor = struct {
                 }
                 const protected_output = i < elision_protected_nodes.len and elision_protected_nodes[i];
                 const region_pre_skipped = i < runtime_region_plan.pre_skipped_by_region.len and runtime_region_plan.pre_skipped_by_region[i];
-                // Equivalent to valueReferencedAfterBoundary(graph, node_ids, node_pos, node_id)
-                // but O(1) via the precomputed last-reference-position + output flags.
-                const future_consumer = partition_is_output[i] or partition_last_ref_plus1[i] > node_pos + 1;
+                const future_consumer = references.usedFrom(node_id, node_pos + 1);
                 if (!protected_output and (region_pre_skipped or !future_consumer)) continue;
                 if (future_consumer and values[i] != null) continue;
                 // A fused pattern / runtime region elided this node as
@@ -2332,8 +2297,8 @@ pub const MetalPartitionExecutor = struct {
             // consume it directly, so keep deferring them under chunked
             // batch-32 training to avoid materializing hundreds of A/B/head
             // weight transposes before their fused regions run.
-            if (!node_elision_protected and shouldDeferTransposeForLinearDot(graph, node_id, reachable, last_use) and
-                (defer_allowed or transposeSourceIsWeightParameter(graph, node_id)))
+            if (!owned_frame and !node_elision_protected and (defer_allowed or transposeSourceIsWeightParameter(graph, node_id)) and
+                shouldDeferTransposeForLinearDot(graph, node_id, reachable, last_use))
             {
                 skipped_nodes[i] = true;
                 continue;
@@ -2452,7 +2417,7 @@ pub const MetalPartitionExecutor = struct {
                     const output_hint: ?CT = if (physical_output != null) null else blk: {
                         if (chunk_local_outputs) {
                             if (currentFrameChunkBoundaryPos(node_ids.len, node_pos, chunk_ops, chunk_executed)) |chunk_boundary_pos| {
-                                if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, node_id)) |hint| {
+                                if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, references, node_id)) |hint| {
                                     output_hint_source = .chunk_local;
                                     break :blk hint;
                                 }
@@ -2460,14 +2425,13 @@ pub const MetalPartitionExecutor = struct {
                         }
                         if (eager_arena_outputs) {
                             if (metalEagerArenaReclaimAliasesEnabled()) {
-                                _ = try eager_arena.reclaimDeadAliasesForNode(
-                                    allocator,
+                                _ = eager_arena.reclaimDeadAliasesForNode(
+                                    references,
                                     graph,
                                     cb,
                                     buffer_plan,
                                     values,
                                     value_device,
-                                    node_ids,
                                     node_pos,
                                     node_id,
                                     device_id,
@@ -2676,7 +2640,6 @@ pub const MetalPartitionExecutor = struct {
                 values,
                 value_device,
                 node_id,
-                device_id,
                 last_use,
                 runtime_region_plan,
                 rt_map,
@@ -2693,18 +2656,16 @@ pub const MetalPartitionExecutor = struct {
                 printMetalProgressNode("node_end", graph, partition_index, node_pos, node_ids.len, node_id);
             }
 
-            var forced_liveness_boundary = false;
-            const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
-            if (expired_boundary_threshold > 0 and frame_active and node_pos + 1 < node_ids.len and expired_free_stats.bytes >= expired_boundary_threshold) {
-                forced_liveness_boundary = true;
+            if (!frame_active or node_pos + 1 == node_ids.len) continue;
+            const expired = expired_boundary_threshold > 0 and expired_free_stats.bytes >= expired_boundary_threshold;
+            if (chunk_ops > 0) chunk_executed += 1;
+            if (expired or (chunk_ops > 0 and chunk_executed >= chunk_ops)) {
                 chunk_executed = 0;
-                const swept = try sweepExpiredValuesThroughNode(
-                    allocator,
-                    graph,
+                const swept = sweepExpiredValuesThroughNode(
+                    references,
                     cb,
                     values,
                     value_device,
-                    node_ids,
                     node_pos,
                     node_id,
                     device_id,
@@ -2719,12 +2680,11 @@ pub const MetalPartitionExecutor = struct {
                 try cb.decoderRuntimeSubmitAndWaitFrame();
                 frame_active = false;
                 const promoted = try promoteLiveValuesAcrossFrameBoundary(
-                    allocator,
-                    graph,
+                    references,
                     cb,
                     values,
                     value_device,
-                    node_ids,
+                    node_id,
                     node_pos,
                     device_id,
                     rt_map,
@@ -2734,76 +2694,17 @@ pub const MetalPartitionExecutor = struct {
                 if (exec_ctx.stats) |stats| {
                     stats.metal_frame_chunk_boundaries += 1;
                     stats.metal_frame_chunk_promoted_values += promoted;
-                    stats.metal_frame_chunk_swept_values += swept + expired_free_stats.count;
+                    stats.metal_frame_chunk_swept_values += swept + if (expired) expired_free_stats.count else 0;
                 }
                 if (chunk_local_outputs) {
                     try chunk_local_pool.resetAfterChunk(allocator, cb, buffer_plan, values);
                 }
+                try exec_ctx.check();
                 frame_active = try cb.decoderRuntimeBeginFrame();
                 planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
                     try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
                 else
                     metal_compute_mod.MetalCompute.PlannedGraphScope{};
-            }
-
-            // Coarse frame chunking boundary: after every `chunk_ops` executed
-            // nodes, sweep values whose last use is behind the boundary,
-            // submit+wait the current frame, then copy still-live values into
-            // owned storage before reopening a fresh frame + scope. Promoting
-            // after submit avoids duplicating the cross-boundary live set
-            // inside the same command-buffer window.
-            if (!forced_liveness_boundary and chunk_ops > 0 and frame_active and node_pos + 1 < node_ids.len) {
-                chunk_executed += 1;
-                if (chunk_executed >= chunk_ops) {
-                    chunk_executed = 0;
-                    const swept = try sweepExpiredValuesThroughNode(
-                        allocator,
-                        graph,
-                        cb,
-                        values,
-                        value_device,
-                        node_ids,
-                        node_pos,
-                        node_id,
-                        device_id,
-                        last_use,
-                        runtime_region_plan,
-                        rt_map,
-                        donated,
-                        effective_exec_ctx,
-                    );
-                    try metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope);
-                    planned_scope = metal_compute_mod.MetalCompute.PlannedGraphScope{};
-                    try cb.decoderRuntimeSubmitAndWaitFrame();
-                    frame_active = false;
-                    const promoted = try promoteLiveValuesAcrossFrameBoundary(
-                        allocator,
-                        graph,
-                        cb,
-                        values,
-                        value_device,
-                        node_ids,
-                        node_pos,
-                        device_id,
-                        rt_map,
-                        donated,
-                        effective_exec_ctx,
-                    );
-                    if (exec_ctx.stats) |stats| {
-                        stats.metal_frame_chunk_boundaries += 1;
-                        stats.metal_frame_chunk_promoted_values += promoted;
-                        stats.metal_frame_chunk_swept_values += swept;
-                    }
-                    if (chunk_local_outputs) {
-                        try chunk_local_pool.resetAfterChunk(allocator, cb, buffer_plan, values);
-                    }
-                    try exec_ctx.check();
-                    frame_active = try cb.decoderRuntimeBeginFrame();
-                    planned_scope = if (frame_active and !metalPartitionPlannedScopeDisabled())
-                        try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn)
-                    else
-                        metal_compute_mod.MetalCompute.PlannedGraphScope{};
-                }
             }
         }
 
@@ -3965,9 +3866,8 @@ fn allocationHasMaterializedValue(
 }
 
 fn arenaAliasStillLive(
-    graph: *const Graph,
+    references: PartitionReferences,
     buffer_plan: *const buffer_plan_mod.BufferPlan,
-    node_ids: []const NodeId,
     node_pos: usize,
     alias_node: NodeId,
     current_node: NodeId,
@@ -3983,7 +3883,7 @@ fn arenaAliasStillLive(
     const slot = buffer_plan.slotForNode(alias_node) orelse return true;
     if (slot.last_use >= buffer_plan.positionForNode(current_node)) return true;
     if (last_use[alias_index] >= @as(u32, @intCast(current_node))) return true;
-    if (valueReferencedAtOrAfterPosition(graph, node_ids, node_pos, alias_node)) return true;
+    if (references.usedFrom(alias_node, node_pos)) return true;
     if (slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return true;
     if (runtime_region_plan) |plan| {
         if (plan.needsAttentionInputAfterNode(alias_node, current_node)) return true;
@@ -3995,6 +3895,13 @@ fn arenaAliasStillLive(
         return true;
     }
     return false;
+}
+
+fn freeDeviceValue(cb: *const ComputeBackend, exec_ctx: PartitionExecutor.ExecutionContext, device_id: DeviceId, value: CT) void {
+    if (exec_ctx.mesh) |mesh| {
+        if (mesh.device(device_id)) |entry| return entry.backend.free(value);
+    }
+    cb.free(value);
 }
 
 fn ctStillReferenced(values: []const ?CT, ct: CT) bool {
@@ -13008,7 +12915,6 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         values,
         value_device,
         pattern.norm_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13021,7 +12927,6 @@ fn executeRmsNormGroupedLinearQkvSlicePattern(
         values,
         value_device,
         pattern.qkv.linear_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13213,7 +13118,6 @@ fn executeLinearQkvSlices(
         values,
         value_device,
         pattern.linear_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13508,7 +13412,6 @@ fn executeLinearNoBiasQkvPattern(
         values,
         value_device,
         pattern.k_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13521,7 +13424,6 @@ fn executeLinearNoBiasQkvPattern(
         values,
         value_device,
         pattern.v_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -13755,7 +13657,6 @@ fn tryExecuteLinearNoBiasPairPattern(
         values,
         value_device,
         second_id,
-        device_id,
         last_use,
         null,
         rt_map,
@@ -16430,7 +16331,7 @@ fn testCompiledParameterWeightOwnership(allocator: std.mem.Allocator, lazy: bool
 
     // Both parameters die at the same consumer. The compiled executor's
     // pointer-deduplicating cleanup must release both acquisitions.
-    const freed = freeExpiredInputs(&graph, &cb, &values, &devices, sum, 0, &last_use, null, .empty, .empty, .{});
+    const freed = freeExpiredInputs(&graph, &cb, &values, &devices, sum, &last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 2), freed.count);
     try std.testing.expect(values[first] == null and values[second] == null);
     const actual = try cb.toFloat32(borrowed.?, allocator);
@@ -16502,7 +16403,6 @@ fn freeExpiredInputs(
     values: []?CT,
     value_device: []DeviceId,
     node_id: NodeId,
-    device_id: DeviceId,
     last_use: []const u32,
     runtime_region_plan: ?RuntimeRegionPlan,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
@@ -16540,18 +16440,7 @@ fn freeExpiredInputs(
         }
         released[count] = ct_key;
         count += 1;
-        if (exec_ctx.mesh) |mesh| {
-            const inp_dev = value_device[input_index];
-            if (mesh.device(inp_dev)) |entry| {
-                entry.backend.free(ct);
-            } else {
-                cb.free(ct);
-            }
-        } else if (value_device[input_index] == device_id) {
-            cb.free(ct);
-        } else {
-            cb.free(ct);
-        }
+        freeDeviceValue(cb, exec_ctx, value_device[input_index], ct);
         traceMetalValueLifetime("free_expired_release", node_id, input_id);
         values[input_index] = null;
         stats.count += 1;
@@ -16561,12 +16450,10 @@ fn freeExpiredInputs(
 }
 
 fn sweepExpiredValuesThroughNode(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
+    references: PartitionReferences,
     cb: *const ComputeBackend,
     values: []?CT,
     value_device: []DeviceId,
-    node_ids: []const NodeId,
     boundary_pos: usize,
     boundary_node_id: NodeId,
     device_id: DeviceId,
@@ -16575,10 +16462,7 @@ fn sweepExpiredValuesThroughNode(
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
-) !usize {
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
-
+) usize {
     var freed_count: usize = 0;
     for (values, 0..) |maybe_ct, raw_id| {
         const ct = maybe_ct orelse continue;
@@ -16588,7 +16472,7 @@ fn sweepExpiredValuesThroughNode(
         // A later partition may consume this value even when this Metal
         // partition has no remaining local references to it.
         if (use_id == std.math.maxInt(u32) or use_id > boundary_node_id) continue;
-        if (valueReferencedAfterBoundary(graph, node_ids, boundary_pos, node_id)) continue;
+        if (references.usedFrom(node_id, boundary_pos + 1)) continue;
         if (runtime_region_plan) |plan| {
             if (plan.needsAttentionInputAfterNode(node_id, boundary_node_id)) continue;
         }
@@ -16596,46 +16480,10 @@ fn sweepExpiredValuesThroughNode(
             !donated.contains(node_id) and
             !exec_ctx.ownsRuntimeTransfer(node_id)) continue;
 
-        var has_live_alias = false;
-        for (values, 0..) |other_maybe, other_raw_id| {
-            if (other_raw_id == raw_id) continue;
-            const other_ct = other_maybe orelse continue;
-            if (other_ct != ct) continue;
-            if (other_raw_id >= last_use.len) {
-                has_live_alias = true;
-                break;
-            }
-            const other_id: NodeId = @intCast(other_raw_id);
-            const other_use = last_use[other_raw_id];
-            if (other_use == std.math.maxInt(u32) or other_use > boundary_node_id or valueReferencedAfterBoundary(graph, node_ids, boundary_pos, other_id)) {
-                has_live_alias = true;
-                break;
-            }
-            if (rt_map.contains(other_id) and
-                !donated.contains(other_id) and
-                !exec_ctx.ownsRuntimeTransfer(other_id))
-            {
-                has_live_alias = true;
-                break;
-            }
-        }
-
         values[raw_id] = null;
         traceMetalValueLifetime("sweep_clear", boundary_node_id, node_id);
-        if (has_live_alias) continue;
-        const ct_key = @intFromPtr(ct);
-        if (released.contains(ct_key)) continue;
-        try released.put(allocator, ct_key, {});
-        if (exec_ctx.mesh) |mesh| {
-            const value_dev = if (raw_id < value_device.len) value_device[raw_id] else device_id;
-            if (mesh.device(value_dev)) |entry| {
-                entry.backend.free(ct);
-            } else {
-                cb.free(ct);
-            }
-        } else {
-            cb.free(ct);
-        }
+        if (ctStillReferenced(values, ct)) continue;
+        freeDeviceValue(cb, exec_ctx, if (raw_id < value_device.len) value_device[raw_id] else device_id, ct);
         traceMetalValueLifetime("sweep_release", boundary_node_id, node_id);
         freed_count += 1;
     }
@@ -16644,97 +16492,66 @@ fn sweepExpiredValuesThroughNode(
 }
 
 fn promoteLiveValuesAcrossFrameBoundary(
-    allocator: std.mem.Allocator,
-    graph: *const Graph,
+    references: PartitionReferences,
     cb: *const ComputeBackend,
     values: []?CT,
-    value_device: []DeviceId,
-    node_ids: []const NodeId,
+    value_device: []const DeviceId,
+    boundary_node_id: NodeId,
     boundary_pos: usize,
     device_id: DeviceId,
     rt_map: std.AutoHashMapUnmanaged(NodeId, CT),
     donated: std.AutoHashMapUnmanaged(NodeId, void),
     exec_ctx: PartitionExecutor.ExecutionContext,
 ) !usize {
-    var old_values = std.ArrayListUnmanaged(CT).empty;
-    defer old_values.deinit(allocator);
-
     var promoted_count: usize = 0;
     for (values, 0..) |maybe_ct, raw_id| {
         const ct = maybe_ct orelse continue;
         const node_id: NodeId = @intCast(raw_id);
-        if (!valueReferencedAfterBoundary(graph, node_ids, boundary_pos, node_id)) continue;
+        if (raw_id >= value_device.len or value_device[raw_id] != device_id) continue;
+        if (!references.usedFrom(node_id, boundary_pos + 1)) continue;
         if (rt_map.contains(node_id) and
             !donated.contains(node_id) and
             !exec_ctx.ownsRuntimeTransfer(node_id)) continue;
 
         const owned = (try metal_compute_mod.MetalCompute.cloneOutputTensorOwned(cb, ct)) orelse continue;
-        errdefer cb.free(owned);
-        try old_values.append(allocator, ct);
         values[raw_id] = owned;
-        if (raw_id < value_device.len) value_device[raw_id] = device_id;
-        traceMetalValueLifetime("promote_live", @intCast(node_ids[boundary_pos]), node_id);
+        traceMetalValueLifetime("promote_live", boundary_node_id, node_id);
         promoted_count += 1;
-    }
-
-    var released = std.AutoHashMapUnmanaged(usize, void).empty;
-    defer released.deinit(allocator);
-    for (old_values.items) |old_ct| {
-        const key = @intFromPtr(old_ct);
-        if (released.contains(key)) continue;
-        var still_referenced = false;
-        for (values) |maybe_ct| {
-            if (maybe_ct == old_ct) {
-                still_referenced = true;
-                break;
-            }
+        if (!ctStillReferenced(values, ct)) {
+            cb.free(ct);
+            traceMetalValueLifetime("promote_old_release", boundary_node_id, null_node);
         }
-        if (still_referenced) continue;
-        try released.put(allocator, key, {});
-        cb.free(old_ct);
-        traceMetalValueLifetime("promote_old_release", @intCast(node_ids[boundary_pos]), null_node);
     }
-
     return promoted_count;
 }
 
-fn valueReferencedAfterBoundary(
-    graph: *const Graph,
-    node_ids: []const NodeId,
-    boundary_pos: usize,
-    value_id: NodeId,
-) bool {
-    for (graph.outputs.items) |output_id| {
-        if (output_id == value_id) return true;
-    }
-    if (boundary_pos + 1 >= node_ids.len) return false;
-    for (node_ids[boundary_pos + 1 ..]) |future_id| {
-        const future = graph.node(future_id);
-        for (future.getInputs()) |input_id| {
-            if (input_id == value_id) return true;
-        }
-    }
-    return false;
-}
+/// Position after the last local consumer. Published values live past every
+/// boundary, including the last one. Global last-use and provider-retention
+/// checks are independent of this partition's ordering.
+const PartitionReferences = struct {
+    last: []const usize = &.{},
 
-fn valueReferencedAtOrAfterPosition(
-    graph: *const Graph,
-    node_ids: []const NodeId,
-    start_pos: usize,
-    value_id: NodeId,
-) bool {
-    for (graph.outputs.items) |output_id| {
-        if (output_id == value_id) return true;
-    }
-    if (start_pos >= node_ids.len) return false;
-    for (node_ids[start_pos..]) |future_id| {
-        const future = graph.node(future_id);
-        for (future.getInputs()) |input_id| {
-            if (input_id == value_id) return true;
+    fn init(allocator: std.mem.Allocator, graph: *const Graph, nodes: []const NodeId, exports: []const buffer_plan_mod.TransferEdge) !PartitionReferences {
+        const last = try allocator.alloc(usize, graph.nodeCount());
+        @memset(last, 0);
+        for (nodes, 1..) |node, end| {
+            for (graph.node(node).getInputs()) |input| {
+                if (input < last.len) last[input] = end;
+            }
         }
+        for (graph.outputs.items) |output| {
+            if (output < last.len) last[output] = std.math.maxInt(usize);
+        }
+        for (exports) |edge| {
+            if (edge.source_node < last.len) last[edge.source_node] = std.math.maxInt(usize);
+        }
+        return .{ .last = last };
     }
-    return false;
-}
+
+    fn usedFrom(self: PartitionReferences, node: NodeId, start: usize) bool {
+        return node < self.last.len and self.last[node] > start;
+    }
+};
 
 fn evalPartitionBoundaryOutputs(
     cb: *const ComputeBackend,
@@ -16837,14 +16654,7 @@ fn copyPartitionGraphOutputsToOwnedStorage(
         // (runtime input) or another node's value slot still aliases the
         // same CT handle (metadata aliases share CTs across nodes).
         if (rt_map.contains(slot_view.slot.node_id)) continue;
-        var aliased = false;
-        for (values) |maybe| {
-            if (maybe == ct) {
-                aliased = true;
-                break;
-            }
-        }
-        if (!aliased) {
+        if (!ctStillReferenced(values, ct)) {
             if (metalOutputLifetimeDebugEnabled()) {
                 // Keep the original alive so extraction can compare it
                 // against the owned copy after a full device drain.
@@ -22540,12 +22350,90 @@ test "metal partition lifetime sweep preserves inputs to later native partitions
     values[input] = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer if (values[input]) |value| cb.free(value);
     var devices: [3]DeviceId = @splat(0);
-    const first = try sweepExpiredValuesThroughNode(a, &g, &cb, &values, &devices, &.{ input, early }, 1, early, 0, last_use, null, .empty, .empty, .{});
+    const first_refs = try PartitionReferences.init(a, &g, &.{ input, early });
+    defer a.free(first_refs.last);
+    const first = sweepExpiredValuesThroughNode(first_refs, &cb, &values, &devices, 1, early, 0, last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 0), first);
     try std.testing.expect(values[input] != null);
-    const final = try sweepExpiredValuesThroughNode(a, &g, &cb, &values, &devices, &.{late}, 0, late, 0, last_use, null, .empty, .empty, .{});
+    const final_refs = try PartitionReferences.init(a, &g, &.{late}, &.{});
+    defer a.free(final_refs.last);
+    const final = sweepExpiredValuesThroughNode(final_refs, &cb, &values, &devices, 0, late, 0, last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 1), final);
     try std.testing.expect(values[input] == null);
+
+    // The early slot has no local consumers, but a tuned attention region
+    // retains its handle across the first boundary. Both slots alias it.
+    const handle = try cb.fromFloat32Shape(&.{ 5, 6, 7, 8 }, &.{4});
+    values[input] = handle;
+    values[early] = handle;
+    defer if (values[early]) |value| cb.free(value);
+    var first_attention: [3]NodeId = @splat(null_node);
+    first_attention[early] = late;
+    const tuned = RuntimeRegionPlan{ .attention_input_max_first_node = &first_attention };
+    const expired: [3]u32 = @splat(early);
+    g.outputs.clearRetainingCapacity();
+    try g.markOutput(late);
+    const refs = try PartitionReferences.init(a, &g, &.{early}, &.{});
+    defer a.free(refs.last);
+    try std.testing.expect(refs.usedFrom(input, 0));
+    try std.testing.expect(!refs.usedFrom(input, 1));
+    try std.testing.expect(refs.usedFrom(late, 1));
+    try std.testing.expectEqual(@as(usize, 0), sweepExpiredValuesThroughNode(refs, &cb, &values, &devices, 0, early, 0, &expired, tuned, .empty, .empty, .{}));
+    try std.testing.expect(values[input] == null);
+    const retained = try cb.toFloat32(values[early].?, a);
+    defer a.free(retained);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 6, 7, 8 }, retained);
+    try std.testing.expectEqual(@as(usize, 1), sweepExpiredValuesThroughNode(refs, &cb, &values, &devices, 1, late, 0, &expired, tuned, .empty, .empty, .{}));
+    try std.testing.expect(values[early] == null);
+}
+
+test "Metal frame boundary promotes a partition export and preserves a foreign output" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var metal_store = initEmptyMetalWeightStore(a);
+    defer deinitEmptyMetalWeightStore(&metal_store, a);
+    var metal = try metal_compute_mod.MetalCompute.init(a, &metal_store, null);
+    defer metal.deinit();
+    const cb = metal.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const native = @import("../ops/native_compute.zig");
+    var native_store = native.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_store.deinitOwned();
+    var compute = native.NativeCompute.init(a, &native_store, null);
+    defer compute.deinit();
+    const host = compute.computeBackend();
+    var g = Graph.init(a);
+    defer g.deinit();
+    var builder = ml.graph.Builder.init(&g);
+    const shape = ml.graph.Shape.init(.f32, &.{2});
+    const input = try builder.parameter("input", shape);
+    const exported = try builder.neg(input);
+    try g.markOutput(input);
+    const refs = try PartitionReferences.init(a, &g, &.{exported}, &.{.{
+        .source_node = exported,
+        .source_slot = 1,
+        .allocation = 1,
+        .source_partition = 0,
+        .target_partition = 1,
+        .source_backend = .metal,
+        .target_backend = .native,
+        .source_storage = .metal_buffer,
+        .target_storage = .host_f32,
+        .byte_size = 8,
+    }});
+    defer a.free(refs.last);
+    const foreign = try host.fromFloat32Shape(&.{ 2, 3 }, &.{2});
+    defer host.free(foreign);
+    const source = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ -2, -3 }, &.{2}));
+    var values: [2]?CT = .{ foreign, source };
+    defer cb.free(values[exported].?);
+    try std.testing.expectEqual(@as(usize, 1), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
+    try std.testing.expectEqual(foreign, values[input].?);
+    try std.testing.expect(values[exported].? != source);
+    const result = try cb.toFloat32(values[exported].?, a);
+    defer a.free(result);
+    try std.testing.expectEqualSlices(f32, &.{ -2, -3 }, result);
 }
 
 fn expectCachedPreparedParameters(comptime rebind_slot: bool) !void {

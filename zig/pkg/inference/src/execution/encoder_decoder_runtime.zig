@@ -254,12 +254,20 @@ fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, d
     defer permit.deinit();
     var guard = if (control) |active| try active.enterUninterruptible(encoder.interruption()) else null;
     defer if (guard) |*scope| scope.deinit();
-    var result: EncoderOutputs = .{ .host = try values.materializeFloat32(allocator, encoder.outputInfo(), null) };
+    const audit = @import("transfer_audit.zig");
+    var movements: audit.Audit = .{};
+    const observe = if (encoder.invocation_diagnostics) |binding| binding.diagnostics.isEnabled() else false;
+    const host = read: {
+        if (observe) try audit.begin(&movements);
+        defer if (observe) audit.end();
+        break :read try values.materializeFloat32(allocator, encoder.outputInfo(), null);
+    };
+    var result: EncoderOutputs = .{ .host = host };
     errdefer result.deinit(allocator);
     if (control) |active| try active.check();
     result.host = try permit.attachHostOutputs(result.host, allocator);
     values.deinit();
-    observePlacement(encoder, decoder, .foreign_context, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = 0 });
+    observePlacement(encoder, decoder, .foreign_context, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = null, .observed_transfers = if (observe) movements.measurements() else null });
     return result;
 }
 

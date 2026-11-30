@@ -126,7 +126,10 @@ pub const Tensor = struct {
         // require typed alignment, including on repeated WASM requests.
         const owned_data = try allocator.dupe(T, data);
         errdefer allocator.free(owned_data);
-        const owned_shape = try allocator.dupe(i64, shape);
+        return adoptSlices(T, allocator, name, try allocator.dupe(i64, shape), owned_data, dtype);
+    }
+
+    fn adoptSlices(comptime T: type, allocator: std.mem.Allocator, name: []const u8, owned_shape: []i64, owned_data: []T, dtype: DType) Tensor {
         return .{
             .data = std.mem.sliceAsBytes(owned_data),
             .dtype = dtype,
@@ -153,17 +156,12 @@ pub const Tensor = struct {
         shape: []const i64,
         data: []f32,
     ) !Tensor {
-        const owned_shape = try allocator.dupe(i64, shape);
-        return .{
-            .data = std.mem.sliceAsBytes(data),
-            .dtype = .f32,
-            .shape = owned_shape,
-            .name = name,
-            .allocator = allocator,
-            .owns_data = true,
-            .owns_shape = true,
-            .data_alignment = .of(f32),
-        };
+        return adoptFloat32(allocator, name, try allocator.dupe(i64, shape), data);
+    }
+
+    /// Both slices come from the given allocator and transfer together.
+    pub fn adoptFloat32(allocator: std.mem.Allocator, name: []const u8, shape: []i64, data: []f32) Tensor {
+        return adoptSlices(f32, allocator, name, shape, data, .f32);
     }
 
     pub fn initInt64(allocator: std.mem.Allocator, name: []const u8, shape: []const i64, data: []const i64) !Tensor {
@@ -362,13 +360,18 @@ pub const Tensor = struct {
     /// Checkpoint dimensions and byte counts must not wrap or permit an
     /// out-of-bounds read in optimized builds.
     pub fn denseElementCount(self: *const Tensor) !usize {
+        const count = try denseShapeElements(self.shape);
+        const bytes = self.dtype.byteCount(count) catch return error.ShapeMismatch;
+        if (bytes != self.data.len) return error.ShapeMismatch;
+        return count;
+    }
+
+    pub fn denseShapeElements(shape: []const i64) !usize {
         var count: usize = 1;
-        for (self.shape) |dim| {
+        for (shape) |dim| {
             if (dim < 0) return error.ShapeMismatch;
             count = std.math.mul(usize, count, std.math.cast(usize, dim) orelse return error.ShapeMismatch) catch return error.ShapeMismatch;
         }
-        const bytes = std.math.mul(usize, count, self.dtype.byteSize()) catch return error.ShapeMismatch;
-        if (bytes != self.data.len) return error.ShapeMismatch;
         return count;
     }
 
