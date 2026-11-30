@@ -187,7 +187,6 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
             if (tensor.asFloat32IfAligned()) |data| break :host data;
             staging_permit = encoder.admitRetainedMedia(bytes, 0) catch |err| switch (err) {
                 error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return .{ .declined = .stage_storage },
-                else => return err,
             };
             const aligned = try allocator.alloc(f32, bytes / @sizeOf(f32));
             aligned_host = aligned;
