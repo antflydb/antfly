@@ -102,7 +102,10 @@ pub fn chunksForInputAlloc(comptime chunker: type, alloc: Allocator, record: ?[]
     if (bytes.len < magic.len + 32 or !std.mem.eql(u8, bytes[0..magic.len], magic)) return null;
     const expected = inputDigest(source_text, request);
     if (!std.mem.eql(u8, bytes[magic.len..][0..32], &expected)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[magic.len + 32 ..], .{ .parse_numbers = false }) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[magic.len + 32 ..], .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer parsed.deinit();
     if (parsed.value != .array) return null;
     const fields = artifact_seeds.decodeChunksAlloc(alloc, parsed.value.array.items, source_text.len) catch |err| switch (err) {
@@ -416,7 +419,10 @@ pub fn unitChunksForAlloc(comptime chunker: type, alloc: Allocator, record: ?[]c
     if (bytes.len < unit_magic.len + 32 or !std.mem.eql(u8, bytes[0..unit_magic.len], unit_magic)) return null;
     const expected = configDigest(config);
     if (!std.mem.eql(u8, bytes[unit_magic.len..][0..32], &expected)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[unit_magic.len + 32 ..], .{ .parse_numbers = false }) catch return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[unit_magic.len + 32 ..], .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return null;
     const units = parsed.value.object.get("units") orelse return null;
@@ -464,6 +470,8 @@ test "seeded unit chunk records bind each unit to its text" {
     defer items.deinit();
     const record = try encodeUnitRecordAlloc(alloc, Config{}, &.{.{ .unit_id = "transcript:000001", .text = "Hi there", .items = items.value.array.items }});
     defer alloc.free(record);
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, unitChunksForAlloc(Chunker, failing.allocator(), record, "transcript:000001", "Hi there", Config{}));
     const chunks = (try unitChunksForAlloc(Chunker, alloc, record, "transcript:000001", "Hi there", Config{})).?;
     defer {
         for (chunks) |*chunk| chunk.deinit(alloc);
@@ -496,6 +504,8 @@ test "seeded chunk records bind to their exact input" {
     const record = try encodeAlloc(alloc, inputDigest("abcd", Request{}), items.value.array.items);
     defer alloc.free(record);
 
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, chunksForInputAlloc(Chunker, failing.allocator(), record, "abcd", Request{}));
     const chunks = (try chunksForInputAlloc(Chunker, alloc, record, "abcd", Request{})).?;
     defer {
         for (chunks) |*chunk| chunk.deinit(alloc);

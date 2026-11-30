@@ -187,6 +187,12 @@ def test_validation_only_batch_leaves_documents_unchanged(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize("no_sync", [False, True])
+def test_undeclared_artifact_seed_is_a_client_error(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "invalid-seed.aflite", no_sync=True) as db:
+        with pytest.raises(antfly_embedded.InvalidArgumentError, match="UnknownArtifactSeed"):
+            db.batch_json({"inserts": {"doc": {"body": "x", "_artifacts": {"undeclared": {"value": "y"}}}}})
+
+
 def test_independent_writable_connections(tmp_path: Path, no_sync: bool) -> None:
     path = tmp_path / "connections.aflite"
     with antfly_embedded.create(path, no_sync=no_sync) as first:

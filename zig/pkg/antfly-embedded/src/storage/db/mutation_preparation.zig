@@ -2520,7 +2520,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer arena.deinit();
             const a = arena.allocator();
             const json = (try extracted.logicalJson()) orelse return false;
-            const document = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return false;
+            const document = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return false,
+            };
             const mapping = try artifact_seeds.parseMapping(a, request.seed_mapping_json);
             return (try artifact_seeds.mappedEntry(a, mapping, document, false)) != null;
         }

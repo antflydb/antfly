@@ -156,7 +156,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
                 const units = try extraction_units.getOrPut(a, ref.name);
                 if (!units.found_existing) units.value_ptr.* = .{ .array = std.json.Array.init(a) };
                 if (ref.unit_id == null) continue;
-                const unit = std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{}) catch continue;
+                const unit = std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{ .parse_numbers = false }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
                 const unit_text = if (unit == .object) unit.object.get("text") else null;
                 if (unit_text == null or unit_text.? != .string) continue;
                 if (text.value_ptr.items.len != 0) try text.value_ptr.appendSlice(a, "\n\n");
@@ -187,7 +190,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             }
             if (asset.mode != .value or ref.unit_id != null) continue;
             const value: std.json.Value = if (assetContentTypeIsJson(asset.content_type))
-                std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{ .parse_numbers = false }) catch continue
+                std.json.parseFromSliceLeaky(std.json.Value, a, row.value, .{ .parse_numbers = false }) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                }
             else
                 .{ .string = row.value };
             try artifacts.put(a, ref.name, try envelope(a, value));
@@ -219,7 +225,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             const header = codec.decodeHeaderPrefix(row.value) catch continue;
             if (header.flags.authored) continue;
             if (header.kind == .sparse_embedding) {
-                const sparse = codec.decodeSparseEmbeddingAlloc(a, row.value) catch continue;
+                const sparse = codec.decodeSparseEmbeddingAlloc(a, row.value) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
                 var indices = try std.json.Array.initCapacity(a, sparse.indices.len);
                 for (sparse.indices) |index| indices.appendAssumeCapacity(.{ .integer = index });
                 var object = std.json.ObjectMap.empty;
@@ -229,7 +238,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
                 continue;
             }
             if (header.kind != .dense_embedding) continue;
-            const vector = codec.decodeDenseEmbeddingAlloc(a, row.value) catch continue;
+            const vector = codec.decodeDenseEmbeddingAlloc(a, row.value) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
             try artifacts.put(a, ref.name, try envelope(a, try floatArray(a, vector)));
         }
     }
@@ -242,7 +254,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
         while (try cursor.next()) |entry| {
             const ref = (try decodeRef(a, entry.key)) orelse continue;
             if (@import("../../privacy/document.zig").isManagedArtifactName(ref.name)) continue;
-            var parsed = std.json.parseFromSliceLeaky(std.json.Value, a, entry.value, .{ .parse_numbers = false }) catch continue;
+            var parsed = std.json.parseFromSliceLeaky(std.json.Value, a, entry.value, .{ .parse_numbers = false }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
             if (parsed != .object) continue;
             // Unit-scoped chunks of a document extraction export their unit
             // and speaker; every other chunk names neither.
@@ -303,14 +318,20 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             if (header.kind == .sparse_embedding) {
                 // Sparse chunk vectors are never windowed.
                 if (window_index != null) continue;
-                const sparse = codec.decodeSparseEmbeddingAlloc(a, payload) catch continue;
+                const sparse = codec.decodeSparseEmbeddingAlloc(a, payload) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => continue,
+                };
                 const list = try vectors.getOrPut(a, try a.dupe(u8, ref.name));
                 if (!list.found_existing) list.value_ptr.* = .empty;
                 try list.value_ptr.append(a, .{ .chunk_id = chunk_id, .window = 0, .windowed = false, .vector = &.{}, .unit_id = unit_id, .indices = sparse.indices, .values = sparse.values });
                 continue;
             }
             if (header.kind != .dense_embedding) continue;
-            const vector = codec.decodeDenseEmbeddingAlloc(a, payload) catch continue;
+            const vector = codec.decodeDenseEmbeddingAlloc(a, payload) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
             const list = try vectors.getOrPut(a, try a.dupe(u8, ref.name));
             if (!list.found_existing) list.value_ptr.* = .empty;
             // Unit chunks are embedded whole: a windowed one has no seed shape.
