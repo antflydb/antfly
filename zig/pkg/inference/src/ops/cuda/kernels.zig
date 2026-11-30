@@ -17957,33 +17957,25 @@ fn smokeGemma4A4BResidentQ4_0(
     defer logits.free(ctx);
     var weight = try buffer_mod.DeviceBuffer.alloc(ctx, weight_host.len);
     defer weight.free(ctx);
-    var route_ids = try buffer_mod.DeviceBuffer.alloc(ctx, max_routes * @sizeOf(u32));
-    defer route_ids.free(ctx);
-    var route_weights = try buffer_mod.DeviceBuffer.alloc(ctx, max_routes * @sizeOf(f32));
-    defer route_weights.free(ctx);
-    var input_q8 = try buffer_mod.DeviceBuffer.alloc(ctx, rows * q8_1_block_bytes);
-    defer input_q8.free(ctx);
-    var activated = try buffer_mod.DeviceBuffer.alloc(ctx, routes * intermediate * @sizeOf(f32));
-    defer activated.free(ctx);
-    var activated_q8 = try buffer_mod.DeviceBuffer.alloc(ctx, routes * q8_1_block_bytes);
-    defer activated_q8.free(ctx);
-    var expert_output = try buffer_mod.DeviceBuffer.alloc(ctx, routes * hidden * @sizeOf(f32));
-    defer expert_output.free(ctx);
+    const layout = try @import("routed_block_scaled_projection.zig").Q8FfnLayout.plan(rows, experts, hidden, intermediate);
+    var scratch = try buffer_mod.DeviceBuffer.alloc(ctx, layout.bytes);
+    defer scratch.free(ctx);
+    const work = try layout.bind(scratch);
     var output = try buffer_mod.DeviceBuffer.alloc(ctx, rows * hidden * @sizeOf(f32));
     defer output.free(ctx);
 
     try input.copyFromHost(ctx, std.mem.sliceAsBytes(&input_host));
     try logits.copyFromHost(ctx, std.mem.sliceAsBytes(&logits_host));
     try weight.copyFromHost(ctx, &weight_host);
-    try module.launchGemma4A4BTopKRowsF32(ctx, route_ids, route_weights, logits, null, rows, experts, top_k, 1.0);
-    try module.launchQuantizeF32Q8_1Rows(ctx, input_q8, input, rows, hidden);
+    try module.launchGemma4A4BTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, top_k, 1.0);
+    try module.launchQuantizeF32Q8_1Rows(ctx, work.encoded, input, rows, hidden);
     try module.launchGemma4A4BGateUpRowsQ4_0Q8_1F32(
         ctx,
-        activated,
-        input_q8,
+        work.dense,
+        work.encoded,
         weight,
         weight,
-        route_ids,
+        work.ids,
         expert_stride,
         expert_stride,
         rows,
@@ -17992,28 +17984,28 @@ fn smokeGemma4A4BResidentQ4_0(
         intermediate,
         1,
     );
-    try module.launchQuantizeF32Q8_1Rows(ctx, activated_q8, activated, routes, intermediate);
+    try module.launchQuantizeF32Q8_1Rows(ctx, work.encoded, work.dense, routes, intermediate);
     try module.launchGemma4A4BDownRowsQ4_0Q8_1F32(
         ctx,
-        expert_output,
-        activated_q8,
+        work.dense,
+        work.encoded,
         weight,
-        route_ids,
+        work.ids,
         expert_stride,
         rows,
         top_k,
         intermediate,
         hidden,
     );
-    try module.launchGemma4A4BCombineRowsF32(ctx, output, expert_output, route_weights, rows, top_k, hidden);
+    try module.launchGemma4A4BCombineRowsF32(ctx, output, work.dense, work.weights, rows, top_k, hidden);
     try ctx.synchronize();
 
     var ids_host: [routes]u32 = undefined;
     var weights_host: [routes]f32 = undefined;
     const output_host = try allocator.alloc(f32, rows * hidden);
     defer allocator.free(output_host);
-    try route_ids.copyToHost(ctx, std.mem.sliceAsBytes(&ids_host));
-    try route_weights.copyToHost(ctx, std.mem.sliceAsBytes(&weights_host));
+    try work.ids.copyToHost(ctx, std.mem.sliceAsBytes(&ids_host));
+    try work.weights.copyToHost(ctx, std.mem.sliceAsBytes(&weights_host));
     try output.copyToHost(ctx, std.mem.sliceAsBytes(output_host));
     try ctx.synchronize();
     if (ids_host[0] != 1 or ids_host[1] != 0) return error.CudaSmokeMismatch;
@@ -18031,12 +18023,12 @@ fn smokeGemma4A4BResidentQ4_0(
     };
     try expectApproxSlice(output_host, &expected, 2.0);
 
-    try module.launchGemma4A4BTopKRowsF32(ctx, route_ids, route_weights, logits, null, rows, experts, experts, 1.0);
+    try module.launchGemma4A4BTopKRowsF32(ctx, work.ids, work.weights, logits, null, rows, experts, experts, 1.0);
     try ctx.synchronize();
     var top2_ids: [max_routes]u32 = undefined;
     var top2_weights: [max_routes]f32 = undefined;
-    try route_ids.copyToHost(ctx, std.mem.sliceAsBytes(&top2_ids));
-    try route_weights.copyToHost(ctx, std.mem.sliceAsBytes(&top2_weights));
+    try work.ids.copyToHost(ctx, std.mem.sliceAsBytes(&top2_ids));
+    try work.weights.copyToHost(ctx, std.mem.sliceAsBytes(&top2_weights));
     try ctx.synchronize();
     if (!std.mem.eql(u32, &top2_ids, &.{ 1, 0, 0, 1 })) return error.CudaSmokeMismatch;
     for (0..rows) |row| {

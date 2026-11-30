@@ -446,17 +446,15 @@ fn a4bPackedProjectionLayout(
     return .{ .base_offset = base_offset, .expert_stride = expert_stride };
 }
 
+const RoutedQ8Workspace = @import("routed_block_scaled_projection.zig").Q8FfnLayout;
+
 const CudaA4bRuntime = struct {
     config: backend_contracts.A4bInferenceConfig,
     sources: std.ArrayListUnmanaged(CudaA4bSource) = .empty,
     packed_markers: std.StringHashMapUnmanaged(CudaTensor) = .empty,
     layers: [max_a4b_layers]?CudaA4bLayer = @as([max_a4b_layers]?CudaA4bLayer, @splat(null)),
-    route_ids: buffer_mod.DeviceBuffer = .{},
-    route_weights: buffer_mod.DeviceBuffer = .{},
-    input_q8: buffer_mod.DeviceBuffer = .{},
-    activated: buffer_mod.DeviceBuffer = .{},
-    activated_q8: buffer_mod.DeviceBuffer = .{},
-    expert_output: buffer_mod.DeviceBuffer = .{},
+    workspace: buffer_mod.DeviceBuffer = .{},
+    scratch: RoutedQ8Workspace.Views = undefined,
     loaded_source_bytes: usize = 0,
     route_calls: u64 = 0,
     decode_calls: u64 = 0,
@@ -464,12 +462,7 @@ const CudaA4bRuntime = struct {
 
     pub fn deinit(self: *CudaA4bRuntime, compute: *CudaCompute) void {
         compute.ctx.synchronize() catch {};
-        self.route_ids.free(&compute.ctx);
-        self.route_weights.free(&compute.ctx);
-        self.input_q8.free(&compute.ctx);
-        self.activated.free(&compute.ctx);
-        self.activated_q8.free(&compute.ctx);
-        self.expert_output.free(&compute.ctx);
+        self.workspace.free(&compute.ctx);
         for (self.sources.items) |*source| {
             source.buffer.free(&compute.ctx);
             compute.allocator.free(source.name);
@@ -10231,22 +10224,6 @@ pub const CudaCompute = struct {
         try initDenseHostPrefetch(self);
     }
 
-    fn a4bWorkspaceBytes(config: backend_contracts.A4bInferenceConfig) !usize {
-        const rows = max_a4b_prefill_rows;
-        const top_k: usize = config.geometry.top_k;
-        const hidden: usize = @intCast(config.geometry.hidden_size);
-        const intermediate: usize = @intCast(config.geometry.expert_intermediate_size);
-        const routes = try checkedMul(rows, top_k);
-        var total: usize = 0;
-        total = try checkedAdd(total, try checkedMul(routes, @sizeOf(u32)));
-        total = try checkedAdd(total, try checkedMul(routes, @sizeOf(f32)));
-        total = try checkedAdd(total, try checkedMul(try checkedMul(rows, hidden / 32), 36));
-        total = try checkedAdd(total, try checkedMul(try checkedMul(routes, intermediate), @sizeOf(f32)));
-        total = try checkedAdd(total, try checkedMul(try checkedMul(routes, intermediate / 32), 36));
-        total = try checkedAdd(total, try checkedMul(try checkedMul(routes, hidden), @sizeOf(f32)));
-        return total;
-    }
-
     fn a4bPackedStorage(
         store: *native_compute_mod.WeightStore,
         key: []const u8,
@@ -10786,7 +10763,10 @@ pub const CudaCompute = struct {
         defer source_plan.deinit(self.allocator);
         self.stats.a4b_load_plan_ns +|= platform.time.monotonicNs() -| plan_started_ns;
         const source_bytes = source_plan.total_bytes;
-        const workspace_bytes = try a4bWorkspaceBytes(config);
+        const hidden: usize = config.geometry.hidden_size;
+        const intermediate: usize = config.geometry.expert_intermediate_size;
+        const layout = try RoutedQ8Workspace.plan(max_a4b_prefill_rows, config.geometry.top_k, hidden, intermediate);
+        const workspace_bytes = layout.bytes;
         const projected_weight_bytes = try checkedAdd(self.stats.resident_weight_bytes, try checkedAdd(source_bytes, workspace_bytes));
         const weight_limit: usize = @intCast(config.memory_budget_bytes -| config.kv_budget_bytes -| config.safety_reserve_bytes);
         if (projected_weight_bytes > weight_limit) return error.A4bCudaResidentBudgetExceeded;
@@ -10794,15 +10774,8 @@ pub const CudaCompute = struct {
         var runtime = CudaA4bRuntime{ .config = config };
         var runtime_live = true;
         errdefer if (runtime_live) runtime.deinit(self);
-        const route_capacity = try checkedMul(max_a4b_prefill_rows, @as(usize, config.geometry.top_k));
-        const hidden: usize = @intCast(config.geometry.hidden_size);
-        const intermediate: usize = @intCast(config.geometry.expert_intermediate_size);
-        runtime.route_ids = try allocRetainedDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(u32)));
-        runtime.route_weights = try allocRetainedDeviceBuffer(self, try checkedMul(route_capacity, @sizeOf(f32)));
-        runtime.input_q8 = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(max_a4b_prefill_rows, hidden / 32), 36));
-        runtime.activated = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate), @sizeOf(f32)));
-        runtime.activated_q8 = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, intermediate / 32), 36));
-        runtime.expert_output = try allocRetainedDeviceBuffer(self, try checkedMul(try checkedMul(route_capacity, hidden), @sizeOf(f32)));
+        runtime.workspace = try allocRetainedDeviceBuffer(self, workspace_bytes);
+        runtime.scratch = try layout.bind(runtime.workspace);
 
         std.log.info("cuda_a4b: resident upload start sources={d} source_mib={d} mmap_sources={d} access=offset_sorted_sequential", .{
             source_plan.sources.items.len,
@@ -39220,21 +39193,10 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     } else null;
 
     const routes = try checkedMul(request.total, request.top_k);
-    const input_q8_bytes = try checkedMul(try checkedMul(request.total, request.hidden_size / 32), 36);
-    const activated_bytes = try checkedMul(try checkedMul(routes, request.inter_size), @sizeOf(f32));
-    const activated_q8_bytes = try checkedMul(try checkedMul(routes, request.inter_size / 32), 36);
-    const expert_output_bytes = try checkedMul(try checkedMul(routes, request.hidden_size), @sizeOf(f32));
-    const route_ids = buffer_mod.DeviceBuffer{ .ptr = runtime.route_ids.ptr, .len = try checkedMul(routes, @sizeOf(u32)) };
-    const route_weights = buffer_mod.DeviceBuffer{ .ptr = runtime.route_weights.ptr, .len = try checkedMul(routes, @sizeOf(f32)) };
-    const input_q8 = buffer_mod.DeviceBuffer{ .ptr = runtime.input_q8.ptr, .len = input_q8_bytes };
-    const activated = buffer_mod.DeviceBuffer{ .ptr = runtime.activated.ptr, .len = activated_bytes };
-    const activated_q8 = buffer_mod.DeviceBuffer{ .ptr = runtime.activated_q8.ptr, .len = activated_q8_bytes };
-    const expert_output = buffer_mod.DeviceBuffer{ .ptr = runtime.expert_output.ptr, .len = expert_output_bytes };
-
     try self.kernels.launchGemma4A4BTopKRowsF32(
         &self.ctx,
-        route_ids,
-        route_weights,
+        runtime.scratch.ids,
+        runtime.scratch.weights,
         router_logits.buffer,
         expert_scale,
         request.total,
@@ -39242,16 +39204,16 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
         request.top_k,
         request.router_logit_scale,
     );
-    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, input_q8, input.buffer, request.total, request.hidden_size);
+    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, runtime.scratch.encoded, input.buffer, request.total, request.hidden_size);
     const gate = try layer.gate.view();
     const up = try layer.up.view();
     try self.kernels.launchGemma4A4BGateUpRowsQ4_0Q8_1F32(
         &self.ctx,
-        activated,
-        input_q8,
+        runtime.scratch.dense,
+        runtime.scratch.encoded,
         gate,
         up,
-        route_ids,
+        runtime.scratch.ids,
         layer.gate.expert_stride,
         layer.up.expert_stride,
         request.total,
@@ -39260,16 +39222,16 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
         request.inter_size,
         @backingInt(request.activation),
     );
-    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, activated_q8, activated, routes, request.inter_size);
+    try self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, runtime.scratch.encoded, runtime.scratch.dense, routes, request.inter_size);
     const down = try layer.down.view();
     if (request.total == 1) {
         const launched_compact = blk: {
             self.kernels.launchGemma4A4BDownRowsQ4_0Q8_1F32Compact(
                 &self.ctx,
-                expert_output,
-                activated_q8,
+                runtime.scratch.dense,
+                runtime.scratch.encoded,
                 down,
-                route_ids,
+                runtime.scratch.ids,
                 layer.down.expert_stride,
                 request.total,
                 request.top_k,
@@ -39287,10 +39249,10 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
             self.stats.a4b_compact_down_fallbacks +|= 1;
             try self.kernels.launchGemma4A4BDownRowsQ4_0Q8_1F32(
                 &self.ctx,
-                expert_output,
-                activated_q8,
+                runtime.scratch.dense,
+                runtime.scratch.encoded,
                 down,
-                route_ids,
+                runtime.scratch.ids,
                 layer.down.expert_stride,
                 request.total,
                 request.top_k,
@@ -39301,10 +39263,10 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     } else {
         try self.kernels.launchGemma4A4BDownRowsQ4_0Q8_1F32(
             &self.ctx,
-            expert_output,
-            activated_q8,
+            runtime.scratch.dense,
+            runtime.scratch.encoded,
             down,
-            route_ids,
+            runtime.scratch.ids,
             layer.down.expert_stride,
             request.total,
             request.top_k,
@@ -39320,8 +39282,8 @@ fn runA4bMoeBlockOp(ctx: *anyopaque, request: *const ops.RunMoeBlockRequest) any
     try self.kernels.launchGemma4A4BCombineRowsF32(
         &self.ctx,
         output_buffer,
-        expert_output,
-        route_weights,
+        runtime.scratch.dense,
+        runtime.scratch.weights,
         request.total,
         request.top_k,
         request.hidden_size,
@@ -40427,8 +40389,9 @@ test "cuda A4B resident workspace is bounded for the qualified geometry" {
         .prepared_pack = .off,
         .drop_host_cache_after_load = false,
     };
-    try std.testing.expectEqual(@as(usize, 250_281_984), try CudaCompute.a4bWorkspaceBytes(config));
-    try std.testing.expect(try CudaCompute.a4bWorkspaceBytes(config) < 256 * 1024 * 1024);
+    const layout = try RoutedQ8Workspace.plan(max_a4b_prefill_rows, config.geometry.top_k, config.geometry.hidden_size, config.geometry.expert_intermediate_size);
+    try std.testing.expectEqual(@as(usize, 197_656_576), layout.bytes);
+    try std.testing.expectError(error.InvalidShape, layout.bind(.{ .ptr = 0x10000, .len = layout.bytes - 1 }));
 }
 
 test "cuda A4B router tiled decode shape is exact" {

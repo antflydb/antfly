@@ -150,6 +150,11 @@ pub const ByteSpan = struct {
         return .{ .offset = offset, .bytes = bytes };
     }
 
+    pub fn view(self: ByteSpan, parent: DeviceBuffer) !DeviceBuffer {
+        if (self.bytes == 0) return .{};
+        return parent.borrowRange(self.offset, self.bytes);
+    }
+
     pub fn alignedEnd(bytes: usize, comptime alignment: usize) !usize {
         const padded = try std.math.add(usize, bytes, alignment - 1);
         return std.mem.alignBackward(usize, padded, alignment);
