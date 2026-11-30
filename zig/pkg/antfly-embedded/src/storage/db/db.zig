@@ -8288,7 +8288,7 @@ pub const DB = struct {
                 .obsolete_retention_ns = 0,
             } },
             .index_backends = .{
-                .dense_lsm_options = .{
+                .text_main_lsm_options = .{
                     .flush_threshold = 1,
                     .defer_flush_on_commit = true,
                     .l0_soft_limit_runs = 100,
@@ -8298,28 +8298,24 @@ pub const DB = struct {
         });
         defer db.close();
 
-        try db.addIndex(.{
-            .name = "dv_v1",
-            .kind = .dense_vector,
-            .config_json = "{\"field\":\"embedding\",\"dims\":2,\"metric\":\"l2_squared\"}",
-        });
+        try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{}" });
 
         const primary_backend = switch (db.core.primary_store_owner) {
             .lsm => |*owner| owner.handle.backend,
-            else => return error.SkipZigTest,
+            else => return error.TestUnexpectedResult,
         };
         const primary_root = primary_backend.root_dir orelse return error.TestUnexpectedResult;
         const primary_obsolete_path = try lsm_backend_mod.repository.runPath(alloc, primary_root, 888_888);
         defer alloc.free(primary_obsolete_path);
 
-        const dense_entry = db.core.index_manager.denseIndex("dv_v1") orelse return error.TestUnexpectedResult;
-        const dense_backend = switch (dense_entry.index.env_owner) {
+        const text = db.core.textIndexEntry("text") orelse return error.TestUnexpectedResult;
+        const index_backend = switch (text.persistent.main_store_owner) {
             .lsm => |*handle| handle.backend,
-            else => return error.SkipZigTest,
+            else => return error.TestUnexpectedResult,
         };
-        const dense_root = dense_backend.root_dir orelse return error.TestUnexpectedResult;
-        const dense_obsolete_path = try lsm_backend_mod.repository.runPath(alloc, dense_root, 999_999);
-        defer alloc.free(dense_obsolete_path);
+        const index_root = index_backend.root_dir orelse return error.TestUnexpectedResult;
+        const index_obsolete_path = try lsm_backend_mod.repository.runPath(alloc, index_root, 999_999);
+        defer alloc.free(index_obsolete_path);
 
         try lsm_backend_mod.repository.writeFileAbsoluteWithStorage(primary_backend.storage.?, primary_obsolete_path, "primary obsolete");
         {
@@ -8329,24 +8325,25 @@ pub const DB = struct {
             primary_backend.manifest_dirty = false;
         }
 
-        try lsm_backend_mod.repository.writeFileAbsoluteWithStorage(dense_backend.storage.?, dense_obsolete_path, "dense obsolete");
+        try lsm_backend_mod.repository.writeFileAbsoluteWithStorage(index_backend.storage.?, index_obsolete_path, "index obsolete");
         {
-            const locked = lsm_backend_mod.runtime.lockBackend(lsm_backend_mod.Backend, dense_backend);
-            defer lsm_backend_mod.runtime.unlockBackend(lsm_backend_mod.Backend, dense_backend, locked);
-            try dense_backend.queueObsoleteFilePath(try alloc.dupe(u8, dense_obsolete_path));
-            dense_backend.manifest_dirty = false;
+            const locked = lsm_backend_mod.runtime.lockBackend(lsm_backend_mod.Backend, index_backend);
+            defer lsm_backend_mod.runtime.unlockBackend(lsm_backend_mod.Backend, index_backend, locked);
+            try index_backend.queueObsoleteFilePath(try alloc.dupe(u8, index_obsolete_path));
+            index_backend.manifest_dirty = false;
         }
 
         try expectObsoletePathsReclaimable(primary_backend, 1);
-        try expectObsoletePathsReclaimable(dense_backend, 1);
+        try expectObsoletePathsReclaimable(index_backend, 1);
 
+        try std.testing.expect(try db.runScheduledLsmMaintenanceStep(true));
         _ = try db.runPrimaryLsmMaintenanceStep();
 
         try std.testing.expectEqual(@as(u64, 0), primary_backend.snapshotMaintenanceStats().obsolete_paths);
         try std.testing.expectError(error.FileNotFound, primary_backend.storage.?.readFileAlloc(alloc, primary_obsolete_path, 1024));
-        try std.testing.expectEqual(@as(u64, 1), dense_backend.snapshotMaintenanceStats().obsolete_paths);
-        const dense_bytes = try dense_backend.storage.?.readFileAlloc(alloc, dense_obsolete_path, 1024);
-        alloc.free(dense_bytes);
+        try std.testing.expectEqual(@as(u64, 1), index_backend.snapshotMaintenanceStats().obsolete_paths);
+        const index_bytes = try index_backend.storage.?.readFileAlloc(alloc, index_obsolete_path, 1024);
+        alloc.free(index_bytes);
     }
 
     fn drainStandaloneGraphEndpointCleanup(self: *DB) !bool {
