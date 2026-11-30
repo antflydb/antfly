@@ -4279,6 +4279,11 @@ pub fn encodeTxnBeginRequest(alloc: std.mem.Allocator, req: TxnBeginRequest) ![]
 }
 
 pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest) ![]u8 {
+    const dag = req.req.dag_domains.len != 0;
+    if (dag and (req.req.dag_domains.len > 64 or req.route_fence == null or
+        req.req.restore_staging_scope != null or req.req.external_decision_owner != null or
+        req.req.publication_capture != null or req.req.document_revision_handoff != null or
+        req.req.trigger_receipts.len != 0)) return error.InvalidTxnRequest;
     if (req.req.completion_owner != null or req.req.completion_input_digest != null or req.req.completion_source_purpose != null or req.req.completion_source_scope != null or req.req.completion_source_checkpoint != null or req.req.source_admission != null) return error.InvalidTxnRequest;
     if (req.req.completion_ordinary_producer and req.req.completion_legacy_producer) return error.InvalidTxnRequest;
     const producer: TransactionProducer = if (req.req.completion_ordinary_producer) .ordinary else if (req.req.completion_legacy_producer) .legacy_cdc else .unlabelled;
@@ -4302,8 +4307,6 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     const guarded = req.req.range_guards.len != 0;
     const row_semantics = @import("antfly_local_sources").api_internal_batch.requiresRowSemanticsEnvelope(req.req.writes, req.req.predicates);
     const gated = req.req.commit_requires == .direct_enrichments;
-    const dag = req.req.dag_domains.len != 0;
-    if (dag and (req.req.dag_domains.len > 64 or req.req.restore_staging_scope != null or req.route_fence == null)) return error.InvalidTxnRequest;
     const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
     const domains = handoff.present(req.req.writes);
     try handoff.requireUniqueKeys(alloc, req.req.writes);
@@ -4846,10 +4849,11 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         row_semantics: bool,
         domains: bool,
     };
-    if (gated) {
-        external = obj.contains("_external_prepare");
+    if (gated) external = obj.contains("_external_prepare");
+    if (gated or dag) {
         domains = obj.contains("_prepared_domain_rows");
         policy = obj.contains("row_policy_principal_proof");
+        row_semantics = true;
     }
     if (external != obj.contains("_external_prepare")) return error.InvalidTxnRequest;
     var external_owner: ?@import("antfly_local_sources").storage_transactions.ExternalDecisionOwner = null;
@@ -4892,7 +4896,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     var extensions = try std.json.parseFromValue(PrepareExtensions, alloc, root, .{ .allocate = .alloc_always, .ignore_unknown_fields = true });
     errdefer extensions.deinit();
     const ext = extensions.value;
-    if (gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
+    if (!dag and gated != (ext.commit_requires == .direct_enrichments)) return error.InvalidTxnRequest;
     const txn_id = try parseTxnIdHex(requireString(obj, "txn_id"));
     const writes = try parseTxnWrites(alloc, obj.get("writes") orelse return error.InvalidTxnRequest);
     errdefer freeTxnWrites(alloc, writes);
@@ -10602,6 +10606,19 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer freeTxnPrepareRequest(alloc, &parsed);
     try std.testing.expectEqualDeep(domains, parsed.req.dag_domains);
     try std.testing.expectEqualDeep(fence.nativeJsonProjection(), parsed.route_fence.?.nativeJsonProjection());
+    const policy_wire = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = .{
+        .dag_domains = domains,
+        .row_policy_principal_proof = "proof",
+        .row_policy_database = "main",
+        .row_policy_admitted_at_seconds = 1,
+        .writes = &.{.{ .key = "doc", .value = "{\"field\":null}", .json_null_fields = &.{"field"} }},
+    } });
+    defer alloc.free(policy_wire);
+    var parsed_policy = try parseTxnPrepareRequest(alloc, policy_wire);
+    defer freeTxnPrepareRequest(alloc, &parsed_policy);
+    try std.testing.expectEqualDeep(domains, parsed_policy.req.dag_domains);
+    try std.testing.expectEqualStrings("proof", parsed_policy.req.row_policy_principal_proof);
+    try std.testing.expectEqualDeep(@as([]const []const u8, &.{"field"}), parsed_policy.req.writes[0].json_null_fields);
     const head = "[\"dag-prepare-v1\",";
     try std.testing.expect(std.mem.startsWith(u8, encoded, head));
     try std.testing.expectError(error.InvalidTxnRequest, parseTxnPrepareRequest(alloc, encoded[head.len .. encoded.len - 1]));
