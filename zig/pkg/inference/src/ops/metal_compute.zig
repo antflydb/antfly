@@ -13682,7 +13682,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const slice = request.graph.node(qkv.outputs[0]);
             if (slice.op != .slice or slice.num_inputs != 1) continue;
             const head = ops.kernel_descriptor.groupedProjectionForOutputs(request.graph, slice.inputs[0], qkv.outputs) orelse continue;
-            if (head.input != qkv.input or !std.mem.eql(ml.graph.NodeId, &head.weights, &qkv.weights)) continue;
+            if (!head.hasDistinctF32Sources() or head.input != qkv.input or !std.mem.eql(ml.graph.NodeId, &head.weights, &qkv.weights)) continue;
             var ordered = head.covered;
             const nodes = ordered[0..head.covered_count];
             for (nodes) |id| if (!qkv.covers(id) or !schedule.isPartitionMember(id, request.partition_nodes, positions)) continue :groups;

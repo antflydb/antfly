@@ -1714,7 +1714,7 @@ pub const MetalPartitionExecutor = struct {
             },
             .grouped_linear_qkv_slice => |projection| {
                 const head = ops_mod.kernel_descriptor.groupedProjectionForOutputs(graph, projection.linear_id, .{ projection.q_slice_id, projection.k_slice_id, projection.v_slice_id }) orelse return .backend_region;
-                if (head.input != projection.input_id or head.covered_count != 6 or
+                if (!head.hasDistinctF32Sources() or head.input != projection.input_id or head.covered_count != 6 or
                     !std.mem.eql(NodeId, &head.weights, &.{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id })) return .backend_region;
                 var intermediates: [3]NodeId = undefined;
                 var used: usize = 0;

@@ -555,6 +555,14 @@ pub const ProjectionHead = struct {
     entry: ml.graph.NodeId,
     linears: [3]Descriptor = undefined,
 
+    pub fn hasDistinctF32Sources(head: *const ProjectionHead) bool {
+        for (head.linears[0..head.count], 0..) |linear, index| {
+            if (linear.output_shape.dtype != .f32 or linear.input_shapes[0].dtype != .f32 or linear.input_shapes[1].dtype != .f32) return false;
+            for (head.weights[0..index]) |prior| if (prior == head.weights[index]) return false;
+        }
+        return true;
+    }
+
     fn append(self: *@This(), node: ml.graph.NodeId) bool {
         if (std.mem.indexOfScalar(ml.graph.NodeId, self.covered[0..self.covered_count], node) != null) return true;
         if (self.covered_count == self.covered.len) return false;
@@ -603,10 +611,6 @@ pub const ProjectionSliceSelection = struct {
     find: *const fn (*anyopaque, ml.graph.NodeId, usize, usize) ?ml.graph.NodeId,
 };
 
-pub fn groupedProjectionHead(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId) ?ProjectionHead {
-    return groupedProjectionHeadWithSelection(graph, linear_id, null);
-}
-
 fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
     if (id >= graph.nodeCount()) return false;
     const node = graph.node(id);
@@ -631,14 +635,10 @@ pub fn groupedProjectionForOutputs(graph: *const ml.graph.Graph, linear: ml.grap
     var chosen = Selection{ .graph = graph, .outputs = outputs };
     const head = groupedProjectionHeadWithSelection(graph, linear, .{ .context = &chosen, .find = Selection.find, .strict_shapes = true }) orelse return null;
     if (!std.mem.eql(ml.graph.NodeId, &outputs, &head.outputs)) return null;
-    for (head.linears, 0..) |descriptor, i| {
-        if (descriptor.output_shape.dtype != .f32 or descriptor.input_shapes[0].dtype != .f32 or descriptor.input_shapes[1].dtype != .f32 or
-            std.mem.indexOfScalar(ml.graph.NodeId, head.weights[0..i], head.weights[i]) != null) return null;
-    }
     return head;
 }
 
-pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId, selection: ?ProjectionSliceSelection) ?ProjectionHead {
+pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId, selection: ProjectionSliceSelection) ?ProjectionHead {
     if (linear_id >= graph.nodeCount()) return null;
     const linear = graph.node(linear_id);
     if (linear.op != .fused_linear_no_bias or linear.getInputs().len != 2) return null;
@@ -647,7 +647,7 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
     const rows = std.math.cast(usize, linear.output_shape.dim(0)) orelse return null;
     const total = std.math.cast(usize, linear.output_shape.dim(1)) orelse return null;
     if (rows == 0 or total == 0) return null;
-    const strict = if (selection) |chosen| chosen.strict_shapes else true;
+    const strict = selection.strict_shapes;
     if (strict and (attrs.rows != rows or attrs.out_dim != total)) return null;
     var result = ProjectionHead{ .form = .grouped_qkv, .count = 3, .input = linear.inputs[0], .entry = linear_id };
     var leaves: [3]ml.graph.NodeId = undefined;
@@ -660,13 +660,7 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
         if (shape.rank() < 2 or shape.dim(0) <= 0) return null;
         const columns = std.math.cast(usize, shape.dim(0)) orelse return null;
         const end = std.math.add(usize, cursor, columns) catch return null;
-        var found: ?ml.graph.NodeId = if (selection) |chosen| chosen.find(chosen.context, linear_id, cursor, end) else null;
-        if (selection == null) for (0..graph.nodeCount()) |id| {
-            if (!projectionSliceMatches(graph, @intCast(id), linear_id, cursor, end)) continue;
-            if (found != null) return null;
-            found = @intCast(id);
-        };
-        const output = found orelse return null;
+        const output = selection.find(selection.context, linear_id, cursor, end) orelse return null;
         if (!result.source(graph, index, weight, output, rows, attrs.in_dim, columns, strict) or !result.append(output)) return null;
         cursor = end;
     }
@@ -887,9 +881,7 @@ fn projectionHeadWithBias(graph: *const ml.graph.Graph, allow_bias: bool) ?Proje
     } else {
         const first = graph.node(outputs[0]);
         if (first.op == .slice and first.getInputs().len == 1) {
-            const head = groupedProjectionHead(graph, first.inputs[0]) orelse return null;
-            if (!std.mem.eql(ml.graph.NodeId, outputs, head.outputs[0..3])) return null;
-            result = head;
+            result = groupedProjectionForOutputs(graph, first.inputs[0], outputs[0..3].*) orelse return null;
         }
     }
     if (result == null) result = independentProjectionHead(graph, outputs, allow_bias);
@@ -897,10 +889,7 @@ fn projectionHeadWithBias(graph: *const ml.graph.Graph, allow_bias: bool) ?Proje
     if (result == null) return null;
     const head = result.?;
     if (graph.node(head.input).op != .parameter) return null;
-    for (head.linears[0..head.count], 0..) |linear, index| {
-        if (linear.output_shape.dtype != .f32 or linear.input_shapes[0].dtype != .f32 or linear.input_shapes[1].dtype != .f32) return null;
-        for (head.weights[0..index]) |prior| if (prior == head.weights[index]) return null;
-    }
+    if (!head.hasDistinctF32Sources()) return null;
     for (head.linears[1..head.count]) |linear| {
         if (linear.operation.linear.rows != head.linears[0].operation.linear.rows or linear.operation.linear.in_dim != head.linears[0].operation.linear.in_dim) return null;
     }
@@ -1349,6 +1338,9 @@ test "semantic projection heads retain optimizer pair and grouped QKV source out
         if (count == 3) {
             const first_slice = optimized.graph.node(head.outputs[0]);
             const linear = first_slice.inputs[0];
+            // A dead, identical slice has no place in the published QKV tuple.
+            _ = try optimized.graph.addNode(optimized.graph.node(head.outputs[0]).*);
+            try std.testing.expectEqual(head.outputs, projectionHead(&optimized.graph).?.outputs);
             const saved_rows = optimized.graph.nodes.items[linear].op.fused_linear_no_bias.rows;
             optimized.graph.nodes.items[linear].op.fused_linear_no_bias.rows += 1;
             try std.testing.expect(projectionHead(&optimized.graph) == null);
@@ -1360,7 +1352,7 @@ test "semantic projection heads retain optimizer pair and grouped QKV source out
             // Broader compatibility receives its own exact scheduling/liveness
             // selection. Reduced dtype does not shrink the old structural path.
             for (optimized.graph.nodes.items) |*node| node.output_shape.dtype = .f16;
-            try std.testing.expect(groupedProjectionHead(&optimized.graph, linear) != null);
+            try std.testing.expect(groupedProjectionForOutputs(&optimized.graph, linear, head.outputs) != null);
             try std.testing.expect(projectionHead(&optimized.graph) == null);
         }
     }
