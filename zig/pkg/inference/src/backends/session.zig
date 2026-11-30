@@ -3281,8 +3281,12 @@ pub const Session = struct {
         resource_pin: ?ModelLifetime.ResourcePin,
 
         pub fn deinit(self: *@This()) void {
+            self.deinitWithBoundary(null);
+        }
+
+        pub fn deinitWithBoundary(self: *@This(), boundary: ?*const @import("../execution/retirement_sink.zig").Epoch) void {
             self.lease.release();
-            if (self.resource_pin) |pin| pin.releaseWithBoundary(null);
+            if (self.resource_pin) |pin| pin.releaseWithBoundary(boundary);
         }
     };
 

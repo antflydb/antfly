@@ -44,7 +44,7 @@ pub const EncoderOutputs = union(enum) {
     pub fn deinitWithBoundary(self: *EncoderOutputs, allocator: std.mem.Allocator, boundary: ?*const @import("retirement_sink.zig").Epoch) void {
         self.deinitWithCleanup(allocator, .{ .boundary = boundary });
     }
-    fn deinitWithCleanup(self: *EncoderOutputs, allocator: std.mem.Allocator, current: @import("cleanup_context.zig").Context) void {
+    pub fn deinitWithCleanup(self: *EncoderOutputs, allocator: std.mem.Allocator, current: @import("cleanup_context.zig").Context) void {
         switch (self.*) {
             .host => |values| {
                 for (values) |*value| value.deinit();

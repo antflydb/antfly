@@ -92,11 +92,11 @@ pub const Decoder = struct {
     /// The task supplies its initial-query contract and keeps only token policy.
     pub fn initForEncoder(allocator: std.mem.Allocator, session: backends.Session, encoder: *stages.EncoderOutputs, encoder_length: usize, encoder_mask: []const i64, vocab_size: usize, control: ?Control, options: Options) !Decoder {
         if (control) |active| active.check() catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         };
         var source = if (options.allow_native) retainIncrementalSource(allocator, encoder, session) catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         } else null;
         defer if (source) |*value| value.deinit();
@@ -109,7 +109,7 @@ pub const Decoder = struct {
 
     pub fn initWithSource(allocator: std.mem.Allocator, session: backends.Session, encoder: *const stages.EncoderOutputs, encoder_length: usize, encoder_mask: []const i64, vocab_size: usize, control: ?Control, options: Options, source: ?*const Native.Source) !Decoder {
         return prepareSource(allocator, session, encoder, encoder_length, encoder_mask, vocab_size, control, options, source) catch |err| {
-            observeRoute(session, encoder, options, .failed, err);
+            observeRoute(session, encoder, options, .failed, null, err);
             return err;
         };
     }
@@ -134,7 +134,7 @@ pub const Decoder = struct {
             try stages.DecoderInputPlan.init(allocator, try session.inputInfoForStage(.decoder))
         else
             null;
-        observeRoute(session, encoder, options, if (native != null) .native_incremental else if (compiled != null) .compiled_incremental else if (incremental != null) .merged_incremental else .full_prefix, null);
+        observeRoute(session, encoder, options, if (native != null) .native_incremental else if (compiled != null) .compiled_incremental else if (incremental != null) .merged_incremental else .full_prefix, if (native) |*state| state.stage_placement else null, null);
         return .{
             .allocator = allocator,
             .session = session,
@@ -150,7 +150,7 @@ pub const Decoder = struct {
         };
     }
 
-    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, failure: ?anyerror) void {
+    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, placement: ?@import("diagnostics.zig").StagePlacement, failure: ?anyerror) void {
         const binding = session.invocation_diagnostics orelse return;
         if (!binding.diagnostics.isEnabled()) return;
         publishRoute(binding.diagnostics, .{
@@ -172,13 +172,14 @@ pub const Decoder = struct {
             .compiled_cache_requested = options.compiled_cache,
             .expected_initial_query_rows = options.expected_initial_query_rows,
             .requested_rows = if (options.output_rows == .full_prefix) .full_prefix else .final_available,
-        }, failure);
+        }, placement, failure);
     }
-    noinline fn publishRoute(publisher: *@import("diagnostics.zig").Diagnostics, route: @import("diagnostics.zig").DecoderRoute, failure: ?anyerror) void {
+    noinline fn publishRoute(publisher: *@import("diagnostics.zig").Diagnostics, route: @import("diagnostics.zig").DecoderRoute, placement: ?@import("diagnostics.zig").StagePlacement, failure: ?anyerror) void {
         publisher.publish(.{
             .scope = .session_preparation,
             .operation = .decoder_init,
             .decoder_route = route,
+            .stage_placement = placement,
             .outcome = if (failure != null) .failed else .success,
             .error_name = if (failure) |err| @import("diagnostics.zig").Text.init(@errorName(err)) else null,
         });
@@ -186,9 +187,14 @@ pub const Decoder = struct {
 
     pub fn retireEncoderAfterPrefill(self: *Decoder, encoder: *stages.EncoderOutputs) void {
         if (self.encoder != encoder) return;
-        const state = if (self.incremental) |*value| value else return;
-        if (!state.detachEncoderPayload()) return;
-        encoder.deinit(self.allocator);
+        if (self.native) |*state| {
+            if (encoder.* != .resident or state.stage_placement == null) return;
+            const current = state.encoderRetirementContext() orelse return;
+            encoder.deinitWithCleanup(self.allocator, current);
+        } else if (self.incremental) |*state| {
+            if (!state.detachEncoderPayload()) return;
+            encoder.deinit(self.allocator);
+        } else return;
         encoder.* = .{ .host = &.{} };
     }
 

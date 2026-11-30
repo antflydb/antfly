@@ -5315,6 +5315,8 @@ pub const WhisperNativeDecoder = struct {
     cache: whisper_arch.DecodeCache,
     gate: ?*std.atomic.Mutex,
     encoder_owned: bool = true,
+    downloaded_input: ?*WhisperReadback = null,
+    stage_placement: ?@import("diagnostics.zig").StagePlacement = null,
     source_resources: ?Session.ModelLifetime.ResourcePin = null,
     receiver_cleanup: ?ReceiverCleanup = null,
     destination_model: ?*Session.ModelLifetime = null,
@@ -5338,6 +5340,9 @@ pub const WhisperNativeDecoder = struct {
                 amounts = try amounts.merge(lease.amounts);
             };
         }
+        if (self.downloaded_input) |input| if (input.admission) |held| {
+            amounts = try amounts.merge(held.lease.amounts);
+        };
         return amounts;
     }
 
@@ -5476,6 +5481,11 @@ pub const WhisperNativeDecoder = struct {
         self.submitted_step = false;
     }
 
+    pub fn encoderRetirementContext(self: *WhisperNativeDecoder) ?@import("cleanup_context.zig").Context {
+        if (self.receiver_cleanup) |*owner| return .{ .boundary = owner.boundary() };
+        return if (self.gate == null) .{ .outside_execution = true } else null;
+    }
+
     pub fn positions(self: *const WhisperNativeDecoder) usize {
         return self.cache.positions;
     }
@@ -5508,12 +5518,14 @@ pub const WhisperNativeDecoder = struct {
         var cache_permit = self.cache_permit;
         var base_permit = self.base_permit;
         var program_permit = self.program_permit;
+        const downloaded = self.downloaded_input;
         const cold_metadata = self.cold_metadata;
         self.cache_permit = null;
         self.base_permit = null;
         scope.deinit();
         self.* = undefined;
         // Producers see all concrete SDK/provider/model and close scopes ended.
+        if (downloaded) |input| input.storage.release(.{ .boundary = boundary });
         if (program_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
         if (cache_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
         if (base_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
@@ -5852,7 +5864,32 @@ const ColdNativeWhisper = struct {
         metadata.deinitOutsideExecution();
     }
 };
-const ColdWhisperEncoder = union(enum) { host: []const f32, resident: ops.CT, shared_provider: struct { value: ops.CT, backend: *const ops.ComputeBackend } };
+const WhisperReadback = struct {
+    storage: @import("../ops/native_compute.zig").RetainedHostF32,
+    data: []f32,
+    allocator: std.mem.Allocator,
+    admission: ?Session.RetainedMediaLease,
+
+    fn destroy(storage: *@import("../ops/native_compute.zig").RetainedHostF32, cleanup: @import("cleanup_context.zig").Context) void {
+        const self: *@This() = @fieldParentPtr("storage", storage);
+        const allocator = self.allocator;
+        var admission = self.admission;
+        allocator.free(self.data);
+        allocator.destroy(self);
+        if (admission) |*held| held.deinitWithBoundary(cleanup.boundary);
+    }
+};
+
+const WhisperHostInput = struct {
+    values: []const f32,
+    readback: ?*WhisperReadback = null,
+
+    fn bind(self: @This(), cb: *const ops.ComputeBackend, rows: usize, width: usize) !ops.CT {
+        if (self.readback) |owned| return owned.storage.bind(cb, &.{ 1, @intCast(rows), @intCast(width) });
+        return uploadWhisperEncoder(cb, self.values, rows, width);
+    }
+};
+const ColdWhisperEncoder = union(enum) { host: WhisperHostInput, resident: ops.CT, shared_provider: struct { value: ops.CT, backend: *const ops.ComputeBackend } };
 
 fn prepareColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder) !?*ColdNativeWhisper {
     return prepareColdNativeWhisperWithInitial(session, allocator, control, config, geometry, base, encoder, null);
@@ -5962,7 +5999,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
         .resident => |value| value,
         .shared_provider => |source| source.value,
         .host => |values| block: {
-            const value = try uploadWhisperEncoder(cb, values, geometry.encoder_rows, config.d_model);
+            const value = try values.bind(cb, geometry.encoder_rows, config.d_model);
             self.encoder_owned = true;
             break :block value;
         },
@@ -6313,14 +6350,35 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     const rows = std.math.cast(usize, source.shape[1]) orelse return error.ResourceLimitExceeded;
     if (native_download) {
         const count = try std.math.mul(usize, rows, config.d_model);
-        var staging = try session.admitRetainedMedia(try std.math.mul(usize, count, @sizeOf(f32)), 0);
-        defer staging.deinit();
+        var retained = false;
+        var admission = try session.admitRetainedMediaLease(try std.math.mul(usize, count, @sizeOf(f32)), 0);
+        defer if (!retained) {
+            if (admission) |*held| held.deinit();
+        };
         const hidden = try downloadWhisperEncoder(source, allocator, count, control);
-        defer allocator.free(hidden);
+        defer if (!retained) allocator.free(hidden);
         source.resources.release();
         transferred = true;
         if (control) |active| try active.check();
-        return (try createHostIncrementalDecoderObserved(session, allocator, control, hidden, rows, construction_observation, options)) orelse error.InvalidIncrementalReceiver;
+        var input = WhisperHostInput{ .values = hidden };
+        if (nativeWeightPreparationModelData(session) != null) {
+            const owner = try allocator.create(WhisperReadback);
+            errdefer allocator.destroy(owner);
+            owner.* = .{ .storage = undefined, .data = hidden, .allocator = allocator, .admission = admission };
+            try owner.storage.init(allocator, hidden, &source.shape, WhisperReadback.destroy);
+            if (admission) |held| {
+                const policy = session.run_admission.?;
+                owner.storage.charged = .{ .identity = .{ .controller = policy.controller, .backend_class = policy.backend_class }, .bytes = held.lease.amounts.host_scratch_bytes };
+            }
+            input.readback = owner;
+            retained = true;
+        }
+        errdefer if (input.readback) |owner| owner.storage.release(.{ .outside_execution = true });
+        var decoder = (try createHostIncrementalDecoderObserved(session, allocator, control, input, rows, construction_observation, options)) orelse return error.InvalidIncrementalReceiver;
+        decoder.downloaded_input = input.readback;
+        const bytes = std.mem.sliceAsBytes(hidden).len;
+        decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = .native, .reason = .resident_incremental, .transfer = .{ .transport = .download, .logical_bytes = bytes, .receiver_backing_bytes = if (input.readback != null) bytes else null, .temporary_host_bytes = if (input.readback != null) 0 else bytes } };
+        return decoder;
     }
     destination_model = if (session.model_lifetime) |model| model.retain() else null;
     const geometry = try whisper_arch.CacheGeometry.init(config, rows);
@@ -6338,7 +6396,7 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     const upload = source_host orelse materialized;
     if (upload) |data| if (data.len != try std.math.mul(usize, rows, config.d_model)) return error.InvalidInputShape;
     const encoder: ColdWhisperEncoder = if (upload) |data|
-        .{ .host = data }
+        .{ .host = .{ .values = data } }
     else if (same_owner and (expected_backend == .metal or expected_backend == .cuda))
         .{ .shared_provider = .{ .value = source.value, .backend = source.backend } }
     else
@@ -6403,6 +6461,21 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         cold = null;
         break :result value;
     } else try incremental_observation.callOperation(binding, .decoder_init, finishResidentIncrementalDecoder, .{ session, allocator, control, source, config, rows, geometry, base, gate, destination_model, upload, if (foreign_copy) |*copy| copy else null, if (cleanup) |*owner| owner else null });
+    const logical = geometry.cross_tensor_bytes;
+    decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = self.backend_type, .reason = .resident_incremental, .transfer = .{
+        .transport = if (native_upload) .upload else if (foreign_cuda) .device_copy else .retained,
+        .logical_bytes = logical,
+        .receiver_backing_bytes = if (native_upload or foreign_cuda) null else 0,
+        .temporary_host_bytes = if (materialized != null) logical else 0,
+    } };
+    // The upload consumes caller memory before returning and publishes a
+    // receiver-owned tensor. Its source model and activation can retire now.
+    if (native_upload) if (decoder.encoderRetirementContext()) |current| {
+        std.debug.assert(decoder.encoder_owned);
+        const pin = decoder.source_resources.?;
+        decoder.source_resources = null;
+        pin.releaseWithBoundary(current.boundary);
+    };
     decoder.diagnostics_binding = binding;
     transferred = true;
     return decoder;
@@ -6511,7 +6584,7 @@ fn createHostIncrementalDecoder(
     options: IncrementalDecoderAdapter.PreparationOptions,
 ) !?WhisperNativeDecoder {
     var observation = WhisperConstructionObservation{};
-    return createHostIncrementalDecoderObserved(session, allocator, control, encoder_hidden, enc_seq, &observation, options) catch |err| {
+    return createHostIncrementalDecoderObserved(session, allocator, control, .{ .values = encoder_hidden }, enc_seq, &observation, options) catch |err| {
         observation.failure(session, err);
         return err;
     };
@@ -6521,7 +6594,7 @@ fn createHostIncrementalDecoderObserved(
     session: Session,
     allocator: std.mem.Allocator,
     control: ?InferenceExecutionControl,
-    encoder_hidden: []const f32,
+    encoder_hidden: WhisperHostInput,
     enc_seq: usize,
     construction_observation: *WhisperConstructionObservation,
     options: IncrementalDecoderAdapter.PreparationOptions,
@@ -6534,14 +6607,14 @@ fn createHostIncrementalDecoderObserved(
         else => return null,
     };
     const hidden_elements = std.math.mul(usize, enc_seq, cfg.d_model) catch return error.ResourceLimitExceeded;
-    if (encoder_hidden.len != hidden_elements) return error.InvalidInputShape;
+    if (encoder_hidden.values.len != hidden_elements) return error.InvalidInputShape;
     var cleanup = try ReceiverCleanup.beginForOwnedGate(session);
     var transferred = false;
     defer if (!transferred) cleanup.finish();
     const destination_model = if (session.model_lifetime) |model| model.retain() else null;
     errdefer if (destination_model) |model| model.releaseWithBoundary(cleanup.boundary());
     const geometry = try whisper_arch.CacheGeometry.init(cfg, enc_seq);
-    var base_permit = try incrementalBasePermit(session, cfg, geometry, false, false, options.expected_initial_query_rows);
+    var base_permit = try incrementalBasePermit(session, cfg, geometry, encoder_hidden.readback != null, false, options.expected_initial_query_rows);
     errdefer base_permit.deinit();
     var cold = try optionalColdNativeWhisper(session, allocator, control, cfg, geometry, &base_permit, .{ .host = encoder_hidden }, construction_observation, options);
     defer if (cold) |prepared| prepared.destroy(.{ .boundary = cleanup.boundary() });
@@ -6586,11 +6659,11 @@ fn uploadWhisperEncoder(cb: *const ops.ComputeBackend, values: []const f32, rows
     return cb.ensureDeviceResidentOwned(input);
 }
 
-fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, encoder_hidden: []const f32, enc_seq: usize, cfg: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base_permit: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, cleanup: *const ReceiverCleanup) !WhisperNativeDecoder {
+fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, encoder_hidden: WhisperHostInput, enc_seq: usize, cfg: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base_permit: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, cleanup: *const ReceiverCleanup) !WhisperNativeDecoder {
     var cb = try getComputeBackendWithControl(session, allocator, control);
     errdefer cb.deinitWithCleanup(.{ .boundary = cleanup.boundary() });
     try bindOwnedDecoderCleanup(&cb.backend, cleanup.boundary());
-    const encoder_ct = try uploadWhisperEncoder(&cb.backend, encoder_hidden, enc_seq, cfg.d_model);
+    const encoder_ct = try encoder_hidden.bind(&cb.backend, enc_seq, cfg.d_model);
     errdefer cb.backend.free(encoder_ct);
     var cache_permit = try incrementalCachePermit(session, &base_permit, geometry, &cb.backend);
     errdefer if (cache_permit) |*permit| permit.deinit();
@@ -11723,15 +11796,24 @@ test "Native encoder hands its published activation to an independent Metal Whis
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
-    const cpu = try IncrementalFixture.session(a);
+    var admission = runtime.tier.memory.AdmissionController{};
+    defer admission.deinit();
+    var cpu = try IncrementalFixture.session(a);
     defer cpu.close();
+    try cpu.installOwnedExecutionGate(a);
+    cpu.run_admission = .{ .controller = &admission, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 128 * 1024 * 1024 }, .static_workspace_bytes = 0, .check_live_memory = false };
     const gpu = try incrementalMetalFixtureSession(a);
     defer gpu.close();
     try compareWhisperHandoff(a, cpu, gpu);
     try compareWhisperHandoff(a, gpu, cpu);
+    try std.testing.expectEqual(@as(usize, 0), admission.snapshot().hostTotalBytes());
 }
 
-fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination: Session) !void {
+fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_session: Session) !void {
+    var diagnostics = @import("diagnostics.zig").Diagnostics{};
+    diagnostics.configure(true);
+    var destination = destination_session;
+    destination.invocation_diagnostics = .{ .diagnostics = &diagnostics };
     const stages = @import("encoder_decoder_runtime.zig");
     const decoder_stage = @import("decoder_stage.zig");
     var features = [_]Tensor{try IncrementalFixture.features(a)};
@@ -11756,15 +11838,49 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination: Se
     var published = true;
     defer if (published) encoded.deinit(a);
     try std.testing.expect(encoded == .resident and encoded.resident.incremental_receiver != null);
+    var observer = if (destination.backend() == .native) try getComputeBackendWithControl(destination, a, null) else null;
+    defer if (observer) |*owner| owner.deinit();
     var decoder = try decoder_stage.Decoder.initForEncoder(a, destination, &encoded, 2, &.{ 1, 1 }, 4, control, options);
-    defer decoder.deinit();
-    encoded.deinit(a);
-    published = false;
-    var first = try decoder.step(&.{ 0, 1 }, 0, null, null);
-    defer first.deinit();
-    var next = try decoder.step(&.{ 0, 1, 2 }, 2, null, null);
-    defer next.deinit();
-    try std.testing.expectEqualSlices(f32, expected, next.logits);
+    var live = true;
+    defer if (live) decoder.deinit();
+    const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
+    try std.testing.expectEqual(if (destination.backend() == .native) @as(@TypeOf(transfer.transport), .download) else .upload, transfer.transport);
+    try std.testing.expectEqual(@as(?usize, 0), transfer.temporary_host_bytes);
+    try std.testing.expect(decoder.native.?.source_resources == null);
+    if (destination.backend() == .native) {
+        const state = &decoder.native.?;
+        const input = state.downloaded_input orelse return error.MissingRetainedHostActivation;
+        try std.testing.expectEqual(@as(?usize, input.data.len * @sizeOf(f32)), transfer.receiver_backing_bytes);
+        const actual = (try state.cb.backend.hostFloat32Read(state.encoder_hidden)) orelse return error.MissingRetainedHostActivation;
+        try std.testing.expectEqual(input.data.ptr, actual.ptr);
+        try std.testing.expectEqual(input.data.len * @sizeOf(f32), input.admission.?.lease.amounts.host_scratch_bytes);
+        try std.testing.expectEqual(@as(usize, 0), state.base_permit.?.request.?.input_bytes);
+    }
+    {
+        var first = try decoder.step(&.{ 0, 1 }, 0, null, null);
+        defer first.deinit();
+        decoder.retireEncoderAfterPrefill(&encoded);
+        try std.testing.expect(encoded == .host and encoded.host.len == 0);
+        published = false;
+        var next = try decoder.step(&.{ 0, 1, 2 }, 2, null, null);
+        defer next.deinit();
+        try std.testing.expectEqualSlices(f32, expected, next.logits);
+    }
+    if (observer) |*owner| {
+        const state = &decoder.native.?;
+        const input = state.downloaded_input.?;
+        const alias = (try state.cb.backend.retainImmutableTensor(state.encoder_hidden, a)) orelse return error.MissingRetainedHostActivation;
+        defer owner.backend.free(alias);
+        const data = input.data;
+        const first_value = data[0];
+        decoder.deinit();
+        live = false;
+        const actual = (try owner.backend.hostFloat32Read(alias)) orelse return error.MissingRetainedHostActivation;
+        try std.testing.expectEqual(data.ptr, actual.ptr);
+        try std.testing.expectEqual(first_value, actual[0]);
+        try std.testing.expect((try owner.backend.hostFloat32Write(alias)) == null);
+        try std.testing.expectEqual(data.len * @sizeOf(f32), destination.run_admission.?.controller.snapshot().host_scratch_bytes);
+    }
 }
 
 test "native incremental stage receiver qualifies explicitly and keeps real source through task encoder retirement" {
@@ -21602,13 +21718,13 @@ fn nativeWhisperSharedDefinitionCase(a: std.mem.Allocator) !void {
     var base_first = try incrementalBasePermit(session, config, geometry, false, false, null);
     var first_base_open = true;
     defer if (first_base_open) base_first.deinit();
-    const first = (try prepareColdNativeWhisper(session, a, null, config, geometry, &base_first, .{ .host = &hidden })) orelse return error.MissingFirstColdWhisper;
+    const first = (try prepareColdNativeWhisper(session, a, null, config, geometry, &base_first, .{ .host = .{ .values = &hidden } })) orelse return error.MissingFirstColdWhisper;
     var first_open = true;
     defer if (first_open) destroyColdWhisperFixture(first);
     var base_second = try incrementalBasePermit(session, config, geometry, false, false, null);
     var second_base_open = true;
     defer if (second_base_open) base_second.deinit();
-    const second = (try prepareColdNativeWhisper(session, a, null, config, geometry, &base_second, .{ .host = &hidden })) orelse return error.MissingSecondColdWhisper;
+    const second = (try prepareColdNativeWhisper(session, a, null, config, geometry, &base_second, .{ .host = .{ .values = &hidden } })) orelse return error.MissingSecondColdWhisper;
     var second_open = true;
     defer if (second_open) destroyColdWhisperFixture(second);
     const one = first.program.?.schedule;

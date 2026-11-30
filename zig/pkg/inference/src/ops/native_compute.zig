@@ -1106,6 +1106,7 @@ const Buf = struct {
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
     physical_lease: ?*ops.physical_storage.Lease = null,
+    retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
     // holds the payload root; actual Source B owns the preallocated extra root.
     // Aliases retain their parent, never duplicate this charge or save Epochs.
@@ -8256,6 +8257,11 @@ fn releaseTensorStorage(ctx: *anyopaque, tensor: CT) void {
 fn releaseTensorStorageWithCleanup(ctx: *anyopaque, tensor: CT, cleanup: @import("../execution/cleanup_context.zig").Context) void {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const b = toBuf(tensor);
+    if (b.retained_host_root) {
+        const host: *RetainedHostF32 = @fieldParentPtr("header", b);
+        host.release(cleanup);
+        return;
+    }
     const previous = b.tensor_refs.fetchSub(1, .acq_rel);
     std.debug.assert(previous > 0);
     if (previous != 1) return;
@@ -40324,6 +40330,36 @@ fn maskedBceWithLogitsBackwardOp(ctx: *anyopaque, request: *const ops.MaskedBceW
     return self.withLogicalShape(result, request.logits_shape);
 }
 
+/// Immutable host publication. The tensor and any reshaped or sliced views
+/// retain the original allocation independently of the receiving compute.
+pub const RetainedHostF32 = struct {
+    const Destroy = *const fn (*RetainedHostF32, @import("../execution/cleanup_context.zig").Context) void;
+    header: Buf,
+    charged: @FieldType(@import("../execution/storage_ownership.zig").Span, "charged") = null,
+    destroy: Destroy,
+
+    pub fn init(self: *RetainedHostF32, allocator: std.mem.Allocator, data: []f32, shape: []const i64, destroy: Destroy) !void {
+        if (shape.len == 0 or shape.len > 8 or safeShapeNumel(shape) != data.len) return error.InvalidTensorShape;
+        self.* = .{ .header = .{ .allocator = allocator, .owned = false, .data = data, .retained_host_root = true }, .destroy = destroy };
+        const dimensions = self.header.inline_logical_shape[0..shape.len];
+        @memcpy(dimensions, shape);
+        self.header.logical_shape = dimensions;
+        self.header.logical_shape_inline = true;
+    }
+
+    pub fn bind(self: *RetainedHostF32, cb: *const ComputeBackend, shape: []const i64) !CT {
+        if (!isCanonicalVTable(cb.vtable) or !std.mem.eql(i64, self.header.logical_shape.?, shape)) return error.InvalidTensorShape;
+        try retainBufStorage(&self.header);
+        return &self.header;
+    }
+
+    pub fn release(self: *RetainedHostF32, cleanup: @import("../execution/cleanup_context.zig").Context) void {
+        const previous = self.header.tensor_refs.fetchSub(1, .acq_rel);
+        std.debug.assert(previous > 0);
+        if (previous == 1) self.destroy(self, cleanup);
+    }
+};
+
 fn fromBorrowedFloat32ShapeOp(ctx: *anyopaque, data: []const f32, shape: []const i32) !CT {
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const result = try self.makeBuf(@constCast(data), false);
@@ -53338,7 +53374,7 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
     const storage = if (root.dense_storage) |owner| owner.data else root.data;
     const bytes = try std.math.mul(usize, storage.len, @sizeOf(f32));
     const identity = ownership.Identity{ .kind = .host, .base = @intFromPtr(storage.ptr) };
-    const owned = root.owned or root.dense_storage != null or lease != null;
+    const owned = root.retained_host_root or root.owned or root.dense_storage != null or lease != null;
     if (comptime capture) {
         // assignedDenseF32Input has already proved a contiguous F32 view with
         // zero explicit base offset. Recheck that boundary locally before using
@@ -53364,6 +53400,10 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
         .access = if (lease) |physical| (if (physical.accounting_class == .constant) .read_only else .writable) else (if (nativeTensorReadOnly(root)) .read_only else if (owned) .writable else .unknown),
         .ownership = if (owned) .allocation else if (isCachedWeightBuf(root)) .borrowed_model else .unknown,
     };
+    if (root.retained_host_root) {
+        const host: *const RetainedHostF32 = @fieldParentPtr("header", root);
+        span.charged = host.charged;
+    }
     if (lease) |physical| if (physical.admission) |reserved| {
         span.charged = .{ .identity = reserved.identity, .bytes = physical.admittedBytes() };
     };
@@ -56527,6 +56567,7 @@ fn isCachedWeightBuf(buf: *const Buf) bool {
 fn nativeTensorReadOnly(buf: *const Buf) bool {
     var current = buf;
     while (true) {
+        if (current.retained_host_root) return true;
         if (current.physical_lease) |lease| if (lease.isReadOnly()) return true;
         if (current.dense_storage) |storage| if (storage.immutable) return true;
         if (current.cached_weight or current.weight_handle != null) return true;
