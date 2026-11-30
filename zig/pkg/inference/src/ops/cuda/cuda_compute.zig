@@ -39523,13 +39523,13 @@ test "CUDA attention residual retires intermediates on pre-norm projection and p
 
     for (0..4) |pass| {
         const pre: usize = if (pass == 0) 99 else 3;
-        const linear: usize = if (pass == 1) 99 else 7;
+        const projection_slot: usize = if (pass == 1) 99 else 7;
         const post: usize = if (pass == 2) 99 else 3;
         for ([_]bool{ false, true }) |with_attention| {
             const maybe = if (with_attention)
-                try cb.runAttentionResidual(&.{ .q = input, .k = input, .v = input, .residual = residual, .attention = .{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 }, .num_heads = 1, .num_kv_heads = 1, .head_dim = 2, .linear_slot = linear, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .hidden_size = 2, .eps = 0 })
+                try cb.runAttentionResidual(&.{ .q = input, .k = input, .v = input, .residual = residual, .attention = .{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 }, .num_heads = 1, .num_kv_heads = 1, .head_dim = 2, .linear_slot = projection_slot, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .hidden_size = 2, .eps = 0 })
             else
-                try cb.runAttentionOutputResidual(&.{ .attention_output = input, .residual = residual, .rows = 1, .attention_input_size = 2, .hidden_size = 2, .linear_slot = linear, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .eps = 0 });
+                try cb.runAttentionOutputResidual(&.{ .attention_output = input, .residual = residual, .rows = 1, .attention_input_size = 2, .hidden_size = 2, .linear_slot = projection_slot, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .eps = 0 });
             if (maybe) |result| {
                 defer cb.free(result);
                 try std.testing.expectEqual(@as(usize, 3), pass);
