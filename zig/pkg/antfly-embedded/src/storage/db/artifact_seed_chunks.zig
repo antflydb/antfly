@@ -448,39 +448,77 @@ pub fn encodeUnitRecordAlloc(alloc: Allocator, config: anytype, units: []const U
     return try std.mem.concat(alloc, u8, &.{ unit_magic, &digest, json });
 }
 
-/// The seeded chunks of `unit_id` when the record was accepted for exactly
-/// this unit text and chunker configuration; null otherwise.
-pub fn unitChunksForAlloc(comptime chunker: type, alloc: Allocator, record: ?[]const u8, unit_id: []const u8, unit_text: []const u8, config: anytype) !?[]chunker.Chunk {
-    const bytes = record orelse return null;
-    const payload = unitPayload(bytes, config) orelse return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{ .parse_numbers = false }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    const units = parsed.value.object.get("units") orelse return null;
-    if (units != .array) return null;
-    var digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(unit_text, &digest, .{});
-    var hex: [64]u8 = undefined;
-    _ = std.fmt.bufPrint(&hex, "{x}", .{&digest}) catch unreachable;
-    for (units.array.items) |unit| {
-        if (unit != .object) return null;
-        const id = unit.object.get("unit_id") orelse return null;
-        if (id != .string or !std.mem.eql(u8, id.string, unit_id)) continue;
-        const text_digest = unit.object.get("text_sha256") orelse return null;
-        if (text_digest != .string or !std.mem.eql(u8, text_digest.string, &hex)) return null;
-        const chunks = unit.object.get("chunks") orelse return null;
-        if (chunks != .array) return null;
-        const fields = artifact_seeds.decodeUnitChunksAlloc(alloc, chunks.array.items, unit_id, unit_text.len) catch |err| switch (err) {
+/// One index per extraction and chunker. Keep the serialized arrays borrowed,
+/// decoding only the selected unit while deriving its keys or materializing it.
+pub const UnitIndex = struct {
+    const Row = struct { unit_id: []const u8, text_sha256: []const u8, chunks: @import("antfly-json").BorrowedValue };
+    const Record = struct { units: []const Row };
+
+    parsed: std.json.Parsed(Record),
+    by_id: std.StringHashMapUnmanaged(usize),
+    owned_record: ?[]u8 = null,
+
+    fn init(alloc: Allocator, record: []const u8, config: anytype) !?UnitIndex {
+        const payload = unitPayload(record, config) orelse return null;
+        const parsed = std.json.parseFromSlice(Record, alloc, payload, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        var result = UnitIndex{ .parsed = parsed, .by_id = .empty };
+        errdefer result.deinit(alloc);
+        for (parsed.value.units, 0..) |unit, i| {
+            const slot = try result.by_id.getOrPut(alloc, unit.unit_id);
+            if (slot.found_existing) {
+                result.deinit(alloc);
+                return null;
+            }
+            slot.value_ptr.* = i;
+        }
+        return result;
+    }
+
+    /// Consumes the record on every return path.
+    pub fn takeRecord(alloc: Allocator, record: []u8, config: anytype) !?UnitIndex {
+        errdefer alloc.free(record);
+        var index = (try init(alloc, record, config)) orelse {
+            alloc.free(record);
+            return null;
+        };
+        index.owned_record = record;
+        return index;
+    }
+
+    pub fn deinit(self: *UnitIndex, alloc: Allocator) void {
+        self.by_id.deinit(alloc);
+        self.parsed.deinit();
+        if (self.owned_record) |record| alloc.free(record);
+        self.* = undefined;
+    }
+
+    pub fn chunksForAlloc(self: *const UnitIndex, comptime chunker: type, alloc: Allocator, unit_id: []const u8, unit_text: []const u8) !?[]chunker.Chunk {
+        const row = self.parsed.value.units[self.by_id.get(unit_id) orelse return null];
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(unit_text, &digest, .{});
+        if (!std.mem.eql(u8, row.text_sha256, &std.fmt.bytesToHex(digest, .lower))) return null;
+        const chunks = std.json.parseFromSlice([]std.json.Value, alloc, row.chunks.json, .{ .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return null,
+        };
+        defer chunks.deinit();
+        const fields = artifact_seeds.decodeUnitChunksAlloc(alloc, chunks.value, unit_id, unit_text.len) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return null,
         };
         defer alloc.free(fields);
         return try chunksFromFieldsAlloc(chunker, alloc, fields);
     }
-    return null;
+};
+
+/// Single-unit publication owns one scope and one record snapshot.
+pub fn unitChunksForAlloc(comptime chunker: type, alloc: Allocator, record: ?[]const u8, unit_id: []const u8, unit_text: []const u8, config: anytype) !?[]chunker.Chunk {
+    var index = (try UnitIndex.init(alloc, record orelse return null, config)) orelse return null;
+    defer index.deinit(alloc);
+    return index.chunksForAlloc(chunker, alloc, unit_id, unit_text);
 }
 
 test "seeded unit chunk records bind each unit to its text" {
@@ -515,6 +553,25 @@ test "seeded unit chunk records bind each unit to its text" {
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000001", "Hi then", Config{})) == null);
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000002", "Hi there", Config{})) == null);
     try std.testing.expect((try unitChunksForAlloc(Chunker, alloc, record, "transcript:000001", "Hi there", Config{ .chunk_size = 4 })) == null);
+
+    // Materializing one short unit does not require workspace for sibling
+    // payloads. Keep the sibling larger than the entire lookup allocator.
+    const large = try alloc.alloc(u8, 64 * 1024);
+    defer alloc.free(large);
+    @memset(large, 'x');
+    var other_chunk = std.json.ObjectMap.empty;
+    defer other_chunk.deinit(alloc);
+    try other_chunk.put(alloc, "_content", .{ .string = large });
+    const combined = try encodeUnitRecordAlloc(alloc, Config{}, &.{
+        .{ .unit_id = "other", .text = large, .items = &.{.{ .object = other_chunk }} },
+        .{ .unit_id = "transcript:000001", .text = "Hi there", .items = items.value.array.items },
+    });
+    var index = (try UnitIndex.takeRecord(alloc, combined, Config{})).?;
+    defer index.deinit(alloc);
+    var storage: [16384]u8 = undefined;
+    var fixed = std.heap.FixedBufferAllocator.init(&storage);
+    const one = (try index.chunksForAlloc(Chunker, fixed.allocator(), "transcript:000001", "Hi there")).?;
+    try std.testing.expectEqualStrings("Hi", one[0].text.?);
 }
 
 test "seeded chunk records bind to their exact input" {

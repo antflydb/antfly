@@ -8340,6 +8340,45 @@ fn storedSeededUnitChunksAlloc(runtime: *EnrichmentRuntime, alloc: Allocator, do
     return try seed_chunks.unitChunksForAlloc(chunker_mod, alloc, record, unit.unit_id, unit.text, config);
 }
 
+/// Pin the accepted records for both passes over one extraction. Unit keys and
+/// stored payloads must be derived from the same set, even for a streamed PDF.
+const ExtractionUnitSeeds = struct {
+    const records = @import("../artifact_seed_chunks.zig");
+    indexes: std.StringHashMapUnmanaged(records.UnitIndex) = .empty,
+
+    fn load(runtime: *EnrichmentRuntime, alloc: Allocator, doc_key: []const u8, extraction_name: []const u8) !ExtractionUnitSeeds {
+        var result = ExtractionUnitSeeds{};
+        errdefer result.deinit(alloc);
+        for (runtime.index_manager.enrichments.items) |cfg| {
+            if (cfg.kind != .chunk or !std.mem.eql(u8, cfg.source_artifact_name, extraction_name)) continue;
+            const key = try records.unitKeyAlloc(alloc, doc_key, cfg.name);
+            defer alloc.free(key);
+            const raw = (try storeGetOptionalWithAllocator(runtime, alloc, key, false)) orelse continue;
+            var index = (try records.UnitIndex.takeRecord(alloc, raw, cfg)) orelse continue;
+            errdefer index.deinit(alloc);
+            const name = try alloc.dupe(u8, cfg.name);
+            errdefer alloc.free(name);
+            try result.indexes.putNoClobber(alloc, name, index);
+        }
+        return result;
+    }
+
+    fn deinit(self: *ExtractionUnitSeeds, alloc: Allocator) void {
+        var it = self.indexes.iterator();
+        while (it.next()) |kv| {
+            alloc.free(kv.key_ptr.*);
+            kv.value_ptr.deinit(alloc);
+        }
+        self.indexes.deinit(alloc);
+    }
+
+    fn chunksForAlloc(self: *const ExtractionUnitSeeds, alloc: Allocator, cfg: anytype, unit: document_extraction_mod.Unit) !?[]chunker_mod.Chunk {
+        const index = self.indexes.getPtr(cfg.name) orelse return null;
+        if (records.unitPayload(index.owned_record.?, cfg) == null) return null;
+        return index.chunksForAlloc(chunker_mod, alloc, unit.unit_id, unit.text);
+    }
+};
+
 /// Settled pages retain coordinates and receipts, while the accepted artifact
 /// families own all vectors/transcripts/predictions. Retaining this small plan
 /// avoids rerunning healthy models when an independent output is added later.
@@ -22778,7 +22817,10 @@ fn processDocumentExtractionAsset(
     );
     defer publication_spool.deinit();
 
+    var unit_seeds = try ExtractionUnitSeeds.load(runtime, collection_alloc, request.doc_key, artifact_name);
+    defer unit_seeds.deinit(collection_alloc);
     var collect_ctx = RuntimeDocumentExtractionCollectContext{
+        .unit_seeds = &unit_seeds,
         .runtime = runtime,
         .alloc = collection_alloc,
         .config = config,
@@ -23061,6 +23103,7 @@ fn processDocumentExtractionAsset(
 
     const max_window_items = generatedReplayWindowItems();
     var store_ctx = RuntimeDocumentExtractionMaterializeContext{
+        .unit_seeds = &unit_seeds,
         .runtime = runtime,
         .config = config,
         .source_url = source_url,
@@ -28826,23 +28869,9 @@ fn runtimeDocumentGeneratedTextPartsJsonAlloc(
     }, .{});
 }
 
-fn collectRuntimeDocumentExtractionDesiredKeys(
-    runtime: *EnrichmentRuntime,
-    alloc: Allocator,
-    doc_key: []const u8,
-    artifact_name: []const u8,
-    units: []const document_extraction_mod.Unit,
-    desired_unit_keys: *std.ArrayListUnmanaged([]const u8),
-    desired_unit_fingerprints: *std.ArrayListUnmanaged([]const u8),
-    desired_chunk_keys: *std.ArrayListUnmanaged([]const u8),
-) !void {
-    for (units) |unit| {
-        try collectRuntimeDocumentExtractionDesiredKeysForUnit(runtime, alloc, doc_key, artifact_name, unit, desired_unit_keys, desired_unit_fingerprints, desired_chunk_keys);
-    }
-}
-
 fn collectRuntimeDocumentExtractionDesiredKeysForUnit(
     runtime: *EnrichmentRuntime,
+    unit_seeds: *const ExtractionUnitSeeds,
     alloc: Allocator,
     doc_key: []const u8,
     artifact_name: []const u8,
@@ -28858,7 +28887,7 @@ fn collectRuntimeDocumentExtractionDesiredKeysForUnit(
     for (runtime.index_manager.enrichments.items) |entry| {
         if (entry.kind != .chunk) continue;
         if (!std.mem.eql(u8, entry.source_artifact_name, artifact_name)) continue;
-        const chunks = (try storedSeededUnitChunksAlloc(runtime, alloc, doc_key, entry.name, unit, entry)) orelse if (entry.chunker_json.len > 0)
+        const chunks = (try unit_seeds.chunksForAlloc(alloc, entry, unit)) orelse if (entry.chunker_json.len > 0)
             try chunkTextWithProviderForEnrichment(runtime, alloc, unit.text, entry.chunker_json, runtime.config.chunk_provider)
         else
             try chunker_mod.chunkText(alloc, unit.text, entry.chunk_size, entry.chunk_overlap);
@@ -29147,6 +29176,7 @@ fn runtimeGeneratedTextKind(config: document_extraction_mod.Config, route_type: 
 
 const RuntimeDocumentExtractionCollectContext = struct {
     runtime: *EnrichmentRuntime,
+    unit_seeds: *const ExtractionUnitSeeds,
     /// Owns every retained collection allocation and charges its actual
     /// allocator capacity directly to the document-extraction resource slice.
     alloc: Allocator,
@@ -29389,7 +29419,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
         // Retained collection state is already charged by `self.alloc`; this
         // tracker covers only the borrowed current unit and local download.
         try self.resource_tracker.setBytes(addUsizeSaturating(self.resource_tracker.locallyAccountedDownloadedBytes(), current_unit_bytes));
-        try collectRuntimeDocumentExtractionDesiredKeysForUnit(self.runtime, self.alloc, self.doc_key, self.artifact_name, unit, self.desired_unit_keys, self.desired_unit_fingerprints, self.desired_chunk_keys);
+        try collectRuntimeDocumentExtractionDesiredKeysForUnit(self.runtime, self.unit_seeds, self.alloc, self.doc_key, self.artifact_name, unit, self.desired_unit_keys, self.desired_unit_fingerprints, self.desired_chunk_keys);
         try self.unit_text_lengths.append(self.alloc, unit.text.len);
         if (self.unit_spool) |spool| try spool.append(unit);
     }
@@ -31154,6 +31184,7 @@ fn flushRuntimeKVBatchAndClear(
 
 const RuntimeDocumentExtractionMaterializeContext = struct {
     runtime: *EnrichmentRuntime,
+    unit_seeds: *const ExtractionUnitSeeds,
     config: document_extraction_mod.Config,
     source_url: []const u8,
     doc_key: []const u8,
@@ -31443,7 +31474,7 @@ fn appendRuntimeDocumentUnitChunkWrites(
     for (context.runtime.index_manager.enrichments.items) |entry| {
         if (entry.kind != .chunk) continue;
         if (!std.mem.eql(u8, entry.source_artifact_name, context.artifact_name)) continue;
-        const seeded_unit_chunks = try storedSeededUnitChunksAlloc(context.runtime, working_alloc, context.doc_key, entry.name, unit, entry);
+        const seeded_unit_chunks = try context.unit_seeds.chunksForAlloc(working_alloc, entry, unit);
         const chunks = seeded_unit_chunks orelse if (entry.chunker_json.len > 0)
             try chunkTextWithProviderForEnrichment(context.runtime, working_alloc, unit.text, entry.chunker_json, context.runtime.config.chunk_provider)
         else

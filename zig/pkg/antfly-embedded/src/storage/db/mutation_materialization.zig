@@ -1774,7 +1774,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// that derives unit chunk keys or payloads goes through here, so
         /// they always agree.
         pub fn documentUnitChunksAlloc(alloc: Allocator, entry: DocumentExtractionChunkView, unit: document_extraction_mod.Unit) ![]chunker_mod.Chunk {
-            if (try artifact_seed_chunks.unitChunksForAlloc(chunker_mod, alloc, entry.unit_seed_record, unit.unit_id, unit.text, entry)) |seeded| return seeded;
+            if (entry.unit_seeds) |index| if (try index.chunksForAlloc(chunker_mod, alloc, unit.unit_id, unit.text)) |seeded| return seeded;
             const chunks = if (entry.chunker_json.len > 0)
                 try chunker_mod.chunkTextWithConfigJson(alloc, unit.text, entry.chunker_json)
             else
@@ -8805,13 +8805,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // stored records, replaced below by seeds in this write.
             const seeded_chunk_views = try alloc.dupe(DocumentExtractionChunkView, catalog_view.chunks);
             defer alloc.free(seeded_chunk_views);
-            var seeded_unit_records = std.ArrayListUnmanaged([]u8).empty;
+            const unit_indexes = try alloc.alloc(?artifact_seed_chunks.UnitIndex, seeded_chunk_views.len);
+            @memset(unit_indexes, null);
             defer {
-                for (seeded_unit_records.items) |record| alloc.free(record);
-                seeded_unit_records.deinit(alloc);
+                for (unit_indexes) |*slot| if (slot.*) |*index| index.deinit(alloc);
+                alloc.free(unit_indexes);
             }
             var has_unit_chunk_seeds = false;
-            for (seeded_chunk_views) |*entry| {
+            for (seeded_chunk_views, unit_indexes) |*entry, *slot| {
                 if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| {
                     if (seeds.chunks(entry.name) != null) has_unit_chunk_seeds = true;
                     for (entry.dense_embeddings) |embedding| {
@@ -8824,9 +8825,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 const record_key = try artifact_seed_chunks.unitKeyAlloc(alloc, request.doc_key, entry.name);
                 defer alloc.free(record_key);
                 const record = (try S.ownerField(db, "core").*.getStoreValue(alloc, record_key)) orelse continue;
-                errdefer alloc.free(record);
-                try seeded_unit_records.append(alloc, record);
-                entry.unit_seed_record = record;
+                slot.* = try artifact_seed_chunks.UnitIndex.takeRecord(alloc, record, entry.*);
+                if (slot.*) |*index| entry.unit_seeds = index;
             }
             var seeded_view = catalog_view.*;
             seeded_view.chunks = seeded_chunk_views;
@@ -9138,14 +9138,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Unit-scoped chunk seeds of this extraction's consumers become
             // those units' chunks, recorded with the unit text they were
             // accepted for so later replays of the same units keep them.
-            if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| for (seeded_chunk_views) |*entry| {
+            if (extraction_seed) |seed| if (seed.chunk_seeds) |seeds| for (seeded_chunk_views, unit_indexes) |*entry, *slot| {
                 const chunk_entry = seeds.chunks(entry.name) orelse continue;
                 const record_key = try artifact_seed_chunks.unitKeyAlloc(alloc, request.doc_key, entry.name);
                 defer alloc.free(record_key);
                 switch (chunk_entry) {
                     .delete => {
                         try artifact_delete_keys.append(alloc, try alloc.dupe(u8, record_key));
-                        entry.unit_seed_record = null;
+                        entry.unit_seeds = null;
                     },
                     .artifact => return error.UnknownArtifactSeed,
                     .chunks => |items| {
@@ -9177,9 +9177,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         }
                         if (groups.count() != 0) return error.InvalidArtifactSeed;
                         const record = try artifact_seed_chunks.encodeUnitRecordAlloc(alloc, entry.*, unit_seeds.items);
-                        errdefer alloc.free(record);
-                        try seeded_unit_records.append(alloc, record);
-                        entry.unit_seed_record = record;
+                        if (slot.*) |*index| index.deinit(alloc);
+                        slot.* = null;
+                        slot.* = try artifact_seed_chunks.UnitIndex.takeRecord(alloc, record, entry.*);
+                        const index = if (slot.*) |*idx| idx else return error.InvalidArtifactSeed;
+                        entry.unit_seeds = index;
                         try appendPreparedArtifactCopy(alloc, artifact_writes, record_key, record);
                     },
                 }
