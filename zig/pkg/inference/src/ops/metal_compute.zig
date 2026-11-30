@@ -11978,7 +11978,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             operands += prepared.descriptor.input_count - 1;
         }
         if (operands != self.input_count) return false;
-        const pack_request = self.packed_request orelse return owned.policy_key == 1 and self.scratch_bytes == 0 and (owned.covered_nodes.len == self.count or (self.count == 2 and owned.covered_nodes.len == self.count + operands - 1));
+        const pack_request = self.packed_request orelse {
+            if (owned.policy_key != 1 or self.scratch_bytes != 0) return false;
+            if (owned.covered_nodes.len == self.count or (self.count == 2 and owned.covered_nodes.len == self.count + operands - 1)) return true;
+            const graph = self.frame_program orelse return false;
+            if (self.count != 3 or owned.covered_nodes.len != 6) return false;
+            for (self.outputs[0..self.count]) |output| if (graph.node(output.node).op != .slice) return false;
+            return true;
+        };
         if (self.scratch_bytes == 0 or need.dispatch_workspace.alignment != @alignOf(f32) or pack_request.count != self.count) return false;
         if (self.frame_program != null) {
             if (owned.policy_key != 1 or !self.compute.hasInstalledProjectionPack(pack_request)) return false;
@@ -12206,16 +12213,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             !(self.require_f32_linears and self.shared_provider_lease_io != null and toBuf(weight).lazy_entry != null);
     }
 
-    pub fn attestsOrderedQkv(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, nodes: [3]ml.graph.NodeId, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
+    pub fn attestsFrameQkv(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, qkv: @import("../execution/region_schedule.zig").DispatchRequirement.Qkv, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
         if (owned.implementation.context != backend.ptr or owned.implementation.table != @as(*const anyopaque, backend.vtable) or
             !acceptsPhysicalImplementation(backend.vtable) or (owned.vtable != &DenseProjectionRegion.table and owned.vtable != &DenseProjectionRegion.cache_row_table) or
-            !std.mem.eql(ml.graph.NodeId, owned.covered_nodes, &nodes)) return false;
+            owned.covered_nodes.len != (if (qkv.intermediates != null) @as(usize, 6) else 3)) return false;
+        if (qkv.intermediates == null and !std.mem.eql(ml.graph.NodeId, owned.covered_nodes, &qkv.outputs)) return false;
+        for (owned.covered_nodes) |node| if (!qkv.covers(node)) return false;
         const self: *const DenseProjectionRegion = @ptrCast(@alignCast(owned.context));
-        if (self.count != nodes.len or self.frame_program != graph or self.input_count != 4 or owned.entry_node != nodes[0]) return false;
-        for (nodes, self.linears[0..self.count], 0..) |node, *linear, index| {
-            const operands = graph.node(node).getInputs();
-            if (operands.len != 2 or operands[0] != self.inputs[0] or operands[1] != self.inputs[index + 1] or self.outputs[index].node != node) return false;
-            if (!attestsOrdinaryLinearSlot(backend, linear, immutable.find(operands[1]) orelse return false)) return false;
+        if (self.count != 3 or self.frame_program != graph or self.input_count != 4 or self.inputs[0] != qkv.input) return false;
+        for (qkv.outputs, qkv.weights, self.linears[0..self.count], 0..) |node, weight, *linear, i| {
+            if (self.inputs[i + 1] != weight or self.outputs[i].node != node or
+                !attestsOrdinaryLinearSlot(backend, linear, immutable.find(weight) orelse return false)) return false;
         }
         const first: *const PreparedDenseLinear = @ptrCast(@alignCast(self.linears[0].context));
         return if (first.descriptor.operation.linear.rows == 1)
@@ -13067,7 +13075,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (pack.count != semantic.count) return error.PreparedProjectionSourceChanged;
             break :expected pack;
         } else expected: {
-            if (!semantic.transposed_weights or (!ordinary and rows != 1)) return null;
+            if (!(semantic.transposed_weights or (ordinary and semantic.form == .grouped_qkv)) or (!ordinary and rows != 1)) return null;
             break :expected null;
         };
         if (request.node_facts.len != request.graph.nodeCount() or request.reachable.len != request.graph.nodeCount()) return error.InvalidRegionOrder;
@@ -13659,6 +13667,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else if (request.execution_profile != .synchronous) return null;
         if (request.policy_key == 2) return prepareSemanticProjectionRegions(self, request);
         if (request.policy_key != 1) return null;
+        if (ordinary and request.graph.outputs.items.len == 3 and request.graph.node(request.graph.outputs.items[0]).op == .slice) {
+            if (try prepareSemanticProjectionRegions(self, request)) |group| return group;
+        }
         if (request.graph.outputs.items.len == 2) switch (request.graph.node(request.graph.outputs.items[0]).op) {
             .dot_general, .add, .fused_elem_add => if (try prepareSemanticProjectionRegions(self, request)) |pair| return pair,
             else => {},
@@ -13896,13 +13907,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!self.ownsMetadataIndex() or !DenseProjectionProfile.noFrame(self)) return;
         const immutable = pool.immutable_bindings orelse return;
         groups: for (pool.metal_dispatch_requirements) |requirement| {
-            if (requirement != .ordered_qkv) continue;
+            if (requirement != .qkv) continue;
             var members: [3]ProjectionPackSlot = undefined;
-            for (requirement.ordered_qkv, &members) |id, *member| {
-                const descriptor = DenseProjectionRegion.candidate(graph, id) orelse continue :groups;
-                const linear = descriptor.operation.linear;
-                if (linear.rows <= 1 or linear.bias) continue :groups;
-                member.* = self.projectionMember(immutable, graph.node(id).inputs[1], null, linear, true) orelse continue :groups;
+            for (requirement.qkv.outputs, requirement.qkv.weights, &members) |id, weight, *member| {
+                const output = graph.node(id).output_shape;
+                const source = graph.node(weight).output_shape;
+                if (output.dtype != .f32 or source.dtype != .f32 or output.rank() != 2 or source.rank() != 2 or
+                    output.dim(0) <= 1 or output.dim(1) <= 0 or source.dim(0) != output.dim(1) or source.dim(1) <= 0) continue :groups;
+                const linear = try ops.kernel_descriptor.Linear.init(@intCast(output.dim(0)), @intCast(source.dim(1)), @intCast(output.dim(1)), false);
+                member.* = self.projectionMember(immutable, weight, null, linear, true) orelse continue :groups;
             }
             const request = self.availableProjectionPack(&members) orelse continue;
             if (self.hasInstalledProjectionPack(request)) continue;

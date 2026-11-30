@@ -2913,24 +2913,26 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
             const compiled = entry.compiled_partitions orelse return;
             if (!attestOwnedDeviceSchedule(pool, &plan, &mesh, executable.runtime.default_backend, analysis.reachable)) return;
             const Executor = @import("../graph/metal_partition_executor.zig").MetalPartitionExecutor;
-            const projection_head = if (ops.kernel_descriptor.metalProjectionHead(graph)) |head|
+            const projection = ops.kernel_descriptor.metalProjectionHead(graph);
+            const projection_head = if (projection) |head|
                 !head.transposed_weights and (head.linears[0].operation.linear.rows > 1 or head.form == .independent)
             else
                 false;
+            const grouped_head = projection != null and projection.?.form == .grouped_qkv;
             const operation = @import("backend_operation.zig");
             var metadata: operation.Scope = .{};
             defer metadata.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            if (!projection_head) {
-                // Primitive attestation reads the executor's live cached
-                // plans. A projection only checks immutable owner identity
-                // here. Its actual region is attested under metadata during
-                // variant preparation, after any weight construction ends.
+            if (!projection_head or grouped_head) {
+                // Ordinary frame selection needs the concrete executor's live
+                // region plan. A preclaimed head can still prepare later when
+                // its model-construction lane prevents acquiring metadata here.
                 operation.enterInto(executable.runtime.default_backend, graph, null, .metadata, &metadata) catch |err| switch (err) {
-                    error.QueueFull => return,
+                    error.QueueFull => if (!projection_head) return,
                     else => return err,
                 };
-                if (metadata.token() == null) return;
+                if (!projection_head and metadata.token() == null) return;
             }
+            var ordinary_grouped = false;
             var dispatch_requirements = std.array_list.Managed(@import("region_schedule.zig").DispatchRequirement).init(pool.allocator);
             defer dispatch_requirements.deinit();
             var active_partitions: usize = 0;
@@ -2964,6 +2966,10 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
                 if (!owned) return;
                 if (projection_head) {
                     if (active_partitions != 1 or !Executor.ownsPartition(actual, graph, executable.runtime.default_backend)) return;
+                    if (grouped_head and metadata.token() != null) {
+                        ordinary_grouped = (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &dispatch_requirements)) == null;
+                        if (!ordinary_grouped) dispatch_requirements.clearRetainingCapacity();
+                    }
                 } else if (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &dispatch_requirements)) |reason| {
                     pool.cold_coverage_decline = reason;
                     return;
@@ -2973,7 +2979,7 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
             pool.mixed_frame_dispatch = native_partitions != 0;
             pool.metal_projection_region_candidate = projection_head and active_partitions == 1;
             pool.metal_dispatch_requirements = try dispatch_requirements.toOwnedSlice();
-            pool.metal_frame_dispatch = !projection_head;
+            pool.metal_frame_dispatch = !projection_head or ordinary_grouped;
             return;
         }
     }
@@ -4739,11 +4745,16 @@ test "Metal standalone attention projection uses the pinned dense slot and retai
 }
 
 test "Metal interior QKV publishes three ordered projections into their frame slots" {
-    try checkInteriorQkv(1);
-    try checkInteriorQkv(128);
+    try checkInteriorQkv(1, false);
+    try checkInteriorQkv(128, false);
 }
 
-fn checkInteriorQkv(comptime rows: usize) !void {
+test "Metal grouped projection slices share an assigned decoder frame" {
+    try checkInteriorQkv(1, true);
+    try checkInteriorQkv(128, true);
+}
+
+fn checkInteriorQkv(comptime rows: usize, comptime grouped: bool) !void {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -4787,9 +4798,14 @@ fn checkInteriorQkv(comptime rows: usize) !void {
         _ = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = tensor, .bias = null, .in_dim = width, .out_dim = width })) orelse return error.MissingPreparedLinear;
     }
     var nodes: [3]ml.graph.NodeId = undefined;
-    for (&nodes, weights) |*node, weight| node.* = try builder.linearNoBias(x, weight.node_id, rows, width, width);
+    if (grouped) {
+        const qk = try builder.concat(weights[0].node_id, weights[1].node_id, 0);
+        const joined = try builder.concat(qk, weights[2].node_id, 0);
+        const projection = try builder.linearNoBias(x, joined, rows, width, width * 3);
+        for (&nodes, 0..) |*node, i| node.* = try builder.sliceLastDim(projection, @intCast(i * width), @intCast((i + 1) * width));
+    } else for (&nodes, weights) |*node, weight| node.* = try builder.linearNoBias(x, weight.node_id, rows, width, width);
     for (nodes) |node| try graph.markOutput(node);
-    try graph.markOutput(try builder.add(nodes[0], nodes[2]));
+    if (!grouped) try graph.markOutput(try builder.add(nodes[0], nodes[2]));
     var program = try ModelProgram.init(a, &graph, &bindings);
     defer program.deinit();
     var immutable: [3]route.InputBinding = undefined;
@@ -4802,7 +4818,7 @@ fn checkInteriorQkv(comptime rows: usize) !void {
     defer executable.deinit();
     const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
     try std.testing.expectEqual(@as(usize, 1), pool.metal_dispatch_requirements.len);
-    try std.testing.expectEqual(nodes, pool.metal_dispatch_requirements[0].ordered_qkv);
+    try std.testing.expectEqual(nodes, pool.metal_dispatch_requirements[0].qkv.outputs);
     var cold: std.ArrayList(@import("../backends/dense_projection_pack.zig").Request) = .empty;
     defer cold.deinit(a);
     for (0..2) |pass| {
@@ -4829,8 +4845,10 @@ fn checkInteriorQkv(comptime rows: usize) !void {
     const routes = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
     defer routes.release();
     try std.testing.expect(routes.pool.completeOwnedPayload() != null);
-    const installed = routes.pool.regionAtEntry(nodes[0]) orelse return error.MissingPreparedRegion;
-    try std.testing.expect(!@import("../ops/metal_compute.zig").MetalCompute.attestsOrderedQkv(cb, executable.graph, installed.owner, .{ nodes[0], nodes[2], nodes[1] }, routes.pool.immutable_bindings.?));
+    const installed = routes.pool.regionForNode(nodes[0]) orelse return error.MissingPreparedRegion;
+    var reordered = pool.metal_dispatch_requirements[0].qkv;
+    std.mem.swap(ml.graph.NodeId, &reordered.outputs[1], &reordered.outputs[2]);
+    try std.testing.expect(!metal.attestsFrameQkv(cb, executable.graph, installed.owner, reordered, routes.pool.immutable_bindings.?));
     var held: ?runtime_module.Result = null;
     defer if (held) |*previous| previous.deinit(&executable.runtime);
     for ([_]f32{ 0.5, -1 }) |value| {
@@ -4898,8 +4916,8 @@ fn checkInteriorQkv(comptime rows: usize) !void {
         defer if (!transferred) result.deinit(&executable.runtime);
         const dispatch = result.stats.assigned_regions orelse return error.MissingRegionDispatch;
         try std.testing.expectEqual(@as(u64, 1), dispatch.accepted_callbacks);
-        try std.testing.expectEqual(@as(u64, 3), dispatch.covered_callback_nodes);
-        for (result.outputs, [_]f32{ 2, 3, 4, 6 }) |output, factor| {
+        try std.testing.expectEqual(@as(u64, if (grouped) 6 else 3), dispatch.covered_callback_nodes);
+        for (result.outputs, ([_]f32{ 2, 3, 4, 6 })[0..if (grouped) 3 else 4]) |output, factor| {
             const actual = try cb.toFloat32(output, a);
             defer a.free(actual);
             try std.testing.expectEqual(@as(usize, rows * width), actual.len);
@@ -4910,7 +4928,7 @@ fn checkInteriorQkv(comptime rows: usize) !void {
             transferred = true;
         }
     }
-    for (held.?.outputs, [_]f32{ 1, 1.5, 2, 3 }) |output, expected| {
+    for (held.?.outputs, ([_]f32{ 1, 1.5, 2, 3 })[0..if (grouped) 3 else 4]) |output, expected| {
         const actual = try cb.toFloat32(output, a);
         defer a.free(actual);
         for (actual) |v| try std.testing.expectEqual(expected, v);

@@ -22,7 +22,22 @@ const NodeId = ml.graph.NodeId;
 pub const DispatchRequirement = union(enum) {
     shared_region: struct { producer: NodeId, consumer: NodeId },
     standalone_linear: NodeId,
-    ordered_qkv: [3]NodeId,
+    qkv: Qkv,
+
+    pub const Qkv = struct {
+        input: NodeId,
+        weights: [3]NodeId,
+        outputs: [3]NodeId,
+        // Concatenations and the joined projection disappear only when the same
+        // callback publishes all three slices.
+        intermediates: ?[3]NodeId = null,
+
+        pub fn covers(self: Qkv, node: NodeId) bool {
+            if (std.mem.indexOfScalar(NodeId, &self.outputs, node) != null) return true;
+            const joined = self.intermediates orelse return false;
+            return std.mem.indexOfScalar(NodeId, &joined, node) != null;
+        }
+    };
 };
 const none = std.math.maxInt(usize);
 

@@ -261,12 +261,15 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
                 const installed = pool.regionForNode(edge.producer) orelse return .{ .compatibility = .deferred_producer };
                 if (pool.regionForNode(edge.consumer) != installed) return .{ .compatibility = .deferred_producer };
             },
-            .ordered_qkv => |nodes| {
-                const group = pool.regionAtEntry(nodes[0]) orelse return .{ .compatibility = .backend_region };
-                for (nodes[1..]) |node| if (pool.regionForNode(node) != group) return .{ .compatibility = .backend_region };
+            .qkv => |qkv| {
+                // A synchronous head is covered by its claimed profile and
+                // pinned pack. These requirements describe the ordinary frame.
+                if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
+                const group = pool.regionForNode(qkv.outputs[0]) orelse return .{ .compatibility = .backend_region };
+                for (qkv.outputs[1..]) |node| if (pool.regionForNode(node) != group) return .{ .compatibility = .backend_region };
                 const immutable = pool.immutable_bindings orelse return .{ .compatibility = .input_representation };
                 if (comptime @import("build_options").enable_metal) {
-                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsOrderedQkv(target, graph, group.owner, nodes, immutable)) return .{ .compatibility = .backend_region };
+                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsFrameQkv(target, graph, group.owner, qkv, immutable)) return .{ .compatibility = .backend_region };
                 } else return .{ .compatibility = .backend_region };
             },
             .standalone_linear => |id| {

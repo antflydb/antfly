@@ -1705,8 +1705,30 @@ pub const MetalPartitionExecutor = struct {
                     next += 1;
                 }
                 const pending = dispatch_requirements orelse return .backend_region;
-                try pending.append(.{ .ordered_qkv = .{ projection.q_id, projection.k_id, projection.v_id } });
+                try pending.append(.{ .qkv = .{
+                    .input = projection.input_id,
+                    .weights = .{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id },
+                    .outputs = .{ projection.q_id, projection.k_id, projection.v_id },
+                } });
                 paired_elisions += 2;
+            },
+            .grouped_linear_qkv_slice => |projection| {
+                const head = ops_mod.kernel_descriptor.metalProjectionHead(graph) orelse return .backend_region;
+                if (head.form != .grouped_qkv or head.entry != projection.linear_id or head.input != projection.input_id or head.covered_count != 6 or
+                    !std.mem.eql(NodeId, &head.outputs, &.{ projection.q_slice_id, projection.k_slice_id, projection.v_slice_id }) or
+                    !std.mem.eql(NodeId, &head.weights, &.{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id })) return .backend_region;
+                var intermediates: [3]NodeId = undefined;
+                var used: usize = 0;
+                for (head.covered[0..head.covered_count]) |id| {
+                    if (std.mem.indexOfScalar(NodeId, &head.outputs, id) != null) continue;
+                    if (used == intermediates.len) return .backend_region;
+                    intermediates[used] = id;
+                    used += 1;
+                }
+                if (used != intermediates.len) return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .qkv = .{ .input = head.input, .weights = head.weights, .outputs = head.outputs, .intermediates = intermediates } });
+                paired_elisions += projection.elidedNodeCount();
             },
             .raw_linear_bias => |bias| {
                 const pending = dispatch_requirements orelse return .backend_region;
@@ -1747,6 +1769,7 @@ pub const MetalPartitionExecutor = struct {
             // standalone route when the prepared region proves the exact edge.
             if (dispatch_requirements) |pending| {
                 for (pending.items) |requirement| {
+                    if (requirement == .qkv and requirement.qkv.covers(id)) break;
                     if (requirement == .shared_region and
                         (requirement.shared_region.producer == id or requirement.shared_region.consumer == id)) break;
                 } else return .operation;

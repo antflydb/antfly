@@ -896,7 +896,7 @@ fn needsBeforeExecution(session: Session) !bool {
     }
     const pool = self.executable.runtime.physical_pool orelse return false;
     for (pool.metal_dispatch_requirements) |requirement| {
-        if (requirement == .ordered_qkv and graph.node(requirement.ordered_qkv[0]).op.fused_linear_no_bias.rows > 1)
+        if (requirement == .qkv and graph.node(requirement.qkv.outputs[0]).output_shape.dim(0) > 1)
             return managedProjectionPackReceiver(session, &self.cb);
     }
     return false;
