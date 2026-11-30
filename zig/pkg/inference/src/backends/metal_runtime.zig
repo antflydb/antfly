@@ -34912,10 +34912,29 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
             @intCast(view.config.bmm),
         );
     try std.testing.expectEqual(@as(c_int, 0), prepare_rc);
+    var producer = try testDeviceTensorFromSlice(runtime, &input, &.{dim});
+    defer producer.deinit();
+    var shared = try MetalTensor.deviceAllocateFresh(runtime, @sizeOf(@TypeOf(input)), .shared, &.{dim});
+    defer shared.deinit();
+    const zeros: [dim]f32 = @splat(0);
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_upload(runtime, shared.deviceHandle(), 0, &zeros, @sizeOf(@TypeOf(zeros))));
+    const host_input = (try shared.mappedF32ForRead()) orelse return error.UnexpectedNull;
     const cold = runtimeMemorySnapshot(runtime);
-    for (0..2) |_| {
-        const rc = termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, &input, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
+    for (0..2) |iteration| {
+        // The first host call must observe a producer still encoded in the
+        // caller's frame. The second exercises the quiescent reuse path.
+        if (iteration == 0) {
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_begin_frame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_buffer_copy(runtime, producer.deviceHandle(), 0, shared.deviceHandle(), 0, @sizeOf(@TypeOf(input))));
+            try std.testing.expect(termite_metal_decode_runtime_active_frame_has_work(runtime) != 0);
+        }
+        const rc = termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, host_input.ptr, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
         try std.testing.expectEqual(@as(c_int, 0), rc);
+        if (iteration == 0) {
+            try std.testing.expect(hasActiveFrame(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_active_frame_has_work(runtime));
+            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_cancel_frame(runtime));
+        }
         for (output, residual) |actual, r| try std.testing.expectApproxEqAbs(dot + r, actual, 1e-4);
         const warm = runtimeMemorySnapshot(runtime);
         // Without pre/post normalization only the projected value needs a slot.
@@ -39320,8 +39339,10 @@ test "metal native q4_k q6_k attention ffn block works inside active frame" {
     }, ffn_normed, attn_added, &stats)) orelse return error.UnexpectedNull;
     defer expected.deinit();
 
+    try std.testing.expect(decoderRuntimeReservePrefillLayerScratch(&provider, 1, num_heads, num_kv_heads, head_dim, hidden_size, intermediate_size, 0));
     const before_block = runtimeMemorySnapshot(runtime);
     try beginFrame(runtime);
+    errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
     var fused = (try runAttentionF32GatedDecoderBlockQuantizedDevice(&provider, .{
         .query_sequence_len = 1,
         .kv_tokens = kv_tokens,

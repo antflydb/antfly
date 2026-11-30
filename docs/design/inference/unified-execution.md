@@ -4975,3 +4975,11 @@ their tuned kernels. Encoding and submission errors propagate to the
 caller. The M4 Max cohort passed 21 of 22 checks. The optional staged
 Q4_K/Q6_K attention-FFN case skipped. The full serving results above
 precede this Metal-only change.
+
+The M4 Max follow-up exercised TL1 and TL2 with a pending GPU copy into the
+host input. Both host entrypoints drain pending work before acquiring the
+input or reserving shared scratch. The caller retains its frame and the
+next call reuses the projection slot. TL1 and TL2 span attention now both
+use the graph bank for the span result. With Q8 staging enabled and the
+Q4_K/Q6_K fixture reserving its workspace before opening the frame, all
+22 focused Metal checks passed.

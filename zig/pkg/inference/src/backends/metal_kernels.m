@@ -62477,6 +62477,28 @@ static inline size_t termite_metal_ternary_slot_params_init(termite_metal_decode
     return sizeof(params->tl2);
 }
 
+static int termite_metal_prepare_host_ternary_attention(termite_metal_decode_runtime *runtime, bool span,
+    size_t input_size, size_t hidden_size, size_t pre_norm, size_t post_norm) {
+    if (input_size == 0 || hidden_size == 0 || input_size > UINT32_MAX || hidden_size > UINT32_MAX) return -3;
+    if (pre_norm != SIZE_MAX) {
+        if (pre_norm >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -4;
+        if (!antfly_metal_rms_norm_slot_prepared(runtime, pre_norm) || runtime->rms_norm_hidden_sizes[pre_norm] != input_size) return -5;
+    }
+    if (post_norm != SIZE_MAX) {
+        if (post_norm >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -6;
+        if (!antfly_metal_rms_norm_slot_prepared(runtime, post_norm) || runtime->rms_norm_hidden_sizes[post_norm] != hidden_size) return -7;
+    }
+    // Host aliases and graph scratch can both have pending producers. After
+    // the drain, even a reopened caller frame has no commands using the slots.
+    if (termite_metal_decode_runtime_host_io_sync(runtime) != 0) return -3;
+    const size_t base = TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE;
+    const size_t slots[] = { base, base + 1, base + 2, base + 3 };
+    const size_t bytes[] = { span ? input_size * sizeof(float) : 0,
+        pre_norm == SIZE_MAX ? 0 : input_size * sizeof(float), hidden_size * sizeof(float),
+        post_norm == SIZE_MAX ? 0 : hidden_size * sizeof(float) };
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4) == 0 ? 0 : -8;
+}
+
 static int termite_metal_decode_runtime_encode_attention_quantized_residual_ternary_slot(
     termite_metal_decode_runtime *runtime,
     id<MTLCommandBuffer> command_buffer,
@@ -62496,24 +62518,8 @@ static int termite_metal_decode_runtime_encode_attention_quantized_residual_tern
     const char *label = is_tl2 ? "termite_metal_decode_runtime_encode_attention_quantized_residual_tl2" : "termite_metal_decode_runtime_encode_attention_quantized_residual_tl1";
 #define TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(Runtime) (is_tl2 ? (Runtime)->tl2_pipeline : (Runtime)->tl1_pipeline)
     if (runtime->rms_norm_pipeline == nil || TERMITE_METAL_TERNARY_ATTENTION_PIPELINE(runtime) == nil || runtime->add_pipeline == nil) return -2;
-    if (attention_input_size == 0 || attention_input_size > UINT32_MAX || hidden_size == 0 || hidden_size > UINT32_MAX) return -3;
-    if (attention_pre_linear_rms_norm_slot != SIZE_MAX) {
-        if (attention_pre_linear_rms_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -4;
-        if (antfly_metal_rms_norm_slot_prepared(runtime, attention_pre_linear_rms_norm_slot) == 0 || runtime->rms_norm_hidden_sizes[attention_pre_linear_rms_norm_slot] != attention_input_size) return -5;
-    }
-    if (attention_post_linear_rms_norm_slot != SIZE_MAX) {
-        if (attention_post_linear_rms_norm_slot >= TERMITE_METAL_RMS_NORM_SLOT_CAPACITY) return -6;
-        if (antfly_metal_rms_norm_slot_prepared(runtime, attention_post_linear_rms_norm_slot) == 0 || runtime->rms_norm_hidden_sizes[attention_post_linear_rms_norm_slot] != hidden_size) return -7;
-    }
     @autoreleasepool {
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
         id<MTLBuffer> weight_buffer = runtime->quant_linear_weight_buffers[attention_linear_slot];
-        unsigned roles = ANTFLY_HOT_HIDDEN(2);
-        if (attention_pre_linear_rms_norm_slot != SIZE_MAX) roles |= ANTFLY_HOT_HIDDEN(1);
-        if (attention_post_linear_rms_norm_slot != SIZE_MAX) roles |= ANTFLY_HOT_HIDDEN(3);
-        const size_t scratch_bytes = attention_pre_linear_rms_norm_slot == SIZE_MAX ? hidden_bytes : MAX(hidden_bytes, attention_input_bytes);
-        if (termite_metal_ensure_hot_slots(runtime, roles, scratch_bytes, 0) != 0) return -8;
         id<MTLBuffer> tmp_a = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 1];
         id<MTLBuffer> projected_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 2];
         id<MTLBuffer> tmp_b = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 3];
@@ -63244,6 +63250,9 @@ int termite_metal_decode_runtime_apply_attention_residual_ternary_slot(
     if (termite_metal_require_ternary_slot(runtime, attention_linear_slot, attention_input_size, hidden_size) != 0) return -5;
     const bool is_tl2 = runtime->quant_linear_formats[attention_linear_slot] == TERMITE_METAL_QUANT_FORMAT_TL2;
     const char *label = is_tl2 ? "termite_metal_decode_runtime_apply_attention_residual_tl2" : "termite_metal_decode_runtime_apply_attention_residual_tl1";
+    const int prepare = termite_metal_prepare_host_ternary_attention(runtime, false, attention_input_size, hidden_size,
+        attention_pre_linear_rms_norm_slot, attention_post_linear_rms_norm_slot);
+    if (prepare != 0) return prepare;
     @autoreleasepool {
         const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
@@ -63619,20 +63628,15 @@ int termite_metal_decode_runtime_apply_attention_span_residual_ternary_slot(
     const bool is_tl2 = runtime->quant_linear_formats[attention_linear_slot] == TERMITE_METAL_QUANT_FORMAT_TL2;
     const char *label = is_tl2 ? "termite_metal_decode_runtime_apply_attention_span_residual_tl2" : "termite_metal_decode_runtime_apply_attention_span_residual_tl1";
     if (num_heads == 0 || head_dim == 0 || num_heads > SIZE_MAX / head_dim || num_heads * head_dim != attention_input_size) return -5;
+    const int prepare = termite_metal_prepare_host_ternary_attention(runtime, true, attention_input_size, hidden_size,
+        attention_pre_linear_rms_norm_slot, attention_post_linear_rms_norm_slot);
+    if (prepare != 0) return prepare;
     @autoreleasepool {
         const size_t q_bytes = num_heads * head_dim * sizeof(float);
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
         id<MTLBuffer> q_buffer = termite_metal_host_const_input(runtime->device, q, q_bytes);
         id<MTLBuffer> residual_buffer = termite_metal_host_const_input(runtime->device, residual, hidden_bytes);
-        id<MTLBuffer> attention_output_buffer;
-        if (is_tl2) {
-            attention_output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:attention_input_bytes options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-        } else {
-            const size_t max_hidden_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-            if (termite_metal_ensure_hot_slots(runtime, ANTFLY_HOT_SPAN_ATTENTION, max_hidden_bytes, 0) != 0) return -2;
-            attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE + 0];
-        }
+        id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE];
         id<MTLBuffer> output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytesNoCopy:output length:hidden_bytes options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
         if (output_buffer == nil) output_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:output length:hidden_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (q_buffer == nil || residual_buffer == nil || attention_output_buffer == nil || output_buffer == nil) return -2;
