@@ -9157,28 +9157,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     },
                     .artifact => return error.UnknownArtifactSeed,
                     .chunks => |items| {
-                        for (items) |item| {
-                            const fields = try artifact_seeds.parseChunkObject(item);
-                            const parent = fields.parent_unit_id orelse return error.InvalidArtifactSeed;
-                            for (extraction.units) |unit| {
-                                if (std.mem.eql(u8, unit.unit_id, parent)) break;
-                            } else return error.InvalidArtifactSeed;
-                        }
                         var unit_arena = std.heap.ArenaAllocator.init(alloc);
                         defer unit_arena.deinit();
+                        const ua = unit_arena.allocator();
+                        // Validation already requires each unit's items to be contiguous.
+                        // Borrow those ranges and visit the extraction units in their stored order.
+                        var groups = std.StringHashMapUnmanaged([]const std.json.Value).empty;
+                        var start: usize = 0;
+                        while (start < items.len) {
+                            const parent = (try artifact_seeds.parseChunkObject(items[start])).parent_unit_id orelse return error.InvalidArtifactSeed;
+                            var end = start + 1;
+                            while (end < items.len) : (end += 1) {
+                                const next = (try artifact_seeds.parseChunkObject(items[end])).parent_unit_id orelse return error.InvalidArtifactSeed;
+                                if (!std.mem.eql(u8, parent, next)) break;
+                            }
+                            const group = try groups.getOrPut(ua, parent);
+                            if (group.found_existing) return error.InvalidArtifactSeed;
+                            group.value_ptr.* = items[start..end];
+                            start = end;
+                        }
                         var unit_seeds = std.ArrayListUnmanaged(artifact_seed_chunks.UnitSeed).empty;
                         for (extraction.units) |unit| {
-                            var unit_items = std.ArrayListUnmanaged(std.json.Value).empty;
-                            for (items) |item| {
-                                const parent = item.object.get("_parent_unit_id").?.string;
-                                if (std.mem.eql(u8, parent, unit.unit_id)) try unit_items.append(unit_arena.allocator(), item);
-                            }
-                            if (unit_items.items.len == 0) continue;
-                            // Validate spans against the unit now: a bad seed fails the write.
-                            const fields = try artifact_seeds.decodeUnitChunksAlloc(alloc, unit_items.items, unit.unit_id, unit.text.len);
+                            const group = groups.fetchRemove(unit.unit_id) orelse continue;
+                            const fields = try artifact_seeds.decodeUnitChunksAlloc(alloc, group.value, unit.unit_id, unit.text.len);
                             alloc.free(fields);
-                            try unit_seeds.append(unit_arena.allocator(), .{ .unit_id = unit.unit_id, .text = unit.text, .items = unit_items.items });
+                            try unit_seeds.append(ua, .{ .unit_id = unit.unit_id, .text = unit.text, .items = group.value });
                         }
+                        if (groups.count() != 0) return error.InvalidArtifactSeed;
                         const record = try artifact_seed_chunks.encodeUnitRecordAlloc(alloc, entry.*, unit_seeds.items);
                         errdefer alloc.free(record);
                         try seeded_unit_records.append(alloc, record);

@@ -118,10 +118,17 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value, planning: ?
             !std.mem.eql(u8, field[1..], "graph_deletes") and root.contains(field[1..]))
             return error.InvalidBatchRequest;
     }
+    const replace_seeds = if (root.get("seed_conflict")) |item| policy: {
+        if (item == .null) break :policy false;
+        if (item != .string) return error.InvalidBatchRequest;
+        if (std.mem.eql(u8, item.string, "replace")) break :policy true;
+        if (!std.mem.eql(u8, item.string, "keep")) return error.InvalidBatchRequest;
+        break :policy false;
+    } else false;
     var owned: OwnedBatchRequest = .{ .validate_only = validate_only };
     errdefer owned.deinit(alloc);
     if (root.get("inserts")) |item| if (item != .null) {
-        owned.writes = try parseInserts(alloc, item, true);
+        owned.writes = try parseInserts(alloc, item, replace_seeds);
     };
     if (root.get("deletes")) |item| if (item != .null) {
         owned.deletes = try parseDeletes(alloc, item);
@@ -136,12 +143,7 @@ fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value, planning: ?
     if (root.get("graph_deletes")) |item| if (item != .null) {
         owned.graph_deletes = try parseGraphDeletes(alloc, item);
     };
-    if (root.get("seed_conflict")) |item| if (item != .null) {
-        if (item != .string) return error.InvalidBatchRequest;
-        if (std.mem.eql(u8, item.string, "replace")) {
-            try applyReplaceSeedConflict(alloc, &owned);
-        } else if (!std.mem.eql(u8, item.string, "keep")) return error.InvalidBatchRequest;
-    };
+    if (replace_seeds) try applyTransformSeedDefaults(alloc, &owned);
     const sync_level = if (root.get("sync_level")) |item| if (item == .null) mutation.SyncLevel.propose else try syncLevelFromValue(item) else mutation.SyncLevel.propose;
     owned.req = .{ .writes = owned.writes, .deletes = owned.deletes, .transforms = owned.transforms, .graph_writes = owned.graph_writes, .graph_deletes = owned.graph_deletes, .sync_level = sync_level, .commit_requires = if (root.get("commit_requires")) |item| try mutation.parseCommitRequires(item) else null };
     for (owned.writes) |write| if (isReservedControlKey(write.key)) return error.InvalidBatchRequest;
@@ -240,7 +242,7 @@ fn parseInternalU64(value: std.json.Value) !u64 {
 fn parseInserts(
     alloc: std.mem.Allocator,
     value: std.json.Value,
-    require_document_objects: bool,
+    replace_seeds: bool,
 ) ![]mutation.BatchWrite {
     if (value != .object) return error.InvalidBatchRequest;
     const inserts = value.object;
@@ -260,13 +262,19 @@ fn parseInserts(
         // that contract before storage so every admitted document can be
         // returned through QueryHit._source. Internal decoding stays opaque to
         // preserve replay and movement of durable data written by older nodes.
-        if (require_document_objects and entry.value_ptr.* != .object)
+        if (entry.value_ptr.* != .object)
             return error.InvalidBatchRequest;
         const key = try alloc.dupe(u8, entry.key_ptr.*);
         errdefer alloc.free(key);
         writes[initialized] = .{
             .key = key,
-            .value = try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{}),
+            .value = if (replace_seeds and !entry.value_ptr.object.contains("_seed_conflict")) value: {
+                // The owning table can derive a seed from an ordinary field.
+                var members = try entry.value_ptr.object.clone(alloc);
+                defer members.deinit(alloc);
+                try members.put(alloc, "_seed_conflict", .{ .string = "replace" });
+                break :value try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = members }, .{});
+            } else try std.json.Stringify.valueAlloc(alloc, entry.value_ptr.*, .{}),
         };
         initialized += 1;
     }
@@ -407,41 +415,36 @@ fn parseGraphDeletes(alloc: std.mem.Allocator, value: std.json.Value) ![]mutatio
 /// `_seed_conflict` member so the policy travels with the seeds through
 /// replication and 2PC. A document's own `_seed_conflict` wins. `keep` is the
 /// default and needs no lowering.
-fn applyReplaceSeedConflict(alloc: std.mem.Allocator, owned: *OwnedBatchRequest) !void {
-    for (owned.writes) |*write| {
-        if (std.mem.indexOf(u8, write.value, "_artifacts") == null and std.mem.indexOf(u8, write.value, "_chunks") == null) continue;
-        var parsed = std.json.parseFromSlice(std.json.Value, alloc, write.value, .{ .parse_numbers = false }) catch return error.InvalidBatchRequest;
-        defer parsed.deinit();
-        if (parsed.value != .object) continue;
-        const object = &parsed.value.object;
-        if (!object.contains("_artifacts") and !object.contains("_chunks")) continue;
-        if (object.contains("_seed_conflict")) continue;
-        try object.put(parsed.arena.allocator(), "_seed_conflict", .{ .string = "replace" });
-        const encoded = try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
-        alloc.free(@constCast(write.value));
-        write.value = encoded;
-    }
+fn applyTransformSeedDefaults(alloc: std.mem.Allocator, owned: *OwnedBatchRequest) !void {
+    if (owned.transforms.len == 0) return;
+    // A staged insert or earlier transform already supplied the policy when
+    // its row exists. A subsequent upsert can still create an absent row.
+    var seen = std.StringHashMapUnmanaged(void).empty;
+    defer seen.deinit(alloc);
+    for (owned.writes) |write| try seen.put(alloc, write.key, {});
+    for (owned.deletes) |key| _ = seen.remove(key);
     for (owned.transforms) |*transform| {
-        var seeds = false;
+        const prior = (try seen.getOrPut(alloc, transform.key)).found_existing;
+        if (prior and !transform.upsert) continue;
         for (transform.operations) |operation| {
             const path = if (std.mem.startsWith(u8, operation.path, "$.")) operation.path[2..] else operation.path;
-            if (std.mem.eql(u8, path, "_seed_conflict")) {
-                seeds = false;
-                break;
-            }
-            if (std.mem.startsWith(u8, path, "_artifacts.") or std.mem.startsWith(u8, path, "_chunks.")) seeds = true;
+            if (std.mem.eql(u8, path, "_seed_conflict")) break;
+        } else {
+            try appendTransformSeedDefault(alloc, transform, if (prior) .set_on_insert else .set);
         }
-        if (!seeds) continue;
-        const operations = try alloc.alloc(mutation.TransformOp, transform.operations.len + 1);
-        errdefer alloc.free(operations);
-        const path = try alloc.dupe(u8, "_seed_conflict");
-        errdefer alloc.free(path);
-        const value_json = try alloc.dupe(u8, "\"replace\"");
-        @memcpy(operations[0..transform.operations.len], transform.operations);
-        operations[transform.operations.len] = .{ .op = .set, .path = path, .value_json = value_json };
-        if (transform.operations.len > 0) alloc.free(@constCast(transform.operations));
-        transform.operations = operations;
     }
+}
+
+fn appendTransformSeedDefault(alloc: std.mem.Allocator, transform: *mutation.DocumentTransform, op: mutation.TransformOpType) !void {
+    const operations = try alloc.alloc(mutation.TransformOp, transform.operations.len + 1);
+    errdefer alloc.free(operations);
+    const path = try alloc.dupe(u8, "_seed_conflict");
+    errdefer alloc.free(path);
+    const value_json = try alloc.dupe(u8, "\"replace\"");
+    @memcpy(operations[0..transform.operations.len], transform.operations);
+    operations[transform.operations.len] = .{ .op = op, .path = path, .value_json = value_json };
+    if (transform.operations.len > 0) alloc.free(@constCast(transform.operations));
+    transform.operations = operations;
 }
 
 test "public seed_conflict replace lowers into seeded documents and seed transforms" {
@@ -454,9 +457,8 @@ test "public seed_conflict replace lowers into seeded documents and seed transfo
     for (owned.writes) |write| {
         if (std.mem.indexOf(u8, write.value, "\"_seed_conflict\":\"replace\"") != null) seeded += 1;
     }
-    try std.testing.expectEqual(@as(usize, 1), seeded);
-    try std.testing.expectEqual(@as(usize, 2), owned.transforms[0].operations.len);
-    try std.testing.expectEqualStrings("_seed_conflict", owned.transforms[0].operations[1].path);
+    try std.testing.expectEqual(@as(usize, 2), seeded);
+    try std.testing.expectEqual(@as(usize, 1), owned.transforms[0].operations.len);
     try std.testing.expectError(error.InvalidBatchRequest, parseBatchRequest(a, "{\"seed_conflict\":\"merge\"}"));
 }
 

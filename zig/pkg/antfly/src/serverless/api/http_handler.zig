@@ -6159,10 +6159,6 @@ pub const HttpHandler = struct {
     }
 
     fn acceptNamedOutputs(self: *HttpHandler, declarations: catalog_mod.named_enrichments.Declarations, namespace: []const u8, mutations: []api_types.DocumentMutation, cancellation: CancellationToken, outcomes: *SeedOutcomes, snapshot: ?*SeedRead) !void {
-        if (declarations.configs.len == 0) {
-            for (mutations) |mutation| if (mutation.body) |body| if (try local_artifact_seeds.documentHasSeedMember(self.alloc, body)) return error.UnknownArtifactSeed;
-            return;
-        }
         var local_read = SeedRead{ .point = if (mutations.len == 1) mutations[0].doc_id else null };
         defer local_read.deinit(self.alloc);
         const read = snapshot orelse &local_read;
@@ -6170,8 +6166,13 @@ pub const HttpHandler = struct {
             try cancellation.check();
             const body = mutation.body orelse continue;
             if (mutation.kind != .upsert) continue;
-            try read.open(self, namespace, cancellation, true);
-            const prior = try read.lookupAlloc(self.alloc, mutation.doc_id);
+            const prior = if (declarations.configs.len != 0) prior: {
+                try read.open(self, namespace, cancellation, true);
+                break :prior try read.lookupAlloc(self.alloc, mutation.doc_id);
+            } else prior: {
+                if (!try local_artifact_seeds.documentHasSeedMember(self.alloc, body)) continue;
+                break :prior null;
+            };
             defer if (prior) |bytes| self.alloc.free(bytes);
             var accepted = try named_outputs.acceptAlloc(self.alloc, declarations, mutation.doc_id, prior, body, .keep);
             errdefer accepted.deinit(self.alloc);

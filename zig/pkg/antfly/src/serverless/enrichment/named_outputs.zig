@@ -102,6 +102,7 @@ pub fn acceptAlloc(
         if (entry.value != .string) return error.InvalidArtifactSeed;
         row_policy = artifact_seeds.ConflictPolicy.parse(entry.value.string) orelse return error.InvalidArtifactSeed;
     }
+    if (declarations.configs.len == 0 and artifact_seeds.hasSeedFields(document.object)) return error.UnknownArtifactSeed;
     const incoming_artifacts = try reservedObject(&document, "_artifacts");
     const incoming_chunks = try reservedObject(&document, "_chunks");
     // Acceptance records are private: a client cannot assert them.

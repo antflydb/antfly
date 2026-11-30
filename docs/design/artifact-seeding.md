@@ -176,7 +176,8 @@ Each seeded output has one outcome:
 `seed_conflict: keep | replace` (default `keep`) chooses what a conflict does.
 The public batch lowers a request-level `seed_conflict: replace` into a
 reserved per-document `_seed_conflict` member (a document's own wins), so the
-policy travels with the seeds through replication and 2PC. Under `keep`, a
+policy travels with the seeds through replication and 2PC. This also covers
+ordinary fields that the owning table maps to seeds. Under `keep`, a
 conflict is not applied: the accepted output stays, the rest of the write
 commits, and the item is reported as `conflict` with the existing output's
 origin. Each outcome except `missing` also reports `via: explicit | mapping`:

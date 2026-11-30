@@ -188,7 +188,7 @@ pub fn coalesceKeyValueRequest(
         for (transform.operations) |operation| {
             if (try transform_mod.reservedProjectionOperation(operation)) |reserved| {
                 if (reserved.path.field == .artifacts or reserved.path.field == .chunks) seeds_artifacts = true;
-                try reserved_operations.append(alloc, reserved);
+                if (operation.op != .set_on_insert or base_json == null) try reserved_operations.append(alloc, reserved);
                 continue;
             }
             const graph_path = try transform_mod.graphProjectionPath(operation.path);

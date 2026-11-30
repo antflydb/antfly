@@ -109961,6 +109961,19 @@ test "db artifact seed field mappings accept existing record results before gene
     try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", "short");
     try expectStoredAssetForTest(alloc, &db, "doc:a", "labels_v1", "{\"tags\":[\"x\"]}");
 
+    // Both the plain mapped insert and an ordinary field transform inherit
+    // the public request policy before the owner resolves its declarations.
+    for ([_][]const u8{
+        \\{"seed_conflict":"replace","inserts":{"doc:a":{"body":"report","legacy":{"summary":"replacement"},"legacy_labels":{"tags":["x"]}}}}
+        ,
+        \\{"seed_conflict":"replace","transforms":[{"key":"doc:a","operations":[{"op":"$set","path":"legacy.summary","value":"transformed"}]}]}
+    }, [_][]const u8{ "replacement", "transformed" }) |json, expected| {
+        var batch = try @import("../../api/batch_internal.zig").parseBatchRequest(alloc, json);
+        defer batch.deinit(alloc);
+        try db.batch(batch.req);
+        try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", expected);
+    }
+
     // An explicit seed in the same write wins over the mapping; the empty
     // string is a complete result, distinct from missing.
     {

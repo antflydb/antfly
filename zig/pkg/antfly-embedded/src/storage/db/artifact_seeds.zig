@@ -216,11 +216,9 @@ pub fn extractCanonicalAlloc(alloc: Allocator, object: std.json.ObjectMap) !?[]u
     const artifacts = object.get(artifacts_field);
     const chunks = object.get(chunks_field);
     const conflict = object.get(conflict_field);
-    if (artifacts == null and chunks == null) {
-        // A policy without seeds would be silently meaningless.
-        if (conflict != null) return error.InvalidArtifactSeed;
-        return null;
-    }
+    // A plain source field can supply a mapped seed. Only the owner knows
+    // its declaration, so carry a policy even without explicit output names.
+    if (artifacts == null and chunks == null and conflict == null) return null;
     if (conflict) |value| {
         if (value != .string or ConflictPolicy.parse(value.string) == null) return error.InvalidArtifactSeed;
     }
@@ -1691,7 +1689,7 @@ test "artifact seed conflict policy travels with the seeds" {
     try std.testing.expectEqual(@as(usize, 1), names.len);
 
     for ([_][]const u8{
-        \\{"b":1,"_seed_conflict":"replace"}
+        \\{"b":1,"_seed_conflict":false}
         ,
         \\{"b":1,"_artifacts":{"a":{"value":"x"}},"_seed_conflict":"merge"}
     }) |json| {

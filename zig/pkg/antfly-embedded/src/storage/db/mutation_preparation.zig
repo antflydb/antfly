@@ -1290,7 +1290,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {
                 // Seeds name producer-backed outputs; with no generated targets
                 // they match nothing and must not be dropped silently.
-                for (extracted) |row| if (row.artifact_seeds_json != null) return error.UnknownArtifactSeed;
+                for (extracted) |row| if (row.artifact_seeds_json) |json| {
+                    var seeds = try artifact_seeds.Seeds.parse(alloc, json);
+                    defer seeds.deinit();
+                    if (artifact_seeds.hasSeedFields(seeds.parsed.value.object)) return error.UnknownArtifactSeed;
+                };
                 return .{};
             }
             if (preplanned) |plan| if (plan.catalog == null and plan.rows.len != req.writes.len) return error.InvalidArgument;
