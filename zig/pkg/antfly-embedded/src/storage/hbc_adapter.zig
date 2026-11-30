@@ -2692,9 +2692,7 @@ const ExperimentalPostingReadState = struct {
             budget.deinit();
         }
         if (self.patch_cache_manager) |manager| manager.unregisterReclaimer(self.patch_cache_reclaimer);
-        var values = self.materialized.valueIterator();
-        while (values.next()) |slot| if (slot.owned) if (slot.bytes) |owned| self.alloc.free(owned);
-        self.materialized.deinit(self.alloc);
+        self.deinitMaterialized();
         self.leaf_scan_bytes.deinit(self.alloc);
         self.row_debts.deinit(self.alloc);
         self.row_layouts.deinit(self.alloc);
@@ -3387,8 +3385,81 @@ const ExperimentalPostingReadState = struct {
         try self.replaceMaterialized(posting_id, kind, .{ .bytes = value_bytes, .owned = true });
     }
 
+    fn deinitMaterialized(self: *ExperimentalPostingReadState) void {
+        var values = self.materialized.valueIterator();
+        while (values.next()) |slot| if (slot.owned) if (slot.bytes) |owned| self.alloc.free(owned);
+        self.materialized.deinit(self.alloc);
+    }
+
     fn materializeWal(self: *ExperimentalPostingReadState, wal: *const posting_segment_store_mod.RecoveredWal) !void {
-        for (wal.replay.records.items) |record| switch (record.kind) {
+        const records = wal.replay.records.items;
+        if (records.len < 128 or self.materialized.count() != 0 or builtin.single_threaded)
+            return self.materializeWalLane(records, 0, 1);
+        // Full records already borrow the WAL. Parallel recovery pays off when
+        // mutations must reconstruct their bases through immutable patch chains.
+        var mutations: usize = 0;
+        for (records) |record| {
+            if (record.kind == .mutation) mutations += 1;
+            if (mutations == 32) break;
+        }
+        if (mutations < 32) return self.materializeWalLane(records, 0, 1);
+        try self.materializePartitionedWal(records);
+    }
+
+    fn materializePartitionedWal(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record) !void {
+        const recovery = @import("cold_recovery.zig");
+        const Work = struct {
+            states: [recovery.max_lanes]ExperimentalPostingReadState,
+            errors: [recovery.max_lanes]?anyerror = @splat(null),
+            records: []const vectorindex_posting_wal.Record,
+
+            pub fn runLane(work: *@This(), lane: usize, lanes: usize) void {
+                work.states[lane].materializeWalLane(work.records, lane, lanes) catch |err| {
+                    work.errors[lane] = err;
+                };
+            }
+        };
+        var locked = @import("antfly_platform").allocator.SynchronizedAllocator{ .child = self.alloc };
+        var work: Work = .{ .states = undefined, .records = records };
+        // Each posting has a single owner for its entire ordered replay,
+        // including cross-kind tombstones. Only immutable readers are shared;
+        // their payload verification flags are atomic.
+        for (&work.states) |*state| state.* = .{
+            .alloc = locked.allocator(),
+            .covered_source_sequence = self.covered_source_sequence,
+            .wal_generation = self.wal_generation,
+            .wal_committed_bytes = self.wal_committed_bytes,
+            .retained_segments = self.retained_segments,
+            .segments = self.segments,
+            .vector_directory = self.vector_directory,
+            .quantized_directory = self.quantized_directory,
+        };
+        defer for (&work.states) |*state| state.deinitMaterialized();
+        recovery.run(&work);
+        var total: u32 = 0;
+        for (&work.states, work.errors) |*state, failure| {
+            if (failure) |err| return err;
+            total = try std.math.add(u32, total, state.materialized.count());
+        }
+        try self.materialized.ensureTotalCapacity(self.alloc, total);
+        for (&work.states) |*state| {
+            var it = state.materialized.iterator();
+            while (it.next()) |entry| {
+                self.materialized.putAssumeCapacityNoClobber(entry.key_ptr.*, entry.value_ptr.*);
+                entry.value_ptr.owned = false;
+            }
+        }
+    }
+
+    fn materializeWalLane(self: *ExperimentalPostingReadState, records: []const vectorindex_posting_wal.Record, lane: usize, lanes: usize) !void {
+        for (records) |record| {
+            if (lanes > 1 and record.posting_id % lanes != lane) continue;
+            try self.materializeWalRecord(record);
+        }
+    }
+
+    fn materializeWalRecord(self: *ExperimentalPostingReadState, record: vectorindex_posting_wal.Record) !void {
+        switch (record.kind) {
             .base, .quantized_checkpoint, .posting_state, .node_range, .vector_leaf, .vector_metadata, .index_metadata, .row_chunk => try self.setBorrowed(record.posting_id, record.kind, record.payload),
             .mutation => {
                 if (record.payload.len < 6) return error.CorruptedPostingPatch;
@@ -3453,7 +3524,7 @@ const ExperimentalPostingReadState = struct {
             .index_metadata_tombstone => try self.setBorrowed(record.posting_id, .index_metadata, null),
             .coverage => {},
             .centroid_directory, .commit => return error.UnsupportedExperimentalPostingWalRecord,
-        };
+        }
     }
 };
 
@@ -25379,6 +25450,46 @@ test "posting WAL recovery reconstructs patch bases without pinning the serving 
     try state.materializeWal(&wal);
     try std.testing.expectEqualSlices(u8, &final, (try state.value(41, .base)).?);
     try std.testing.expectEqual(@as(u64, 0), state.patch_cache_accounting.current());
+}
+
+test "partitioned posting WAL recovery preserves patch order and fails atomically" {
+    const a = std.testing.allocator;
+    const original: [1024]u8 = @splat(4);
+    var changed = original;
+    changed[123] = 7;
+    const patch = try vectorindex_posting_wal.encodeReplacementPatchAlloc(a, .base, &original, &changed);
+    defer a.free(patch);
+    var records: [128]vectorindex_posting_wal.Record = undefined;
+    for (0..32) |i| {
+        for ([_]vectorindex_posting_wal.RecordKind{ .base, .mutation, .tombstone, .base }, 0..) |kind, step| {
+            records[step * 32 + i] = .{
+                .kind = kind,
+                .batch_id = 1,
+                .posting_id = i,
+                .source_sequence = step,
+                .payload = switch (step) {
+                    0 => &original,
+                    1 => patch,
+                    2 => &.{},
+                    else => &changed,
+                },
+            };
+        }
+    }
+    const state = try createTestExperimentalPostingReadState(a, &.{});
+    defer {
+        state.deinit();
+        a.destroy(state);
+    }
+    patch[28] ^= 1;
+    try std.testing.expectError(error.PostingPatchResultMismatch, state.materializePartitionedWal(&records));
+    try std.testing.expectEqual(0, state.materialized.count());
+    patch[28] ^= 1;
+    try state.materializePartitionedWal(&records);
+    for (0..32) |i| {
+        try std.testing.expectEqualSlices(u8, &changed, (try state.value(i, .base)).?);
+        try std.testing.expect((try state.value(i, .posting_state)) == null);
+    }
 }
 
 test "posting capture value leases release reconstructed patches at transaction end" {
