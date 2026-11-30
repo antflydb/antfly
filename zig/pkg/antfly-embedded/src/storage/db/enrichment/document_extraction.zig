@@ -1526,6 +1526,7 @@ test "document extraction parses explicit render resolution policy" {
     var adaptive = try parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"model_input\"}}}");
     defer adaptive.deinit(std.testing.allocator);
     try std.testing.expectEqual(pdf.RenderResolutionPolicy.model_input, adaptive.ocr_render_resolution);
+    try std.testing.expectEqual(@as(u16, 2), renderPolicy(adaptive).version);
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"automatic\"}}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":123}}}"));
 }
@@ -2943,13 +2944,20 @@ pub fn verifyChecksumDigestHex(config: Config, digest_hex: []const u8) !void {
 }
 
 pub fn renderPolicy(config: Config) pdf.RenderPolicy {
-    return .{ .sampling = config.ocr_render_sampling, .resolved_profile = config.ocr_render_sampling.profile(), .resolution = config.ocr_render_resolution };
+    return .{
+        // Fixed-DPI pages retain the original pixels. Adaptive PNG candidates
+        // now use bounded encoding and may select different output geometry.
+        .version = if (config.ocr_render_resolution == .model_input) 2 else 1,
+        .sampling = config.ocr_render_sampling,
+        .resolved_profile = config.ocr_render_sampling.profile(),
+        .resolution = config.ocr_render_resolution,
+    };
 }
 
 pub fn hashRenderPolicy(hasher: *std.crypto.hash.sha2.Sha256, config: Config) void {
     if (!config.ocr_enabled) return;
     var version: [2]u8 = undefined;
-    std.mem.writeInt(u16, &version, (RenderPolicy{}).version, .big);
+    std.mem.writeInt(u16, &version, renderPolicy(config).version, .big);
     hashField(hasher, "ocr_render_policy_version", &version);
     hashField(hasher, "ocr_render_sampling", @tagName(config.ocr_render_sampling));
     hashField(hasher, "ocr_render_resolution", @tagName(config.ocr_render_resolution));

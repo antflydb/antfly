@@ -223,6 +223,7 @@ pub const Owner = struct {
     last_id: u64 = 0,
     status: u16 = 0,
     refusal_body: std.ArrayListUnmanaged(u8) = .empty,
+    retry_after_ms: ?*?u64 = null,
     pub fn init(a: A, io: std.Io, view: abi.View, request: []const u8) !Owner {
         try view.retain();
         errdefer view.release();
@@ -244,6 +245,7 @@ pub const Owner = struct {
         // A refusal has no RPC frames. The duplex client cancels the upload
         // once it has read the response, including when the peer closed early.
         if (self.status == 503) return;
+        if (self.status == 429) @import("mod.zig").recordAdmissionRetryAfter(response, self.io, self.retry_after_ms);
         if (self.status != 200) {
             if (self.status == 400 or self.status == 401 or self.status == 403 or self.status == 404 or self.status == 405 or self.status == 415) return error.DocumentStorageNotConfigured;
             return error.InferenceTransportUnavailable;

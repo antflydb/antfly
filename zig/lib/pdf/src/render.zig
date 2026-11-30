@@ -322,7 +322,10 @@ pub fn encodePageRgbaToLimit(
     attempts: u8,
     cancellation: reader.CancellationProbe,
 ) !ResizedPng {
-    var dimension = @max(width, height);
+    const encode_timer = @import("antfly_platform").document_pipeline_metrics.start(.media_encode);
+    defer encode_timer.finish();
+    const source_dimension = @max(width, height);
+    var dimension = source_dimension;
     var remaining = @max(@as(u8, 1), attempts);
     while (true) {
         return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation) catch |err| switch (err) {
@@ -330,7 +333,16 @@ pub fn encodePageRgbaToLimit(
                 remaining -= 1;
                 if (remaining == 0 or dimension <= minimum) return error.RenderedPageOutputTooLarge;
                 // A capped encoder has no complete oversized PNG length to estimate from.
-                dimension = nextOutputDimension(dimension, 0, byte_limit, minimum);
+                // On the last retry, budget for incompressible RGBA scanlines.
+                // A fixed 25% reduction can exhaust the allowed attempts even
+                // when a usable page at or above the configured floor fits.
+                const w = @max(1, @as(u64, width) * dimension / source_dimension);
+                const h = @max(1, @as(u64, height) * dimension / source_dimension);
+                const estimate = if (remaining == 1)
+                    std.math.cast(usize, (w * 4 + 1) *| h +| 128) orelse std.math.maxInt(usize)
+                else
+                    0;
+                dimension = nextOutputDimension(dimension, estimate, byte_limit, minimum);
                 continue;
             },
             else => return err,
@@ -5044,6 +5056,12 @@ test "encoded output retry reaches a bounded byte target from one source raster"
         state ^= state << 5;
         channel.* = @truncate(state);
     }
+
+    // With one resize left, a 48px candidate still greatly exceeds 512
+    // bytes. Use the available range while respecting the 8px quality floor.
+    const bounded = try encodePageRgbaToLimit(alloc, alloc, rgba, width, height, 512, 8, 2, .{});
+    defer alloc.free(bounded.png);
+    try std.testing.expect(bounded.png.len <= 512 and bounded.width >= 8);
 
     const owned_png = try image.png.encodeRgba(alloc, width, height, rgba);
     if (owned_png.len <= 512) {

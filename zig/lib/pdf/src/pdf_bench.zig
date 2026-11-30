@@ -199,7 +199,7 @@ fn benchOcrWindow(alloc: std.mem.Allocator, path: []const u8, policy: pdf.ImageS
         .requested_dpi = 150,
         .sampling = policy,
         .max_output_bytes = limit,
-        .min_output_dimension = 256,
+        .min_output_dimension = 512,
         .max_output_attempts = attempts,
     }}, .{
         .max_inflight_bytes = 256 * 1024 * 1024,

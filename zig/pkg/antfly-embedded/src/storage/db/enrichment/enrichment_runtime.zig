@@ -12923,7 +12923,7 @@ const SharedPdfTransform = struct {
     dpi: u16,
     resolution_policy: @FieldType(document_extraction_mod.Config, "ocr_render_resolution"),
     sampling: document_extraction_mod.ImageSamplingPolicy,
-    policy_version: u16 = (document_extraction_mod.RenderPolicy{}).version,
+    policy_version: u16,
     max_pixels: u64,
     max_dimension: u32,
     width: ?u32,
@@ -12939,6 +12939,7 @@ const SharedPdfTransform = struct {
         return .{
             .dpi = config.ocr_render_dpi,
             .resolution_policy = config.ocr_render_resolution,
+            .policy_version = document_extraction_mod.renderPolicy(config).version,
             .sampling = config.ocr_render_sampling,
             .max_pixels = @min(@min(config.ocr_max_rendered_pixels, @as(u64, config.ocr_max_rendered_dimension) * config.ocr_max_rendered_dimension), pixels),
             .max_dimension = config.ocr_max_rendered_dimension,
@@ -13924,7 +13925,7 @@ const SharedPdfWindowScheduler = struct {
         fn needsTextRecovery(self: *@This(), job: *const Job) bool {
             const text = job.text orelse return false;
             const err = job.err orelse return false;
-            if (isGroupAbort(err) or err == error.QueueFull or err == error.InferenceCapacityUnavailable or err == error.ProviderInvocationCanceled) return false;
+            if (isGroupAbort(err) or err == error.QueueFull or readerHasRetryAfter(err) or err == error.ProviderInvocationCanceled) return false;
             if (generatedTextBatchFailureIsAttributable(.ocr, err, text.requests.len)) return true;
             return text.rasters == null and (malformedGeneratedTextBatchAllowsSequentialIsolation(err) or
                 !shouldYieldRequestError(self.scheduler.runtime, err));
@@ -16490,7 +16491,7 @@ const DocumentPreparationPipeline = struct {
         capabilities: ?inference_work.InferenceCapabilities = null,
         computed: bool = false,
         // Retain a refusal independently of reclaimable page buffers.
-        admission_refusal: ?struct { source_sha: [32]u8, retry_at_ms: ?u64 } = null,
+        admission_refusal: ?struct { cause: anyerror, source_sha: [32]u8, retry_at_ms: ?u64 } = null,
         failure: ?anyerror = null,
         original_first: ?document_extraction_mod.Unit = null,
         consumed: bool = false,
@@ -16628,12 +16629,13 @@ const DocumentPreparationPipeline = struct {
             // A short diagnostic fingerprint is not a cache correctness proof.
             return cached.ptr == bytes.ptr and cached.len == bytes.len;
         }
-        fn refuseAdmission(self: *@This(), delay_ms: ?u64) anyerror {
+        fn refuseAdmission(self: *@This(), cause: anyerror, delay_ms: ?u64) anyerror {
             self.admission_refusal = .{
+                .cause = cause,
                 .source_sha = self.source.?.entry().content_sha256,
                 .retry_at_ms = if (delay_ms) |delay| self.context.active_provider_guard.clock.nowRealtimeMs() +| delay else null,
             };
-            return error.InferenceCapacityUnavailable;
+            return cause;
         }
         fn computeFirstPage(self: *@This(), producer: asset_producer_mod.Producer) !void {
             const capabilities = self.capabilities orelse return;
@@ -16678,7 +16680,7 @@ const DocumentPreparationPipeline = struct {
                 const executor = producer.withInvocationContext(execution_context);
                 var produced = (if (self.raster) executor.produceBorrowedRasterBatchReported(a, &.{request}, &rasters) else executor.produceBatchReported(a, &.{request})) catch |err| {
                     try checkCancellation(self);
-                    if (err == error.InferenceCapacityUnavailable) return self.refuseAdmission(retry_after_ms);
+                    if (readerHasRetryAfter(err)) return self.refuseAdmission(err, retry_after_ms);
                     return err;
                 };
                 defer produced.deinit(a);
@@ -16686,8 +16688,8 @@ const DocumentPreparationPipeline = struct {
                 try produced.validateForRequests(&.{request});
                 if (produced.items[0].result == .item_error) {
                     const failure = produced.items[0].result.item_error;
-                    if (failure.cause == error.InferenceCapacityUnavailable and failure.retryable)
-                        return self.refuseAdmission(failure.retry_after_ms orelse retry_after_ms);
+                    if (readerHasRetryAfter(failure.cause) and failure.retryable)
+                        return self.refuseAdmission(failure.cause, failure.retry_after_ms orelse retry_after_ms);
                     return;
                 }
                 const executed_revision = produced.executed_model_revision orelse return;
@@ -16826,8 +16828,8 @@ const DocumentPreparationPipeline = struct {
                 std.mem.eql(u8, &refusal.source_sha, &sourceRecordDigest(source_bytes)))
             {
                 try checkAssetInvocationOwner(self.runtime, self.runtime.active_provider_guard, producer.invocation_context);
-                noteExtractionRetry(self.runtime, policy.retry_fingerprint, .ocr, error.InferenceCapacityUnavailable, if (refusal.retry_at_ms) |at| at - now else null);
-                return error.InferenceCapacityUnavailable;
+                noteExtractionRetry(self.runtime, policy.retry_fingerprint, .ocr, refusal.cause, if (refusal.retry_at_ms) |at| at - now else null);
+                return refusal.cause;
             }
         }
     }
@@ -20901,7 +20903,7 @@ fn partitionAssetProducerBatchByTransport(a: Allocator, items: []AssetProducerBa
 
 fn flushTextAssetProducerBatchItems(
     runtime: *EnrichmentRuntime,
-    producer: asset_producer_mod.Producer,
+    base_producer: asset_producer_mod.Producer,
     items: []AssetProducerBatchItem,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
@@ -20911,8 +20913,12 @@ fn flushTextAssetProducerBatchItems(
     defer runtime.alloc.free(requests);
     for (items, 0..) |*item, idx| requests[idx] = item.asRequest();
 
+    var retry_after_ms: ?u64 = null;
+    var context = base_producer.invocation_context;
+    context.retry_after_ms = &retry_after_ms;
+    const producer = base_producer.withInvocationContext(context);
     const can_batch = assetProducerCanBatchGuarded(runtime, producer, runtime.alloc, requests) catch |err| {
-        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err);
+        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err, retry_after_ms);
         if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
         return try flushAssetProducerBatchSequential(runtime, producer, items, window, scope);
     };
@@ -20921,7 +20927,7 @@ fn flushTextAssetProducerBatchItems(
 
     var produced_batch = assetProducerProduceBatchReportedGuarded(runtime, producer, runtime.alloc, requests) catch |err| {
         if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
-        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err);
+        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err, retry_after_ms);
         // Batch execution is an optimization boundary, not a logical repair
         // identity. Fall back immediately so durable retry ownership belongs to
         // each source request and cannot oscillate between batch and singleton
@@ -20981,10 +20987,10 @@ fn noteParkedRequests(runtime: *EnrichmentRuntime, scheduler: *ScopedReplay, err
 fn deferWholeAssetBatch(err: anyerror) bool {
     // A whole invocation refused admission. Trying each item immediately
     // would repeat the same overloaded call without isolating bad input.
-    return err == error.ProviderInvocationCanceled or err == error.QueueFull or err == error.InferenceCapacityUnavailable;
+    return err == error.ProviderInvocationCanceled or err == error.QueueFull or readerHasRetryAfter(err);
 }
 
-fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Producer, items: []AssetProducerBatchItem, window: *GeneratedReplayWindow, scope: *FailureScope, cause: anyerror) !void {
+fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Producer, items: []AssetProducerBatchItem, window: *GeneratedReplayWindow, scope: *FailureScope, cause: anyerror, delay_ms: ?u64) !void {
     var outcome: AssetBatchOutcome = .{};
     var pending: std.ArrayListUnmanaged(ScopedReplay.ParkMember) = .empty;
     defer pending.deinit(runtime.alloc);
@@ -20994,6 +21000,7 @@ fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Prod
     for (items) |*item| {
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
         scope.enterAsset(item);
+        if (readerHasRetryAfter(cause)) setRetryAfterHintFor(runtime, scope.fingerprint, delay_ms);
         if (try scope.shouldYieldWithPending(runtime, cause, &pending)) {
             outcome.deferRetry(scope, cause);
         } else try terminal.append(runtime.alloc, .{ .item = item, .attempt = scope.attemptNumber(runtime) });
@@ -21069,7 +21076,7 @@ fn flushIndexDocumentBatch(runtime: *EnrichmentRuntime, producer: asset_producer
             try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
             scope.enterAsset(item);
             const bytes = result catch |err| {
-                if (err == error.InferenceCapacityUnavailable) setRetryAfterHintFor(runtime, scope.fingerprint, task.retry_after_ms);
+                if (readerHasRetryAfter(err)) setRetryAfterHintFor(runtime, scope.fingerprint, task.retry_after_ms);
                 if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
                 if (try scope.shouldYield(runtime, err)) {
                     outcome.deferRetry(scope, err);
@@ -21105,7 +21112,11 @@ fn flushAssetProducerBatchSequential(
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
         scope.enterAsset(item);
         const request = item.asRequest();
-        const produced = assetProducerProduceGuarded(runtime, producer, runtime.alloc, request) catch |err| {
+        var retry_after_ms: ?u64 = null;
+        var context = producer.invocation_context;
+        context.retry_after_ms = &retry_after_ms;
+        const produced = assetProducerProduceGuarded(runtime, producer.withInvocationContext(context), runtime.alloc, request) catch |err| {
+            if (readerHasRetryAfter(err)) setRetryAfterHintFor(runtime, scope.fingerprint, retry_after_ms);
             if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
             if (try scope.shouldYield(runtime, err)) {
                 outcome.deferRetry(scope, err);
@@ -37042,7 +37053,7 @@ fn pdfPageEmbeddingSourceHash(
     hasher.update(content_sha256);
     updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(page_number));
     updatePdfPageEmbeddingHashInt(&hasher, u16, render_config.ocr_render_dpi);
-    updatePdfPageEmbeddingHashInt(&hasher, u16, (document_extraction_mod.RenderPolicy{}).version);
+    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.renderPolicy(render_config).version);
     updatePdfPageEmbeddingHashInt(&hasher, u16, @backingInt(render_config.ocr_render_sampling));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @backingInt(render_config.ocr_render_resolution));
     updatePdfPageEmbeddingHashInt(&hasher, u64, render_config.ocr_max_rendered_pixels);
@@ -40909,7 +40920,7 @@ pub fn documentExtractionFailureCauseAlloc(alloc: Allocator, manifest_json: []co
         if (message != .string or message.string.len == 0) continue;
         // Unit warnings read "<method> failed: <ErrorName>".
         const name = extraction_completion.unitFailureCode(message.string);
-        if (name.len > 0) return try alloc.dupe(u8, name);
+        if (extraction_completion.isUnitFailureCode(name)) return try alloc.dupe(u8, name);
     }
     return null;
 }
@@ -40917,7 +40928,7 @@ pub fn documentExtractionFailureCauseAlloc(alloc: Allocator, manifest_json: []co
 test "empty document extraction reports the OCR unit failure cause" {
     const a = std.testing.allocator;
     const cause = (try documentExtractionFailureCauseAlloc(a,
-        \\{"chunk_count":0,"ocr_failed_count":1,"ocr_failure_details":[{"unit_id":"image:000001","retained_method":"ocr_pending","error_message":"ocr_text failed: ResourceLimitExceeded","retryable":false}]}
+        \\{"chunk_count":0,"ocr_failed_count":2,"ocr_failure_details":[{"error_message":"OCR failed without a recorded cause"},{"unit_id":"image:000001","retained_method":"ocr_pending","error_message":"ocr_text failed: ResourceLimitExceeded; inspect render policy","retryable":false}]}
     )).?;
     defer a.free(cause);
     try std.testing.expectEqualStrings("ResourceLimitExceeded", cause);
@@ -50828,15 +50839,17 @@ test "asset batch fallback keeps the logical request retry budget" {
     try std.testing.expectEqual(@as(usize, 1), failure_capture.count);
 
     producer_impl.negotiation_error = null;
-    producer_impl.batch_error = error.InferenceCapacityUnavailable;
-    for ([_][]const u8{ "doc:4", "doc:5" }) |key| {
-        try third.append(alloc, try TestItem.make(alloc));
-        third.items[third.items.len - 1].request.doc_key = key;
+    for ([_]anyerror{ error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }, 4..) |refusal, batch_count| {
+        producer_impl.batch_error = refusal;
+        for ([_][]const u8{ "doc:4", "doc:5" }) |key| {
+            try third.append(alloc, try TestItem.make(alloc));
+            third.items[third.items.len - 1].request.doc_key = key;
+        }
+        var capacity_scope = FailureScope{};
+        try std.testing.expectError(refusal, flushAssetProducerBatch(&runtime, &third, &window, &capacity_scope));
+        try std.testing.expectEqual(batch_count, producer_impl.batch_count);
+        try std.testing.expectEqual(@as(usize, 2), producer_impl.single_count);
     }
-    var capacity_scope = FailureScope{};
-    try std.testing.expectError(error.InferenceCapacityUnavailable, flushAssetProducerBatch(&runtime, &third, &window, &capacity_scope));
-    try std.testing.expectEqual(@as(usize, 4), producer_impl.batch_count);
-    try std.testing.expectEqual(@as(usize, 2), producer_impl.single_count);
 
     producer_impl.batch_error = error.Cancelled;
     var scheduler = try ScopedReplay.load(&runtime);
@@ -56878,7 +56891,7 @@ test "document preparation computed reuse requires exact source policy and live 
     runtime.clock = clock.clock();
     runtime.retry_scheduler = null;
     runtime.retry_after_hint_ms = 0;
-    job.admission_refusal = .{ .source_sha = source.entry().content_sha256, .retry_at_ms = runtime.clock.nowRealtimeMs() + 120_000 };
+    job.admission_refusal = .{ .cause = error.InferenceCapacityUnavailable, .source_sha = source.entry().content_sha256, .retry_at_ms = runtime.clock.nowRealtimeMs() + 120_000 };
     var sibling = job.requested_policy;
     sibling.retry_fingerprint = 40;
     try pipeline.checkPrefetchAdmission(producer, job.config, sibling, bytes);
@@ -56887,6 +56900,8 @@ test "document preparation computed reuse requires exact source policy and live 
     clock.advanceMs(3000);
     try std.testing.expectError(error.InferenceCapacityUnavailable, pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes));
     try std.testing.expectEqual(@as(u64, 117_000), runtime.retry_after_hint_ms);
+    job.admission_refusal.?.cause = error.InferenceUpstreamRateLimited;
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes));
     clock.advanceMs(117_000);
     try pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes);
     job.admission_refusal = null;
@@ -56915,7 +56930,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
     const a = std.testing.allocator;
     const Fake = struct {
         calls: usize = 0,
-        refuse: bool = false,
+        refusal: ?anyerror = null,
         executed_revision: ?[32]u8 = @splat(1),
         fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
             return error.UnexpectedSerialCall;
@@ -56926,9 +56941,9 @@ test "document preparation enforces execution bytes pixels provider guards and O
         fn rasterContext(ptr: *anyopaque, alloc: Allocator, requests: []const asset_producer_mod.Request, rasters: []const antfly_image.BorrowedRasterAttachment, context: asset_producer_mod.InvocationContext) !asset_producer_mod.ProducedBatch {
             try std.testing.expectEqual(@as(?[32]u8, @splat(1)), context.expected_model_revision);
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.refuse) {
+            if (self.refusal) |err| {
                 context.retry_after_ms.?.* = 90_000;
-                return error.InferenceCapacityUnavailable;
+                return err;
             }
             return raster(ptr, alloc, requests, rasters);
         }
@@ -57003,14 +57018,17 @@ test "document preparation enforces execution bytes pixels provider guards and O
     var source = try cache.adoptOwned("https://example.test/scan.pdf", null, .{ .data = try a.dupe(u8, "scan"), .content_type = try a.dupe(u8, "application/pdf") });
     defer source.deinit();
     job.source = source;
-    fake.refuse = true;
-    const started_ms = job.context.active_provider_guard.clock.nowRealtimeMs();
-    try std.testing.expectError(error.InferenceCapacityUnavailable, job.computeFirstPage(producer));
-    try std.testing.expectEqual(source.entry().content_sha256, job.admission_refusal.?.source_sha);
-    try std.testing.expect(job.admission_refusal.?.retry_at_ms.? >= started_ms + 90_000);
-    job.original_first.?.deinit(owned);
-    job.original_first = null;
-    fake.refuse = false;
+    for ([_]anyerror{ error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }) |err| {
+        fake.refusal = err;
+        const started_ms = job.context.active_provider_guard.clock.nowRealtimeMs();
+        try std.testing.expectError(err, job.computeFirstPage(producer));
+        try std.testing.expectEqual(err, job.admission_refusal.?.cause);
+        try std.testing.expectEqual(source.entry().content_sha256, job.admission_refusal.?.source_sha);
+        try std.testing.expect(job.admission_refusal.?.retry_at_ms.? >= started_ms + 90_000);
+        job.original_first.?.deinit(owned);
+        job.original_first = null;
+    }
+    fake.refusal = null;
     // The provider claims pinning support, but missing or different actual
     // execution identity must never make speculative output reusable. This
     // also covers discovery A -> execution B -> discovery A rollback.

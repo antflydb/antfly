@@ -156,13 +156,16 @@ Reproduce the encoded transport with the release's `lib-pdf-bench`:
 ```sh
 lib-pdf-bench render-ocr-window page.pdf auto 8388608 1
 lib-pdf-bench render-ocr-window page.pdf pdf 8388608 1
-lib-pdf-bench render-ocr-window page.pdf auto 8388608 8
+lib-pdf-bench render-ocr-window page.pdf auto 8388608 4
 ```
 
 The command renders the first page at 150 requested DPI. One attempt preserves
 the planned geometry and reports `RenderedPageOutputTooLarge` if encoding cannot
 fit. Multiple attempts exercise bounded resampling from the original pixels.
-The database uses one attempt for `requested_dpi`. For a model-adaptive recipe,
+The database uses one attempt for `requested_dpi` and four for `model_input`.
+Both the command and the database use a 512-pixel resampling floor.
+Adaptive OCR recipes now record render policy version 2 because bounding the
+encoder can change the pixels sent to the reader. For a model-adaptive recipe,
 check the effective DPI and legibility of small text before accepting its output.
 Changing sampling or the reader revision can change artifact identity. Qualify
 those changes on a sample table before altering a populated corpus.
