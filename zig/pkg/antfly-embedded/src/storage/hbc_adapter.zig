@@ -26519,7 +26519,9 @@ test "partitioned posting WAL recovery preserves patch order and fails atomicall
             };
         }
     }
-    const state = try createTestExperimentalPostingReadState(a, &.{});
+    const checkpoint = try buildTestExperimentalPostingSegment(a, 0, .base, 0, &original);
+    defer a.free(checkpoint);
+    const state = try createTestExperimentalPostingReadState(a, &.{checkpoint});
     defer {
         state.deinit();
         a.destroy(state);
