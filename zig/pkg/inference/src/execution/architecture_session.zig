@@ -12822,7 +12822,7 @@ test "optional receiver cleanup capacity declines before work and releases its r
     const destination = Session{ .ptr = &probe, .vtable = undefined, .model_lifetime = &model, .execution_gate = &model.execution_gate };
     var sink = try model.retainRetirementSink();
     defer sink.release();
-    var guards: [64]Sink.Guard = undefined;
+    var guards: [Sink.epoch_capacity]Sink.Guard = undefined;
     var initialized: usize = 0;
     defer while (initialized != 0) {
         initialized -= 1;

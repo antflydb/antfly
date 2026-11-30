@@ -22,18 +22,19 @@ const retirement = @import("resource_retirement.zig");
 const platform = @import("antfly_platform");
 const metadata_allocator = platform.allocator.processAllocator(platform.allocator.concurrentFallback());
 
+/// A cleanup record per registered reader page, plus the resident epoch
+/// and its reserved successor.
+pub const epoch_capacity = @import("reader_pool.zig").Pool.max_capacity + 2;
+
 const Owner = struct {
-    // A model may retain one cleanup record for each registered reader
-    // page. Leave room for the resident epoch and its reserved successor.
-    const capacity = @import("reader_pool.zig").Pool.max_capacity + 2;
     allocator: std.mem.Allocator,
     identity: u64,
     references: std.atomic.Value(usize) = .init(1),
     mutex: std.atomic.Mutex = .unlocked,
     closed: bool = false,
     next_nonce: u64 = 1,
-    free_records: std.StaticBitSet(capacity) = .full,
-    records: [capacity]Record = @splat(.{}),
+    free_records: std.StaticBitSet(epoch_capacity) = .full,
+    records: [epoch_capacity]Record = @splat(.{}),
 
     const Record = struct {
         owner: *Owner = undefined,
@@ -378,7 +379,7 @@ test "retirement sink seals exact epochs without waiting for later outer gates" 
 test "retirement sink rejects stale reused epoch nonce and exhausts bounded metadata honestly" {
     var sink = try Ref.createWithAllocator(std.testing.allocator);
     defer sink.release();
-    var guards: [Owner.capacity]Guard = undefined;
+    var guards: [epoch_capacity]Guard = undefined;
     var count: usize = 0;
     defer for (guards[0..count]) |*guard| guard.finish();
     while (count < guards.len) : (count += 1) guards[count] = try sink.enter();
