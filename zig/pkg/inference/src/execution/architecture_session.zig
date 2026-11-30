@@ -5876,7 +5876,7 @@ fn denseWhisperPreparationModelData(session: Session) ?*const anyopaque {
 
 fn prepareColdNativeWhisperWithInitial(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, config: whisper_mod.Config, geometry: whisper_arch.CacheGeometry, base: *const @import("../backends/session.zig").RunPermit, encoder: ColdWhisperEncoder, declared_initial_rows: ?usize) !?*ColdNativeWhisper {
     const initial_rows = if (declared_initial_rows) |rows|
-        if (whisper_arch.PreparedSingleToken.supportsInitialRows(config, rows)) rows else null
+        if (rows > 1 and whisper_arch.PreparedSingleToken.supportsInitialRows(config, rows)) rows else null
     else
         null;
     // A declined optional phase retires before the constructor retries.
@@ -6092,14 +6092,22 @@ const WhisperConstructionObservation = struct {
         const stats = owner.dense_decoder_definitions.trySnapshot();
         self.templates = .{ .scope = .model_whisper_cache_lifetime_at_constructor_observation, .phase = .decode_prefix, .availability = if (stats != null) .sampled else .busy, .stats = stats };
     }
-    fn prepared(self: *@This(), session: Session, cold: ?*ColdNativeWhisper, requested_initial: bool) void {
+    fn prepared(self: *@This(), session: Session, cold: ?*ColdNativeWhisper, requested_rows: ?usize) void {
         self.program.outcome = if (cold != null) .prepared else .declined;
         if (enabled(session)) if (cold) |owner| {
             const program = &owner.program.?;
             const definition = program.schedule.definition;
             const decode_bytes: ?usize = if (definition.shared) |shared| shared.admittedAmounts().host_scratch_bytes else null;
             var initial_bytes: ?usize = null;
-            if (requested_initial) self.program.initial_outcome = if (owner.initial_admission_declined) .admission_pressure else if (program.initial != null) .prepared else .unsupported;
+            if (requested_rows) |rows| {
+                if (rows == 1) {
+                    self.program.initial_outcome = .reused_decode;
+                    self.program.initial_query_rows = 1;
+                    initial_bytes = 0;
+                } else {
+                    self.program.initial_outcome = if (owner.initial_admission_declined) .admission_pressure else if (program.initial != null) .prepared else .unsupported;
+                }
+            }
             if (program.initial) |initial| {
                 self.program.producer = .whisper_dense_decoder_schedule;
                 self.program.initial_query_rows = initial.tokens.len;
@@ -6174,7 +6182,7 @@ fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, con
             },
         }
     };
-    observation.prepared(session, cold, options.expected_initial_query_rows != null);
+    observation.prepared(session, cold, options.expected_initial_query_rows);
     return cold;
 }
 
@@ -6339,7 +6347,7 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     // A foreign CUDA tensor becomes a destination operand only after import
     // under its receiver gate. That route owns the copy and source fence.
     var cold = if (foreign_cuda) cold: {
-        construction_observation.prepared(session, null, options.expected_initial_query_rows != null);
+        construction_observation.prepared(session, null, options.expected_initial_query_rows);
         break :cold null;
     } else try optionalColdNativeWhisper(session, allocator, control, config, geometry, &base, encoder, construction_observation, options);
     defer if (cold) |prepared| prepared.destroy(.{ .boundary = if (cleanup) |*owner| owner.boundary() else null });
@@ -12059,7 +12067,7 @@ test "native incremental actual Metal owned provider preserves source lease and 
             return error.ExpectedPreparedResidentWhisper;
         }
         try std.testing.expectEqual(.prepared, observation.program.outcome);
-        try std.testing.expect(decoder.cache.native_program.?.initial != null);
+        try std.testing.expectEqual(initial_rows > 1, decoder.cache.native_program.?.initial != null);
         const templates = observation.templates orelse return error.MissingDefinitionLifetimeStatistics;
         try std.testing.expectEqual(.decode_prefix, templates.phase);
         try std.testing.expectEqual(.sampled, templates.availability);
@@ -13219,24 +13227,24 @@ test "Metal Whisper prepared initial rows and decode match ordinary execution" {
     try session.installOwnedExecutionGate(a);
     const hidden = [_]f32{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 };
     const control = InferenceExecutionControl{ .io = std.testing.io, .native_call_policy = .in_process };
-    for ([_]?usize{ 2, null }) |declared_rows| {
+    for ([_]?usize{ 2, 1, null }) |declared_rows| {
         var decoder = (try IncrementalDecoderAdapter.fromHostPrepared(session, a, control, &hidden, 2, .{ .expected_initial_query_rows = declared_rows })) orelse return error.MissingWhisperDecoder;
         defer decoder.deinit();
         const program = if (decoder.cache.native_program) |*value| value else return error.MissingPreparedWhisperSchedule;
-        if (declared_rows != null) {
+        if (declared_rows == 2) {
             const initial = if (program.initial) |phase| phase.schedule else return error.MissingPreparedWhisperInitialSchedule;
             try std.testing.expectEqual(@as(usize, 0), initial.selected.pool.regions.len);
         } else try std.testing.expect(program.initial == null);
         var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
         defer reference.deinit(&decoder.cb.backend);
-        const first: []const i64 = if (declared_rows == null) &.{1} else &.{ 0, 1 };
+        const first: []const i64 = if (declared_rows == 2) &.{ 0, 1 } else &.{1};
         for ([_][]const i64{ first, &.{2}, &.{3} }, 0..) |tokens, index| {
             const before = program.schedule.frame.?.stats.dispatches;
             const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, decoder.config, tokens, &reference);
             defer a.free(expected);
             const actual = try decoder.step(tokens);
             defer a.free(actual);
-            if (index != 0 or declared_rows == null) try std.testing.expect(program.schedule.frame.?.stats.dispatches > before);
+            if (index != 0 or declared_rows != 2) try std.testing.expect(program.schedule.frame.?.stats.dispatches > before);
             try std.testing.expectEqual(expected.len, actual.len);
             for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
         }
@@ -22098,7 +22106,30 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
     try addSecondWhisperFixtureLayer(arch, std.testing.allocator);
     const cfg = arch.arch_config.whisper;
     const hidden = [_]f32{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 };
-    for ([_]usize{ 1, 2, 3, 2, 2 }) |rows| {
+    {
+        var decoder = (try IncrementalDecoderAdapter.fromHostPrepared(session, a, null, &hidden, 2, .{ .expected_initial_query_rows = 1 })).?;
+        defer decoder.deinit();
+        const program = &decoder.cache.native_program.?;
+        try std.testing.expect(program.initial == null);
+        const report = observed.snapshot().?.report.?.native_program_construction.?;
+        try std.testing.expectEqual(.reused_decode, report.initial_outcome.?);
+        try std.testing.expectEqual(@as(usize, 1), report.initial_query_rows.?);
+        try std.testing.expect(report.initial_definition_templates == null);
+        try std.testing.expectEqual(@as(usize, 0), report.metadata.?.initial_definition_host_scratch_bytes.?);
+        try std.testing.expectEqual(report.metadata.?.decode_definition_host_scratch_bytes, report.metadata.?.shared_definition_host_scratch_bytes);
+        try std.testing.expectEqual(@as(u64, 0), arch.dense_decoder_initial_definitions.stats.builds);
+        var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 2);
+        defer reference.deinit(&decoder.cb.backend);
+        for ([_]i64{ 0, 1 }) |token| {
+            const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, &.{token}, &reference);
+            defer a.free(expected);
+            const actual = try decoder.step(&.{token});
+            defer a.free(actual);
+            try std.testing.expectEqualSlices(f32, expected, actual);
+            try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
+        }
+    }
+    for ([_]usize{ 2, 3, 2, 2 }) |rows| {
         var decoder = (try IncrementalDecoderAdapter.fromHostPrepared(session, a, null, &hidden, 2, .{ .expected_initial_query_rows = rows })).?;
         defer decoder.deinit();
         const program = &decoder.cache.native_program.?;

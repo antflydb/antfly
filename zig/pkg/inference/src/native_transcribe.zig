@@ -389,7 +389,28 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
         const logits = try decoder.step(&tokens);
         defer task_allocator.free(logits);
         try std.testing.expectEqual(cfg.vocab_size, logits.len);
-        try std.testing.expectEqual(initial.schedule.steps.len, initial.schedule.cursor);
+        try std.testing.expectEqual(tokens.len, decoder.positions());
+        if (decoder.cache.native_program.?.initial) |remaining| {
+            try std.testing.expectEqual(remaining.schedule.steps.len, remaining.schedule.cursor);
+        }
+    }
+    {
+        const whisper = @import("architectures/whisper.zig");
+        var decoder = (try Adapter.fromHostPrepared(model.session, a, control, hidden, 8, .{ .expected_initial_query_rows = 1 })) orelse return error.MissingWhisperDecoder;
+        defer decoder.deinit();
+        const program = decoder.cache.native_program orelse return error.MissingPreparedWhisperSchedule;
+        try std.testing.expect(program.initial == null);
+        var reference = try whisper.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 8);
+        defer reference.deinit(&decoder.cb.backend);
+        for (tokens[0..2]) |token| {
+            const expected_row = try whisper.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, &.{token}, &reference);
+            defer a.free(expected_row);
+            const actual_row = try decoder.step(&.{token});
+            defer a.free(actual_row);
+            try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
+            try std.testing.expectEqual(expected_row.len, actual_row.len);
+            for (expected_row, actual_row) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.01);
+        }
     }
     const expected = blk: {
         var ordinary = (try Adapter.fromHostPrepared(model.session, a, control, hidden, 8, .{})) orelse return error.MissingWhisperDecoder;
@@ -411,7 +432,10 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
         defer a.free(actual);
         try std.testing.expectEqual(expected.len, actual.len);
         for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.01);
-        try std.testing.expectEqual(initial.schedule.steps.len, initial.schedule.cursor);
+        try std.testing.expectEqual(tokens.len, decoder.positions());
+        if (decoder.cache.native_program.?.initial) |remaining| {
+            try std.testing.expectEqual(remaining.schedule.steps.len, remaining.schedule.cursor);
+        }
     }
 }
 
@@ -482,7 +506,7 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
         for ([_][]const u8{ "quick", "brown", "fox", "lazy", "dog" }) |word|
             try std.testing.expect(std.mem.indexOf(u8, result.text, word) != null);
         try writeResultJson(a, std.mem.span(model_dir), result.text, result.language, result.timing);
-        if (expected_text == null) expected_text = try a.dupe(u8, result.text);
+        if (expected_text) |first| try std.testing.expectEqualStrings(first, result.text) else expected_text = try a.dupe(u8, result.text);
     }
     var cpu_sessions = backends.SessionManager.initWithIo(a, std.testing.io);
     cpu_sessions.native_call_policy = .in_process;

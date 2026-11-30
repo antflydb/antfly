@@ -171,7 +171,7 @@ pub const NativeProgramConstruction = struct {
     outcome: enum { not_attempted, declined, prepared, failed },
     error_name: ?Text = null,
     /// Cold result for an explicitly requested causal prefill phase.
-    initial_outcome: ?enum { prepared, unsupported, admission_pressure } = null,
+    initial_outcome: ?enum { prepared, unsupported, admission_pressure, reused_decode } = null,
     initial_query_rows: ?usize = null,
     /// Independently sampled initial-phase cache; not an atomic two-cache view.
     initial_definition_templates: ?NativeDefinitionTemplates = null,

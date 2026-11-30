@@ -4886,3 +4886,12 @@ capture retention across a failed replacement.
 These runs resolve the large median swings in the earlier mixed-model
 shared-GPU sweep. E2B audio still differs by one generated word from the
 issue baseline. Its current result agrees with recent main.
+
+A declared one-row Whisper prompt now uses the same decode definition,
+admission and frame at position zero and on continuation. The constructor
+reports the reused decode phase and zero additional initial-definition
+bytes. Multirow causal prefill retains its separate frame and packed QKV
+schedule. Five synthetic CPU/Metal checks passed, followed by two physical
+M4 Max checks using a resident provider and the released Whisper Small
+checkpoint. The released test compared both single-token steps to ordinary
+logits within 0.01 and exercised the twelve-layer packed prefill.
