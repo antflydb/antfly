@@ -18,6 +18,7 @@
 const std = @import("std");
 const ops = @import("../ops/ops.zig");
 const state_mod = @import("decode_state_runtime.zig");
+const forward = @import("decoder_forward.zig");
 const gated = @import("../backends/decoder_gated_runtime.zig");
 const model_mod = @import("../models/gpt.zig");
 const Cleanup = @import("cleanup_context.zig").Context;
@@ -35,7 +36,7 @@ pub const Context = struct {
     prefetch_drain_budget: usize = 4,
     boundary: ?*const @import("retirement_sink.zig").Epoch = null,
 
-    fn cleanup(self: Context) Cleanup {
+    pub fn cleanup(self: Context) Cleanup {
         return .{ .boundary = self.boundary, .operation = self.backend.operationToken() };
     }
 
@@ -109,6 +110,7 @@ pub const Readback = struct {
     pending: ?ops.PendingI32ScalarDownload,
     reserved_position: bool = false,
     lookahead: ?ops.CT = null,
+    uncertain_lookahead: bool = false,
 
     pub fn begin(context: Context, candidate: ops.CT) !?Readback {
         var observation = @import("pending_observation.zig").Span.begin(context.observation);
@@ -128,9 +130,20 @@ pub const Readback = struct {
         return reserveGeneratedPosition(self.context, &self.reserved_position);
     }
 
-    pub fn retainLookahead(self: *Readback, tensor: ops.CT) !void {
+    fn retainLookahead(self: *Readback, tensor: ops.CT) !void {
         if (self.lookahead != null) return error.InvalidPendingDecodeStep;
         self.lookahead = tensor;
+    }
+
+    pub fn encodeLookahead(self: *Readback, runtime: *forward.Runtime, request: forward.PendingCandidateRequest, input_owner: *?ops.CT, events: *forward.PendingCandidateEvents) !bool {
+        if (!self.reserved_position or self.lookahead != null or self.uncertain_lookahead) return error.InvalidPendingDecodeStep;
+        self.lookahead = self.observation.call(self.context.backend, .encode_next, .unavailable, forward.Runtime.pendingTensorCandidate, .{ runtime, self.context.state, request, input_owner, events }) catch |err| {
+            // An eligible forward may have submitted a KV write before failing
+            // to publish its result. Its stream still owns the reserved position.
+            self.uncertain_lookahead = events.tensor_route == .eligible;
+            return err;
+        };
+        return self.lookahead != null;
     }
 
     pub fn resolve(self: *Readback) !usize {
@@ -156,13 +169,15 @@ pub const Readback = struct {
     }
 
     pub fn discardLookahead(self: *Readback) !void {
-        const tensor = self.lookahead orelse return;
+        if (self.lookahead == null and !self.uncertain_lookahead) return;
         const backend = self.context.backend;
-        // A scalar readback may have completed before the speculative KV write.
-        // CUDA eager eval can skip synchronization, so use its stream fence.
-        if (backend.vtable.synchronize != null) try backend.synchronize() else try backend.evalTensor(tensor);
-        self.lookahead = null;
-        backend.free(tensor);
+        if (backend.vtable.synchronize != null) {
+            try self.observation.call(backend, .drain, .driver_await_returned, ops.ComputeBackend.synchronize, .{backend});
+        } else if (self.lookahead) |tensor| {
+            try self.observation.call(backend, .drain, .unavailable, ops.ComputeBackend.evalTensor, .{ backend, tensor });
+        } else return error.PendingDecodeFenceUnavailable;
+        self.uncertain_lookahead = false;
+        if (self.takeLookahead()) |tensor| backend.freeWithCleanup(tensor, self.context.cleanup());
     }
 
     pub fn rollback(self: *Readback) !void {
@@ -371,7 +386,7 @@ test "pending readback failed atomic reservation preserves paired KV owners and 
 
 test "pending readback owns download lookahead and real KV reservation across acceptance rollback and errors" {
     if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
-    const Event = enum { begin, finish, evaluate, free, cancel };
+    const Event = enum { begin, finish, evaluate, free, cancel, fence };
     const Probe = struct {
         state: *state_mod.NativeDecodeState,
         trace: [16]Event = undefined,
@@ -379,6 +394,13 @@ test "pending readback owns download lookahead and real KV reservation across ac
         fail_finish: bool = false,
         resolve_before_reservation: bool = false,
         unsupported: bool = false,
+        fail_fence: bool = false,
+        fn fence(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.state.total_tokens != 5) return error.InvalidTestReservationOrder;
+            self.note(.fence);
+            if (self.fail_fence) return error.InjectedFenceFailure;
+        }
         fn note(self: *@This(), event: Event) void {
             self.trace[self.count] = event;
             self.count += 1;
@@ -412,7 +434,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
             self.note(.free);
         }
     };
-    for (0..7) |mode| {
+    for (0..8) |mode| {
         var state = state_mod.NativeDecodeState.initContiguous(std.testing.allocator);
         defer state.deinit();
         try state.notePrefill(4);
@@ -422,6 +444,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
         table.finishI32ScalarDownload = Probe.finish;
         table.drainI32ScalarDownload = Probe.cancel;
         table.evalTensor = Probe.evaluate;
+        if (mode == 7) table.synchronize = Probe.fence;
         table.freeTensor = Probe.free;
         const backend = ops.ComputeBackend{ .ptr = &probe, .vtable = &table };
         const config = model_mod.Config{};
@@ -436,6 +459,16 @@ test "pending readback owns download lookahead and real KV reservation across ac
                 try std.testing.expectEqual(@as(usize, 7), try step.resolve());
             }
             try std.testing.expectEqual(@as(usize, 4), state.total_tokens);
+            if (mode == 7) {
+                _ = try step.reservePosition();
+                step.uncertain_lookahead = true;
+                probe.fail_fence = true;
+                try std.testing.expectError(error.InjectedFenceFailure, step.rollback());
+                try std.testing.expect(step.reserved_position and step.uncertain_lookahead);
+                try std.testing.expectEqual(@as(usize, 5), state.total_tokens);
+                probe.fail_fence = false;
+                try step.rollback();
+            }
             if (mode == 6) {
                 _ = try step.reservePosition();
                 try step.retainLookahead(@ptrFromInt(16));
@@ -444,7 +477,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
             }
             step.deinit();
             try std.testing.expectEqual(@as(usize, if (mode == 6) 5 else 4), state.total_tokens);
-            const expected: []const Event = if (mode == 4) &.{ .begin, .finish } else if (mode == 5) &.{ .begin, .finish, .cancel } else &.{ .begin, .finish, .free };
+            const expected: []const Event = if (mode == 4) &.{ .begin, .finish } else if (mode == 5) &.{ .begin, .finish, .cancel } else if (mode == 6) &.{ .begin, .finish, .free } else &.{ .begin, .finish, .fence, .fence };
             try std.testing.expectEqualSlices(Event, expected, probe.trace[0..probe.count]);
             continue;
         }

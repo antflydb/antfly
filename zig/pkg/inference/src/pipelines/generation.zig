@@ -5784,8 +5784,8 @@ pub const NativeGenerationPipeline = struct {
         if (max_tokens < 2) return null;
 
         const allocator = self.allocator;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
-        if (decode_runtime.kvView() == null) return null;
+        if (decode_state.kvView() == null) return null;
+        const context = self.pendingStepContext(decode_state);
         const phase_timer = @import("antfly_readers").pipeline_metrics.start(.decode);
         defer phase_timer.finish();
 
@@ -5815,12 +5815,7 @@ pub const NativeGenerationPipeline = struct {
                             try input_token.seed(token);
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
-                        token_ids[seq_len.*] = @intCast(token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5852,12 +5847,7 @@ pub const NativeGenerationPipeline = struct {
                             try input_token.seed(token);
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
-                        token_ids[seq_len.*] = @intCast(token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5912,12 +5902,7 @@ pub const NativeGenerationPipeline = struct {
                             decoder_runtime_debug_stats.device_token_handoff_seeds += 1;
                         }
                         input_token.replace(next_token.take());
-                        token_ids[seq_len.*] = @intCast(resolved.token);
-                        seq_len.* += 1;
-                        tokens_generated += 1;
-                        _ = try decode_runtime.appendGeneratedToken();
-                        try penalty_state.noteToken(allocator, @intCast(resolved.token));
-                        self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                        try self.commitReadbackToken(context, resolved.token, token_ids, seq_len, &tokens_generated, penalty_state);
                         if (!try self.emitCudaPendingTokenReadbackDelta(
                             token_ids,
                             seq_len.*,
@@ -5943,12 +5928,7 @@ pub const NativeGenerationPipeline = struct {
                     finish_reason = "stop";
                     break;
                 }
-                token_ids[seq_len.*] = @intCast(token);
-                seq_len.* += 1;
-                tokens_generated += 1;
-                _ = try decode_runtime.appendGeneratedToken();
-                try penalty_state.noteToken(allocator, @intCast(token));
-                self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                 if (!try self.emitCudaPendingTokenReadbackDelta(
                     token_ids,
                     seq_len.*,
@@ -5964,18 +5944,13 @@ pub const NativeGenerationPipeline = struct {
                 continue;
             }
 
-            var pending = (try pending_step.Readback.begin(self.pendingStepContext(decode_state), candidate)) orelse {
+            var pending = (try pending_step.Readback.begin(context, candidate)) orelse {
                 const token = try candidate_token.resolve(allocator);
                 if (self.shouldStopOnEos(config, token, work_trace)) {
                     finish_reason = "stop";
                     break;
                 }
-                token_ids[seq_len.*] = @intCast(token);
-                seq_len.* += 1;
-                tokens_generated += 1;
-                _ = try decode_runtime.appendGeneratedToken();
-                try penalty_state.noteToken(allocator, @intCast(token));
-                self.noteDecodeProgressNoMicrobatch(tokens_generated);
+                try self.commitReadbackToken(context, token, token_ids, seq_len, &tokens_generated, penalty_state);
                 if (!try self.emitCudaPendingTokenReadbackDelta(
                     token_ids,
                     seq_len.*,
@@ -6012,7 +5987,7 @@ pub const NativeGenerationPipeline = struct {
             _ = try pending.reservePosition();
             var lookahead_runtime = self.physicalDecoder();
             var lookahead_events = decoder_forward.PendingCandidateEvents{};
-            const lookahead = lookahead_runtime.pendingTensorCandidate(decode_state, .{
+            const lookahead = pending.encodeLookahead(&lookahead_runtime, .{
                 .token_ids = token_ids,
                 .sequence_length = seq_len.*,
                 .generated_tokens = tokens_generated + 1,
@@ -6025,9 +6000,7 @@ pub const NativeGenerationPipeline = struct {
                 return err;
             };
             notePendingCandidateEvents(work_trace, @intFromPtr(self), seq_len.*, true, lookahead_events);
-            if (lookahead) |next| {
-                try pending.retainLookahead(next);
-            } else if (candidate_token.tensor == null) {
+            if (!lookahead and candidate_token.tensor == null) {
                 // The graph path retired its input after the gathers. The
                 // completed scalar can seed an ordinary continuation.
                 try candidate_token.seed(token);
@@ -6065,6 +6038,15 @@ pub const NativeGenerationPipeline = struct {
             .{ tokens_generated, finish_reason },
         );
         return .{ .tokens_generated = tokens_generated, .finish_reason = finish_reason };
+    }
+
+    fn commitReadbackToken(self: *NativeGenerationPipeline, context: pending_step.Context, token: usize, token_ids: []i64, seq_len: *usize, generated: *usize, penalties: *SamplingPenaltyState) !void {
+        try context.state.appendGeneratedTokenWithCleanup(context.cleanup());
+        token_ids[seq_len.*] = @intCast(token);
+        seq_len.* += 1;
+        generated.* += 1;
+        try penalties.noteToken(self.allocator, @intCast(token));
+        self.noteDecodeProgressNoMicrobatch(generated.*);
     }
 
     fn emitCudaPendingTokenReadbackDelta(
