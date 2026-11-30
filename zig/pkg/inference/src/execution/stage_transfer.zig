@@ -21,7 +21,10 @@ const storage = @import("../ops/physical_storage.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const transfer_audit = @import("transfer_audit.zig");
 const Transfer = @import("diagnostics.zig").StagePlacement.Transfer;
-pub const Result = struct { values: session_mod.ResidentOutputs, transfer: Transfer };
+const Outcome = union(enum) {
+    transferred: struct { values: session_mod.ResidentOutputs, transfer: Transfer },
+    declined: @import("diagnostics.zig").StagePlacement.Reason,
+};
 
 const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
 const Route = enum { upload, download, peer, bridge };
@@ -66,21 +69,21 @@ pub fn gatherAdmitted(allocator: std.mem.Allocator, target: *const ops.ComputeBa
 /// Publish one destination-owned encoder activation for the entire decoder
 /// request. Both streams keep their normal kernels and ordering. A busy peer
 /// declines before submission, without waiting for a second provider gate.
-pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOutputs, shape: []const i64, encoder: session_mod.Session, decoder: session_mod.Session, control: ?Control) !?Result {
+pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOutputs, shape: []const i64, encoder: session_mod.Session, decoder: session_mod.Session, control: ?Control) !Outcome {
     const operation = @import("backend_operation.zig");
-    const shared = decoder.shared_compute_context orelse return null;
+    const shared = decoder.shared_compute_context orelse return .{ .declined = .no_destination_context };
     const target = shared.stableBackend();
     if (source.outputs.len != 1) return error.InvalidStageShape;
-    const route = routeFor(source.backend, target, source.outputs[0]) orelse return null;
+    const route = routeFor(source.backend, target, source.outputs[0]) orelse return .{ .declined = .stage_representation };
     const receiver = target.vtable.kernels.?.stage_storage.?;
     const bridge = route == .bridge;
-    if (bridge and receiver.gather.?.staging_limit_bytes != 0 and target.operationToken() != null) return null;
+    if (bridge and receiver.gather.?.staging_limit_bytes != 0 and target.operationToken() != null) return .{ .declined = .stage_operation_boundary };
     if (bridge and
         (source.backend.decoderRuntimeHasActiveFrame() or source.backend.decoderRuntimeHasSubmittedFrame() or
-            target.decoderRuntimeHasActiveFrame() or target.decoderRuntimeHasSubmittedFrame())) return null;
+            target.decoderRuntimeHasActiveFrame() or target.decoderRuntimeHasSubmittedFrame())) return .{ .declined = .stage_operation_boundary };
     if (control) |active| try active.check();
-    const kernels = target.vtable.kernels orelse return null;
-    const view = kernels.physicalTensorView orelse return null;
+    const kernels = target.vtable.kernels.?;
+    const view = kernels.physicalTensorView.?;
     var dimensions: [@import("ml").graph.shape.max_rank]i32 = undefined;
     if (shape.len == 0 or shape.len > dimensions.len) return error.InvalidStageShape;
     var bytes: usize = @sizeOf(f32);
@@ -92,7 +95,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const upload = route == .upload;
     const usage: storage.Usage = if (upload or bridge) receiver.upload_usage else .ordinary;
     const bound = storage.reservationBytes(target.*, .{ .byte_size = bytes, .usage = usage }) catch |err| switch (err) {
-        error.UnsupportedPhysicalStorageUsage => return null,
+        error.UnsupportedPhysicalStorageUsage => return .{ .declined = .stage_storage },
         else => return err,
     };
     const download = route == .download;
@@ -108,12 +111,20 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     // Release model pins and admission callbacks outside both provider gates.
     var staging_permit: ?session_mod.RunPermit = null;
     defer if (staging_permit) |*held| held.deinit();
-    var from: operation.Scope = undefined;
+    var retained_bank: ?*storage.Lease = null;
+    defer if (retained_bank) |bank| bank.release();
+    var view_created = false;
+    defer if (view_created and !published) target.free(handles[0]);
+
+    // Drain before returning any staged storage, including on a capability
+    // decline, cancellation, or failure after partial transfer.
+    var from: operation.Scope = .{};
+    defer from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     operation.enterInto(source.backend, null, source.backend.operationToken(), .managed, &from) catch |err| switch (err) {
-        error.QueueFull, error.UnknownExternalOperationFrame => return null,
+        error.QueueFull => return .{ .declined = .stage_provider_busy },
+        error.UnknownExternalOperationFrame => return .{ .declined = .stage_operation_boundary },
         else => return err,
     };
-    defer from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     if (try source.backend.tensorDType(source.outputs[0]) != .f32) return error.InvalidStageShape;
     if (try source.backend.tensorShapeMatches(source.outputs[0], shape)) |matches| {
         if (!matches) return error.InvalidStageShape;
@@ -127,45 +138,39 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const gather = bridge or (upload and borrowed == null);
     var to: operation.Scope = undefined;
     operation.enterInto(target, null, target.operationToken(), .managed, &to) catch |err| switch (err) {
-        error.QueueFull, error.UnknownExternalOperationFrame => return null,
+        error.QueueFull => return .{ .declined = .stage_provider_busy },
+        error.UnknownExternalOperationFrame => return .{ .declined = .stage_operation_boundary },
         else => return err,
     };
     defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse return null;
-    defer bank.release();
-    var view_created = false;
-    defer if (view_created and !published) target.free(handles[0]);
-    // Even an error while gathering directly into the lease can follow
-    // submission. Drain both operations before dropping either owner.
-    errdefer {
-        to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    }
-    if ((bank.backing_byte_size orelse return null) > bound) return error.PhysicalStorageExceededReservation;
+    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse return .{ .declined = .stage_storage };
+    retained_bank = bank;
+    if ((bank.backing_byte_size orelse return .{ .declined = .stage_storage }) > bound) return error.PhysicalStorageExceededReservation;
     if (download) {
         // Fill the sole writable owner before creating a shaped alias.
-        const host = (try target.hostFloat32Write(bank.tensor)) orelse return null;
+        const host = (try target.hostFloat32Write(bank.tensor)) orelse return .{ .declined = .stage_storage };
         const count = bytes / @sizeOf(f32);
         if (host.len < count) return error.InvalidPhysicalStorageReservation;
-        if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return null;
+        if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return .{ .declined = .stage_representation };
     }
     const temporary_bytes = if (gather) transfer: {
-        const policy = receiver.gather orelse return null;
+        const policy = receiver.gather orelse return .{ .declined = .stage_representation };
         const staging_bytes = @min(bytes, policy.staging_limit_bytes);
         if (staging_bytes != 0) staging_permit = try encoder.admitRetainedMedia(staging_bytes, 0);
-        if (!try policy.fill(bank, source.backend, source.outputs[0], staging_bytes, control)) return null;
+        if (!try policy.fill(bank, source.backend, source.outputs[0], staging_bytes, control)) return .{ .declined = .stage_representation };
         break :transfer staging_bytes;
     } else 0;
     handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = dimensions[0..shape.len] })) orelse {
         if (download or gather) return error.InvalidPhysicalStorageReservation;
-        return null;
+        return .{ .declined = .stage_storage };
     };
     view_created = true;
     if (borrowed) |data| {
         try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
-    } else if (route == .peer and !try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0])) return null;
+    } else if (route == .peer and !try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0])) return .{ .declined = .stage_representation };
     try from.finish();
     try to.finish();
+    if (control) |active| try active.check();
     var result = shared.ownOutputs(handles, allocator);
     decoder.pinResident(&result);
     result.resource_lease = permit.lease;
@@ -173,7 +178,5 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     result.retirement_shell = permit.output_retirement_shell;
     permit.output_retirement_shell = null;
     published = true;
-    errdefer result.deinit();
-    if (control) |active| try active.check();
-    return .{ .values = result, .transfer = .{ .transport = if (temporary_bytes != 0 or bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes, .observed_transfers = if (observe) audit.measurements() else null } };
+    return .{ .transferred = .{ .values = result, .transfer = .{ .transport = if (temporary_bytes != 0 or bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes, .observed_transfers = if (observe) audit.measurements() else null } } };
 }

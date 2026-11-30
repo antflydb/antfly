@@ -66,7 +66,7 @@ fn supportsSingletonStageShape(shape: []const i64, rank: usize) bool {
 
 fn residentStageDecline(encoder: backends.Session, decoder: backends.Session, controlled: bool) ?PlacementReason {
     const source = encoder.shared_compute_context orelse return .no_source_context;
-    const target = decoder.shared_compute_context orelse return .foreign_context;
+    const target = decoder.shared_compute_context orelse return .no_destination_context;
     if (!session_mod.ResidentInput.backendCompatible(source.stableBackend(), target.stableBackend()) and
         !@import("stage_transfer.zig").supported(source.stableBackend(), target.stableBackend())) return .foreign_context;
     if (encoder.vtable.runResident == null or decoder.vtable.runResidentInputs == null) return .missing_resident_entry;
@@ -223,12 +223,14 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
         const shape = try residentEncoderShape(encoder.outputInfo(), &values);
         if (incremental == null) if (decoder.shared_compute_context) |target| {
             if (!session_mod.ResidentInput.backendCompatible(values.backend, target.stableBackend())) {
-                if (try @import("stage_transfer.zig").copy(allocator, &values, &shape, encoder, decoder, control)) |copy| {
-                    values.deinit();
-                    observePlacement(encoder, decoder, selected.placement, copy.transfer);
-                    return .{ .resident = .{ .values = copy.values, .shape = shape } };
+                switch (try @import("stage_transfer.zig").copy(allocator, &values, &shape, encoder, decoder, control)) {
+                    .transferred => |copy| {
+                        values.deinit();
+                        observePlacement(encoder, decoder, selected.placement, copy.transfer);
+                        return .{ .resident = .{ .values = copy.values, .shape = shape } };
+                    },
+                    .declined => |reason| return materializeEncoder(allocator, encoder, decoder, &values, shape, control, reason),
                 }
-                return materializeEncoder(allocator, encoder, decoder, &values, shape, control);
             }
         };
         if (incremental == null) if (encoder.invocation_diagnostics) |binding| {
@@ -247,7 +249,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
     return .{ .host = outputs };
 }
 
-fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control) !EncoderOutputs {
+fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control, reason: PlacementReason) !EncoderOutputs {
     if (control) |active| try active.check();
     const bytes = try session_mod.estimatedOutputBytes(&shape, encoder.outputInfo());
     var permit = try encoder.admitRetainedMedia(bytes, 0);
@@ -267,7 +269,7 @@ fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, d
     if (control) |active| try active.check();
     result.host = try permit.attachHostOutputs(result.host, allocator);
     values.deinit();
-    observePlacement(encoder, decoder, .foreign_context, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = null, .observed_transfers = if (observe) movements.measurements() else null });
+    observePlacement(encoder, decoder, reason, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = null, .observed_transfers = if (observe) movements.measurements() else null });
     return result;
 }
 

@@ -2913,6 +2913,7 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
             const compiled = entry.compiled_partitions orelse return;
             if (!attestOwnedDeviceSchedule(pool, &plan, &mesh, executable.runtime.default_backend, analysis.reachable)) return;
             const Executor = @import("../graph/metal_partition_executor.zig").MetalPartitionExecutor;
+            const scheduled_last_use = executable.runtime.partition_last_use orelse return;
             const projection = ops.kernel_descriptor.metalProjectionHead(graph);
             const projection_head = if (projection) |head|
                 !head.transposed_weights and (head.linears[0].operation.linear.rows > 1 or head.form == .independent)
@@ -2967,10 +2968,10 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
                 if (projection_head) {
                     if (active_partitions != 1 or !Executor.ownsPartition(actual, graph, executable.runtime.default_backend)) return;
                     if (grouped_head and metadata.token() != null) {
-                        ordinary_grouped = (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &dispatch_requirements)) == null;
+                        ordinary_grouped = (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, scheduled_last_use, &dispatch_requirements)) == null;
                         if (!ordinary_grouped) dispatch_requirements.clearRetainingCapacity();
                     }
-                } else if (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &dispatch_requirements)) |reason| {
+                } else if (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, scheduled_last_use, &dispatch_requirements)) |reason| {
                     pool.cold_coverage_decline = reason;
                     return;
                 }

@@ -636,10 +636,17 @@ test "encoder decoder task shares actual resident and host route owner without c
             foreign.vtable = &copied_table;
             foreign.ptr = @ptrFromInt(16);
             try std.testing.expect(!transfer_stage.supported(cpu, &foreign) and !transfer_stage.supported(&foreign, gpu));
+            var no_receiver = decoder;
+            no_receiver.shared_compute_context = null;
+            const declined = try transfer_stage.copy(a, &source, &.{ 3, 2 }, cpu_encoder, no_receiver, null);
+            try std.testing.expectEqual(@import("../execution/diagnostics.zig").StagePlacement.Reason.no_destination_context, declined.declined);
             var producer = cpu_encoder;
             producer.invocation_diagnostics = observed.invocation_diagnostics;
             if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
-            var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
+            var copied = switch (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) {
+                .transferred => |result| result,
+                .declined => return error.TestUnexpectedResult,
+            };
             {
                 const resident = &copied.values;
                 defer resident.deinit();
@@ -687,7 +694,10 @@ test "encoder decoder task shares actual resident and host route owner without c
                     try std.testing.expect(audit.upload_bytes > 0 and audit.upload_bytes < data.len * @sizeOf(f32));
                 }
                 try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
-                var uploaded = (try transfer_stage.copy(a, &large_source, &.{ @intCast(columns), 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
+                var uploaded = switch (try transfer_stage.copy(a, &large_source, &.{ @intCast(columns), 2 }, producer, decoder, null)) {
+                    .transferred => |result| result,
+                    .declined => return error.TestUnexpectedResult,
+                };
                 defer uploaded.values.deinit();
                 try std.testing.expectEqual(staging_limit, uploaded.transfer.temporary_host_bytes);
                 const measured = uploaded.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
@@ -713,7 +723,10 @@ test "encoder decoder task shares actual resident and host route owner without c
                         defer metal.free(indexed);
                         var items = [_]@import("../ops/ops.zig").CT{indexed};
                         const logical = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = metal, .allocator = a };
-                        break :copied_view (try transfer_stage.copy(a, &logical, &.{ 2, 3 }, encoder, receiver, null)) orelse return error.MissingResidentResult;
+                        break :copied_view switch (try transfer_stage.copy(a, &logical, &.{ 2, 3 }, encoder, receiver, null)) {
+                            .transferred => |result| result,
+                            .declined => return error.MissingResidentResult,
+                        };
                     };
                     var retained = handoff.values;
                     defer retained.deinit();

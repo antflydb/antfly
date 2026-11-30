@@ -325,8 +325,13 @@ const PreparedRuntimeRegion = union(RuntimeRegionKind) {
     ple_residual: PreparedPleResidualRegion,
 };
 
-fn hashNodeIds(node_ids: []const NodeId) u64 {
-    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(node_ids));
+fn regionPlanHash(graph: *const Graph, node_ids: []const NodeId, reachable: []const bool, last_use: []const u32) u64 {
+    var hash = std.hash.Wyhash.init(@intFromPtr(graph));
+    hash.update(std.mem.sliceAsBytes(node_ids));
+    hash.update(std.mem.sliceAsBytes(reachable));
+    hash.update(std.mem.sliceAsBytes(last_use));
+    hash.update(std.mem.sliceAsBytes(graph.outputs.items));
+    return hash.final();
 }
 
 /// Typed, stack-only forwarding of an actual invocation's preparation nonce.
@@ -548,10 +553,10 @@ const RuntimeRegionPlan = struct {
     value_count: usize = 0,
     first_node: NodeId = null_node,
     last_node: NodeId = null_node,
-    // Structural fingerprint of node_ids so a cached plan is only reused for the
-    // exact same node ordering. Length + endpoints alone can collide across two
-    // structurally-different graphs with equal counts and equal first/last ids.
-    node_ids_hash: u64 = 0,
+    // A bounded capture can retain partition membership while changing live
+    // consumers, fusion eligibility and which values must be published.
+    schedule_hash: u64 = 0,
+    deferred_products: []DeferredProduct = &.{},
     descriptor_indices: []u32 = &.{},
     descriptors: []ops_mod.kernel_descriptor.Descriptor = &.{},
     regions_by_pos: []RuntimeRegion = &.{},
@@ -568,6 +573,7 @@ const RuntimeRegionPlan = struct {
     pre_skip_declined_external_consumer_count: usize = 0,
 
     pub fn deinit(self: *RuntimeRegionPlan, allocator: std.mem.Allocator) void {
+        allocator.free(self.deferred_products);
         allocator.free(self.descriptor_indices);
         allocator.free(self.descriptors);
         allocator.free(self.regions_by_pos);
@@ -579,15 +585,14 @@ const RuntimeRegionPlan = struct {
         self.* = .{};
     }
 
-    fn matches(self: RuntimeRegionPlan, node_ids: []const NodeId, value_count: usize) bool {
+    fn matches(self: RuntimeRegionPlan, graph: *const Graph, node_ids: []const NodeId, value_count: usize, reachable: []const bool, last_use: []const u32) bool {
         if (self.regions_by_pos.len != node_ids.len) return false;
         if (self.prepared_by_pos.len != node_ids.len) return false;
         if (self.attention_input_max_first_node.len != value_count) return false;
         if (self.pre_skipped_by_region.len != value_count) return false;
         if (self.node_count != node_ids.len or self.value_count != value_count) return false;
-        if (node_ids.len == 0) return self.first_node == null_node and self.last_node == null_node;
-        if (self.first_node != node_ids[0] or self.last_node != node_ids[node_ids.len - 1]) return false;
-        return self.node_ids_hash == hashNodeIds(node_ids);
+        if (node_ids.len != 0 and (self.first_node != node_ids[0] or self.last_node != node_ids[node_ids.len - 1])) return false;
+        return self.schedule_hash == regionPlanHash(graph, node_ids, reachable, last_use);
     }
 
     fn descriptorAt(self: RuntimeRegionPlan, position: usize) ?*const ops_mod.kernel_descriptor.Descriptor {
@@ -1545,10 +1550,6 @@ pub const MetalPartitionExecutor = struct {
             };
             // These exact heuristics run ahead of the physical branch. Even
             // a supported descriptor cannot claim a producer they defer.
-            if (shouldDeferScaleMulForAdd(graph, id, reachable, last_use, null)) {
-                const pending = dispatch_requirements orelse return .deferred_producer;
-                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
-            }
             if (shouldDeferTransposeForLinearDot(graph, id, reachable, last_use)) {
                 const pending = dispatch_requirements orelse return .deferred_producer;
                 for (id + 1..consumerEnd(graph, id, last_use)) |consumer_id| {
@@ -1561,15 +1562,17 @@ pub const MetalPartitionExecutor = struct {
                 if (transposes == null) transposes = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, graph.nodeCount());
                 transposes.?.set(id);
             }
-            if (shouldDeferElementwiseMulForAdd(graph, id, reachable, last_use, null)) {
-                const pending = dispatch_requirements orelse return .deferred_producer;
-                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
-            }
         }
         var transient: ?RuntimeRegionPlan = null;
         defer if (transient) |*plan| plan.deinit(self.allocator);
         const plan = try self.runtimeRegionPlan(self.allocator, graph, nodes, graph.nodeCount(), reachable, last_use, null, &transient);
-        if (!plan.matches(nodes, graph.nodeCount()) or plan.pre_skipped_node_count != 0) return .backend_region;
+        if (plan.deferred_products.len != nodes.len) return .backend_region;
+        for (nodes, plan.deferred_products) |id, product| {
+            if (product == .none) continue;
+            const pending = dispatch_requirements orelse return .deferred_producer;
+            try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
+        }
+        if (plan.pre_skipped_node_count != 0) return .backend_region;
         var paired_elisions: usize = 0;
         for (plan.regions_by_pos, 0..) |region, position| switch (region) {
             .none => {},
@@ -1773,7 +1776,7 @@ pub const MetalPartitionExecutor = struct {
 
         if (self.owned) {
             if (self.runtime_region_plan) |plan| {
-                if (plan.matches(node_ids, value_count)) {
+                if (plan.matches(graph, node_ids, value_count, reachable, last_use)) {
                     if (stats) |s| s.runtime_region_plan_reuses += 1;
                     return plan;
                 }
@@ -2136,8 +2139,13 @@ pub const MetalPartitionExecutor = struct {
             );
         }
 
-        const reachable_use_counts: []const u8 = if (owned_frame) &.{} else try computeReachableUseCountsCapped(allocator, graph, reachable);
-        defer allocator.free(reachable_use_counts);
+        // The opt-out compatibility route still uses the same fusion proof.
+        const transient_products = if (!owned_frame and runtime_region_plan.deferred_products.len != node_ids.len)
+            try planDeferredProducts(allocator, graph, node_ids, reachable, last_use)
+        else
+            &.{};
+        defer allocator.free(transient_products);
+        const deferred_products = if (transient_products.len != 0) transient_products else runtime_region_plan.deferred_products;
         const expired_boundary_threshold = metalFrameChunkExpiredBytesThreshold();
         const references: PartitionReferences = if (!owned_frame or chunk_ops > 0 or expired_boundary_threshold > 0)
             try .init(allocator, graph, node_ids, partition_view.transfers_out)
@@ -2261,13 +2269,9 @@ pub const MetalPartitionExecutor = struct {
                 chunk_executed,
                 last_use,
             );
-            if (defer_allowed and !node_elision_protected and shouldDeferScaleMulForAdd(graph, node_id, reachable, last_use, reachable_use_counts)) {
-                traceMetalValueLifetime("defer_scale_mul_for_add", node_id, @intCast(last_use[i]));
-                skipped_nodes[i] = true;
-                continue;
-            }
-            if (defer_allowed and !node_elision_protected and shouldDeferElementwiseMulForAdd(graph, node_id, reachable, last_use, reachable_use_counts)) {
-                traceMetalValueLifetime("defer_elementwise_mul_for_add", node_id, @intCast(last_use[i]));
+            if (defer_allowed and !node_elision_protected and deferred_products[node_pos] != .none) {
+                const reason = if (deferred_products[node_pos] == .scale) "defer_scale_mul_for_add" else "defer_elementwise_mul_for_add";
+                traceMetalValueLifetime(reason, node_id, @intCast(last_use[i]));
                 skipped_nodes[i] = true;
                 continue;
             }
@@ -3182,8 +3186,7 @@ fn interpreterFallbackHasMissingInput(
 const max_deferred_input_materialization_depth: usize = 4;
 
 /// On-demand materialization safety net for the defer heuristics
-/// (shouldDeferScaleMulForAdd / shouldDeferElementwiseMulForAdd /
-/// shouldDeferTransposeForLinearDot). Those heuristics skip a producer node
+/// (deferredProduct and shouldDeferTransposeForLinearDot). Those heuristics skip a producer node
 /// expecting its single consumer to fuse it; when the consumer ends up on an
 /// execution path that does not fuse (planned runtime region, fused graph
 /// pattern, or interpreter fallback), the deferred output is still null when
@@ -4599,6 +4602,8 @@ fn buildRuntimeRegionPlan(
         }
     }
 
+    const deferred_products = try planDeferredProducts(allocator, graph, node_ids, reachable, last_use);
+    errdefer allocator.free(deferred_products);
     const source_indices = try allocator.alloc(u32, node_ids.len);
     errdefer allocator.free(source_indices);
     @memset(source_indices, std.math.maxInt(u32));
@@ -4618,7 +4623,8 @@ fn buildRuntimeRegionPlan(
         .value_count = value_count,
         .first_node = if (node_ids.len == 0) null_node else node_ids[0],
         .last_node = if (node_ids.len == 0) null_node else node_ids[node_ids.len - 1],
-        .node_ids_hash = hashNodeIds(node_ids),
+        .schedule_hash = regionPlanHash(graph, node_ids, reachable, last_use),
+        .deferred_products = deferred_products,
         .descriptor_indices = descriptor_indices,
         .descriptors = try descriptors.toOwnedSlice(allocator),
         .regions_by_pos = regions,
@@ -15931,7 +15937,7 @@ fn executeDeferredScaleAddFallback(
 
 /// A mul input may only be consumed as a "deferred" (fused) producer when its
 /// value has NOT been materialized. The defer heuristics
-/// (shouldDeferScaleMulForAdd / shouldDeferElementwiseMulForAdd) additionally
+/// for these products additionally
 /// require single-use + last-use-at-consumer before skipping a node, so a mul
 /// that merely matches the structural pattern can still have been executed
 /// normally (e.g. multi-use gradient terms in backward graphs). Recomputing
@@ -15984,14 +15990,31 @@ const deferredProducerInputsLiveUntilConsumer = region_schedule.deferredProducer
 const reachableUseCount = region_schedule.reachableUseCount;
 const computeReachableUseCountsCapped = region_schedule.computeReachableUseCountsCapped;
 
-fn shouldDeferScaleMulForAdd(graph: *const Graph, node_id: NodeId, reachable: []const bool, last_use: []const u32, use_counts: ?[]const u8) bool {
-    const consumer = region_schedule.deferredAddConsumer(graph, node_id, reachable, last_use, use_counts) orelse return false;
-    return deferredScaleMul(graph, node_id, graph.node(consumer).output_shape) != null;
+const DeferredProduct = enum(u8) { none, scale, elementwise };
+
+fn deferredProduct(graph: *const Graph, node_id: NodeId, reachable: []const bool, last_use: []const u32, use_counts: ?[]const u8) DeferredProduct {
+    const consumer = region_schedule.deferredAddConsumer(graph, node_id, reachable, last_use, use_counts) orelse return .none;
+    const shape = graph.node(consumer).output_shape;
+    if (deferredScaleMul(graph, node_id, shape) != null) return .scale;
+    return if (deferredElementwiseMul(graph, node_id, shape) != null) .elementwise else .none;
 }
 
-fn shouldDeferElementwiseMulForAdd(graph: *const Graph, node_id: NodeId, reachable: []const bool, last_use: []const u32, use_counts: ?[]const u8) bool {
-    const consumer = region_schedule.deferredAddConsumer(graph, node_id, reachable, last_use, use_counts) orelse return false;
-    return deferredElementwiseMul(graph, node_id, graph.node(consumer).output_shape) != null;
+fn planDeferredProducts(allocator: std.mem.Allocator, graph: *const Graph, nodes: []const NodeId, reachable: []const bool, last_use: []const u32) ![]DeferredProduct {
+    const products = try allocator.alloc(DeferredProduct, nodes.len);
+    errdefer allocator.free(products);
+    @memset(products, .none);
+    var counts: ?[]u8 = null;
+    defer if (counts) |items| allocator.free(items);
+    for (nodes, products) |node, *product| {
+        if (node >= reachable.len or !reachable[node]) continue;
+        switch (graph.node(node).op) {
+            .mul, .fused_elem_multiply => {},
+            else => continue,
+        }
+        if (counts == null) counts = try computeReachableUseCountsCapped(allocator, graph, reachable);
+        product.* = deferredProduct(graph, node, reachable, last_use, counts);
+    }
+    return products;
 }
 
 fn shapesEqual(lhs: ml.graph.Shape, rhs: ml.graph.Shape) bool {
@@ -18201,7 +18224,7 @@ test "metal partition executor defers scalar scale mul only for single add consu
     defer allocator.free(last_use);
 
     try std.testing.expectEqual(@as(usize, 2), reachableUseCount(&g, scaled, reachable, 2));
-    try std.testing.expect(!shouldDeferScaleMulForAdd(&g, scaled, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, scaled, reachable, last_use, null) != .scale);
 }
 
 test "metal partition executor defers two independent scalar scale mul add inputs" {
@@ -18226,8 +18249,8 @@ test "metal partition executor defers two independent scalar scale mul add input
 
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, lhs_scaled, reachable, 2));
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, rhs_scaled, reachable, 2));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, lhs_scaled, reachable, last_use, null));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, rhs_scaled, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, lhs_scaled, reachable, last_use, null) == .scale);
+    try std.testing.expect(deferredProduct(&g, rhs_scaled, reachable, last_use, null) == .scale);
     try std.testing.expect(deferredScaleMul(&g, lhs_scaled, g.node(out).output_shape) != null);
     try std.testing.expect(deferredScaleMul(&g, rhs_scaled, g.node(out).output_shape) != null);
 }
@@ -18253,7 +18276,7 @@ test "metal partition executor defers same shape multiply for multiply-add" {
 
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, multiplied, reachable, 2));
     try std.testing.expect(deferredElementwiseMul(&g, multiplied, g.node(out).output_shape) != null);
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
     if (ownedFramePolicyAvailable()) {
         const Stub = struct {
             fn kind(_: *anyopaque) ops_mod.BackendKind {
@@ -18293,7 +18316,7 @@ test "metal partition executor allows deferred multiply-add inside current frame
 
     const node_ids = [_]NodeId{ x, y, z, multiplied, out };
     try std.testing.expect(deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 4, 0, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor does not defer multiply-add when producer input dies before add" {
@@ -18320,7 +18343,7 @@ test "metal partition executor does not defer multiply-add when producer input d
 
     try std.testing.expectEqual(@as(u32, @intCast(intervening_consumer)), last_use[@intCast(x)]);
     try std.testing.expect(!deferredProducerInputsLiveUntilConsumer(&g, multiplied, out, last_use));
-    try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) != .elementwise);
 }
 
 test "metal partition executor defers multiply-add when producer inputs live through add" {
@@ -18347,7 +18370,7 @@ test "metal partition executor defers multiply-add when producer inputs live thr
 
     try std.testing.expectEqual(@as(u32, @intCast(later_consumer)), last_use[@intCast(x)]);
     try std.testing.expect(deferredProducerInputsLiveUntilConsumer(&g, multiplied, out, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor declines deferred multiply-add across frame chunk boundary" {
@@ -18372,7 +18395,7 @@ test "metal partition executor declines deferred multiply-add across frame chunk
     const node_ids = [_]NodeId{ x, y, z, multiplied, out };
     try std.testing.expect(!deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 1, 0, last_use));
     try std.testing.expect(!deferredProducerConsumerStaysInFrameChunk(&node_ids, 3, multiplied, 4, 3, last_use));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, multiplied, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, multiplied, reachable, last_use, null) == .elementwise);
 }
 
 test "metal partition executor accepts singleton operands for scalar binary result" {
@@ -18480,10 +18503,10 @@ test "metal partition executor defers both same shape multiply add inputs" {
     try std.testing.expectEqual(@as(usize, 1), reachableUseCount(&g, rhs, reachable, 2));
     try std.testing.expect(deferredElementwiseMul(&g, lhs, g.node(out).output_shape) != null);
     try std.testing.expect(deferredElementwiseMul(&g, rhs, g.node(out).output_shape) != null);
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, lhs, reachable, last_use, null));
-    try std.testing.expect(shouldDeferElementwiseMulForAdd(&g, rhs, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, lhs, reachable, last_use, null) == .elementwise);
+    try std.testing.expect(deferredProduct(&g, rhs, reachable, last_use, null) == .elementwise);
     try g.markOutput(lhs);
-    try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, lhs, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, lhs, reachable, last_use, null) != .elementwise);
 }
 
 test "metal partition executor only treats unmaterialized mul inputs as deferred" {
@@ -18517,8 +18540,8 @@ test "metal partition executor only treats unmaterialized mul inputs as deferred
     defer allocator.free(last_use);
 
     // Only the single-use mul is deferred by the heuristic.
-    try std.testing.expect(!shouldDeferScaleMulForAdd(&g, materialized_mul, reachable, last_use, null));
-    try std.testing.expect(shouldDeferScaleMulForAdd(&g, deferred_mul, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, materialized_mul, reachable, last_use, null) != .scale);
+    try std.testing.expect(deferredProduct(&g, deferred_mul, reachable, last_use, null) == .scale);
 
     // Both muls match the structural pattern, which is what previously made
     // the consume side treat the materialized one as deferred too.
@@ -18562,7 +18585,7 @@ test "metal partition executor does not defer nested same shape multiply add inp
 
     try std.testing.expect(deferredElementwiseMul(&g, inner, g.node(out).output_shape) != null);
     try std.testing.expect(deferredElementwiseMul(&g, outer, g.node(out).output_shape) == null);
-    try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, outer, reachable, last_use, null));
+    try std.testing.expect(deferredProduct(&g, outer, reachable, last_use, null) != .elementwise);
 }
 
 test "Metal keeps the transpose when the same dot needs it as its left operand" {
@@ -19455,8 +19478,15 @@ test "metal partition executor owned runtime region plan reuses cached plan" {
     defer g.deinit();
     var b = ml.graph.Builder.init(&g);
 
-    const input = try b.parameter("input", ml.graph.Shape.init(.f32, &.{ 1, 4 }));
-    try g.markOutput(input);
+    const shape = ml.graph.Shape.init(.f32, &.{ 1, 4 });
+    const x = try b.parameter("x", shape);
+    const y = try b.parameter("y", shape);
+    const z = try b.parameter("z", shape);
+    const product = try b.mul(x, y);
+    const first = try b.add(product, z);
+    const second = try b.add(z, product);
+    try g.markOutput(first);
+    try g.markOutput(second);
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
@@ -19483,6 +19513,23 @@ test "metal partition executor owned runtime region plan reuses cached plan" {
 
     _ = try exec.runtimeRegionPlan(allocator, &g, node_ids, @intCast(g.nodeCount()), reachable, last_use, &stats, &transient);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_compiles);
+    try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_reuses);
+
+    try std.testing.expectEqual(DeferredProduct.none, exec.runtime_region_plan.?.deferred_products[product]);
+
+    // The same partition now publishes just the first branch. Its product
+    // can be fused only while the single remaining consumer is scheduled.
+    const bounded = try interpreter.computeReachableFromNodes(allocator, &g, &.{first});
+    defer allocator.free(bounded);
+    const scheduled = try interpreter.computeLastUse(allocator, &g, bounded);
+    defer allocator.free(scheduled);
+    const single = try exec.runtimeRegionPlan(allocator, &g, node_ids, g.nodeCount(), bounded, scheduled, &stats, &transient);
+    try std.testing.expectEqual(DeferredProduct.elementwise, single.deferred_products[product]);
+    try std.testing.expectEqual(@as(u64, 2), stats.runtime_region_plan_compiles);
+    scheduled[product] = std.math.maxInt(u32);
+    const reordered = try exec.runtimeRegionPlan(allocator, &g, node_ids, g.nodeCount(), bounded, scheduled, &stats, &transient);
+    try std.testing.expectEqual(DeferredProduct.none, reordered.deferred_products[product]);
+    try std.testing.expectEqual(@as(u64, 3), stats.runtime_region_plan_compiles);
     try std.testing.expectEqual(@as(u64, 1), stats.runtime_region_plan_reuses);
 }
 
@@ -22425,7 +22472,9 @@ test "Metal frame boundary promotes a partition export and preserves a foreign o
     defer a.free(refs.last);
     const foreign = try host.fromFloat32Shape(&.{ 2, 3 }, &.{2});
     defer host.free(foreign);
-    const source = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ -2, -3 }, &.{2}));
+    const backing = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 91, 92, -2, -3 }, &.{ 2, 2 }));
+    defer cb.free(backing);
+    const source = try cb.sliceRows2D(a, backing, 1, 1, 2);
     defer cb.free(source);
     var values: [2]?CT = .{ foreign, source };
     // Independent buffers survive frame retirement without a copy.
