@@ -1702,6 +1702,8 @@ pub const IndexManager = struct {
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
+    /// Some enrichment maps a record field to its artifact seed.
+    cached_has_seed_mappings: std.atomic.Value(bool) = .init(false),
     cached_has_group_sources: std.atomic.Value(bool) = .init(false),
     status_only_index_configs: []types.IndexConfig,
     // Indexes whose persisted artifacts failed to open (e.g. UnsupportedVersion).
@@ -6374,6 +6376,8 @@ pub const IndexManager = struct {
         const Entry = struct {
             name: []u8,
             content_type: []u8,
+            /// `enrichment_catalog.externallyMaintained`.
+            external: bool = false,
         };
 
         alloc: Allocator,
@@ -6400,6 +6404,11 @@ pub const IndexManager = struct {
                 }
             }
             return try alloc.dupe(u8, "application/octet-stream");
+        }
+
+        pub fn isExternal(self: AssetContentTypeSnapshot, name: []const u8) bool {
+            for (self.entries) |entry| if (std.mem.eql(u8, entry.name, name)) return entry.external;
+            return false;
         }
     };
 
@@ -6431,7 +6440,7 @@ pub const IndexManager = struct {
                 u8,
                 if (entry.content_type.len > 0) entry.content_type else "text/plain",
             );
-            entries[initialized] = .{ .name = name, .content_type = content_type };
+            entries[initialized] = .{ .name = name, .content_type = content_type, .external = enrichment_catalog.externallyMaintained(entry) };
             initialized += 1;
         }
         std.mem.sort(AssetContentTypeSnapshot.Entry, entries, {}, struct {
@@ -6484,6 +6493,7 @@ pub const IndexManager = struct {
         /// publication fence. Worker authorization never joins this epoch to
         /// generation numbers borrowed from the mutable manager.
         artifact_catalogs: ?@import("../artifact_inventory.zig").Catalogs = null,
+        seed_catalog: enrichment_catalog.SeedCatalog = .{},
         catalog_empty: [3]bool = @splat(false),
         publication_catalog_digests: [8][32]u8 = undefined,
         publication_catalog_digest_count: usize = 0,
@@ -6519,6 +6529,7 @@ pub const IndexManager = struct {
                 self.alloc.free(entry.value_ptr.*);
             }
             self.external_vector_spaces.deinit(self.alloc);
+            self.seed_catalog.deinit(self.alloc);
             if (self.group_sources) |*plan| plan.deinit();
             if (self.completion_plan) |*plan| plan.deinit();
             if (self.artifact_catalogs) |*catalogs| catalogs.deinit(self.alloc);
@@ -7168,10 +7179,13 @@ pub const IndexManager = struct {
                 return std.mem.lessThan(u8, lhs, rhs);
             }
         }.less);
+        var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
+        errdefer seed_catalog.deinit(alloc);
         var result: WritePlanSnapshot = .{
             .alloc = alloc,
             .generation = self.writePlanGeneration(),
             .external_vector_spaces = external_spaces,
+            .seed_catalog = seed_catalog,
             .artifact_catalogs = .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers },
             .catalog_empty = .{ self.count() == 0, self.enrichments.items.len == 0, self.resolvers.items.len == 0 and self.retired_resolvers.items.len == 0 },
             .has_text_consumers = blk: {
@@ -7308,6 +7322,24 @@ pub const IndexManager = struct {
         try std.testing.expectEqual(first.generation() + 1, next.generation());
         try std.testing.expectEqual(@as(usize, 0), first.plan().dense_fields.len);
         try std.testing.expect(!first.plan().has_text_consumers);
+    }
+
+    test "seed catalog retains external source bindings across a producer replacement" {
+        const a = std.testing.allocator;
+        var manager = try IndexManager.init(a, ".");
+        defer manager.deinit();
+        try manager.enrichments.ensureUnusedCapacity(a, 1);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "", .content_type = "text/plain" }));
+        var before = try manager.acquireWritePlanSnapshot();
+        defer before.release();
+        manager.truncateEnrichments(0);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "body", .content_type = "text/plain" }));
+        _ = manager.write_plan_generation.fetchAdd(1, .release);
+        var after = try manager.acquireWritePlanSnapshot();
+        defer after.release();
+        try std.testing.expectEqualStrings("notes", before.plan().seed_catalog.external_assets.items[0].name);
+        try std.testing.expectEqual(@as(usize, 0), after.plan().seed_catalog.external_assets.items.len);
+        try std.testing.expectEqualStrings("body", after.plan().seed_catalog.getEnrichment(.asset, "notes").?.source_field);
     }
 
     test "schema view set reuses transient epoch without consulting the registry" {
@@ -7476,7 +7508,9 @@ pub const IndexManager = struct {
         return manager.hbcCachePolicy().target_bytes > 0;
     }
 
-    fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8) !void {
+    const DenseReopen = enum { existing, fresh };
+
+    fn reopenDenseIndexStorage(self: *IndexManager, entry: *DenseIndex, path: []const u8, reopen: DenseReopen) !void {
         const zpath = try self.alloc.dupeSentinel(u8, path, 0);
         defer self.alloc.free(zpath);
 
@@ -7520,7 +7554,7 @@ pub const IndexManager = struct {
             .cache = self.lsm_cache,
             .root_generation = self.lsm_root_generation,
             .native_catalog_sink = self.dense_main_native_catalog_sink,
-            .require_native_posting_authority = entry.native_physical_v2,
+            .require_native_posting_authority = entry.native_physical_v2 and reopen == .existing,
         });
         errdefer entry.index.close();
 
@@ -7596,7 +7630,10 @@ pub const IndexManager = struct {
         deleteIndexDirIfPresent(path);
         entry.ordinal_vector_ids.clearRetainingCapacity();
         entry.vector_ordinals.clearRetainingCapacity();
-        try self.reopenDenseIndexStorage(entry, path);
+        // The directory, and with it any native posting authority, is gone:
+        // a v2 index rebuilds that authority from this empty root, through
+        // the compatibility store, like any repair candidate.
+        try self.reopenDenseIndexStorage(entry, path, .fresh);
     }
 
     pub fn resetSparseIndexForArtifactRebuild(self: *IndexManager, index_name: []const u8) !void {
@@ -16541,7 +16578,17 @@ pub const IndexManager = struct {
             if (entry.group_source_json.len > 0) break true;
         } else false;
         self.cached_has_group_sources.store(grouped, .release);
+        const mapped = for (self.enrichments.items) |entry| {
+            if (entry.seed_json.len > 0) break true;
+        } else false;
+        self.cached_has_seed_mappings.store(mapped, .release);
         self.cached_has_generated_enrichment_targets.store(value, .release);
+    }
+
+    /// Whether writes must run producer preparation to apply enrichment
+    /// field mappings (`seed: {field, ...}`), even at `sync_level: write`.
+    pub fn hasSeedMappings(self: *const IndexManager) bool {
+        return self.cached_has_seed_mappings.load(.acquire);
     }
     pub fn hasGroupSources(self: *const IndexManager) bool {
         return self.cached_has_group_sources.load(.acquire);
@@ -17173,6 +17220,11 @@ pub const IndexManager = struct {
                 const privacy = @import("../../../privacy/document.zig");
                 if (std.mem.eql(u8, entry.name, privacy.state_artifact_name) and
                     std.mem.eql(u8, entry.source_field, privacy.state_field)) continue;
+                // Externally maintained: only seeds write it.
+                if (enrichment_catalog.externallyMaintained(entry)) {
+                    asset_emitted[entry_index] = true;
+                    continue;
+                }
                 if (!emit_final_pass and entry.source_artifact_name.len > 0) {
                     var upstream_pending = false;
                     for (self.enrichments.items, 0..) |candidate, candidate_index| {
@@ -17523,6 +17575,32 @@ pub const IndexManager = struct {
             var retained: usize = 0;
             for (requests.items) |request| {
                 if (!enrichment_types.appliesToDocument(request, doc_key)) {
+                    enrichment_types.freeGeneratedRequest(alloc, request);
+                    continue;
+                }
+                requests.items[retained] = request;
+                retained += 1;
+            }
+            requests.shrinkRetainingCapacity(retained);
+        }
+        // Artifact seed field mappings ride with the request so preparation
+        // can derive seeds from the pinned catalog without live lookups.
+        for (requests.items) |*request| {
+            if (request.seed_mapping_json.len != 0) continue;
+            const cfg = switch (request.kind) {
+                .asset => self.getEnrichment(.asset, enrichment_types.requestArtifactName(request.*)),
+                .chunk_text => self.getEnrichment(.chunk, enrichment_types.requestArtifactName(request.*)),
+                .dense_embedding, .sparse_embedding => self.getEnrichment(.embedding, enrichment_types.requestEmbeddingName(request.*)),
+            } orelse continue;
+            if (cfg.seed_json.len == 0) continue;
+            request.seed_mapping_json = try alloc.dupe(u8, cfg.seed_json);
+        }
+        // An output whose mapping waits for its seed (`on_missing: pending`)
+        // is never planned while the document lacks the mapped field.
+        if (doc_key.len > 0) {
+            var retained: usize = 0;
+            for (requests.items) |request| {
+                if (try @import("../artifact_seeds.zig").pendingMappingUnsatisfied(alloc, request.seed_mapping_json, doc_value)) {
                     enrichment_types.freeGeneratedRequest(alloc, request);
                     continue;
                 }
@@ -21796,7 +21874,8 @@ pub const IndexManager = struct {
                     .postings_run_directory = textBuildSpoolDirectory(entry) orelse ".",
                     .profile_timings = false,
                     .profile_working_set = false,
-                    .store_documents = false,
+                    // A versioned index resolves liveness by stored id.
+                    .store_documents = entry.persistent.versioned,
                 },
             };
             _ = try entry.persistent.indexSegmentFromSinkBuilder(&build_ctx, buildTextSegmentIntoSink);
@@ -23441,7 +23520,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -23656,7 +23735,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var mapped_docs = std.ArrayListUnmanaged(mapper.MapperDoc).empty;
@@ -27308,6 +27387,17 @@ pub const IndexManager = struct {
             try enrichment_config_validation.validatePublicConfig(self.alloc, public);
             if (cfg.group_source_json.len > 0) return;
         }
+        if (enrichment_catalog.externallyMaintained(cfg)) {
+            // Nothing derives it: no producer options, generation policy or
+            // full-text projection apply.
+            if (cfg.execution_json.len > 0 or cfg.full_text_index) return error.InvalidEnrichmentConfig;
+            if (cfg.seed_json.len > 0) {
+                var arena = std.heap.ArenaAllocator.init(self.alloc);
+                defer arena.deinit();
+                _ = try @import("../artifact_seeds.zig").parseMapping(arena.allocator(), cfg.seed_json);
+            }
+            return;
+        }
         const consumes_asset_artifact = cfg.source_artifact_name.len > 0;
         if (cfg.source_field.len == 0 and cfg.source_template.len == 0 and !consumes_asset_artifact) return error.InvalidEnrichmentConfig;
         if (cfg.execution_json.len > 0) _ = try enrichment_types.parseExecutionPolicyJson(self.alloc, cfg.execution_json);
@@ -27318,6 +27408,9 @@ pub const IndexManager = struct {
                 if (cfg.source_artifact_name.len > 0 and self.getEnrichment(.asset, cfg.source_artifact_name) == null) {
                     return error.InvalidEnrichmentConfig;
                 }
+                // An externally maintained asset has no publication receipt;
+                // its chunks bind to the output's content digest instead
+                // (`requireLocalAssetSource`, `readExternalUpstream`).
             },
             .embedding => {
                 if (cfg.source_artifact_name.len > 0 and self.getEnrichment(.chunk, cfg.source_artifact_name) == null and self.assetGroupRoot(cfg.source_artifact_name).len == 0) {
@@ -27334,6 +27427,9 @@ pub const IndexManager = struct {
                     try validateContextSourcesConfig(self.alloc, cfg);
                     try self.rejectContextSourceFeedback(cfg);
                 }
+                // An externally maintained upstream has no publication
+                // receipt; its consumers bind to its output bytes instead
+                // (`readExternalUpstream`, `validateLocalSourceFence`).
                 if (cfg.source_artifact_name.len > 0) {
                     // Asset-consumes-asset: the upstream chain must resolve
                     // to admitted assets and terminate without revisiting
@@ -29027,7 +29123,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var cursor = try self.alloc.dupe(u8, lower);
@@ -29130,7 +29226,7 @@ pub const IndexManager = struct {
 
         const lower = try internal_keys.documentRangeLowerAlloc(self.alloc, self.byte_range.start);
         defer self.alloc.free(lower);
-        const upper = try internal_keys.documentRangeUpperAlloc(self.alloc, if (self.byte_range.end.len > 0) self.byte_range.end else "");
+        const upper = try internal_keys.documentRangeEndAlloc(self.alloc, self.byte_range.end) orelse try internal_keys.documentRangeUpperAlloc(self.alloc, "");
         defer if (upper) |buf| self.alloc.free(buf);
 
         var writes = std.ArrayListUnmanaged(sparse_mod.SparseWrite).empty;
@@ -38397,11 +38493,13 @@ fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichme
         .neighbor_context_json = neighbor_context_json,
         .context_sources_json = context_sources_json,
         .execution_json = execution_json,
+        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
     };
 }
 
 fn internalEnrichmentConfigsEqual(alloc: Allocator, a: enrichment_catalog.EnrichmentConfig, b: enrichment_catalog.EnrichmentConfig) !bool {
     return a.kind == b.kind and
+        std.mem.eql(u8, a.seed_json, b.seed_json) and
         std.mem.eql(u8, a.group_source_json, b.group_source_json) and
         std.mem.eql(u8, a.prior_context_json, b.prior_context_json) and
         std.mem.eql(u8, a.name, b.name) and
@@ -38461,6 +38559,7 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         .producer_json = if (cfg.group_source_json.len > 0) "" else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
         .neighbor_context = neighbor_context,
         .context_sources_json = if (cfg.context_sources_json.len > 0) try alloc.dupe(u8, cfg.context_sources_json) else "",
+        .seed_json = if (cfg.seed_json.len > 0) try alloc.dupe(u8, cfg.seed_json) else "",
         .execution = execution,
     };
     errdefer out.deinit(alloc);

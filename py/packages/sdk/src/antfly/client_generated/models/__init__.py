@@ -72,7 +72,11 @@ from .artifact_not_current import ArtifactNotCurrent
 from .artifact_not_current_error import ArtifactNotCurrentError
 from .artifact_repair_kind import ArtifactRepairKind
 from .artifact_repair_reason import ArtifactRepairReason
+from .artifact_seed import ArtifactSeed
+from .artifact_seed_provenance import ArtifactSeedProvenance
+from .artifact_seed_source import ArtifactSeedSource
 from .artifact_sources_capability_state import ArtifactSourcesCapabilityState
+from .artifact_view import ArtifactView
 from .audio_chunk_options import AudioChunkOptions
 from .audio_read_options import AudioReadOptions
 from .auth_subject import AuthSubject
@@ -189,11 +193,13 @@ from .chunk_output_target import ChunkOutputTarget
 from .chunk_output_target_kind import ChunkOutputTargetKind
 from .chunk_output_target_skip_windows_item import ChunkOutputTargetSkipWindowsItem
 from .chunk_outputs import ChunkOutputs
+from .chunk_seed import ChunkSeed
 from .chunk_source_reference import ChunkSourceReference
 from .chunk_source_reference_type import ChunkSourceReferenceType
 from .chunk_source_reference_version_kind import ChunkSourceReferenceVersionKind
 from .chunk_speaker_span import ChunkSpeakerSpan
 from .chunk_transcript_span import ChunkTranscriptSpan
+from .chunk_vector_seed import ChunkVectorSeed
 from .chunker_config import ChunkerConfig
 from .chunker_config_full_text_index import ChunkerConfigFullTextIndex
 from .chunker_provider import ChunkerProvider
@@ -515,9 +521,12 @@ from .enrichment_context_source import EnrichmentContextSource
 from .enrichment_context_source_overflow import EnrichmentContextSourceOverflow
 from .enrichment_context_source_tracking import EnrichmentContextSourceTracking
 from .enrichment_context_sql import EnrichmentContextSql
+from .enrichment_counts import EnrichmentCounts
+from .enrichment_counts_request import EnrichmentCountsRequest
 from .enrichment_kind import EnrichmentKind
 from .enrichment_neighbor_context_config import EnrichmentNeighborContextConfig
 from .enrichment_neighbor_context_config_direction import EnrichmentNeighborContextConfigDirection
+from .enrichment_origin_count import EnrichmentOriginCount
 from .enrichment_producer_config import EnrichmentProducerConfig
 from .enrichment_producer_config_config_type_2 import EnrichmentProducerConfigConfigType2
 from .enrichment_producer_config_type import EnrichmentProducerConfigType
@@ -526,6 +535,9 @@ from .enrichment_refresh_config_mode import EnrichmentRefreshConfigMode
 from .enrichment_runtime_status import EnrichmentRuntimeStatus
 from .enrichment_runtime_status_active_phase import EnrichmentRuntimeStatusActivePhase
 from .enrichment_runtime_status_stall_reason import EnrichmentRuntimeStatusStallReason
+from .enrichment_seed_mapping import EnrichmentSeedMapping
+from .enrichment_seed_mapping_format import EnrichmentSeedMappingFormat
+from .enrichment_seed_mapping_on_missing import EnrichmentSeedMappingOnMissing
 from .entity_consumer_progress_page import EntityConsumerProgressPage
 from .entity_consumer_progress_page_results_item import EntityConsumerProgressPageResultsItem
 from .entity_curation_result import EntityCurationResult
@@ -715,6 +727,8 @@ from .extraction_structure_schema_fields import ExtractionStructureSchemaFields
 from .extraction_structure_schema_mode import ExtractionStructureSchemaMode
 from .extraction_structure_schema_occurrence_policy import ExtractionStructureSchemaOccurrencePolicy
 from .extraction_token import ExtractionToken
+from .extraction_unit_seed import ExtractionUnitSeed
+from .extraction_unit_seed_page_rotation import ExtractionUnitSeedPageRotation
 from .failed_operation import FailedOperation
 from .failed_operation_operation import FailedOperationOperation
 from .fetch_config import FetchConfig
@@ -2561,6 +2575,12 @@ from .secret_list import SecretList
 from .secret_status import SecretStatus
 from .secret_store_status import SecretStoreStatus
 from .secret_write_request import SecretWriteRequest
+from .seed_conflict_policy import SeedConflictPolicy
+from .seed_outcome import SeedOutcome
+from .seed_outcome_existing_origin import SeedOutcomeExistingOrigin
+from .seed_outcome_outcome import SeedOutcomeOutcome
+from .seed_outcome_via import SeedOutcomeVia
+from .seed_plan_response import SeedPlanResponse
 from .semantic_query_mode import SemanticQueryMode
 from .serper_search_config import SerperSearchConfig
 from .serper_search_config_provider import SerperSearchConfigProvider
@@ -2580,6 +2600,7 @@ from .source_content_part_source import SourceContentPartSource
 from .source_content_part_source_type import SourceContentPartSourceType
 from .source_content_part_source_version_kind import SourceContentPartSourceVersionKind
 from .source_content_part_type import SourceContentPartType
+from .sparse_chunk_vector_seed import SparseChunkVectorSeed
 from .sql_array_column_schema import SQLArrayColumnSchema
 from .sql_array_column_schema_type import SQLArrayColumnSchemaType
 from .sql_array_dimension import SQLArrayDimension
@@ -2739,6 +2760,7 @@ from .text_analysis_config_field_analyzers import TextAnalysisConfigFieldAnalyze
 from .text_analysis_config_field_date_time_parsers import TextAnalysisConfigFieldDateTimeParsers
 from .text_analysis_config_token_filters import TextAnalysisConfigTokenFilters
 from .text_analysis_config_tokenizers import TextAnalysisConfigTokenizers
+from .text_box_seed import TextBoxSeed
 from .text_chunk_options import TextChunkOptions
 from .text_content_part import TextContentPart
 from .text_content_part_type import TextContentPartType
@@ -2800,6 +2822,7 @@ from .transaction_stage_write_request_document import TransactionStageWriteReque
 from .transaction_status_response import TransactionStatusResponse
 from .transaction_write_error import TransactionWriteError
 from .transcriber_enrichment_config import TranscriberEnrichmentConfig
+from .transcript_span_seed import TranscriptSpanSeed
 from .transform import Transform
 from .transform_op import TransformOp
 from .transform_op_type import TransformOpType
@@ -2926,7 +2949,11 @@ __all__ = (
     "ArtifactNotCurrentError",
     "ArtifactRepairKind",
     "ArtifactRepairReason",
+    "ArtifactSeed",
+    "ArtifactSeedProvenance",
+    "ArtifactSeedSource",
     "ArtifactSourcesCapabilityState",
+    "ArtifactView",
     "AudioChunkOptions",
     "AudioReadOptions",
     "AuthSubject",
@@ -3046,11 +3073,13 @@ __all__ = (
     "ChunkOutputTarget",
     "ChunkOutputTargetKind",
     "ChunkOutputTargetSkipWindowsItem",
+    "ChunkSeed",
     "ChunkSourceReference",
     "ChunkSourceReferenceType",
     "ChunkSourceReferenceVersionKind",
     "ChunkSpeakerSpan",
     "ChunkTranscriptSpan",
+    "ChunkVectorSeed",
     "ClassificationStepConfig",
     "ClassificationTransformationResult",
     "ClosePreparedSQLResponse200",
@@ -3367,9 +3396,12 @@ __all__ = (
     "EnrichmentContextSourceOverflow",
     "EnrichmentContextSourceTracking",
     "EnrichmentContextSql",
+    "EnrichmentCounts",
+    "EnrichmentCountsRequest",
     "EnrichmentKind",
     "EnrichmentNeighborContextConfig",
     "EnrichmentNeighborContextConfigDirection",
+    "EnrichmentOriginCount",
     "EnrichmentProducerConfig",
     "EnrichmentProducerConfigConfigType2",
     "EnrichmentProducerConfigType",
@@ -3378,6 +3410,9 @@ __all__ = (
     "EnrichmentRuntimeStatus",
     "EnrichmentRuntimeStatusActivePhase",
     "EnrichmentRuntimeStatusStallReason",
+    "EnrichmentSeedMapping",
+    "EnrichmentSeedMappingFormat",
+    "EnrichmentSeedMappingOnMissing",
     "EntityConsumerProgressPage",
     "EntityConsumerProgressPageResultsItem",
     "EntityCurationResult",
@@ -3561,6 +3596,8 @@ __all__ = (
     "ExtractionStructureSchemaMode",
     "ExtractionStructureSchemaOccurrencePolicy",
     "ExtractionToken",
+    "ExtractionUnitSeed",
+    "ExtractionUnitSeedPageRotation",
     "FailedOperation",
     "FailedOperationOperation",
     "FetchConfig",
@@ -5185,6 +5222,12 @@ __all__ = (
     "SecretStatus",
     "SecretStoreStatus",
     "SecretWriteRequest",
+    "SeedConflictPolicy",
+    "SeedOutcome",
+    "SeedOutcomeExistingOrigin",
+    "SeedOutcomeOutcome",
+    "SeedOutcomeVia",
+    "SeedPlanResponse",
     "SemanticQueryMode",
     "SerperSearchConfig",
     "SerperSearchConfigProvider",
@@ -5204,6 +5247,7 @@ __all__ = (
     "SourceContentPartSourceType",
     "SourceContentPartSourceVersionKind",
     "SourceContentPartType",
+    "SparseChunkVectorSeed",
     "SQLArrayColumnSchema",
     "SQLArrayColumnSchemaType",
     "SQLArrayDimension",
@@ -5363,6 +5407,7 @@ __all__ = (
     "TextAnalysisConfigFieldDateTimeParsers",
     "TextAnalysisConfigTokenFilters",
     "TextAnalysisConfigTokenizers",
+    "TextBoxSeed",
     "TextChunkOptions",
     "TextContentPart",
     "TextContentPartType",
@@ -5424,6 +5469,7 @@ __all__ = (
     "TransactionStatusResponse",
     "TransactionWriteError",
     "TranscriberEnrichmentConfig",
+    "TranscriptSpanSeed",
     "Transform",
     "TransformOp",
     "TransformOpType",

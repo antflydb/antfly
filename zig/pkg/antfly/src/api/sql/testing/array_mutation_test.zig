@@ -20,7 +20,7 @@ const parity = @import("parity_reference.zig");
 const Source = @import("parity_sources.zig").Tables(1);
 const Server = @import("../../http_server.zig").ApiHttpServer;
 const Handler = @import("../../httpx_handler.zig").AntflyApiHandler;
-const reads = @import("../../table_reads.zig");
+const reads = @import("antfly_source_root").antfly_sources.table_reads;
 
 const Golden = struct {
     campaigns: []const struct { name: []const u8, reference: parity.PostgresMutationReference },

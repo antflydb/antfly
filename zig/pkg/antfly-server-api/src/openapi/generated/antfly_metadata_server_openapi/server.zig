@@ -367,6 +367,8 @@ pub const LookupNamespaceTableDocumentPathParams = struct {
 pub const LookupNamespaceTableDocumentParams = struct {
     /// Comma-separated list of fields to include in the response.
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
 };
@@ -1441,6 +1443,8 @@ pub const LookupKeyPathParams = struct {
 pub const LookupKeyParams = struct {
     /// Comma-separated list of fields to include in the response. If not specified, returns the full document. Supports: - Simple fields: "title,author" - Nested paths: "user.address.city" - Wildcards: "_chunks.*" - Exclusions: "-_chunks.*._embedding" - Special fields: "_embeddings,_summaries,_chunks"
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency for the lookup. The default `read_index` routes to the primary for linearizable reads. `stale` allows a hot standby to serve the lookup at its safe-read LSN. Owned object document tables support only explicit `stale` reads of published generations. The default `read_index` and `leader_lease` are rejected with HTTP 400. Use `sync_level=full_index` on writes to wait for publication before a stale lookup.
     consistency: ?[]const u8 = null,
 };
@@ -1497,6 +1501,17 @@ pub const ReprocessDocumentArtifactPathParams = struct {
     /// Name of the derived document artifact.
     artifact_name: []const u8,
 };
+
+/// Count enrichment outputs by origin
+pub const CountEnrichmentOutputsPathParams = struct {
+    /// Name of the table
+    table_name: []const u8,
+};
+
+/// Parse the JSON request body for countEnrichmentOutputs.
+pub fn parseCountEnrichmentOutputsBody(allocator: std.mem.Allocator, body: []const u8) !std.json.Parsed(types.EnrichmentCountsRequest) {
+    return std.json.parseFromSlice(types.EnrichmentCountsRequest, allocator, body, .{ .ignore_unknown_fields = true });
+}
 
 /// List a bounded page of entity consumer replay progress
 pub const ListEntityResolverProgressPathParams = struct {
@@ -2401,6 +2416,7 @@ pub const routes = [_]Route{
     .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}", .operation_id = "getDocumentArtifactManifest", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies", .operation_id = "getArtifactDependencies", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess", .operation_id = "reprocessDocumentArtifact", .request_body = .none, .streaming_response = false },
+    .{ .method = "POST", .path = "/tables/{tableName}/enrichments/counts", .operation_id = "countEnrichmentOutputs", .request_body = .buffered, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/entities/{key}/progress", .operation_id = "listEntityResolverProgress", .request_body = .none, .streaming_response = false },
     .{ .method = "GET", .path = "/tables/{tableName}/entities/{key}/redirects", .operation_id = "listEntityResolverState", .request_body = .none, .streaming_response = false },
     .{ .method = "POST", .path = "/tables/{tableName}/entities/{key}:distinct", .operation_id = "pinEntitiesDistinct", .request_body = .buffered, .streaming_response = false },
@@ -2654,6 +2670,7 @@ pub fn ServerRouter(comptime Impl: type) type {
         if (!@hasDecl(Impl, "getDocumentArtifactManifest")) @compileError("ServerRouter: Impl missing required method 'getDocumentArtifactManifest'");
         if (!@hasDecl(Impl, "getArtifactDependencies")) @compileError("ServerRouter: Impl missing required method 'getArtifactDependencies'");
         if (!@hasDecl(Impl, "reprocessDocumentArtifact")) @compileError("ServerRouter: Impl missing required method 'reprocessDocumentArtifact'");
+        if (!@hasDecl(Impl, "countEnrichmentOutputs")) @compileError("ServerRouter: Impl missing required method 'countEnrichmentOutputs'");
         if (!@hasDecl(Impl, "listEntityResolverProgress")) @compileError("ServerRouter: Impl missing required method 'listEntityResolverProgress'");
         if (!@hasDecl(Impl, "listEntityResolverState")) @compileError("ServerRouter: Impl missing required method 'listEntityResolverState'");
         if (!@hasDecl(Impl, "pinEntitiesDistinct")) @compileError("ServerRouter: Impl missing required method 'pinEntitiesDistinct'");
@@ -2905,6 +2922,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             try server.get("/tables/:tableName/documents/:key/artifacts/:artifactName", httpx.Handler.bind(self.impl, getDocumentArtifactManifest));
             try server.get("/tables/:tableName/documents/:key/artifacts/:artifactName/dependencies", httpx.Handler.bind(self.impl, getArtifactDependencies));
             try server.post("/tables/:tableName/documents/:key/artifacts/:artifactName/reprocess", httpx.Handler.bind(self.impl, reprocessDocumentArtifact));
+            try server.post("/tables/:tableName/enrichments/counts", httpx.Handler.bind(self.impl, countEnrichmentOutputs));
             try server.get("/tables/:tableName/entities/:key/progress", httpx.Handler.bind(self.impl, listEntityResolverProgress));
             try server.get("/tables/:tableName/entities/:key/redirects", httpx.Handler.bind(self.impl, listEntityResolverState));
             try server.post("/tables/:tableName/entities/:key:distinct", httpx.Handler.bind(self.impl, pinEntitiesDistinct));
@@ -3331,6 +3349,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const query_params = LookupNamespaceTableDocumentParams{
                 .fields = try ctx.queryDecoded("fields"),
+                .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
             };
             return impl.lookupNamespaceTableDocument(ctx, database_name, namespace_name, table_name, key, query_params);
@@ -4290,6 +4309,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const query_params = LookupKeyParams{
                 .fields = try ctx.queryDecoded("fields"),
+                .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
             };
             return impl.lookupKey(ctx, table_name, key, query_params);
@@ -4338,6 +4358,13 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const artifact_name = ctx.param("artifactName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: artifactName" });
             return impl.reprocessDocumentArtifact(ctx, table_name, key, artifact_name);
+        }
+
+        /// Count enrichment outputs by origin
+        /// POST /tables/{tableName}/enrichments/counts
+        fn countEnrichmentOutputs(impl: *Impl, ctx: *httpx.Context) anyerror!httpx.Response {
+            const table_name = ctx.param("tableName") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: tableName" });
+            return impl.countEnrichmentOutputs(ctx, table_name);
         }
 
         /// List a bounded page of entity consumer replay progress
@@ -5145,6 +5172,7 @@ pub fn ServerRouter(comptime Impl: type) type {
 //   fn getDocumentArtifactManifest(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetDocumentArtifactManifestParams) !httpx.Response
 //   fn getArtifactDependencies(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: GetArtifactDependenciesParams) !httpx.Response
 //   fn reprocessDocumentArtifact(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8) !httpx.Response
+//   fn countEnrichmentOutputs(self: *Impl, ctx: *httpx.Context, table_name: []const u8) !httpx.Response
 //   fn listEntityResolverProgress(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: ListEntityResolverProgressParams) !httpx.Response
 //   fn listEntityResolverState(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response
 //   fn pinEntitiesDistinct(self: *Impl, ctx: *httpx.Context, table_name: []const u8, key: []const u8) !httpx.Response

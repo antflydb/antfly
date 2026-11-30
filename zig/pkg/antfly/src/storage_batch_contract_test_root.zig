@@ -28,6 +28,7 @@ test {
     _ = @import("antfly_local_sources").storage_db_artifact_chunk_vector_publication;
     _ = @import("antfly_local_sources").storage_db_artifact_completion_progress;
     _ = @import("antfly_local_sources").storage_db_artifact_publication;
+    _ = @import("antfly_local_sources").storage_artifact_input_capture;
     _ = @import("antfly_local_sources").storage_db_artifact_producer_input;
     _ = @import("antfly_local_sources").storage_db_privacy_read;
 }

@@ -1270,7 +1270,7 @@ pub const protected_redo_format_version: u32 = 12;
 pub const segmented_redo_format_version: u32 = 13;
 /// Part of the version word so binaries predating the fence reject the file
 /// before reading its checkpoint or catalog. The lower bits encode the layout.
-const versioned_text_format_bit: u32 = 1 << 31;
+pub const versioned_text_format_bit: u32 = 1 << 31;
 pub const sealed_redo_format_bit: u32 = 1 << 30;
 /// Writers may pipeline seals (lite-cross-process-commit-sealing.md): a
 /// lease holder's appended tail can await a seal from another process. An
@@ -2303,7 +2303,7 @@ test "lite allocator v4 allocation failures release every private owner" {
             try file.commitTransaction();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try antfly_platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "lite allocator v4 large deletes enqueue bounded foreground work" {
@@ -4166,7 +4166,9 @@ const PageAllocator = struct {
     // once `use_redo_log` became the default.
     diverting: bool = false,
     pack_records: bool = false,
-    record_buffer: [65536]u8 = undefined,
+    // Allocated with the first packed record: the allocator itself is returned
+    // by value through the whole commit path.
+    record_buffer: []u8 = &.{},
     record_used: usize = 0,
     record_page: u64 = 0,
     encoded_record: std.ArrayListUnmanaged(u8) = .empty,
@@ -4190,6 +4192,7 @@ const PageAllocator = struct {
         }
         if (self.coordinated_reader_window) self.file.endReaderWindow();
         self.file.allocator.free(self.free_pages);
+        self.file.allocator.free(self.record_buffer);
         self.encoded_record.deinit(self.file.allocator);
         self.reused.deinit(self.file.allocator);
         self.pending_values.deinit(self.file.allocator);
@@ -4298,6 +4301,7 @@ const PageAllocator = struct {
         }
         if (self.record_used + 4 + payload.len > capacity) try self.flushRecords();
         if (self.record_used == 0) {
+            if (self.record_buffer.len == 0) self.record_buffer = try self.file.allocator.alloc(u8, capacity);
             self.record_page = try self.allocate();
             if (self.record_page > packed_page_mask) return error.RecordTooLarge;
         }
@@ -8199,6 +8203,23 @@ pub const NativeFile = struct {
         try overlay.decodeRedoGroupPayload(std.heap.page_allocator, payload[logical_start + logical_len ..], sequence);
     }
 
+    /// A segmented reader can borrow a mapped writer's pin discipline while
+    /// that writer parks the inode lock. Its successor may be regionless.
+    const RedoWriterGuard = struct {
+        region: *shared_lock_region.Region,
+        claim: u128,
+
+        fn capture(region: *shared_lock_region.Region) ?RedoWriterGuard {
+            const claim = region.writerClaim();
+            if (claim == 0 or !region.hasReadyLogWriter() or region.writerClaim() != claim) return null;
+            return .{ .region = region, .claim = claim };
+        }
+
+        fn check(guard: ?RedoWriterGuard) error{FileBusy}!void {
+            if (guard) |g| if (g.region.writerClaim() != g.claim) return error.FileBusy;
+        }
+    };
+
     /// Replays the log records after `floor` and after the overlay's own
     /// `appliedThrough` into the shared overlay. Caller holds
     /// `inode_lock.withRedoOverlayLock` (the overlay's own mutex included)
@@ -8208,13 +8229,15 @@ pub const NativeFile = struct {
     /// commit sequence the caller verified coverage against
     /// (`redo_log.replayBounded`). The outcome's `valid_bytes` is relative to
     /// the log start, not `start_offset`.
-    fn replayIntoSharedOverlayFrom(file: *NativeFile, io: std.Io, overlay: *redo_overlay.SharedRedoOverlay, start_offset: u64, end_offset: u64, floor: u64, ceiling: ?u64, unlogged_through: u64) !redo_log.ReplayOutcome {
+    fn replayIntoSharedOverlayFrom(file: *NativeFile, io: std.Io, overlay: *redo_overlay.SharedRedoOverlay, start_offset: u64, end_offset: u64, floor: u64, ceiling: ?u64, unlogged_through: u64, guard: ?RedoWriterGuard) !redo_log.ReplayOutcome {
         const Apply = struct {
             overlay: *redo_overlay.SharedRedoOverlay,
             io: std.Io,
+            guard: ?RedoWriterGuard,
 
             fn onRecord(ctx_ptr: ?*anyopaque, record: redo_log.RecordView) anyerror!void {
                 const ac: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                try RedoWriterGuard.check(ac.guard);
                 ac.overlay.mutex.lockUncancelable(ac.io);
                 defer ac.overlay.mutex.unlock(ac.io);
                 if (record.commit_sequence <= @max(ac.overlay.appliedThrough(), ac.overlay.decodedThrough())) return;
@@ -8223,9 +8246,13 @@ pub const NativeFile = struct {
                 _ = ac.overlay.replay_epoch.fetchAdd(1, .acq_rel);
             }
         };
-        var apply: Apply = .{ .overlay = overlay, .io = io };
+        var apply = Apply{ .overlay = overlay, .io = io, .guard = guard };
         if (start_offset > end_offset or end_offset > file.header.redo_log_capacity) return error.NativeRedoLogCorrupt;
-        var outcome = try redo_log.replayBufferedPrefix(file.allocator, file.file, io, file.header.redoOffset() + start_offset, end_offset - start_offset, floor, ceiling, unlogged_through, Apply.onRecord, &apply);
+        var outcome = redo_log.replayBufferedPrefix(file.allocator, file.file, io, file.header.redoOffset() + start_offset, end_offset - start_offset, floor, ceiling, unlogged_through, Apply.onRecord, &apply) catch |err| {
+            try RedoWriterGuard.check(guard);
+            return err;
+        };
+        try RedoWriterGuard.check(guard);
         outcome.valid_bytes += start_offset;
         return outcome;
     }
@@ -8840,11 +8867,30 @@ pub const NativeFile = struct {
     fn recoverRedoLog(self: *NativeFile, allocator: Allocator, io: std.Io, disk_fenced: bool, recovery_base: ?RedoRecoveryCursor, test_hook: if (builtin.is_test) ?*const fn (?*anyopaque) void else void, test_ctx: if (builtin.is_test) ?*anyopaque else void) !void {
         // Also participate in inode fencing so a writer that cannot
         // map the region can exclude raw reads of a retired extent.
-        const extent_fence = if (self.header.segmented_redo and self.read_only)
-            try self.acquireInodeLock(.shared, false, true, "coldRedoExtent")
-        else
-            null;
-        defer if (extent_fence) |fence| fence.release(io);
+        if (!self.header.segmented_redo or !self.read_only)
+            return self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, false, null);
+        const extent_fence = self.acquireInodeLock(.shared, false, true, "coldRedoExtent") catch |err| {
+            if (err != error.WouldBlock) return err;
+            // An idle writer keeps its exclusive grant parked and cedes it
+            // only on its own next release, which may never come. One that
+            // publishes through the region retires extents by reader pin
+            // instead, and the scan below takes a pin before it reads. The
+            // same claim must still own the region afterwards: its successor
+            // could be a writer without one.
+            const region = (self.regionForInode() catch null) orelse return err;
+            const guard = RedoWriterGuard.capture(region) orelse return err;
+            self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, false, guard) catch |scan_err| {
+                try RedoWriterGuard.check(guard);
+                return scan_err;
+            };
+            try RedoWriterGuard.check(guard);
+            return;
+        };
+        defer extent_fence.release(io);
+        return self.recoverRedoLogFenced(allocator, io, disk_fenced, recovery_base, test_hook, test_ctx, true, null);
+    }
+
+    fn recoverRedoLogFenced(self: *NativeFile, allocator: Allocator, io: std.Io, disk_fenced: bool, recovery_base: ?RedoRecoveryCursor, test_hook: if (builtin.is_test) ?*const fn (?*anyopaque) void else void, test_ctx: if (builtin.is_test) ?*anyopaque else void, extent_fenced: bool, guard: ?RedoWriterGuard) !void {
         var checkpoint = self.activeCheckpoint();
         // perf/lwa-fold-boundary: the real, durable fold boundary this
         // on-disk slot's own roots reflect -- NOT `checkpoint.commit_sequence`,
@@ -8963,15 +9009,18 @@ pub const NativeFile = struct {
         // is lost acknowledged work, never a shorter view to serve. A newer
         // fold can explain a short scan; recheck and retry then.
         const MetaCtx = struct {
+            guard: ?RedoWriterGuard,
             compact: ?CompactCheckpoint = null,
             fn onRecord(ctx_ptr: ?*anyopaque, record: redo_log.RecordView) anyerror!void {
                 const ctx: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                try RedoWriterGuard.check(ctx.guard);
                 if (record.payload.len < CompactCheckpoint.encoded_size) return error.InvalidNativeRedoRecord;
                 ctx.compact = CompactCheckpoint.decode(record.payload[0..CompactCheckpoint.encoded_size]);
             }
         };
         const entry = self.inode_lock_ref.load(.acquire) orelse return error.InvalidTransactionState;
         const PopulateCtx = struct {
+            guard: ?RedoWriterGuard,
             file: *NativeFile,
             io: std.Io,
             start_after_sequence: u64,
@@ -8989,11 +9038,13 @@ pub const NativeFile = struct {
         const Populate = struct {
             fn populate(ctx: *PopulateCtx, overlay: *redo_overlay.SharedRedoOverlay, pop_allocator: Allocator) anyerror!void {
                 const RecordCtx = struct {
+                    guard: ?RedoWriterGuard,
                     overlay: *redo_overlay.SharedRedoOverlay,
                     pop_allocator: Allocator,
                     compact: ?CompactCheckpoint = null,
                     fn onRecord(ctx_ptr: ?*anyopaque, record: redo_log.RecordView) anyerror!void {
                         const rc: *@This() = @ptrCast(@alignCast(ctx_ptr.?));
+                        try RedoWriterGuard.check(rc.guard);
                         if (record.payload.len < CompactCheckpoint.encoded_size + 4) return error.InvalidNativeRedoRecord;
                         rc.compact = CompactCheckpoint.decode(record.payload[0..CompactCheckpoint.encoded_size]);
                         const logical_len = std.mem.readInt(u32, record.payload[CompactCheckpoint.encoded_size..][0..4], .little);
@@ -9005,7 +9056,7 @@ pub const NativeFile = struct {
                     }
                 };
                 if (ctx.skip) return;
-                var rctx: RecordCtx = .{ .overlay = overlay, .pop_allocator = pop_allocator };
+                var rctx: RecordCtx = .{ .guard = ctx.guard, .overlay = overlay, .pop_allocator = pop_allocator };
                 const replay = if (ctx.check.persisted_frontier != null or ctx.check.holds_authority) &redo_log.replayBufferedPrefix else &redo_log.replayBounded;
                 var full_outcome = try replay(pop_allocator, ctx.file.file, ctx.io, ctx.file.header.redoOffset() + ctx.start_offset, ctx.end_offset - ctx.start_offset, ctx.start_after_sequence, ctx.max_sequence, ctx.check.covered, RecordCtx.onRecord, &rctx);
                 full_outcome.valid_bytes += ctx.start_offset;
@@ -9037,7 +9088,7 @@ pub const NativeFile = struct {
         var catch_up_start: u64 = 0;
         // The metadata scan also caught the shared overlay up (bounded case).
         var overlay_caught_up = false;
-        var meta_ctx: MetaCtx = .{};
+        var meta_ctx: MetaCtx = .{ .guard = guard };
         var meta_outcome: redo_log.ReplayOutcome = undefined;
         var skip_scan = false;
         var promised_durable: ?u64 = null;
@@ -9146,18 +9197,28 @@ pub const NativeFile = struct {
             const live_writer = protected and if (scan_region) |r| r.hasReadyLogWriter() else false;
             var synced_without_region: ?redo_log.Frontier = null;
             if (protected and self.read_only and !holds_authority and !use_persisted_frontier and !live_writer) {
-                switch (self.holdSidecarReadFence(io)) {
+                const read_fence = self.holdSidecarReadFence(io);
+                switch (read_fence) {
                     .held => |fence| {
                         sidecar_fence = fence;
                         use_persisted_frontier = true;
                     },
                     .absent => use_persisted_frontier = true,
-                    .own, .busy => if (extent_fence != null) {
-                        const synced = try self.readRegionlessRedoVisibility(io);
-                        if (synced) |cut| if (cut.sequence > (replay_ceiling orelse 0)) {
-                            synced_without_region = cut;
-                            use_persisted_frontier = true;
-                        };
+                    .own, .busy => {
+                        if (extent_fenced) {
+                            const synced = try self.readRegionlessRedoVisibility(io);
+                            if (synced) |cut| if (cut.sequence > (replay_ceiling orelse 0)) {
+                                synced_without_region = cut;
+                                use_persisted_frontier = true;
+                            };
+                        }
+                        // A writer died, perhaps between sealing a frontier
+                        // and publishing it, and this process owns the writer
+                        // lock: nobody else can publish, so waiting cannot
+                        // help. Recover the sealed frontier exactly as the
+                        // writer will. The lock alone is not enough: a live
+                        // writer here may have a frontier still unsynced.
+                        if (read_fence == .own and scan_region != null and scan_region.?.publisherDead()) use_persisted_frontier = true;
                     },
                 }
             }
@@ -9260,7 +9321,7 @@ pub const NativeFile = struct {
             // the checks below run inside it so a failed check discards the
             // half-built overlay. A later opener (the overlay already
             // exists) scans metadata only.
-            meta_ctx = .{};
+            meta_ctx = .{ .guard = guard };
             const scan_check: ColdScanCheck = .{
                 .native = self,
                 .io = io,
@@ -9304,7 +9365,7 @@ pub const NativeFile = struct {
             };
             if (builtin.is_test) test_redo_recovery_start = fold_start;
             catch_up_start = fold_start;
-            pctx = .{ .file = self, .io = io, .start_after_sequence = scan_floor, .start_offset = fold_start, .max_sequence = replay_ceiling, .end_offset = scan_end, .skip = skip_scan, .check = scan_check, .barrier = frontier_to_seal != null or (needs_barrier and replay_ceiling == null) };
+            pctx = .{ .guard = guard, .file = self, .io = io, .start_after_sequence = scan_floor, .start_offset = fold_start, .max_sequence = replay_ceiling, .end_offset = scan_end, .skip = skip_scan, .check = scan_check, .barrier = frontier_to_seal != null or (needs_barrier and replay_ceiling == null) };
             if (verified_tip) |tip| {
                 meta_outcome = .{ .valid_count = 0, .valid_bytes = tip.end_offset, .last_sequence = tip.sequence, .stop_reason = .durable_ceiling, .generation = tip.generation };
                 break :cold_scan;
@@ -9589,6 +9650,7 @@ pub const NativeFile = struct {
         if (overlay_caught_up) shared.noteApplied(outcome.last_sequence orelse 0);
         if (pctx.outcome == null and !overlay_caught_up and (outcome.last_sequence orelse 0) > @max(shared.appliedThrough(), folded_through)) {
             const Catch = struct {
+                guard: ?RedoWriterGuard,
                 file: *NativeFile,
                 io: std.Io,
                 floor: u64,
@@ -9599,11 +9661,12 @@ pub const NativeFile = struct {
                 unlogged_through: u64,
                 outcome: redo_log.ReplayOutcome = undefined,
                 fn run(ctx: *@This(), overlay: *redo_overlay.SharedRedoOverlay) anyerror!void {
-                    ctx.outcome = try replayIntoSharedOverlayFrom(ctx.file, ctx.io, overlay, ctx.start_offset, ctx.end_offset, ctx.floor, ctx.max_sequence, ctx.unlogged_through);
+                    ctx.outcome = try replayIntoSharedOverlayFrom(ctx.file, ctx.io, overlay, ctx.start_offset, ctx.end_offset, ctx.floor, ctx.max_sequence, ctx.unlogged_through, ctx.guard);
                     if (ctx.outcome.stop_reason == .corrupt_record and (ctx.ceiling == null or ctx.outcome.valid_bytes < ctx.ceiling.?)) return error.NativeRedoLogCorrupt;
                 }
             };
             var catch_up: Catch = .{
+                .guard = guard,
                 .file = self,
                 .io = io,
                 .floor = folded_through,
@@ -10922,6 +10985,7 @@ pub const NativeFile = struct {
 
         var extent_fence: ?inode_lock.Handle = null;
         defer if (extent_fence) |fence| fence.release(io);
+        var guard: ?RedoWriterGuard = null;
 
         const slot = if (self.cross_process_redo_reader_slot) |pin| pin.index else blk: {
             const pid: u32 = @bitCast(std.c.getpid());
@@ -10991,8 +11055,14 @@ pub const NativeFile = struct {
                 redo.tail_fold_boundary = null;
                 redo.tail_reset_generation = null;
             } else if (published.durable_sequence > @min(redo.durable_sequence, redo.shared.appliedThrough())) {
-                if (self.header.segmented_redo and self.read_only and extent_fence == null) {
-                    extent_fence = try self.acquireInodeLock(.shared, false, true, "refreshRedoExtent");
+                if (self.header.segmented_redo and self.read_only and extent_fence == null and guard == null) {
+                    extent_fence = self.acquireInodeLock(.shared, false, true, "refreshRedoExtent") catch |err| fence: {
+                        // See `recoverRedoLog`: a live mapped writer honors the
+                        // pin this reader already holds.
+                        if (err != error.WouldBlock) return err;
+                        guard = RedoWriterGuard.capture(mapped) orelse return err;
+                        break :fence null;
+                    };
                     published = mapped.readLogStateChecked() orelse return;
                     continue :catch_up;
                 }
@@ -11018,7 +11088,7 @@ pub const NativeFile = struct {
                     0;
                 const floor = if (incremental) @max(resume_sequence, redo.checkpoint_sequence) else redo.checkpoint_sequence;
                 const end = published.durable_offset;
-                const outcome = try replayIntoSharedOverlayFrom(self, io, redo.shared, start, end, floor, published.durable_sequence, self.activeCheckpoint().commit_sequence);
+                const outcome = try replayIntoSharedOverlayFrom(self, io, redo.shared, start, end, floor, published.durable_sequence, self.activeCheckpoint().commit_sequence, guard);
                 if (outcome.stop_reason == .corrupt_record and outcome.valid_bytes < end) return error.NativeRedoLogCorrupt;
                 // However the scan stopped, the log and the adopted checkpoint
                 // (its fold boundary and its own unlogged commits) must reach
@@ -41709,6 +41779,52 @@ test "lite redo log dead-writer recovery rebuilds a torn watermark" {
     try std.testing.expectEqual(expected.checkpoint_sequence, rebuilt.checkpoint_sequence);
 }
 
+// A writer killed between sealing a frontier and publishing it leaves the
+// watermark behind the file; one killed mid-publish leaves it torn. The next
+// lease holder's own certifying read must recover the sealed frontier: only
+// it could publish, so waiting locks the database out for good.
+test "lite redo log a lease holder reads past a dead writer's watermark" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |torn| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "redo-dead-watermark.aflite");
+        defer a.free(path);
+        {
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            setup.close();
+        }
+        const child = std.c.fork();
+        if (child == 0) {
+            var writer = openPipelinedForTest(path) catch std.c._exit(1);
+            const acked = appendPipelinedForTest(&writer, path, "alpha", "one") catch std.c._exit(2);
+            writer.sealThrough(acked.sequence, acked.cut_generation) catch std.c._exit(3);
+            writer.settleSealed();
+            const last = appendPipelinedForTest(&writer, path, "beta", "two") catch std.c._exit(4);
+            if (!torn) writer.test_seal_crash = .after_frontier_sync;
+            writer.sealThrough(last.sequence, last.cut_generation) catch std.c._exit(5);
+            if (!torn) std.c._exit(6);
+            const region = (writer.regionForInode() catch std.c._exit(7)) orelse std.c._exit(7);
+            region.tearOwnLogStateForTest();
+            std.c._exit(0);
+        }
+        try std.testing.expect(child > 0);
+        try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+
+        var lease = try lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        const started = std.Io.Clock.awake.now(io).nanoseconds;
+        var probe = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .internal_reader = true });
+        defer probe.close();
+        const waited = std.Io.Clock.awake.now(io).nanoseconds - started;
+        try std.testing.expect(waited < NativeFile.cold_publish_wait_polls * NativeFile.cold_publish_wait_poll_ms * std.time.ns_per_ms);
+        try expectRedoDocument(&probe, "alpha", "one");
+        try expectRedoDocument(&probe, "beta", "two");
+    }
+}
+
 // A warm writer that finds the watermark torn rebuilds its append position
 // from the log under writer authority and republishes it.
 test "lite redo log a warm writer rebuilds a torn watermark before appending" {
@@ -42425,18 +42541,22 @@ test "lite redo readers recover a newer disk frontier after mapped publication s
 
     // Admission alone must not let a new fair holder conceal the disk cut.
     try writer.releaseWriterOwnership();
-    var lease = try tryFairWriterLockWithIo(a, io, path);
-    defer lease.close();
-    try std.testing.expect(!region.hasReadyLogWriter());
-    var during_handoff = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
-    defer during_handoff.close();
-    try expectRedoDocument(&during_handoff, "beta", "two");
+    const guard = guard: {
+        var lease = try tryFairWriterLockWithIo(a, io, path);
+        defer lease.close();
+        try std.testing.expect(!region.hasReadyLogWriter());
+        var during_handoff = try NativeFile.openWithIo(a, io, path, .{ .read_only = true });
+        defer during_handoff.close();
+        try expectRedoDocument(&during_handoff, "beta", "two");
 
-    writer.test_region_unusable = false;
-    try writer.beginTransaction();
-    try writer.putDocument("gamma", "three");
-    try writer.commitTransaction();
-    try std.testing.expect(region.hasReadyLogWriter());
+        writer.test_region_unusable = false;
+        try writer.beginTransaction();
+        try writer.putDocument("gamma", "three");
+        try writer.commitTransaction();
+        try std.testing.expect(region.hasReadyLogWriter());
+        break :guard NativeFile.RedoWriterGuard.capture(region) orelse return error.TestUnexpectedResult;
+    };
+    try std.testing.expectError(error.FileBusy, NativeFile.RedoWriterGuard.check(guard));
 }
 
 test "lite redo regionless slot-only commit advances readers while the lease is held" {

@@ -23038,6 +23038,14 @@ pub const ProvisionedTableWriteSource = struct {
             error.InvalidArgument,
             error.InvalidGraphEdges,
             error.UnsupportedTransformOperation,
+            error.InvalidArtifactSeed,
+            error.UnknownArtifactSeed,
+            error.ArtifactSeedNotAccepted,
+            error.ArtifactSeedDocumentNotFound,
+            error.ArtifactSeedSourceBindingRequired,
+            error.ArtifactSeedConflict,
+            error.ArtifactSeedMissing,
+            error.ArtifactSeedSourceMismatch,
             => return error.InvalidBatchRequest,
             else => return err,
         };
@@ -23107,6 +23115,7 @@ pub const ProvisionedTableWriteSource = struct {
         const batcher = self.raft_batcher orelse return null;
         const req: db_mod.types.BatchRequest = .{
             .source_producer = table_req.source_producer,
+            .seed_report = table_req.seed_report,
             .commit_requires = table_req.commit_requires,
             .writes = transactionWritesAsBatchWrites(table_req.writes),
             .deletes = table_req.deletes,

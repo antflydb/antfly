@@ -1023,7 +1023,7 @@ test "ordered artifact inventory receiver inputs remap exact causal revisions wi
             defer bundle.deinit(a);
         }
     };
-    try std.testing.checkAllAllocationFailures(alloc, PreparationAllocationCheck.run, .{ &receiver, receiver_namespace, donor_range, source_pin, proof.namespace, proof.publication_digest, &plan });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, PreparationAllocationCheck.run, .{ &receiver, receiver_namespace, donor_range, source_pin, proof.namespace, proof.publication_digest, &plan });
     try std.testing.expect(receiver.values.remove(&imported_key));
     @memset(imported, 0);
     try std.testing.expectEqual(@as(usize, 2), prepared.positions.len);
@@ -1058,7 +1058,7 @@ test "ordered artifact inventory receiver inputs remap exact causal revisions wi
             try std.testing.expectEqual(candidate.receiver.namespace, built.proof.namespace);
         }
     };
-    try std.testing.checkAllAllocationFailures(alloc, ProofAllocationCheck.run, .{&mapped});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, ProofAllocationCheck.run, .{&mapped});
     mapped.donor.producer_kind = .graph;
     try std.testing.expectError(error.ArtifactAdoptionUnsupported, buildAdoptedProofAlloc(alloc, &mapped));
     mapped.donor.producer_kind = .index;
@@ -1121,7 +1121,7 @@ test "ordered artifact inventory receiver inputs remap exact causal revisions wi
             try std.testing.expect(try revalidateReceiverCandidate(a, txn, receiver_ns, receiver_inputs));
         }
     };
-    try std.testing.checkAllAllocationFailures(alloc, AllocationCheck.run, .{ &receiver, proof.namespace, receiver_namespace, donor_range, source_pin, &plan, proof.publication_digest, value, row_position });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, AllocationCheck.run, .{ &receiver, proof.namespace, receiver_namespace, donor_range, source_pin, &plan, proof.publication_digest, value, row_position });
     try receiver.values.put(output_key, "changed output");
     try std.testing.expect(!try revalidateReceiverCandidate(alloc, &receiver, receiver_namespace, mapped));
     try std.testing.expect((try prepareReceiverCandidate(alloc, &receiver, receiver_namespace, donor_range, source_pin, &plan, decoded)) == null);

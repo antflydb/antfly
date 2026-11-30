@@ -3241,6 +3241,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalLookupErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (@import("seed_planning.zig").rejectionFromName(@errorName(err))) |reason| return textResponse(ctx, if (reason == error.VersionConflict) 409 else 400, @errorName(reason));
         if (err == error.AuthoritativeLookupMissing) {
             try ctx.setHeader(metadata_api.read_index_absence_header, metadata_api.read_index_absence_value);
             return textResponse(ctx, 404, "not found");
@@ -3895,6 +3896,8 @@ pub const AntflyApiHandler = struct {
         return self.internalGroupLookupKey(ctx, params.group_id, params.table_name, key, ctx.request.uri.query orelse "");
     }
 
+    const seed_plan_max_body_bytes: usize = 64 * 1024 * 1024;
+
     fn internalGroupLookupKey(self: *AntflyApiHandler, ctx: *httpx.Context, group_id: u64, table_name: []const u8, key: []const u8, query: []const u8) !httpx.Response {
         var lookup_options = http_route_helpers.parseInternalLookupOptions(ctx.allocator, query) catch return textResponse(ctx, 400, "invalid lookup options");
         defer lookup_options.deinit(ctx.allocator);
@@ -3909,11 +3912,16 @@ pub const AntflyApiHandler = struct {
                 lookup_options.opts.relational_index_status_json.len != 0 or (lookup_options.opts.sql_lock_query_json.len != 0 or lookup_options.opts.group_source_query_json.len != 0))
                 return textResponse(ctx, 400, "ambiguous lookup controls");
             const body = (try ctx.body()) orelse return textResponse(ctx, 400, "lookup control body required");
-            if (body.len == 0 or body.len > @import("antfly_local_sources").storage_db_relational_integrity_contract.max_preparation_bytes)
+            // Seed planning requests carry seeds, vectors included.
+            const max_body = if (lookup_options.seed_plan_body) seed_plan_max_body_bytes else @import("antfly_local_sources").storage_db_relational_integrity_contract.max_preparation_bytes;
+            if (body.len == 0 or body.len > max_body)
                 return textResponse(ctx, 413, "lookup control body too large");
             // Context owns these bytes through dispatch; OwnedLookupOptions
             // only frees query buffers that it allocated itself.
-            lookup_options.opts.relational_integrity_jobs_json = body;
+            if (lookup_options.seed_plan_body)
+                lookup_options.opts.seed_plan_json = body
+            else
+                lookup_options.opts.relational_integrity_jobs_json = body;
         }
         const policy_authority = @import("../usermgr/mod.zig").row_policy_authority;
         const policy_token = ctx.header(policy_authority.principal_header);
@@ -5513,12 +5521,18 @@ pub const AntflyApiHandler = struct {
         }
         if (input.req.relational_topology) |command| if (command.action == .activate_parent_retirement or command.action == .acknowledge_parent_retirement)
             return textResponse(ctx, 403, "parent activation requires owner-local metadata proof");
+        // A forwarded write relays the leader's per-item seed outcomes to the
+        // follower that received the public request (#1791).
+        var seed_collector = public_table_http.SeedCollector{ .alloc = ctx.allocator };
+        defer seed_collector.deinit();
+        var routed_req = input.req;
+        if (routed_req.transaction == null) routed_req.seed_report = seed_collector.sink();
         const result = self.internalGroupOperations().routedBatch(
             ctx.allocator,
             operationContext(ctx, null),
             params.group_id,
             params.table_name,
-            input.req,
+            routed_req,
             forwarding_context,
         ) catch |err| return switch (err) {
             error.RetainedEffectsFull => retainedPressureResponse(ctx, true),
@@ -5568,6 +5582,13 @@ pub const AntflyApiHandler = struct {
             else => internalBatchFailureResponse(ctx, err),
         };
         _ = ctx.status(201);
+        if (seed_collector.json != null) {
+            const counts = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .inserted = result.inserted, .deleted = result.deleted, .transformed = result.transformed }, .{});
+            const relayed = try seed_collector.spliceAlloc(ctx.allocator, counts);
+            try ctx.setHeader("content-type", "application/json");
+            _ = ctx.response.bodyOwned(ctx.allocator, relayed);
+            return ctx.response.build();
+        }
         return ctx.json(.{ .inserted = result.inserted, .deleted = result.deleted, .transformed = result.transformed });
     }
 
@@ -11635,6 +11656,22 @@ pub const AntflyApiHandler = struct {
             var response = value;
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
         }
+        // Validation-only artifact seed planning: plan every seeded item on
+        // its owning shard and report outcomes; nothing is written.
+        if (try @import("seed_planning.zig").requested(ctx.allocator, body_data)) {
+            const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
+            const planned = @import("seed_planning.zig").planTableBatch(ctx.allocator, source, decoded_table_name, body_data) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidBatchRequest, error.InvalidArgument => return jsonErrorResponse(ctx, 400, @errorName(err)),
+                error.ValueTooLong => return jsonErrorResponse(ctx, 413, @errorName(err)),
+                error.Timeout => return jsonErrorResponse(ctx, 504, "seed planning timed out"),
+                else => return internalGroupErrorResponse(ctx, err),
+            };
+            _ = ctx.status(200);
+            try ctx.setHeader("content-type", "application/json");
+            _ = ctx.response.bodyOwned(ctx.allocator, planned);
+            return ctx.response.build();
+        }
         return try handleTableBatchOffEventLoop(
             ctx,
             http_server_mod.ApiHttpServer.configuredDurableIo(self.api_server.cfg),
@@ -12095,6 +12132,46 @@ pub const AntflyApiHandler = struct {
         return self.scanKeysImpl(ctx, table_name, true);
     }
 
+    /// Enrichment output counts by origin, one page of documents across the
+    /// table's ranges (#1791).
+    pub fn countEnrichmentOutputs(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
+        var identity: ?AuthenticatedIdentity = null;
+        defer if (identity) |*value| value.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &identity)) |response| return response;
+        const alloc = ctx.allocator;
+        const binding = (try self.resolvePublicTableBinding(ctx, table_name, &identity)) orelse return ctx.response.build();
+        defer binding.deinit(alloc);
+        // Counts expose per-document coverage; like constraint diagnostics,
+        // they are not offered through a row-policy-protected table.
+        if (binding.logical) |logical| {
+            const target = try system_catalog.Target.parse(logical);
+            const principal: ?*const AuthenticatedIdentity = if (identity) |*value| value else null;
+            const proof = self.api_server.rowPolicyReadProof(alloc, principal, operationContext(ctx, identity), binding.table_id orelse return error.RowPolicyCatalogChanged, binding.physical, target.database, null) catch |err| return switch (err) {
+                error.RowPolicyAuthenticationRequired, error.RowPolicyDenied => jsonErrorResponse(ctx, 403, "row policy authentication required"),
+                error.RowPolicyCatalogChanged, error.RowPolicyUnsupported => jsonErrorResponse(ctx, 409, "row policy publication changed"),
+                error.RowPolicyAuthorityUnavailable => jsonErrorResponse(ctx, 503, "row policy authority unavailable"),
+                else => err,
+            };
+            defer if (proof) |token| alloc.free(token);
+            if (proof != null) return jsonErrorResponse(ctx, 409, "enrichment counts are unavailable while row policies are active");
+        }
+        const body_data = (try ctx.body()) orelse "";
+        if (try self.acquirePublicOperation(ctx, "countEnrichmentOutputs")) |response| return response;
+        defer self.releasePublicOperation("countEnrichmentOutputs");
+        const reads = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 503, "range owners unavailable");
+        const body = @import("enrichment_counts.zig").collect(alloc, self.api_server.source, reads, binding.physical, binding.table_id, body_data, operationContext(ctx, identity)) catch |err| switch (err) {
+            error.InvalidArgument => return jsonErrorResponse(ctx, 400, "limit must be between 1 and 100000"),
+            error.TableNotFound => return jsonErrorResponse(ctx, 404, "not found"),
+            error.RelationalTableUnsupported => return jsonErrorResponse(ctx, 400, "relational tables have no enrichment outputs"),
+            error.TopologyChanged => return jsonErrorResponse(ctx, 409, "range ownership changed; retry from the last next"),
+            error.Canceled, error.Cancelled => return error.Canceled,
+            error.OutOfMemory => return err,
+            else => return jsonErrorResponse(ctx, 503, "range owners unavailable"),
+        };
+        defer alloc.free(body);
+        return jsonResponse(ctx, 200, body);
+    }
+
     pub fn getRelationalConstraintStatus(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*value| value.deinit(self.api_server.alloc);
@@ -12471,7 +12548,13 @@ pub const AntflyApiHandler = struct {
             return ctx.text("not found");
         };
 
-        var lookup_opts = try http_route_helpers.parseLookupOptions(alloc, ctx.request.uri.query orelse "");
+        var lookup_opts = http_route_helpers.parseLookupOptions(alloc, ctx.request.uri.query orelse "") catch |err| switch (err) {
+            error.InvalidQueryRequest => {
+                _ = ctx.status(400);
+                return ctx.text("invalid artifact_view: expected descriptive or seed");
+            },
+            else => return err,
+        };
         defer lookup_opts.deinit(alloc);
         var row_policy_proof: ?[]u8 = null;
         defer if (row_policy_proof) |proof| alloc.free(proof);

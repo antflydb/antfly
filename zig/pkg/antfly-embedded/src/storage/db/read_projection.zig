@@ -506,10 +506,24 @@ pub fn artifactProjectionValue(
             errdefer freeJsonValue(alloc, &value);
             hierarchy_navigation.stripPublicInternalFieldsValue(alloc, &value);
             try putOwnedValue(alloc, &obj, "value", value);
+            // Only seeds write an externally maintained asset.
+            const external = if (artifact_catalog) |catalog|
+                catalog.isExternal(artifact_ref.name)
+            else if (self.core.index_manager.getEnrichment(.asset, artifact_ref.name)) |cfg|
+                @import("catalog/enrichment_catalog.zig").externallyMaintained(cfg.*)
+            else
+                false;
+            if (external) try putClonedValue(alloc, &obj, "origin", .{ .string = "external" });
         },
         .embedding => {
             if (enrichment_artifact_codec.decodeDenseEmbeddingDims(raw) catch null) |dims| {
                 try putOwnedValue(alloc, &obj, "dims", .{ .integer = @intCast(dims) });
+            }
+            // Readers can tell imported vectors from vectors Antfly produced.
+            // The header records origin descriptively; it is never proof.
+            if (enrichment_artifact_codec.decodeHeaderPrefix(raw) catch null) |header| {
+                const origin = if (header.flags.authored) "external" else if (header.flags.seeded) "seeded" else "generated";
+                try putClonedValue(alloc, &obj, "origin", .{ .string = origin });
             }
             try putOwnedValue(alloc, &obj, "value", .null);
         },
@@ -636,6 +650,21 @@ pub fn assetPayloadJsonValue(alloc: Allocator, content_type: []const u8, raw: []
     return .{ .string = try alloc.dupe(u8, raw) };
 }
 
+/// Seed view (`artifact_view=seed`, see `artifact_seed_view.zig`).
+pub fn loadSeedViewTxn(self: Source, alloc: Allocator, doc_key: []const u8, document: []const u8, read_txn: ?*docstore_mod.DocStore.Txn) !?std.json.Value {
+    if (read_txn == null) {
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        return loadSeedViewTxn(self, alloc, doc_key, document, &read);
+    }
+    return @import("artifact_seed_view.zig").loadTxn(alloc, doc_key, document, read_txn.?);
+}
+
+pub fn loadSeedViewTxnCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8, document: []const u8) anyerror!?std.json.Value {
+    const projection: *TransactionProjectionContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    return try loadSeedViewTxn(projection.source, alloc, doc_key, document, projection.read_txn);
+}
+
 pub const TransactionProjectionContext = struct {
     source: Source,
     read_txn: *docstore_mod.DocStore.Txn,
@@ -697,6 +726,7 @@ pub const ColumnScanMaterializer = struct {
         return projectLookupStoredBytesTxn(self.context, alloc, key, logical, .{
             .fields = self.opts.fields,
             .include_all_fields = self.opts.include_all_fields,
+            .artifact_view = self.opts.artifact_view,
         });
     }
 };
@@ -715,6 +745,7 @@ pub fn projectLookupStoredBytesTxn(
         .open_embeddings = openEmbeddingStreamTxnCallback,
         .load_embeddings_compact = loadEmbeddingFieldsTxnCallback,
         .load_artifacts = loadArtifactFieldValueTxnCallback,
+        .load_seed_view = loadSeedViewTxnCallback,
     });
 }
 

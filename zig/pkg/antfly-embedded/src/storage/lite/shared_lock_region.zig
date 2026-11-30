@@ -1619,6 +1619,24 @@ pub const Region = struct {
         return generation == hdr.log_generation.load(.seq_cst) and std.meta.eql(current, state);
     }
 
+    /// Whether the session that made the current publication, or died making
+    /// one, is positively gone. Unlike `!isLogStateLive`, an unattributed
+    /// publication or a busy probe is no evidence of death.
+    pub fn publisherDead(self: *const Region) bool {
+        const hdr = self.header();
+        const generation = hdr.log_generation.load(.seq_cst);
+        if (generation == 0) return false;
+        // Mid-publish: the publication owner is whoever is making it.
+        const torn = generation & 1 != 0;
+        if (!torn and generation != self.logPublisherGeneration().load(.seq_cst)) return false;
+        const session = if (torn) self.publicationOwner().load(.acquire) else self.logPublisher().load(.seq_cst);
+        if (session == 0) return false;
+        const slot: u32 = @truncate(session);
+        if (slot >= hdr.max_readers) return false;
+        const claim: u32 = @truncate(session >> 32);
+        return self.isReferenceDead(slot, claim) and generation == hdr.log_generation.load(.seq_cst);
+    }
+
     /// v5: the per-liveness-slot claim-generation array immediately after
     /// the ticket ring -- the authoritative "how many times has this
     /// index been claimed" counter `claimLivenessSlot` bumps on every
@@ -3266,6 +3284,12 @@ pub const Region = struct {
         _ = self.header().log_generation.fetchOr(1, .release);
     }
 
+    /// Test support: dies mid-publish unless the caller's process lives on.
+    pub fn tearOwnLogStateForTest(self: *Region) void {
+        _ = self.tryOwnPublication(self.publicationToken());
+        self.tearLogStateForTest();
+    }
+
     /// Spins `readLogState` tolerates on an odd generation that never
     /// moves: a publisher that died mid-publish.
     const log_state_stuck_spins: u32 = 1 << 16;
@@ -4318,13 +4342,14 @@ test "shared lock region: closing one of two same-process handles does not drop 
     if (child_pid == 0) {
         _ = std.posix.system.close(pipe_fds[0]);
         const raw_fd = std.posix.openat(std.posix.AT.FDCWD, region_path, .{ .ACCMODE = .RDWR }, 0) catch std.c._exit(1);
-        var fl: std.c.Flock = .{
-            .start = Region.livenessByteOffset(max_readers, second_slot),
-            .len = 1,
-            .pid = 0,
-            .type = std.c.F.WRLCK,
-            .whence = std.c.SEEK.SET,
-        };
+        // Zeroed, then named: libc layouts differ in padding fields
+        // (Linux has `_unused`), which a struct literal must spell out.
+        var fl = std.mem.zeroes(std.c.Flock);
+        fl.start = Region.livenessByteOffset(max_readers, second_slot);
+        fl.len = 1;
+        fl.pid = 0;
+        fl.type = std.c.F.WRLCK;
+        fl.whence = std.c.SEEK.SET;
         // `second`'s own slot should still be held: this trylock must
         // fail. If `first.close()` wrongly dropped it, this succeeds
         // instead, and the report below catches that.
@@ -4374,13 +4399,14 @@ test "shared lock region: opening a second same-process handle does not drop the
     if (child_pid == 0) {
         _ = std.posix.system.close(pipe_fds[0]);
         const raw_fd = std.posix.openat(std.posix.AT.FDCWD, region_path, .{ .ACCMODE = .RDWR }, 0) catch std.c._exit(1);
-        var fl: std.c.Flock = .{
-            .start = Region.livenessByteOffset(max_readers, first_slot),
-            .len = 1,
-            .pid = 0,
-            .type = std.c.F.WRLCK,
-            .whence = std.c.SEEK.SET,
-        };
+        // Zeroed, then named: libc layouts differ in padding fields
+        // (Linux has `_unused`), which a struct literal must spell out.
+        var fl = std.mem.zeroes(std.c.Flock);
+        fl.start = Region.livenessByteOffset(max_readers, first_slot);
+        fl.len = 1;
+        fl.pid = 0;
+        fl.type = std.c.F.WRLCK;
+        fl.whence = std.c.SEEK.SET;
         const still_held: u8 = if (std.c.fcntl(raw_fd, std.c.F.SETLK, &fl) == -1) 1 else 0;
         var report: [1]u8 = .{still_held};
         _ = std.c.write(pipe_fds[1], @ptrCast(&report), 1);

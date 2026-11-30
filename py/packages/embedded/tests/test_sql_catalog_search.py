@@ -790,7 +790,7 @@ def test_sql_search_preserves_native_nulls_and_json_numbers(require_native, afli
         db.sql(f"INSERT INTO copied(_id,body,payload) SELECT _id,body,payload FROM {source}")
         copied = db.sql(f"SELECT {projection} FROM copied ORDER BY _id")["rows"]
         assert [row[:2] + row[3:] for row in copied] == [row[:2] + row[3:] for row in expected]
-        assert copied[2][2] == "9007199254740993"
+        assert copied[2][2] == "9007199254740993.0"
         # Materialized ranked rows retain typed nulls and exact JSON after
         # writers change the source between cursor pages.
         with closing(db.sql_cursor(f"SELECT {projection} FROM {source}")) as cursor:

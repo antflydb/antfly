@@ -54,7 +54,8 @@ pub fn requirePublicationDigest(txn: anytype, expected: [32]u8) !void {
 pub const dense_artifact_flags_protocol: u16 = 19;
 /// One revision-bound scalar replacement may also retire its prior windows.
 pub const scalar_window_retirement_protocol: u16 = 20;
-pub const max_effect_protocol: u16 = scalar_window_retirement_protocol;
+pub const artifact_seed_protocol: u16 = 21;
+pub const max_effect_protocol: u16 = artifact_seed_protocol;
 
 pub const Binding = struct {
     epoch: u64,
@@ -96,6 +97,7 @@ pub const Catalogs = struct {
             for (producers) |*cfg| cfg.deinit(alloc);
             alloc.free(producers);
         }
+        for (producers) |cfg| if (cfg.seed_json.len != 0 or enrichments.externallyMaintained(cfg)) return artifact_seed_protocol;
         var required: u16 = if (producers.len != 0) 15 else 14;
         for (producers) |cfg| if (cfg.group_source_json.len != 0 or cfg.prior_context_json.len != 0) {
             required = 16;
@@ -336,6 +338,12 @@ test "leann protocol readiness caches catalog discovery across floor upgrades" {
     if (cache.effectProtocolFor(std.testing.allocator, .{ .enrichments = "[" }, null, 18)) |_| {
         return error.TestUnexpectedResult;
     } else |_| {}
+}
+
+pub fn enrichmentDeclarations(alloc: std.mem.Allocator, txn: anytype) ![]const @import("catalog/enrichment_catalog.zig").EnrichmentConfig {
+    const bytes = try get(txn, enrichment_key);
+    if (bytes.len == 0) return &.{};
+    return try @import("catalog/enrichment_catalog.zig").deserializeCatalog(alloc, bytes);
 }
 
 pub fn catalogs(txn: anytype) !Catalogs {
@@ -607,6 +615,10 @@ test "context-source asset enrichments require the execution identity protocol" 
     const plain = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .content_type = "text/plain", .producer_json = generator }});
     defer alloc.free(plain);
     try std.testing.expectEqual(@as(u16, 15), try (Catalogs{ .enrichments = plain }).requiredEffectProtocol(alloc));
+    try std.testing.expect(std.mem.indexOf(u8, plain, "seed_json") == null);
+    const mapped = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .producer_json = generator, .seed_json = "{\"field\":\"legacy\"}" }});
+    defer alloc.free(mapped);
+    try std.testing.expectEqual(artifact_seed_protocol, try (Catalogs{ .enrichments = mapped }).requiredEffectProtocol(alloc));
     const with_context = try producer_catalog.serializeCatalog(alloc, &.{.{ .name = "brief", .kind = .asset, .source_field = "body", .content_type = "text/plain", .producer_json = generator, .context_sources_json = "{\"sources\":{}}" }});
     defer alloc.free(with_context);
     try std.testing.expectEqual(@as(u16, 17), try (Catalogs{ .enrichments = with_context }).requiredEffectProtocol(alloc));

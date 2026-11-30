@@ -7508,12 +7508,19 @@ pub const GraphIndex = struct {
     /// counter must not make a nonempty hidden owner publishable. Metadata
     /// (including an empty metric build) is private to this owner incarnation.
     pub fn requirePristineEmptyGeneration(self: *GraphIndex) !void {
+        const read_generation_key = try outgoingReadGenerationKeyAlloc(self.alloc, self.index_name);
+        defer self.alloc.free(read_generation_key);
         for ([_]bool{ false, true }) |incoming| {
             var txn = if (incoming) try self.beginReadReverseTxn() else try self.beginReadOutgoingTxn();
             defer txn.abort();
             var cursor = try txn.openCursor();
             defer cursor.close();
             var first_edge = try cursor.first();
+            // Creating the index certifies its empty read generation. Skip
+            // exactly that key: a prefix would hide edges whose source shares it.
+            if (first_edge) |entry| if (!incoming and std.mem.eql(u8, entry.key, read_generation_key)) {
+                first_edge = try cursor.next();
+            };
             if (first_edge) |entry| if (std.mem.startsWith(u8, entry.key, graph_meta_prefix)) {
                 first_edge = try cursor.seekAtOrAfter("meta;");
             };

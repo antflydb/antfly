@@ -636,7 +636,8 @@ test "embedded db liteStatus exposes storage stats work and capabilities" {
     try std.testing.expectEqualStrings("__antfly_lite", status.storage.index_namespace.?);
     // Fresh Lite files use the current native format; the public status must
     // report it (tracking the constant, which advances with format changes).
-    try std.testing.expectEqual(@as(?u32, support.lite_native.format_version), status.storage.format_version);
+    const native = support.lite_native;
+    try std.testing.expectEqual(@as(?u32, native.segmented_redo_format_version | native.versioned_text_format_bit | native.sealed_redo_format_bit | native.sealed_tail_format_bit), status.storage.format_version);
     try std.testing.expectEqual(@as(?u32, 4096), status.storage.page_size);
     try std.testing.expect(status.storage.active_checkpoint != null);
     try std.testing.expectEqual(@as(u64, 1), status.stats.doc_count);

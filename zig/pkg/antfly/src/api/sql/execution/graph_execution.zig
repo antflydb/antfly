@@ -86,7 +86,7 @@ pub fn open(adapter: *Adapter, a: A, requests: []const catalog.StatementScan) !?
 }
 
 fn failure(context: local.api_operation.RequestContext, err: anyerror) anyerror {
-    const normalized = @import("../../table_reads.zig").normalizeDistributedQueryOperationalError(err);
+    const normalized = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
     return switch (normalized) {
         error.ReadUnavailable, error.DistributedQueryUnavailable => blk: {
             context.ensureActive() catch |expired| break :blk expired;

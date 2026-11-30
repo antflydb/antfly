@@ -117,6 +117,14 @@ pub const Session = struct {
         if (self.published) |*published| try published.checkCancellation();
         return self.lookupUncachedAlloc(id);
     }
+    /// Version from the same pinned manifest and committed cut as lookupAlloc.
+    pub fn documentVersion(self: *Session, id: []const u8) !u64 {
+        try self.cancellation.check();
+        if (self.view.point_id) |selected| if (!std.mem.eql(u8, selected, id)) return error.PointReadIdentityMismatch;
+        if (self.view.overlay.by_id.get(id)) |entry| return if (entry.mutation.kind == .delete) 0 else entry.lsn;
+        const reader = (try self.ensureReader()) orelse return 0;
+        return if (try reader.lookup(id)) |fact| fact.last_lsn else 0;
+    }
     fn publishedLookupAlloc(self: *Session, id: []const u8) !?[]u8 {
         const published = self.published orelse return null;
         if (self.resident_shard) |shard| {
@@ -296,7 +304,7 @@ pub const Session = struct {
             try self.cancellation.check();
             const existed = if (base_reader) |reader| (try reader.lookup(id)) != null else false;
             const mutation = self.view.overlay.by_id.get(id) orelse unreachable;
-            if (mutation.kind == .delete) {
+            if (mutation.mutation.kind == .delete) {
                 if (existed) count -= 1;
             } else if (!existed) count = try std.math.add(u64, count, 1);
         }

@@ -2572,6 +2572,10 @@ pub const DBCore = struct {
         return try internal_keys.documentRangeLowerAlloc(self.alloc, raw_key);
     }
 
+    pub fn documentRangeEndAlloc(self: *DBCore, end: []const u8) !?[]u8 {
+        return try internal_keys.documentRangeEndAlloc(self.alloc, end);
+    }
+
     pub fn documentRangeUpperAlloc(self: *DBCore, raw_key: []const u8) !?[]u8 {
         return try internal_keys.documentRangeUpperAlloc(self.alloc, raw_key);
     }
