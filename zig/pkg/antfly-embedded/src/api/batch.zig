@@ -34,6 +34,7 @@ pub const BatchResult = struct {
 pub const ExpectedVersion = struct { key: []const u8, version: u64 };
 
 pub const OwnedBatchRequest = struct {
+    validate_only: bool = false,
     expected_versions: []ExpectedVersion = &.{},
     writes: []mutation.BatchWrite = &.{},
     deletes: [][]const u8 = &.{},
@@ -56,13 +57,27 @@ pub const OwnedBatchRequest = struct {
     }
 };
 pub fn parseBatchRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
-    if (body.len == 0) return .{};
+    return parseRequest(alloc, body, false);
+}
+
+/// Decode a validation-only request for a caller that will only prepare it.
+pub fn parseSeedPlanRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
+    return parseRequest(alloc, body, true);
+}
+
+/// The entry point must dispatch validate_only to planning before executing.
+pub fn parseBatchOrPlan(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
+    return parseRequest(alloc, body, null);
+}
+
+fn parseRequest(alloc: std.mem.Allocator, body: []const u8, planning: ?bool) !OwnedBatchRequest {
+    if (body.len == 0) return if (planning orelse false) error.InvalidBatchRequest else .{};
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false, .allocate = .alloc_always, .max_value_len = public_limits.max_json_value_len }) catch |err| switch (err) {
         error.OutOfMemory, error.ValueTooLong => return err,
         else => return error.InvalidBatchRequest,
     };
     defer parsed.deinit();
-    return parseBatchValue(alloc, parsed.value);
+    return decodeBatchValue(alloc, parsed.value, planning);
 }
 
 test "public batch commit requirements preserve omitted versus explicit none" {
@@ -82,8 +97,17 @@ test "public batch commit requirements preserve omitted versus explicit none" {
 /// Decode an existing lossless JSON tree directly. Every retained field is
 /// copied, so neither the tree nor its allocator must survive this call.
 pub fn parseBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedBatchRequest {
+    return decodeBatchValue(alloc, value, false);
+}
+
+fn decodeBatchValue(alloc: std.mem.Allocator, value: std.json.Value, planning: ?bool) !OwnedBatchRequest {
     if (value != .object) return error.InvalidBatchRequest;
     const root = value.object;
+    const validate_only = if (root.get("validate_only")) |flag| switch (flag) {
+        .bool => flag.bool,
+        else => return error.InvalidBatchRequest,
+    } else false;
+    if (planning) |expected| if (expected != validate_only) return error.InvalidBatchRequest;
     for (private_fields) |field| {
         if (root.contains(field)) return error.InvalidBatchRequest;
         // Private wire names also reserve their storage-facing spelling. An
@@ -94,7 +118,7 @@ pub fn parseBatchValue(alloc: std.mem.Allocator, value: std.json.Value) !OwnedBa
             !std.mem.eql(u8, field[1..], "graph_deletes") and root.contains(field[1..]))
             return error.InvalidBatchRequest;
     }
-    var owned: OwnedBatchRequest = .{};
+    var owned: OwnedBatchRequest = .{ .validate_only = validate_only };
     errdefer owned.deinit(alloc);
     if (root.get("inserts")) |item| if (item != .null) {
         owned.writes = try parseInserts(alloc, item, true);

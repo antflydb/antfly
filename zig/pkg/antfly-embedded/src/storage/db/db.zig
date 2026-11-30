@@ -8671,10 +8671,15 @@ pub const DB = struct {
     /// Validation-only artifact seed planning (#1791). Runs the write's exact
     /// producer preparation and returns `{"seeds":[{key,name,outcome,
     /// existing_origin?}]}` without committing anything.
-    pub fn planArtifactSeeds(self: *DB, alloc: Allocator, req: types.BatchRequest) ![]u8 {
+    pub fn planArtifactSeeds(self: *DB, alloc: Allocator, req: struct {
+        writes: []const types.BatchWrite = &.{},
+        transforms: []const types.DocumentTransform = &.{},
+        deletes: []const []const u8 = &.{},
+        predicates: []const types.TransactionVersionPredicate = &.{},
+    }) ![]u8 {
         var capture = execution_resources.SeedPlanCapture{ .alloc = alloc };
         errdefer if (capture.json) |json| alloc.free(json);
-        try self.batchInternal(req, null, .{ .seed_plan = &capture, .wait_for_sync_level = false });
+        try self.batchInternal(.{ .writes = req.writes, .transforms = req.transforms, .deletes = req.deletes, .predicates = req.predicates }, null, .{ .seed_plan = &capture, .wait_for_sync_level = false });
         return capture.json orelse try alloc.dupe(u8, "{\"seeds\":[]}");
     }
 
@@ -8701,6 +8706,29 @@ pub const DB = struct {
         return self.artifactOriginCountsRangeJson(alloc, from_key, "", limit);
     }
 
+    fn embeddingOriginsForDocument(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, document: []const u8, name: []const u8, upstream: []const u8) !std.EnumSet(@import("artifact_seeds.zig").Origin) {
+        var origins: std.EnumSet(@import("artifact_seeds.zig").Origin) = .empty;
+        const prefix = if (upstream.len == 0)
+            try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, document, name)
+        else
+            try internal_keys.artifactNamedPrefixAlloc(alloc, document, "chunk", upstream);
+        defer alloc.free(prefix);
+        var cursor = try txn.openPhysicalKeyCursorAdapter();
+        defer cursor.close();
+        var next = try cursor.seekAtOrAfter(prefix);
+        while (next) |entry| : (next = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            if (upstream.len != 0) {
+                if (!internal_keys.matchesDerivedEmbeddingArtifactName(entry.key, name)) continue;
+                const base = internal_keys.derivedEmbeddingBaseKey(entry.key) orelse continue;
+                if (try @import("artifact_chunk_generation.zig").readMember(alloc, txn, base) == null) continue;
+            }
+            const header = enrichment_artifact_codec.decodeHeaderPrefix(try txn.get(entry.key)) catch continue;
+            origins.insert(if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated);
+        }
+        return origins;
+    }
+
     /// `artifactOriginCountsJson` over documents in `[from_key, end_key)`
     /// (`end_key` empty: unbounded), so a range owner never counts residue
     /// outside its range.
@@ -8715,89 +8743,94 @@ pub const DB = struct {
             kind: []const u8,
             external_asset: bool,
             mapping: []const u8,
+            upstream: []const u8,
             seeded: u64 = 0,
             generated: u64 = 0,
             external: u64 = 0,
             pending: u64 = 0,
         };
+        if (limit == 0 or limit > 100_000) return error.InvalidArgument;
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        const catalog_bytes = (try @import("artifact_inventory.zig").catalogs(&read)).enrichments;
         var counts = std.ArrayListUnmanaged(Count).empty;
-        {
-            self.core.index_manager.catalog_mutex.lockShared();
-            defer self.core.index_manager.catalog_mutex.unlockShared();
-            for (self.core.index_manager.enrichments.items) |entry| {
-                const kind: []const u8 = switch (entry.kind) {
-                    .asset => "asset",
-                    .chunk => "chunk",
-                    .embedding => "embedding",
-                };
-                try counts.append(a, .{ .name = try a.dupe(u8, entry.name), .kind = kind, .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = try a.dupe(u8, entry.seed_json) });
-            }
-        }
-        const page_limit = @max(limit, 1);
-        var page = try self.scan(a, from_key, end_key, .{ .limit = page_limit + 1, .include_documents = true });
-        defer page.deinit(a);
-        // The scan includes its end key; a range ends before it.
-        var in_range = page.documents.len;
-        if (end_key.len != 0) {
-            for (page.documents, 0..) |document, i| if (std.mem.order(u8, document.id, end_key) != .lt) {
-                in_range = i;
-                break;
-            };
-        }
-        const documents = page.documents[0..@min(in_range, page_limit)];
-        const next: ?[]const u8 = if (in_range > page_limit) page.documents[page_limit].id else null;
-        for (documents) |document| {
-            var txn = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
-            defer txn.abort();
-            // Chunk collections present for this document, by name.
-            var chunk_names = std.StringHashMapUnmanaged(void).empty;
-            {
-                var chunks = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).open(a, &txn, document.id);
-                defer chunks.close();
-                while (try chunks.next()) |entry| {
-                    const name = (try internal_keys.artifactNameAlloc(a, entry.key)) orelse continue;
-                    try chunk_names.put(a, name, {});
+        if (catalog_bytes.len != 0) for (try enrichment_catalog.deserializeCatalog(a, catalog_bytes)) |entry| {
+            try counts.append(a, .{ .name = entry.name, .kind = @tagName(entry.kind), .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = entry.seed_json, .upstream = entry.source_artifact_name });
+        };
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const Visitor = struct {
+            txn: *docstore_mod.DocStore.Txn,
+            scratch: *std.heap.ArenaAllocator,
+            alloc: Allocator,
+            counts: []Count,
+            limit: u32,
+            documents: u32 = 0,
+            next: ?[]const u8 = null,
+            end: []const u8,
+
+            fn visit(raw: ?*anyopaque, document: types.ScanVisitEntry) !void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ctx.end.len != 0 and std.mem.order(u8, document.id, ctx.end) != .lt) return;
+                if (ctx.documents == ctx.limit) {
+                    ctx.next = try ctx.alloc.dupe(u8, document.id);
+                    return;
+                }
+                ctx.documents += 1;
+                _ = ctx.scratch.reset(.retain_capacity);
+                const temp = ctx.scratch.allocator();
+                const txn = ctx.txn;
+                for (ctx.counts) |*count| {
+                    if (std.mem.eql(u8, count.kind, "embedding")) {
+                        var origins = try embeddingOriginsForDocument(temp, txn, document.id, count.name, "");
+                        if (count.upstream.len != 0) origins.setUnion(try embeddingOriginsForDocument(temp, txn, document.id, count.name, count.upstream));
+                        if (origins.contains(.seeded)) count.seeded += 1;
+                        if (origins.contains(.generated)) count.generated += 1;
+                        if (origins.contains(.external)) count.external += 1;
+                        if (origins.count() == 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, document.document_json orelse "")) count.pending += 1;
+                        continue;
+                    }
+                    const Origin = @import("artifact_seeds.zig").Origin;
+                    const origin: ?Origin = origin: {
+                        if (std.mem.eql(u8, count.kind, "asset")) {
+                            const key = try internal_keys.artifactNamedPrefixAlloc(temp, document.id, "asset", count.name);
+                            _ = txn.get(key) catch |err| if (err == error.NotFound) break :origin null else return err;
+                            if (count.external_asset) break :origin .external;
+                            const extraction = try seed_records.extractionKeyAlloc(temp, document.id, count.name);
+                            if (txn.get(extraction)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
+                            const marker_key = try seed_records.assetKeyAlloc(temp, document.id, count.name);
+                            const marker = txn.get(marker_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
+                            const state_key = try assetStateKeyAlloc(temp, document.id, count.name);
+                            const state = txn.get(state_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
+                            break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
+                        }
+                        if (std.mem.eql(u8, count.kind, "chunk")) {
+                            for ([_][]const u8{ try seed_records.keyAlloc(temp, document.id, count.name), try seed_records.unitKeyAlloc(temp, document.id, count.name) }) |record| {
+                                if (txn.get(record)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
+                            }
+                            var chunks = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(temp, txn, document.id, count.name);
+                            defer chunks.close();
+                            break :origin if (try chunks.next() != null) .generated else null;
+                        }
+                        unreachable;
+                    };
+                    if (origin) |found| switch (found) {
+                        .seeded => count.seeded += 1,
+                        .generated => count.generated += 1,
+                        .external => count.external += 1,
+                    } else if (try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, document.document_json orelse "")) count.pending += 1;
                 }
             }
-            for (counts.items) |*count| {
-                const Origin = enum { seeded, generated, external };
-                const origin: ?Origin = origin: {
-                    if (std.mem.eql(u8, count.kind, "asset")) {
-                        const key = try internal_keys.artifactNamedPrefixAlloc(a, document.id, "asset", count.name);
-                        _ = txn.get(key) catch |err| if (err == error.NotFound) break :origin null else return err;
-                        if (count.external_asset) break :origin .external;
-                        const extraction = try seed_records.extractionKeyAlloc(a, document.id, count.name);
-                        if (txn.get(extraction)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
-                        const marker_key = try seed_records.assetKeyAlloc(a, document.id, count.name);
-                        const marker = txn.get(marker_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
-                        const state_key = try assetStateKeyAlloc(a, document.id, count.name);
-                        const state = txn.get(state_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
-                        break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
-                    }
-                    if (std.mem.eql(u8, count.kind, "chunk")) {
-                        if (!chunk_names.contains(count.name)) break :origin null;
-                        for ([_][]const u8{ try seed_records.keyAlloc(a, document.id, count.name), try seed_records.unitKeyAlloc(a, document.id, count.name) }) |record| {
-                            if (txn.get(record)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
-                        }
-                        break :origin .generated;
-                    }
-                    const prefix = try internal_keys.embeddingArtifactKeyForDocumentAlloc(a, document.id, count.name);
-                    const rows = try self.core.store.scanPrefix(a, prefix);
-                    if (rows.len == 0) break :origin null;
-                    const header = enrichment_artifact_codec.decodeHeaderPrefix(rows[0].value) catch break :origin .generated;
-                    break :origin if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated;
-                };
-                if (origin) |found| switch (found) {
-                    .seeded => count.seeded += 1,
-                    .generated => count.generated += 1,
-                    .external => count.external += 1,
-                } else if (try @import("artifact_seeds.zig").pendingMappingUnsatisfied(a, count.mapping, document.json)) count.pending += 1;
-            }
-        }
+        };
+        var context = Visitor{ .txn = &read, .scratch = &scratch, .alloc = a, .counts = counts.items, .limit = limit, .end = end_key };
+        const needs_document = for (counts.items) |count| {
+            if (count.mapping.len != 0) break true;
+        } else false;
+        try self.scanVisitNative(alloc, from_key, end_key, .{ .limit = limit + 1, .inclusive_from = true, .exclusive_to = true, .include_documents = needs_document }, .{ .context = &context, .visit = Visitor.visit }, null, &read);
         const Entry = struct { name: []const u8, kind: []const u8, seeded: u64, generated: u64, external: u64, pending: u64 };
         const entries = try a.alloc(Entry, counts.items.len);
         for (counts.items, entries) |count, *entry| entry.* = .{ .name = count.name, .kind = count.kind, .seeded = count.seeded, .generated = count.generated, .external = count.external, .pending = count.pending };
-        return try std.json.Stringify.valueAlloc(alloc, .{ .documents = documents.len, .next = next, .enrichments = entries }, .{});
+        return try std.json.Stringify.valueAlloc(alloc, .{ .documents = context.documents, .next = context.next, .enrichments = entries }, .{});
     }
 
     /// `planArtifactSeeds` for the `{inserts, transforms}` subset of a public
@@ -52475,6 +52508,10 @@ pub const DB = struct {
     /// Shared native scan over either a new read transaction or a retained
     /// graph statement root. Projection/filtering use the same stored bytes.
     pub fn scanVisitAtCypherSnapshot(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor, cut: ?*CypherPinnedSnapshot) !void {
+        return self.scanVisitNative(alloc, from_key, to_key, opts, visitor, cut, null);
+    }
+
+    fn scanVisitNative(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor, cut: ?*CypherPinnedSnapshot, document_cut: ?*docstore_mod.DocStore.Txn) !void {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         try self.checkNativeRestoreServing();
         var privacy_arena = std.heap.ArenaAllocator.init(alloc);
@@ -52555,7 +52592,7 @@ pub const DB = struct {
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
             null;
-        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else try self.core.store.beginReadTxn();
+        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else if (document_cut) |read| try read.forkRead() else try self.core.store.beginReadTxn();
         defer read_txn.abort();
         var projection_context = TransactionProjectionContext{
             .source = .{ .core = self.core },
@@ -109377,6 +109414,7 @@ test "db artifact origin counts report seeded, generated, external and pending o
     });
     try db.runUntilIdle();
 
+    try std.testing.expectError(error.InvalidArgument, db.artifactOriginCountsJson(alloc, "", std.math.maxInt(u32)));
     // Paged: two documents, then the rest.
     const first = try db.artifactOriginCountsJson(alloc, "", 2);
     defer alloc.free(first);
@@ -110418,6 +110456,10 @@ test "db artifact seeds chain an upstream asset, its chunks and their vectors in
     try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", "silver submarine");
     try expectSeedViewChunksForTest(alloc, &db, "doc:a", "summary_chunks", &.{ "silver ", "submarine" });
     try std.testing.expectEqual(@as(u64, 2), db.core.index_manager.denseIndex("summary_vectors").?.index.metadata.active_count);
+
+    const origins = try db.artifactOriginCountsJson(alloc, "", 10);
+    defer alloc.free(origins);
+    try std.testing.expect(std.mem.indexOf(u8, origins, "\"name\":\"summary_dense\",\"kind\":\"embedding\",\"seeded\":1") != null);
 
     // Replays of the same input keep the whole chain.
     try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"memo\",\"title\":\"edited\"}" }}, .sync_level = .write });

@@ -16494,25 +16494,18 @@ pub const DataServer = struct {
         return legacy_req;
     }
 
-    /// An ordinary write carrying explicit artifact seeds (#1791). Its leader
-    /// accepts the seeds before proposing (`DB.prepareSeedEnrichments`), so
-    /// replicas apply the accepted output instead of accepting the seeds
-    /// against their own embedder configuration. A false positive only costs
-    /// a preparation without seeds.
-    ///
-    /// A 2PC participant's PREPARE is prepared the same way: its packet is
-    /// persisted with the prepared intents and replayed at resolution. An
-    /// enrichment-level sync level is prepared like `write` (no inference);
-    /// the write still waits for its unseeded outputs at apply.
-    pub fn seedPreparationEligible(req: antfly.db.types.BatchRequest) bool {
-        if (!seedPreparationCandidate(req)) return false;
-        for (req.writes) |write| {
-            if (std.mem.indexOf(u8, write.value, "\"_artifacts\"") != null or std.mem.indexOf(u8, write.value, "\"_chunks\"") != null) return true;
-        }
+    fn hasExplicitSeedMembers(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
+        const local = @import("antfly_local_sources");
+        for (req.writes) |write| if (try local.storage_db_artifact_seeds.documentHasSeedMember(alloc, write.value)) return true;
         for (req.transforms) |transform| for (transform.operations) |operation| {
-            if (std.mem.indexOf(u8, operation.path, "_artifacts.") != null or std.mem.indexOf(u8, operation.path, "_chunks.") != null) return true;
+            const reserved = (local.storage_db_transform.reservedProjectionPath(operation.path) catch null) orelse continue;
+            if (reserved.field == .artifacts or reserved.field == .chunks or reserved.field == .seed_conflict) return true;
         };
         return false;
+    }
+
+    pub fn seedPreparationEligible(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
+        return seedPreparationCandidate(req) and try hasExplicitSeedMembers(alloc, req);
     }
 
     /// The request shapes a leader may prepare seeds for. Seeds that come only
@@ -16548,7 +16541,7 @@ pub const DataServer = struct {
     /// members are top-level JSON keys; document bytes inside it are escaped.
     fn carriesSeedPreparation(req: antfly.db.types.BatchRequest) bool {
         const json = req.prepared_enrichments_json orelse return false;
-        return std.mem.indexOf(u8, json, ",\"mode\":\"seeds\"") != null;
+        return @import("antfly_local_sources").storage_db_artifact_seeds.seedsPacket(json);
     }
 
     fn preferredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest, minimum: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
@@ -16596,6 +16589,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.externalTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
@@ -16612,7 +16607,6 @@ pub const DataServer = struct {
         if (req.merge_source_transition) |transition| if (transition.kind == .finalize)
             return @import("../common/data_raft_protocol.zig").batch_merge_history_cut_protocol_version;
         if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| return required;
-        if (carriesSeedPreparation(req)) return @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
         if (req.commit_requires == .direct_enrichments or req.prepared_enrichments_json != null)
             return @import("../common/data_raft_protocol.zig").batch_prepared_enrichments_protocol_version;
         if (antfly.db.types.requiresScalarWindowRetirementProtocol(req))
@@ -18482,7 +18476,7 @@ pub const DataServer = struct {
                 // Leader seed preparation is an optional upgrade: without it
                 // every replica accepts the seeds at apply, as before.
                 if (comptime linked_storage) {
-                    if (seed_preparation == null) seed_preparation = seeds.allowed and (seedPreparationEligible(req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation == null) seed_preparation = seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
                     if (seed_preparation.?)
                         required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
                 }
@@ -18797,6 +18791,7 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
+                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (req.relational_index_owner_control != null) return error.UnsupportedNativeIndexOwner;
@@ -18822,11 +18817,6 @@ pub const DataServer = struct {
                             active_protocol_version,
                             proposal_time,
                         );
-                        // A peer that cannot decode a seed preparation accepts
-                        // the seeds at apply instead, exactly as before it.
-                        if (active_protocol_version < @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version and carriesSeedPreparation(proposal_req)) {
-                            proposal_req.prepared_enrichments_json = null;
-                        }
                         if (authorized_sql_lock) |authorized| {
                             var checked = authorized;
                             // Revalidate lease time at append, after all

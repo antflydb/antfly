@@ -57,6 +57,26 @@ pub const EnrichmentConfig = struct {
     /// unreferenced producers with this provenance may be removed with a graph.
     graph_inline_managed: ?bool = null,
 
+    /// Older readers reject unknown fields and catalog identities bind the
+    /// encoded bytes. Preserve their encoding when no seed mapping is present.
+    pub fn jsonStringify(self: EnrichmentConfig, out: *std.json.Stringify) std.json.Stringify.Error!void {
+        try out.beginObject();
+        inline for (@typeInfo(EnrichmentConfig).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            const emit = if (comptime std.mem.eql(u8, field, "seed_json"))
+                value.len != 0
+            else if (@typeInfo(@TypeOf(value)) == .optional)
+                value != null or out.options.emit_null_optional_fields
+            else
+                true;
+            if (emit) {
+                try out.objectField(field);
+                try out.write(value);
+            }
+        }
+        try out.endObject();
+    }
+
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
         inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json", "seed_json" }) |field| @field(out, field) = "";

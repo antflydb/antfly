@@ -2898,6 +2898,7 @@ fn canUseOpaqueJsonFastPath(data: []const u8) bool {
     if (std.mem.indexOf(u8, data, "_summaries") != null) return false;
     if (std.mem.indexOf(u8, data, artifact_seeds.artifacts_field) != null) return false;
     if (std.mem.indexOf(u8, data, artifact_seeds.chunks_field) != null) return false;
+    if (std.mem.indexOf(u8, data, artifact_seeds.conflict_field) != null) return false;
     return true;
 }
 

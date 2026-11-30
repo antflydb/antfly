@@ -480,10 +480,10 @@ acknowledged before the guards are checked, so a lost race would drop them.
 Writes with trigger receipts are not prepared either: the trigger proof signs
 the encoded body.
 
-The packet requires Raft batch protocol 77. It is an optional upgrade: the
-leader prepares only once every applying peer can decode protocol 77, and
-drops the packet if the proposal is encoded at an older version, in which case
-replicas accept the seeds at apply as before. `direct_enrichments` writes are
+Writes carrying explicit seed fields or a seed preparation packet require
+Raft batch protocol 77 on every applying peer. This also covers unprepared
+proposals so an older decoder cannot persist a seed as ordinary source JSON.
+`direct_enrichments` writes are
 leader-prepared already: their packet carries the seeded output beside the
 generated one, and a seeded output is never embedded (window prewarming skips
 it).

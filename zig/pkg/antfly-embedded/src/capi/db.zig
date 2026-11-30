@@ -5646,7 +5646,7 @@ pub fn antfly_db_batch_json(
     }
     defer guard.leave();
     const handle = guard.handle;
-    var owned = batch_api.parseBatchRequest(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
+    var owned = batch_api.parseBatchOrPlan(handle.alloc, request_json.bytes()) catch |err| return capi.mapError(err);
     defer owned.deinit(handle.alloc);
     // Public `expected_version` preconditions are the batch version
     // predicates, checked atomically with the commit.
@@ -5655,6 +5655,17 @@ pub fn antfly_db_batch_json(
     for (owned.expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
     var req = db_mod.types.fromPublicMutation(owned.req);
     req.predicates = predicates;
+
+    if (owned.validate_only) {
+        const plan = handle.database().planArtifactSeeds(std.heap.c_allocator, .{
+            .writes = req.writes,
+            .transforms = req.transforms,
+            .deletes = req.deletes,
+            .predicates = predicates,
+        }) catch |err| return capi.mapError(err);
+        out_buf.* = .{ .ptr = plan.ptr, .len = plan.len };
+        return .ok;
+    }
 
     const receipt_scope = beginOutcomeReceipts(guard.lock_handle);
     defer receipt_scope.end();

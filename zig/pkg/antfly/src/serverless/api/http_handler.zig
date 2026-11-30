@@ -75,17 +75,17 @@ const catalog_mod = @import("../catalog/mod.zig");
 const named_outputs = @import("../enrichment/named_outputs.zig");
 const local_artifact_seeds = @import("antfly_local_sources").storage_db_artifact_seeds;
 
-/// The current table batch's seed outcome sink (`handleTableBatch`).
-threadlocal var named_seed_outcomes: ?*std.ArrayListUnmanaged(local_artifact_seeds.OutcomeEntry) = null;
+const seed_planning = @import("../../api/seed_planning.zig");
+const SeedOutcomes = std.ArrayListUnmanaged(local_artifact_seeds.OutcomeEntry);
 
-/// Whether a body carries top-level seed members.
-fn bodyHasSeedFields(alloc: Allocator, body: []const u8) !bool {
-    if (std.mem.indexOf(u8, body, "\"_artifacts\"") == null and std.mem.indexOf(u8, body, "\"_chunks\"") == null) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    return parsed.value.object.contains("_artifacts") or parsed.value.object.contains("_chunks");
+fn freeSeedOutcomes(alloc: Allocator, outcomes: *SeedOutcomes) void {
+    for (outcomes.items) |entry| {
+        alloc.free(entry.key);
+        alloc.free(entry.name);
+    }
+    outcomes.deinit(alloc);
 }
+
 const manifest_mod = @import("../manifest/mod.zig");
 const query_mod = @import("../query/mod.zig");
 const query_materializer = @import("../query/materializer.zig");
@@ -1149,39 +1149,61 @@ pub const HttpHandler = struct {
     fn handleTableBatch(self: *HttpHandler, table_name: []const u8, body: []const u8, request: api_operation.RequestContext) !HttpResponse {
         var api = self.tableApi(request.cancellation);
         api.request = request;
-        // Per-item outcomes of the named outputs this batch seeded (#1791),
-        // recorded by `acceptNamedOutputs` on this thread.
-        var outcomes = std.ArrayListUnmanaged(local_artifact_seeds.OutcomeEntry).empty;
-        defer {
-            for (outcomes.items) |entry| {
-                self.alloc.free(entry.key);
-                self.alloc.free(entry.name);
-            }
-            outcomes.deinit(self.alloc);
+        if (seed_planning.requested(body)) {
+            const namespace = self.catalog.resolveTableNamespaceAlloc(table_name) catch |err| switch (err) {
+                error.NamespaceNotFound => return textResponse(self.alloc, 404, "not found"),
+                else => return err,
+            };
+            defer self.alloc.free(namespace);
+            var declarations = try self.namedDeclarations(table_name);
+            defer declarations.deinit(self.alloc);
+            const owner = SeedPlanOwner{ .declarations = declarations, .handler = self, .namespace = namespace, .cancellation = request.cancellation };
+            const plan = seed_planning.planTableBatch(self.alloc, owner, table_name, body) catch |err| switch (err) {
+                error.InvalidBatchRequest => return textResponse(self.alloc, 400, "invalid batch request"),
+                error.ValueTooLong => return textResponse(self.alloc, 413, "value too large"),
+                else => return err,
+            };
+            defer self.alloc.free(plan);
+            return jsonSliceResponse(self.alloc, 200, plan);
         }
-        const previous_sink = named_seed_outcomes;
-        named_seed_outcomes = &outcomes;
-        defer named_seed_outcomes = previous_sink;
         var resp = try public_table_http.handleTableBatch(self.alloc, table_name, body, api);
         defer resp.deinit(self.alloc);
         return switch (resp.status) {
-            201, 202 => blk: {
-                var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
-                defer arena_impl.deinit();
-                const parsed = try parseJsonResponseBody(metadata_openapi.BatchResponse, arena_impl.allocator(), resp.body);
-                if (outcomes.items.len == 0) break :blk try jsonResponse(self.alloc, resp.status, parsed);
-                const base = try std.json.Stringify.valueAlloc(arena_impl.allocator(), parsed, .{ .emit_null_optional_fields = false });
-                const seeds = try std.json.Stringify.valueAlloc(arena_impl.allocator(), outcomes.items, .{ .emit_null_optional_fields = false });
-                if (base.len == 0 or base[base.len - 1] != '}') break :blk try jsonResponse(self.alloc, resp.status, parsed);
-                const joined = try std.mem.concat(arena_impl.allocator(), u8, &.{ base[0 .. base.len - 1], if (base.len > 2) "," else "", "\"seeds\":", seeds, "}" });
-                break :blk try jsonSliceResponse(self.alloc, resp.status, joined);
-            },
+            201, 202 => try jsonSliceResponse(self.alloc, resp.status, resp.body),
             else => if (resp.json)
                 try jsonSliceResponse(self.alloc, resp.status, resp.body)
             else
                 try textResponse(self.alloc, resp.status, resp.body),
         };
     }
+
+    const SeedPlanOwner = struct {
+        handler: *HttpHandler,
+        namespace: []const u8,
+        declarations: catalog_mod.named_enrichments.Declarations,
+        cancellation: CancellationToken,
+
+        pub fn lookup(self: @This(), a: Allocator, table: []const u8, key: []const u8, opts: db_types.LookupOptions, consistency: anytype) !?db_types.LookupResult {
+            _ = consistency;
+            _ = table;
+            var plan = try @import("antfly_local_sources").storage_db_artifact_seed_plan.parse(a, opts.seed_plan_json);
+            defer plan.deinit();
+            const req = db_types.BatchRequest{ .writes = plan.writes, .transforms = plan.transforms, .predicates = plan.predicates };
+            try requireSeedSourceBindings(self.declarations, req);
+            if (req.predicates.len != 0) {
+                var latest: u64 = 0;
+                const versions = try self.handler.documentVersionsAlloc(self.namespace, &.{key}, &latest, self.cancellation);
+                defer self.handler.alloc.free(versions);
+                for (req.predicates) |predicate| if (predicate.expected_version != versions[0]) return error.VersionConflict;
+            }
+            const mutations = try self.handler.resolveTableBatchMutationsAlloc(self.namespace, req, self.cancellation);
+            defer freeDocumentMutations(self.handler.alloc, mutations);
+            var outcomes = SeedOutcomes.empty;
+            defer freeSeedOutcomes(self.handler.alloc, &outcomes);
+            try self.handler.acceptNamedOutputs(self.declarations, self.namespace, mutations, self.cancellation, &outcomes);
+            return .{ .json = try std.json.Stringify.valueAlloc(a, .{ .seeds = outcomes.items }, .{ .emit_null_optional_fields = false }) };
+        }
+    };
 
     fn handlePublicTableListIndexes(self: *HttpHandler, table_name: []const u8) !HttpResponse {
         return self.handleIndexResource(table_name, null, .{});
@@ -1284,38 +1306,35 @@ pub const HttpHandler = struct {
             else => return err,
         };
         defer self.alloc.free(namespace);
-        // Read the version on both sides of the body so they agree.
-        for (0..3) |_| {
-            var before: u64 = 0;
-            const versions = try self.documentVersionsAlloc(namespace, &.{key}, &before);
-            const version = versions[0];
-            self.alloc.free(versions);
-            if (version == 0) return try textResponse(self.alloc, 404, "not found");
-            const body = (try self.currentDocumentBodyAlloc(namespace, key, cancellation)) orelse return try textResponse(self.alloc, 404, "not found");
-            errdefer self.alloc.free(body);
-            if (try self.api.wal.latestLsn(namespace) != before) {
-                self.alloc.free(body);
-                continue;
+        var version: u64 = 0;
+        const body = body: {
+            if (try self.openSeedRead(namespace, key, cancellation)) |session| {
+                defer session.deinit();
+                version = try session.documentVersion(key);
+                break :body try session.lookupAlloc(key);
             }
-            return .{ .status = 200, .content_type = try self.alloc.dupe(u8, "application/json"), .body = body, .version = version };
-        }
-        return try textResponse(self.alloc, 409, "document changed while reading; retry");
+            const docs = try self.allocLatestDocumentsAlloc(namespace);
+            defer query_materializer.freeDocuments(self.alloc, docs);
+            for (docs) |doc| if (std.mem.eql(u8, doc.doc_id, key)) {
+                version = doc.last_lsn;
+                break :body try self.alloc.dupe(u8, doc.body);
+            };
+            break :body null;
+        } orelse return textResponse(self.alloc, 404, "not found");
+        errdefer self.alloc.free(body);
+        return .{ .status = 200, .content_type = try self.alloc.dupe(u8, "application/json"), .body = body, .version = version };
     }
 
-    fn currentDocumentBodyAlloc(self: *HttpHandler, namespace: []const u8, key: []const u8, cancellation: CancellationToken) !?[]u8 {
-        if (self.live_read_options) |options| {
-            var configured = options;
-            configured.cancellation = cancellation;
-            configured.io = self.io;
-            if (query_mod.LiveSession.open(self.alloc, self.query, self.api.wal, namespace, configured)) |session| {
-                defer session.deinit();
-                return session.lookupAlloc(key);
-            } else |err| if (err != error.HostedDocumentFactsRequired) return err;
-        }
-        const latest = try self.allocLatestDocumentsAlloc(namespace);
-        defer query_materializer.freeDocuments(self.alloc, latest);
-        const body = findMaterializedDocumentBody(latest, key) orelse return null;
-        return try self.alloc.dupe(u8, body);
+    fn openSeedRead(self: *HttpHandler, namespace: []const u8, key: ?[]const u8, cancellation: CancellationToken) !?*query_mod.LiveSession {
+        var configured = self.live_read_options orelse return null;
+        configured.cancellation = cancellation;
+        configured.io = self.io;
+        configured.view.point_id = key;
+        configured.lazy_facts = key != null;
+        return query_mod.LiveSession.open(self.alloc, self.query, self.api.wal, namespace, configured) catch |err| switch (err) {
+            error.HostedDocumentFactsRequired => null,
+            else => return err,
+        };
     }
 
     /// Named enrichment counts of the published HEAD, one page of documents
@@ -6029,15 +6048,13 @@ pub const HttpHandler = struct {
         return output;
     }
 
-    /// Binds each upsert's named outputs (#1791): accepts its seeds, carries
-    /// outputs whose input is unchanged from the stored body, and records
-    /// the per-item outcomes for the batch response. A table without named
-    /// enrichments rejects seed fields instead of storing them as JSON.
-    /// A transform whose operations only write seeds (other than externally
-    /// maintained assets, which bind to nothing) must carry `expected_version`.
-    fn requireSeedSourceBindings(self: *HttpHandler, table_name: []const u8, req: db_types.BatchRequest) !void {
-        var declarations: ?catalog_mod.named_enrichments.Declarations = null;
-        defer if (declarations) |*value| value.deinit(self.alloc);
+    fn namedDeclarations(self: *HttpHandler, table_name: []const u8) !catalog_mod.named_enrichments.Declarations {
+        var table = (try self.catalog.getTableAlloc(self.alloc, table_name)) orelse return error.NamespaceNotFound;
+        defer table.deinit(self.alloc);
+        return catalog_mod.named_enrichments.parseAlloc(self.alloc, table.indexes_json);
+    }
+
+    fn requireSeedSourceBindings(declarations: catalog_mod.named_enrichments.Declarations, req: db_types.BatchRequest) !void {
         for (req.transforms) |transform| {
             if (transform.operations.len == 0) continue;
             var bound_required = false;
@@ -6047,12 +6064,7 @@ pub const HttpHandler = struct {
                     .seed_conflict => {},
                     .embeddings => break false,
                     .artifacts, .chunks => {
-                        if (declarations == null) {
-                            var table = (try self.catalog.getTableAlloc(self.alloc, table_name)) orelse return error.NamespaceNotFound;
-                            defer table.deinit(self.alloc);
-                            declarations = try catalog_mod.named_enrichments.parseAlloc(self.alloc, table.indexes_json);
-                        }
-                        const external = reserved.field == .artifacts and if (declarations.?.find(reserved.name)) |cfg| catalog_mod.named_enrichments.externallyMaintained(cfg.*) else false;
+                        const external = reserved.field == .artifacts and if (declarations.find(reserved.name)) |cfg| catalog_mod.named_enrichments.externallyMaintained(cfg.*) else false;
                         if (!external) bound_required = true;
                     },
                 }
@@ -6067,9 +6079,15 @@ pub const HttpHandler = struct {
     /// Each key's version: the LSN of its last WAL mutation (source writes and
     /// enrichment output alike), or 0 when it does not exist. `latest`
     /// receives the namespace LSN the versions were read at.
-    fn documentVersionsAlloc(self: *HttpHandler, namespace: []const u8, keys: []const []const u8, latest: *u64) ![]u64 {
+    fn documentVersionsAlloc(self: *HttpHandler, namespace: []const u8, keys: []const []const u8, latest: *u64, cancellation: CancellationToken) ![]u64 {
         const versions = try self.alloc.alloc(u64, keys.len);
         errdefer self.alloc.free(versions);
+        if (try self.openSeedRead(namespace, if (keys.len == 1) keys[0] else null, cancellation)) |session| {
+            defer session.deinit();
+            latest.* = session.view.token.lsn;
+            for (keys, versions) |key, *version| version.* = try session.documentVersion(key);
+            return versions;
+        }
         @memset(versions, 0);
         latest.* = try self.api.wal.latestLsn(namespace);
         var published_lsn: u64 = 0;
@@ -6111,13 +6129,9 @@ pub const HttpHandler = struct {
         return versions;
     }
 
-    fn acceptNamedOutputs(self: *HttpHandler, table_name: []const u8, namespace: []const u8, mutations: []api_types.DocumentMutation, cancellation: CancellationToken) !void {
-        var table = (try self.catalog.getTableAlloc(self.alloc, table_name)) orelse return error.NamespaceNotFound;
-        defer table.deinit(self.alloc);
-        var declarations = try catalog_mod.named_enrichments.parseAlloc(self.alloc, table.indexes_json);
-        defer declarations.deinit(self.alloc);
+    fn acceptNamedOutputs(self: *HttpHandler, declarations: catalog_mod.named_enrichments.Declarations, namespace: []const u8, mutations: []api_types.DocumentMutation, cancellation: CancellationToken, outcomes: *SeedOutcomes) !void {
         if (declarations.configs.len == 0) {
-            for (mutations) |mutation| if (mutation.body) |body| if (try bodyHasSeedFields(self.alloc, body)) return error.UnknownArtifactSeed;
+            for (mutations) |mutation| if (mutation.body) |body| if (try local_artifact_seeds.documentHasSeedMember(self.alloc, body)) return error.UnknownArtifactSeed;
             return;
         }
         var live: ?*query_mod.LiveSession = null;
@@ -6145,10 +6159,8 @@ pub const HttpHandler = struct {
             const prior = if (live != null) fetched else findMaterializedDocumentBody(latest_docs, mutation.doc_id);
             var accepted = try named_outputs.acceptAlloc(self.alloc, declarations, mutation.doc_id, prior, body, .keep);
             errdefer accepted.deinit(self.alloc);
-            if (named_seed_outcomes) |sink| {
-                try sink.appendSlice(self.alloc, accepted.outcomes);
-                if (accepted.outcomes.len != 0) self.alloc.free(accepted.outcomes);
-            } else named_outputs.freeOutcomes(self.alloc, accepted.outcomes);
+            try outcomes.appendSlice(self.alloc, accepted.outcomes);
+            if (accepted.outcomes.len != 0) self.alloc.free(accepted.outcomes);
             accepted.outcomes = &.{};
             self.alloc.free(body);
             mutation.body = accepted.body;
@@ -6157,9 +6169,20 @@ pub const HttpHandler = struct {
 
     fn resolveTableBatchMutationsAlloc(self: *HttpHandler, namespace: []const u8, req: db_types.BatchRequest, cancellation: CancellationToken) ![]api_types.DocumentMutation {
         try cancellation.check();
+        const Staged = struct { body: ?[]const u8 = null, owned: bool = false };
+        var staged = std.StringArrayHashMapUnmanaged(Staged).empty;
+        defer {
+            for (staged.values()) |entry| if (entry.owned) self.alloc.free(entry.body.?);
+            staged.deinit(self.alloc);
+        }
+        for (req.writes) |write| try staged.put(self.alloc, write.key, .{ .body = write.value });
+        for (req.deletes) |key| try staged.put(self.alloc, key, .{});
+        const needs_read = for (req.transforms) |transform| {
+            if (!staged.contains(transform.key)) break true;
+        } else false;
         var live: ?*query_mod.LiveSession = null;
         defer if (live) |session| session.deinit();
-        if (req.transforms.len > 0) if (self.live_read_options) |options| {
+        if (needs_read) if (self.live_read_options) |options| {
             var configured = options;
             configured.cancellation = cancellation;
             configured.io = self.io;
@@ -6172,34 +6195,25 @@ pub const HttpHandler = struct {
         };
         // Gated transforms require bounded point reads. A legacy layout must
         // migrate its facts instead of turning a small write into a table scan.
-        if (req.commit_requires == .direct_enrichments and req.transforms.len > 0 and live == null) return error.CommitRequirementUnavailable;
+        if (req.commit_requires == .direct_enrichments and needs_read and live == null) return error.CommitRequirementUnavailable;
         // Full replacements and deletes do not depend on any existing body.
-        const latest_docs = if (req.transforms.len > 0 and live == null)
+        const latest_docs = if (needs_read and live == null)
             try self.allocLatestDocumentsAlloc(namespace)
         else
             try self.alloc.alloc(query_materializer.Document, 0);
         defer query_materializer.freeDocuments(self.alloc, latest_docs);
 
-        var deletes = std.ArrayListUnmanaged(api_types.DocumentMutation).empty;
-        defer freeDocumentMutationList(self.alloc, &deletes);
-        for (req.deletes) |doc_id| {
-            try self.appendClonedBatchMutation(&deletes, .delete, doc_id, null);
-        }
-
-        var upserts = std.ArrayListUnmanaged(api_types.DocumentMutation).empty;
-        defer freeDocumentMutationList(self.alloc, &upserts);
-        for (req.writes) |write| {
-            try self.appendClonedBatchMutation(&upserts, .upsert, write.key, write.value);
-        }
-
         for (req.transforms) |transform| {
             try cancellation.check();
-            const fetched = if (live) |session| try session.lookupAlloc(transform.key) else null;
+            const staged_entry = staged.get(transform.key);
+            const fetched = if (staged_entry == null and live != null) try live.?.lookupAlloc(transform.key) else null;
             defer if (fetched) |body| self.alloc.free(body);
-            const existing_body = if (live != null) fetched else findMaterializedDocumentBody(latest_docs, transform.key);
-            // Reserved fields classify exactly as in the storage coalescer.
-            // Seed paths fold into the body as `_artifacts`/`_chunks`, then
-            // named-output acceptance binds or rejects them (#1791).
+            const stored = if (staged_entry != null) null else if (live != null) fetched else findMaterializedDocumentBody(latest_docs, transform.key);
+            // Only client-supplied seeds belong to the staged input. Previously
+            // accepted outputs are reconciled against their source at admission.
+            const stripped = if (stored) |body| try named_outputs.sourceForTransformAlloc(self.alloc, body) else null;
+            defer if (stripped) |body| self.alloc.free(body);
+            const existing_body = if (staged_entry) |entry| entry.body else stripped orelse stored;
             var reserved_paths = false;
             for (transform.operations) |operation| if (try db_transform.reservedProjectionOperation(operation)) |_| {
                 reserved_paths = true;
@@ -6210,42 +6224,31 @@ pub const HttpHandler = struct {
                 try db_transform.resolveDocumentTransformWithCancellation(self.alloc, existing_body, transform, cancellation)) orelse continue;
             errdefer self.alloc.free(resolved);
 
-            removeDocumentMutationById(self.alloc, &deletes, transform.key);
-            removeDocumentMutationById(self.alloc, &upserts, transform.key);
-            const owned_id = try self.alloc.dupe(u8, transform.key);
-            errdefer self.alloc.free(owned_id);
-            try upserts.append(self.alloc, .{
-                .kind = .upsert,
-                .doc_id = owned_id,
-                .body = resolved,
-            });
+            const entry = try staged.getOrPut(self.alloc, transform.key);
+            if (entry.found_existing and entry.value_ptr.owned) self.alloc.free(entry.value_ptr.body.?);
+            entry.value_ptr.* = .{ .body = resolved, .owned = true };
         }
 
-        const mutations = try self.alloc.alloc(api_types.DocumentMutation, deletes.items.len + upserts.items.len);
+        const mutations = try self.alloc.alloc(api_types.DocumentMutation, staged.count());
+        errdefer self.alloc.free(mutations);
         var initialized: usize = 0;
-        errdefer freeDocumentMutations(self.alloc, mutations[0..initialized]);
-
-        for (deletes.items) |mutation| {
-            mutations[initialized] = mutation;
-            initialized += 1;
+        errdefer for (mutations[0..initialized]) |*mutation| mutation.deinit(self.alloc);
+        // Keep the public WAL order: deletes precede upserts.
+        for ([_]bool{ true, false }) |deleted| {
+            for (staged.keys(), staged.values()) |key, *entry| {
+                if ((entry.body == null) != deleted) continue;
+                const id = try self.alloc.dupe(u8, key);
+                errdefer self.alloc.free(id);
+                mutations[initialized] = .{
+                    .kind = if (deleted) .delete else .upsert,
+                    .doc_id = id,
+                    .body = if (entry.owned) @constCast(entry.body.?) else if (entry.body) |body| try self.alloc.dupe(u8, body) else null,
+                };
+                entry.owned = false;
+                initialized += 1;
+            }
         }
-        deletes.clearRetainingCapacity();
-
-        for (upserts.items) |mutation| {
-            mutations[initialized] = mutation;
-            initialized += 1;
-        }
-        upserts.clearRetainingCapacity();
-
         return mutations;
-    }
-
-    fn appendClonedBatchMutation(self: *HttpHandler, list: *std.ArrayListUnmanaged(api_types.DocumentMutation), kind: api_types.MutationKind, id: []const u8, body: ?[]const u8) !void {
-        const owned_id = try self.alloc.dupe(u8, id);
-        errdefer self.alloc.free(owned_id);
-        const owned_body = if (body) |bytes| try self.alloc.dupe(u8, bytes) else null;
-        errdefer if (owned_body) |bytes| self.alloc.free(bytes);
-        try list.append(self.alloc, .{ .kind = kind, .doc_id = owned_id, .body = owned_body });
     }
 
     fn tableApi(self: *HttpHandler, cancellation: CancellationToken) public_table_http.TableApi {
@@ -6295,8 +6298,20 @@ pub const HttpHandler = struct {
         defer self.alloc.free(namespace);
 
         const gated = req.commit_requires == .direct_enrichments;
-        if (gated and !self.api.wal.supportsCatalogFences()) return error.Unavailable;
-        const catalog_fence = if (gated) self.catalog.directCatalogFence(namespace) catch return error.Unavailable else @import("../wal/types.zig").CatalogFence{};
+        const indexed_guards = self.api.wal.supportsCatalogFences();
+        if (gated and !indexed_guards) return error.Unavailable;
+        var declarations = self.namedDeclarations(table_name) catch |err| return if (err == error.NamespaceNotFound) error.NotFound else error.InternalFailure;
+        defer declarations.deinit(self.alloc);
+        const named_reads = declarations.configs.len != 0 and (req.transforms.len != 0 or req.writes.len != 0);
+        const catalog_fence = if ((gated or named_reads) and indexed_guards) fence: {
+            const cut = self.catalog.directCatalogFence(namespace) catch return error.Unavailable;
+            // The catalog may have changed between discovery and fencing.
+            const confirmed = self.namedDeclarations(table_name) catch return error.Unavailable;
+            declarations.deinit(self.alloc);
+            declarations = confirmed;
+            break :fence cut;
+        } else null;
+        const source_cut = if (named_reads and !gated and catalog_fence == null) self.api.wal.latestLsn(namespace) catch return error.Unavailable else null;
         self.catalog.ensureTableWritesAllowed(table_name) catch |err| switch (err) {
             error.NamespaceNotFound => return error.NotFound,
             error.RelationalStorageUnavailable => return error.MethodNotAllowed,
@@ -6320,29 +6335,22 @@ pub const HttpHandler = struct {
         try self.preflightPublicTableBatchSyncLevel(req.sync_level, status);
 
         if (gated) validateDirectBatchBounds(req) catch return error.InvalidBatchRequest;
-        // Retain every transform read, including a transform that resolves to
-        // no mutation. Blind replacements/deletes have no source dependency.
-        const read_documents = self.alloc.alloc([]const u8, if (gated) req.transforms.len else 0) catch return error.InternalFailure;
-        defer self.alloc.free(read_documents);
+        var reads = std.StringArrayHashMapUnmanaged(void).empty;
+        defer reads.deinit(self.alloc);
         if (gated) {
-            for (req.transforms, read_documents) |transform, *document| document.* = transform.key;
+            for (req.transforms) |transform| reads.put(self.alloc, transform.key, {}) catch return error.InternalFailure;
+            if (named_reads) for (req.writes) |write| reads.put(self.alloc, write.key, {}) catch return error.InternalFailure;
         }
         // Seed-only transforms bind to the source version their seeds were
         // computed from; preconditions are checked against the namespace LSN
         // they were read at, and the append is conditional on it (#1791).
-        self.requireSeedSourceBindings(table_name, req) catch |err| switch (err) {
-            error.ArtifactSeedSourceBindingRequired, error.InvalidArgument, error.UnsupportedTransformOperation => return error.InvalidBatchRequest,
-            else => {
-                std.log.err("serverless seed binding check failed table={s} err={}", .{ table_name, err });
-                return error.InternalFailure;
-            },
-        };
+        requireSeedSourceBindings(declarations, req) catch return error.InvalidBatchRequest;
         const version_fence: ?u64 = if (req.predicates.len == 0) null else fence: {
             const keys = self.alloc.alloc([]const u8, req.predicates.len) catch return error.InternalFailure;
             defer self.alloc.free(keys);
             for (req.predicates, keys) |predicate, *key| key.* = predicate.key;
             var latest: u64 = 0;
-            const versions = self.documentVersionsAlloc(namespace, keys, &latest) catch |err| switch (err) {
+            const versions = self.documentVersionsAlloc(namespace, keys, &latest, request.cancellation) catch |err| switch (err) {
                 error.WalReadBudgetExceeded, error.WalVisibilityUnavailable, error.WalSnapshotExpired => return error.Backpressured,
                 else => {
                     std.log.err("serverless version read failed table={s} err={}", .{ table_name, err });
@@ -6369,7 +6377,9 @@ pub const HttpHandler = struct {
             },
         };
         defer freeDocumentMutations(self.alloc, mutations);
-        self.acceptNamedOutputs(table_name, namespace, mutations, request.cancellation) catch |err| switch (err) {
+        var outcomes = SeedOutcomes.empty;
+        defer freeSeedOutcomes(self.alloc, &outcomes);
+        self.acceptNamedOutputs(declarations, namespace, mutations, request.cancellation, &outcomes) catch |err| switch (err) {
             error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedMissing, error.ArtifactSeedNotAccepted, error.InvalidDocumentBody => return error.InvalidBatchRequest,
             error.Canceled => return error.Canceled,
             error.DeadlineExceeded => return error.DeadlineExceeded,
@@ -6381,6 +6391,11 @@ pub const HttpHandler = struct {
         };
 
         request.ensureActive() catch |err| return if (err == error.DeadlineExceeded) error.DeadlineExceeded else if (err == error.Canceled) error.Canceled else error.InternalFailure;
+        if (req.seed_report) |sink| if (outcomes.items.len > 0) {
+            const json = std.json.Stringify.valueAlloc(self.alloc, outcomes.items, .{ .emit_null_optional_fields = false }) catch return error.InternalFailure;
+            defer self.alloc.free(json);
+            sink.report(sink.ptr, json);
+        };
         const timestamp = currentTimeNs();
         const operation_id = if (gated) std.fmt.allocPrint(self.alloc, "direct/{s}/{s}/{d}", .{ namespace, request.request_id, timestamp }) catch return error.InternalFailure else null;
         defer if (operation_id) |id| self.alloc.free(id);
@@ -6397,9 +6412,9 @@ pub const HttpHandler = struct {
         defer if (prepared) |values| freeDocumentMutations(self.alloc, values);
         request.ensureActive() catch |err| return if (err == error.DeadlineExceeded) error.DeadlineExceeded else error.Canceled;
         var result = (if (prepared) |values|
-            self.api.ingestPreparedBatchWithReadSet(.{ .namespace = namespace, .timestamp_ns = timestamp, .operation_id = operation_id, .mutations = values }, catalog_fence, read_documents)
+            self.api.ingestPreparedBatchWithReadSet(.{ .namespace = namespace, .timestamp_ns = timestamp, .operation_id = operation_id, .mutations = values }, catalog_fence.?, reads.keys())
         else
-            self.api.ingestBatch(.{ .namespace = namespace, .timestamp_ns = timestamp, .mutations = mutations, .expected_latest_lsn = version_fence })) catch |err| {
+            self.api.ingestBatch(.{ .namespace = namespace, .timestamp_ns = timestamp, .mutations = mutations, .expected_latest_lsn = version_fence, .source_cut = source_cut, .catalog_fence = catalog_fence })) catch |err| {
             if (err == error.VersionConflict) return error.Conflict;
             if (err == error.CommitRequirementUnavailable or err == error.AtomicBatchAppendUnsupported) return error.Unavailable;
             if (err == error.CommitRequirementTooLarge or err == error.InvalidDocumentBody or err == error.InvalidDocumentMutation) return error.InvalidBatchRequest;
@@ -8667,27 +8682,6 @@ fn serverlessGraphNodeAdmission(
     return admitted;
 }
 
-fn removeDocumentMutationById(
-    alloc: Allocator,
-    list: *std.ArrayListUnmanaged(api_types.DocumentMutation),
-    doc_id: []const u8,
-) void {
-    var i: usize = 0;
-    while (i < list.items.len) {
-        if (!std.mem.eql(u8, list.items[i].doc_id, doc_id)) {
-            i += 1;
-            continue;
-        }
-        list.items[i].deinit(alloc);
-        _ = list.swapRemove(i);
-    }
-}
-
-fn freeDocumentMutationList(alloc: Allocator, list: *std.ArrayListUnmanaged(api_types.DocumentMutation)) void {
-    for (list.items) |*mutation| mutation.deinit(alloc);
-    list.deinit(alloc);
-}
-
 fn findNamespaceQueryMetrics(
     metrics: []const query_mod.NamespaceQueryExecutionMetrics,
     namespace: []const u8,
@@ -9509,6 +9503,26 @@ test "serverless multiprovider replacement batches need no read services and unw
         }
     };
     try @import("antfly_platform").allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+}
+
+test "serverless seed transforms compose with same-batch source mutations" {
+    const a = std.testing.allocator;
+    var handler: HttpHandler = undefined;
+    handler.alloc = a;
+    handler.live_read_options = null;
+    const mutations = try handler.resolveTableBatchMutationsAlloc("unused", .{
+        .writes = &.{ .{ .key = "row", .value = "{\"v\":1}" }, .{ .key = "deleted", .value = "{}" } },
+        .deletes = &.{"deleted"},
+        .transforms = &.{
+            .{ .key = "row", .operations = &.{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{\"value\":\"seed\"}" }} },
+            .{ .key = "row", .operations = &.{.{ .op = .set, .path = "n", .value_json = "2" }} },
+            .{ .key = "deleted", .operations = &.{.{ .op = .set, .path = "v", .value_json = "3" }} },
+        },
+    }, .none);
+    defer freeDocumentMutations(a, mutations);
+    try std.testing.expectEqual(@as(usize, 2), mutations.len);
+    try std.testing.expectEqual(api_types.MutationKind.delete, mutations[0].kind);
+    try std.testing.expectEqualStrings("{\"v\":1,\"_artifacts\":{\"notes\":{\"value\":\"seed\"}},\"n\":2}", mutations[1].body.?);
 }
 
 test "serverless public table mutation admission lowers embedded object documents without copying" {
@@ -14292,6 +14306,15 @@ test "http handler accepts named enrichment seeds on serverless table batches" {
     });
     defer create.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 201), create.status);
+    var preview = try handler.handle(.{ .method = .post, .path = "/tables/docs/batch", .body =
+        \\{"validate\u005fonly":true,"inserts":{"preview":{"_artifacts":{"notes":{"value":"proposed"}}}}}
+    });
+    defer preview.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 200), preview.status);
+    try std.testing.expect(std.mem.indexOf(u8, preview.body, "\"outcome\":\"accepted\"") != null);
+    var absent = try handler.handle(.{ .method = .get, .path = "/tables/docs/lookup/preview" });
+    defer absent.deinit(alloc);
+    try std.testing.expectEqual(@as(u16, 404), absent.status);
     var seeded = try handler.handle(.{ .method = .post, .path = "/tables/docs/batch", .body =
         \\{"inserts":{"doc:a":{"body":"alpha beta","_artifacts":{"notes":{"value":"n"}},"_chunks":{"passages":[{"_chunk_id":0,"_content":"alpha beta"}]}}}}
     });

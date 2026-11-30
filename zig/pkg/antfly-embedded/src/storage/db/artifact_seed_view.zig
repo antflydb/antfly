@@ -137,7 +137,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
         const rows = try docstore_mod.DocStore.scanPrefixTxn(a, txn, prefix);
         var extraction_text = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(u8)).empty;
         var extraction_units = std.StringArrayHashMapUnmanaged(std.json.Value).empty;
-        var rich_extraction = false;
+        var rich_extractions = std.StringHashMapUnmanaged(void).empty;
         for (rows) |row| {
             const ref = (try decodeRef(a, row.key)) orelse continue;
             if (ref.kind != .asset or ref.chunk_id != null) continue;
@@ -174,7 +174,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
                     };
                 };
                 // The plain text route's single `document` unit is the text form.
-                if (!(unit_type != null and unit_type.? == .string and std.mem.eql(u8, unit_type.?.string, "document")) or exported.count() > 2) rich_extraction = true;
+                if (!(unit_type != null and unit_type.? == .string and std.mem.eql(u8, unit_type.?.string, "document")) or exported.count() > 2) try rich_extractions.put(a, ref.name, {});
                 try units.value_ptr.array.append(.{ .object = exported });
                 continue;
             }
@@ -191,7 +191,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             // One plain text unit exports as text; anything richer (pages,
             // typed or several units) exports its units.
             const units = extraction_units.get(entry.key_ptr.*).?;
-            if (rich_extraction or units.array.items.len > 1) {
+            if (rich_extractions.contains(entry.key_ptr.*) or units.array.items.len > 1) {
                 try object.put(a, "units", units);
             } else {
                 try object.put(a, "text", .{ .string = entry.value_ptr.items });

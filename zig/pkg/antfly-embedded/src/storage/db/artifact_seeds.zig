@@ -172,6 +172,38 @@ pub fn isSeedField(name: []const u8) bool {
     return std.mem.eql(u8, name, artifacts_field) or std.mem.eql(u8, name, chunks_field) or std.mem.eql(u8, name, conflict_field);
 }
 
+/// Recognize reserved members in opaque document bytes without materializing
+/// the document. Ordinary rows and binary storage values need no JSON scan.
+pub fn documentHasSeedMember(alloc: Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+    const json = std.mem.trimStart(u8, bytes, " \r\n\t");
+    if (json.len == 0 or json[0] != '{') return false;
+    if (std.mem.indexOfScalar(u8, json, '\\') == null and
+        std.mem.indexOf(u8, json, "\"_artifacts\"") == null and
+        std.mem.indexOf(u8, json, "\"_chunks\"") == null and
+        std.mem.indexOf(u8, json, "\"_seed_conflict\"") == null) return false;
+    return scanSeedMembers(alloc, json) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => false,
+    };
+}
+
+fn scanSeedMembers(alloc: Allocator, json: []const u8) !bool {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, json);
+    defer scanner.deinit();
+    if ((try scanner.next()) != .object_begin) return false;
+    while (try scanner.peekNextTokenType() == .string) {
+        const token = try scanner.nextAllocMax(alloc, .alloc_if_needed, json.len);
+        const key = switch (token) {
+            .string, .allocated_string => |key| key,
+            else => return false,
+        };
+        defer if (token == .allocated_string) alloc.free(token.allocated_string);
+        if (isSeedField(key)) return true;
+        try scanner.skipValue();
+    }
+    return false;
+}
+
 /// Returns whether a JSON object contains either reserved seed field.
 pub fn hasSeedFields(object: std.json.ObjectMap) bool {
     return object.contains(artifacts_field) or object.contains(chunks_field);
@@ -591,19 +623,22 @@ pub const Mapping = struct {
 /// deleted or transformed otherwise in the request is not seed-only.
 pub fn seedOnlyDocumentsAlloc(alloc: Allocator, req: anytype) ![]const []const u8 {
     const transform_mod = @import("transform.zig");
-    var out = std.ArrayListUnmanaged([]const u8).empty;
-    errdefer out.deinit(alloc);
-    outer: for (req.transforms) |transform| {
-        for (req.writes) |write| if (std.mem.eql(u8, write.key, transform.key)) continue :outer;
-        for (req.deletes) |key| if (std.mem.eql(u8, key, transform.key)) continue :outer;
-        for (req.transforms) |other| {
-            if (!std.mem.eql(u8, other.key, transform.key)) continue;
-            if (!try transformOnlySeeds(transform_mod, other)) continue :outer;
-        }
-        for (out.items) |known| if (std.mem.eql(u8, known, transform.key)) continue :outer;
-        try out.append(alloc, transform.key);
+    // Most transforms only touch source fields. Only allocate state for keys
+    // that could keep their primary revision, then eliminate mixed mutations.
+    var candidates = std.StringArrayHashMapUnmanaged(void).empty;
+    defer candidates.deinit(alloc);
+    for (req.transforms) |transform| {
+        if (try transformOnlySeeds(transform_mod, transform)) try candidates.put(alloc, transform.key, {});
     }
-    return try out.toOwnedSlice(alloc);
+    if (candidates.count() != 0) {
+        for (req.writes) |write| _ = candidates.swapRemove(write.key);
+        for (req.deletes) |key| _ = candidates.swapRemove(key);
+        for (req.transforms) |transform| {
+            if (candidates.contains(transform.key) and !try transformOnlySeeds(transform_mod, transform))
+                _ = candidates.swapRemove(transform.key);
+        }
+    }
+    return alloc.dupe([]const u8, candidates.keys());
 }
 
 fn transformOnlySeeds(transform_mod: anytype, transform: anytype) !bool {
