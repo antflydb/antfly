@@ -9655,9 +9655,30 @@ pub const CudaCompute = struct {
         return result;
     }
 
+    /// Concrete checkpoint operations may inspect CUDA state only through a
+    /// canonical receiver (including the scoped run-budget handle).
+    pub fn attentionMatchReceiver(cb: *const ops.ComputeBackend) ?*CudaCompute {
+        if (!acceptsPhysicalImplementation(cb.vtable)) return null;
+        return @ptrCast(@alignCast(cb.ptr));
+    }
+
     pub const AttentionMatchRepeatScope = struct {
         compute: *CudaCompute,
         previous: @FieldType(kernels_mod.KernelModule, "gqa_prefill_profile"),
+        pub fn begin(cb: *const ops.ComputeBackend, split: bool, max_queries: usize, control: AttentionMatchControl) !AttentionMatchRepeatScope {
+            const owner = attentionMatchReceiver(cb) orelse return error.UnsupportedCompactionQueryRoute;
+            const scope = try owner.beginAttentionMatchRepeat(split, max_queries);
+            owner.kernels.attention_match_repeat_check_ctx = control.context;
+            owner.kernels.attention_match_repeat_check_fn = control.check_fn;
+            return scope;
+        }
+        pub fn counts(scope: AttentionMatchRepeatScope) struct { launches: usize, split_launches: usize, scratch_bytes: usize } {
+            const kernels = &scope.compute.kernels;
+            return .{ .launches = kernels.attention_match_repeat_launches, .split_launches = kernels.attention_match_repeat_split_launches, .scratch_bytes = kernels.attention_match_repeat_scratch.len };
+        }
+        pub fn wait(scope: AttentionMatchRepeatScope) !void {
+            try scope.compute.ctx.synchronize();
+        }
         pub fn deinit(scope: *AttentionMatchRepeatScope) void {
             scope.compute.kernels.gqa_prefill_profile = scope.previous;
             scope.compute.kernels.attention_match_repeat = false;
@@ -40765,7 +40786,9 @@ test "attention match repeat scope restores profile on error" {
     compute.kernels.gqa_repeat_hd512 = @ptrFromInt(2);
     const Runner = struct {
         fn run(c: *CudaCompute) !void {
-            var scope = try c.beginAttentionMatchRepeat(false, 256);
+            const backend = ops.ComputeBackend{ .ptr = c, .vtable = &scoped_run_budget_vtable };
+            var scope = try CudaCompute.AttentionMatchRepeatScope.begin(&backend, false, 256, .{});
+            try std.testing.expectEqual(@as(usize, 0), scope.counts().launches);
             defer scope.deinit();
             try std.testing.expect(c.kernels.attention_match_repeat);
             try std.testing.expectEqual(@FieldType(kernels_mod.KernelModule, "gqa_prefill_profile").tiled_f16_exact, c.kernels.gqa_prefill_profile);

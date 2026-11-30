@@ -88,7 +88,8 @@ fn hasForeignRoute(context: Context) bool {
 }
 
 fn supportsPhysicalRoute(context: Context) bool {
-    return context.backend.kind() == .cuda and context.kv_dtype == .f16 and context.model.family == .gemma and
+    if (comptime !build_options.enable_cuda) return false;
+    return cuda_compute.CudaCompute.attentionMatchReceiver(context.backend) != null and context.kv_dtype == .f16 and context.model.family == .gemma and
         context.model.usesGemma4Channels() and !context.model.gemma4_mtp_assistant and !hasForeignRoute(context);
 }
 
@@ -346,10 +347,11 @@ pub const Shadow = struct {
         const destination = &self.storage.?;
         const hook = destination.device_write_hook orelse return error.UnsupportedCompactionQueryRoute;
         if (comptime build_options.enable_cuda) {
-            const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(runner.context.backend.ptr));
-            const mode: cuda_compute.AttentionMatchCloneMode = if (allow_fitted) .bias_aware else .exact_only;
-            if (try cuda_compute.cloneInstalledAttentionMatch(compute, destination, source, request, mode)) |result|
-                return .{ .result = result, .fitted = true };
+            if (cuda_compute.CudaCompute.attentionMatchReceiver(runner.context.backend)) |compute| {
+                const mode: cuda_compute.AttentionMatchCloneMode = if (allow_fitted) .bias_aware else .exact_only;
+                if (try cuda_compute.cloneInstalledAttentionMatch(compute, destination, source, request, mode)) |result|
+                    return .{ .result = result, .fitted = true };
+            }
         }
         const result = try hook.cloneExactPrefix(source.device_write_hook orelse return missing_source_hook, request);
         return .{ .result = result, .fitted = false };
@@ -472,7 +474,7 @@ pub const Runtime = struct {
         errdefer self.context.allocator.free(logits);
         var execution_scope = try self.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
-        const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
+        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
         const storage = destination.kv_storage orelse return error.UnsupportedAttentionMatchRoute;
         if (storage.sequences.items.len != 0 or storage.storage.config.store_cpu_bytes) return error.UnsupportedAttentionMatchRoute;
         const revision = try cuda_compute.attentionMatchRevision(compute, storage);
@@ -498,7 +500,7 @@ pub const Runtime = struct {
         if (tokens.len >= native_kv_checkpoint.max_context_tokens or tokens.len != source.total_tokens) return error.InvalidCompactionProbe;
         const answer_limit = @min(@as(usize, 16), native_kv_checkpoint.max_context_tokens - tokens.len);
         const checkpoint = runtime.kv.attention_match_checkpoint;
-        const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
+        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedAttentionMatchRoute;
         const source_storage = source.kv_storage orelse return error.UnsupportedAttentionMatchRoute;
         const source_revision = try cuda_compute.attentionMatchRevision(compute, source_storage);
         const source_sequence = source.sequence_id orelse return error.UnsupportedAttentionMatchRoute;
@@ -602,13 +604,13 @@ pub const Runtime = struct {
     ) !runtime.kv.attention_match_engine.Stats {
         if (comptime !build_options.enable_cuda) return error.UnsupportedCompactionQueryRoute;
         if (self.context.backend.kind() != .cuda or self.context.kv_dtype != .f16) return error.UnsupportedCompactionQueryDType;
+        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedCompactionQueryRoute;
         var execution_scope = try self.context.execution.acquireScope();
         defer if (execution_scope) |*scope| scope.deinit();
         const checkpoint = runtime.kv.attention_match_checkpoint;
         const engine = runtime.kv.attention_match_engine;
         const storage = @import("../ops/cuda/attention_match_storage.zig");
         const Fitter = @import("../ops/cuda/attention_match_fit.zig").Fitter;
-        const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
         const control = self.context.work_control;
         const source_storage = source.kv_storage orelse return error.UnsupportedAttentionMatchRoute;
         const source_revision = try cuda_compute.attentionMatchRevision(compute, source_storage);
@@ -904,7 +906,7 @@ pub const Runtime = struct {
             logits.len != self.context.model.vocab_size) return error.InvalidCompactionProbe;
         const capacity = tokens.len + cycles * (append_tokens + answer_tokens);
         if (capacity > native_kv_checkpoint.max_context_tokens) return error.CompactionQueryLimit;
-        const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
+        const compute = cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) orelse return error.UnsupportedCompactionQueryRoute;
         const source_storage = source.kv_storage orelse return error.UnsupportedCompactionQueryRoute;
         const source_revision = try cuda_compute.attentionMatchRevision(compute, source_storage);
         const source_length = source.total_tokens;
@@ -1041,8 +1043,8 @@ pub const Runtime = struct {
             .control = .{ .context = self, .check_fn = checkAttentionMatchQueryWork },
         };
         if (comptime build_options.enable_cuda) {
-            const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
-            if (try cuda_compute.snapshotInstalledAttentionMatch(compute, storage, self.context.allocator, request)) |snapshot| return snapshot;
+            if (cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend)) |compute|
+                if (try cuda_compute.snapshotInstalledAttentionMatch(compute, storage, self.context.allocator, request)) |snapshot| return snapshot;
         }
         return runtime.kv.attention_match_snapshot.capture(self.context.allocator, request, try hook.attentionMatchReader());
     }
@@ -1076,6 +1078,8 @@ pub const Runtime = struct {
             (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD") orelse 0) != 0 or
             platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"))
             return error.UnsupportedCompactionQueryReplay;
+        const receiver = if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) else null;
+        if (options.repeat_mode != .reference and receiver == null) return error.UnsupportedCompactionQueryRoute;
         const dtype = self.context.kv_dtype orelse return error.UnsupportedCompactionQueryDType;
         if (dtype != .f16 and dtype != .f32) return error.UnsupportedCompactionQueryDType;
         if (options.repeat_mode != .reference and dtype != .f16) return error.UnsupportedCompactionQueryDType;
@@ -1157,20 +1161,16 @@ pub const Runtime = struct {
             }
         } else if (options.stats) |stats| stats.shadow_allocation_bound_bytes = shadow_kv_bytes;
         const first_pass: usize = if (options.prefix_mode == .clone) 1 else 0;
-        const profile_repeat = platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROFILE_PREFILL_OPS");
+        const profile_repeat = receiver != null and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROFILE_PREFILL_OPS");
         for (first_pass..2) |pass| {
             var capture_metrics = gpt_arch.DecodeContext.SelectionQueryCapture.Metrics{};
             const profile_before = if (comptime build_options.enable_cuda) blk: {
-                const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
-                break :blk if (profile_repeat) compute.attentionMatchProfile() else cuda_compute.CudaCompute.AttentionMatchProfile{};
+                break :blk if (profile_repeat) receiver.?.attentionMatchProfile() else cuda_compute.CudaCompute.AttentionMatchProfile{};
             } else {};
             var repeat_scope: if (build_options.enable_cuda) ?cuda_compute.CudaCompute.AttentionMatchRepeatScope else ?void = null;
             if (comptime build_options.enable_cuda) {
                 if (pass == 1 and options.repeat_mode != .reference and !ragged_shadow) {
-                    const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
-                    repeat_scope = try compute.beginAttentionMatchRepeat(options.repeat_mode == .exact_split, options.chunk_size);
-                    compute.kernels.attention_match_repeat_check_ctx = self;
-                    compute.kernels.attention_match_repeat_check_fn = checkAttentionMatchQueryWork;
+                    repeat_scope = try cuda_compute.CudaCompute.AttentionMatchRepeatScope.begin(self.context.backend, options.repeat_mode == .exact_split, options.chunk_size, .{ .context = self, .check_fn = checkAttentionMatchQueryWork });
                 }
             }
             defer if (comptime build_options.enable_cuda) {
@@ -1196,28 +1196,27 @@ pub const Runtime = struct {
             }
             if (comptime build_options.enable_cuda) {
                 if (ragged_shadow) {
-                    const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
+                    const compute = receiver orelse return error.UnsupportedCompactionQueryRoute;
                     const activity = (try cuda_compute.installedAttentionMatchActivity(compute, storage, shadow.sequence_id.?)) orelse return error.UnsupportedCompactionQueryRoute;
                     if (activity.invalid or activity.attention_calls == 0 or activity.donor_appends == 0) return error.UnsupportedCompactionQueryRoute;
                     if (options.stats) |stats| stats.ragged_repeat_calls = activity.attention_calls;
                 }
                 if (repeat_scope) |scope| {
-                    const launches = scope.compute.kernels.attention_match_repeat_launches;
-                    if (launches == 0) return error.UnsupportedCompactionQueryRoute;
-                    if (options.repeat_mode == .exact_split and scope.compute.kernels.attention_match_repeat_split_launches == 0)
+                    const measured = scope.counts();
+                    if (measured.launches == 0) return error.UnsupportedCompactionQueryRoute;
+                    if (options.repeat_mode == .exact_split and measured.split_launches == 0)
                         return error.UnsupportedCompactionQueryRoute;
                     if (options.stats) |stats| {
-                        stats.repeat_kernel_launches = launches;
-                        stats.split_kernel_launches = scope.compute.kernels.attention_match_repeat_split_launches;
-                        stats.scratch_bytes = scope.compute.kernels.attention_match_repeat_scratch.len;
+                        stats.repeat_kernel_launches = measured.launches;
+                        stats.split_kernel_launches = measured.split_launches;
+                        stats.scratch_bytes = measured.scratch_bytes;
                     }
-                    try scope.compute.ctx.synchronize();
+                    try scope.wait();
                 }
             }
             if (comptime build_options.enable_cuda) {
                 if (profile_repeat) {
-                    const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.context.backend.ptr));
-                    const after = compute.attentionMatchProfile();
+                    const after = receiver.?.attentionMatchProfile();
                     std.log.info("attention_match_phase phase={s} repeat_mode={s} attention_us={d} other_gpu_us={d} downloads={d} download_bytes={d} allocations={d} events={d} capture_calls={d} capture_bytes={d} capture_host_wait_ns={d} capture_callback_ns={d}", .{
                         if (pass == 0) @as([]const u8, "prefix_replay") else "repeat", @tagName(options.repeat_mode),
                         after.attention_us - profile_before.attention_us,              after.other_gpu_us - profile_before.other_gpu_us,
@@ -1356,9 +1355,18 @@ test "checkpoint shadow queries reject typed automatic replay before reading sou
     // No KV/allocator callback is permitted before the replay exclusion.
     var source: NativeDecodeState = undefined;
     try std.testing.expectError(error.UnsupportedCompactionQueryReplay, executor.collectAttentionMatchQueries(&.{ 1, 2 }, &source, .{}));
+    table.regions.replay.requested = null;
+    try std.testing.expectError(error.UnsupportedCompactionQueryRoute, executor.collectAttentionMatchQueries(&.{ 1, 2 }, &source, .{ .repeat_mode = .exact_split }));
+    try std.testing.expectError(error.UnsupportedCompactionQueryRoute, cuda_compute.CudaCompute.AttentionMatchRepeatScope.begin(&backend, true, 1, .{}));
 }
 
 test "checkpoint request admission validates the actual route and exact append boundary" {
+    const max = native_kv_checkpoint.max_context_tokens;
+    try validateAppendCapacity(max - 1, 1);
+    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(max - 1, 2));
+    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(max + 1, 0));
+    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(1, std.math.maxInt(usize)));
+
     const Probe = struct {
         fn kind(_: *anyopaque) ops.BackendKind {
             return .cuda;
@@ -1372,6 +1380,12 @@ test "checkpoint request admission validates the actual route and exact append b
     const id = native_kv_checkpoint.Identity{ .weights = @splat(1), .tokenizer = @splat(2), .template = @splat(3), .layout = @splat(4) };
     var context = Context{ .allocator = std.testing.allocator, .backend = &backend, .model = &config, .kv_dtype = .f16, .identity = id };
     var request = AdmissionRequest{ .prepare = true, .restoring = false, .scheduled = false, .has_media = false, .exact_hybrid = true, .compaction = false, .prompt_cache_requested = false, .speculation = false };
+    try std.testing.expectError(error.UnsupportedAttentionMatchRoute, validateAdmission(context, request));
+    if (comptime !build_options.enable_cuda) return;
+    const owner = try std.testing.allocator.create(cuda_compute.CudaCompute);
+    defer std.testing.allocator.destroy(owner);
+    const canonical = owner.computeBackend();
+    context.backend = &canonical;
     try validateAdmission(context, request);
     request.restoring = true;
     try std.testing.expectError(error.UnsupportedAttentionMatchRoute, validateAdmission(context, request));
@@ -1385,12 +1399,6 @@ test "checkpoint request admission validates the actual route and exact append b
     context.routes.compiled_partition = false;
     context.kv_dtype = .f32;
     try std.testing.expectError(error.UnsupportedAttentionMatchRoute, validateAdmission(context, request));
-
-    const max = native_kv_checkpoint.max_context_tokens;
-    try validateAppendCapacity(max - 1, 1);
-    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(max - 1, 2));
-    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(max + 1, 0));
-    try std.testing.expectError(error.KvCheckpointAppendLimit, validateAppendCapacity(1, std.math.maxInt(usize)));
 }
 
 test "checkpoint donor geometry agrees across export and restore for shared Gemma4 layers" {

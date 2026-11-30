@@ -910,7 +910,7 @@ pub const Runtime = struct {
         const typed = self.forward.graph_cache == null and context.compiled_partition_backend == null;
         const fit_probe = platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_FIT_PROBE");
         const exact = platform.env.getenvBool("ANTFLY_INFERENCE_ATTENTION_MATCH_EXACT_PREFILL_PROBE");
-        if (exact and (!build_options.enable_cuda or backend != .cuda or context.kv_dtype != .f16 or
+        if (exact and ((if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(context.cb) == null else true) or context.kv_dtype != .f16 or
             model.family != .gemma or !model.usesGemma4Channels() or !fit_probe or !typed or
             request.has_draft or request.has_prompt_cache or request.capture_hidden or request.prefilled_tokens != 0 or
             request.prompt_tokens > 32768 or !self.state.isPaged() or request.selected_kv or decoder_forward.cudaReplayLastLogitsEnabled()))
@@ -1004,15 +1004,12 @@ pub const Runtime = struct {
         if (comptime build_options.enable_cuda) {
             if (request.exact_repeat_probe and request.token_ids.len > 1) {
                 if (request.token_ids.len > 512) return error.UnsupportedCompactionQueryRoute;
-                const compute: *cuda_compute.CudaCompute = @ptrCast(@alignCast(self.forward.context.cb.ptr));
-                repeat = try compute.beginAttentionMatchRepeat(true, request.token_ids.len);
-                compute.kernels.attention_match_repeat_check_ctx = self;
-                compute.kernels.attention_match_repeat_check_fn = checkWork;
+                repeat = try cuda_compute.CudaCompute.AttentionMatchRepeatScope.begin(self.forward.context.cb, true, request.token_ids.len, .{ .context = self, .check_fn = checkWork });
             }
         }
         defer if (comptime build_options.enable_cuda) {
             if (repeat) |*scope| {
-                if (request.exact_repeat_calls) |calls| calls.* += scope.compute.kernels.attention_match_repeat_split_launches;
+                if (request.exact_repeat_calls) |calls| calls.* += scope.counts().split_launches;
                 scope.deinit();
             }
         };
