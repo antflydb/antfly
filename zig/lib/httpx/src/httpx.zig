@@ -199,6 +199,7 @@ pub const isRetryableTransportError = client_mod.isRetryableTransportError;
 pub const isRetryableTransportErrorName = client_mod.isRetryableTransportErrorName;
 pub const RequestLimit = client_mod.RequestLimit;
 pub const ClientConfig = client_mod.ClientConfig;
+pub const EquivalentRoute = client_mod.EquivalentRoute;
 pub const RequestHeaders = client_mod.RequestHeaders;
 pub const AttemptResultObserver = client_mod.AttemptResultObserver;
 pub const RequestOptions = client_mod.RequestOptions;

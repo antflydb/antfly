@@ -5794,7 +5794,7 @@ pub const ApiHttpServer = struct {
         attribution_scope: ?@import("antfly_local_sources").common_config.InferenceAttributionScope,
         request_id: ?[]const u8,
     ) !connections_api.InvokeResult {
-        var client = httpx.Client.initWithConfig(alloc, self.inferenceIo(), .{ .keep_alive = false });
+        var client = httpx.Client.initWithConfig(alloc, self.inferenceIo(), .{ .keep_alive = false, .equivalent_route = try common_config.provider_transport_route.configured() });
         defer client.deinit();
         return connections_api.invokeInferenceConnectionWithRequest(
             alloc,
@@ -21296,7 +21296,8 @@ pub const ApiHttpServer = struct {
             }
         };
 
-        const assembled_indexes_json = indexes_api.addEnrichmentToTableIndexesJson(alloc, table_before.indexes_json, artifact_name, enrichment_json) catch |err| {
+        const binding = common_config.provider_transport_route.managedDefault(self.configuredInferenceAPIURL(), self.antfly_provider != null) catch return error.InternalFailure;
+        const admitted = indexes_api.addEnrichmentWithProviderBinding(alloc, table_before.indexes_json, artifact_name, enrichment_json, binding) catch |err| {
             std.log.warn("artifact enrichment validation failed stage=assemble_table table={s} artifact={s} err={s} request_id={s}", .{ table_name, artifact_name, @errorName(err), request.request_id });
             switch (err) {
                 error.EnrichmentInUse => return error.Conflict,
@@ -21304,10 +21305,11 @@ pub const ApiHttpServer = struct {
                 else => return error.InternalFailure,
             }
         };
-        defer alloc.free(assembled_indexes_json);
+        defer alloc.free(admitted.indexes_json);
+        defer alloc.free(admitted.enrichment_json);
         const expected_indexes_json = table_index_config.normalizeAdmittedManagedEmbeddingIndexDimensionsJsonWithOptions(
             alloc,
-            assembled_indexes_json,
+            admitted.indexes_json,
             .{
                 .antfly_provider = self.antfly_provider,
                 .io = self.inferenceIo(),
@@ -21411,7 +21413,7 @@ pub const ApiHttpServer = struct {
             return error.InternalFailure;
         };
         if (self.table_writes) |table_writes_source| {
-            _ = table_writes_source.putArtifactEnrichment(alloc, table_name, artifact_name, enrichment_json) catch |err| switch (err) {
+            _ = table_writes_source.putArtifactEnrichment(alloc, table_name, artifact_name, admitted.enrichment_json) catch |err| switch (err) {
                 else => {
                     std.log.err("public artifact enrichment local apply failed table={s} artifact={s} err={} request_id={s}", .{ table_name, artifact_name, err, request.request_id });
                     _ = table_writes_source.requestTableStructuralReconcile(alloc, table_name) catch |reconcile_err| {
