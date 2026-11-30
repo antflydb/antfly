@@ -9208,13 +9208,13 @@ pub const NativeFile = struct {
                                 use_persisted_frontier = true;
                             };
                         }
-                        // This process owns the writer lock and no live
-                        // session published the watermark: its publisher
-                        // died, perhaps between sealing a frontier and
-                        // publishing it. Nobody else can publish, so waiting
-                        // cannot help; recover the sealed frontier exactly
-                        // as the writer will.
-                        if (read_fence == .own and !live_watermark) use_persisted_frontier = true;
+                        // A writer died, perhaps between sealing a frontier
+                        // and publishing it, and this process owns the writer
+                        // lock: nobody else can publish, so waiting cannot
+                        // help. Recover the sealed frontier exactly as the
+                        // writer will. The lock alone is not enough: a live
+                        // writer here may have a frontier still unsynced.
+                        if (read_fence == .own and scan_region != null and scan_region.?.publisherDead()) use_persisted_frontier = true;
                     },
                 }
             }
@@ -41776,36 +41776,46 @@ test "lite redo log dead-writer recovery rebuilds a torn watermark" {
 }
 
 // A writer killed between sealing a frontier and publishing it leaves the
-// watermark behind the file, coherent or torn. The next lease holder's own
-// certifying read must recover the sealed frontier: only it could publish,
-// so waiting for a publication locks the database out for good.
-test "lite redo log a lease holder reads past a dead writer's stale watermark" {
+// watermark behind the file; one killed mid-publish leaves it torn. The next
+// lease holder's own certifying read must recover the sealed frontier: only
+// it could publish, so waiting locks the database out for good.
+test "lite redo log a lease holder reads past a dead writer's watermark" {
+    if (builtin.os.tag == .windows or builtin.single_threaded) return error.SkipZigTest;
     const a = std.testing.allocator;
     const io = std.testing.io;
     for ([_]bool{ false, true }) |torn| {
         var tmp = std.testing.tmpDir(.{});
         defer tmp.cleanup();
-        const path = try testPath(a, tmp, "redo-stale-watermark.aflite");
+        const path = try testPath(a, tmp, "redo-dead-watermark.aflite");
         defer a.free(path);
-        var stale: shared_lock_region.Region.LogState = undefined;
         {
-            var writer = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
-            defer writer.close();
-            try writer.putDocument("alpha", "one");
-            stale = (try writer.regionForInode()).?.readLogStateChecked().?;
-            try writer.putDocument("beta", "two");
+            var setup = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            setup.close();
         }
-        // Keep the sidecar mapped so no open reinitializes it.
-        var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
-        defer region.close();
-        region.publishLogState(stale);
-        if (torn) region.tearLogStateForTest();
+        const child = std.c.fork();
+        if (child == 0) {
+            var writer = openPipelinedForTest(path) catch std.c._exit(1);
+            const acked = appendPipelinedForTest(&writer, path, "alpha", "one") catch std.c._exit(2);
+            writer.sealThrough(acked.sequence, acked.cut_generation) catch std.c._exit(3);
+            writer.settleSealed();
+            const last = appendPipelinedForTest(&writer, path, "beta", "two") catch std.c._exit(4);
+            if (!torn) writer.test_seal_crash = .after_frontier_sync;
+            writer.sealThrough(last.sequence, last.cut_generation) catch std.c._exit(5);
+            if (!torn) std.c._exit(6);
+            const region = (writer.regionForInode() catch std.c._exit(7)) orelse std.c._exit(7);
+            region.tearOwnLogStateForTest();
+            std.c._exit(0);
+        }
+        try std.testing.expect(child > 0);
+        try std.testing.expectEqual(@as(c_int, 0), try crossProcessReapBounded(child, cross_process_fork_reap_timeout_ms));
+
         var lease = try lockWriterPathWithIo(a, io, path);
         defer lease.close();
         const started = std.Io.Clock.awake.now(io).nanoseconds;
         var probe = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .internal_reader = true });
         defer probe.close();
-        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started < NativeFile.cold_publish_wait_polls * NativeFile.cold_publish_wait_poll_ms * std.time.ns_per_ms);
+        const waited = std.Io.Clock.awake.now(io).nanoseconds - started;
+        try std.testing.expect(waited < NativeFile.cold_publish_wait_polls * NativeFile.cold_publish_wait_poll_ms * std.time.ns_per_ms);
         try expectRedoDocument(&probe, "alpha", "one");
         try expectRedoDocument(&probe, "beta", "two");
     }
