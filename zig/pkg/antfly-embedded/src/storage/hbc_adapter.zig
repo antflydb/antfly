@@ -25490,7 +25490,7 @@ test "partitioned posting WAL recovery preserves patch order and fails atomicall
     try state.materializePartitionedWal(&records);
     for (0..32) |i| {
         try std.testing.expectEqualSlices(u8, &changed, (try state.value(i, .base)).?);
-        try std.testing.expect((try state.value(i, .posting_state)) == null);
+        try std.testing.expectError(error.NotFound, state.value(i, .posting_state));
     }
 }
 
