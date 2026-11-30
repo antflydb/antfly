@@ -926,9 +926,17 @@ pub const Pool = struct {
             self.region_owner != null or self.regions.len != 0 or self.region_by_node.len != 0 or self.region_runtime_last_use.len != 0 or
             self.region_policy != .select_regions or self.region_execution_profile != .unknown or self.managed_terminal_eligible or
             self.replay_config != null or self.replay_backend != null or self.replay_inputs.len != 0 or self.replay_outputs.len != 0 or self.replay_input_indices.len != 0 or self.replay_kernel_count != 0 or
-            self.literal_store != null or self.host_input_plans.len != 0 or self.device_input_plans.len != 0 or self.storage_requirement != null or self.storage_requirement_bounds.len != 0 or self.host_workspace_allocator != null) return null;
+            self.host_input_plans.len != 0 or self.device_input_plans.len != 0 or self.storage_requirement != null or self.storage_requirement_bounds.len != 0 or self.host_workspace_allocator != null) return null;
         for (self.transfers) |transfer| if (transfer != null) return null;
         for (self.plan.allocations) |allocation| if (allocation.backend != backend.kind()) return null;
+        if (self.literal_store) |store| {
+            // Builder's gradient alternatives can own literal descriptors even
+            // when the entire forward program has no literal operands.
+            if (store.references.load(.acquire) != 1 or store.prepared_backings.load(.acquire)) return null;
+            for (store.literals) |literal| if (literal.node >= reachable.len or reachable[literal.node]) return null;
+            store.release();
+            self.literal_store = null;
+        }
         self.immutable_bindings = try prepared_routes.ImmutableBindings.createSource(self.allocator, immutable_inputs);
         const metal_enabled = @import("build_options").enable_metal;
         var metadata: if (metal_enabled) @import("../ops/metal_compute.zig").MetalCompute.DecoderMetadataScope else struct {} = .{};

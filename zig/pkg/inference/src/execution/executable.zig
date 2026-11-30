@@ -2913,8 +2913,10 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
             const compiled = entry.compiled_partitions orelse return;
             if (!attestOwnedDeviceSchedule(pool, &plan, &mesh, executable.runtime.default_backend, analysis.reachable)) return;
             const Executor = @import("../graph/metal_partition_executor.zig").MetalPartitionExecutor;
-            const projection_head = ops.kernel_descriptor.metalRowProjectionHead(graph) or
-                if (ops.kernel_descriptor.metalProjectionHead(graph)) |head| head.linears[0].operation.linear.rows > 1 else false;
+            const projection_head = if (ops.kernel_descriptor.metalProjectionHead(graph)) |head|
+                !head.transposed_weights and (head.linears[0].operation.linear.rows > 1 or head.form == .independent)
+            else
+                false;
             const operation = @import("backend_operation.zig");
             var metadata: operation.Scope = .{};
             defer metadata.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();

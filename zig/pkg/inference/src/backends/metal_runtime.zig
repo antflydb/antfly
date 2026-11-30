@@ -50944,6 +50944,7 @@ pub fn decoderRuntimeAudioClampInto(self: anytype, input: MetalTensor, output: M
     return rc == 0;
 }
 
+pub extern fn antfly_metal_ordered_scratch_scope(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_can_reuse_ordered_scratch(runtime: ?*RawMetalDecodeRuntime, buffer_handle: ?*anyopaque) c_int;
 
 pub extern fn antfly_metal_audio_replay_scope(runtime: ?*RawMetalDecodeRuntime, enabled: c_int) c_int;

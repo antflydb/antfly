@@ -49086,7 +49086,17 @@ test "LightOnOCR3 real checkpoint transcribes the invoice fixture" {
             try std.testing.expect(report.bound_recurrent_joined_projection_bytes <= report.declared_recurrent_joined_projection_bytes);
             if (platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_FUSED_PROJECTIONS"))
                 try std.testing.expectEqual(recurrent_projection_bytes, report.bound_recurrent_joined_projection_bytes);
-            const serial_bytes = @max(attention_bytes, recurrent_bytes, report.declared_ffn_scratch_bytes, report.declared_recurrent_joined_projection_bytes, report.declared_norm_weight_bytes);
+            const gate_up_bytes = if (report.declared_gate_up_scratch_bytes != 0) gate_up: {
+                var intermediate: usize = 0;
+                for (0..geometry.num_hidden_layers) |layer| intermediate = @max(intermediate, geometry.intermediateSize(layer));
+                const fused = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_FUSED_FFN");
+                const bf16 = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BF16_INPUTS", true);
+                const mode: @import("../ops/cuda/dense_ffn_workspace.zig").GateUp = if (!fused) .separate_bf16 else if (bf16) .joined_bf16 else .joined_f32;
+                try std.testing.expectEqual(try mode.scratchBytes(report.rows, geometry.hidden_size, intermediate), report.declared_gate_up_scratch_bytes);
+                try std.testing.expectEqual(report.rows * geometry.hidden_size * @sizeOf(f32), report.declared_gate_up_output_bytes);
+                break :gate_up std.mem.alignForward(usize, report.declared_gate_up_scratch_bytes, alignment) + report.declared_gate_up_output_bytes;
+            } else 0;
+            const serial_bytes = @max(attention_bytes, recurrent_bytes, report.declared_ffn_scratch_bytes, gate_up_bytes, report.declared_recurrent_joined_projection_bytes, report.declared_norm_weight_bytes);
             const layer_and_outputs_bytes = if (report.declared_ffn_output_bank_bytes != 0) std.mem.alignForward(usize, serial_bytes, alignment) + report.declared_ffn_output_bank_bytes else serial_bytes;
             if (report.declared_norm_weight_bytes != 0)
                 try std.testing.expectEqual(@as(usize, @max(geometry.hidden_size, 2 * geometry.headDim())) * @sizeOf(f32), report.declared_norm_weight_bytes);

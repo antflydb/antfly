@@ -40717,6 +40717,19 @@ fn readFloat32IntoOp(ctx: *anyopaque, tensor: CT, start: ?usize, output: []f32) 
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     const source = toBuf(tensor);
     if (source.quantized_storage != null or source.lazy_entry != null) return false;
+    if (source.view_strides) |strides| {
+        if (source.source_tensor == null and (source.declared_dtype == null or source.declared_dtype.? == .f32)) {
+            const shape = source.logical_shape orelse return error.InvalidTensorShape;
+            if (source.view_base_offset > source.data.len) return error.InvalidTensorShape;
+            var resolved: [8]i64 = undefined;
+            const dimensions = if (safeShapeNumel(shape) != null) shape else dims: {
+                resolved = resolveShapeFromDataLen(shape, source.data.len - source.view_base_offset) orelse return error.InvalidTensorShape;
+                break :dims resolved[0..shape.len];
+            };
+            try copyAffineF32Range(source.data, source.view_base_offset, dimensions, strides, start, output);
+            return true;
+        }
+    }
     if (start) |offset| {
         if ((source.declared_dtype != null and source.declared_dtype != .f32) or
             source.view_strides != null or source.source_tensor != null) return false;
@@ -58939,9 +58952,14 @@ fn createMetadataAliasOp(ctx: *anyopaque, input: CT, request: *const @import("..
 /// Copy initialized affine F32 values directly into their declared dense owner.
 /// The destination may be an unaligned byte export. No source mutation occurs.
 fn copyAffineF32Into(data: []const f32, base: usize, shape: []const i64, strides: []const usize, output: []align(1) f32) !void {
+    return copyAffineF32Range(data, base, shape, strides, null, output);
+}
+
+fn copyAffineF32Range(data: []const f32, base: usize, shape: []const i64, strides: []const usize, start: ?usize, output: []align(1) f32) !void {
     if (shape.len > 8 or shape.len != strides.len) return error.InvalidTensorShape;
     const count = safeShapeNumel(shape) orelse return error.InvalidTensorShape;
-    if (output.len != count) return error.InvalidTensorShape;
+    const offset = start orelse 0;
+    if ((start == null and output.len != count) or offset > count or output.len > count - offset) return error.InvalidTensorShape;
     var dense: [8]usize = undefined;
     computeStrides(shape, dense[0..shape.len]);
     // Validate the entire source footprint before writing any destination.
@@ -58965,16 +58983,19 @@ fn copyAffineF32Into(data: []const f32, base: usize, shape: []const i64, strides
         span *= extent;
         axes = axis;
     }
-    var index: usize = 0;
-    while (index < count) : (index += span) {
-        var remainder = index;
+    var written: usize = 0;
+    while (written < output.len) {
+        var remainder = offset + written;
         var source = base;
         for (strides[0..axes], dense[0..axes]) |stride, divisor| {
             const coordinate = remainder / divisor;
             remainder %= divisor;
             source += coordinate * stride; // bounded by the validated footprint
         }
-        if (span == 1) output[index] = data[source] else @memcpy(output[index..][0..span], data[source..][0..span]);
+        source += remainder;
+        const n = @min(span - remainder, output.len - written);
+        if (n == 1) output[written] = data[source] else @memcpy(output[written..][0..n], data[source..][0..n]);
+        written += n;
     }
 }
 
@@ -58997,6 +59018,13 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     try std.testing.expectEqual(toBuf(original).data.ptr, toBuf(alias).data.ptr);
     cb.free(original);
     source = null;
+    var row: [2]f32 = undefined;
+    try std.testing.expect(try cb.readFloat32RangeInto(alias, 2, &row));
+    try std.testing.expectEqualSlices(f32, &.{ 2, 5 }, &row);
+    var dense: [6]f32 = undefined;
+    try std.testing.expect(try cb.readFloat32Into(alias, &dense));
+    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, &dense);
+    try std.testing.expect(toBuf(alias).view_strides != null);
     const exported = (try cb.exportTensorData(alias, a)) orelse return error.MissingAffineExport;
     defer a.free(exported.payload.bytes);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f32, &.{ 1, 4, 2, 5, 3, 6 })), exported.payload.bytes);
@@ -59028,6 +59056,9 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
 test "Native affine metadata and direct export preserve retained backing without materialization" {
     try nativeAffineMetadataParity(std.testing.allocator);
     var spans: [4]f32 = undefined;
+    var crossing: [2]f32 = undefined;
+    try copyAffineF32Range(&.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, 1, &crossing);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 5 }, &crossing);
     try copyAffineF32Into(&.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, &spans);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6 }, &spans);
 }

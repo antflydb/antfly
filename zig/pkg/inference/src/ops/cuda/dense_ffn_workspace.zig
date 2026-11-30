@@ -18,6 +18,26 @@
 const std = @import("std");
 const storage = @import("../../execution/prepared_storage_admission.zig");
 
+pub const GateUp = enum {
+    separate_bf16,
+    joined_bf16,
+    joined_f32,
+
+    pub fn scratchBytes(self: GateUp, rows: usize, hidden: usize, intermediate: usize) !usize {
+        if (self == .separate_bf16) return (try Layout.init(rows, hidden, intermediate, 0)).scratch_bytes;
+        return (try self.joined(rows, intermediate)).bytes;
+    }
+
+    pub fn joined(self: GateUp, rows: usize, intermediate: usize) !struct { projection: usize, activation: @import("buffer.zig").ByteSpan, bytes: usize } {
+        if (rows == 0 or intermediate == 0 or self == .separate_bf16) return error.InvalidShape;
+        const elements = try std.math.mul(usize, rows, intermediate);
+        const projection = try std.math.mul(usize, elements, 2 * @sizeOf(f32));
+        var bytes = projection;
+        const activation = try @import("buffer.zig").ByteSpan.append(&bytes, try std.math.mul(usize, elements, if (self == .joined_bf16) @as(usize, 2) else 4), Layout.alignment);
+        return .{ .projection = projection, .activation = activation, .bytes = bytes };
+    }
+};
+
 pub const Layout = struct {
     rows: usize,
     hidden: usize,

@@ -5549,7 +5549,9 @@ pub const IncrementalDecoderAdapter = struct {
         if (src.arch_config != .whisper or dst.arch_config != .whisper) return null;
         const native_upload = src.backend_type == .native and
             ((build_options.enable_metal and dst.backend_type == .metal) or (build_options.enable_cuda and dst.backend_type == .cuda));
-        if (src.backend_type != dst.backend_type and !native_upload) return null;
+        const native_download = dst.backend_type == .native and
+            ((build_options.enable_metal and src.backend_type == .metal) or (build_options.enable_cuda and src.backend_type == .cuda));
+        if (src.backend_type != dst.backend_type and !native_upload and !native_download) return null;
         if (src.task == .classifier or src.task == .extractor or dst.task == .classifier or dst.task == .extractor) return null;
         if (src.arch_config.whisper.d_model != dst.arch_config.whisper.d_model) return null;
         switch (src.backend_type) {
@@ -5558,18 +5560,21 @@ pub const IncrementalDecoderAdapter = struct {
                 // Native Metal architecture providers use the one system device.
                 // Distinct stores may not acquire the same already-leased provider.
                 const src_provider = gpuBackendData(src).shared_metal_native_provider;
-                const dst_provider = gpuBackendData(dst).shared_metal_native_provider;
+                const dst_provider = if (native_download) null else gpuBackendData(dst).shared_metal_native_provider;
                 if (src != dst and src_provider != null and src_provider == dst_provider) return null;
             } else return null,
             .cuda => if (comptime build_options.enable_cuda) {
                 const source_context = &src.backend_data.cuda.compute.ctx;
-                const target_context = &dst.backend_data.cuda.compute.ctx;
-                if (source_context.ctx == null or source_context.ctx != target_context.ctx or source_context.device != target_context.device) return null;
+                if (source_context.ctx == null) return null;
+                if (!native_download) {
+                    const target_context = &dst.backend_data.cuda.compute.ctx;
+                    if (source_context.ctx != target_context.ctx or source_context.device != target_context.device) return null;
+                }
             } else return null,
             else => return null,
         }
         var source_owned_lane: ?*std.atomic.Mutex = null;
-        if (src != dst and src.backend_type == .cuda) if (source.execution_gate) |gate| {
+        if (src != dst and (src.backend_type == .cuda or native_download)) if (source.execution_gate) |gate| {
             const lifetime = source.model_lifetime orelse return null;
             if (gate != &lifetime.execution_gate) return null;
             source_owned_lane = gate;
@@ -5895,12 +5900,12 @@ fn prepareColdWhisperPhases(session: Session, allocator: std.mem.Allocator, cont
         defer source_epoch.release();
         if (try source_epoch.isSealed()) return null;
     };
-    // Output and task handles keep the request allocator. A managed Metal
-    // plan has independently admitted metadata and banks, whose lifetimes
-    // require reclaiming storage even when the task uses an arena.
+    // Output and task handles keep the request allocator. Independently
+    // admitted decoder metadata and banks must be reclaimable at phase
+    // retirement, including when the task uses a request arena.
     const backing = if (@import("dense_decoder_schedule.zig").preparationBackingSupported(allocator))
         allocator
-    else if (session.backend() == .metal and session.run_admission != null and whisper_arch.metalPackedPrefillEnabled(config))
+    else if (session.run_admission != null)
         std.heap.c_allocator
     else
         return null;
@@ -6280,7 +6285,14 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         else => return error.InvalidIncrementalReceiverStorage,
     };
     const native_upload = source.receiver.backend == .native and expected_backend != .native;
-    if (native_upload) {
+    const native_download = expected_backend == .native and switch (source.receiver.backend) {
+        .cuda => build_options.enable_cuda and cuda_compute_mod.foreignTensorCopyTarget(source.backend) != null,
+        .metal => build_options.enable_metal and MetalCompute.isCanonicalVTable(source.backend.vtable),
+        else => false,
+    };
+    if (native_download) {
+        if (source.receiver.same_model_owner or source.receiver.source_ptr == session.ptr) return error.InvalidIncrementalReceiver;
+    } else if (native_upload) {
         if (source.receiver.same_model_owner or !native_mod.isCanonicalVTable(source.backend.vtable) or
             try source.backend.tensorDType(source.value) != .f32) return error.InvalidIncrementalReceiverStorage;
         const actual = (try source.backend.tensorShapeFixed(3, source.value)) orelse return error.InvalidInputShape;
@@ -6291,6 +6303,17 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     if (source.receiver.same_model_owner != same_owner) return error.InvalidIncrementalReceiver;
     if (source.shape[0] != 1 or source.shape[1] <= 0 or source.shape[2] != config.d_model) return error.InvalidInputShape;
     const rows = std.math.cast(usize, source.shape[1]) orelse return error.ResourceLimitExceeded;
+    if (native_download) {
+        const count = try std.math.mul(usize, rows, config.d_model);
+        var staging = try session.admitRetainedMedia(try std.math.mul(usize, count, @sizeOf(f32)), 0);
+        defer staging.deinit();
+        const hidden = try downloadWhisperEncoder(source, allocator, count, control);
+        defer allocator.free(hidden);
+        source.resources.release();
+        transferred = true;
+        if (control) |active| try active.check();
+        return (try createHostIncrementalDecoderObserved(session, allocator, control, hidden, rows, construction_observation, options)) orelse error.InvalidIncrementalReceiver;
+    }
     destination_model = if (session.model_lifetime) |model| model.retain() else null;
     const geometry = try whisper_arch.CacheGeometry.init(config, rows);
     const foreign_cuda = source.receiver.backend == .cuda and !source.receiver.same_model_owner;
@@ -6529,6 +6552,24 @@ fn createHostIncrementalDecoderObserved(
     result.diagnostics_binding = binding;
     transferred = true;
     return result;
+}
+
+fn downloadWhisperEncoder(source: RetainedEncoderSource, allocator: std.mem.Allocator, count: usize, control: ?InferenceExecutionControl) ![]f32 {
+    var lane = @import("source_lane.zig").Guard{};
+    if (source.receiver.source_owned_lane) |gate| try @import("source_lane.zig").Guard.acquireInto(gate, .{ .context = source.backend.ptr, .table = source.backend.vtable }, control, &lane);
+    defer lane.finish();
+    var guard: @import("../execution_control.zig").UninterruptibleGuard = if (control) |active| try active.enterUninterruptible(.uninterruptible) else .{};
+    defer guard.deinit();
+    var scope = @import("backend_operation.zig").Scope{};
+    try @import("backend_operation.zig").enterInto(source.backend, null, source.backend.operationToken(), .legacy_unknown_frame, &scope);
+    defer scope.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+    if (try source.backend.tensorDType(source.value) != .f32) return error.InvalidIncrementalReceiverStorage;
+    const actual = (try source.backend.tensorShapeFixed(3, source.value)) orelse return error.InvalidInputShape;
+    if (!std.mem.eql(i64, &actual, &source.shape)) return error.InvalidInputShape;
+    const data = try source.backend.downloadFloat32(source.value, allocator, count);
+    errdefer allocator.free(data);
+    try scope.finish();
+    return data;
 }
 
 fn uploadWhisperEncoder(cb: *const ops.ComputeBackend, values: []const f32, rows: usize, width: usize) !ops.CT {
@@ -11708,12 +11749,17 @@ test "Native encoder hands its published activation to an independent Metal Whis
     if (comptime !build_options.enable_metal) return error.SkipZigTest;
     if (!metal_runtime.metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
+    const cpu = try IncrementalFixture.session(a);
+    defer cpu.close();
+    const gpu = try incrementalMetalFixtureSession(a);
+    defer gpu.close();
+    try compareWhisperHandoff(a, cpu, gpu);
+    try compareWhisperHandoff(a, gpu, cpu);
+}
+
+fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination: Session) !void {
     const stages = @import("encoder_decoder_runtime.zig");
     const decoder_stage = @import("decoder_stage.zig");
-    const encoder = try IncrementalFixture.session(a);
-    defer encoder.close();
-    const destination = try incrementalMetalFixtureSession(a);
-    defer destination.close();
     var features = [_]Tensor{try IncrementalFixture.features(a)};
     defer features[0].deinit();
     const control = InferenceExecutionControl{ .native_call_policy = .in_process };

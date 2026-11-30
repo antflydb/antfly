@@ -558,7 +558,15 @@ test "encoder decoder task shares actual resident and host route owner without c
         if (kind != .native) {
             const independent = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred });
             defer independent.close();
-            var peer = try stage_runtime.encode(a, encoder, independent, &.{pixels}, null, null);
+            var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
+            diagnostics.configure(true);
+            var observed = encoder;
+            observed.invocation_diagnostics = .{ .diagnostics = &diagnostics };
+            var peer = try stage_runtime.encode(a, observed, independent, &.{pixels}, null, null);
+            const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
+            try std.testing.expectEqual(.device_copy, transfer.transport);
+            try std.testing.expect(transfer.logical_bytes > 0 and transfer.receiver_backing_bytes >= transfer.logical_bytes);
+            try std.testing.expectEqual(0, transfer.temporary_host_bytes);
             defer peer.deinit(a);
             try std.testing.expect(peer == .resident);
             try std.testing.expectEqual(independent.shared_compute_context.?.stableBackend(), peer.resident.values.backend);
@@ -587,7 +595,8 @@ test "encoder decoder task shares actual resident and host route owner without c
 
             const cpu_decoder = try imported.createSessionWithOptions(a, decoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
             defer cpu_decoder.close();
-            var downloaded = try stage_runtime.encode(a, encoder, cpu_decoder, &.{pixels}, null, null);
+            var downloaded = try stage_runtime.encode(a, observed, cpu_decoder, &.{pixels}, null, null);
+            try std.testing.expectEqual(.download, diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?.transport);
             defer downloaded.deinit(a);
             try std.testing.expect(downloaded == .resident);
             try std.testing.expectEqual(cpu_decoder.shared_compute_context.?.stableBackend(), downloaded.resident.values.backend);
@@ -598,6 +607,32 @@ test "encoder decoder task shares actual resident and host route owner without c
 
             const cpu_encoder = try imported.createSessionWithOptions(a, encoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
             defer cpu_encoder.close();
+            // A strided host activation cannot be borrowed as a dense slice.
+            // Gather it once in logical order before submitting the upload.
+            const cpu = cpu_encoder.shared_compute_context.?.stableBackend();
+            const raw = try cpu.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+            defer cpu.free(raw);
+            const transposed = try cpu.primTranspose(raw, &.{ 1, 0 }, &.{ 2, 3 });
+            defer cpu.free(transposed);
+            var handles = [_]@import("../ops/ops.zig").CT{transposed};
+            const source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &handles, .backend = cpu, .allocator = a };
+            const transfer_stage = @import("../execution/stage_transfer.zig");
+            var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, cpu_encoder, decoder, null)) orelse return error.TestUnexpectedResult;
+            switch (copied.values) {
+                .host => |outputs| {
+                    var fallback = stage_runtime.EncoderOutputs{ .host = outputs };
+                    fallback.deinit(a);
+                    return error.TestUnexpectedResult;
+                },
+                .resident => |*resident| {
+                    defer resident.deinit();
+                    try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
+                    try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+                    const values = try resident.backend.toFloat32(resident.outputs[0], a);
+                    defer a.free(values);
+                    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
+                },
+            }
             var mixed = try stage_runtime.encode(a, cpu_encoder, decoder, &.{pixels}, null, null);
             defer mixed.deinit(a);
             try std.testing.expect(mixed == .resident);

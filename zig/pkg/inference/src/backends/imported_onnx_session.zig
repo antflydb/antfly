@@ -1250,23 +1250,6 @@ pub fn sharedBackendContext(session: Session) ?*SharedBackendContext {
     return session.shared_compute_context;
 }
 
-fn releaseResidentContext(owner: *anyopaque, _: std.mem.Allocator) void {
-    const context: *SharedBackendContext = @ptrCast(@alignCast(owner));
-    context.release();
-}
-
-fn acceptsResidentContextCleanup(outputs: *const ResidentOutputs) bool {
-    if (outputs.deinit_backend_owner != releaseResidentContext or outputs.backend_owner_cleanup_services != &resident_context_cleanup_services) return false;
-    const raw = outputs.backend_owner orelse return false;
-    const context: *SharedBackendContext = @ptrCast(@alignCast(raw));
-    return outputs.backend == context.stableBackend();
-}
-fn releaseResidentContextWithCleanup(raw: *anyopaque, _: std.mem.Allocator, current: @import("../execution/cleanup_context.zig").Context) void {
-    const context: *SharedBackendContext = @ptrCast(@alignCast(raw));
-    context.releaseWithCleanup(current);
-}
-const resident_context_cleanup_services = ResidentOutputs.BackendOwnerCleanupServices{ .accepts = acceptsResidentContextCleanup, .deinit = releaseResidentContextWithCleanup };
-
 pub const ExecutionStats = struct {
     strategy: graph_runtime_mod.Strategy,
     executions: u64,
@@ -1728,22 +1711,7 @@ fn runConcreteObservedWithOutputs(
     for (dynamic_inputs[0..imported_count]) |ri| {
         if (resident_inputs == null) self.cb.free(ri.value);
     }
-    return ownSharedOutputs(self.shared_backend_ctx, outputs, exec_result.allocator);
-}
-
-/// The shared context outlives every independently published stage output.
-pub fn ownSharedOutputs(shared: *SharedBackendContext, outputs: []ops_mod.CT, allocator: std.mem.Allocator) ResidentOutputs {
-    return .{
-        .outputs = outputs,
-        .backend = shared.stableBackend(),
-        .backend_owner = shared.retain(),
-        .deinit_backend_owner = releaseResidentContext,
-        .backend_owner_cleanup_services = if (comptime build_options.enable_metal)
-            if (shared.ctx == .metal_hosted and shared.ctx.metal_hosted.weight_store.tier_cache != null) &resident_context_cleanup_services else null
-        else
-            null,
-        .allocator = allocator,
-    };
+    return self.shared_backend_ctx.ownOutputs(outputs, exec_result.allocator);
 }
 
 fn validateResidentInput(self: *ImportedOnnxSession, input: ResidentInput) !void {

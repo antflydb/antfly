@@ -64,131 +64,11 @@ fn supportsSingletonStageShape(shape: []const i64, rank: usize) bool {
     return std.mem.indexOfScalar(i64, shape, 0) == null;
 }
 
-fn peerStageSupported(source: *const @import("../ops/ops.zig").ComputeBackend, target: *const @import("../ops/ops.zig").ComputeBackend) bool {
-    if (source.ptr == target.ptr) return false;
-    if (@import("../ops/native_compute.zig").isCanonicalVTable(source.vtable)) {
-        const kernels = target.vtable.kernels orelse return false;
-        return (target.kind() == .metal or target.kind() == .cuda) and kernels.accepts(target.vtable) and kernels.writePhysicalFloat32 != null;
-    }
-    if (@import("../ops/native_compute.zig").isCanonicalVTable(target.vtable)) {
-        const kernels = source.vtable.kernels orelse return false;
-        return (source.kind() == .metal or source.kind() == .cuda) and kernels.accepts(source.vtable) and kernels.readFloat32Into != null;
-    }
-    if (source.kind() != target.kind()) return false;
-    const options = @import("build_options");
-    switch (target.kind()) {
-        .cuda => if (comptime options.enable_cuda) {
-            const cuda = @import("../ops/cuda/cuda_compute.zig");
-            const dst = cuda.foreignTensorCopyTarget(target) orelse return false;
-            return dst.matches(cuda.foreignTensorCopyTarget(source) orelse return false);
-        },
-        .metal => if (comptime options.enable_metal) {
-            const metal = @import("../ops/metal_compute.zig").MetalCompute;
-            return metal.canCopyPeerStage(target, source);
-        },
-        else => {},
-    }
-    return false;
-}
-
-/// Publish one destination-owned encoder activation for the entire decoder
-/// request. Both streams keep their normal kernels and ordering. A busy peer
-/// declines before submission, without waiting for a second provider gate.
-fn copyPeerActivation(allocator: std.mem.Allocator, source: *const session_mod.ResidentOutputs, shape: [3]i64, encoder: backends.Session, decoder: backends.Session, control: ?Control) !?session_mod.ResidentOutputs {
-    const operation = @import("backend_operation.zig");
-    const storage = @import("../ops/physical_storage.zig");
-    const ops = @import("../ops/ops.zig");
-    const shared = decoder.shared_compute_context orelse return null;
-    const target = shared.stableBackend();
-    if (!peerStageSupported(source.backend, target)) return null;
-    if (control) |active| try active.check();
-    const kernels = target.vtable.kernels orelse return null;
-    const view = kernels.physicalTensorView orelse return null;
-    var dimensions: [3]i32 = undefined;
-    var bytes: usize = @sizeOf(f32);
-    for (shape, &dimensions) |dim, *out| {
-        out.* = std.math.cast(i32, dim) orelse return error.InvalidEncoderOutput;
-        bytes = try std.math.mul(usize, bytes, @intCast(dim));
-    }
-    const upload = source.backend.kind() == .native;
-    const usage: storage.Usage = if (upload and target.kind() == .metal) .host_input else .ordinary;
-    const bound = storage.reservationBytes(target.*, .{ .byte_size = bytes, .usage = usage }) catch |err| switch (err) {
-        error.UnsupportedPhysicalStorageUsage => return null,
-        else => return err,
-    };
-    const download = target.kind() == .native;
-    var permit = if (download) try decoder.admitRetainedMedia(bound, 0) else try decoder.admitRetainedMedia(0, bound);
-    defer permit.deinit();
-    try permit.prepareResidentOutputRetirement();
-    const handles = try allocator.alloc(ops.CT, 1);
-    var published = false;
-    defer if (!published) allocator.free(handles);
-    var guard = if (control) |active| try active.enterUninterruptible(if (download) encoder.interruption() else decoder.interruption()) else null;
-    defer if (guard) |*scope| scope.deinit();
-
-    var from: operation.Scope = undefined;
-    operation.enterInto(source.backend, null, source.backend.operationToken(), .managed, &from) catch |err| switch (err) {
-        error.QueueFull, error.UnknownExternalOperationFrame => return null,
-        else => return err,
-    };
-    defer from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    var to: operation.Scope = undefined;
-    operation.enterInto(target, null, target.operationToken(), .managed, &to) catch |err| switch (err) {
-        error.QueueFull, error.UnknownExternalOperationFrame => return null,
-        else => return err,
-    };
-    defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    if (try source.backend.tensorDType(source.outputs[0]) != .f32) return error.InvalidEncoderOutput;
-    const host_source = if (upload) (try source.backend.hostFloat32Read(source.outputs[0])) orelse return null else null;
-    if (host_source) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidEncoderOutput;
-    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse return null;
-    defer bank.release();
-    if ((bank.backing_byte_size orelse return null) > bound) return error.PhysicalStorageExceededReservation;
-    if (download) {
-        // Fill the sole writable owner before creating a shaped alias.
-        const host = (try target.hostFloat32Write(bank.tensor)) orelse return null;
-        const count = bytes / @sizeOf(f32);
-        if (host.len < count) return error.InvalidPhysicalStorageReservation;
-        if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return null;
-    }
-    handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = &dimensions })) orelse return if (download) error.InvalidPhysicalStorageReservation else null;
-    defer if (!published) target.free(handles[0]);
-    // A submission error can follow an accepted copy. Drain the operations
-    // before either tensor's error cleanup can return its backing.
-    errdefer {
-        to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    }
-    const options = @import("build_options");
-    const copied = if (host_source) |data| uploaded: {
-        try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
-        break :uploaded true;
-    } else switch (target.kind()) {
-        .native => true,
-        .cuda => if (comptime options.enable_cuda) try @import("../ops/cuda/cuda_compute.zig").copyPeerStageInto(target, source.backend, source.outputs[0], handles[0]) else false,
-        .metal => if (comptime options.enable_metal) try @import("../ops/metal_compute.zig").MetalCompute.copyPeerStageInto(target, source.backend, source.outputs[0], handles[0]) else false,
-        else => false,
-    };
-    if (!copied) return null;
-    try from.finish();
-    try to.finish();
-    var result = @import("../backends/imported_onnx_session.zig").ownSharedOutputs(shared, handles, allocator);
-    decoder.pinResident(&result);
-    result.resource_lease = permit.lease;
-    permit.lease = null;
-    result.retirement_shell = permit.output_retirement_shell;
-    permit.output_retirement_shell = null;
-    published = true;
-    errdefer result.deinit();
-    if (control) |active| try active.check();
-    return result;
-}
-
 fn residentStageDecline(encoder: backends.Session, decoder: backends.Session, controlled: bool) ?PlacementReason {
     const source = encoder.shared_compute_context orelse return .no_source_context;
     const target = decoder.shared_compute_context orelse return .foreign_context;
     if (!session_mod.ResidentInput.backendCompatible(source.stableBackend(), target.stableBackend()) and
-        !peerStageSupported(source.stableBackend(), target.stableBackend())) return .foreign_context;
+        !@import("stage_transfer.zig").supported(source.stableBackend(), target.stableBackend())) return .foreign_context;
     if (encoder.vtable.runResident == null or decoder.vtable.runResidentInputs == null) return .missing_resident_entry;
     if (controlled and (encoder.vtable.runResidentWithControl == null or decoder.vtable.runResidentInputsWithControl == null)) return .missing_controlled_entry;
     if (target.stableBackend().vtable.sliceRows2D == null) return .missing_resident_row_selection;
@@ -319,7 +199,7 @@ pub fn prepareEncoderPermit(encoder: backends.Session, decoder: backends.Session
 pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, inputs: []const backends.Tensor, dispatch: anytype, control: ?Control, supplied: ?*session_mod.RunPermit, intent: EncoderIntent) !EncoderOutputs {
     if (supplied) |permit| if (permit.session.ptr != encoder.ptr or permit.session.vtable != encoder.vtable) return error.InvalidStagePermit;
     const selected = encoderRoute(encoder, decoder, dispatch, control, intent);
-    observePlacement(encoder, decoder, selected.placement);
+    observePlacement(encoder, decoder, selected.placement, null);
     const incremental = selected.incremental;
     if (selected.isResident()) {
         var own_permit: ?session_mod.RunPermit = null;
@@ -343,12 +223,23 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
         const shape = try residentEncoderShape(encoder.outputInfo(), &values);
         if (incremental == null) if (decoder.shared_compute_context) |target| {
             if (!session_mod.ResidentInput.backendCompatible(values.backend, target.stableBackend())) {
-                if (try copyPeerActivation(allocator, &values, shape, encoder, decoder, control)) |copy| {
+                if (try @import("stage_transfer.zig").copy(allocator, &values, &shape, encoder, decoder, control)) |copy| {
                     values.deinit();
-                    return .{ .resident = .{ .values = copy, .shape = shape } };
+                    observePlacement(encoder, decoder, if (copy.values == .host) .foreign_context else selected.placement, copy.transfer);
+                    return switch (copy.values) {
+                        .resident => |owned| .{ .resident = .{ .values = owned, .shape = shape } },
+                        .host => |host| .{ .host = host },
+                    };
                 }
-                observePlacement(encoder, decoder, .foreign_context);
+                observePlacement(encoder, decoder, .foreign_context, null);
                 return materializeEncoder(allocator, encoder, &values, shape, control);
+            }
+        };
+        if (incremental == null) if (encoder.invocation_diagnostics) |binding| {
+            if (binding.diagnostics.isEnabled()) {
+                if (session_mod.estimatedOutputBytes(&shape, encoder.outputInfo())) |bytes| {
+                    observePlacement(encoder, decoder, selected.placement, .{ .transport = .retained, .logical_bytes = bytes, .receiver_backing_bytes = 0, .temporary_host_bytes = 0 });
+                } else |_| {}
             }
         };
         return .{ .resident = .{ .values = values, .shape = shape, .incremental_receiver = incremental } };
@@ -389,17 +280,17 @@ fn residentEncoderShape(outputs: []const backends.TensorInfo, values: *const ses
     return actual;
 }
 
-fn observePlacement(encoder: backends.Session, decoder: backends.Session, reason: PlacementReason) void {
+fn observePlacement(encoder: backends.Session, decoder: backends.Session, reason: PlacementReason, transfer: ?@import("diagnostics.zig").StagePlacement.Transfer) void {
     const binding = encoder.invocation_diagnostics orelse return;
     if (!binding.diagnostics.isEnabled()) return;
-    publishPlacement(binding.diagnostics, encoder.backend(), decoder.backend(), reason);
+    publishPlacement(binding.diagnostics, encoder.backend(), decoder.backend(), reason, transfer);
 }
 
-noinline fn publishPlacement(publisher: *@import("diagnostics.zig").Diagnostics, source: backends.BackendType, destination: backends.BackendType, reason: PlacementReason) void {
+noinline fn publishPlacement(publisher: *@import("diagnostics.zig").Diagnostics, source: backends.BackendType, destination: backends.BackendType, reason: PlacementReason, transfer: ?@import("diagnostics.zig").StagePlacement.Transfer) void {
     publisher.publish(.{
         .scope = .session_preparation,
         .operation = .encoder,
-        .stage_placement = .{ .source_backend = source, .destination_backend = destination, .reason = reason },
+        .stage_placement = .{ .source_backend = source, .destination_backend = destination, .reason = reason, .transfer = transfer },
     });
 }
 
@@ -936,7 +827,7 @@ test "encoder cold preparation shares host fallback and typed dispatcher qualifi
     try std.testing.expectEqual(PlacementReason.unknown_decoder_vocabulary, encoderRoute(session, session, null, null, .vocabulary_row).placement);
     var diagnostics = @import("diagnostics.zig").Diagnostics{};
     diagnostics.configure(true);
-    publishPlacement(&diagnostics, .native, .cuda, .foreign_context);
+    publishPlacement(&diagnostics, .native, .cuda, .foreign_context, null);
     const observed = diagnostics.snapshot().?;
     try std.testing.expectEqual(PlacementReason.foreign_context, observed.report.?.stage_placement.?.reason);
     try std.testing.expect(observed.execution == null);

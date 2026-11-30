@@ -4030,9 +4030,11 @@ pub const CudaCompute = struct {
             const plan = owner.plan orelse return error.InvalidExecutionPlan;
             const WorkspaceScope = @import("../../execution/stream_workspace.zig").Scope;
             const capture = phase == .capture;
-            const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-            const check_declared_warmup = phase == .warm and layout.supportsDeclaredWarmup(self.head_destination != null, owner.attention_layers, owner.recurrent_layers) and
-                platform.env.getenvBoolDefault("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP", true);
+            if (owner.storage_layout == null) return error.InvalidExecutionPlan;
+            // Every installed layout can attempt the zero-temporary recipe.
+            // The allocation hooks and dispatch counters validate the entire
+            // burst, including optional or vendor-specific operations.
+            const check_declared_warmup = phase == .warm and platform.env.getenvBoolDefault("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP", true);
             var scope: ?WorkspaceScope = if (capture)
                 self.capture_scope orelse return error.InvalidExecutionPlan
             else if (check_declared_warmup) declared: {
@@ -4197,6 +4199,8 @@ pub const CudaCompute = struct {
                     .declared_recurrent_output_bytes = if (layout.recurrent_output) |span| span.bytes else 0,
                     .declared_ffn_scratch_bytes = if (layout.ffn_workspace) |span| span.bytes else 0,
                     .declared_ffn_output_bank_bytes = if (layout.ffn_outputs) |span| span.bytes else 0,
+                    .declared_gate_up_scratch_bytes = if (layout.gate_up_workspace) |span| span.bytes else 0,
+                    .declared_gate_up_output_bytes = if (layout.gate_up_output) |span| span.bytes else 0,
                     .declared_projection_staging_bytes = if (layout.projection_staging) |span| span.bytes else 0,
                     .declared_attention_residual_bytes = if (layout.attention_residual) |span| span.bytes else 0,
                     .declared_attention_inputs_bytes = if (layout.attention_inputs) |span| span.bytes else 0,
@@ -4446,6 +4450,11 @@ pub const CudaCompute = struct {
         phase.prepareWorkspace(.{
             .attention_chunk128 = self.lighton_attention_chunk128,
             .recurrent_scratch = !self.lighton_fused_gdn_decode_enabled or self.ctx.info.compute_major < 8,
+            .gate_up = if ((self.lighton_fused_ffn or self.lighton_ffn_bf16_inputs) and self.lazy_host_store == null and
+                gateUpGeometry(descriptor.hidden, descriptor.ffn_intermediate) and lightOnDevice(self).portableKernels() and cudaCublasLtEnabled() and self.cublaslt != null)
+                if (!self.lighton_fused_ffn) .separate_bf16 else if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32
+            else
+                null,
             .compact_ffn = if (lightOnFfnBlockEnabled(cb) and lightOnDevice(self).portableKernels() and !self.lighton_bf16_decode_outputs) self.lighton_bf16_projection_outputs else null,
             .projection_staging = cudaCublasLtEnabled() and self.cublaslt != null and self.ctx.info.compute_major >= 8,
             .layer_norm = true,
@@ -16638,9 +16647,11 @@ fn lightOnCompactBf16FfnBlock(self: *CudaCompute, request: CudaCompute.DenseSilu
     return output;
 }
 
-fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, down: *const CudaTensor, rows: usize, hidden: usize, intermediate: usize, activated: buffer_mod.DeviceBuffer) !CT {
+fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, down: *const CudaTensor, rows: usize, hidden: usize, intermediate: usize, activated: buffer_mod.DeviceBuffer, destination: ?buffer_mod.DeviceBuffer) !CT {
     try self.lighton_activation.init(&self.ctx);
-    var output = try OwnedF32Output.alloc2(self, rows, hidden, try checkedMul(rows, hidden));
+    const count = try checkedMul(rows, hidden);
+    const bytes = try checkedMul(count, @sizeOf(f32));
+    var output = try OwnedF32Output.fromOwnedShapeDestination(self, try allocShape2(self.allocator, rows, hidden), count, bytes, destination);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch {};
     try runDenseFfnDown(self, sources, down, rows, hidden, intermediate, null, activated, output.buffer, null);
@@ -16769,8 +16780,9 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
         const bytes = try checkedMul(try checkedMul(rows, intermediate), 4);
         const layout = try CudaCompute.DenseFfnProgram.Layout.init(rows, hidden, intermediate, 0);
-        var scratch = try allocOperationScratch(self, layout.scratch_bytes);
-        defer releaseDeviceBuffer(self, &scratch);
+        const assigned = try self.bounded_decode_graph.bindGateUp(rows, hidden, layout.scratch_bytes, &.{ input.buffer, staged, gate.buffer, up.buffer, down.buffer });
+        var scratch = if (assigned) |storage| storage.scratch else try allocOperationScratch(self, layout.scratch_bytes);
+        defer if (assigned == null) releaseDeviceBuffer(self, &scratch);
         const gate_values = try scratch.borrowRange(layout.gate_offset, bytes);
         const up_values = try scratch.borrowRange(layout.up_offset, bytes);
         const activated = try scratch.borrowRange(0, bytes / 2);
@@ -16779,7 +16791,7 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         if (!try runCublasLtBf16Matmul(self, gate_values, staged, gate.buffer, workspace, rows, hidden, intermediate) or
             !try runCublasLtBf16Matmul(self, up_values, staged, up.buffer, workspace, rows, hidden, intermediate)) return error.CublasLtError;
         self.stats.bf16_cublaslt_linear_calls += 2;
-        const output = try lightOnFfnBf16Down(self, .{ .separate = .{ .gate = gate_values, .up = up_values } }, down, rows, hidden, intermediate, activated);
+        const output = try lightOnFfnBf16Down(self, .{ .separate = .{ .gate = gate_values, .up = up_values } }, down, rows, hidden, intermediate, activated, if (assigned) |storage| storage.output else null);
         self.lighton_fused_ffn_calls += 1;
         return output;
     }
@@ -16807,18 +16819,18 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
     const pair = pair_owner.buffer;
     const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
     const two_intermediate = try checkedMul(intermediate, 2);
-    const projected_bytes = try checkedMul(try checkedMul(rows, two_intermediate), @sizeOf(f32));
-    var scratch_bytes = projected_bytes;
-    const activation_bytes = projected_bytes / @as(usize, if (self.lighton_ffn_bf16_inputs) 4 else 2);
-    const activation_span = try buffer_mod.ByteSpan.append(&scratch_bytes, activation_bytes, buffer_mod.DeviceBuffer.allocation_alignment);
-    var scratch = try allocOperationScratch(self, scratch_bytes);
-    defer releaseDeviceBuffer(self, &scratch);
-    const projected = try scratch.borrowRange(0, projected_bytes);
+    const mode: @import("dense_ffn_workspace.zig").GateUp = if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32;
+    const layout = try mode.joined(rows, intermediate);
+    const activation_bytes = layout.activation.bytes;
+    const assigned = try self.bounded_decode_graph.bindGateUp(rows, hidden, layout.bytes, &.{ input.buffer, staged, pair, down.buffer });
+    var scratch = if (assigned) |storage| storage.scratch else try allocOperationScratch(self, layout.bytes);
+    defer if (assigned == null) releaseDeviceBuffer(self, &scratch);
+    const projected = try scratch.borrowRange(0, layout.projection);
     if (!try runCublasLtBf16Matmul(self, projected, staged, pair, cublasLtWorkspace(self), rows, hidden, two_intermediate)) return null;
     self.stats.bf16_cublaslt_linear_calls += 1;
-    const activation = try scratch.borrowRange(activation_span.offset, activation_span.bytes);
+    const activation = try scratch.borrowRange(layout.activation.offset, activation_bytes);
     if (self.lighton_ffn_bf16_inputs) {
-        const output = try lightOnFfnBf16Down(self, .{ .joined = projected }, down, rows, hidden, intermediate, activation);
+        const output = try lightOnFfnBf16Down(self, .{ .joined = projected }, down, rows, hidden, intermediate, activation, if (assigned) |storage| storage.output else null);
         self.lighton_fused_ffn_calls += 1;
         return output;
     }
@@ -16830,7 +16842,11 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
     defer cb.free(activated);
     try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, tensorFromCt(activated).buffer, projected, rows, intermediate, @backingInt(request.activation));
     self.stats.launch_elementwise += 1;
-    const output = try cb.linearNoBias(activated, request.down_weight, rows, intermediate, hidden);
+    const destination: ?buffer_mod.DeviceBuffer = if (assigned) |storage| storage.output else null;
+    const output = if (destination != null)
+        try cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self, activated, request.down_weight, rows, intermediate, hidden, false, destination })
+    else
+        try cb.linearNoBias(activated, request.down_weight, rows, intermediate, hidden);
     self.lighton_fused_ffn_calls += 1;
     return output;
 }
@@ -30944,10 +30960,7 @@ pub fn tryCapturedAttentionGate(cb: *const ops.ComputeBackend, attention: CT, ga
     return true;
 }
 
-const DecoderInputProjection = union(enum) {
-    attention: @import("bounded_decode_graph.zig").Module.AttentionProjection,
-    recurrent: @import("bounded_decode_graph.zig").Module.RecurrentProjection,
-};
+const DecoderInputProjection = ops.DecoderWorkspace.InputProjection;
 
 pub fn tryCapturedInputProjection(cb: *const ops.ComputeBackend, input: CT, weight: CT, rows: usize, in_dim: usize, out_dim: usize, kind: DecoderInputProjection) !?CT {
     if (!acceptsPhysicalImplementation(cb.vtable)) return null;
@@ -30983,7 +30996,7 @@ pub fn tryCapturedAttentionOutputProjection(cb: *const ops.ComputeBackend, input
     return try cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self, input, weight, rows, in_dim, out_dim, false, @as(?buffer_mod.DeviceBuffer, destination) });
 }
 
-pub const CapturedResidual = enum { attention, layer_output };
+const CapturedResidual = ops.DecoderWorkspace.Residual;
 
 pub fn tryCapturedResidual(cb: *const ops.ComputeBackend, a: CT, b: CT, kind: CapturedResidual) !?CT {
     if (!acceptsPhysicalImplementation(cb.vtable)) return null;
@@ -39818,7 +39831,20 @@ fn glideSegmentAttentionGrouped(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *
     return output;
 }
 
+const decoder_workspace = ops.DecoderWorkspace{
+    .adjustNormWeight = tryCapturedAdjustedNormWeight,
+    .finalNorm = tryCapturedFinalNorm,
+    .splitQueryGate = tryCapturedSplitQueryGate,
+    .applyAttentionGate = tryCapturedAttentionGate,
+    .inputProjection = tryCapturedInputProjection,
+    .attentionProjection = tryCapturedAttentionOutputProjection,
+    .residual = tryCapturedResidual,
+    .layerNorm = tryCapturedLayerNorm,
+    .packedAttentionOutput = tryCapturedPackedAttentionOutput,
+    .packedAttentionInto = tryCapturedPackedAttentionInto,
+};
 const kernel_backend_impl: ops.KernelBackend = .{
+    .decoderWorkspace = &decoder_workspace,
     .regionRoutesInOrdinaryFrame = true,
     .gatherDeviceColumns = gatherDeviceColumnsOp,
     .regionPolicyKey = AssignedProjectionGroup.policy,
@@ -48434,7 +48460,36 @@ test "LightOnOCR3 CUDA fused FFN activation input preserves F32 outputs for inde
                 const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(hidden) });
                 defer cb.free(input);
                 const request = ops.GatedFfnNoBiasRequest{ .input = input, .gate_weight = weights[0], .up_weight = weights[1], .down_weight = weights[2], .rows = rows, .hidden_size = hidden, .intermediate_size = intermediate, .activation = .silu };
-                const fused = if (rows != 7)
+                const owner = &compute.bounded_decode_graph;
+                defer if (owner.storage_layout != null) {
+                    compute.ctx.synchronize() catch unreachable;
+                    owner.storage_layout = null;
+                    _ = owner.metadata.freeChecked(&compute.ctx) catch unreachable;
+                };
+                const fused = if (rows == 32) assigned: {
+                    const graph = @import("bounded_decode_graph.zig");
+                    const positions: [32 * 3]u32 = @splat(0);
+                    var phase: graph.GraphPhase = undefined;
+                    try phase.initInto(.{ .epoch = 1, .key = &.{1}, .positions = &positions, .rows = rows, .hidden = hidden, .vocab = 128, .future_tokens = 32, .attention_layers = 0, .recurrent_layers = 0, .ffn_intermediate = intermediate });
+                    try phase.prepareWorkspace(.{ .recurrent_scratch = false, .compact_ffn = null, .gate_up = if (paired) .joined_bf16 else .separate_bf16, .projection_staging = true });
+                    owner.metadata = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, phase.storage_layout.metadata_bytes);
+                    owner.storage_layout = phase.storage_layout;
+                    owner.rows = rows;
+                    owner.hidden = hidden;
+                    owner.active = true;
+                    defer owner.active = false;
+                    const Workspace = @import("../../execution/stream_workspace.zig");
+                    var plan = Workspace.Plan{};
+                    var scope = Workspace.Scope.observe(&plan);
+                    compute.execution_scope = &scope;
+                    defer compute.execution_scope = null;
+                    const output = (try cb.gatedFfnNoBias(&request)) orelse return error.UnsupportedOperation;
+                    errdefer cb.free(output);
+                    try std.testing.expectEqual(owner.metadata.ptr + phase.storage_layout.gate_up_output.?.offset, tensorFromCt(output).buffer.ptr);
+                    try std.testing.expect(plan.finishNoOutput());
+                    try std.testing.expectEqual(0, plan.event_count);
+                    break :assigned output;
+                } else if (rows != 7)
                     (try cb.gatedFfnNoBias(&request)) orelse return error.UnsupportedOperation
                 else observed: {
                     const Workspace = @import("../../execution/stream_workspace.zig");

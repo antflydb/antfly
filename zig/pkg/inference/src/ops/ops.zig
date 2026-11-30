@@ -52,6 +52,7 @@ pub const DepthwiseGatedDeltaRequest = struct {
 };
 pub const kernel_descriptor = @import("kernel_descriptor.zig");
 pub const physical_storage = @import("physical_storage.zig");
+pub const DecoderWorkspace = @import("kernel_backend.zig").DecoderWorkspace;
 pub const KernelBackend = @import("kernel_backend.zig").VTable;
 
 /// Result of an optional backend lookup for immutable scalar model metadata.
@@ -2322,6 +2323,12 @@ pub const ComputeBackend = struct {
         try op(self.ptr, true);
         errdefer op(self.ptr, false) catch {};
         try self.checkExecutionControl();
+    }
+
+    pub fn decoderWorkspace(self: *const ComputeBackend) ?*const DecoderWorkspace {
+        const kernels = self.vtable.kernels orelse return null;
+        const workspace = kernels.decoderWorkspace orelse return null;
+        return if (kernels.accepts(self.vtable)) workspace else null;
     }
 
     pub fn kind(self: *const ComputeBackend) BackendKind {

@@ -492,11 +492,14 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
     defer cpu_manager.deinit();
     const cpu_model = try cpu_manager.loadFromDir(std.mem.span(model_dir));
     try std.testing.expectEqual(backends.BackendType.native, cpu_model.session.backend());
-    pipeline.encoder = cpu_model.session;
-    try std.testing.expect(@import("execution/architecture_session.zig").IncrementalDecoderAdapter.qualify(pipeline.encoder, pipeline.decoder) != null);
-    var mixed = try pipeline.transcribe(audio_data);
-    defer mixed.deinit();
-    try std.testing.expectEqualStrings(expected_text.?, mixed.text);
+    for ([_]bool{ true, false }) |cpu_encoder| {
+        pipeline.encoder = if (cpu_encoder) cpu_model.session else model.session;
+        pipeline.decoder = if (cpu_encoder) model.session else cpu_model.session;
+        try std.testing.expect(@import("execution/architecture_session.zig").IncrementalDecoderAdapter.qualify(pipeline.encoder, pipeline.decoder) != null);
+        var mixed = try pipeline.transcribe(audio_data);
+        defer mixed.deinit();
+        try std.testing.expectEqualStrings(expected_text.?, mixed.text);
+    }
 }
 
 test "task CLI accepts explicit PJRT device precision and memory policy" {

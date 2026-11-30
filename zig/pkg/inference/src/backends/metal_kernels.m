@@ -71345,13 +71345,16 @@ int antfly_metal_audio_storage_clear(termite_metal_decode_runtime *r) {
 }
 // Ordinary framed encoders and MPS use tracked Metal resources. A
 // concurrent planned scope needs its own explicit range/lifetime recipe.
+int antfly_metal_ordered_scratch_scope(termite_metal_decode_runtime *r) {
+    if (r == NULL || r->submitted_frame_cb != nil) return 0;
+    return r->active_frame_cb == nil || (r->active_planned_compute_encoder == nil &&
+        !r->audio_replay_scope && !termite_metal_lightonocr3_decode_coalescing_enabled(r));
+}
+
 int antfly_metal_can_reuse_ordered_scratch(termite_metal_decode_runtime *r, void *handle) {
-    if (r == NULL || handle == NULL || r->submitted_frame_cb != nil) return 0;
-    if (r->active_frame_cb == nil) return 1;
+    if (handle == NULL || !antfly_metal_ordered_scratch_scope(r)) return 0;
     id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
-    return r->active_planned_compute_encoder == nil && !r->audio_replay_scope &&
-        !termite_metal_lightonocr3_decode_coalescing_enabled(r) &&
-        buffer.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+    return r->active_frame_cb == nil || buffer.hazardTrackingMode != MTLHazardTrackingModeUntracked;
 }
 
 int antfly_metal_audio_storage_scope(termite_metal_decode_runtime *r, int begin) {

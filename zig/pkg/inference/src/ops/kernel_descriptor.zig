@@ -544,6 +544,7 @@ pub fn projectionRelu(graph: *const ml.graph.Graph, output: ml.graph.NodeId) ?Pr
 /// projection heads. It never owns a CT, prepared slot, or execution policy.
 pub const ProjectionHead = struct {
     form: enum { independent, pair, grouped_qkv },
+    transposed_weights: bool = false,
     count: u8,
     input: ml.graph.NodeId,
     weights: [3]ml.graph.NodeId = @splat(ml.graph.null_node),
@@ -794,7 +795,7 @@ pub fn independentProjectionHead(graph: *const ml.graph.Graph, outputs: []const 
 /// A complete one-row head eligible for the pair or QKV region. Slot
 /// readiness and precise input bindings are checked by the region owner.
 pub fn metalRowProjectionHead(graph: *const ml.graph.Graph) bool {
-    const head = independentProjectionHead(graph, graph.outputs.items, true) orelse return false;
+    const head = independentProjectionHead(graph, graph.outputs.items, true) orelse transposedProjectionHead(graph, graph.outputs.items) orelse return false;
     if (graph.node(head.input).op != .parameter or head.linears[0].operation.linear.rows != 1) return false;
     const ops = head.linears;
     return if (head.count == 2)
@@ -807,6 +808,40 @@ pub fn metalRowProjectionHead(graph: *const ml.graph.Graph) bool {
 /// original executor and schedule; no reachability/placement is guessed here.
 pub fn projectionHead(graph: *const ml.graph.Graph) ?ProjectionHead {
     return projectionHeadWithBias(graph, false);
+}
+
+pub fn transposedProjectionHead(graph: *const ml.graph.Graph, outputs: []const ml.graph.NodeId) ?ProjectionHead {
+    if (outputs.len != 2) return null;
+    var head = ProjectionHead{ .form = .independent, .transposed_weights = true, .count = 2, .input = ml.graph.null_node, .entry = outputs[0] };
+    for (outputs, 0..) |output, index| {
+        if (output >= graph.nodeCount()) return null;
+        const node = graph.node(output);
+        var projection = output;
+        if (node.op == .add or node.op == .fused_elem_add) {
+            if (node.num_inputs != 2 or node.inputs[0] >= graph.nodeCount() or node.inputs[1] >= graph.nodeCount()) return null;
+            const side: usize = if (graph.node(node.inputs[0]).op == .parameter) 0 else 1;
+            const bias = graph.node(node.inputs[side]);
+            projection = node.inputs[1 - side];
+            if (bias.op != .parameter or bias.output_shape.rank() != 1 or bias.output_shape.dtype != .f32 or
+                node.output_shape.rank() != 2 or bias.output_shape.dim(0) != node.output_shape.dim(1) or
+                !node.output_shape.eq(graph.node(projection).output_shape)) return null;
+            head.biases[index] = node.inputs[side];
+        }
+        const dot = TransposedRightDot.match(graph, projection) orelse return null;
+        const lhs = dot.descriptor.input_shapes[0];
+        const weight = dot.descriptor.input_shapes[1];
+        if (index == 0) head.input = dot.inputs[0] else if (head.input != dot.inputs[0] or dot.inputs[1] == head.weights[0]) return null;
+        if (!head.source(graph, index, dot.inputs[1], output, @intCast(lhs.dim(0)), @intCast(lhs.dim(1)), @intCast(weight.dim(0)), true) or
+            !head.append(dot.transpose) or !head.append(projection) or !head.append(output)) return null;
+        if (head.biases[index] != ml.graph.null_node) {
+            const linear = &head.linears[index];
+            linear.operation.linear.bias = true;
+            linear.input_count = 3;
+            linear.input_shapes[2] = graph.node(head.biases[index]).output_shape;
+        }
+    }
+    if (head.linears[0].operation.linear.out_dim != head.linears[1].operation.linear.out_dim) return null;
+    return head;
 }
 
 pub fn metalProjectionHead(graph: *const ml.graph.Graph) ?ProjectionHead {
@@ -827,7 +862,9 @@ fn projectionHeadWithBias(graph: *const ml.graph.Graph, allow_bias: bool) ?Proje
             result = head;
         }
     }
-    if (result == null) result = independentProjectionHead(graph, outputs, allow_bias) orelse return null;
+    if (result == null) result = independentProjectionHead(graph, outputs, allow_bias);
+    if (result == null and allow_bias) result = transposedProjectionHead(graph, outputs);
+    if (result == null) return null;
     const head = result.?;
     if (graph.node(head.input).op != .parameter) return null;
     for (head.linears[0..head.count], 0..) |linear, index| {

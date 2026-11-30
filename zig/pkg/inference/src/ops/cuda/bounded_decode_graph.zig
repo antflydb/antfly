@@ -93,6 +93,8 @@ pub const StorageLayout = struct {
     recurrent_projection_joined: ?Span = null,
     recurrent_output: ?Span = null,
     ffn_workspace: ?Span = null,
+    gate_up_workspace: ?Span = null,
+    gate_up_output: ?Span = null,
     ffn_outputs: ?Span = null,
     projection_staging: ?Span = null,
     attention_residual: ?Span = null,
@@ -210,17 +212,6 @@ pub const StorageLayout = struct {
         return self.metadata_bytes - (self.layerWorkspaceOffset() catch unreachable);
     }
 
-    /// Physical prerequisites for observing a declared warm burst at any
-    /// supported graph width. The actual dispatch still proves coverage.
-    pub fn supportsDeclaredWarmup(self: StorageLayout, has_head_destination: bool, attention_layers: usize, recurrent_layers: usize) bool {
-        if ((!has_head_destination and self.fused_head_workspace == null) or self.layer_norm == null or self.ffn_workspace == null) return false;
-        if (attention_layers == 0 and recurrent_layers == 0) return false;
-        if (self.input_projections == null) return false;
-        if (attention_layers != 0 and (self.attention_output == null or self.attention_projection_bytes[0] == 0)) return false;
-        if (recurrent_layers != 0 and (self.recurrent_output == null or self.recurrent_projection_bytes[0] == 0)) return false;
-        return true;
-    }
-
     /// The terminal head runs after the final normalization publishes a
     /// separate tensor. Its bank can alias the layer-live spans.
     fn layerLiveBytes(self: StorageLayout) !usize {
@@ -233,6 +224,8 @@ pub const StorageLayout = struct {
             self.recurrent_projection_joined,
             self.recurrent_output,
             self.ffn_workspace,
+            self.gate_up_workspace,
+            self.gate_up_output,
             self.ffn_outputs,
             self.attention_residual,
             self.attention_inputs,
@@ -539,6 +532,7 @@ pub const GraphPhase = struct {
         attention_chunk128: ?bool = null,
         recurrent_scratch: bool,
         compact_ffn: ?bool,
+        gate_up: ?@import("dense_ffn_workspace.zig").GateUp = null,
         projection_staging: bool,
         final_norm_mirror: bool = false,
         layer_norm: bool = false,
@@ -584,7 +578,14 @@ pub const GraphPhase = struct {
             self.storage_layout.norm_weight_head_bytes = head_bytes;
             self.storage_layout.norm_weight_workspace = try self.storage_layout.declareLayerWorkspace(@max(hidden_bytes, try std.math.mul(usize, head_bytes, 2)));
         }
-        if (policy.compact_ffn) |compact| try self.declareFfnScratch(compact);
+        if (policy.compact_ffn) |compact| {
+            try self.declareFfnScratch(compact);
+        } else if (policy.gate_up) |mode| {
+            const bytes = try mode.scratchBytes(self.descriptor.rows, self.descriptor.hidden, self.descriptor.ffn_intermediate);
+            self.storage_layout.gate_up_workspace = try self.storage_layout.declareLayerWorkspace(bytes);
+            const output = try std.math.mul(usize, self.descriptor.rows, try std.math.mul(usize, self.descriptor.hidden, @sizeOf(f32)));
+            self.storage_layout.gate_up_output = try self.storage_layout.declareLayerRegion(try StorageLayout.aligned(bytes), output);
+        }
         if (policy.layer_norm and self.storage_layout.ffn_outputs == null) {
             const elements = try std.math.mul(usize, self.descriptor.rows, self.descriptor.hidden);
             try self.declareLayerOutputs(try std.math.mul(usize, elements, @sizeOf(f32)));
@@ -1291,6 +1292,25 @@ pub const Module = struct {
         return self.bindLayerWorkspace(layout, span, bytes);
     }
 
+    pub const GateUpStorage = struct { scratch: buffer.DeviceBuffer, output: buffer.DeviceBuffer };
+
+    pub fn bindGateUp(self: *const Module, rows: usize, width: usize, scratch_bytes: usize, inputs: []const buffer.DeviceBuffer) !?GateUpStorage {
+        if (!self.active) return null;
+        const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
+        const span = layout.gate_up_workspace orelse return null;
+        const output = layout.gate_up_output orelse return error.InvalidExecutionPlan;
+        if (rows != self.rows or width != self.hidden or scratch_bytes != span.bytes) return error.InvalidExecutionPlan;
+        const bytes = try std.math.mul(usize, try std.math.mul(usize, rows, width), @sizeOf(f32));
+        const result = GateUpStorage{ .scratch = try self.bindLayerWorkspace(layout, span, scratch_bytes), .output = try self.bindLayerWorkspace(layout, output, bytes) };
+        const overlaps = @import("../kernel_descriptor.zig").kernel_geometry.byteRangesOverlap;
+        if (overlaps(result.scratch.ptr, result.scratch.len, result.output.ptr, result.output.len)) return error.InvalidAssignedAlias;
+        for (inputs) |operand| {
+            if (overlaps(result.scratch.ptr, result.scratch.len, operand.ptr, operand.len) or
+                overlaps(result.output.ptr, result.output.len, operand.ptr, operand.len)) return error.InvalidAssignedAlias;
+        }
+        return result;
+    }
+
     pub fn bindFfnScratch(self: *const Module, ffn: @import("dense_ffn_workspace.zig").Layout) !buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
         const span = layout.ffn_workspace orelse return error.InvalidExecutionPlan;
@@ -1330,7 +1350,7 @@ pub const Module = struct {
         return self.bindLayerWorkspace(layout, span, span.bytes);
     }
 
-    pub const AttentionProjection = enum { query, key, value };
+    pub const AttentionProjection = @import("../kernel_backend.zig").DecoderWorkspace.AttentionProjection;
 
     pub fn bindAttentionProjection(self: *const Module, kind: AttentionProjection, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1344,7 +1364,7 @@ pub const Module = struct {
         return try self.bindLayerWorkspace(layout, span, bytes);
     }
 
-    pub const RecurrentProjection = enum { mixed, gate, beta, decay };
+    pub const RecurrentProjection = @import("../kernel_backend.zig").DecoderWorkspace.RecurrentProjection;
 
     pub fn bindRecurrentProjection(self: *const Module, kind: RecurrentProjection, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1400,7 +1420,7 @@ pub const Module = struct {
         return .{ .output = try self.bindLayerWorkspace(layout, output, bytes), .mirror = mirror };
     }
 
-    pub const NormWeight = enum { hidden, query, key };
+    pub const NormWeight = @import("../kernel_backend.zig").DecoderWorkspace.NormWeight;
 
     pub fn bindNormWeight(self: *const Module, kind: NormWeight, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1619,18 +1639,6 @@ test "bounded CUDA decoder shares declared attention and recurrent workspace" {
         projection_policy.adjust_norm_weights = true;
         try phase.prepareWorkspace(projection_policy);
         const projection_layout = phase.storage_layout;
-        try std.testing.expect(projection_layout.supportsDeclaredWarmup(true, projected.attention_layers, projected.recurrent_layers));
-        try std.testing.expect(!projection_layout.supportsDeclaredWarmup(false, projected.attention_layers, projected.recurrent_layers));
-        var attention_only = projection_layout;
-        attention_only.recurrent_projection_joined = null;
-        attention_only.recurrent_output = null;
-        try std.testing.expect(attention_only.supportsDeclaredWarmup(true, 1, 0));
-        try std.testing.expect(!attention_only.supportsDeclaredWarmup(true, 1, 1));
-        var recurrent_only = projection_layout;
-        recurrent_only.attention_output = null;
-        recurrent_only.recurrent_projection_joined = null;
-        try std.testing.expect(recurrent_only.supportsDeclaredWarmup(true, 0, 1));
-        try std.testing.expect(!recurrent_only.supportsDeclaredWarmup(true, 1, 1));
         const projection_owner: Module = .{
             .storage_layout = projection_layout,
             .hidden = projected.hidden,

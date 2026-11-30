@@ -12060,7 +12060,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             operands += prepared.descriptor.input_count - 1;
         }
         if (operands != self.input_count) return false;
-        const pack_request = self.packed_request orelse return owned.policy_key == 1 and self.scratch_bytes == 0 and owned.covered_nodes.len == self.count;
+        const pack_request = self.packed_request orelse return owned.policy_key == 1 and self.scratch_bytes == 0 and (owned.covered_nodes.len == self.count or (self.count == 2 and owned.covered_nodes.len == self.count + operands - 1));
         if (self.scratch_bytes == 0 or need.dispatch_workspace.alignment != @alignOf(f32) or pack_request.count != self.count) return false;
         if (self.frame_program != null) {
             if (owned.policy_key != 1 or !self.compute.hasInstalledProjectionPack(pack_request)) return false;
@@ -13096,13 +13096,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     };
     fn prepareSemanticProjectionRegions(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare) !?@import("../execution/region_route.zig").OwnedList {
         const region = @import("../execution/region_route.zig");
-        const route = @import("../execution/kernel_route.zig");
         const semantic = ops.kernel_descriptor.metalProjectionHead(request.graph) orelse return null;
-        if (semantic.linears[0].operation.linear.rows <= 1) return null;
-        const profile = self.packed_projection_profile orelse return null;
-        if (profile.program != request.graph or profile.packed_owner == null) return null;
-        const expected = profile.packed_request orelse return null;
-        if (expected.count != semantic.count) return error.PreparedProjectionSourceChanged;
+        const rows = semantic.linears[0].operation.linear.rows;
+        const ordinary = request.execution_profile == .unknown;
+        const expected = if (request.policy_key == 2) expected: {
+            if (rows <= 1) return null;
+            const profile = self.packed_projection_profile orelse return null;
+            if (profile.program != request.graph or profile.packed_owner == null) return null;
+            const pack = profile.packed_request orelse return null;
+            if (pack.count != semantic.count) return error.PreparedProjectionSourceChanged;
+            break :expected pack;
+        } else expected: {
+            if (!semantic.transposed_weights or (!ordinary and rows != 1)) return null;
+            break :expected null;
+        };
         if (request.node_facts.len != request.graph.nodeCount() or request.reachable.len != request.graph.nodeCount()) return error.InvalidRegionOrder;
         const positions = try request.allocator.alloc(u32, request.graph.nodeCount());
         defer request.allocator.free(positions);
@@ -13125,6 +13132,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         for (covered[0..covered_count], 0..) |node, index| {
             if (positions[node] == std.math.maxInt(u32) or (index != 0 and positions[covered[index - 1]] >= positions[node])) return error.InvalidRegionOrder;
         }
+        const items = try request.allocator.alloc(region.Owned, 1);
+        errdefer request.allocator.free(items);
+        if (try prepareProjectionOwner(self, request, &semantic, covered[0..covered_count], positions, expected)) |owner| {
+            items[0] = owner;
+            return .{ .allocator = request.allocator, .items = items };
+        }
+        request.allocator.free(items);
+        return null;
+    }
+
+    fn prepareProjectionOwner(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare, semantic: *const ops.kernel_descriptor.ProjectionHead, covered: []const ml.graph.NodeId, positions: []const u32, expected: ?ProjectionPack.Request) !?@import("../execution/region_route.zig").Owned {
+        const route = @import("../execution/kernel_route.zig");
+        const covered_count = covered.len;
+        const rows = semantic.linears[0].operation.linear.rows;
+        const ordinary = request.execution_profile == .unknown;
         const entry = covered[0];
         if (positions[semantic.input] >= positions[entry]) return null;
         const table: *const ops.ComputeBackend.VTable = @ptrCast(@alignCast(request.implementation.table));
@@ -13132,6 +13154,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         owner.* = .{ .allocator = request.allocator, .compute = self, .count = 0, .nodes = undefined, .inputs = undefined, .outputs = undefined, .linears = undefined };
         var transferred = false;
         defer if (!transferred) DenseProjectionRegion.deinit(owner);
+        if (ordinary) owner.frame_program = request.graph;
         @memcpy(owner.nodes[0..covered_count], covered[0..covered_count]);
         owner.inputs[0] = semantic.input;
         var members: [3]ProjectionPackSlot = undefined;
@@ -13159,14 +13182,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const prepared: *PreparedDenseLinear = @ptrCast(@alignCast(owner.linears[index].context));
             members[index] = .{ .geometry = descriptor.operation.linear, .slot = prepared.slot };
         }
-        const actual = self.projectionPackRequest(members[0..semantic.count]) orelse return null;
-        if (!std.meta.eql(actual, expected)) return null;
-        owner.packed_request = expected;
-        owner.scratch_bytes = try (try expected.layout()).outputBytes(semantic.linears[0].operation.linear.rows);
-        const items = try request.allocator.alloc(region.Owned, 1);
-        items[0] = .{ .context = owner, .implementation = request.implementation, .key = entry, .policy_key = 2, .covered_nodes = owner.nodes[0..covered_count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = entry, .requirements = .{ .outputs = owner.outputs[0..owner.count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes, .alignment = @alignOf(f32) }, .uncovered = .{} }, .vtable = &DenseProjectionRegion.table };
+        if (!owner.slotsSupported()) return null;
+        if (rows > 1) {
+            const actual = self.projectionPackRequest(members[0..semantic.count]) orelse return null;
+            if (expected) |pinned| {
+                if (!std.meta.eql(actual, pinned)) return null;
+            } else if (!self.hasInstalledProjectionPack(actual)) return null;
+            owner.packed_request = actual;
+            owner.scratch_bytes = try (try actual.layout()).outputBytes(rows);
+        }
         transferred = true;
-        return .{ .allocator = request.allocator, .items = items };
+        return .{ .context = owner, .implementation = request.implementation, .key = entry, .policy_key = request.policy_key, .covered_nodes = owner.nodes[0..covered_count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = entry, .requirements = .{ .outputs = owner.outputs[0..owner.count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes, .alignment = @alignOf(f32) }, .requires_execution_profile = !ordinary, .uncovered = .{} }, .vtable = owner.dispatchTable() };
     }
 
     fn acceptsDenseRegionInput(compute: *MetalCompute, binding: @import("../execution/kernel_route.zig").Binding, implementation: @import("../execution/kernel_route.zig").Implementation, logical: ml.graph.Shape, readable_bytes: usize) bool {
@@ -13579,11 +13605,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             for (graph.outputs.items) |output| if (groups.get(output)) |group| {
                 group.observed_uses += 1;
             };
+            const schedule = @import("../execution/region_schedule.zig");
+            var analysis: ?schedule.DeferralAnalysis = null;
+            defer if (analysis) |owned| owned.deinit(allocator);
             // Groups retain the order of their first scheduled consumer.
             var next_group = first;
             while (next_group) |group| {
                 next_group = group.next;
                 if (group.count != group.observed_uses) continue;
+                if (group.count == 1) if (next_group) |following| {
+                    if (following.count == 1 and following.observed_uses == 1 and group.input_nodes[group.lhs_indices[0]] == following.input_nodes[following.lhs_indices[0]]) {
+                        const uses = try schedule.DeferralAnalysis.get(request.deferral_analysis orelse &analysis, allocator, graph, request.reachable);
+                        if (try preparePair(compute, request, group, following, positions, uses)) |owner| {
+                            var held = owner;
+                            errdefer held.deinit();
+                            try result.append(allocator, held);
+                            next_group = following.next;
+                            // The group-map defer owns both superseded dot descriptions.
+                            continue;
+                        }
+                    }
+                };
                 const node = group.nodes[1];
                 const entry = positions[node];
                 for (group.input_nodes[0..group.input_count]) |input| {
@@ -13606,6 +13648,37 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             }
         }
 
+        fn preparePair(compute: *MetalCompute, request: region.Prepare, left: *@This(), right: *@This(), positions: []const u32, uses: @import("../execution/region_schedule.zig").DeferralAnalysis) !?region.Owned {
+            const graph = request.graph;
+            var outputs = [2]NodeId{ left.nodes[1], right.nodes[1] };
+            for (&outputs) |*id| {
+                if (uses.use_counts[id.*] != 1 or std.mem.indexOfScalar(NodeId, graph.outputs.items, id.*) != null) continue;
+                const consumer = uses.last_use[id.*];
+                if (consumer >= graph.nodeCount()) continue;
+                const op = graph.node(consumer).op;
+                if ((op == .add or op == .fused_elem_add) and DenseFusedRegion.isPartitionMember(consumer, request.partition_nodes, positions)) id.* = consumer;
+            }
+            const head = descriptor.transposedProjectionHead(graph, &outputs) orelse return null;
+            const nodes = head.covered[0..head.covered_count];
+            var first = positions[nodes[0]];
+            var last = first;
+            for (nodes[1..]) |id| {
+                first = @min(first, positions[id]);
+                last = @max(last, positions[id]);
+            }
+            if (last >= request.node_order.len) return null;
+            var ordered: [6]NodeId = undefined;
+            var count: usize = 0;
+            for (request.node_order[first .. @as(usize, last) + 1]) |id| {
+                if (!request.reachable[id] or graph.node(id).op == .parameter) continue;
+                if (std.mem.indexOfScalar(NodeId, nodes, id) == null) return null;
+                ordered[count] = id;
+                count += 1;
+            }
+            if (count != nodes.len) return null;
+            return prepareProjectionOwner(compute, request, &head, ordered[0..count], positions, null);
+        }
+
         fn destroyRegion(raw: *anyopaque) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.allocator.destroy(self);
@@ -13626,6 +13699,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else if (request.execution_profile != .synchronous) return null;
         if (request.policy_key == 2) return prepareSemanticProjectionRegions(self, request);
         if (request.policy_key != 1) return null;
+        if (request.graph.outputs.items.len == 2) switch (request.graph.node(request.graph.outputs.items[0]).op) {
+            .dot_general, .add, .fused_elem_add => if (try prepareSemanticProjectionRegions(self, request)) |pair| return pair,
+            else => {},
+        };
         const partition_nodes = request.partition_nodes;
         const table: *const ops.ComputeBackend.VTable = @ptrCast(@alignCast(request.implementation.table));
         const positions = try request.allocator.alloc(u32, request.graph.nodeCount());
@@ -24152,19 +24229,29 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return try bank.retainedView(0, binding.bytes, binding.input.shape());
     }
 
-    fn retainAudioClampBank(self: *MetalCompute, tensor: *MetalTensor) !void {
-        if (self.audio_storage_depth == 0) return;
-        if (self.audio_clamp_bank) |bank| if (bank.deviceByteLen() >= tensor.deviceByteLen()) return;
-        if (metal_runtime.antfly_metal_can_reuse_ordered_scratch(self.provider_impl.raw_decode_runtime, tensor.deviceHandle()) == 0) return;
-        const bytes = @max(tensor.deviceByteLen(), metal_runtime.termite_metal_buffer_allocated_size(tensor.deviceHandle()));
-        // Retention is optional. Keep the original invocation allocation when
-        // the storage cache cannot additionally fund its lifetime across ops.
-        if (audioStorageAdmit(self.data, bytes) != 0) return;
-        errdefer audioStorageRelease(self.data, bytes);
-        const held = try tensor.retainedView(0, tensor.deviceByteLen(), tensor.shape());
+    /// Reserve the retained root before allocating it. A private invocation
+    /// still works when caching is disabled, contended, or out of budget.
+    fn createAudioClampScratch(self: *MetalCompute, bytes: usize, shape: []const i32) !MetalTensor {
+        const runtime = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
+        if (metal_runtime.antfly_metal_ordered_scratch_scope(runtime) == 0)
+            return MetalTensor.deviceAllocateFresh(runtime, bytes, .private, shape);
+        if (self.audio_storage_depth == 0 or (self.audio_clamp_bank != null and self.audio_clamp_bank.?.deviceByteLen() >= bytes))
+            return MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
+        const bound = metal_runtime.antfly_metal_physical_allocation_bytes(runtime, bytes);
+        if (bound < bytes or audioStorageAdmit(self.data, bound) != 0)
+            return MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
+        var release_charge = true;
+        defer if (release_charge) audioStorageRelease(self.data, bound);
+        var root = try MetalTensor.deviceAllocateFresh(runtime, bytes, .private, shape);
+        errdefer root.deinit();
+        if (metal_runtime.termite_metal_buffer_allocated_size(root.deviceHandle()) > bound) return error.PhysicalStorageExceededReservation;
+        if (metal_runtime.antfly_metal_can_reuse_ordered_scratch(runtime, root.deviceHandle()) == 0) return root;
+        const view = try root.retainedView(0, bytes, shape);
         self.retireAudioClampBank();
-        self.audio_clamp_bank = held;
-        self.audio_clamp_charge = bytes;
+        self.audio_clamp_bank = root;
+        self.audio_clamp_charge = bound;
+        release_charge = false;
+        return view;
     }
 
     const AudioLinearMode = enum { prefer_fused, fused_only, staged };
@@ -24247,8 +24334,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     owned_scratch = try self.borrowAudioClampBank(binding);
                     reused = owned_scratch != null;
                     if (!reused) {
-                        owned_scratch = try MetalTensor.deviceAllocate(runtime, bytes, .private, x.shape());
-                        try self.retainAudioClampBank(&owned_scratch.?);
+                        owned_scratch = try self.createAudioClampScratch(bytes, x.shape());
                     }
                     break :blk owned_scratch.?;
                 };
@@ -26614,7 +26700,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const positions = try self.allocator.alloc(usize, total_chunks);
         defer self.allocator.free(positions);
         for (positions, 0..) |*position, index| position.* = (index / chunks_per_token) % seq_len;
-        var pair = (try metal_runtime.decoderRuntimeApplyRopePair(self.provider_impl, .{
+        const pair = (try metal_runtime.decoderRuntimeApplyRopePair(self.provider_impl, .{
             .first = first_mt,
             .second = second_mt,
             .positions = positions,
@@ -26624,17 +26710,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .freq_scale = 1.0,
             .consecutive_pairs = false,
         })) orelse return null;
-        const first_ct = self.ctFromOwnedMetalTensor(pair.first) catch |err| {
-            pair.first.deinit();
-            pair.second.deinit();
-            return err;
-        };
-        const second_ct = self.ctFromOwnedMetalTensor(pair.second) catch |err| {
-            freeOp(self, first_ct);
-            pair.second.deinit();
-            return err;
-        };
-        return .{ .first = first_ct, .second = second_ct };
+        return try self.publishOwnedPair(pair.first, pair.second);
     }
 
     fn rmsNormHeadsRopeOp(
@@ -42137,6 +42213,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime.decoderRuntimeResidentLogitsSamplingSupported(self.provider_impl, request.*);
     }
 
+    fn publishOwnedPair(self: *MetalCompute, a: MetalTensor, b: MetalTensor) !ops.LinearNoBiasPairResult {
+        var second = b;
+        errdefer self.retireTemporaryWorkspaceValue(&second);
+        const first = self.ctFromOwnedMetalTensor(a) catch |err| {
+            var unpublished = a;
+            self.retireTemporaryWorkspaceValue(&unpublished);
+            return err;
+        };
+        errdefer freeOp(self, first);
+        return .{ .first = first, .second = try self.ctFromOwnedMetalTensor(second) };
+    }
+
     fn decoderRuntimeApplyLinearPairOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyLinearPairRequest) anyerror!?ops.LinearNoBiasPairResult {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         var input = try self.ownedMetalTensorFromCt(request.input);
@@ -42157,10 +42245,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.in_dim,
             request.out_dim,
         )) |pair| {
-            return .{
-                .first = try self.ctFromOwnedMetalTensor(pair.first),
-                .second = try self.ctFromOwnedMetalTensor(pair.second),
-            };
+            return try self.publishOwnedPair(pair.first, pair.second);
         }
         if (try metal_runtime.tryApplyDenseRuntimeLinearPair(
             self.provider_impl,
@@ -42171,10 +42256,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.in_dim,
             request.out_dim,
         )) |pair| {
-            return .{
-                .first = try self.ctFromOwnedMetalTensor(pair.first),
-                .second = try self.ctFromOwnedMetalTensor(pair.second),
-            };
+            return try self.publishOwnedPair(pair.first, pair.second);
         }
         if (dense_active_frame_pair) {
             self.timing_stats.metal_runtime_dense_pair_packed_fallbacks += 1;
@@ -54214,9 +54296,8 @@ test "embeddinggemma2 Metal audio storage admission survives wrappers and yields
                 const y = try cb.add(x, x);
                 cb.free(y);
                 try cb.decoderRuntimeSubmitAndWaitFrame();
-                var bank = try MetalTensor.deviceAllocate(compute.provider_impl.raw_decode_runtime.?, 16384, .private, &.{4096});
+                var bank = try compute.createAudioClampScratch(16384, &.{4096});
                 defer bank.deinit();
-                try compute.retainAudioClampBank(&bank);
                 if (limit >= 16 * 1024 * 1024) {
                     try std.testing.expect(try cb.audioStorage(true));
                     const view = MetalCompute.denseDeviceF32(x).?;
@@ -58232,7 +58313,10 @@ const PreparedDenseRegionFixture = struct {
                     compute.finishEngineOperation();
                 }
                 const prior_engine = cb.operationToken() orelse return error.ExpectedExplicitEngineOperation;
-                const private = (try physical.Pool.preparePrivateDecoderSourcesConsuming(&private_pool, .{ .slice = bindings[1..parameter_count] }, .{ .slice = &.{activation} })) orelse return error.MissingPreparedRoutes;
+                const private = (try physical.Pool.preparePrivateDecoderSourcesConsuming(&private_pool, .{ .slice = bindings[1..parameter_count] }, .{ .slice = &.{activation} })) orelse {
+                    std.debug.print("private projection coverage {any}, regions {d}\n", .{ private_pool.?.payload_coverage, private_pool.?.regions.len });
+                    return error.MissingPreparedRoutes;
+                };
                 defer private.release();
                 try std.testing.expect(private_pool == null);
                 try std.testing.expectEqual(@as(usize, 1), private.pool.regions.len);
@@ -58259,7 +58343,13 @@ const PreparedDenseRegionFixture = struct {
                 for (0..2) |_| {
                     const projected = try frame.executeProgramRegion(installed, bound_values);
                     for (projected, installed.outputs) |output, slot| try std.testing.expectEqual(bound_values[slot.slot.node].?, output.tensor);
-                    _ = try frame.executePreparedProgram(&cb, bound_values, graph.outputs.items[0], null, &.{ .total_sequence_len = 0, .query_sequence_len = 0, .kv_sequence_len = 0 });
+                    // Mixed decoder programs may have a final primitive after
+                    // the pair. A complete projection head publishes it here.
+                    for (installed.outputs) |slot| {
+                        if (slot.slot.node == graph.outputs.items[0]) break;
+                    } else {
+                        _ = try frame.executePreparedProgram(&cb, bound_values, graph.outputs.items[0], null, &.{ .total_sequence_len = 0, .query_sequence_len = 0, .kv_sequence_len = 0 });
+                    }
                 }
                 for (graph.outputs.items, expected) |node, wants| {
                     const actual = try cb.toFloat32(bound_values[node].?, a);
@@ -58437,6 +58527,21 @@ const PreparedDenseRegionFixture = struct {
                 try graph.markOutput(output);
                 expected[index] = try reference.toFloat32(reference_output, a);
                 produced += 1;
+            }
+            if (count == 2) {
+                var raw = ml.graph.Graph.init(a);
+                defer raw.deinit();
+                var raw_builder = ml.graph.Builder.init(&raw);
+                const raw_nodes = [_]ml.graph.NodeId{
+                    try raw_builder.parameter("x", shape),
+                    try raw_builder.parameter("q", weight_shape),
+                    try raw_builder.parameter("q.bias", bias_shape),
+                    try raw_builder.parameter("k", weight_shape),
+                };
+                const first = try raw_builder.matmul(raw_nodes[0], try raw_builder.transpose(raw_nodes[1], &.{ 1, 0 }));
+                try raw.markOutput(try raw_builder.add(first, raw_nodes[2]));
+                try raw.markOutput(try raw_builder.matmul(raw_nodes[0], try raw_builder.transpose(raw_nodes[3], &.{ 1, 0 })));
+                try runInstalled(cb, &raw, &raw_nodes, values[0..parameters], expected[0..count], false, true);
             }
             if (count == 2) {
                 const route = @import("../execution/kernel_route.zig");
@@ -58663,6 +58768,27 @@ const PreparedDenseRegionFixture = struct {
         const mutable_result = functions.ownedPayloadServices.?.input(cb.ptr, input_fact, shape);
         input_buf.mutable_state = false;
         try std.testing.expect(!try mutable_result);
+        {
+            var graph = ml.graph.Graph.init(a);
+            defer graph.deinit();
+            var builder = ml.graph.Builder.init(&graph);
+            const params = [_]ml.graph.NodeId{
+                try builder.parameter("x", shape),
+                try builder.parameter("q", ml.graph.Shape.init(.f32, &.{ 64, 64 })),
+                try builder.parameter("k", ml.graph.Shape.init(.f32, &.{ 64, 64 })),
+            };
+            for (params[1..]) |weight| {
+                const transpose = try builder.transpose(weight, &.{ 1, 0 });
+                try graph.markOutput(try builder.matmul(params[0], transpose));
+            }
+            try runInstalled(cb, &graph, &params, values[0..3], expected[0..2], false, true);
+            const first = graph.outputs.items[0];
+            graph.outputs.items[0] = try builder.relu(first);
+            const rectified = try a.dupe(f32, expected[0]);
+            defer a.free(rectified);
+            for (rectified) |*value| value.* = @max(value.*, 0);
+            try runInstalled(cb, &graph, &params, values[0..3], &.{ rectified, expected[1] }, false, true);
+        }
         for ([_]usize{ 2, 3 }) |projection_count| {
             var graph = ml.graph.Graph.init(a);
             defer graph.deinit();

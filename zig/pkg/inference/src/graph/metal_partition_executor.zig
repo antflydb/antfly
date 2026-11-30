@@ -1677,9 +1677,34 @@ pub const MetalPartitionExecutor = struct {
         var transient: ?RuntimeRegionPlan = null;
         defer if (transient) |*plan| plan.deinit(self.allocator);
         const plan = try self.runtimeRegionPlan(self.allocator, graph, nodes, graph.nodeCount(), reachable, last_use, null, &transient);
-        if (!plan.matches(nodes, graph.nodeCount()) or plan.elided_node_count != 0 or plan.pre_skipped_node_count != 0) return .backend_region;
+        if (!plan.matches(nodes, graph.nodeCount()) or plan.pre_skipped_node_count != 0) return .backend_region;
+        var paired_elisions: usize = 0;
         for (plan.regions_by_pos) |region| switch (region) {
             .none => {},
+            .raw_linear_bias => |bias| {
+                const pending = required_deferrals orelse return .backend_region;
+                try pending.append(.{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id });
+                try pending.append(.{ .producer = bias.dot.id, .consumer = bias.add_id });
+                paired_elisions += 1;
+            },
+            .raw_linear_bias_pair => |pair| {
+                const pending = required_deferrals orelse return .backend_region;
+                for ([_]RawLinearBiasPattern{ pair.first, pair.second }) |bias| {
+                    try pending.append(.{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id });
+                    try pending.append(.{ .producer = bias.dot.id, .consumer = bias.add_id });
+                }
+                try pending.append(.{ .producer = pair.first.dot.id, .consumer = pair.second.dot.id });
+                paired_elisions += 3;
+            },
+            .raw_linear_pair => |pair| {
+                const pending = required_deferrals orelse return .backend_region;
+                try pending.append(.{ .producer = pair.first.transpose_id, .consumer = pair.first.id });
+                try pending.append(.{ .producer = pair.second.transpose_id, .consumer = pair.second.id });
+                // The executor elides the second dot. Both outputs must be
+                // published by the very same assigned dispatch.
+                try pending.append(.{ .producer = pair.first.id, .consumer = pair.second.id });
+                paired_elisions += 1;
+            },
             .raw_linear_dot => |dot| {
                 // A planned transpose group must replace this exact edge.
                 const needed = transposes orelse return .backend_region;
@@ -1687,6 +1712,7 @@ pub const MetalPartitionExecutor = struct {
             },
             else => return .backend_region,
         };
+        if (plan.elided_node_count != paired_elisions) return .backend_region;
         for (nodes, 0..) |id, position| {
             if (!reachable[id] or graph.node(id).op == .parameter or graph.node(id).op == .constant) continue;
             if (plan.descriptorAt(position) != null or @import("../execution/metadata_alias.zig").Plan.lower(graph, id, .metal) != null) continue;
