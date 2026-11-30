@@ -29,7 +29,7 @@ const fixture = @import("pdf_integration_fixture");
 
 fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
     // Empty form with a footer in the image margin, faint mark, overlaid
-    // native text, extra paint, white-out, annotation, then a textless form.
+    // native text, extra paint, white-out, annotation, a textless form, rotation, split content, and media clipping.
     const source = .{ .data = fixture.empty_ruled_grid_pdf, .content_type = "application/pdf" };
     const Observer = struct {
         alloc: std.mem.Allocator,
@@ -39,8 +39,8 @@ fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
         fn end(_: *anyopaque) !void {}
         fn unit(ptr: *anyopaque, u: *document_extraction.Unit) !void {
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            const empty = self.mode == .auto and (self.seen == 0 or self.seen == 6);
-            if ((u.tables_json != null) != empty or !std.mem.eql(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), if (self.seen == 6) "" else "ID") or
+            const empty = self.mode == .auto and (self.seen == 0 or self.seen == 6 or self.seen == 7);
+            if ((u.tables_json != null) != empty or !std.mem.eql(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), if (self.seen == 6 or self.seen == 8) "" else "ID") or
                 !std.mem.eql(u8, u.method, if (empty) "pdf_text" else "pdf_ocr_pending")) return error.IntegrationWrongGridRoute;
             if (u.tables_json) |json| {
                 const fingerprints = @import("antfly_local_sources").storage_db_enrichment_document_unit_fingerprint;
@@ -56,7 +56,8 @@ fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
                 var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, json, .{});
                 defer parsed.deinit();
                 const grid = parsed.value.array.items[0].object;
-                if (grid.get("rows").?.integer != 3 or grid.get("columns").?.integer != 2 or grid.get("cells").?.array.items.len != 0) return error.IntegrationWrongGridGeometry;
+                const rotated = self.seen == 7;
+                if (grid.get("rows").?.integer != @as(i64, if (rotated) 2 else 3) or grid.get("columns").?.integer != @as(i64, if (rotated) 3 else 2) or grid.get("cells").?.array.items.len != 0) return error.IntegrationWrongGridGeometry;
             }
             self.seen += 1;
         }
@@ -67,10 +68,16 @@ fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
         var result = try document_extraction.extractDownloadedAlloc(alloc, source, "grid.pdf", config);
         defer result.deinit(alloc);
         for (result.units) |*u| try Observer.unit(&observer, u);
-        if (observer.seen != 7) return error.IntegrationWrongGridPageCount;
+        if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
         observer.seen = 0;
         try document_extraction.extractDownloadedStreaming(alloc, source, "grid.pdf", config, .{ .ptr = &observer, .on_begin = Observer.begin, .on_unit = Observer.unit, .on_end = Observer.end });
-        if (observer.seen != 7) return error.IntegrationWrongGridPageCount;
+        if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
+        if (mode == .auto) {
+            const client = @import("antfly_local_sources").storage_db_enrichment_document_extraction_client;
+            observer.seen = 0;
+            try client.extractDownloadedStreaming(alloc, source, "grid.pdf", "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"fixture\"}}}", "{}", .{ .ptr = &observer, .on_begin = Observer.begin, .on_unit = Observer.unit, .on_end = Observer.end });
+            if (observer.seen != 10) return error.IntegrationWrongGridPageCount;
+        }
     }
 }
 

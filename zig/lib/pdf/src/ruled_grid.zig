@@ -135,7 +135,13 @@ const State = struct {
 // Recognize a small, lossless subset of scanned pages. Unsupported paint,
 // clip, font operations, transformations or malformed operand lists fall back
 // to ordinary OCR. White rectangular borders may surround the image.
-pub const Plate = struct { box: Box, text_chars: usize };
+pub const Plate = struct { box: Box, text_chars: usize, text_bounds: std.ArrayList(Box) };
+
+fn validBox(box: Box) bool {
+    return std.math.isFinite(box.min_x) and std.math.isFinite(box.max_x) and
+        std.math.isFinite(box.min_y) and std.math.isFinite(box.max_y) and
+        box.min_x < box.max_x and box.min_y < box.max_y;
+}
 
 pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []const u8, font_name: ?[]const u8, cancellation: values.CancellationProbe) !?Plate {
     var scanner = syntax.Scanner.init(alloc, content);
@@ -150,7 +156,12 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
     var name: enum { none, image, font } = .none;
     var string = false;
     var in_text = false;
-    var font_selected = false;
+    var font_size: f64 = 0;
+    var line_x: f64 = 0;
+    var line_y: f64 = 0;
+    var advance_limit: f64 = 0;
+    var text_bounds: std.ArrayList(Box) = .empty;
+    defer text_bounds.deinit(alloc);
     var text_chars: usize = 0;
     var plate: ?Box = null;
     while (true) {
@@ -161,7 +172,10 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
         switch (token) {
             .eof => {
                 if (depth != 0 or n != 0 or name != .none or string or in_text or rect_count != 0) return null;
-                return .{ .box = plate orelse return null, .text_chars = text_chars };
+                const box = plate orelse return null;
+                const bounds = text_bounds;
+                text_bounds = .empty;
+                return .{ .box = box, .text_chars = text_chars, .text_bounds = bounds };
             },
             .integer, .real => {
                 if (n == numbers.len or string) return null;
@@ -175,10 +189,20 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
                 name = if (in_text and font_name != null and std.mem.eql(u8, v, font_name.?)) .font else if (!in_text and std.mem.eql(u8, v, image_name)) .image else return null;
             },
             .string => |v| {
-                if (!in_text or n != 0 or name != .none or string or !font_selected or v.len == 0) return null;
+                if (!in_text or n != 0 or name != .none or string or font_size == 0 or v.len == 0) return null;
+                const before = text_chars;
                 for (v) |c| {
                     if (c < 32 or c > 126) return null;
                     if (c != ' ') text_chars += 1;
+                }
+                // Printable ASCII in the three supported unmodified base fonts
+                // advances by less than two ems per glyph. Include overhang and
+                // descenders; extracted advance boxes alone need not enclose ink.
+                advance_limit += 2 * font_size * @as(f64, @floatFromInt(v.len));
+                if (text_chars != before) {
+                    const box = state.rect(line_x - font_size, line_y - 0.5 * font_size, advance_limit + 2 * font_size, 1.5 * font_size);
+                    if (!validBox(box)) return null;
+                    try text_bounds.append(alloc, box);
                 }
                 string = true;
             },
@@ -186,10 +210,11 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
                 const eq = std.mem.eql;
                 if (name == .font) {
                     if (!eq(u8, op, "Tf") or n != 1 or numbers[0] <= 0) return null;
-                    font_selected = true;
+                    font_size = numbers[0];
                 } else if (name == .image) {
                     if (!eq(u8, op, "Do") or n != 0 or plate != null or rect_count != 0) return null;
                     plate = state.rect(0, 0, 1, 1);
+                    if (!validBox(plate.?)) return null;
                 } else if (string) {
                     if (!eq(u8, op, "Tj")) return null;
                 } else if (eq(u8, op, "q") and !in_text and n == 0) {
@@ -212,6 +237,7 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
                 } else if (eq(u8, op, "re") and !in_text and n == 4) {
                     if (rect_count == 2 or numbers[2] <= 0 or numbers[3] <= 0) return null;
                     rects[rect_count] = state.rect(numbers[0], numbers[1], numbers[2], numbers[3]);
+                    if (!validBox(rects[rect_count])) return null;
                     rect_count += 1;
                 } else if ((eq(u8, op, "f") or eq(u8, op, "f*")) and !in_text and n == 0) {
                     if (!state.white or rect_count == 0) return null;
@@ -227,10 +253,17 @@ pub fn imagePlate(alloc: std.mem.Allocator, content: []const u8, image_name: []c
                     rect_count = 0;
                 } else if (eq(u8, op, "BT") and !in_text and n == 0) {
                     in_text = true;
-                    font_selected = false;
+                    font_size = 0;
+                    line_x = 0;
+                    line_y = 0;
+                    advance_limit = 0;
                 } else if (eq(u8, op, "ET") and in_text and n == 0) {
                     in_text = false;
-                } else if (!(eq(u8, op, "Td") and in_text and n == 2)) return null;
+                } else if (eq(u8, op, "Td") and in_text and n == 2) {
+                    line_x += numbers[0];
+                    line_y += numbers[1];
+                    advance_limit = 0;
+                } else return null;
                 string = false;
                 name = .none;
                 n = 0;
@@ -264,9 +297,16 @@ test "PDF grid proof rejects other paint, clipping, and partial white-out" {
     const a = std.testing.allocator;
     const image = "q 60 0 0 40 5 3 cm /Plate Do Q ";
     const label = "BT /Label 6 Tf 2 -8 Td (A B) Tj ET";
-    const plate = (try imagePlate(a, image ++ "1 g 0 0 80 80 re 5 3 60 40 re f* " ++ label, "Plate", "Label", .{})).?;
+    var plate = (try imagePlate(a, image ++ "1 g 0 0 80 80 re 5 3 60 40 re f* " ++ label, "Plate", "Label", .{})).?;
+    defer plate.text_bounds.deinit(a);
     try std.testing.expectEqual(@as(usize, 2), plate.text_chars);
     try std.testing.expectEqual(Box{ .min_x = 5, .min_y = 3, .max_x = 65, .max_y = 43 }, plate.box);
+    // A second Tj continues from the first show. Td moves from the line origin.
+    var labels = (try imagePlate(a, image ++ "BT /Label 6 Tf 4 5 Td (A) Tj (W) Tj 0 30 Td (B) Tj ET", "Plate", "Label", .{})).?;
+    defer labels.text_bounds.deinit(a);
+    try std.testing.expect(labels.text_bounds.items[1].max_x > labels.text_bounds.items[0].max_x);
+    try std.testing.expectEqual(labels.text_bounds.items[0].max_x, labels.text_bounds.items[2].max_x);
+    try std.testing.expectEqual(labels.text_bounds.items[0].min_y + 30, labels.text_bounds.items[2].min_y);
     inline for (.{ "0 g 4 3 3 3 re f", "1 g 1 1 100 100 re f", "1 g 3 3 6 7 re f*", "W n", "/Other Do", "/Plate Do", "/gs gs", "BI", "BT (unmapped) Tj ET", "BT /Unknown 4 Tf (label) Tj ET" }) |suffix| {
         try std.testing.expectEqual(null, try imagePlate(a, image ++ suffix, "Plate", "Label", .{}));
     }
