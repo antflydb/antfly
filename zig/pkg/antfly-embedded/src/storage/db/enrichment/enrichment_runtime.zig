@@ -7057,6 +7057,7 @@ const WorkerChunkCacheEntry = struct {
 };
 
 const WorkerChunkSource = struct {
+    seed_record_digest: ?[32]u8 = null,
     upstream_digest: ?[32]u8 = null,
     chunks: []const chunker_mod.Chunk,
     source_record_digest: ?[32]u8,
@@ -8041,6 +8042,22 @@ const ChunkPreparationMode = enum { worker, recovery };
 fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), probe: ?*const @import("inference_chunker").types.ChunkPage, prepared_sources: ?*PreparedDocumentSourceCache, provider: ?ChunkProvider, mode: ChunkPreparationMode) !WorkerChunkSource {
     if (!requestHasChunking(request)) return .{ .chunks = &.{}, .source_record_digest = null };
 
+    // A seed-only replacement can keep the primary bytes and producer recipe
+    // identical. Bind cached chunks and their publication to the exact record
+    // read for this name, including its absence.
+    const seed_chunks = @import("../artifact_seed_chunks.zig");
+    const seed_key = try seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
+    defer alloc.free(seed_key);
+    const record = try storeGetOptionalWithAllocator(runtime, alloc, seed_key, false);
+    defer if (record) |bytes| alloc.free(bytes);
+    const digest = if (record) |bytes| sourceRecordDigest(bytes) else null;
+    var result = try prepareRequestChunks(runtime, alloc, request, cache, probe, prepared_sources, provider, mode, record, digest);
+    result.seed_record_digest = digest;
+    return result;
+}
+
+fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, cache: *std.ArrayListUnmanaged(WorkerChunkCacheEntry), probe: ?*const @import("inference_chunker").types.ChunkPage, prepared_sources: ?*PreparedDocumentSourceCache, provider: ?ChunkProvider, mode: ChunkPreparationMode, seed_record: ?[]const u8, seed_digest: ?[32]u8) !WorkerChunkSource {
+    const seed_chunks = @import("../artifact_seed_chunks.zig");
     var upstream_raw: ?[]u8 = null;
     defer if (upstream_raw) |bytes| alloc.free(bytes);
     if (request.upstream_artifact_name.len != 0) {
@@ -8054,10 +8071,10 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
         upstream_raw = try storeGetOptionalWithAllocator(runtime, alloc, key, false);
     }
     const original_cache_key = try workerChunkCacheKey(alloc, request);
-    const cache_key = if (upstream_raw) |bytes| blk: {
+    const cache_key = if (upstream_raw != null or seed_digest != null) key: {
         defer alloc.free(original_cache_key);
-        const digest = sourceRecordDigest(bytes);
-        break :blk try workerChunkCacheTupleKeyAlloc(alloc, &.{ original_cache_key, &digest });
+        const upstream = if (upstream_raw) |bytes| sourceRecordDigest(bytes) else null;
+        break :key try workerChunkCacheTupleKeyAlloc(alloc, &.{ original_cache_key, if (upstream) |*value| value else "", if (seed_digest) |*value| value else "" });
     } else original_cache_key;
     errdefer alloc.free(cache_key);
 
@@ -8170,7 +8187,7 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
             defer alloc.free(document);
             const text = try extractEnrichmentSource(runtime, extractSourceText, alloc, document, request);
             defer if (text) |value| alloc.free(value);
-            const seeded = if (text) |value| try storedSeededChunksAlloc(runtime, alloc, request, value) else null;
+            const seeded = if (text) |value| try seed_chunks.chunksForInputAlloc(chunker_mod, alloc, seed_record, value, request) else null;
             const chunks = if (seeded) |value|
                 value
             else if (text) |value|
@@ -8194,6 +8211,18 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
         try @import("media_output.zig").stampTranscriptChunks(alloc, chunks, bytes, request.upstream_artifact_name);
         try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest });
         return .{ .chunks = chunks, .source_record_digest = source_digest };
+    }
+
+    // Seeded text collections also override a model-aware chunker. Resolve the
+    // text once when a record exists, before dispatching any provider work.
+    const seed_text = if (seed_record != null) try extractEnrichmentSource(runtime, extractSourceText, alloc, raw.?, request) else null;
+    defer if (seed_text) |text| alloc.free(text);
+    if (seed_text) |text| {
+        if (try seed_chunks.chunksForInputAlloc(chunker_mod, alloc, seed_record, text, request)) |seeded| {
+            errdefer chunker_mod.freeChunks(alloc, seeded);
+            try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .source_record_digest = source_digest });
+            return .{ .chunks = seeded, .source_record_digest = source_digest };
+        }
     }
 
     if (request.chunker_json.len != 0) {
@@ -8228,7 +8257,7 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
         }
     }
 
-    const source_text = try extractEnrichmentSource(runtime, extractSourceText, alloc, raw.?, request) orelse {
+    const source_text = (if (seed_record != null) seed_text else try extractEnrichmentSource(runtime, extractSourceText, alloc, raw.?, request)) orelse {
         const empty = try alloc.alloc(chunker_mod.Chunk, 0);
         try cache.append(alloc, .{
             .key = cache_key,
@@ -8237,13 +8266,7 @@ fn getOrCreateRequestChunksWithProvider(runtime: *EnrichmentRuntime, alloc: Allo
         });
         return .{ .chunks = empty, .source_record_digest = source_digest };
     };
-    defer alloc.free(source_text);
-
-    if (try storedSeededChunksAlloc(runtime, alloc, request, source_text)) |seeded| {
-        errdefer chunker_mod.freeChunks(alloc, seeded);
-        try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .source_record_digest = sourceRecordDigest(raw.?) });
-        return .{ .chunks = seeded, .source_record_digest = source_digest };
-    }
+    defer if (seed_record == null) alloc.free(source_text);
 
     const activity_indexes = runtime.index_manager.vectorIndexesForChunk(alloc, requestArtifactName(request)) catch null;
     defer if (activity_indexes) |names| freeOwnedIndexNames(alloc, names);
@@ -8315,17 +8338,6 @@ fn storedSeededUnitChunksAlloc(runtime: *EnrichmentRuntime, alloc: Allocator, do
     const record = try storeGetOptionalAllocWithRetry(runtime, key);
     defer if (record) |bytes| runtime.alloc.free(bytes);
     return try seed_chunks.unitChunksForAlloc(chunker_mod, alloc, record, unit.unit_id, unit.text, config);
-}
-
-/// An accepted chunk seed is the chunk producer's output while its input is
-/// unchanged (`artifact_seed_chunks.zig`): replays keep the seeded set.
-fn storedSeededChunksAlloc(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, source_text: []const u8) !?[]chunker_mod.Chunk {
-    const seed_chunks = @import("../artifact_seed_chunks.zig");
-    const key = try seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
-    defer alloc.free(key);
-    const record = try storeGetOptionalAllocWithRetry(runtime, key);
-    defer if (record) |bytes| runtime.alloc.free(bytes);
-    return try seed_chunks.chunksForInputAlloc(chunker_mod, alloc, record, source_text, request);
 }
 
 /// Settled pages retain coordinates and receipts, while the accepted artifact
@@ -38071,13 +38083,23 @@ fn processChunkText(
     const desired_chunk_keys = try chunkKeysForChunks(runtime.alloc, request.doc_key, artifact_name, chunks);
     defer freeKeyList(runtime.alloc, desired_chunk_keys);
     const desired_stored_chunk_keys: []const []const u8 = if (persist_chunks) desired_chunk_keys else &.{};
+    const seed_key = try @import("../artifact_seed_chunks.zig").keyAlloc(runtime.alloc, request.doc_key, artifact_name);
+    defer runtime.alloc.free(seed_key);
+    const guard = LocalSourceFence{
+        .doc_key = request.doc_key,
+        .digest = chunk_source.source_record_digest,
+        .artifact_key = seed_key,
+        .artifact_fence = .{ .digest = chunk_source.seed_record_digest },
+        .upstream_name = request.upstream_artifact_name,
+        .upstream_digest = chunk_source.upstream_digest,
+    };
     const stale_chunk_keys = try deleteStaleChunkArtifacts(
         runtime,
         request.doc_key,
         artifact_name,
         desired_stored_chunk_keys,
         desired_chunk_keys,
-        .{ .doc_key = request.doc_key, .digest = chunk_source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = chunk_source.upstream_digest },
+        guard,
     );
     defer freeKeyList(runtime.alloc, stale_chunk_keys);
     // Graph reconciliation consumes the artifact journal, not the vector/text
@@ -38117,7 +38139,7 @@ fn processChunkText(
                 try writes.append(runtime.alloc, .{ .key = key, .value = &witnesses[i] });
             }
         }
-        try storePutBatchGuardedWithRetry(runtime, writes.items, &.{}, .{ .doc_key = request.doc_key, .digest = chunk_source.source_record_digest, .upstream_name = request.upstream_artifact_name, .upstream_digest = chunk_source.upstream_digest });
+        try storePutBatchGuardedWithRetry(runtime, writes.items, &.{}, guard);
         for (prepared_chunks.?.mutations) |write| {
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, write.key);
         }
@@ -57582,7 +57604,7 @@ test "a late asset result is fenced by output accepted while it was produced" {
     try std.testing.expectEqualStrings("regenerated summary", published);
 }
 
-test "generic scalar chunks reject stale upstream and fence publication" {
+test "generic scalar chunks reject stale upstream and fence seed replacements" {
     const alloc = std.testing.allocator;
     var backend = mem_backend.Backend.init(alloc, .{});
     defer backend.close();
@@ -57647,6 +57669,24 @@ test "generic scalar chunks reject stale upstream and fence publication" {
     const accepted = try getOrCreateRequestChunksWithProbe(&runtime, request, &cache, null, null);
     try std.testing.expectEqual(@as(usize, 1), accepted.chunks.len);
     try std.testing.expectEqual(sourceRecordDigest(old_parent), accepted.source_record_digest.?);
+    const seed_chunks = @import("../artifact_seed_chunks.zig");
+    const seed_key = try seed_chunks.keyAlloc(alloc, "doc", "chunks");
+    defer alloc.free(seed_key);
+    const record = try seed_chunks.encodeAlloc(alloc, seed_chunks.inputDigest(bytes, request), &.{});
+    defer alloc.free(record);
+    try storePutWithRetry(&runtime, seed_key, record);
+    try std.testing.expectError(error.EnrichmentSourceChanged, storePutBatchGuarded(&runtime, &.{}, &.{}, .{
+        .doc_key = "doc",
+        .digest = accepted.source_record_digest,
+        .artifact_key = seed_key,
+        .artifact_fence = .{ .digest = accepted.seed_record_digest },
+    }));
+    const replaced = try getOrCreateRequestChunksWithProbe(&runtime, request, &cache, null, null);
+    try std.testing.expectEqual(@as(usize, 0), replaced.chunks.len);
+    var sibling = request;
+    sibling.artifact_name = "other";
+    const generated = try getOrCreateRequestChunksWithProbe(&runtime, sibling, &cache, null, null);
+    try std.testing.expectEqual(@as(usize, 1), generated.chunks.len);
     // A parent update after preparation must also fail in the publication txn.
     try storePutWithRetry(&runtime, parent_key, new_parent);
     try std.testing.expectError(error.EnrichmentSourceChanged, storePutBatchGuarded(&runtime, &.{}, &.{}, .{ .doc_key = "doc", .digest = accepted.source_record_digest, .upstream_name = "units", .upstream_digest = accepted.upstream_digest }));
