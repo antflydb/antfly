@@ -2562,10 +2562,7 @@ pub const NativeGenerationPipeline = struct {
     /// The model's open projector file for Gemma media prompts. Null makes
     /// the pipeline open (and parse) the projector for the request.
     projector_store: ?*gemma4_projector.ProjectorStore = null,
-    projector_mapping_admission: ?struct {
-        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
-        mapped_bytes: usize,
-    } = null,
+    projector_mapping_admission: ?ComputeBackend.AuxiliaryWeights.Admission = null,
     /// Preserve cached acquisition failures for media without penalizing a
     /// text-only request or retrying through an unbound pathname fallback.
     projector_store_error: ?anyerror = null,
@@ -3316,16 +3313,8 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (request_projector) |store| store.close();
                     const projector = if (self.projector_store != null) self.projector_store else request_projector;
-                    const mapping_scope = if (comptime @import("build_options").enable_metal) scoped: {
-                        const store = projector orelse break :scoped null;
-                        const admission = self.projector_mapping_admission orelse break :scoped null;
-                        if (store.owns_gguf) break :scoped null;
-                        break :scoped @import("../ops/metal_compute.zig").MetalCompute.bindAdmittedProjectorMapping(&self.cb, store.gguf, admission.lease, admission.mapped_bytes);
-                    } else null;
-                    defer if (comptime @import("build_options").enable_metal) {
-                        if (mapping_scope) |scope| scope.deinit();
-                    };
-                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&self.cb, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
+                    const media_backend = self.cb.forAuxiliaryWeights(if (projector) |store| if (!store.owns_gguf) store.gguf else null else null, self.projector_mapping_admission);
+                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&media_backend, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
                     defer if (projected_video) |*video| video.deinit();
                     var compiled_images = if (pjrt_session != null and images.len != 0)
                         try @import("../execution/media_projection.zig").companionImages(pjrt_session.?, allocator, images, self.execution_control)
@@ -3333,7 +3322,7 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (compiled_images) |*projected| projected.deinit();
                     var native_images = if (pjrt_session == null)
-                        try gemma4_projector.PromptImageInput.begin(&self.cb, allocator, projector.?, images)
+                        try gemma4_projector.PromptImageInput.begin(&media_backend, allocator, projector.?, images)
                     else
                         null;
                     defer if (native_images) |*projected| projected.deinit();
@@ -3343,7 +3332,7 @@ pub const NativeGenerationPipeline = struct {
                     defer if (native_images) |*projected| projected.releaseHost();
                     const image_rows: ?decoder_prefill.ProjectedInputRows = if (projected_video) |*video| video.images.promptRows() else if (compiled_images) |*projected| projected.promptRows() else if (native_images) |*projected| try projected.rows() else null;
                     var projected_audio = if (audio_clips.len > 0)
-                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, audio_clips, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&self.cb, allocator, projector.?, audio_clips))
+                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, audio_clips, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, audio_clips))
                     else
                         null;
                     defer if (projected_audio) |*projected| projected.deinit();

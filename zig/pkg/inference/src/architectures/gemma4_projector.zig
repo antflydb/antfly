@@ -874,12 +874,10 @@ const ProjectorWeights = struct {
 
     fn residentWeight(self: *const ProjectorWeights, name: []const u8) !CT {
         const model_owned = if (self.owner) |owner| !owner.owns_gguf else false;
-        if (@import("build_options").enable_metal and self.cb.kind() == .metal and
-            (model_owned or platform.env.getenvBool("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR")))
-        {
-            if (self.gguf) |projector_source| {
-                const metal = @import("../ops/metal_compute.zig").MetalCompute;
-                return (try metal.borrowProjectorWeight(self.cb, projector_source, name)) orelse error.MissingWeight;
+        if (self.cb.auxiliaryWeights()) |provider| {
+            if (self.gguf) |source_store| {
+                if (model_owned or platform.env.getenvBool("ANTFLY_INFERENCE_METAL_RESIDENT_PROJECTOR"))
+                    return (try provider.borrow(self.cb, source_store, name)) orelse error.MissingWeight;
             }
         }
         var buffer: [256]u8 = undefined;
@@ -912,10 +910,9 @@ const ProjectorWeights = struct {
     fn weightCt(self: *ProjectorWeights, tensor_name: []const u8) !CT {
         if (self.require_resident_weights) return self.cb.getWeight(tensor_name);
         if (self.owner) |owner| {
-            if (@import("build_options").enable_metal and self.cb.kind() == .metal and !owner.owns_gguf) {
-                const metal = @import("../ops/metal_compute.zig").MetalCompute;
-                if (try metal.borrowProjectorWeight(self.cb, owner.gguf, tensor_name)) |weight| return weight;
-            }
+            if (!owner.owns_gguf) if (self.cb.auxiliaryWeights()) |provider| {
+                if (try provider.borrow(self.cb, owner.gguf, tensor_name)) |weight| return weight;
+            };
         }
         if (try self.cudaCachedWeight(tensor_name, null)) |weight| return weight;
         if (self.gguf) |gguf| {

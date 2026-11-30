@@ -2182,6 +2182,9 @@ pub const ComputeBackend = struct {
     execution_control: ?InferenceExecutionControl = null,
     /// Borrowed from this synchronous invocation only. It is installed only
     /// on a local header by a typed owner; ptr/vtable/affinity remain unchanged.
+    /// Synchronous attribution on the media producer's local header. Model
+    /// storage and the admitting request outlive every weight lookup.
+    mapped_auxiliary_weights: ?*const AuxiliaryWeights.Store = null,
     call_context: ?*const @import("../execution/invocation_context.zig").Context = null,
     embedding_stage: ?*const EmbeddingStageControl = null,
     native_weight_cache: ?*const NativeWeightCacheControl = null,
@@ -2214,6 +2217,7 @@ pub const ComputeBackend = struct {
         var durable = self;
         durable.execution_control = null;
         durable.call_context = null;
+        durable.mapped_auxiliary_weights = null;
         durable.embedding_stage = null;
         durable.native_weight_cache = null;
         durable.execution_budget = null;
@@ -2225,6 +2229,22 @@ pub const ComputeBackend = struct {
         durable.execution_cleanup = null;
         durable.execution_release = null;
         return durable;
+    }
+
+    pub const AuxiliaryWeights = @import("kernel_backend.zig").AuxiliaryWeights;
+    pub fn auxiliaryWeights(self: *const ComputeBackend) ?*const AuxiliaryWeights {
+        const kernels = self.vtable.kernels orelse return null;
+        if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(self.vtable)) return null;
+        return kernels.auxiliary_weights;
+    }
+    pub fn forAuxiliaryWeights(self: ComputeBackend, source: ?*const AuxiliaryWeights.Store, admission: ?AuxiliaryWeights.Admission) ComputeBackend {
+        var media = self;
+        media.mapped_auxiliary_weights = null;
+        const store = source orelse return media;
+        const funding = admission orelse return media;
+        const provider = self.auxiliaryWeights() orelse return media;
+        if (provider.acceptsMapping(&self, store, funding)) media.mapped_auxiliary_weights = store;
+        return media;
     }
 
     pub fn checkExecutionControl(self: *const ComputeBackend) !void {
@@ -8216,9 +8236,11 @@ test "durable backend header strips all synchronous borrows without invoking hoo
     var budget = runtime.tier.memory.RunBudget.init(.{});
     const context = @import("../execution/invocation_context.zig").Context{ .cleanup = .{} };
     const stage = EmbeddingStageControl{ .ptr = &endpoint, .pause_fn = Probe.pause, .resume_fn = Probe.pause, .cleanup_fn = Probe.cleanup };
-    const local = ComputeBackend{ .ptr = &endpoint, .vtable = &table, .execution_control = .{ .check_fn = Probe.check }, .call_context = &context, .embedding_stage = &stage, .execution_budget = &budget, .execution_budget_bind = Probe.bind, .execution_owner = 17, .execution_batch_rows = Probe.rows, .execution_batch_drain = Probe.pause, .execution_enter = Probe.enter, .execution_cleanup = Probe.leave, .execution_release = Probe.leave };
+    var mapping: ComputeBackend.AuxiliaryWeights.Store = undefined;
+    const local = ComputeBackend{ .mapped_auxiliary_weights = &mapping, .ptr = &endpoint, .vtable = &table, .execution_control = .{ .check_fn = Probe.check }, .call_context = &context, .embedding_stage = &stage, .execution_budget = &budget, .execution_budget_bind = Probe.bind, .execution_owner = 17, .execution_batch_rows = Probe.rows, .execution_batch_drain = Probe.pause, .execution_enter = Probe.enter, .execution_cleanup = Probe.leave, .execution_release = Probe.leave };
     const copy = local.withoutSynchronousBorrows();
     try std.testing.expect(copy.ptr == local.ptr and copy.vtable == local.vtable);
+    try std.testing.expect(copy.mapped_auxiliary_weights == null and local.mapped_auxiliary_weights == &mapping);
     try std.testing.expect(copy.execution_control == null and copy.call_context == null and copy.embedding_stage == null);
     try std.testing.expect(copy.execution_budget == null and copy.execution_budget_bind == null and copy.execution_owner == 0);
     try std.testing.expect(copy.execution_batch_rows == null and copy.execution_batch_drain == null and copy.execution_enter == null and copy.execution_cleanup == null and copy.execution_release == null);

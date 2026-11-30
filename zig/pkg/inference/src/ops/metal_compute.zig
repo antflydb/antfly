@@ -1516,32 +1516,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         _ = preparedBackendIdentity(cb) orelse return null;
         return parameterIdentity(toBuf(tensor));
     }
-    pub const ProjectorMappingScope = struct {
-        compute: *MetalCompute,
-
-        pub fn deinit(self: ProjectorMappingScope) void {
-            self.compute.admitted_projector_mapping = null;
-        }
-    };
-
-    /// The request retains both the lease and the model through this scope.
-    pub fn bindAdmittedProjectorMapping(
-        cb: *const ops.ComputeBackend,
-        source: *@import("../models/tensor_store.zig").GgufStore,
-        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
-        admitted_mapping_bytes: usize,
-    ) ?ProjectorMappingScope {
-        _ = preparedBackendIdentity(cb) orelse return null;
+    fn acceptsAuxiliaryMapping(cb: *const ops.ComputeBackend, source: *const ops.ComputeBackend.AuxiliaryWeights.Store, funding: ops.ComputeBackend.AuxiliaryWeights.Admission) bool {
+        _ = preparedBackendIdentity(cb) orelse return false;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const store = self.data.tensor_store orelse return null;
-        const cache = self.data.tier_cache orelse return null;
-        const admission = cache.admission orelse return null;
-        if (self.admitted_projector_mapping != null or store.auxiliaryGgufStore() != source or
-            lease.controller != admission.controller or source.mmap_region == null) return null;
-        const mapping = source.tensorStore().ggufArtifactBytes() orelse return null;
-        if (mapping.len == 0 or mapping.len != admitted_mapping_bytes or lease.amounts.host_weight_bytes < admitted_mapping_bytes) return null;
-        self.admitted_projector_mapping = source;
-        return .{ .compute = self };
+        const store = self.data.tensor_store orelse return false;
+        const cache = self.data.tier_cache orelse return false;
+        const admission = cache.admission orelse return false;
+        const auxiliary = store.auxiliaryGgufStore() orelse return false;
+        if (auxiliary != source or funding.lease.controller != admission.controller or auxiliary.mmap_region == null) return false;
+        const mapping = auxiliary.tensorStore().ggufArtifactBytes() orelse return false;
+        return mapping.len != 0 and mapping.len == funding.mapped_bytes and funding.lease.amounts.host_weight_bytes >= mapping.len;
     }
 
     fn borrowAdmittedNativeProjectorWeight(self: *MetalCompute, store: @import("../models/tensor_store.zig").TensorStore, source: *const @import("../models/tensor_store.zig").GgufStore, name: []const u8) !?CT {
@@ -1574,12 +1558,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return handle;
     }
 
-    pub fn borrowProjectorWeight(cb: *const ops.ComputeBackend, source: *const @import("../models/tensor_store.zig").GgufStore, name: []const u8) !?CT {
+    fn borrowAuxiliaryWeight(cb: *const ops.ComputeBackend, source: *const @import("../models/tensor_store.zig").GgufStore, name: []const u8) !?CT {
         _ = preparedBackendIdentity(cb) orelse return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const store = self.data.tensor_store orelse return null;
         if (!store.resolvesAuxiliaryTensor(source, name)) return null;
-        if (self.admitted_projector_mapping == source) {
+        if (cb.mapped_auxiliary_weights == source) {
             try cb.checkExecutionControl();
             if (try self.borrowAdmittedNativeProjectorWeight(store, source, name)) |weight| return weight;
         }
@@ -2091,7 +2075,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     embedding_bindings_enabled: bool = false,
     embedding_workspace: ?*@import("metal_embedding_bindings.zig").Workspace = null,
     embedding_vision_workspace: ?*@import("metal_embedding_bindings.zig").VisionWorkspace = null,
-    admitted_projector_mapping: ?*const @import("../models/tensor_store.zig").GgufStore = null,
     data: *WeightStore,
     provider: if (false) ?mlx_quant.Provider else void =
         if (false) null else {},
@@ -42985,7 +42968,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return supportsAssignedDescriptor(descriptor);
     }
 
-    const kernel_backend_impl: ops.KernelBackend = .{ .stage_storage = &.{ .domain = .device, .upload_usage = .host_input, .gather = .{ .fill = gatherIntoMappedStorage }, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } }, .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
+    const kernel_backend_impl: ops.KernelBackend = .{ .auxiliary_weights = &.{ .acceptsMapping = acceptsAuxiliaryMapping, .borrow = borrowAuxiliaryWeight }, .stage_storage = &.{ .domain = .device, .upload_usage = .host_input, .gather = .{ .fill = gatherIntoMappedStorage }, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } }, .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
 
     const vtable_impl: ops.ComputeBackend.VTable = blk: {
         var vt = native_compute_mod.vtable_impl;

@@ -111,6 +111,18 @@ pub const StageStorage = struct {
     }
 };
 
+/// Model-owned auxiliary weights are borrowed only through the request's
+/// admitted mapping. Providers validate the concrete model and lease.
+pub const AuxiliaryWeights = struct {
+    pub const Store = @import("../models/tensor_store.zig").GgufStore;
+    pub const Admission = struct {
+        lease: *const @import("../runtime/tier/memory.zig").AdmissionLease,
+        mapped_bytes: usize,
+    };
+    acceptsMapping: *const fn (*const ops.ComputeBackend, *const Store, Admission) bool,
+    borrow: *const fn (*const ops.ComputeBackend, *const Store, []const u8) anyerror!?CT,
+};
+
 pub const VTable = struct {
     /// Canonical full compute-table identity. Copying ordinary math callbacks
     /// does not silently inherit an equivalent native physical program.
@@ -121,6 +133,7 @@ pub const VTable = struct {
     }
     implementation_table: ?*const anyopaque = null,
     stage_storage: ?*const StageStorage = null,
+    auxiliary_weights: ?*const AuxiliaryWeights = null,
     ownedPayloadServices: ?*const OwnedPayloadServices = null,
     decoderWorkspace: ?*const DecoderWorkspace = null,
     denseDecoder: ?*const DenseDecoderServices = null,
