@@ -57,6 +57,7 @@ pub const Capture = struct {
     dag_bindings: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
+    dag_graph_key_bytes: usize = 0,
     dag_source_mutation: bool = false,
     dag_fence_changed: bool = false,
     staging: bool = false,
@@ -195,6 +196,10 @@ pub const Capture = struct {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
+                const limits: @import("../graph/dag_validation.zig").Limits = .{};
+                if (self.dag_graph_preimages.count() == limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
+                    return error.GraphConstraintCapacity;
+
                 const raw: ?[]const u8 = txn.get(key) catch |err| blk: {
                     if (err != error.NotFound) return err;
                     break :blk null;
@@ -203,6 +208,7 @@ pub const Capture = struct {
                 const owned_key = try alloc.dupe(u8, key);
                 errdefer alloc.free(owned_key);
                 try self.dag_graph_preimages.put(alloc, owned_key, generation);
+                self.dag_graph_key_bytes += key.len;
             }
         }
         const artifact = publication.guardedOutputKey(key);
@@ -269,6 +275,26 @@ pub const Capture = struct {
         if (result.found_existing) alloc.free(document);
     }
 
+    /// Collect the final topology-relevant preimages and afterimages from
+    /// the staged writer. Returned keys borrow the capture's storage.
+    pub fn collectDagArtifactChanges(self: *const Capture, alloc: std.mem.Allocator, txn: anytype, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.ArtifactChange {
+        if (self.poisoned) return error.RetainedEffectsTransactionFailed;
+        try budget.consume(.requests, self.dag_graph_preimages.count());
+        try budget.consume(.bytes, self.dag_graph_key_bytes);
+        const changes = try alloc.alloc(dag_effects.ArtifactChange, self.dag_graph_preimages.count());
+        errdefer alloc.free(changes);
+        var graph = self.dag_graph_preimages.iterator();
+        for (changes) |*change| {
+            const item = graph.next().?;
+            const raw: ?[]const u8 = txn.get(item.key_ptr.*) catch |err| blk: {
+                if (err != error.NotFound) return err;
+                break :blk null;
+            };
+            change.* = .{ .key = item.key_ptr.*, .before = item.value_ptr.*, .after = try dag_effects.artifactGeneration(raw) };
+        }
+        return changes;
+    }
+
     /// Called after retained capture; its native clock advance, if any, is
     /// reused. The caller temporarily suppresses retained metadata observation
     /// while this helper stages only the revision sidecars and native clock.
@@ -291,18 +317,7 @@ pub const Capture = struct {
                 }
             };
             var budget: validation.Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
-            try budget.consume(.requests, self.dag_graph_preimages.count());
-            const changes = try scratch.alloc(dag_effects.ArtifactChange, self.dag_graph_preimages.count());
-            var graph = self.dag_graph_preimages.iterator();
-            for (changes) |*change| {
-                const item = graph.next().?;
-                try budget.consume(.bytes, item.key_ptr.*.len);
-                const raw: ?[]const u8 = txn.get(item.key_ptr.*) catch |err| blk: {
-                    if (err != error.NotFound) return err;
-                    break :blk null;
-                };
-                change.* = .{ .key = item.key_ptr.*, .before = item.value_ptr.*, .after = try dag_effects.artifactGeneration(raw) };
-            }
+            const changes = try self.collectDagArtifactChanges(scratch, txn, &budget);
             self.staging = true;
             defer self.staging = false;
             const Handle = switch (@typeInfo(@TypeOf(txn))) {
