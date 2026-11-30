@@ -18940,6 +18940,7 @@ fn searchDenseInternal(
             profile.hbc_leaf_payload_missing = profiled.profile.leaf_payload_missing;
             profile.hbc_native_leaf_scan_hits = profiled.profile.native_leaf_scan_hits;
             profile.hbc_native_leaf_scan_fallbacks = profiled.profile.native_leaf_scan_fallbacks;
+            profile.hbc_fallback_leaf_score_ns = profiled.profile.fallback_leaf_score_ns;
             profile.hbc_subgroup_leaves_scored = profiled.profile.subgroup_leaves_scored;
             profile.hbc_subgroup_vectors_skipped = profiled.profile.subgroup_vectors_skipped;
             profile.hbc_subgroup_compact_groups_scored = profiled.profile.subgroup_compact_groups_scored;
@@ -20333,18 +20334,12 @@ test "one percent native filter routes through integrated dense search exactly" 
     const path_z = try alloc.dupeSentinel(u8, path, 0);
     defer alloc.free(path_z);
 
-    const index = try alloc.create(hbc_mod.HBCIndex);
-    errdefer alloc.destroy(index);
-    index.* = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
+    var index = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
         .dims = dims,
         .leaf_size = 128,
         .branching_factor = 16,
     });
-    var index_owned = true;
-    defer if (index_owned) {
-        index.close();
-        alloc.destroy(index);
-    };
+    defer index.close();
 
     const vectors = try alloc.alloc(f32, active_count * dims);
     defer alloc.free(vectors);
@@ -20372,13 +20367,8 @@ test "one percent native filter routes through integrated dense search exactly" 
         .external = false,
         .chunk_name = null,
         .embedding_name = null,
-        .index = index,
+        .index = &index,
     };
-    index_owned = false;
-    defer {
-        entry.index.close();
-        alloc.destroy(entry.index);
-    }
 
     const Harness = struct {
         entry: *index_manager_mod.IndexManager.DenseIndex,
@@ -20464,6 +20454,10 @@ test "one percent native filter routes through integrated dense search exactly" 
     harness.include_ids = filter_ids;
     harness.exclude_ids = filter_ids[filter_ids.len - 3 .. filter_ids.len - 2];
     var predicate: types.NativeKeyPredicate = .{ .ptr = &harness, .allows = Harness.unexpectedAllows, .select_dense = Harness.selectDense };
+    // These single-threaded cases exercise exact predicate semantics. Give
+    // each case the same cold planner state; the measured route selection
+    // tests exercise the feedback from previous requests independently.
+    index.dense_route_cost = .{};
     var native = try searchDenseProfiled(alloc, .{
         .index_name = "dense",
         .limit = result_count,
@@ -20490,6 +20484,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     var paging_executor = executor;
     paging_executor.exact_dense_search = Harness.exact;
     paging_executor.filter_candidate_presence = true;
+    index.dense_route_cost = .{};
     var page = try searchDenseProfiled(alloc, .{
         .index_name = "dense",
         .limit = result_count,
@@ -20515,6 +20510,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     for (0..rounds) |_| {
         for ([_]bool{ false, true }, &elapsed) |accept, *time| {
             broad = accept;
+            index.dense_route_cost = .{};
             const start = platform_time.monotonicNs();
             var mixed = try searchDenseProfiled(alloc, .{
                 .index_name = "dense",
@@ -20787,6 +20783,13 @@ fn logBenchDenseQueryProfile(
             profile.lookup_doc_key_hits,
         },
     );
+    std.log.info("antfly_bench_dense_leaf_timing index={s} native_leaf_lookup_us={d} leaf_score_us={d} fallback_leaf_score_us={d} child_expand_us={d}", .{
+        req.index_name orelse "",
+        nsToUs(profile.hbc_native_leaf_lookup_ns),
+        nsToUs(profile.hbc_leaf_score_ns),
+        nsToUs(profile.hbc_fallback_leaf_score_ns),
+        nsToUs(profile.hbc_child_expand_ns),
+    });
     if (profile.hbc_filter_candidates > 0 or profile.hbc_filter_metadata_batches > 0) {
         std.log.info(
             "antfly_bench_dense_query_filter index={s} candidates={d} rejected={d} metadata_batches={d} metadata_batch_us={d}",

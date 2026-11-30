@@ -355,6 +355,7 @@ pub const IndexBackendOptions = struct {
 };
 
 pub const CoreOpenOptions = struct {
+    opening_indexes: bool = false,
     map_size: usize = 256 * 1024 * 1024,
     no_sync: bool = false,
     read_only: bool = false,

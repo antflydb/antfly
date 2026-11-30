@@ -1409,17 +1409,28 @@ pub const Store = struct {
     /// The caller must own startup/publication exclusion from unpublished
     /// block builders; observational Store.open calls never invoke this.
     pub fn reclaimUnreferencedFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(false);
+    }
+
+    /// The exclusive startup owner can also reclaim unpublished temporary files.
+    pub fn reclaimStartupFiles(self: *const Store) !ReclaimStats {
+        return self.reclaimFiles(true);
+    }
+
+    fn reclaimFiles(self: *const Store, include_temporary: bool) !ReclaimStats {
         const names = try self.storage.listFileNamesAlloc(self.alloc, self.root_dir);
         defer lsm_backend.Storage.freeFileNames(self.alloc, names);
         var stats: ReclaimStats = .{};
         for (names) |name| {
-            if (!isManagedArtifactName(name) or self.artifactNameIsLive(name)) continue;
+            const temporary = include_temporary and isTemporaryArtifactName(name);
+            if (!temporary and (!isManagedArtifactName(name) or self.artifactNameIsLive(name))) continue;
             stats.observed_debt += 1;
             const path = try std.fs.path.join(self.alloc, &.{ self.root_dir, name });
             defer self.alloc.free(path);
             self.storage.deleteFileAbsolute(path) catch |err| switch (err) {
                 error.FileNotFound => {},
-                else => {
+                else => |cause| {
+                    if (temporary) return cause;
                     stats.remaining_debt += 1;
                     continue;
                 },
@@ -1452,11 +1463,8 @@ pub const Store = struct {
             return false;
         }
         const identity = parseBlockIdentity(name) orelse return false;
-        for (self.manifest_segments) |descriptor| {
-            if (descriptor.generation == identity.generation and descriptor.shard_id == identity.shard_id)
-                return true;
-        }
-        return false;
+        // Manifest validation and publication both enforce generation/shard order.
+        return std.sort.binarySearch(vector_manifest.Segment, self.manifest_segments, identity, BlockIdentity.compare) != null;
     }
 
     /// Builds a complete shared base from authoritative embedding artifacts
@@ -4695,7 +4703,10 @@ fn openInternalWithState(
     }
     const readers = try alloc.alloc(vector_block.Reader, blocks.len);
     errdefer alloc.free(readers);
-    if (retain_blocks) for (store.manifest_segments) |descriptor| {
+    if (blocks.len >= 64 and previous == null and validated.len == 0 and store.storage.vtable.direct_immutable_mapping) {
+        if (try openColdMappedBlocks(&store, blocks, readers)) block_count = blocks.len;
+    }
+    if (retain_blocks and block_count == 0) for (store.manifest_segments) |descriptor| {
         if (previous) |old| {
             if (reusableBlockIndex(old, descriptor)) |old_index| {
                 blocks[block_count] = old.blocks[old_index].retain();
@@ -4814,6 +4825,11 @@ fn openInternalWithState(
 const BlockIdentity = struct {
     generation: u64,
     shard_id: u32,
+
+    fn compare(self: BlockIdentity, segment: vector_manifest.Segment) std.math.Order {
+        const by_generation = std.math.order(self.generation, segment.generation);
+        return if (by_generation == .eq) std.math.order(self.shard_id, segment.shard_id) else by_generation;
+    }
 };
 
 fn isManagedArtifactName(name: []const u8) bool {
@@ -4866,6 +4882,7 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try storage.writeFileAbsolute("/vector-gc/wal-99.afvw", "orphan");
     try storage.writeFileAbsolute("/vector-gc/unmanaged", "keep");
 
+    try storage.writeFileAbsolute("/vector-gc/block-88-0.afvb.tmp-7", "staged");
     var store = try Store.open(alloc, storage, "/vector-gc");
     defer store.deinit();
     try std.testing.expectEqual(@as(u64, "orphan".len), try storage.fileSize("/vector-gc/block-99-0.afvb"));
@@ -4874,6 +4891,9 @@ test "vector block store reclaims crash orphans from CURRENT" {
     try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/wal-99.afvw"));
     try std.testing.expectEqual(@as(u64, 0), try storage.fileSize("/vector-gc/wal-1.afvw"));
     try std.testing.expectEqual(@as(u64, "keep".len), try storage.fileSize("/vector-gc/unmanaged"));
+    try std.testing.expectEqual(@as(u64, "staged".len), try storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
+    _ = try store.reclaimStartupFiles();
+    try std.testing.expectError(error.FileNotFound, storage.fileSize("/vector-gc/block-88-0.afvb.tmp-7"));
 }
 
 fn reusableBlockIndex(previous: *const Opened, descriptor: vector_manifest.Segment) ?usize {
@@ -5016,6 +5036,46 @@ pub fn validateStagedBlock(store: *const Store, staged: StagedBlock) !ValidatedB
     return readBlockValidated(store, stagedDescriptor(staged));
 }
 
+/// Map on the owning thread so storage and allocator lifetimes are unchanged.
+/// Workers only inspect pinned immutable bytes and write disjoint reader slots.
+/// A stale descriptor or unavailable mapping takes the normal refresh/read path.
+fn openColdMappedBlocks(store: *Store, blocks: []RetainedBlock, readers: []vector_block.Reader) !bool {
+    var mapped: usize = 0;
+    var admitted = false;
+    defer if (!admitted) {
+        for (blocks[0..mapped]) |*block| block.deinit(store.alloc);
+    };
+    for (store.manifest_segments, blocks) |descriptor, *block| {
+        const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
+        defer store.alloc.free(path);
+        var mapping = store.storage.mapDirectImmutableArtifact(store.alloc, path) catch return false;
+        errdefer mapping.deinit();
+        block.* = try RetainedBlock.init(store.alloc, .{ .mapped = mapping });
+        mapped += 1;
+    }
+    const Validation = struct {
+        descriptors: []const vector_manifest.Segment,
+        blocks: []const RetainedBlock,
+        readers: []vector_block.Reader,
+        failed: std.atomic.Value(bool) = .init(false),
+
+        pub fn runLane(self: *@This(), lane: usize, lanes: usize) void {
+            const from = self.blocks.len * lane / lanes;
+            const to = self.blocks.len * (lane + 1) / lanes;
+            for (from..to) |i| {
+                self.readers[i] = validateBlockBytes(self.blocks[i].bytes(), self.descriptors[i]) catch {
+                    self.failed.store(true, .monotonic);
+                    return;
+                };
+            }
+        }
+    };
+    var validation: Validation = .{ .descriptors = store.manifest_segments, .blocks = blocks, .readers = readers };
+    @import("cold_recovery.zig").run(&validation);
+    admitted = !validation.failed.load(.monotonic);
+    return admitted;
+}
+
 fn readBlockValidated(store: *const Store, descriptor: vector_manifest.Segment) !ValidatedBlock {
     const path = try store.blockPathAlloc(descriptor.generation, descriptor.shard_id);
     defer store.alloc.free(path);
@@ -5086,6 +5146,40 @@ test "vector block store remaps stale descriptors after cross-view replacement" 
     const vector = (try opened.get("artifact-a", 0, 1)).vector;
     var decoded: [2]f32 = undefined;
     try std.testing.expectEqualSlices(f32, &.{ 1.0, 2.0 }, try vector.decodeExactInto(&decoded));
+}
+
+test "cold mapped vector blocks validate every shard before admission" {
+    if (builtin.os.tag != .linux and (builtin.os.tag != .macos or !builtin.link_libc)) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var directory = try @import("../common/test_directory.zig").TestDirectory.init("vector-cold-open");
+    defer directory.cleanup();
+    var native = try lsm_backend.NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    const storage = native.storage();
+    var store = try Store.open(alloc, storage, directory.path());
+    defer store.deinit();
+    var inputs: [64]ShardBlock = undefined;
+    var count: usize = 0;
+    defer for (inputs[0..count]) |input| alloc.free(input.bytes);
+    for (&inputs, 0..) |*input, i| {
+        var writer = try vector_block.Writer.init(alloc, 1, @intCast(i), inputs.len, 0);
+        defer writer.deinit();
+        input.* = .{ .shard_id = @intCast(i), .bytes = try writer.build() };
+        count += 1;
+    }
+    try store.publishGeneration(1, 0, &inputs, true);
+    {
+        var opened = try Store.openWithBlocks(alloc, storage, directory.path());
+        defer opened.deinit();
+        for (opened.readers, 0..) |reader, i| try std.testing.expectEqual(i, reader.shard_id);
+    }
+    const path = try store.blockPathAlloc(1, 63);
+    defer alloc.free(path);
+    const corrupt = try alloc.dupe(u8, inputs[63].bytes);
+    defer alloc.free(corrupt);
+    corrupt[36] ^= 1;
+    try atomicReplace(alloc, storage, path, corrupt);
+    try std.testing.expectError(error.VectorBlockHeaderChecksumMismatch, Store.openWithBlocks(alloc, storage, directory.path()));
 }
 
 test "vector block store publishes base and replays committed WAL" {
