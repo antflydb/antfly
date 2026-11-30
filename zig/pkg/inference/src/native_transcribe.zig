@@ -508,6 +508,21 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
         try writeResultJson(a, std.mem.span(model_dir), result.text, result.language, result.timing);
         if (expected_text) |first| try std.testing.expectEqualStrings(first, result.text) else expected_text = try a.dupe(u8, result.text);
     }
+    // Independent sessions share the primary CUDA context, while their
+    // model lifetime, provider stream and encoder storage owners differ.
+    {
+        var receiver_manager = model_manager_mod.ModelManager.init(a, sessions);
+        defer receiver_manager.deinit();
+        const receiver = try receiver_manager.loadFromDir(std.mem.span(model_dir));
+        try std.testing.expectEqual(backends.BackendType.cuda, receiver.session.backend());
+        const route = @import("execution/architecture_session.zig").IncrementalDecoderAdapter.qualify(model.session, receiver.session) orelse return error.MissingForeignCudaReceiver;
+        try std.testing.expect(!route.same_model_owner);
+        pipeline.decoder = receiver.session;
+        defer pipeline.decoder = model.session;
+        var transcription_result = try pipeline.transcribe(audio_data);
+        defer transcription_result.deinit();
+        try std.testing.expectEqualStrings(expected_text.?, transcription_result.text);
+    }
     var cpu_sessions = backends.SessionManager.initWithIo(a, std.testing.io);
     cpu_sessions.native_call_policy = .in_process;
     cpu_sessions.process_termination_available = false;

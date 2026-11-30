@@ -50,9 +50,7 @@ pub const ResidentInput = struct {
     /// Native CPU tensors share a host representation across providers.
     /// Device tensors require the exact provider context and table.
     pub fn backendCompatible(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-        if (source.ptr == target.ptr and source.vtable == target.vtable) return true;
-        const native = @import("../ops/native_compute.zig");
-        return native.isCanonicalVTable(source.vtable) and native.isCanonicalVTable(target.vtable);
+        return @import("../ops/kernel_backend.zig").StageStorage.compatible(source, target);
     }
 };
 
@@ -74,6 +72,13 @@ test "resident input accepts independent native tensors only with their canonica
     try std.testing.expect(ResidentInput.backendCompatible(&foreign, &foreign));
     try std.testing.expect(!ResidentInput.backendCompatible(&foreign, &source));
     try std.testing.expect(!ResidentInput.backendCompatible(&target, &foreign));
+    // Copying even the complete capability table cannot certify its tensor
+    // representation. Repoint the copied kernel identity at the impostor.
+    var copied = source.vtable.kernels.?.*;
+    copied.implementation_table = &foreign_table;
+    foreign_table.kernels = &copied;
+    try std.testing.expect(!ResidentInput.backendCompatible(&source, &foreign));
+    try std.testing.expect(!ResidentInput.backendCompatible(&foreign, &target));
 }
 
 /// Borrowed stage inputs ordered by the destination session signature.

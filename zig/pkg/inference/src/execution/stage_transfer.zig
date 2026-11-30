@@ -25,16 +25,10 @@ pub const Result = struct { values: union(enum) { resident: session_mod.Resident
 const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
 const Route = enum { upload, download, peer, bridge };
 
-fn stageStorage(backend: *const ops.ComputeBackend) ?*const StageStorage {
-    const kernels = backend.vtable.kernels orelse return null;
-    if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(backend.vtable)) return null;
-    return kernels.stage_storage;
-}
-
 fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) ?Route {
     if (source.ptr == target.ptr) return null;
-    const producer = stageStorage(source) orelse return null;
-    const receiver = stageStorage(target) orelse return null;
+    const producer = StageStorage.forBackend(source) orelse return null;
+    const receiver = StageStorage.forBackend(target) orelse return null;
     const read = source.vtable.kernels.?.readFloat32Into != null;
     const write = target.vtable.kernels.?.writePhysicalFloat32 != null;
     if (target.vtable.kernels.?.physicalTensorView == null) return null;

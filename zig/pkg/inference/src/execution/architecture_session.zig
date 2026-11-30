@@ -6304,10 +6304,29 @@ fn incrementalCachePermitForAmounts(session: Session, base: *const @import("../b
 
 fn createResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, options: IncrementalDecoderAdapter.PreparationOptions) !WhisperNativeDecoder {
     var observation = WhisperConstructionObservation{};
-    return createResidentIncrementalDecoderObserved(session, allocator, control, source, &observation, options) catch |err| {
+    var decoder = createResidentIncrementalDecoderObserved(session, allocator, control, source, &observation, options) catch |err| {
         observation.failure(session, err);
         return err;
     };
+    // The constructor has finished retiring its preparation and funding
+    // witnesses. A completed upload or independently owned CUDA clone no
+    // longer borrows the producer's full model, request or activation.
+    const transport = decoder.stage_placement.?.transfer.?.transport;
+    if (decoder.encoder_owned and (transport == .upload or transport == .device_copy)) if (decoder.source_resources) |pin| {
+        if (decoder.encoderRetirementContext()) |current| {
+            if (current.outside_execution or pin.release_with_boundary_fn != null) {
+                decoder.source_resources = null;
+                pin.releaseWithBoundary(current.boundary);
+            }
+        }
+    };
+    if (decoder.stage_placement) |*placement| if (placement.transfer) |*transfer| {
+        if (transfer.receiver_backing_bytes == null) if (session.invocation_diagnostics) |binding| {
+            if (binding.diagnostics.isEnabled())
+                transfer.receiver_backing_bytes = ops.physical_storage.backingBytes(decoder.cb.backend, decoder.encoder_hidden) catch null;
+        };
+    };
+    return decoder;
 }
 
 fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, construction_observation: *WhisperConstructionObservation, options: IncrementalDecoderAdapter.PreparationOptions) !WhisperNativeDecoder {
@@ -6468,14 +6487,6 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         .receiver_backing_bytes = if (native_upload or foreign_cuda) null else 0,
         .temporary_host_bytes = if (materialized != null) logical else 0,
     } };
-    // The upload consumes caller memory before returning and publishes a
-    // receiver-owned tensor. Its source model and activation can retire now.
-    if (native_upload) if (decoder.encoderRetirementContext()) |current| {
-        std.debug.assert(decoder.encoder_owned);
-        const pin = decoder.source_resources.?;
-        decoder.source_resources = null;
-        pin.releaseWithBoundary(current.boundary);
-    };
     decoder.diagnostics_binding = binding;
     transferred = true;
     return decoder;
@@ -11846,6 +11857,7 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
     const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
     try std.testing.expectEqual(if (destination.backend() == .native) @as(@TypeOf(transfer.transport), .download) else .upload, transfer.transport);
     try std.testing.expectEqual(@as(?usize, 0), transfer.temporary_host_bytes);
+    try std.testing.expect(transfer.receiver_backing_bytes.? >= transfer.logical_bytes);
     try std.testing.expect(decoder.native.?.source_resources == null);
     if (destination.backend() == .native) {
         const state = &decoder.native.?;

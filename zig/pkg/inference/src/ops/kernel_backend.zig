@@ -77,12 +77,29 @@ pub const DenseDecoderServices = struct {
 /// it before the first view escapes. Peer compatibility is context-specific.
 pub const StageStorage = struct {
     domain: enum { host, device },
+    /// Cross-context borrowing requires both complete tables to attest the
+    /// same tensor representation. Device peers normally require a copy.
+    shared_representation: ?*const fn (*const ops.ComputeBackend.VTable) bool = null,
     upload_usage: physical_storage.Usage = .ordinary,
     gatherFromHost: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
     peer: ?struct {
         accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend) bool,
         copy: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, CT, CT) anyerror!bool,
     } = null,
+
+    pub fn forBackend(backend: *const ops.ComputeBackend) ?*const StageStorage {
+        const kernels = backend.vtable.kernels orelse return null;
+        if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(backend.vtable)) return null;
+        return kernels.stage_storage;
+    }
+
+    pub fn compatible(source: *const ops.ComputeBackend, receiver: *const ops.ComputeBackend) bool {
+        if (source.ptr == receiver.ptr and source.vtable == receiver.vtable) return true;
+        const producer = forBackend(source) orelse return false;
+        const target = forBackend(receiver) orelse return false;
+        const accepts = producer.shared_representation orelse return false;
+        return accepts == target.shared_representation and accepts(source.vtable) and accepts(receiver.vtable);
+    }
 };
 
 pub const VTable = struct {

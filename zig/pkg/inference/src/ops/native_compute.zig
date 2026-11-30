@@ -7887,7 +7887,7 @@ const dense_decoder_services = @import("kernel_backend.zig").DenseDecoderService
 };
 
 const kernel_backend_impl: ops.KernelBackend = .{
-    .stage_storage = &.{ .domain = .host },
+    .stage_storage = &.{ .domain = .host, .shared_representation = isCanonicalVTable },
     .denseDecoder = &dense_decoder_services,
     .physicalReplayReshapeViews = true,
     .createMetadataAlias = &createMetadataAliasOp,
