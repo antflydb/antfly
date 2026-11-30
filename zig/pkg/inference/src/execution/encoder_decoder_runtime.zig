@@ -64,17 +64,23 @@ fn supportsSingletonStageShape(shape: []const i64, rank: usize) bool {
     return std.mem.indexOfScalar(i64, shape, 0) == null;
 }
 
-fn residentStageDecline(encoder: backends.Session, decoder: backends.Session, controlled: bool) ?PlacementReason {
-    const source = encoder.shared_compute_context orelse return .no_source_context;
-    const target = decoder.shared_compute_context orelse return .no_destination_context;
-    if (!session_mod.ResidentInput.backendCompatible(source.stableBackend(), target.stableBackend()) and
-        !@import("stage_transfer.zig").supported(source.stableBackend(), target.stableBackend())) return .foreign_context;
-    if (encoder.vtable.runResident == null or decoder.vtable.runResidentInputs == null) return .missing_resident_entry;
-    if (controlled and (encoder.vtable.runResidentWithControl == null or decoder.vtable.runResidentInputsWithControl == null)) return .missing_controlled_entry;
+fn stagePlacement(encoder: backends.Session, decoder: backends.Session, controlled: bool) PlacementReason {
+    const transfer = @import("stage_transfer.zig");
+    const target = decoder.shared_compute_context orelse return if (encoder.shared_compute_context == null) .no_source_context else .no_destination_context;
+    if (decoder.vtable.runResidentInputs == null) return .missing_resident_entry;
+    if (controlled and decoder.vtable.runResidentInputsWithControl == null) return .missing_controlled_entry;
     if (target.stableBackend().vtable.sliceRows2D == null) return .missing_resident_row_selection;
     const outputs = encoder.outputInfo();
     if (outputs.len != 1 or outputs[0].dtype != .f32 or !supportsSingletonStageShape(outputs[0].shape, 3)) return .unsupported_encoder_signature;
-    return null;
+    const reason: PlacementReason = source: {
+        const source = encoder.shared_compute_context orelse break :source .no_source_context;
+        if (encoder.vtable.runResident == null) break :source .missing_resident_entry;
+        if (controlled and encoder.vtable.runResidentWithControl == null) break :source .missing_controlled_entry;
+        if (session_mod.ResidentInput.backendCompatible(source.stableBackend(), target.stableBackend()) or
+            transfer.supported(source.stableBackend(), target.stableBackend())) return .resident_pair;
+        break :source .foreign_context;
+    };
+    return if (transfer.acceptsHostPublication(target.stableBackend())) .host_encoder_upload else reason;
 }
 
 fn compatibleResidentEncoderShape(produced: []const i64, consumed: []const i64) bool {
@@ -86,7 +92,8 @@ fn compatibleResidentEncoderShape(produced: []const i64, consumed: []const i64) 
 }
 
 pub fn residentPairPlacement(encoder: backends.Session, decoder: backends.Session, controlled: bool) PlacementReason {
-    if (residentStageDecline(encoder, decoder, controlled)) |reason| return reason;
+    const placement = stagePlacement(encoder, decoder, controlled);
+    if (placement != .resident_pair and placement != .host_encoder_upload) return placement;
     const outputs = encoder.outputInfo();
     const logits = decoder.outputInfo();
     if (logits.len != 1 or logits[0].dtype != .f32 or !supportsSingletonStageShape(logits[0].shape, 3)) return .unsupported_decoder_signature;
@@ -107,7 +114,7 @@ pub fn residentPairPlacement(encoder: backends.Session, decoder: backends.Sessio
             },
         }
     }
-    return if (tokens and hidden) .resident_pair else .unsupported_decoder_signature;
+    return if (tokens and hidden) placement else .unsupported_decoder_signature;
 }
 
 fn residentMergedPlacement(encoder: backends.Session, decoder: backends.Session, controlled: bool, vocabulary: ?usize) ?PlacementReason {
@@ -117,13 +124,14 @@ fn residentMergedPlacement(encoder: backends.Session, decoder: backends.Session,
         }
     } else return null;
     if (!@import("seq2seq_runtime.zig").qualified(decoder, vocab)) return null;
-    if (residentStageDecline(encoder, decoder, controlled)) |reason| return reason;
+    const placement = stagePlacement(encoder, decoder, controlled);
+    if (placement != .resident_pair and placement != .host_encoder_upload) return placement;
     const produced = encoder.outputInfo()[0].shape;
     for (decoder.inputInfo()) |input| {
         if (std.mem.eql(u8, input.name, "encoder_hidden_states")) {
             if (!supportsSingletonStageShape(input.shape, 3) or !compatibleResidentEncoderShape(produced, input.shape))
                 return .unsupported_decoder_signature;
-            return .resident_merged_decoder;
+            return if (placement == .host_encoder_upload) placement else .resident_merged_decoder;
         }
     }
     return .unsupported_decoder_signature;
@@ -223,7 +231,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
         const shape = try residentEncoderShape(encoder.outputInfo(), &values);
         if (incremental == null) if (decoder.shared_compute_context) |target| {
             if (!session_mod.ResidentInput.backendCompatible(values.backend, target.stableBackend())) {
-                switch (try @import("stage_transfer.zig").copy(allocator, &values, &shape, encoder, decoder, control)) {
+                switch (try @import("stage_transfer.zig").copy(allocator, .{ .resident = &values }, &shape, encoder, decoder, control)) {
                     .transferred => |copy| {
                         values.deinit();
                         observePlacement(encoder, decoder, selected.placement, copy.transfer);
@@ -233,20 +241,39 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
                 }
             }
         };
-        if (incremental == null) if (encoder.invocation_diagnostics) |binding| {
-            if (binding.diagnostics.isEnabled()) {
-                if (session_mod.estimatedOutputBytes(&shape, encoder.outputInfo())) |bytes| {
-                    observePlacement(encoder, decoder, selected.placement, .{ .transport = .retained, .logical_bytes = bytes, .receiver_backing_bytes = 0, .temporary_host_bytes = 0 });
-                } else |_| {}
-            }
-        };
+        if (incremental == null and @import("stage_transfer.zig").observer(encoder, decoder) != null) {
+            if (session_mod.estimatedOutputBytes(&shape, encoder.outputInfo())) |bytes| {
+                observePlacement(encoder, decoder, selected.placement, .{ .transport = .retained, .logical_bytes = bytes, .receiver_backing_bytes = 0, .temporary_host_bytes = 0 });
+            } else |_| {}
+        }
         return .{ .resident = .{ .values = values, .shape = shape, .incremental_receiver = incremental } };
     }
     const outputs = try @import("tensor_dispatch.zig").run(allocator, encoder, supplied, null, inputs, control, dispatch);
-    if (encoder.invocation_diagnostics) |binding| {
-        if (binding.diagnostics.isEnabled()) observePlacement(encoder, decoder, selected.placement, hostPublication(outputs));
+    var host: EncoderOutputs = .{ .host = outputs };
+    errdefer host.deinit(allocator);
+    var reason = selected.placement;
+    if (reason == .host_encoder_upload) {
+        if (outputs.len != 1 or outputs[0].dtype != .f32) return error.InvalidEncoderOutput;
+        const shape = outputs[0].shape;
+        if (shape.len != 3 or shape[0] != 1 or shape[1] <= 0 or shape[2] <= 0 or
+            !compatibleResidentEncoderShape(shape, encoder.outputInfo()[0].shape)) return error.InvalidEncoderOutput;
+        const dims: [3]i64 = shape[0..3].*;
+        const elements = try std.math.mul(usize, @intCast(dims[1]), @intCast(dims[2]));
+        if (outputs[0].data.len != try std.math.mul(usize, elements, @sizeOf(f32))) return error.InvalidEncoderOutput;
+        if (outputs[0].asFloat32IfAligned()) |data| {
+            switch (try @import("stage_transfer.zig").copy(allocator, .{ .host = data }, &dims, encoder, decoder, control)) {
+                .transferred => |published| {
+                    host.deinit(allocator);
+                    observePlacement(encoder, decoder, reason, published.transfer);
+                    return .{ .resident = .{ .values = published.values, .shape = dims } };
+                },
+                .declined => |declined| reason = declined,
+            }
+        } else reason = .stage_representation;
     }
-    return .{ .host = outputs };
+    if (@import("stage_transfer.zig").observer(encoder, decoder) != null)
+        observePlacement(encoder, decoder, reason, hostPublication(outputs));
+    return host;
 }
 
 fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control, reason: PlacementReason) !EncoderOutputs {
@@ -258,7 +285,7 @@ fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, d
     defer if (guard) |*scope| scope.deinit();
     const audit = @import("transfer_audit.zig");
     var movements: audit.Audit = .{};
-    const observe = if (encoder.invocation_diagnostics) |binding| binding.diagnostics.isEnabled() else false;
+    const observe = @import("stage_transfer.zig").observer(encoder, decoder) != null;
     const host = read: {
         if (observe) try audit.begin(&movements);
         defer if (observe) audit.end();
@@ -292,9 +319,8 @@ fn residentEncoderShape(outputs: []const backends.TensorInfo, values: *const ses
 }
 
 fn observePlacement(encoder: backends.Session, decoder: backends.Session, reason: PlacementReason, transfer: ?@import("diagnostics.zig").StagePlacement.Transfer) void {
-    const binding = encoder.invocation_diagnostics orelse return;
-    if (!binding.diagnostics.isEnabled()) return;
-    publishPlacement(binding.diagnostics, encoder.backend(), decoder.backend(), reason, transfer);
+    const publisher = @import("stage_transfer.zig").observer(encoder, decoder) orelse return;
+    publishPlacement(publisher, encoder.backend(), decoder.backend(), reason, transfer);
 }
 
 noinline fn publishPlacement(publisher: *@import("diagnostics.zig").Diagnostics, source: backends.BackendType, destination: backends.BackendType, reason: PlacementReason, transfer: ?@import("diagnostics.zig").StagePlacement.Transfer) void {
@@ -620,6 +646,33 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         encoder.run_admission = .{ .controller = &controller, .backend_class = if (kind == .native) .cpu else .gpu, .limits = .{}, .static_workspace_bytes = 1, .check_live_memory = false };
         const control = Control{ .native_call_policy = .in_process };
         try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(encoder, decoder, true));
+        if (kind != .native) {
+            // Expose only the host publication ABI of the real encoder. The
+            // independent decoder must own its copy before that result retires.
+            var host_encoder = encoder;
+            host_encoder.shared_compute_context = null;
+            host_encoder.invocation_diagnostics = null;
+            var observed = @import("diagnostics.zig").Diagnostics{};
+            observed.configure(true);
+            var receiver = decoder;
+            receiver.invocation_diagnostics = .{ .diagnostics = &observed };
+            receiver.run_admission = encoder.run_admission;
+            try std.testing.expectEqual(PlacementReason.host_encoder_upload, residentPairPlacement(host_encoder, receiver, false));
+            var imported_hidden = try encode(a, host_encoder, receiver, &.{input}, null, null);
+            defer imported_hidden.deinit(a);
+            try std.testing.expect(imported_hidden == .resident);
+            const receipt = observed.snapshot().?.report.?.stage_placement.?;
+            try std.testing.expectEqual(PlacementReason.host_encoder_upload, receipt.reason);
+            try std.testing.expectEqual(.upload, receipt.transfer.?.transport);
+            try std.testing.expectEqual(@as(usize, 32), receipt.transfer.?.logical_bytes);
+            try std.testing.expect(receipt.transfer.?.receiver_backing_bytes.? >= 32);
+            const host = try imported_hidden.resident.values.materializeFloat32(a, encoder.outputInfo(), null);
+            defer {
+                for (host) |*tensor| tensor.deinit();
+                a.free(host);
+            }
+            try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 0, 3, 0, 1, 0 }, host[0].asFloat32());
+        }
         const Mismatched = struct {
             fn outputInfo(_: *anyopaque) []const backends.TensorInfo {
                 return &.{.{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 2, -1, 4 } }};

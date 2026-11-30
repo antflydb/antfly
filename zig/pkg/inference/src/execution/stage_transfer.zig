@@ -42,6 +42,26 @@ fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend
     return if (read and receiver.gather != null) .bridge else null;
 }
 
+pub fn acceptsHostPublication(target: *const ops.ComputeBackend) bool {
+    const policy = StageStorage.forBackend(target) orelse return false;
+    const kernels = target.vtable.kernels.?;
+    return policy.domain == .device and kernels.physicalTensorView != null and kernels.writePhysicalFloat32 != null;
+}
+
+pub const Source = union(enum) {
+    resident: *const session_mod.ResidentOutputs,
+    host: []const f32,
+};
+
+pub fn observer(encoder: session_mod.Session, decoder: session_mod.Session) ?*@import("diagnostics.zig").Diagnostics {
+    // One receipt belongs to the request. A decoder can be the only observed
+    // stage when the encoder is served by an external implementation.
+    for ([_]?@import("invocation_observation.zig").Binding{ encoder.invocation_diagnostics, decoder.invocation_diagnostics }) |entry| {
+        if (entry) |binding| if (binding.diagnostics.isEnabled()) return binding.diagnostics;
+    }
+    return null;
+}
+
 pub fn supported(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
     return routeFor(source, target, null) != null;
 }
@@ -69,17 +89,22 @@ pub fn gatherAdmitted(allocator: std.mem.Allocator, target: *const ops.ComputeBa
 /// Publish one destination-owned encoder activation for the entire decoder
 /// request. Both streams keep their normal kernels and ordering. A busy peer
 /// declines before submission, without waiting for a second provider gate.
-pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOutputs, shape: []const i64, encoder: session_mod.Session, decoder: session_mod.Session, control: ?Control) !Outcome {
+pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, encoder: session_mod.Session, decoder: session_mod.Session, control: ?Control) !Outcome {
     const operation = @import("backend_operation.zig");
     const shared = decoder.shared_compute_context orelse return .{ .declined = .no_destination_context };
     const target = shared.stableBackend();
-    if (source.outputs.len != 1) return error.InvalidStageShape;
-    const route = routeFor(source.backend, target, source.outputs[0]) orelse return .{ .declined = .stage_representation };
+    const route: Route = switch (source) {
+        .resident => |values| route: {
+            if (values.outputs.len != 1) return error.InvalidStageShape;
+            break :route routeFor(values.backend, target, values.outputs[0]) orelse return .{ .declined = .stage_representation };
+        },
+        .host => if (acceptsHostPublication(target)) .upload else return .{ .declined = .stage_representation },
+    };
     const receiver = target.vtable.kernels.?.stage_storage.?;
     const bridge = route == .bridge;
     if (bridge and receiver.gather.?.staging_limit_bytes != 0 and target.operationToken() != null) return .{ .declined = .stage_operation_boundary };
     if (bridge and
-        (source.backend.decoderRuntimeHasActiveFrame() or source.backend.decoderRuntimeHasSubmittedFrame() or
+        (source.resident.backend.decoderRuntimeHasActiveFrame() or source.resident.backend.decoderRuntimeHasSubmittedFrame() or
             target.decoderRuntimeHasActiveFrame() or target.decoderRuntimeHasSubmittedFrame())) return .{ .declined = .stage_operation_boundary };
     if (control) |active| try active.check();
     const kernels = target.vtable.kernels.?;
@@ -99,7 +124,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         else => return err,
     };
     const download = route == .download;
-    var permit = if (download) try decoder.admitRetainedMedia(bound, 0) else try decoder.admitRetainedMedia(0, bound);
+    var permit = decoder.admitRetainedMedia(if (download) bound else 0, if (download) 0 else bound) catch |err| switch (err) {
+        error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => if (source == .host) return .{ .declined = .stage_storage } else return err,
+        else => return err,
+    };
     defer permit.deinit();
     try permit.prepareResidentOutputRetirement();
     const handles = try allocator.alloc(ops.CT, 1);
@@ -120,20 +148,26 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     // decline, cancellation, or failure after partial transfer.
     var from: operation.Scope = .{};
     defer from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    operation.enterInto(source.backend, null, source.backend.operationToken(), .managed, &from) catch |err| switch (err) {
-        error.QueueFull => return .{ .declined = .stage_provider_busy },
-        error.UnknownExternalOperationFrame => return .{ .declined = .stage_operation_boundary },
-        else => return err,
-    };
-    if (try source.backend.tensorDType(source.outputs[0]) != .f32) return error.InvalidStageShape;
-    if (try source.backend.tensorShapeMatches(source.outputs[0], shape)) |matches| {
-        if (!matches) return error.InvalidStageShape;
+    if (source == .resident) {
+        const values = source.resident;
+        operation.enterInto(values.backend, null, values.backend.operationToken(), .managed, &from) catch |err| switch (err) {
+            error.QueueFull => return .{ .declined = .stage_provider_busy },
+            error.UnknownExternalOperationFrame => return .{ .declined = .stage_operation_boundary },
+            else => return err,
+        };
+        if (try values.backend.tensorDType(values.outputs[0]) != .f32) return error.InvalidStageShape;
+        if (try values.backend.tensorShapeMatches(values.outputs[0], shape)) |matches| {
+            if (!matches) return error.InvalidStageShape;
+        }
     }
     var audit: transfer_audit.Audit = .{};
-    const observe = if (encoder.invocation_diagnostics) |binding| binding.diagnostics.isEnabled() else false;
+    const observe = observer(encoder, decoder) != null;
     if (observe) try transfer_audit.begin(&audit);
     defer if (observe) transfer_audit.end();
-    const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
+    const borrowed = switch (source) {
+        .host => |data| data,
+        .resident => |values| if (upload) try values.backend.hostFloat32Read(values.outputs[0]) else null,
+    };
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
     const gather = bridge or (upload and borrowed == null);
     var to: operation.Scope = undefined;
@@ -151,13 +185,13 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         const host = (try target.hostFloat32Write(bank.tensor)) orelse return .{ .declined = .stage_storage };
         const count = bytes / @sizeOf(f32);
         if (host.len < count) return error.InvalidPhysicalStorageReservation;
-        if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return .{ .declined = .stage_representation };
+        if (!try source.resident.backend.readFloat32Into(source.resident.outputs[0], host[0..count])) return .{ .declined = .stage_representation };
     }
     const temporary_bytes = if (gather) transfer: {
         const policy = receiver.gather orelse return .{ .declined = .stage_representation };
         const staging_bytes = @min(bytes, policy.staging_limit_bytes);
         if (staging_bytes != 0) staging_permit = try encoder.admitRetainedMedia(staging_bytes, 0);
-        if (!try policy.fill(bank, source.backend, source.outputs[0], staging_bytes, control)) return .{ .declined = .stage_representation };
+        if (!try policy.fill(bank, source.resident.backend, source.resident.outputs[0], staging_bytes, control)) return .{ .declined = .stage_representation };
         break :transfer staging_bytes;
     } else 0;
     handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = dimensions[0..shape.len] })) orelse {
@@ -167,7 +201,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     view_created = true;
     if (borrowed) |data| {
         try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
-    } else if (route == .peer and !try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0])) return .{ .declined = .stage_representation };
+    } else if (route == .peer and !try receiver.peer.?.copy(target, source.resident.backend, source.resident.outputs[0], handles[0])) return .{ .declined = .stage_representation };
     try from.finish();
     try to.finish();
     if (control) |active| try active.check();

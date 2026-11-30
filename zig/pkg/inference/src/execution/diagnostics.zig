@@ -206,6 +206,7 @@ pub const StagePlacement = struct {
         resident_pair,
         resident_incremental,
         resident_merged_decoder,
+        host_encoder_upload,
         dispatcher_host_only,
         no_source_context,
         no_destination_context,
