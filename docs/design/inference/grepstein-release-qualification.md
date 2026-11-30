@@ -143,6 +143,61 @@ rendering change. Inspect actual visible text, not only completion status.
 The corpus artifact definition and pool limits need not change for this fix;
 retry native extraction only after deploying a runtime with the rendering fix.
 
+## Qualify an OCR output limit and a reader change separately
+
+The PNG sent to a remote reader has its own byte limit. A page can fit the PDF
+decoder's scratch budget and still exceed that limit before any inference runs.
+Reproduce the encoded transport with the release's `lib-pdf-bench`:
+
+```sh
+lib-pdf-bench render-ocr-window page.pdf auto 8388608 1
+lib-pdf-bench render-ocr-window page.pdf pdf 8388608 1
+lib-pdf-bench render-ocr-window page.pdf auto 8388608 4
+```
+
+The command renders the first page at 150 requested DPI. One attempt preserves
+the planned geometry and reports `RenderedPageOutputTooLarge` if encoding cannot
+fit. Multiple attempts exercise bounded resampling from the original pixels.
+The database uses one attempt for `requested_dpi` and four for `model_input`.
+Both the command and the database use a 512-pixel resampling floor.
+Adaptive OCR recipes now record render policy version 2 because bounding the
+encoder can change the pixels sent to the reader. For a model-adaptive recipe,
+check the effective DPI and legibility of small text before accepting its output.
+Changing sampling or the reader revision can change artifact identity. Qualify
+those changes on a sample table before altering a populated corpus.
+
+For the 23 Grepstein render failures examined on 2026-11-30, PDF-declared
+sampling fit the 8 MiB limit at 150 DPI on every page. Automatic sampling at that
+DPI exceeded the limit on every page. These are encoded-size results. Measure OCR
+quality separately by sending **identical encoded bytes** to both pinned readers
+and recording the image hash, HTTP outcome, token counts and wall time.
+
+An offline lossless WebP comparison preserved the decoded RGBA SHA-256 on all
+23 automatic-sampling rasters and fit 20 under 8 MiB. This is a possible way
+to retain the original sampling and resolution on remote transport. It still
+requires an encoder, reader capability negotiation, and end-to-end qualification;
+the current remote render path uses PNG.
+
+Three paired requests at an 8,192-token ceiling illustrate the tradeoff. On
+`EFTA00003387`, both readers returned the expected identifier in 10 tokens. On
+`EFTA00000830`, the 0.8B reader exhausted the ceiling and the 4B reader returned
+242 tokens including the identifier. Apple Vision found only the identifier on
+that identical PNG, so the additional 4B text needs verification. On a synthetic 12-row inventory
+table, both recovered all 39 expected cell values including the headers.
+Validate row and column associations separately on complex tables. Record CPU
+completion under the client deadline and cost per accepted page before enabling
+a CPU fallback. On the existing 4-vCPU trials the synthetic-table connections
+closed after 158 seconds on Arm64 and 167 seconds on AMD64. Neither pod restarted. Hardware failover should preserve the pinned reader identity.
+
+The raw manifest records a page’s `error_code` alongside its message and a
+representative retryable unit error independently of its bounded page sample.
+For a deferred request, correlate the artifact retry code and timestamp with the
+database's `remote reader failure` log. It records the HTTP status, classified
+cause, validated upstream request ID when supplied, and server retry delay when
+available. A published extraction manifest can retain embedded text alongside a
+terminal page failure. Check incomplete-unit counts and index-specific evidence
+before retiring repair debt.
+
 ## Model preprocessing and provider guidance
 
 PDF painting and model resizing are different operations. Resize filters,
