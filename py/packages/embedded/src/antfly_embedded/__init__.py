@@ -39,7 +39,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from . import _ffi, errors
-from ._database import Database, GraphDirection, OutcomeReceiptStatus, TxnID, TxnStatus, WriteIntent
+from ._database import Database, GraphDirection, OutcomeReceiptStatus, TxnID, TxnStatus, WriteIntent, encode_batch_wire
 from ._inference import Inference, PullProgress
 from ._json import decode_json_response, encode_text
 from ._library import LibraryNotFoundError
@@ -67,6 +67,7 @@ __all__ = [
     "__version__",
     "Database",
     "WriteIntent",
+    "encode_batch_wire",
     "TxnID",
     "TxnStatus",
     "GraphDirection",
@@ -120,7 +121,7 @@ __all__ = [
     "decode_artifact_id",
 ]
 
-__version__ = "0.1.0"
+__version__ = "0.4.0"
 
 THREADING_SERIALIZED = _ffi.THREADING_SERIALIZED
 #: Minimum native stack, in bytes, for threads calling into libantfly

@@ -38,6 +38,9 @@ pub fn create(context: *const bridge.CreateContext) callconv(.c) c_int {
         .staged = restore_staging.stageInputRestoreBackup(allocator, input_path, table_name, backup_id, location) catch |err| switch (err) {
             error.OutOfMemory => return bridge.Status.out_of_memory,
             error.InvalidArguments => return bridge.Status.invalid_arguments,
+            error.UnsupportedEmbeddedLiteIndex => return bridge.Status.unsupported_index,
+            error.UnsupportedEmbeddedLiteSchema => return bridge.Status.unsupported_schema,
+            error.UnsupportedBackupMigrationState => return bridge.Status.unsupported_migration,
             else => return bridge.Status.failed,
         },
     };
@@ -75,4 +78,16 @@ pub fn inspect(context: *const bridge.InspectContext) callconv(.c) c_int {
 }
 pub fn freeInspection(ptr: [*]u8, len: usize) callconv(.c) void {
     std.heap.c_allocator.free(ptr[0..len]);
+}
+
+pub fn syncData(context: *const bridge.DataSyncContext) callconv(.c) c_int {
+    context.result_ptr.* = null;
+    context.result_len.* = 0;
+    const json = @import("data_sync.zig").syncJsonAlloc(std.heap.c_allocator, context.input_ptr[0..context.input_len], context.output_ptr[0..context.output_len], context.table_ptr[0..context.table_len], context.definition_ptr[0..context.definition_len], .{ .max_input_bytes = context.max_input_bytes, .max_expanded_bytes = context.max_expanded_bytes, .selection_is_literal = context.selection_is_literal }) catch |err| {
+        std.log.err("data sync failed: {s}", .{@errorName(err)});
+        return bridge.syncErrorStatus(err);
+    };
+    context.result_ptr.* = json.ptr;
+    context.result_len.* = json.len;
+    return bridge.Status.ok;
 }

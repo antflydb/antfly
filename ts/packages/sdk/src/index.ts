@@ -33,6 +33,8 @@
  * ```
  */
 
+export { type AnswerRetrievalOptions, answerRetrieval } from "./answer-retrieval.js";
+
 // Main client export
 export {
   AntflyClient,
@@ -363,6 +365,11 @@ export type {
   IndexMaintenanceOwnerProof,
   IndexMaintenanceRequest,
   IndexMaintenanceResponse,
+  IndexPublicationFailure,
+  IndexPublicationPhase,
+  IndexPublicationState,
+  IndexPublicationStatus,
+  IndexPublicationToken,
   IndexRuntimeCapabilities,
   IndexStatus,
   IndexType,
@@ -486,10 +493,16 @@ export type {
   SQLArrayElementType,
   SQLArrayValue,
   SQLBuiltinType,
+  SQLCatalogObjectKind,
+  SQLCatalogOperationKind,
+  SQLCatalogOperationReceipt,
+  SQLCatalogOperationState,
+  SQLCatalogRecoveryRequest,
   SQLColumn,
   SQLColumnType,
   SQLConnectionOpenRequest,
   SQLConnectionResponse,
+  SQLDDLReceipt,
   SQLDiagnostic,
   SQLMutationOutcome,
   SQLNumericModifier,

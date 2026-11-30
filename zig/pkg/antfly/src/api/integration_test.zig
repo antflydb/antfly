@@ -714,9 +714,10 @@ const FakeAntflyProvider = struct {
     }
 };
 
-// Keep query response/JSON temporaries out of the schema-owner phase. Debug
-// reserves their stack slots for the entire function, including nested DB opens.
-noinline fn assertPublicSmokeQueries(client: *http_client.ApiHttpClient, base_uri: []const u8) !void {
+// Keep query response parsing in a separate frame from schema inspection.
+// In Debug, the full smoke test otherwise retains megabytes of temporaries
+// while status-only DB.open needs its own nested storage initialization frame.
+noinline fn expectSmokeDocumentQueries(client: *http_client.ApiHttpClient, base_uri: []const u8, io: std.Io) !void {
     const batch_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator,
         \\{"inserts":{"doc:a":{"title":"alpha","body":"hello full text world","status":"published","score":10,"created_at":"2026-03-01T00:00:00Z"},"doc:b":{"title":"beta","body":"secondary document","status":"draft","score":3,"created_at":"2026-03-10T00:00:00Z"},"doc:c":{"title":"gamma","body":"hello filtered world","status":"published","score":8,"created_at":"2026-03-20T00:00:00Z"}}}
     );
@@ -754,7 +755,7 @@ noinline fn assertPublicSmokeQueries(client: *http_client.ApiHttpClient, base_ur
     // an unloaded scheduler makes the first query see the new generation.
     var query = try fetchQueryUntilTotal(
         client,
-        std.testing.io,
+        io,
         base_uri,
         "docs",
         query_body,
@@ -1369,10 +1370,13 @@ test "public api smoke integration creates table inserts and queries documents" 
     // has published its durable generation. Wait on that owner's activity
     // contract instead of assuming a fixed number of metadata rounds is
     // enough on a loaded CI runner.
+    // Sequential waits share one runtime and retire it with this fixture.
+    var wait_io = std.Io.Threaded.init(std.testing.allocator, .{});
+    defer wait_io.deinit();
     var structural_wait_attempts: usize = 0;
     while (structural_wait_attempts < 120_000 and provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id)) : (structural_wait_attempts += 1) {
         try svc.runRound();
-        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        wait_io.io().sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(!provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id));
 
@@ -1446,7 +1450,7 @@ test "public api smoke integration creates table inserts and queries documents" 
     var owner_wait_attempts: usize = 0;
     while (owner_wait_attempts < 10_000 and provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id)) : (owner_wait_attempts += 1) {
         try svc.runRound();
-        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        wait_io.io().sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(!provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id));
 
@@ -1499,7 +1503,7 @@ test "public api smoke integration creates table inserts and queries documents" 
     try std.testing.expect(parsed_stable_table_detail.value.indexes.map.get("full_text_index_v0") == null);
     try std.testing.expect(parsed_stable_table_detail.value.indexes.map.get("full_text_index_v1") != null);
 
-    try assertPublicSmokeQueries(&client, base_uri);
+    try expectSmokeDocumentQueries(&client, base_uri, wait_io.io());
 
     const delete_body = try test_contract_helpers.normalizeBatchRequest(std.testing.allocator, "{\"deletes\":[\"doc:a\",\"doc:c\"]}");
     defer std.testing.allocator.free(delete_body);
@@ -1529,7 +1533,7 @@ test "public api smoke integration creates table inserts and queries documents" 
     owner_wait_attempts = 0;
     while (owner_wait_attempts < 10_000 and provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id)) : (owner_wait_attempts += 1) {
         try svc.runRound();
-        std.testing.io.sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
+        wait_io.io().sleep(std.Io.Duration.fromMilliseconds(1), .awake) catch {};
     }
     try std.testing.expect(!provisioned_write_source.hasGroupActivityBestEffort(docs_identity.name, group_id));
 
@@ -2960,16 +2964,21 @@ test "public api standalone-like integration backs up drops and restores a table
     );
     defer query_resp.deinit(std.testing.allocator);
 
-    const backup_body =
-        \\{"backup_id":"standalone-like-roundtrip-snap","location":"file:///","connection":"test-backups"}
-    ;
+    const backup_location = try std.fmt.allocPrint(std.testing.allocator, "file://{s}", .{backup_root_absolute});
+    defer std.testing.allocator.free(backup_location);
+    const transfer_body = try std.json.Stringify.valueAlloc(std.testing.allocator, .{
+        .backup_id = "standalone-like-roundtrip-snap",
+        .location = backup_location,
+        .connection = "test-backups",
+    }, .{});
+    defer std.testing.allocator.free(transfer_body);
     const backup_uri = try raft_routes.Routes.join(std.testing.allocator, base_uri, "/db/v1/tables/docs/backup");
     defer std.testing.allocator.free(backup_uri);
     var backup_resp = try executor.executor().execute(std.testing.allocator, .{
         .method = .POST,
         .uri = backup_uri,
         .content_type = "application/json",
-        .body = backup_body,
+        .body = transfer_body,
     });
     defer backup_resp.deinit(std.testing.allocator);
     if (backup_resp.status != 201) {
@@ -3009,16 +3018,13 @@ test "public api standalone-like integration backs up drops and restores a table
     const lifecycle_reads_after_drop = data_server.remoteMetadataLifecycleLinearizableReadsForTest();
     try std.testing.expect(lifecycle_reads_after_drop > lifecycle_reads_before_drop);
 
-    const restore_body =
-        \\{"backup_id":"standalone-like-roundtrip-snap","location":"file:///","connection":"test-backups"}
-    ;
     const restore_uri = try raft_routes.Routes.join(std.testing.allocator, base_uri, "/db/v1/tables/docs/restore");
     defer std.testing.allocator.free(restore_uri);
     var restore_resp = try executor.executor().execute(std.testing.allocator, .{
         .method = .POST,
         .uri = restore_uri,
         .content_type = "application/json",
-        .body = restore_body,
+        .body = transfer_body,
     });
     defer restore_resp.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 202), restore_resp.status);
@@ -3884,6 +3890,13 @@ test "public api integration recreates managed embeddings index after corrupt ar
     try svc.campaignMetadataGroup();
     try svc.runRound();
 
+    // This integration test issues real embedding validation requests. Give
+    // it the same dedicated executor ownership as production so unrelated
+    // parallel tests cannot exhaust the process-global fallback executor.
+    var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded });
+    defer backend_runtime.deinit();
+    // The write source borrows this runtime through quiesce/deinit, including
+    // listener-start failure cleanup. Its owner must outlive the source.
     var provisioned_read_source = table_reads.ProvisionedTableReadSource.init(
         replica_root,
         table_catalog.CatalogSource.fromMetadataService(&svc),
@@ -3894,11 +3907,6 @@ test "public api integration recreates managed embeddings index after corrupt ar
         table_catalog.CatalogSource.fromMetadataService(&svc),
     );
     defer provisioned_write_source.deinit();
-    // This integration test issues real embedding validation requests. Give
-    // it the same dedicated executor ownership as production so unrelated
-    // parallel tests cannot exhaust the process-global fallback executor.
-    var backend_runtime = try db_mod.background_runtime.BackendRuntimeHandle.init(std.testing.allocator, .{ .backend = .io_threaded });
-    defer backend_runtime.deinit();
     provisioned_write_source.backend_runtime = backend_runtime.ptr();
     const probe_retry_io = backend_runtime.ptr().controlIo() orelse return error.BackendRuntimeUnavailable;
     const DirectWriterOwner = struct {
@@ -7515,6 +7523,22 @@ test "public api smoke integration queries across split ranges" {
 }
 
 test "public api split integration uses distributed global text stats for bm25 and significant_terms" {
+    const Runner = struct {
+        fn run(result: *?anyerror) void {
+            runSplitGlobalStatsIntegration() catch |err| {
+                result.* = err;
+            };
+        }
+    };
+    var result: ?anyerror = null;
+    // Metadata initialization and split reconciliation have large native
+    // frames. Give this complete integration owner an explicit stack budget.
+    const thread = try std.Thread.spawn(.{ .stack_size = 32 * 1024 * 1024 }, Runner.run, .{&result});
+    thread.join();
+    if (result) |err| return err;
+}
+
+fn runSplitGlobalStatsIntegration() !void {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -7621,6 +7645,9 @@ test "public api split integration uses distributed global text stats for bm25 a
 
     var data_server = try data_runtime.DataServer.initFromMetadataApiUrl(std.testing.allocator, .{
         .replica_root_dir = replica_root,
+        // This fixture uses native owners and no data-Raft engine. Its
+        // explicit serving role must agree with the physical write authority.
+        .api_server_cfg = .{ .deployment_mode = .standalone },
     }, metadata_api);
     defer data_server.deinit();
     try data_server.start();

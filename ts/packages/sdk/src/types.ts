@@ -195,6 +195,20 @@ export type SQLPreparedExecutionRequest = components["schemas"]["SQLPreparedExec
 export type SQLPreparedResponse = components["schemas"]["SQLPreparedResponse"];
 export type SQLParameterDescriptor = components["schemas"]["SQLParameterDescriptor"];
 export type SQLResponse = components["schemas"]["SQLResponse"];
+export type SQLNotification = components["schemas"]["SQLNotification"];
+export type SQLNotificationPage = components["schemas"]["SQLNotificationPage"];
+export type SQLNotificationPollRequest = components["schemas"]["SQLNotificationPollRequest"];
+export type SQLDDLReceipt = components["schemas"]["SQLDDLReceipt"];
+export type SchemaValidationToken = components["schemas"]["SchemaValidationToken"];
+export type SchemaValidationStatus = components["schemas"]["SchemaValidationStatus"];
+export type SchemaValidationState = components["schemas"]["SchemaValidationState"];
+export type SchemaValidationPhase = components["schemas"]["SchemaValidationPhase"];
+export type SchemaValidationFailure = components["schemas"]["SchemaValidationFailure"];
+export type SQLCatalogOperationReceipt = components["schemas"]["SQLCatalogOperationReceipt"];
+export type SQLCatalogOperationState = components["schemas"]["SQLCatalogOperationState"];
+export type SQLCatalogOperationKind = components["schemas"]["SQLCatalogOperationKind"];
+export type SQLCatalogObjectKind = components["schemas"]["SQLCatalogObjectKind"];
+export type SQLCatalogRecoveryRequest = components["schemas"]["SQLCatalogRecoveryRequest"];
 export type SQLArrayDimension = components["schemas"]["SQLArrayDimension"];
 export type SQLArrayColumnSchema = components["schemas"]["SQLArrayColumnSchema"];
 export type SQLBuiltinType = components["schemas"]["SQLBuiltinType"];
@@ -287,6 +301,11 @@ export type RelationalRowIndexBound = components["schemas"]["RelationalRowIndexB
 export type CreatedIndex = components["schemas"]["CreatedIndex"];
 export type IndexType = components["schemas"]["IndexType"];
 export type IndexStatus = components["schemas"]["IndexStatus"];
+export type IndexPublicationToken = components["schemas"]["IndexPublicationToken"];
+export type IndexPublicationStatus = components["schemas"]["IndexPublicationStatus"];
+export type IndexPublicationState = components["schemas"]["IndexPublicationState"];
+export type IndexPublicationPhase = components["schemas"]["IndexPublicationPhase"];
+export type IndexPublicationFailure = components["schemas"]["IndexPublicationFailure"];
 export type IndexRuntimeCapabilities = components["schemas"]["IndexRuntimeCapabilities"];
 export type ClusterStatus = components["schemas"]["ClusterStatus"];
 
@@ -600,10 +619,12 @@ export type SSEToolMode = components["schemas"]["SSEToolMode"];
 export interface RetrievalAgentStreamCallbacks {
   onContextManagement?: (event: AgentContextEvent) => void;
   onClassification?: (data: ClassificationTransformationResult) => void;
+  /** @deprecated Use structured step events for retrieval activity. */
   onReasoning?: (chunk: string) => void;
   onHit?: (hit: QueryHit) => void;
   onGeneration?: (chunk: string) => void;
   onConfidence?: (data: GenerationConfidence) => void;
+  /** @deprecated Legacy canned suggestions. User clarifications are returned in the result. */
   onFollowup?: (question: string) => void;
   onEvalResult?: (data: EvalResult) => void;
   onToolMode?: (data: SSEToolMode) => void;
@@ -698,6 +719,7 @@ export interface ChatAgentConfig {
   table?: string;
   /** Semantic indexes to use */
   semanticIndexes?: string[];
+  retrievalMode?: "planned" | "semantic";
   /** Domain-specific knowledge for the agent */
   agentKnowledge?: string;
   /** System prompt override */

@@ -50,6 +50,7 @@ pub const ClusterBackupRequest = struct {
     single_table_manifest_id: ?[]const u8 = null,
 };
 pub const ClusterRestoreRequest = struct {
+    routine_mappings: ?[]const metadata_openapi.RestoreRoutineMapping = null,
     backup_id: []const u8,
     location: []const u8,
     connection: ?[]const u8 = null,
@@ -58,6 +59,14 @@ pub const ClusterRestoreRequest = struct {
     /// Internal table-endpoint adapter. Source selection remains bound to the
     /// authenticated manifest, independently of the destination identity.
     single_table_destination: ?[]const u8 = null,
+    /// Private durable admission pin. Never accepted from public JSON.
+    admitted_manifest_sha256: ?[]const u8 = null,
+    admitted_table_ordinals: ?[]const u16 = null,
+    admitted_children_sha256: ?[]const u8 = null,
+    admitted_child_pins: ?[]const u8 = null,
+    admitted_recovery_manifests_json: ?[]const u8 = null,
+    admitted_manifest_json: ?[]const u8 = null,
+    defer_source_checks: bool = false,
 };
 
 pub const format_version = @import("antfly_local_sources").api_local_backups.format_version;
@@ -167,7 +176,7 @@ pub fn encodeBackupOutcomeAmbiguousBody(
 ///
 /// Entries bind the declared manifest identity to a freshly probed storage
 /// identity. A cache hit therefore avoids a second payload stream while still
-/// detecting replacement or mutation between repository-health admission and
+/// detecting replacement or mutation between backup admission and
 /// materialization. The hard ceiling prevents an adversarial manifest from
 /// turning one restore request into unbounded resident state.
 pub const ArtifactVerificationCache = struct {
@@ -219,9 +228,13 @@ pub fn isArtifactIntegrityError(err: anyerror) bool {
 pub const default_backup_list_limit: usize = 100;
 pub const max_backup_list_limit: usize = 1000;
 
+// Leave room for the JSON envelope and cursor within the CLI HTTP body limit.
+const backup_list_items_byte_budget = 64 * 1024 * 1024;
+
 pub const BackupListOptions = struct {
     limit: usize = default_backup_list_limit,
     cursor: ?[]const u8 = null,
+    items_byte_budget: usize = backup_list_items_byte_budget,
 };
 
 pub const BackupListPage = struct {
@@ -408,6 +421,7 @@ pub fn tableBackupFenceWithTopology(
             table.read_schema_json,
             table.indexes_json,
             table.replication_sources_json,
+            table.sql_native_indexes_json,
         ),
         .topology_range_count = topology.range_count,
         .topology_digest = topology.digest,
@@ -431,6 +445,8 @@ pub const max_restore_source_identity_bytes = @import("antfly_local_sources").ap
 pub const canonicalRestoreSourceIdentityAlloc = @import("antfly_local_sources").api_local_backups.canonicalRestoreSourceIdentityAlloc;
 
 const canonicalObjectStoreLocationAlloc = @import("antfly_local_sources").api_local_backups.canonicalObjectStoreLocationAlloc;
+
+pub const restorePublicationIdentityAlloc = @import("antfly_local_sources").api_local_backups.restorePublicationIdentityAlloc;
 
 pub const validateCanonicalRestoreSourceIdentity = @import("antfly_local_sources").api_local_backups.validateCanonicalRestoreSourceIdentity;
 
@@ -1822,9 +1838,7 @@ pub const ClusterBackupAttemptHead = struct {
     format_version: u32 = backup_attempt_head_version,
     attempt_id: []const u8,
     state: ClusterBackupAttemptState = .active,
-    /// Monotonic repository mutation sequence. Restore admission compares this
-    /// before and after validation so an active attempt cannot appear and retire
-    /// inside the admission window without being observed.
+    /// Monotonic sequence for attempt publication and state transitions.
     generation: u64,
 };
 
@@ -1909,6 +1923,20 @@ pub const ClusterBackupManifest = struct {
     extension_members: []extension_domain.ExtensionMember = &.{},
     extension_dependencies: []extension_domain.ExtensionDependency = &.{},
 
+    /// Digest of the persisted envelope. Never serialized into that envelope.
+    persisted_sha256: ?ClusterSelectorFingerprint = null,
+
+    pub fn jsonStringify(self: ClusterBackupManifest, stream: anytype) !void {
+        try stream.beginObject();
+        inline for (@typeInfo(ClusterBackupManifest).@"struct".field_names) |field| {
+            if (comptime !std.mem.eql(u8, field, "persisted_sha256")) {
+                try stream.objectField(field);
+                try stream.write(@field(self, field));
+            }
+        }
+        try stream.endObject();
+    }
+
     pub fn deinit(self: *ClusterBackupManifest, alloc: std.mem.Allocator) void {
         alloc.free(@constCast(self.backup_id));
         alloc.free(@constCast(self.timestamp));
@@ -1955,10 +1983,17 @@ pub const ClusterTableRestoreStatus = struct {
     @"error": ?[]const u8 = null,
 };
 
+pub const BackupTableSelector = struct {
+    name: []const u8,
+    selector: []const u8,
+};
+
 pub const BackupInfo = struct {
     backup_id: []const u8,
     timestamp: []const u8,
     tables: []const []const u8,
+    table_selectors: []const BackupTableSelector = &.{},
+    table_details_omitted: ?bool = null,
     location: []const u8,
     antfly_version: []const u8,
 };
@@ -1997,7 +2032,10 @@ pub fn parseBackupRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.
 }
 
 pub fn parseRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(RestoreRequest) {
-    return std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
+    var parsed = try std.json.parseFromSlice(RestoreRequest, alloc, body, .{});
+    errdefer parsed.deinit();
+    try @import("restore_routine_mapping.zig").validate(parsed.value.routine_mappings orelse &.{});
+    return parsed;
 }
 
 test "backup API requests reject unknown operational fields" {
@@ -2095,12 +2133,15 @@ pub fn parseClusterRestoreRequest(alloc: std.mem.Allocator, body: []const u8) !C
     errdefer if (table_names) |values| freeStringSlice(alloc, values);
     const restore_mode = if (parsed.value.restore_mode) |value| try alloc.dupe(u8, value) else null;
     errdefer if (restore_mode) |value| alloc.free(value);
+    const routine_mappings = try @import("restore_routine_mapping.zig").cloneOptional(alloc, parsed.value.routine_mappings);
+    errdefer @import("restore_routine_mapping.zig").freeOptional(alloc, routine_mappings);
     return .{
         .backup_id = backup_id,
         .location = location,
         .connection = connection,
         .table_names = table_names,
         .restore_mode = restore_mode,
+        .routine_mappings = routine_mappings,
     };
 }
 
@@ -2138,13 +2179,25 @@ test "filesystem backup location returns the canonical authorized identity" {
     defer alloc.free(alias);
     try std.Io.Dir.symLinkAbsolute(io, physical, alias, .{ .is_directory = true });
 
-    // A connection-scoped file URI is rooted at configured_root; its URI path
-    // is intentionally relative to that capability root.
-    const resolved = try resolveFilesystemLocationAlloc(alloc, root, "file:///alias/new/backup", io);
+    const location = try std.fmt.allocPrint(alloc, "file://{s}/alias/new/backup", .{root});
+    defer alloc.free(location);
+    const resolved = try resolveFilesystemLocationAlloc(alloc, root, location, io);
+    try std.testing.expectError(error.ConnectionPrefixDenied, resolveFilesystemLocationAlloc(alloc, root, "file:///outside-capability-root/new", io));
     defer alloc.free(resolved);
     const expected = try std.fs.path.join(alloc, &.{ physical, "new", "backup" });
     defer alloc.free(expected);
     try std.testing.expectEqualStrings(expected, resolved);
+
+    var outside = std.testing.tmpDir(.{});
+    defer outside.cleanup();
+    const outside_root = try outside.dir.realPathFileAlloc(io, ".", alloc);
+    defer alloc.free(outside_root);
+    const escape = try std.fs.path.join(alloc, &.{ root, "escape" });
+    defer alloc.free(escape);
+    try std.Io.Dir.symLinkAbsolute(io, outside_root, escape, .{ .is_directory = true });
+    const escaped_location = try std.fmt.allocPrint(alloc, "file://{s}/escape/new", .{root});
+    defer alloc.free(escaped_location);
+    try std.testing.expectError(error.ConnectionPrefixDenied, resolveFilesystemLocationAlloc(alloc, root, escaped_location, io));
 
     var opened = try openOrCreateBackupRootNoFollow(io, resolved);
     opened.close(io);
@@ -2182,6 +2235,8 @@ pub const writeManifestToLocationWithIoAndCancellation = @import("antfly_local_s
 pub const readManifestFromLocation = @import("antfly_local_sources").api_local_backups.readManifestFromLocation;
 
 pub const readManifestFromLocationWithArtifactBackupId = @import("antfly_local_sources").api_local_backups.readManifestFromLocationWithArtifactBackupId;
+pub const TableManifestDigest = @import("antfly_local_sources").api_local_backups.TableManifestDigest;
+pub const readManifestFromLocationWithDigest = @import("antfly_local_sources").api_local_backups.readManifestFromLocationWithDigest;
 
 pub fn manifestExistsAtLocation(alloc: std.mem.Allocator, location: *BackupLocation, backup_id: []const u8) !bool {
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -2229,11 +2284,11 @@ pub fn manifestExistsAtLocationWithIoAndCancellation(
 
 const parseTableBackupManifest = @import("antfly_local_sources").api_local_backups.parseTableBackupManifest;
 
-const parseTableBackupManifestWithArtifactBackupId = @import("antfly_local_sources").api_local_backups.parseTableBackupManifestWithArtifactBackupId;
+pub const parseTableBackupManifestWithArtifactBackupId = @import("antfly_local_sources").api_local_backups.parseTableBackupManifestWithArtifactBackupId;
 
 pub const validateTableManifest = @import("antfly_local_sources").api_local_backups.validateTableManifest;
 
-const validatePublishedTableManifest = @import("antfly_local_sources").api_local_backups.validatePublishedTableManifest;
+pub const validatePublishedTableManifest = @import("antfly_local_sources").api_local_backups.validatePublishedTableManifest;
 
 const validateManifestShards = @import("antfly_local_sources").api_local_backups.validateManifestShards;
 
@@ -2276,9 +2331,8 @@ fn reservationPath(
 ) ![]u8 {
     try validateBackupId(backup_id);
     return if (cluster)
-        // Cluster backup attempts mutate repository-global health state. A
-        // single location-wide lease serializes those mutations even when
-        // callers use distinct logical backup IDs.
+        // A single location-wide lease serializes cluster backup writers
+        // even when callers use distinct logical backup IDs.
         try std.fmt.allocPrint(alloc, "{s}/.antfly-cluster-reservation", .{backup_root})
     else
         try std.fmt.allocPrint(alloc, "{s}/{s}-reservation", .{ backup_root, backup_id });
@@ -5135,9 +5189,7 @@ fn transitionClusterBackupAttemptHeadIfOwnedWithRoot(
     };
 }
 
-/// Preserve failed-attempt evidence after exact artifact cleanup. Restore
-/// health remains failed until a later attempt publishes a new authoritative
-/// head and complete aggregate manifest.
+/// Preserve failed-attempt evidence after exact artifact cleanup.
 pub fn retireClusterBackupAttemptHeadIfOwned(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -8006,7 +8058,7 @@ pub fn fenceUnpublishedCohortAttempt(alloc: std.mem.Allocator, io: std.Io, locat
     defer marker.deinit();
     if (!std.mem.eql(u8, marker.value.cluster_backup_id, backup_id)) return error.InvalidBackupAttemptMarker;
     var budget: usize = backup_attempt_cleanup_object_budget;
-    _ = try reclaimClusterBackupAttemptMarker(alloc, io, location, &marker.value, now_unix_ns, null, &budget);
+    _ = try reclaimClusterBackupAttemptMarker(alloc, io, location, &marker.value, now_unix_ns, &budget);
     var remaining = readClusterBackupAttemptMarker(alloc, io, location, attempt_id) catch |err| switch (err) {
         error.FileNotFound => return !try clusterManifestExistsAtLocationWithIo(alloc, io, location, backup_id),
         else => return err,
@@ -8343,7 +8395,6 @@ fn reclaimClusterBackupAttemptMarker(
     location: *BackupLocation,
     marker: *const ClusterBackupAttemptMarker,
     now_unix_ns: u64,
-    authoritative_attempt_id: ?[]const u8,
     object_budget: *usize,
 ) !bool {
     return reclaimClusterBackupAttemptMarkerWithRoot(
@@ -8352,7 +8403,6 @@ fn reclaimClusterBackupAttemptMarker(
         location,
         marker,
         now_unix_ns,
-        authoritative_attempt_id,
         object_budget,
         null,
     );
@@ -8364,7 +8414,6 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
     location: *BackupLocation,
     marker: *const ClusterBackupAttemptMarker,
     now_unix_ns: u64,
-    authoritative_attempt_id: ?[]const u8,
     object_budget: *usize,
     pinned_root: ?std.Io.Dir,
 ) !bool {
@@ -8445,7 +8494,6 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
         };
         return true;
     }
-    _ = authoritative_attempt_id;
     if (!try releaseCommittedClusterTableWriterStatesWithRoot(
         alloc,
         io,
@@ -8509,9 +8557,6 @@ fn reclaimClusterBackupAttemptMarkerWithRoot(
         pinned_root,
     ) catch return false;
     defer if (remaining_owner) |owner| alloc.free(owner);
-    // A durable aggregate makes this journal non-authoritative even when the
-    // head still names the same attempt (for example, after a crash between
-    // commit and marker retirement).
     try deleteClusterBackupAttemptMarkerWithRoot(
         alloc,
         io,
@@ -8533,7 +8578,6 @@ fn reclaimClusterBackupAttemptById(
     location: *BackupLocation,
     attempt_id: []const u8,
     now_unix_ns: u64,
-    authoritative_attempt_id: ?[]const u8,
     object_budget: *usize,
 ) !bool {
     return reclaimClusterBackupAttemptByIdWithRoot(
@@ -8542,7 +8586,6 @@ fn reclaimClusterBackupAttemptById(
         location,
         attempt_id,
         now_unix_ns,
-        authoritative_attempt_id,
         object_budget,
         null,
     );
@@ -8554,7 +8597,6 @@ fn reclaimClusterBackupAttemptByIdWithRoot(
     location: *BackupLocation,
     attempt_id: []const u8,
     now_unix_ns: u64,
-    authoritative_attempt_id: ?[]const u8,
     object_budget: *usize,
     pinned_root: ?std.Io.Dir,
 ) !bool {
@@ -8573,7 +8615,6 @@ fn reclaimClusterBackupAttemptByIdWithRoot(
         location,
         &parsed.value,
         now_unix_ns,
-        authoritative_attempt_id,
         object_budget,
         pinned_root,
     );
@@ -9217,17 +9258,6 @@ fn reclaimStaleClusterBackupAttemptsWithHook(
                 else => return err,
             };
             defer backup_dir.close(io);
-            var parsed_head = try readClusterBackupAttemptHeadWithRoot(
-                alloc,
-                io,
-                location,
-                backup_dir,
-            );
-            defer if (parsed_head) |*head| head.deinit();
-            const authoritative_attempt_id: ?[]const u8 = if (parsed_head) |*head|
-                head.value.attempt_id
-            else
-                null;
             const cursor_path = try backupAttemptReclaimCursorPath(alloc, "");
             defer alloc.free(cursor_path);
             const relative_cursor_path = trimLeftSlash(cursor_path);
@@ -9274,7 +9304,6 @@ fn reclaimStaleClusterBackupAttemptsWithHook(
                     location,
                     claim.attempt_id,
                     now_unix_ns,
-                    authoritative_attempt_id,
                     &object_budget,
                     backup_dir,
                 ) catch |err| {
@@ -9304,12 +9333,6 @@ fn reclaimStaleClusterBackupAttemptsWithHook(
             cursor_lock.unlock(io);
         },
         .remote => |*store| {
-            var parsed_head = try readClusterBackupAttemptHead(alloc, io, location);
-            defer if (parsed_head) |*head| head.deinit();
-            const authoritative_attempt_id: ?[]const u8 = if (parsed_head) |*head|
-                head.value.attempt_id
-            else
-                null;
             const key_prefix = try store.keyPrefixAlloc(alloc, incomplete_backup_prefix);
             defer alloc.free(key_prefix);
             const cursor_body = store.readBytesAllocLimited(
@@ -9375,7 +9398,6 @@ fn reclaimStaleClusterBackupAttemptsWithHook(
                     location,
                     attempt_id,
                     now_unix_ns,
-                    authoritative_attempt_id,
                     &object_budget,
                 ) catch |err| {
                     std.log.warn("stale backup attempt reclamation deferred phase=remote class={s}", .{@errorName(err)});
@@ -9699,7 +9721,7 @@ fn readClusterManifestFromRemoteKey(
     return try parseClusterManifestBytes(alloc, body, backup_id);
 }
 
-fn parseClusterManifestBytes(
+pub fn parseClusterManifestBytes(
     alloc: std.mem.Allocator,
     body: []const u8,
     backup_id: []const u8,
@@ -9719,19 +9741,21 @@ fn parseClusterManifestBytesDecoded(
         .object => |object| object,
         else => return error.InvalidBackupRequest,
     };
-    if (root.get("format_version") != null) {
+    var decoded: DecodedClusterManifest = if (root.get("format_version") != null) blk: {
         var parsed = try std.json.parseFromSlice(ClusterBackupManifest, alloc, body, .{ .allocate = .alloc_always });
         defer parsed.deinit();
+        if (parsed.value.persisted_sha256 != null) return error.InvalidBackupRequest;
         try validateClusterManifest(alloc, &parsed.value, backup_id);
-        return .{
+        break :blk .{
             .manifest = try cloneClusterBackupManifest(alloc, parsed.value),
             .encoding = .zig_v2,
         };
-    }
-    return .{
+    } else .{
         .manifest = try parseGoPortableClusterManifest(alloc, root, backup_id),
         .encoding = .go_portable_v2,
     };
+    decoded.manifest.persisted_sha256 = clusterSelectorFingerprint(body);
+    return decoded;
 }
 
 fn parseGoPortableClusterManifest(
@@ -10352,6 +10376,8 @@ pub fn verifyTableBackupArtifactsIntegrityAtLocationWithCache(
     table_manifest: *const TableBackupManifest,
     cache: ?*ArtifactVerificationCache,
 ) !void {
+    try validatePublishedTableManifest(alloc, table_manifest, table_manifest.backup_id);
+    if (table_manifest.content_policy == .schema_only) return;
     if (table_manifest.artifact_integrity_mode != .declared)
         return error.BackupIntegrityMissing;
     for (table_manifest.shards) |*shard| {
@@ -10455,9 +10481,7 @@ pub fn verifyTableBackupArtifactsIntegrityAtLocationWithCache(
 }
 
 /// Cryptographically verifies a complete cluster backup with bounded memory.
-/// Callers use this for both the authoritative newest-attempt health gate and
-/// the exact backup being materialized. Reads are streamed in bounded chunks;
-/// repository integrity therefore remains fail-closed without buffering large
+/// Reads are streamed in bounded chunks so verification does not buffer large
 /// artifacts in memory.
 pub fn verifyClusterBackupArtifactsIntegrityAtLocation(
     alloc: std.mem.Allocator,
@@ -10502,40 +10526,6 @@ pub fn verifyClusterBackupArtifactsIntegrityAtLocationWithCache(
     }
 }
 
-fn ensureClusterBackupAttemptHeadRestorable(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    location: *BackupLocation,
-    head: *const ClusterBackupAttemptHead,
-    cache: ?*ArtifactVerificationCache,
-) !void {
-    try validateClusterBackupAttemptHead(head);
-    if (head.state == .failed) return error.IncompleteClusterBackup;
-    var marker = try readClusterBackupAttemptMarker(alloc, io, location, head.attempt_id);
-    defer marker.deinit();
-    var manifest = readClusterManifestFromLocation(
-        alloc,
-        location,
-        marker.value.cluster_backup_id,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.IncompleteClusterBackup,
-        else => return err,
-    };
-    defer manifest.deinit(alloc);
-    if (!clusterManifestMatchesAttemptMarker(&manifest, &marker.value))
-        return error.IncompleteClusterBackup;
-    // Repository health is fail-closed: a historical restore must not mask
-    // same-size corruption in the authoritative newest attempt. Receipts
-    // eliminate duplicate payload reads when that attempt is also selected.
-    try verifyClusterBackupArtifactsIntegrityAtLocationWithCache(
-        alloc,
-        io,
-        location,
-        &manifest,
-        cache,
-    );
-}
-
 fn clusterManifestMatchesAttemptMarker(
     manifest: *const ClusterBackupManifest,
     marker: *const ClusterBackupAttemptMarker,
@@ -10545,7 +10535,7 @@ fn clusterManifestMatchesAttemptMarker(
         manifest.completed_table_count != marker.tables.len)
         return false;
     for (marker.tables) |attempt_table| {
-        const committed_table = findClusterTable(manifest, attempt_table.name) orelse
+        const committed_table = findClusterTableByStorageName(manifest, attempt_table.name) orelse
             return false;
         if (!std.mem.eql(u8, committed_table.table_backup_id, attempt_table.table_backup_id))
             return false;
@@ -10555,22 +10545,6 @@ fn clusterManifestMatchesAttemptMarker(
         }
     }
     return true;
-}
-
-pub fn ensureNewestClusterBackupAttemptRestorable(
-    alloc: std.mem.Allocator,
-    io: std.Io,
-    location: *BackupLocation,
-) !void {
-    var head = (try readClusterBackupAttemptHead(alloc, io, location)) orelse return;
-    defer head.deinit();
-    try ensureClusterBackupAttemptHeadRestorable(
-        alloc,
-        io,
-        location,
-        &head.value,
-        null,
-    );
 }
 
 fn validateNewestCurrentGoBackupAttempt(
@@ -10657,13 +10631,13 @@ fn validateNewestCurrentGoBackupAttempt(
     return decoded.manifest;
 }
 
-fn readCurrentGoManifestForRestoreAdmission(
+fn validateCurrentGoRestoreAdmission(
     alloc: std.mem.Allocator,
     io: std.Io,
     location: *BackupLocation,
-    backup_id: []const u8,
+    selected: *const ClusterBackupManifest,
     cache: ?*ArtifactVerificationCache,
-) !ClusterBackupManifest {
+) !void {
     var before = (try readCurrentGoClusterBackupAttemptHead(
         alloc,
         io,
@@ -10684,12 +10658,6 @@ fn readCurrentGoManifestForRestoreAdmission(
     defer newest_parsed.deinit();
     const newest = &newest_parsed.parsed.value;
 
-    // A Zig producer may have started while the migration head was being
-    // validated. Never mix both repository protocols in one admission.
-    var intermediate_head = try readClusterBackupAttemptHead(alloc, io, location);
-    defer if (intermediate_head) |*head| head.deinit();
-    if (intermediate_head != null) return error.BackupRepositoryBusy;
-
     var newest_manifest = try validateNewestCurrentGoBackupAttempt(
         alloc,
         io,
@@ -10697,24 +10665,10 @@ fn readCurrentGoManifestForRestoreAdmission(
         newest,
         cache,
     );
-    var decoded: DecodedClusterManifest = if (std.mem.eql(
-        u8,
-        backup_id,
-        newest.backup_id,
-    ))
-        .{ .manifest = newest_manifest, .encoding = .go_portable_v2 }
-    else blk: {
-        newest_manifest.deinit(alloc);
-        break :blk try readClusterManifestFromLocationDecoded(
-            alloc,
-            io,
-            location,
-            backup_id,
-        );
-    };
-    errdefer decoded.manifest.deinit(alloc);
-    if (decoded.encoding != .go_portable_v2)
-        return error.IncompleteClusterBackup;
+    defer newest_manifest.deinit(alloc);
+    if (std.mem.eql(u8, selected.backup_id, newest.backup_id) and
+        !std.mem.eql(u8, &selected.persisted_sha256.?, &newest_manifest.persisted_sha256.?))
+        return error.BackupRepositoryBusy;
 
     var after = (try readCurrentGoClusterBackupAttemptHead(
         alloc,
@@ -10722,20 +10676,11 @@ fn readCurrentGoManifestForRestoreAdmission(
         location,
     )) orelse return error.BackupRepositoryBusy;
     defer after.deinit();
-    var final_head = try readClusterBackupAttemptHead(alloc, io, location);
-    defer if (final_head) |*head| head.deinit();
-    if (final_head != null or
-        !currentGoClusterBackupAttemptHeadsEqual(&before.value, &after.value))
-    {
+    if (!currentGoClusterBackupAttemptHeadsEqual(&before.value, &after.value))
         return error.BackupRepositoryBusy;
-    }
-    return decoded.manifest;
 }
 
-/// Restore admission is intentionally repository-scoped: the newest published
-/// attempt must be complete and intact before any requested historical
-/// manifest may be selected. Keeping both operations behind one API prevents a
-/// caller from accidentally bypassing the newest-attempt health invariant.
+/// Admit the requested backup using its published aggregate and artifacts.
 pub fn readClusterManifestForRestoreAdmission(
     alloc: std.mem.Allocator,
     io: std.Io,
@@ -10758,50 +10703,31 @@ pub fn readClusterManifestForRestoreAdmissionWithCache(
     backup_id: []const u8,
     cache: ?*ArtifactVerificationCache,
 ) !ClusterBackupManifest {
-    // Zig repositories use their monotonic head. Current Go repositories use
-    // the compact digest-pinned head. Headless journals are intentionally not
-    // accepted by this breaking release.
-    var attempt: usize = 0;
-    while (attempt < 4) : (attempt += 1) {
-        const before = try readClusterBackupAttemptHead(alloc, io, location);
-        if (before == null) {
-            return readCurrentGoManifestForRestoreAdmission(
+    var decoded = try readClusterManifestFromLocationDecoded(alloc, io, location, backup_id);
+    errdefer decoded.manifest.deinit(alloc);
+    if (decoded.encoding == .go_portable_v2) {
+        // The current Go import protocol has its own digest-pinned admission
+        // rules. Preserve them for backups written by that producer.
+        var attempt: usize = 0;
+        while (attempt < 4) : (attempt += 1) {
+            validateCurrentGoRestoreAdmission(
                 alloc,
                 io,
                 location,
-                backup_id,
+                &decoded.manifest,
                 cache,
             ) catch |err| switch (err) {
                 error.BackupRepositoryBusy => continue,
                 else => return err,
             };
+            return decoded.manifest;
         }
-        var stable_before = before.?;
-        defer stable_before.deinit();
-        try ensureClusterBackupAttemptHeadRestorable(
-            alloc,
-            io,
-            location,
-            &stable_before.value,
-            cache,
-        );
-
-        var manifest = try readClusterManifestFromLocation(alloc, location, backup_id);
-        errdefer manifest.deinit(alloc);
-        var after = (try readClusterBackupAttemptHead(alloc, io, location)) orelse {
-            manifest.deinit(alloc);
-            continue;
-        };
-        defer after.deinit();
-        if (clusterBackupAttemptHeadsEqual(
-            &stable_before.value,
-            &after.value,
-        )) {
-            return manifest;
-        }
-        manifest.deinit(alloc);
+        return error.BackupRepositoryBusy;
     }
-    return error.BackupRepositoryBusy;
+
+    // Publication commits the aggregate. The restore worker verifies each
+    // selected table's artifacts before publishing that table's data.
+    return decoded.manifest;
 }
 
 pub fn encodeClusterBackupResponse(
@@ -10906,6 +10832,17 @@ fn backupInfoFromManifest(alloc: std.mem.Allocator, manifest: *const ClusterBack
         tables[i] = if (table.catalog_target) |target| try target.displayNameAlloc(alloc) else try alloc.dupe(u8, table.name);
         initialized_tables += 1;
     }
+    const table_selectors = try alloc.alloc(BackupTableSelector, manifest.tables.len);
+    var initialized_selectors: usize = 0;
+    errdefer {
+        for (table_selectors[0..initialized_selectors]) |entry| alloc.free(entry.selector);
+        alloc.free(table_selectors);
+    }
+    const fingerprint = manifest.persisted_sha256 orelse return error.InvalidBackupRequest;
+    for (tables, table_selectors, 0..) |name, *entry, i| {
+        entry.* = .{ .name = name, .selector = try std.fmt.allocPrint(alloc, "{s}{s}/{d}", .{ cluster_selector_prefix, &fingerprint, i }) };
+        initialized_selectors += 1;
+    }
     const backup_id = try alloc.dupe(u8, manifest.backup_id);
     errdefer alloc.free(backup_id);
     const timestamp = try alloc.dupe(u8, manifest.timestamp);
@@ -10917,12 +10854,59 @@ fn backupInfoFromManifest(alloc: std.mem.Allocator, manifest: *const ClusterBack
         .backup_id = backup_id,
         .timestamp = timestamp,
         .tables = tables,
+        .table_selectors = table_selectors,
         .location = owned_location,
         .antfly_version = version,
     };
 }
 
+fn appendBackupListInfo(
+    alloc: std.mem.Allocator,
+    infos: *std.ArrayListUnmanaged(BackupInfo),
+    remaining_bytes: *usize,
+    manifest: *const ClusterBackupManifest,
+    location: []const u8,
+) !bool {
+    var info = try backupInfoFromManifest(alloc, manifest, location);
+    errdefer freeBackupInfo(alloc, info);
+    var cost = backupListInfoSize(info);
+    if (cost > remaining_bytes.*) {
+        if (infos.items.len != 0) {
+            freeBackupInfo(alloc, info);
+            return false;
+        }
+        // Keep the backup discoverable and let its key advance the cursor.
+        // Whole-backup restore by ID remains available for a summary entry.
+        freeBackupTableDetails(alloc, info);
+        info.tables = &.{};
+        info.table_selectors = &.{};
+        info.table_details_omitted = true;
+        cost = backupListInfoSize(info);
+        if (cost > remaining_bytes.*) return error.BackupManifestTooLarge;
+    }
+    remaining_bytes.* -= cost;
+    infos.appendAssumeCapacity(info);
+    return true;
+}
+
+fn backupListInfoSize(info: BackupInfo) usize {
+    var buffer: [1024]u8 = undefined;
+    var sink = std.Io.Writer.Discarding.init(&buffer);
+    sink.writer.print("{f}", .{std.json.fmt(info, .{ .emit_null_optional_fields = false })}) catch unreachable;
+    return @intCast(sink.fullCount() + 1); // Include a separator.
+}
+
 pub fn listClusterBackups(alloc: std.mem.Allocator, backup_root: []const u8, location: []const u8, options: BackupListOptions) !BackupListPage {
+    return listFilesystemClusterBackups(alloc, backup_root, location, options, readClusterManifest);
+}
+
+fn listFilesystemClusterBackups(
+    alloc: std.mem.Allocator,
+    backup_root: []const u8,
+    location: []const u8,
+    options: BackupListOptions,
+    comptime read_manifest: anytype,
+) !BackupListPage {
     try validateBackupListOptions(options);
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
     defer io_impl.deinit();
@@ -10933,7 +10917,6 @@ pub fn listClusterBackups(alloc: std.mem.Allocator, backup_root: []const u8, loc
     };
     defer dir.close(io);
 
-    var it = dir.iterate();
     var backup_ids = std.ArrayListUnmanaged([]u8).empty;
     defer {
         for (backup_ids.items) |backup_id| alloc.free(backup_id);
@@ -10941,49 +10924,36 @@ pub fn listClusterBackups(alloc: std.mem.Allocator, backup_root: []const u8, loc
     }
     const cursor_key = if (options.cursor) |cursor| try clusterMetadataPath(alloc, "", cursor) else null;
     defer if (cursor_key) |value| alloc.free(value);
-    const cursor_name = if (cursor_key) |value| std.fs.path.basename(value) else null;
-    while (try it.next(io)) |entry| {
-        if (entry.kind != .file) continue;
-        if (!std.mem.endsWith(u8, entry.name, "-cluster-metadata.json")) continue;
-        const backup_id = entry.name[0 .. entry.name.len - "-cluster-metadata.json".len];
-        validateBackupId(backup_id) catch {
-            logBackupListSkipped(.key_validation, "invalid_manifest");
-            continue;
-        };
-        if (cursor_name) |cursor| if (std.mem.order(u8, entry.name, cursor) != .gt) continue;
-        if (!couldRetainSmallestBackupId(&backup_ids, options.limit + 1, entry.name)) continue;
-        // Validate before admitting the key into the bounded selection heap.
-        // Otherwise corrupt manifests can consume page capacity and make valid
-        // backups beyond them unreachable. Noncompetitive keys do not incur a
-        // manifest read.
-        var validated = readClusterManifest(alloc, backup_root, backup_id) catch |err| {
-            if (!isSkippableBackupListManifestError(err)) {
-                logBackupListFailure(.manifest_read, backupListManifestErrorClass(err));
-                return err;
-            }
-            logBackupListSkipped(.manifest_read, backupListManifestErrorClass(err));
-            continue;
-        };
-        if (validated.format_version != cluster_format_version) {
-            validated.deinit(alloc);
-            continue;
-        }
-        validated.deinit(alloc);
-        try retainSmallestBackupId(alloc, &backup_ids, options.limit + 1, entry.name);
-    }
-    std.mem.sort([]u8, backup_ids.items, {}, backupIdLessThan);
-    const has_more = backup_ids.items.len > options.limit;
-    if (has_more) alloc.free(backup_ids.pop().?);
-
     var infos = std.ArrayListUnmanaged(BackupInfo).empty;
     errdefer {
         for (infos.items) |info| freeBackupInfo(alloc, info);
         infos.deinit(alloc);
     }
-    try infos.ensureTotalCapacity(alloc, backup_ids.items.len);
+    try infos.ensureTotalCapacity(alloc, options.limit);
+    var remaining_bytes = options.items_byte_budget;
+    var has_more = false;
+    // One directory pass and one bounded window of manifest reads per request.
+    // A sparse window can return an empty page with a continuation cursor.
+    const window_size = @max(options.limit + 1, 256);
+    var it = dir.iterate();
+    var more_keys = false;
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, "-cluster-metadata.json")) continue;
+        if (cursor_key) |key| if (std.mem.order(u8, entry.name, std.fs.path.basename(key)) != .gt) continue;
+        const backup_id = backupIdFromClusterMetadataKey(entry.name);
+        validateBackupId(backup_id) catch {
+            logBackupListSkipped(.key_validation, "invalid_manifest");
+            continue;
+        };
+        if (backup_ids.items.len == window_size) more_keys = true;
+        if (!couldRetainSmallestBackupId(&backup_ids, window_size, entry.name)) continue;
+        try retainSmallestBackupId(alloc, &backup_ids, window_size, entry.name);
+    }
+    std.mem.sort([]u8, backup_ids.items, {}, backupIdLessThan);
     for (backup_ids.items) |manifest_name| {
         const backup_id = backupIdFromClusterMetadataKey(manifest_name);
-        var manifest = readClusterManifest(alloc, backup_root, backup_id) catch |err| {
+        var manifest = read_manifest(alloc, backup_root, backup_id) catch |err| {
             if (!isSkippableBackupListManifestError(err)) {
                 logBackupListFailure(.manifest_read, backupListManifestErrorClass(err));
                 return err;
@@ -10993,9 +10963,17 @@ pub fn listClusterBackups(alloc: std.mem.Allocator, backup_root: []const u8, loc
         };
         defer manifest.deinit(alloc);
         if (manifest.format_version != cluster_format_version) continue;
-        infos.appendAssumeCapacity(try backupInfoFromManifest(alloc, &manifest, location));
+        if (infos.items.len == options.limit or !try appendBackupListInfo(alloc, &infos, &remaining_bytes, &manifest, location)) {
+            has_more = true;
+            break;
+        }
     }
-    const next_cursor = if (has_more and infos.items.len > 0) try alloc.dupe(u8, infos.items[infos.items.len - 1].backup_id) else null;
+    const next_cursor = if (has_more)
+        try alloc.dupe(u8, infos.items[infos.items.len - 1].backup_id)
+    else if (more_keys)
+        try alloc.dupe(u8, backupIdFromClusterMetadataKey(backup_ids.items[backup_ids.items.len - 1]))
+    else
+        null;
     errdefer if (next_cursor) |cursor| alloc.free(cursor);
     return .{ .backups = try infos.toOwnedSlice(alloc), .next_cursor = next_cursor };
 }
@@ -11180,6 +11158,7 @@ pub fn listClusterBackupsFromOpenedLocation(
         infos.deinit(alloc);
     }
     try infos.ensureTotalCapacity(alloc, options.limit);
+    var remaining_bytes = options.items_byte_budget;
 
     var continuation_token: ?[]u8 = null;
     defer if (continuation_token) |token| alloc.free(token);
@@ -11249,7 +11228,10 @@ pub fn listClusterBackupsFromOpenedLocation(
                 has_more = true;
                 break;
             }
-            infos.appendAssumeCapacity(try backupInfoFromManifest(alloc, &manifest, location_uri));
+            if (!try appendBackupListInfo(alloc, &infos, &remaining_bytes, &manifest, location_uri)) {
+                has_more = true;
+                break;
+            }
         }
 
         if (has_more) break;
@@ -11272,17 +11254,147 @@ pub fn listClusterBackupsFromOpenedLocation(
     return .{ .backups = try infos.toOwnedSlice(alloc), .next_cursor = next_cursor };
 }
 
-pub fn findClusterTable(
+const cluster_selector_prefix = "@antfly/restore/v1/";
+
+const ClusterSelectorFingerprint = [2 * std.crypto.hash.sha2.Sha256.digest_length]u8;
+
+fn clusterSelectorFingerprint(persisted_bytes: []const u8) ClusterSelectorFingerprint {
+    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(persisted_bytes, &digest, .{});
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+fn clusterSelectorParts(name: []const u8) ?struct { fingerprint: []const u8, ordinal: []const u8 } {
+    if (!std.mem.startsWith(u8, name, cluster_selector_prefix)) return null;
+    const suffix = name[cluster_selector_prefix.len..];
+    const slash = @sizeOf(ClusterSelectorFingerprint);
+    if (suffix.len <= slash + 1 or suffix[slash] != '/' or !isLowerSha256Hex(suffix[0..slash])) return null;
+    const ordinal = suffix[slash + 1 ..];
+    if (ordinal.len > 1 and ordinal[0] == '0') return null;
+    for (ordinal) |digit| if (!std.ascii.isDigit(digit)) return null;
+    return .{ .fingerprint = suffix[0..slash], .ordinal = ordinal };
+}
+
+pub fn findClusterTableByStorageName(
+    manifest: *const ClusterBackupManifest,
+    name: []const u8,
+) ?*const ClusterTableBackupEntry {
+    for (manifest.tables) |*table| {
+        if (std.mem.eql(u8, table.name, name)) return table;
+    }
+    return null;
+}
+
+pub fn clusterTableOrdinal(manifest: *const ClusterBackupManifest, entry: *const ClusterTableBackupEntry) u16 {
+    return @intCast((@intFromPtr(entry) - @intFromPtr(manifest.tables.ptr)) / @sizeOf(ClusterTableBackupEntry));
+}
+
+pub const ClusterTableSelection = struct {
+    manifest: *const ClusterBackupManifest,
+
+    pub fn find(self: *ClusterTableSelection, table_name: []const u8) ?*const ClusterTableBackupEntry {
+        if (clusterSelectorParts(table_name)) |parts| {
+            const ordinal = std.fmt.parseInt(usize, parts.ordinal, 10) catch return null;
+            if (ordinal >= self.manifest.tables.len) return null;
+            const fingerprint = self.manifest.persisted_sha256 orelse return null;
+            // Well-formed tokens never fall through to an unrelated literal
+            // name, even when that name happens to contain the old token.
+            if (!std.mem.eql(u8, parts.fingerprint, &fingerprint)) return null;
+            return &self.manifest.tables[ordinal];
+        }
+        return findClusterTableByPublicName(self.manifest, table_name);
+    }
+};
+
+pub fn findClusterTableByPublicName(
     manifest: *const ClusterBackupManifest,
     table_name: []const u8,
 ) ?*const ClusterTableBackupEntry {
+    const domain = @import("antfly_local_sources").system_catalog_domain;
+    const explicit_target = if (std.mem.startsWith(u8, table_name, domain.target_key_prefix))
+        domain.Target.parse(table_name) catch null
+    else
+        null;
+    var match: ?*const ClusterTableBackupEntry = null;
     for (manifest.tables) |*table| {
-        if (std.mem.eql(u8, table.name, table_name)) return table;
-        if (table.catalog_target) |target| {
-            if (target.isDefault() and std.mem.eql(u8, target.table, table_name)) return table;
-        }
+        const matches = if (table.catalog_target) |target|
+            if (explicit_target) |explicit|
+                std.mem.eql(u8, target.database, explicit.database) and std.mem.eql(u8, target.namespace, explicit.namespace) and std.mem.eql(u8, target.table, explicit.table)
+            else if (target.isDefault())
+                std.mem.eql(u8, target.table, table_name)
+            else
+                clusterBackupDisplayNameMatches(target, table_name)
+        else
+            false;
+        if (!matches and !std.mem.eql(u8, table.name, table_name)) continue;
+        // Dotted public display names can collide with literal names or
+        // another display name. The caller must use an exact identity then.
+        if (match != null) return null;
+        match = table;
     }
-    return null;
+    return match;
+}
+
+test "cluster backup selectors resolve raw and display collisions without CLI delimiters" {
+    const alloc = std.testing.allocator;
+    const entries = [_]ClusterTableBackupEntry{
+        .{ .name = "tenant.public.docs", .table_backup_id = "legacy" },
+        .{ .name = "physical-docs", .table_backup_id = "scoped", .catalog_target = .{ .database = "tenant", .table = "docs" } },
+        .{ .name = " , padded ", .table_backup_id = "padded" },
+        .{ .name = "@antfly/restore/0/snapshot/0", .table_backup_id = "raw-prefix" },
+        .{ .name = "physical-prefix", .table_backup_id = "display-prefix", .catalog_target = .{ .table = "@antfly/restore/1/snapshot/0" } },
+    };
+    const original: ClusterBackupManifest = .{
+        .backup_id = "snapshot",
+        .timestamp = "",
+        .location = "file:///backups",
+        .antfly_version = "",
+        .expected_table_count = entries.len,
+        .completed_table_count = entries.len,
+        .tables = &entries,
+    };
+    const bytes = try stringifyJsonAlloc(alloc, original);
+    defer alloc.free(bytes);
+    var manifest = try parseClusterManifestBytes(alloc, bytes, original.backup_id);
+    defer manifest.deinit(alloc);
+    const info = try backupInfoFromManifest(alloc, &manifest, manifest.location);
+    defer freeBackupInfo(alloc, info);
+    var selection: ClusterTableSelection = .{ .manifest = &manifest };
+    try std.testing.expect(selection.find("tenant.public.docs") == null);
+    try std.testing.expect(findClusterTableByStorageName(&manifest, "tenant.public.docs") == &manifest.tables[0]);
+    try std.testing.expect(selection.find(entries[3].name) == &manifest.tables[3]);
+    try std.testing.expect(selection.find(entries[4].catalog_target.?.table) == &manifest.tables[4]);
+    try std.testing.expect(selection.find("@antfly/restore/2/other-backup/0") == null);
+    var golden = try parseClusterManifestBytes(alloc, "{\"format_version\":2,\"backup_id\":\"golden\",\"timestamp\":\"\",\"location\":\"file:///backups\",\"antfly_version\":\"\",\"expected_table_count\":1,\"completed_table_count\":1,\"tables\":[{\"name\":\"docs\",\"table_backup_id\":\"docs-golden\"}]}", "golden");
+    defer golden.deinit(alloc);
+    const golden_info = try backupInfoFromManifest(alloc, &golden, golden.location);
+    defer freeBackupInfo(alloc, golden_info);
+    try std.testing.expectEqualStrings("@antfly/restore/v1/ffa5ee52bfaf1e4680a38df72e9ebe444505f9a2adf1ee9570355e1b716540f2/0", golden_info.table_selectors[0].selector);
+    var reordered = entries;
+    std.mem.swap(ClusterTableBackupEntry, &reordered[0], &reordered[1]);
+    reordered[3].name = info.table_selectors[0].selector;
+    var other_manifest = manifest;
+    other_manifest.tables = &reordered;
+    other_manifest.persisted_sha256 = clusterSelectorFingerprint("different persisted manifest");
+    var other_selection: ClusterTableSelection = .{ .manifest = &other_manifest };
+    try std.testing.expect(other_selection.find(info.table_selectors[0].selector) == null);
+    const other_info = try backupInfoFromManifest(alloc, &other_manifest, other_manifest.location);
+    defer freeBackupInfo(alloc, other_info);
+    try std.testing.expect(other_selection.find(other_info.table_selectors[3].selector) == &reordered[3]);
+    try std.testing.expectEqualStrings(" , padded ", info.table_selectors[2].name);
+    for (info.table_selectors, manifest.tables) |item, *entry| {
+        try std.testing.expect(std.mem.indexOfAny(u8, item.selector, " ,\t\r\n") == null);
+        try std.testing.expect(selection.find(item.selector) == entry);
+    }
+}
+
+fn clusterBackupDisplayNameMatches(target: @import("antfly_local_sources").system_catalog_domain.Target, name: []const u8) bool {
+    var rest = name;
+    for ([_][]const u8{ target.database, target.namespace }) |part| {
+        if (rest.len <= part.len or !std.mem.startsWith(u8, rest, part) or rest[part.len] != '.') return false;
+        rest = rest[part.len + 1 ..];
+    }
+    return std.mem.eql(u8, target.table, rest);
 }
 
 pub const createTableRequestFromManifest = @import("antfly_local_sources").api_local_backups.createTableRequestFromManifest;
@@ -11323,6 +11435,7 @@ pub fn deriveRestoreRanges(
             artifact_backup_id,
             shard,
         );
+        ranges[i].restore_admission_fingerprint = manifest.restore_admission_fingerprint orelse metadata_table_manager.empty_restore_completion_fingerprint;
         initialized += 1;
     }
     return ranges;
@@ -11446,7 +11559,10 @@ pub fn readFileRangeFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, lo
         .file => |root| {
             const path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, relative_path });
             defer alloc.free(path);
-            const file = try std.Io.Dir.cwd().openFile(io, path, .{});
+            const file = std.Io.Dir.cwd().openFile(io, path, .{}) catch |err| switch (err) {
+                error.FileNotFound => return error.BackupArtifactMissing,
+                else => return err,
+            };
             defer file.close(io);
             if ((try file.stat(io)).size != expected_size) return error.SourceFileChanged;
             const result = try alloc.alloc(u8, wanted);
@@ -11458,22 +11574,64 @@ pub fn readFileRangeFromLocationUsingIo(alloc: std.mem.Allocator, io: std.Io, lo
         .remote => |*store| {
             const key = try store.keyAlloc(alloc, relative_path);
             defer alloc.free(key);
-            var metadata = try store.client.statObject(store.bucket, key);
+            var metadata = store.client.statObject(store.bucket, key) catch |err| switch (err) {
+                error.FileNotFound => return error.BackupArtifactMissing,
+                else => return err,
+            };
             defer metadata.deinit(alloc);
             if (metadata.content_length != expected_size) return error.SourceFileChanged;
             const etag = metadata.etag orelse return error.RestoreArtifactIdentityMissing;
-            var result = try store.client.getObject(store.bucket, key, .{
+            var result = store.client.getObject(store.bucket, key, .{
                 .range = .{ .offset = offset, .length = wanted },
                 .if_match_etag = etag,
                 .skip_metadata_probe = true,
                 .max_response_bytes = wanted,
                 .cancellation = object_storage.CancellationToken.fromCallback(cancellation.ptr, cancellation.is_cancelled_fn),
-            });
+            }) catch |err| switch (err) {
+                error.FileNotFound => return error.BackupArtifactMissing,
+                error.PreconditionFailed => return error.SourceFileChanged,
+                else => return err,
+            };
             defer result.deinit(alloc);
             if (result.body.len != wanted) return error.SourceFileChanged;
             return alloc.dupe(u8, result.body);
         },
     }
+}
+
+test "staged restore range reads classify missing repository artifacts" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer alloc.free(root);
+    var local: BackupLocation = .{ .file = root };
+    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
+        alloc,
+        io,
+        &local,
+        "missing.afb",
+        1,
+        0,
+        1,
+        .none,
+    ));
+
+    var memory = object_storage.MemoryObjectStorage.init(alloc);
+    defer memory.deinit();
+    var remote: BackupLocation = .{ .remote = try RemoteBackupStore.initWithClient(alloc, memory.client(), "bucket", "backups") };
+    defer remote.deinit(alloc);
+    try std.testing.expectError(error.BackupArtifactMissing, readFileRangeFromLocationUsingIo(
+        alloc,
+        io,
+        &remote,
+        "missing.afb",
+        1,
+        0,
+        1,
+        .none,
+    ));
 }
 
 pub const copyFileFromLocationVerifiedUsingIo = @import("antfly_local_sources").api_local_backups.copyFileFromLocationVerifiedUsingIo;
@@ -12020,6 +12178,7 @@ pub fn freeClusterBackupRequest(alloc: std.mem.Allocator, req: *ClusterBackupReq
 }
 
 pub fn freeClusterRestoreRequest(alloc: std.mem.Allocator, req: *ClusterRestoreRequest) void {
+    @import("restore_routine_mapping.zig").freeOptional(alloc, req.routine_mappings);
     alloc.free(req.backup_id);
     alloc.free(req.location);
     if (req.connection) |value| alloc.free(value);
@@ -12031,10 +12190,16 @@ pub fn freeClusterRestoreRequest(alloc: std.mem.Allocator, req: *ClusterRestoreR
 pub fn freeBackupInfo(alloc: std.mem.Allocator, info: BackupInfo) void {
     alloc.free(@constCast(info.backup_id));
     alloc.free(@constCast(info.timestamp));
-    for (info.tables) |table| alloc.free(@constCast(table));
-    alloc.free(info.tables);
+    freeBackupTableDetails(alloc, info);
     alloc.free(@constCast(info.location));
     alloc.free(@constCast(info.antfly_version));
+}
+
+fn freeBackupTableDetails(alloc: std.mem.Allocator, info: BackupInfo) void {
+    for (info.tables) |table| alloc.free(@constCast(table));
+    for (info.table_selectors) |entry| alloc.free(entry.selector);
+    alloc.free(info.table_selectors);
+    alloc.free(info.tables);
 }
 
 pub fn freeBackupInfos(alloc: std.mem.Allocator, infos: []const BackupInfo) void {
@@ -12351,6 +12516,20 @@ test "restore source identities are bounded and canonical" {
     );
     defer alloc.free(canonical_file);
     try std.testing.expectEqualStrings("file:///tmp/backups", canonical_file);
+
+    const first_job = try restorePublicationIdentityAlloc(alloc, 42, "00000000000000000000000000000100", canonical_file);
+    defer alloc.free(first_job);
+    try validateCanonicalRestoreSourceIdentity(alloc, first_job);
+    const same_job = try restorePublicationIdentityAlloc(alloc, 42, "00000000000000000000000000000100", "file:///tmp/antfly/../backups");
+    defer alloc.free(same_job);
+    try std.testing.expectEqualStrings(first_job, same_job);
+    const next_job = try restorePublicationIdentityAlloc(alloc, 43, "00000000000000000000000000000100", canonical_file);
+    defer alloc.free(next_job);
+    try std.testing.expect(!std.mem.eql(u8, first_job, next_job));
+    const reused_id = try restorePublicationIdentityAlloc(alloc, 42, "00000000000000000000000000000101", canonical_file);
+    defer alloc.free(reused_id);
+    try std.testing.expect(!std.mem.eql(u8, first_job, reused_id));
+    try std.testing.expectError(error.InvalidBackupRequest, restorePublicationIdentityAlloc(alloc, 42, "00000000000000000000000000000100", first_job));
 
     const canonical_gcs = try canonicalRestoreSourceIdentityAlloc(
         alloc,
@@ -12902,6 +13081,23 @@ test "cluster backup list uses top-level remote manifests without recursing into
     const second_json = try encodeBackupListResponse(std.testing.allocator, &second);
     defer std.testing.allocator.free(second_json);
     try std.testing.expect(std.mem.indexOf(u8, second_json, "next_cursor") == null);
+
+    var cursor: ?[]u8 = null;
+    defer if (cursor) |value| std.testing.allocator.free(value);
+    for ([_][]const u8{ "prod-snap-2", "prod-snap-3", "prod-snap" }, 0..) |id, i| {
+        var page = try listClusterBackupsFromOpenedLocation(std.testing.allocator, &location, "s3://bucket/backups/prod", .{
+            .limit = 10,
+            .items_byte_budget = 350,
+            .cursor = cursor,
+        });
+        defer page.deinit(std.testing.allocator);
+        try std.testing.expectEqual(@as(usize, 1), page.backups.len);
+        try std.testing.expectEqualStrings(id, page.backups[0].backup_id);
+        if (cursor) |value| std.testing.allocator.free(value);
+        cursor = page.next_cursor;
+        page.next_cursor = null;
+        try std.testing.expect((cursor == null) == (i == 2));
+    }
 }
 
 test "incomplete cluster backup attempts do not hide committed backups" {
@@ -13613,7 +13809,7 @@ test "cluster repository reservation serializes distinct backup ids and owners" 
     );
 }
 
-test "attempt head ordering ignores producer wall clocks and journal scans" {
+test "named Zig restore ignores newer failed attempts and unrelated journals" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -13674,14 +13870,13 @@ test "attempt head ordering ignores producer wall clocks and journal scans" {
     );
     try writeClusterBackupAttemptHead(alloc, io, &location, new_marker.attempt_id);
 
+    try std.testing.expect(try retireClusterBackupAttemptHeadIfOwned(alloc, io, &location, new_marker.attempt_id));
+    var admitted = try readClusterManifestForRestoreAdmission(alloc, io, &location, committed.backup_id);
+    defer admitted.deinit(alloc);
+    try std.testing.expectEqualStrings(committed.backup_id, admitted.backup_id);
     try std.testing.expectError(
-        error.IncompleteClusterBackup,
-        readClusterManifestForRestoreAdmission(
-            alloc,
-            io,
-            &location,
-            committed.backup_id,
-        ),
+        error.FileNotFound,
+        readClusterManifestForRestoreAdmission(alloc, io, &location, new_marker.cluster_backup_id),
     );
 }
 
@@ -13748,7 +13943,7 @@ test "attempt head generation detects publication and retirement ABA" {
     try std.testing.expectEqual(ClusterBackupAttemptState.committed, committed.value.state);
 }
 
-test "newest attempt exact verification detects corruption and receipts revalidate identity" {
+test "native filesystem restore admission survives marker reclamation with per-table integrity verification" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -13759,7 +13954,28 @@ test "newest attempt exact verification detects corruption and receipts revalida
     defer alloc.free(root);
     var location: BackupLocation = .{ .file = root };
 
-    try writePortableListValidationFixture(alloc, &location, "table-snap", "docs");
+    const snapshot_path = "artifact-snap/groups/1";
+    const snapshot_root = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ root, snapshot_path });
+    defer alloc.free(snapshot_root);
+    const artifact_path = try std.fmt.allocPrint(alloc, "{s}/data.sst", .{snapshot_root});
+    defer alloc.free(artifact_path);
+    try writeFileAbsolute(artifact_path, "payload");
+    var integrity = try directoryArtifactIntegrityAlloc(alloc, io, snapshot_root);
+    defer integrity.deinit(alloc);
+    const table: metadata_table_manager.TableRecord = .{
+        .table_id = 1,
+        .name = "docs",
+        .schema_json = "{}",
+    };
+    var table_manifest = try createManifest(alloc, "table-snap", .native, &table, &.{.{
+        .group_id = 1,
+        .start_key = "",
+        .snapshot_path = snapshot_path,
+        .artifact_size_bytes = integrity.size_bytes,
+        .artifact_sha256 = integrity.sha256,
+    }});
+    defer table_manifest.deinit(alloc);
+    try writeManifestToLocationWithIo(alloc, io, &location, &table_manifest);
     const committed_tables = [_]ClusterTableBackupEntry{.{
         .name = "docs",
         .table_backup_id = "table-snap",
@@ -13781,23 +13997,20 @@ test "newest attempt exact verification detects corruption and receipts revalida
         .attempt_id = "attempt-snap",
         .cluster_backup_id = "cluster-snap",
         .created_at_unix_ns = 1,
-        .format = .portable,
+        .format = .native,
         .tables = &attempt_tables,
     };
     try writeClusterBackupAttemptMarker(alloc, io, &location, &marker);
     try writeClusterBackupAttemptHead(alloc, io, &location, marker.attempt_id);
-    const artifact_path = try std.fmt.allocPrint(alloc, "{s}/table-snap.afb", .{root});
-    defer alloc.free(artifact_path);
     try writeFileAbsolute(artifact_path, "PAYLOAD");
 
-    try std.testing.expectError(
-        error.BackupArtifactIntegrityMismatch,
-        ensureNewestClusterBackupAttemptRestorable(
-            alloc,
-            io,
-            &location,
-        ),
+    var admitted_with_corruption = try readClusterManifestForRestoreAdmission(
+        alloc,
+        io,
+        &location,
+        committed.backup_id,
     );
+    defer admitted_with_corruption.deinit(alloc);
     try std.testing.expectError(
         error.BackupArtifactIntegrityMismatch,
         verifyClusterBackupArtifactsIntegrityAtLocation(
@@ -13809,6 +14022,14 @@ test "newest attempt exact verification detects corruption and receipts revalida
     );
 
     try writeFileAbsolute(artifact_path, "payload");
+    try std.testing.expectEqual(
+        @as(usize, 1),
+        try reclaimStaleClusterBackupAttempts(alloc, io, &location, backup_attempt_reclaim_age_ns + 1),
+    );
+    try std.testing.expectError(
+        error.FileNotFound,
+        readClusterBackupAttemptMarker(alloc, io, &location, marker.attempt_id),
+    );
     var verification_cache: ArtifactVerificationCache = .{};
     defer verification_cache.deinit(alloc);
     var admitted = try readClusterManifestForRestoreAdmissionWithCache(
@@ -13819,7 +14040,7 @@ test "newest attempt exact verification detects corruption and receipts revalida
         &verification_cache,
     );
     defer admitted.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), verification_cache.entries.count());
+    try std.testing.expectEqual(@as(usize, 0), verification_cache.entries.count());
     try verifyClusterBackupArtifactsIntegrityAtLocationWithCache(
         alloc,
         io,
@@ -15197,10 +15418,6 @@ test "stale owned cluster backup attempt retains generation fences and retires a
     defer failed_head.deinit();
     try std.testing.expectEqual(ClusterBackupAttemptState.failed, failed_head.value.state);
     try std.testing.expectEqualStrings(marker.attempt_id, failed_head.value.attempt_id);
-    try std.testing.expectError(
-        error.IncompleteClusterBackup,
-        ensureNewestClusterBackupAttemptRestorable(alloc, io, &location),
-    );
     try reserveClusterBackupAttemptLeaseAtLocation(
         alloc,
         io,
@@ -16427,7 +16644,7 @@ test "filesystem artifact cleanup rejects adversarial depth within a fixed trave
     );
 }
 
-test "stale committed marker retires when the authoritative head is unchanged" {
+test "stale committed marker retires while the authoritative head is unchanged" {
     const alloc = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(alloc, .{});
     defer io_impl.deinit();
@@ -16603,7 +16820,6 @@ test "committed cluster reconciliation quarantines a different marker generation
         &location,
         &stale_marker,
         backup_attempt_reclaim_age_ns + 1,
-        stale_marker.attempt_id,
         &undersized_budget,
     ));
     try std.testing.expectEqual(
@@ -17578,6 +17794,57 @@ test "filesystem backup listing is bounded and cursor stable" {
     try std.testing.expectEqual(@as(usize, 1), second.backups.len);
     try std.testing.expectEqualStrings("prod-snap", second.backups[0].backup_id);
     try std.testing.expectEqual(@as(?[]u8, null), second.next_cursor);
+
+    const Reads = struct {
+        threadlocal var count: usize = 0;
+
+        fn read(a: std.mem.Allocator, path: []const u8, id: []const u8) !ClusterBackupManifest {
+            count += 1;
+            return readClusterManifest(a, path, id);
+        }
+    };
+    var cursor: ?[]u8 = null;
+    defer if (cursor) |value| alloc.free(value);
+    for ([_][]const u8{ "prod-snap-2", "prod-snap-3", "prod-snap" }, 0..) |id, i| {
+        Reads.count = 0;
+        var page = try listFilesystemClusterBackups(alloc, root, "file:///backups", .{
+            .limit = 10,
+            .items_byte_budget = 350,
+            .cursor = cursor,
+        }, Reads.read);
+        try std.testing.expectEqual(@as(usize, 3 - i), Reads.count);
+        defer page.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), page.backups.len);
+        try std.testing.expectEqualStrings(id, page.backups[0].backup_id);
+        if (cursor) |value| alloc.free(value);
+        cursor = page.next_cursor;
+        page.next_cursor = null;
+        try std.testing.expect((cursor == null) == (i == 2));
+    }
+
+    var summarized = try listClusterBackups(alloc, root, "file:///backups", .{ .limit = 1, .items_byte_budget = 230 });
+    defer summarized.deinit(alloc);
+    try std.testing.expectEqualStrings("prod-snap-2", summarized.backups[0].backup_id);
+    try std.testing.expectEqual(@as(?bool, true), summarized.backups[0].table_details_omitted);
+    try std.testing.expectEqual(@as(usize, 0), summarized.backups[0].tables.len);
+    try std.testing.expectEqualStrings("prod-snap-2", summarized.next_cursor.?);
+
+    for (0..256) |i| {
+        const id = try std.fmt.allocPrint(alloc, "bad-{d:0>3}", .{i});
+        defer alloc.free(id);
+        const path = try clusterMetadataPath(alloc, root, id);
+        defer alloc.free(path);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = "{not-json" });
+    }
+    Reads.count = 0;
+    var sparse = try listFilesystemClusterBackups(alloc, root, "file:///backups", .{ .limit = 1 }, Reads.read);
+    defer sparse.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 256), Reads.count);
+    try std.testing.expectEqual(@as(usize, 0), sparse.backups.len);
+    try std.testing.expectEqualStrings("bad-255", sparse.next_cursor.?);
+    var resumed = try listClusterBackups(alloc, root, "file:///backups", .{ .limit = 1, .cursor = sparse.next_cursor });
+    defer resumed.deinit(alloc);
+    try std.testing.expectEqualStrings("prod-snap-2", resumed.backups[0].backup_id);
 }
 
 test "native backup directory copy preserves nested files" {
@@ -18432,15 +18699,15 @@ test "restore admission validates the stable newest current Go attempt" {
     );
     defer zig_manifest.deinit(alloc);
     try writeClusterManifestToLocationWithIo(alloc, io, &location, &zig_manifest);
-    try std.testing.expectError(
-        error.IncompleteClusterBackup,
-        readClusterManifestForRestoreAdmission(
-            alloc,
-            io,
-            &location,
-            zig_backup_id,
-        ),
-    );
+    var admitted_zig = try readClusterManifestForRestoreAdmission(alloc, io, &location, zig_backup_id);
+    defer admitted_zig.deinit(alloc);
+
+    // A Zig writer can publish to the same repository. Its attempt head
+    // must not prevent validating the Go producer's separate commit record.
+    try writeClusterBackupAttemptHead(alloc, io, &location, "zig-attempt");
+    var admitted_go_in_mixed_repository = try readClusterManifestForRestoreAdmission(alloc, io, &location, go_backup_id);
+    defer admitted_go_in_mixed_repository.deinit(alloc);
+    try std.testing.expectEqualStrings(go_backup_id, admitted_go_in_mixed_repository.backup_id);
 
     const newer_attempt_body =
         "{\"version\":1,\"attempt_id\":\"afba-newer\",\"backup_id\":\"newer-cluster\",\"created_at\":\"2026-07-25T12:00:00.3Z\",\"format\":\"portable\",\"expected_table_count\":1,\"table_names\":[\"events\"],\"metadata_ids\":[\"table-b2aa693bbed89e7783245e7a6b468282bff526817c1285fd6bb3b8707b3187b7\"],\"artifact_names\":[\"newer-cluster-1.afb\"]}";
@@ -18761,4 +19028,59 @@ test "current Go attempt validation matches Unicode table-name trimming" {
         error.InvalidBackupRequest,
         parseCurrentGoClusterBackupAttempt(alloc, marker, "afba-space"),
     );
+}
+
+test "restore manifest preserves trusted coverage incarnation metadata for SQL native names" {
+    const a = std.testing.allocator;
+    const manifest: TableBackupManifest = .{
+        .format = .portable,
+        .backup_id = "daily",
+        .table_name = "docs",
+        .table_id = 17,
+        .description = "SQL native index",
+        .schema_json = "{}",
+        .read_schema_json = "",
+        .indexes_json = "{\"status_fts\":{\"type\":\"full_text\",\"field\":\"status\",\"_index_incarnation\":19}}",
+        .sql_native_indexes_json = "{\"version\":1,\"names\":[\"status_fts\"]}",
+        .replication_sources_json = "[]",
+        .shards = &.{},
+    };
+    var cloned = try @import("antfly_local_sources").api_local_backups.cloneTableBackupManifest(a, manifest);
+    defer cloned.deinit(a);
+    try std.testing.expectEqualStrings(manifest.sql_native_indexes_json, cloned.sql_native_indexes_json);
+    const restored = try deriveRestoreTableRecord(a, "docs_restored", "file:///backup", &cloned);
+    defer metadata_table_manager.freeTable(a, restored);
+    try std.testing.expectEqualStrings(manifest.sql_native_indexes_json, restored.sql_native_indexes_json);
+    try std.testing.expectEqualStrings(manifest.indexes_json, restored.indexes_json);
+    const encoded = try std.json.Stringify.valueAlloc(a, cloned, .{});
+    defer a.free(encoded);
+    var parsed = try std.json.parseFromSlice(TableBackupManifest, a, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings(manifest.sql_native_indexes_json, parsed.value.sql_native_indexes_json);
+    const with_names = backup_contract.tableDefinitionDigest(17, "docs", "", "{}", "", manifest.indexes_json, "[]", manifest.sql_native_indexes_json);
+    const without_names = backup_contract.tableDefinitionDigest(17, "docs", "", "{}", "", manifest.indexes_json, "[]", "");
+    try std.testing.expect(!std.mem.eql(u8, &with_names, &without_names));
+    var invalid = manifest;
+    invalid.indexes_json = "{}";
+    try std.testing.expectError(error.InvalidCatalogRecord, createTableRequestFromManifest(a, &invalid));
+    const Probe = struct {
+        fn run(alloc: std.mem.Allocator, value: *const TableBackupManifest) !void {
+            var request = try createTableRequestFromManifest(alloc, value);
+            defer request.deinit(alloc);
+            try std.testing.expectEqualStrings(value.sql_native_indexes_json, request.sql_native_indexes_json.?);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Probe.run, .{&manifest});
+}
+
+test "public table and cluster restore own explicit routine identity mappings" {
+    const a = std.testing.allocator;
+    const body = "{\"backup_id\":\"daily\",\"location\":\"file:///archive\",\"connection\":\"reader\",\"routine_mappings\":[{\"source_metadata_incarnation\":\"11111111111111111111111111111111\",\"source_routine_id\":\"18446744073709551615\",\"destination_routine_id\":\"9007199254740993\"}]}";
+    var table = try parseRestoreRequest(a, body);
+    defer table.deinit();
+    var cluster = try parseClusterRestoreRequest(a, body);
+    defer freeClusterRestoreRequest(a, &cluster);
+    try std.testing.expectEqualStrings("18446744073709551615", table.value.routine_mappings.?[0].source_routine_id);
+    try std.testing.expectEqualStrings("9007199254740993", cluster.routine_mappings.?[0].destination_routine_id);
+    try std.testing.expectError(error.InvalidRequest, parseRestoreRequest(a, "{\"backup_id\":\"daily\",\"location\":\"file:///archive\",\"connection\":\"reader\",\"routine_mappings\":[{\"source_metadata_incarnation\":\"11111111111111111111111111111111\",\"source_routine_id\":\"01\",\"destination_routine_id\":\"9\"}]}"));
 }

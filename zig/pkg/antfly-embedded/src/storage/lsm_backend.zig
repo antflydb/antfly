@@ -40,6 +40,7 @@ const recovery_mod = @import("lsm_backend/recovery.zig");
 const storage_io = @import("lsm_backend/storage_io.zig");
 const cache_mod = @import("lsm_backend/cache.zig");
 const wal_mod = @import("lsm_backend/wal.zig");
+const wal_trace = @import("write_amplification_trace.zig");
 const internal_keys = @import("internal_keys.zig");
 const resource_manager_mod = @import("resource_manager.zig");
 const platform_time = @import("antfly_platform").time;
@@ -1510,6 +1511,8 @@ pub const Backend = struct {
         ) !wal_mod.AppendResult {
             self.reset_proven = false;
             errdefer self.invalidatePrimary();
+            const wal_trace_scope = wal_trace.scope(.lsm_backend_wal);
+            defer wal_trace_scope.end();
             const result = try wal_mod.appendStateWithOptionsResult(
                 storage,
                 allocator,
@@ -1660,6 +1663,7 @@ pub const Backend = struct {
     root_writer_lock: ?storage_io.NativePathLock = null,
     wal_operation_lock_file: ?storage_io.NativePathLockFile = null,
     storage_owner: ?*storage_io.NativeStorage = null,
+    native_storage_owner_transferred: bool = false,
     storage: ?storage_io.Storage = null,
     manifest_backing: ?[]u8 = null,
     recovered_manifest: ?@import("lsm_backend/manifest_replay.zig").RecoveryState = null,
@@ -2357,13 +2361,19 @@ pub const Backend = struct {
     pub fn pinNativeCheckpoint(self: *Backend) !NativeCheckpoint {
         const root_dir = self.root_dir orelse return error.Unsupported;
         const storage = self.storage orelse return error.Unsupported;
-        if (self.options.backend.read_only) return error.ReadOnly;
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
-        try self.flushCheckpointCutLocked();
-        if (self.manifest_dirty or self.obsolete_manifest_dirty or self.manifest_backing == null) {
-            try self.writeManifestSnapshotLocked(root_dir, self.writeStatsNowNs());
+        if (self.options.backend.read_only) {
+            // An installed immutable checkpoint has no journal suffix. A
+            // read-only recovery that replayed writes cannot export its run
+            // set alone without silently losing the recovered memtables.
+            if (self.mutable.entryCount() != 0 or self.activeImmutableMemtableCount() != 0) return error.ReadOnly;
+        } else {
+            try self.flushCheckpointCutLocked();
+            if (self.manifest_dirty or self.obsolete_manifest_dirty or self.manifest_backing == null) {
+                try self.writeManifestSnapshotLocked(root_dir, self.writeStatsNowNs());
+            }
         }
         // Export only the pinned generation, not a live edit stream or its
         // obsolete-file history. Restores need no journal suffix or old SSTs.
@@ -2810,6 +2820,16 @@ pub const Backend = struct {
         return try owner.acquireLease();
     }
 
+    /// Move destruction responsibility to a successor while the LSM still
+    /// borrows the runtime during its shutdown. The successor must outlive
+    /// shutdown and close the transferred owner with the page allocator.
+    pub fn transferNativeStorageOwnership(self: *Backend) ?*storage_io.NativeStorage {
+        const owner = self.storage_owner orelse return null;
+        std.debug.assert(!self.native_storage_owner_transferred);
+        self.native_storage_owner_transferred = true;
+        return owner;
+    }
+
     pub fn maintenanceDebtHint(self: *const Backend) u64 {
         return self.cached_maintenance_hint.load(.monotonic);
     }
@@ -3003,24 +3023,19 @@ pub const Backend = struct {
 
         const soft_limit_l0_runs = self.effectiveL0SoftLimitRuns();
         const hard_limit_l0_runs = self.effectiveL0HardLimitRuns();
-        const tiered_l0 = self.options.run_partition_key == null and self.options.bulk_ingest_tiered_l0_fan_in >= 2;
-        const has_l0_tier = tiered_l0 and
-            compaction_mod.bulkDirectoryPlanningDue(self, .{ .fan_in = self.options.bulk_ingest_tiered_l0_fan_in, .max_bytes = self.options.max_compaction_input_bytes });
-        if (hard_limit_l0_runs > 0) {
-            const l0_runs = if (directory) |root| root.levelStats(0).count else countLevelRuns(&self.runs, 0);
-            if (l0_runs > hard_limit_l0_runs) {
-                score +|= (l0_runs - hard_limit_l0_runs) * 1_000_000;
-            } else if (l0_runs > soft_limit_l0_runs and (!tiered_l0 or has_l0_tier)) {
-                score +|= (l0_runs - soft_limit_l0_runs) * 10_000;
-            }
-            if (!tiered_l0 and l0_runs > self.options.compact_threshold_runs) {
-                score +|= (l0_runs - self.options.compact_threshold_runs) * 1_000;
-            }
-            if (!tiered_l0) score +|= self.largestL0OverlapRunCountLocked() * 2_000;
+        const leveled_l0_limit = self.leveledMaintenanceL0LimitLocked();
+        const tier_due = self.maintenanceL0TierDueLocked();
+        const l0_runs = self.runs.l0Files();
+        if (hard_limit_l0_runs > 0 and l0_runs > hard_limit_l0_runs) {
+            score +|= (l0_runs - hard_limit_l0_runs) *| 1_000_000;
+        } else if (l0_runs > soft_limit_l0_runs and (leveled_l0_limit != null or tier_due)) {
+            score +|= (l0_runs - soft_limit_l0_runs) *| 10_000;
         }
-        if (self.l0SoftPressureLocked() and has_l0_tier) {
-            score +|= 2_500;
+        if (leveled_l0_limit) |limit| {
+            if (l0_runs > limit) score +|= (l0_runs - limit) *| 1_000;
+            score +|= self.largestL0OverlapRunCountLocked() *| 2_000;
         }
+        if (tier_due) score +|= 2_500;
 
         var l0_bytes: u64 = 0;
         var level_overflow_runs: u64 = 0;
@@ -3064,10 +3079,10 @@ pub const Backend = struct {
         }
 
         if (self.options.l0_hard_limit_bytes > 0 and l0_bytes > self.options.l0_hard_limit_bytes) {
-            score +|= (l0_bytes - self.options.l0_hard_limit_bytes) / 1024;
+            score +|= @max(1, (l0_bytes - self.options.l0_hard_limit_bytes) / 1024);
         } else if (self.options.l0_soft_limit_bytes > 0 and
             l0_bytes > self.options.l0_soft_limit_bytes and
-            (!tiered_l0 or has_l0_tier))
+            (leveled_l0_limit != null or tier_due))
         {
             score +|= (l0_bytes - self.options.l0_soft_limit_bytes) / (16 * 1024);
         }
@@ -3310,6 +3325,19 @@ pub const Backend = struct {
         return try self.runMaintenanceStepLocked(false);
     }
 
+    /// Keep the readiness recheck, attempt, and any stale-debt refresh in
+    /// the same lock acquisition. Contention never falls through to scoring.
+    pub fn runReadyMaintenanceStepBestEffort(self: *Backend, due_only: bool) !bool {
+        if (!self.mu.tryLock()) return false;
+        defer self.unlockWithReclamation();
+        if (self.readyMaintenanceScoreLocked(due_only) == 0) return false;
+        const progressed = try self.runMaintenanceStepLocked(false);
+        if (!progressed and self.maintenanceDebtHint() != 0) {
+            _ = self.refreshCachedMaintenanceHintLocked();
+        }
+        return progressed;
+    }
+
     pub fn makeWalCheckpointRetryDueForTest(self: *Backend) void {
         if (!builtin.is_test) return;
         const locked = runtime_mod.lockBackend(Backend, self);
@@ -3416,7 +3444,6 @@ pub const Backend = struct {
                 immutable_flush_required;
             _ = try self.flushImmutableMemtableWindow(force_partial_window);
         } else {
-            const soft_l0_runs = self.effectiveL0SoftLimitRuns();
             const score = self.maintenanceScoreLocked();
             // Compare L0 pressure against every lower level even when L0 is
             // above its soft bound. The old L0-only branch bypassed normalized
@@ -3429,7 +3456,7 @@ pub const Backend = struct {
                 var compacted = self.pending_directory_closure == null and self.pending_l0_directory_closure == null and (required_gc or self.gc_maintenance_turn % 8 == 0) and (compaction_mod.nextTombstoneGcDelay(self) orelse 1) == 0 and
                     try compaction_mod.compactTombstonesScheduled(Backend, self, score);
                 if (!compacted) {
-                    compacted = if (self.l0SoftPressureLocked() and self.options.bulk_ingest_tiered_l0_fan_in >= 2)
+                    compacted = if (self.maintenanceL0TierDueLocked())
                         try compaction_mod.compactBulkL0TierScheduled(
                             Backend,
                             self,
@@ -3439,18 +3466,10 @@ pub const Backend = struct {
                     else
                         false;
                     if (!compacted) {
-                        const tier_owns_soft_l0 = self.options.bulk_ingest_tiered_l0_fan_in >= 2 and
-                            !self.l0HardPressureLocked();
-                        if (tier_owns_soft_l0) {
-                            compacted = try compaction_mod.maybeCompactLowerLevelsScheduled(Backend, self, score);
-                        } else {
-                            compacted = try compaction_mod.maybeCompactRunsScheduledWithL0Limit(
-                                Backend,
-                                self,
-                                if (soft_l0_runs > 0) soft_l0_runs else self.options.compact_threshold_runs,
-                                score,
-                            );
-                        }
+                        compacted = if (self.leveledMaintenanceL0LimitLocked()) |limit|
+                            try compaction_mod.maybeCompactRunsScheduledWithL0Limit(Backend, self, limit, score)
+                        else
+                            try compaction_mod.maybeCompactLowerLevelsScheduled(Backend, self, score);
                     }
                 }
                 if (!compacted and self.pending_directory_closure == null and self.pending_l0_directory_closure == null)
@@ -3473,6 +3492,20 @@ pub const Backend = struct {
             self.write_stats.manifest_writes != before_manifest_writes or
             self.obsolete_paths.count() != before_obsolete_paths or
             self.obsolete_reclaim_visits != reclaim_visits_before;
+    }
+
+    // The ordinary tiered lane owns L0 below hard pressure. The scheduler
+    // uses the same eligibility as the planner, including its cached negative
+    // discovery for the current run-directory generation.
+    fn maintenanceL0TierDueLocked(self: *const Backend) bool {
+        const fan_in = self.options.bulk_ingest_tiered_l0_fan_in;
+        if (fan_in < 2 or !self.l0SoftPressureLocked()) return false;
+        return compaction_mod.bulkDirectoryPlanningDue(self, .{ .fan_in = fan_in, .max_bytes = self.options.max_compaction_input_bytes });
+    }
+
+    fn leveledMaintenanceL0LimitLocked(self: *const Backend) ?usize {
+        if (self.options.bulk_ingest_tiered_l0_fan_in >= 2 and !self.l0HardPressureLocked()) return null;
+        return self.effectiveL0SoftLimitRuns();
     }
 
     fn bulkTieredL0MaintenanceDueLocked(self: *Backend) bool {
@@ -6248,7 +6281,10 @@ pub const Backend = struct {
     }
 
     pub fn checkpointWalAfterDurableBoundary(self: *Backend) !void {
-        if (!self.options.wal_enabled or self.root_dir == null or self.options.backend.read_only) return;
+        // A no-WAL owner still needs a manifested immutable boundary for
+        // clean shutdown and physical capture. Only WAL retirement below is
+        // conditional on WAL ownership; flushing user values is not.
+        if (self.root_dir == null or self.options.backend.read_only) return;
         const locked = runtime_mod.lockBackend(Backend, self);
         defer runtime_mod.unlockBackend(Backend, self, locked);
 
@@ -8900,6 +8936,23 @@ pub const Backend = struct {
     pub fn nextMaintenanceWakeDelayNsBestEffort(self: *Backend) ?u64 {
         if (!self.mu.tryLock()) return null;
         defer self.mu.unlock();
+        return self.nextMaintenanceWakeDelayNsLocked();
+    }
+
+    pub fn readyMaintenanceScoreBestEffort(self: *Backend, due_only: bool) u64 {
+        if (!self.mu.tryLock()) return 0;
+        defer self.mu.unlock();
+        return self.readyMaintenanceScoreLocked(due_only);
+    }
+
+    fn readyMaintenanceScoreLocked(self: *Backend, due_only: bool) u64 {
+        const debt = self.maintenanceDebtHint();
+        if (!due_only and debt != 0) return debt;
+        if (self.nextMaintenanceWakeDelayNsLocked() != @as(?u64, 0)) return 0;
+        return @max(1, debt);
+    }
+
+    fn nextMaintenanceWakeDelayNsLocked(self: *Backend) ?u64 {
         if (self.retired_ledger_snapshots != null and !self.ledger_reclaim_in_flight) return 0;
         if (@import("lsm_backend/memtable_reclamation.zig").pending(self)) return 0;
         if (self.manifest_recovery_required) return null;
@@ -9346,7 +9399,7 @@ pub const BackendHandle = struct {
             }
         }
 
-        backend.* = Backend.init(allocator, resolved_options);
+        backend.initInPlace(allocator, resolved_options);
         errdefer backend.close();
         if (config.internal_flush_worker) {
             internal_flush_worker = try startInternalFlushWorker(allocator, backend, config.maintenance_io orelse if (owned_runtime) |*runtime| runtime.ptr().io() else null);
@@ -11981,6 +12034,32 @@ fn implementationTests() type {
             try std.testing.expectEqual(@as(usize, 0), backend.mutable.entryCount());
             try std.testing.expectEqual(@as(usize, 0), backend.activeImmutableMemtableCount());
             try std.testing.expectEqualStrings("alpha", try backend.getMergedWithMutable(&backend.mutable, .{ .name = "docs" }, "doc:a"));
+        }
+
+        test "lsm backend no WAL durable boundary survives cold reopen without destructor flush" {
+            var storage = storage_io.MemoryStorage.init(std.testing.allocator);
+            defer storage.deinit();
+            const root_dir = "/lsm-no-wal-durable-boundary";
+            const options: Options = .{ .flush_threshold = 1024, .wal_enabled = false, .storage = storage.storage() };
+            var first = try Backend.open(std.testing.allocator, root_dir, options);
+            var first_open = true;
+            defer if (first_open) first.close();
+            {
+                var txn = try first.beginWrite();
+                defer txn.abort();
+                try txn.put(.{ .name = "docs" }, "doc:a", "alpha");
+                try txn.commit();
+            }
+            try std.testing.expectEqual(@as(usize, 1), first.mutable.entryCount());
+            try std.testing.expectEqual(@as(u64, 0), first.snapshotMaintenanceStats().wal_retained_bytes);
+            try first.checkpointWalAfterDurableBoundary();
+            try std.testing.expectEqual(@as(usize, 0), first.mutable.entryCount());
+            first.abandonAfterCrash();
+            first_open = false;
+            var second = try Backend.open(std.testing.allocator, root_dir, options);
+            defer second.close();
+            try std.testing.expectEqualStrings("alpha", try second.getMergedWithMutable(&second.mutable, .{ .name = "docs" }, "doc:a"));
+            try std.testing.expectEqual(@as(u64, 0), second.snapshotMaintenanceStats().wal_retained_bytes);
         }
 
         test "lsm backend accounts in-memory recovery state in the resource manager and releases it on close" {
