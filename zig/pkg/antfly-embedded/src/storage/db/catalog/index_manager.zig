@@ -17834,12 +17834,17 @@ pub const IndexManager = struct {
             }) orelse return .refreshed;
             defer prepared.deinit(entry.persistent.alloc);
             if (builtin.is_test) if (test_after_peer_delta_prepared) |hook| hook(entry);
-            self.lockAtomicWithBackoff(entry.apply_mutex);
-            defer entry.apply_mutex.unlock();
-            const installed = entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
-                error.UnsupportedRefresh => return .reopen,
-                else => return err,
+            const installed = installed: {
+                self.lockAtomicWithBackoff(entry.apply_mutex);
+                defer entry.apply_mutex.unlock();
+                break :installed entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
+                    error.UnsupportedRefresh => return .reopen,
+                    else => return err,
+                };
             };
+            // After the guard: same-index writers need not wait for routing.
+            if (builtin.is_test) if (test_before_peer_delta_settle) |hook| hook(entry);
+            entry.persistent.settleVersionLocations();
             if (installed) return .refreshed;
         }
         return .reopen;
@@ -17848,6 +17853,10 @@ pub const IndexManager = struct {
     /// Runs between a connection refresh's preparation and its install,
     /// with no lock of the index held.
     pub var test_after_peer_delta_prepared: ?*const fn (entry: *TextIndex) void = null;
+
+    /// Runs before a connection refresh settles the routing its install
+    /// queued, with no lock of the index held.
+    pub var test_before_peer_delta_settle: ?*const fn (entry: *TextIndex) void = null;
 
     /// Caller holds the catalog shared; this takes the index's own mutex.
     fn refreshSparseIndexFromTipCatalogLocked(self: *IndexManager, name: []const u8, scope: []const u8, keys: []const native_catalog_backend.Mutation, file: *RefreshFile) !ScopeRefresh {
@@ -25149,7 +25158,25 @@ pub const IndexManager = struct {
         var cfg = cfg_input;
         try populateCoverageConfigFingerprint(self.alloc, &cfg);
         try self.ensureConfiguredIndexDir(cfg);
-        switch (cfg.kind) {
+        return switch (cfg.kind) {
+            inline else => |kind| self.openDetachedKind(kind, store, cfg, allow_backfill, read_only, authorize_dense_native_candidate, ordered_graph_generation),
+        };
+    }
+
+    // Each backend constructs different index readers and builders. Keeping
+    // their temporaries in separate frames matters on Debug runtime opens,
+    // which already nest inside DB.open and can run on a caller-owned stack.
+    fn openDetachedKind(
+        self: *IndexManager,
+        comptime kind: types.IndexKind,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+        authorize_dense_native_candidate: bool,
+        ordered_graph_generation: bool,
+    ) !OpenedIndex {
+        switch (kind) {
             .full_text => {
                 const managed_admission_pending = self.managedAdmissionPending(cfg.name);
                 const allow_full_text_backfill = allow_backfill and !managed_admission_pending;
@@ -28029,6 +28056,9 @@ pub const IndexManager = struct {
                 entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
                 return .deferred;
             }
+            // A change refresh can enqueue a whole segment for routing.
+            // Finish it after releasing both publication locks.
+            defer entry.persistent.settleVersionLocations();
             defer entry.apply_mutex.unlock();
             entry.merge_delta_mutex.lockUncancelable(entry.io);
             defer entry.merge_delta_mutex.unlock(entry.io);

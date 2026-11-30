@@ -3884,6 +3884,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         S.ownerField(self, "core").*.store,
                         S.ownerField(self, "core").*.index_manager,
                         materialized_derived_batch.?,
+                        maybe_record.?.changed_doc_keys,
                         index_ref,
                         S.ownerField(self, "text_merge_runtime").*,
                     ) catch {

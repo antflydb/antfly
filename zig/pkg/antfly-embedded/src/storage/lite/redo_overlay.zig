@@ -41,6 +41,21 @@
 const std = @import("std");
 const Allocator = std.mem.Allocator;
 
+/// `<base>/indexes/<name>/index`, the fence scope of an index's files and
+/// definitions in the native catalog, or null outside one.
+fn indexDirectory(path: []const u8) ?[]const u8 {
+    const marker = "/indexes/";
+    const at = std.mem.indexOf(u8, path, marker) orelse return null;
+    const name_start = at + marker.len;
+    const name_end = name_start + (std.mem.indexOfScalar(u8, path[name_start..], '/') orelse return null);
+    return path[0..name_end];
+}
+
+pub fn indexFileScope(buffer: []u8, allocator: Allocator, path: []const u8) !?[]const u8 {
+    const directory = indexDirectory(path) orelse return null;
+    return std.fmt.bufPrint(buffer, "{s}/index", .{directory}) catch try std.mem.concat(allocator, u8, &.{ directory, "/index" });
+}
+
 /// One logical mutation's value as of the `commit_sequence` that produced
 /// it. See this module's own doc comment for the full read-mark model.
 pub const VersionedOverlayEntry = struct {
@@ -290,6 +305,12 @@ pub const SharedRedoOverlay = struct {
     /// next append (`NativeFile.refreshIfWriterBaseStale`), so no record
     /// below it is ever missing. An opener replays the log past it.
     applied_through: std.atomic.Value(u64) = .init(0),
+    /// The highest sequence of any version held, own appends included.
+    newest_version: u64 = 0,
+    /// The region's cut generation and sealed sequence when last observed.
+    /// A cut since may have removed any version above that sealed prefix,
+    /// and a peer may have reused its sequence, so replay can't skip it.
+    cut_seen: ?struct { generation: u32, sealed: u64 } = null,
     /// Highest sequence a catch-up has decoded into this overlay. Recovery
     /// can resume past it even before the recovered state is published.
     decoded_through: std.atomic.Value(u64) = .init(0),
@@ -297,6 +318,12 @@ pub const SharedRedoOverlay = struct {
     /// instance sharing this overlay reads them, so it is part of each
     /// instance's `NativeFile.adoptionEpoch`.
     replay_epoch: std.atomic.Value(u64) = .init(0),
+    /// One past the highest page any commit on this inode in this process
+    /// has allocated. Each `NativeFile` instance allocates from its own
+    /// checkpoint's page count, which knows nothing of another instance's
+    /// commits: without this, two instances hand out the same page ids,
+    /// and the later commit overwrites the earlier one's value pages.
+    page_bound: std.atomic.Value(u64) = .init(0),
     /// The last checkpoint `checkpointRedoLog` durably published: any
     /// version with `sequence <= durable_checkpoint_sequence` is also
     /// already reflected in real, physical pages, so it survives in this
@@ -645,6 +672,10 @@ pub const SharedRedoOverlay = struct {
         return self.decoded_through.load(.acquire);
     }
 
+    pub fn notePageBound(self: *SharedRedoOverlay, page_count: u64) void {
+        _ = self.page_bound.fetchMax(page_count, .acq_rel);
+    }
+
     pub fn noteApplied(self: *SharedRedoOverlay, sequence: u64) void {
         _ = self.applied_through.fetchMax(sequence, .acq_rel);
     }
@@ -663,17 +694,41 @@ pub const SharedRedoOverlay = struct {
         latest_put: u64 = 0,
     };
 
+    /// Hashes the same bytes as the map's StringContext without allocating
+    /// the concatenation for every version of an existing file scope.
+    const ScopeParts = struct {
+        prefix: []const u8,
+        suffix: []const u8 = "",
+    };
+
+    const ScopeContext = struct {
+        pub fn hash(_: @This(), key: ScopeParts) u64 {
+            if (key.suffix.len == 0) return std.hash_map.hashString(key.prefix);
+            var hasher = std.hash.Wyhash.init(0);
+            hasher.update(key.prefix);
+            hasher.update(key.suffix);
+            return hasher.final();
+        }
+
+        pub fn eql(_: @This(), key: ScopeParts, stored: []const u8) bool {
+            return stored.len == key.prefix.len + key.suffix.len and std.mem.startsWith(u8, stored, key.prefix) and std.mem.endsWith(u8, stored, key.suffix);
+        }
+    };
+
     /// Caller holds `mutex` (or populates before the overlay is shared).
     fn noteScopeLocked(self: *SharedRedoOverlay, root: u8, key: []const u8, sequence: u64, is_delete: bool) void {
-        if (root != index_root or !std.mem.startsWith(u8, key, catalog_key_prefix)) return;
-        const rest = key[catalog_key_prefix.len..];
-        const scope = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return];
-        const gop = self.scope_latest.getOrPut(owned_allocator, scope) catch {
+        self.newest_version = @max(self.newest_version, sequence);
+        if (root != index_root) return;
+        const scope: ScopeParts = if (std.mem.startsWith(u8, key, catalog_key_prefix)) sink: {
+            const rest = key[catalog_key_prefix.len..];
+            break :sink .{ .prefix = rest[0 .. std.mem.indexOfScalar(u8, rest, 0) orelse return] };
+        } else .{ .prefix = indexDirectory(key) orelse return, .suffix = "/index" };
+        const gop = self.scope_latest.getOrPutAdapted(owned_allocator, scope, ScopeContext{}) catch {
             self.scope_untracked = @max(self.scope_untracked, sequence);
             return;
         };
         if (!gop.found_existing) {
-            gop.key_ptr.* = owned_allocator.dupe(u8, scope) catch {
+            gop.key_ptr.* = std.mem.concat(owned_allocator, u8, &.{ scope.prefix, scope.suffix }) catch {
                 self.scope_latest.removeByPtr(gop.key_ptr);
                 self.scope_untracked = @max(self.scope_untracked, sequence);
                 return;
@@ -834,13 +889,36 @@ pub const SharedRedoOverlay = struct {
         _ = self.page_sequences.remove(page_id);
     }
 
-    /// Drop the abandoning writer's unpublished versions while it still
-    /// owns the inode's writer lease. A valid on-disk frontier can recover
-    /// them later. Until then a successor is free to reuse their sequences.
+    /// Sample under the overlay lock so two handles cannot install
+    /// observations out of order. Only an unacknowledged suffix can be
+    /// replaced: pinned readers retain every applied, durable version.
+    pub fn observeCut(self: *SharedRedoOverlay, io: std.Io, region: *const @import("shared_lock_region.zig").Region) u32 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        const state = region.sealState();
+        if (self.cut_seen) |seen| {
+            const durable = @max(seen.sealed, self.appliedThrough());
+            if (seen.generation != state.cut_generation and self.newest_version > durable)
+                self.discardSuffixLocked(durable + 1);
+        }
+        self.cut_seen = .{ .generation = state.cut_generation, .sealed = state.sealed_sequence };
+        return state.cut_generation;
+    }
+
+    /// See `newest_version`.
+    pub fn newestVersion(self: *SharedRedoOverlay, io: std.Io) u64 {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return self.newest_version;
+    }
+
     pub fn discardUnsealedSuffix(self: *SharedRedoOverlay, io: std.Io, from: u64) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
+        self.discardSuffixLocked(from);
+    }
 
+    fn discardSuffixLocked(self: *SharedRedoOverlay, from: u64) void {
         const allocator = owned_allocator;
         for (&self.changes) |*history| {
             history.entries.items.len = if (from == 0) history.start else history.end(from - 1);
@@ -888,6 +966,7 @@ pub const SharedRedoOverlay = struct {
             scope.latest_put = @min(scope.latest_put, sealed_through);
         }
         self.scope_untracked = @min(self.scope_untracked, sealed_through);
+        self.newest_version = @min(self.newest_version, sealed_through);
         _ = self.applied_through.fetchMin(sealed_through, .acq_rel);
         _ = self.decoded_through.fetchMin(sealed_through, .acq_rel);
         _ = self.replay_epoch.fetchAdd(1, .acq_rel);
@@ -1206,6 +1285,16 @@ pub const SharedRedoOverlay = struct {
             });
         }
         return try list.toOwnedSlice(allocator);
+    }
+
+    /// A physical-root comparison covers a redo window only if every
+    /// logical change is still accounted for and the window contains none.
+    pub fn hasNoLogicalChangesBetween(self: *SharedRedoOverlay, io: std.Io, since: u64, through: u64) bool {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.reclaimed_through > since or self.appliedThrough() < through) return false;
+        for (&self.changes) |*history| if (history.end(since) != history.end(through)) return false;
+        return true;
     }
 
     /// Whether any root holds a version newer than `min_sequence_exclusive`
@@ -1880,6 +1969,21 @@ test "redo overlay live prefix probe crosses bounded tombstone slices" {
     try overlay.appendVersion(alloc, io, 1, "p/last", 132, try owned_allocator.dupe(u8, "live"), false, 0, 0);
     try std.testing.expect(try overlay.hasLivePrefix(alloc, io, 1, "p/", null, 132, 0));
     try std.testing.expect(!try overlay.hasLivePrefix(alloc, io, 1, "p/", null, 132, 132));
+}
+
+test "redo overlay catalog and file versions share one long scope key" {
+    var overlay: SharedRedoOverlay = .{};
+    defer overlay.deinit(std.testing.allocator);
+    const name: [600]u8 = @splat('x');
+    const directory = "/db/indexes/" ++ name;
+    const scope = directory ++ "/index";
+    overlay.noteScopeLocked(1, directory ++ "/segments/1", 3, false);
+    overlay.noteScopeLocked(1, "\x00ncat/" ++ scope ++ "\x00key", 5, false);
+    overlay.noteScopeLocked(1, directory ++ "/segments/2", 7, true);
+    try std.testing.expectEqual(@as(usize, 1), overlay.scope_latest.count());
+    const seen = overlay.scope_latest.get(scope).?;
+    try std.testing.expectEqual(@as(u64, 7), seen.latest);
+    try std.testing.expectEqual(@as(u64, 5), seen.latest_put);
 }
 
 test "redo overlay scope probe preserves puts around tombstones and the fold frontier" {
