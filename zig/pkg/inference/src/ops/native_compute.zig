@@ -6981,17 +6981,16 @@ pub const NativeCompute = struct {
         return output;
     }
 
-    fn withLogicalShape(self: *NativeCompute, tensor: CT, shape: []const i64) !CT {
+    fn withLogicalShape(_: *NativeCompute, tensor: CT, shape: []const i64) !CT {
         const buf = toBuf(tensor);
-        releaseLogicalShape(buf);
-        if (shape.len <= buf.inline_logical_shape.len) {
-            @memcpy(buf.inline_logical_shape[0..shape.len], shape);
-            buf.logical_shape = buf.inline_logical_shape[0..shape.len];
-            buf.logical_shape_inline = true;
-        } else {
-            buf.logical_shape = try self.allocator.dupe(i64, shape);
-            buf.logical_shape_inline = false;
-        }
+        const inline_shape = shape.len <= buf.inline_logical_shape.len;
+        const old = buf.logical_shape;
+        const reuse_heap = !inline_shape and old != null and !buf.logical_shape_inline and old.?.len == shape.len;
+        const next = if (inline_shape) buf.inline_logical_shape[0..shape.len] else if (reuse_heap) old.? else try buf.allocator.alloc(i64, shape.len);
+        @memmove(next, shape);
+        if (!reuse_heap and !buf.logical_shape_inline) if (old) |dims| buf.allocator.free(dims);
+        buf.logical_shape = next;
+        buf.logical_shape_inline = inline_shape;
         return tensor;
     }
 
@@ -49255,6 +49254,28 @@ test "transpose resolves zero metadata shape from view strides" {
     const input_index = 1 * seq * hidden + 2 * hidden + 3;
     const output_index = 1 * hidden * seq + 3 * seq + 2;
     try std.testing.expectEqual(input_data[input_index], out_data[output_index]);
+}
+
+test "Native logical shape survives failed growth and adopts an overlapping slice" {
+    const a = std.testing.allocator;
+    const compute = try a.create(NativeCompute);
+    defer a.destroy(compute);
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    var buf = Buf{ .allocator = failing.allocator(), .data = &.{}, .owned = false };
+    defer releaseLogicalShape(&buf);
+    const ct: CT = @ptrCast(&buf);
+    const dims = [_]i64{ 1, 1, 1, 1, 1, 1, 1, 2, 3 };
+    _ = try compute.withLogicalShape(ct, &dims);
+    const original = buf.logical_shape.?;
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, compute.withLogicalShape(ct, &(dims ++ .{4})));
+    try std.testing.expectEqual(original.ptr, buf.logical_shape.?.ptr);
+    try std.testing.expectEqualSlices(i64, &dims, original);
+    _ = try compute.withLogicalShape(ct, original);
+    _ = try compute.withLogicalShape(ct, original[1..]);
+    try std.testing.expect(buf.logical_shape_inline);
+    _ = try compute.withLogicalShape(ct, buf.logical_shape.?[6..]);
+    try std.testing.expectEqualSlices(i64, &.{ 2, 3 }, buf.logical_shape.?);
 }
 
 test "materialize view resolves symbolic logical shape" {

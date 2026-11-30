@@ -1680,7 +1680,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         shared_data_refcount: ?*usize = null,
         logical_shape: ?[]i64 = null,
         view_strides: ?[]usize = null,
-        logical_view_strides: ?[]usize = null,
         view_index_map: ?[]usize = null,
         shared_view_index_refcount: ?*usize = null,
         view_base_offset: usize = 0,
@@ -3996,7 +3995,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             target.logical_shape = try self.allocator.dupe(i64, shape);
         }
         if (source.view_strides) |strides| target.view_strides = try self.allocator.dupe(usize, strides);
-        if (source.logical_view_strides) |strides| target.logical_view_strides = try self.allocator.dupe(usize, strides);
         if (source.view_index_map) |map| {
             if (source.shared_view_index_refcount == null) {
                 const references = try self.allocator.create(usize);
@@ -5008,7 +5006,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(ct);
         if (buf.integer_storage or buf.quantized_storage != null or buf.runtime_quantized_storage != null or
             buf.owned_quantized_storage != null or buf.lazy_multiply != null or buf.view_strides != null or
-            buf.logical_view_strides != null or buf.view_index_map != null or buf.view_base_offset != 0) return null;
+            buf.view_index_map != null or buf.view_base_offset != 0) return null;
         const tensor = buf.metal_tensor orelse return null;
         if (!tensor.isDevice()) return null;
         return try tensor.retainedCopy();
@@ -5553,14 +5551,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         owned: bool,
         shape: []const i32,
     ) !CT {
+        return denseBufShape(i32, allocator, data, owned, shape);
+    }
+
+    fn denseBufShape(comptime Dim: type, allocator: std.mem.Allocator, data: []f32, owned: bool, shape: []const Dim) !CT {
         const buf = try allocator.create(Buf);
         errdefer allocator.destroy(buf);
-        const shared_data_refcount = if (owned) blk: {
-            const refcount = try allocator.create(usize);
-            errdefer allocator.destroy(refcount);
-            refcount.* = 1;
-            break :blk refcount;
-        } else null;
+        const shared_data_refcount = try initOwnedHostRefcount(allocator, owned);
         errdefer if (shared_data_refcount) |refcount| allocator.destroy(refcount);
         const logical_shape = try allocator.alloc(i64, shape.len);
         errdefer allocator.free(logical_shape);
@@ -5583,13 +5580,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return refcount;
     }
 
-    fn allocLogicalDenseStrides(allocator: std.mem.Allocator, shape: []const i64) ![]usize {
-        const strides = try allocator.alloc(usize, shape.len);
-        errdefer allocator.free(strides);
-        computeStrides(shape, strides);
-        return strides;
-    }
-
     fn scalarBufWithLogicalShape(
         self: *MetalCompute,
         value: f32,
@@ -5598,9 +5588,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const scalar = try self.allocator.alloc(f32, 1);
         errdefer self.allocator.free(scalar);
         scalar[0] = value;
-        const shape = [_]i32{1};
-        const buf = try denseBuf(self.allocator, scalar, true, &shape);
-        return self.withLogicalShape(buf, logical_shape);
+        return denseBufShape(i64, self.allocator, scalar, true, logical_shape);
     }
 
     fn repeatedBufWithLogicalShape(
@@ -5610,9 +5598,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     ) !CT {
         const owned = try self.allocator.dupe(f32, data);
         errdefer self.allocator.free(owned);
-        const shape = [_]i32{@intCast(data.len)};
-        const buf = try denseBuf(self.allocator, owned, true, &shape);
-        return self.withLogicalShape(buf, logical_shape);
+        return denseBufShape(i64, self.allocator, owned, true, logical_shape);
     }
 
     // Returns the per-axis element strides of `input` when its logical
@@ -5654,9 +5640,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (buf.native_dense_bytes == null or buf.native_dense_dtype == null or buf.data.len != 0) return buf;
         if (buf.native_dense_host_cache) |cache| return toBuf(cache);
         const shape = buf.logical_shape orelse return error.InvalidTensorShape;
-        const shape_i32 = try buf.allocator.alloc(i32, shape.len);
-        defer buf.allocator.free(shape_i32);
-        for (shape, 0..) |dim, i| shape_i32[i] = std.math.cast(i32, dim) orelse return error.InvalidTensorShape;
+        for (shape) |dim| _ = std.math.cast(i32, dim) orelse return error.InvalidTensorShape;
         const values = try convertNativeDenseBytesToOwnedF32(
             buf.allocator,
             buf.native_dense_bytes.?,
@@ -5664,7 +5648,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             try shapeNumel(shape),
         );
         errdefer buf.allocator.free(values);
-        const cache = try denseBuf(buf.allocator, values, true, shape_i32);
+        const cache = try denseBufShape(i64, buf.allocator, values, true, shape);
         buf.native_dense_host_cache = cache;
         return toBuf(cache);
     }
@@ -5697,8 +5681,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer self.allocator.free(alias_shape);
         const alias_strides = try self.allocator.dupe(usize, strides);
         errdefer self.allocator.free(alias_strides);
-        const logical_strides = try allocLogicalDenseStrides(self.allocator, shape);
-        errdefer self.allocator.free(logical_strides);
         alias.* = .{
             .cache_identity = nextPreparedValueIdentity(),
             .data = source.data,
@@ -5707,7 +5689,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .shared_data_refcount = source.shared_data_refcount,
             .logical_shape = alias_shape,
             .view_strides = alias_strides,
-            .logical_view_strides = logical_strides,
             .view_index_map = null,
             .shared_view_index_refcount = null,
             .view_base_offset = base_offset,
@@ -5745,7 +5726,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .shared_data_refcount = source.shared_data_refcount,
             .logical_shape = try self.allocator.dupe(i64, shape),
             .view_strides = null,
-            .logical_view_strides = null,
             .view_index_map = null,
             .shared_view_index_refcount = null,
             .view_base_offset = 0,
@@ -5785,7 +5765,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .shared_data_refcount = source.shared_data_refcount,
             .logical_shape = try self.allocator.dupe(i64, shape),
             .view_strides = null,
-            .logical_view_strides = null,
             .view_index_map = owned_index_map,
             .shared_view_index_refcount = null,
             .view_base_offset = 0,
@@ -5843,7 +5822,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .shared_data_refcount = source.shared_data_refcount,
             .logical_shape = try self.allocator.dupe(i64, shape),
             .view_strides = null,
-            .logical_view_strides = null,
             .view_index_map = source_index_map,
             .shared_view_index_refcount = view_refcount,
             .view_base_offset = 0,
@@ -6242,15 +6220,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         const output = try buf.allocator.alloc(f32, numel);
         errdefer buf.allocator.free(output);
-        // Contract: the result is DENSE in logical order, so the output
-        // traversal must use strides computed from logical_shape — never
-        // the cached `logical_view_strides`. That field is supposed to
-        // mirror dense(logical_shape), but it is copied across owned-copy
-        // paths and refreshed on shape rebinds; if it ever describes a
-        // different factorization the traversal silently PERMUTES the
-        // output while still consuming the right elements (identical
-        // abs-sum, wrong order) — the GLiNER2 LoRA batch-tile operand
-        // divergence class.
+        // The output is dense in the current logical order.
         var local_out_strides: [metal_tensor_mod.max_dims]usize = undefined;
         computeStrides(logical_shape, local_out_strides[0..logical_shape.len]);
         const out_strides = local_out_strides[0..logical_shape.len];
@@ -6387,10 +6357,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             buf.allocator.free(strides);
             buf.view_strides = null;
         }
-        if (buf.logical_view_strides) |strides| {
-            buf.allocator.free(strides);
-            buf.logical_view_strides = null;
-        }
         buf.view_base_offset = 0;
     }
 
@@ -6419,9 +6385,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (view_strides.len != logical_shape.len) return error.InvalidTensorShape;
             const numel = try shapeNumel(logical_shape);
             if (numel == 0) return error.InvalidTensorShape;
-            // Flat logical addressing must decompose with strides computed
-            // from logical_shape — see materializeViewToOwnedSlice for why
-            // the cached logical_view_strides must not drive the traversal.
+            // Resolve logical coordinates before applying the physical view strides.
             var local_out_strides: [metal_tensor_mod.max_dims]usize = undefined;
             computeStrides(logical_shape, local_out_strides[0..logical_shape.len]);
             const out_strides = local_out_strides[0..logical_shape.len];
@@ -9789,7 +9753,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // view-aware `toFloat32` + `fromFloat32Shape` fallback instead.
         if (buf.lazy_multiply != null or
             buf.view_strides != null or
-            buf.logical_view_strides != null or
             buf.view_index_map != null or
             buf.view_base_offset != 0)
         {
@@ -9900,12 +9863,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.ctFromOwnedMetalTensor(copied);
     }
 
-    fn withLogicalShape(self: *MetalCompute, tensor: CT, shape: []const i64) !CT {
-        if (toBuf(tensor).logical_shape) |old_shape| self.allocator.free(old_shape);
-        toBuf(tensor).logical_shape = try self.allocator.dupe(i64, shape);
-        if (toBuf(tensor).view_strides != null) {
-            if (toBuf(tensor).logical_view_strides) |old_strides| self.allocator.free(old_strides);
-            toBuf(tensor).logical_view_strides = try allocLogicalDenseStrides(self.allocator, shape);
+    fn withLogicalShape(_: *MetalCompute, tensor: CT, shape: []const i64) !CT {
+        const buf = toBuf(tensor);
+        if (buf.logical_shape) |old| {
+            if (std.mem.eql(i64, old, shape)) return tensor;
+            if (old.len == shape.len) {
+                @memmove(old, shape);
+            } else {
+                const next = try buf.allocator.dupe(i64, shape);
+                buf.allocator.free(old);
+                buf.logical_shape = next;
+            }
+        } else buf.logical_shape = try buf.allocator.dupe(i64, shape);
+        if (buf.materialized_view_cache) |cache| {
+            buf.allocator.free(cache);
+            buf.materialized_view_cache = null;
         }
         return tensor;
     }
@@ -9919,7 +9891,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(value);
         if (buf.mutable_state or buf.persistent_model or buf.weight_handle_name != null or buf.lazy_entry != null or
             buf.lazy_multiply != null or buf.integer_storage or bufHasAnyQuantizedStorage(buf) or
-            buf.native_dense_dtype != null or buf.view_strides != null or buf.logical_view_strides != null or
+            buf.native_dense_dtype != null or buf.view_strides != null or
             buf.view_index_map != null or buf.view_base_offset != 0 or buf.shared_data_refcount != null)
             return false;
         const tensor = if (buf.metal_tensor) |*device| device else return false;
@@ -10019,7 +9991,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (buf.native_dense_host_cache) |cache| freeWithCleanupOp(ctx, cache, current);
         if (buf.logical_shape) |shape| buf.allocator.free(shape);
         if (buf.view_strides) |strides| buf.allocator.free(strides);
-        if (buf.logical_view_strides) |strides| buf.allocator.free(strides);
         if (buf.materialized_view_cache) |cache| buf.allocator.free(cache);
         releaseViewIndexMap(buf);
         if (buf.metal_tensor) |*metal_tensor| metal_tensor.deinitWithCleanup(current);
@@ -10158,7 +10129,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(input);
         if (buf.resident_owner != @as(?*anyopaque, @ptrCast(self))) return error.ForeignResidentTrainingTensor;
         if (bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or buf.lazy_multiply != null or
-            buf.view_strides != null or buf.logical_view_strides != null or buf.view_index_map != null or
+            buf.view_strides != null or buf.view_index_map != null or
             buf.view_base_offset != 0)
         {
             return error.UnsupportedResidentTrainingPrimitive;
@@ -10224,7 +10195,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const count = try ops.resident_training.shapeElements(i32, shape, limits);
         const buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or buf.lazy_multiply != null or
-            buf.view_strides != null or buf.logical_view_strides != null or buf.view_index_map != null or
+            buf.view_strides != null or buf.view_index_map != null or
             buf.view_base_offset != 0 or buf.integer_storage)
             return error.UnsupportedResidentTrainingPrimitive;
         const source = buf.metal_tensor orelse return error.ResidentTrainingRequiresDeviceTensor;
@@ -11233,7 +11204,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buf = toBuf(input);
         if (buf.resident_owner != @as(?*anyopaque, @ptrCast(self))) return error.ForeignGlinerBoundaryTensor;
         if (bufHasAnyQuantizedStorage(buf) or buf.native_dense_bytes != null or buf.lazy_multiply != null or
-            buf.view_strides != null or buf.logical_view_strides != null or buf.view_index_map != null or buf.view_base_offset != 0)
+            buf.view_strides != null or buf.view_index_map != null or buf.view_base_offset != 0)
             return error.GlinerBoundaryRequiresResidentInput;
         const tensor = buf.metal_tensor orelse return error.GlinerBoundaryRequiresResidentInput;
         const device = tensor.device orelse return error.GlinerBoundaryRequiresResidentInput;
@@ -11351,7 +11322,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (precision == .f32 or precision == .bf16) return error.UnsupportedGlinerBoundaryPrecision;
         const buf = toBuf(input);
         if (buf.integer_storage or buf.lazy_multiply != null or buf.view_index_map != null or
-            buf.view_strides != null or buf.logical_view_strides != null or buf.view_base_offset != 0 or buf.data.len != 0)
+            buf.view_strides != null or buf.view_base_offset != 0 or buf.data.len != 0)
             return error.InvalidGlinerBoundaryTensorPrecision;
         const shape = buf.logical_shape orelse return error.InvalidGlinerBoundaryWeightShape;
         if (shape.len != 2 or shape[0] != @as(i64, @intCast(rows)) or shape[1] != @as(i64, @intCast(columns))) return error.InvalidGlinerBoundaryWeightShape;
@@ -11707,7 +11678,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             buffer.persistent_model or buffer.boundary_immutable_f32 or buffer.immutable_cached_source or buffer.weight_handle_name != null or buffer.weight_handle_refs != 0 or buffer.weight_handle_compute_owned or buffer.lazy_entry != null or buffer.owns_lazy_pin or
             buffer.lazy_multiply != null or bufHasAnyQuantizedStorage(buffer) or buffer.native_dense_bytes != null or buffer.native_dense_dtype != null or buffer.native_dense_bytes_owned or buffer.native_dense_mmap_source_bytes != null or buffer.native_dense_host_cache != null or
             buffer.integer_storage or buffer.integer_bounds != null or buffer.resident_index_bounds != null or buffer.resident_index_storage != null or buffer.resident_owner != null or
-            hasHostView(buffer) or buffer.logical_view_strides != null or buffer.view_base_offset != 0 or buffer.materialized_view_cache != null or buffer.shared_view_index_refcount != null)
+            hasHostView(buffer) or buffer.view_base_offset != 0 or buffer.materialized_view_cache != null or buffer.shared_view_index_refcount != null)
             return .unknown;
         const dimensions = buffer.logical_shape orelse return .unknown;
         if (dimensions.len == 0 or dimensions.len > 8) return .unknown;
@@ -11750,7 +11721,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
         };
-        const opaque_view = hasHostView(buffer) or buffer.logical_view_strides != null or buffer.view_base_offset != 0;
+        const opaque_view = hasHostView(buffer) or buffer.view_base_offset != 0;
         var adapter = Adapter{ .buffer = buffer, .visitor = visitor, .opaque_view = opaque_view };
         const coverage = try physical.storageOwnership(.{ .context = &adapter, .visit = Adapter.emit });
         if (buffer.view_index_map) |map| {
@@ -11978,7 +11949,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (dtype != .f32) {
                 const lease = physical.physicalLease() orelse return null;
                 if (!lease.isReadOnly() or lease.backend.ptr != ctx or request.storage.usage != .ordinary or
-                    original.logical_view_strides != null or original.view_base_offset != 0 or
+                    original.view_strides != null or original.view_base_offset != 0 or
                     !std.mem.eql(i32, physical.shape(), request.shape)) return null;
             }
             var view = try MetalTensor.deviceLeasedView(self.allocator, &backing, request.storage, physical.shape(), dtype);
@@ -12130,7 +12101,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const buffer = toBuf(known.value);
         if (buffer.resident_owner != ctx or buffer.cache_identity == 0 or buffer.mutable_state or buffer.integer_storage or
             buffer.lazy_multiply != null or bufHasAnyQuantizedStorage(buffer) or buffer.native_dense_bytes != null or buffer.native_dense_dtype != null or
-            hasHostView(buffer) or buffer.logical_view_strides != null or buffer.view_base_offset != 0 or
+            hasHostView(buffer) or buffer.view_base_offset != 0 or
             buffer.materialized_view_cache != null or buffer.native_dense_host_cache != null or buffer.native_dense_mmap_source_bytes != null or
             buffer.resident_index_storage != null or buffer.lazy_entry != null or buffer.owns_lazy_pin or
             (buffer.owned and buffer.data.len != 0)) return false;
@@ -12233,7 +12204,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const source = toBuf(value);
         if (source.resident_owner != ctx or source.integer_storage or source.lazy_multiply != null or
             source.mutable_state or bufHasAnyQuantizedStorage(source) or hasHostView(source) or
-            source.logical_view_strides != null or source.view_base_offset != 0 or
+            source.view_base_offset != 0 or
             source.native_dense_bytes != null or source.resident_index_storage != null) return null;
         return if (source.metal_tensor) |*tensor| tensor else null;
     }
@@ -15155,7 +15126,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn createMetadataAliasOp(ctx: *anyopaque, input: CT, request: *const @import("../execution/metadata_alias.zig").Request) anyerror!?CT {
         if (request.input.shape.dtype != .f32 or request.output.shape.dtype != .f32) return null;
         const source = toBuf(input);
-        if (source.integer_storage or hasHostView(source) or source.logical_view_strides != null or source.view_base_offset != 0 or source.lazy_multiply != null or bufHasAnyQuantizedStorage(source)) return null;
+        if (source.integer_storage or hasHostView(source) or source.view_base_offset != 0 or source.lazy_multiply != null or bufHasAnyQuantizedStorage(source)) return null;
         const tensor = source.metal_tensor orelse return null;
         const lease = tensor.physicalLease() orelse return null;
         if (lease.backend.ptr != ctx or !acceptsPhysicalImplementation(lease.backend.vtable) or tensor.dtype != .f32) return null;
@@ -17304,7 +17275,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const lhs_buf = toBuf(lhs);
         const rhs_buf = toBuf(rhs);
         if (!hasSymbolicShapeDims(lhs_shape) and !hasSymbolicShapeDims(rhs_shape)) {
-            if (try self.tryDirectHostLinearDotGeneral(lhs, rhs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch)) |direct| {
+            if (try self.tryDirectHostLinearDotGeneral(lhs, rhs, lhs_shape, rhs_shape, lhs_contracting, rhs_contracting, rhs_batch)) |direct| {
                 return direct;
             }
 
@@ -17341,7 +17312,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const resolved_rhs_buf = try resolveDotOperandShape(rhs_buf, rhs_shape, rhs_batch, lhs_batch, rhs_contracting, lhs_contracting, resolved_lhs);
         const resolved_rhs = resolved_rhs_buf[0..rhs_shape.len];
 
-        if (try self.tryDirectHostLinearDotGeneral(lhs, rhs, resolved_lhs, resolved_rhs, lhs_contracting, rhs_contracting, lhs_batch, rhs_batch)) |direct| {
+        if (try self.tryDirectHostLinearDotGeneral(lhs, rhs, resolved_lhs, resolved_rhs, lhs_contracting, rhs_contracting, rhs_batch)) |direct| {
             return direct;
         }
 
@@ -18160,11 +18131,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         rhs_shape: []const i64,
         lhs_contracting: []const u8,
         rhs_contracting: []const u8,
-        lhs_batch: []const u8,
         rhs_batch: []const u8,
     ) !?CT {
         if (lhs_contracting.len != 1 or rhs_contracting.len != 1) return null;
-        if (lhs_shape.len < 2 or rhs_shape.len != 2) return null;
+        if (lhs_shape.len < 2 or lhs_shape.len > metal_tensor_mod.max_dims or rhs_shape.len != 2) return null;
         if (rhs_batch.len != 0) return null;
 
         const lc = lhs_contracting[0];
@@ -18187,12 +18157,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var effective_rows = lhs_len / k_usize;
         var effective_k = k_usize;
         var output_rank = lhs_shape.len;
-        var symbolic_output_shape: [metal_tensor_mod.max_dims]i64 = undefined;
-        var concrete_output_shape: [metal_tensor_mod.max_dims]i64 = undefined;
-        @memcpy(symbolic_output_shape[0..lhs_shape.len], lhs_shape);
-        @memcpy(concrete_output_shape[0..lhs_shape.len], lhs_shape);
-        symbolic_output_shape[output_rank - 1] = n;
-        concrete_output_shape[output_rank - 1] = n;
+        var output_shape: [metal_tensor_mod.max_dims]i64 = undefined;
+        @memcpy(output_shape[0..lhs_shape.len], lhs_shape);
+        output_shape[output_rank - 1] = n;
 
         if (rhs_k_usize != k_usize and lhs_shape.len >= 2 and lhs_len % rhs_k_usize == 0) {
             var suffix_product: usize = 1;
@@ -18213,26 +18180,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 effective_k = rhs_k_usize;
                 effective_rows = lhs_len / effective_k;
                 output_rank = start + 1;
-                for (0..start) |i| {
-                    symbolic_output_shape[i] = lhs_shape[i];
-                    concrete_output_shape[i] = lhs_shape[i];
-                }
-                symbolic_output_shape[start] = n;
-                concrete_output_shape[start] = n;
+                output_shape[start] = n;
             } else {
                 return null;
             }
         }
 
-        for (concrete_output_shape[0..output_rank], 0..) |dim, i| {
-            if (dim <= 0) {
-                if (i == output_rank - 1) {
-                    concrete_output_shape[i] = n;
-                } else {
-                    return null;
-                }
-            }
-        }
+        for (output_shape[0..output_rank]) |dim| if (dim <= 0) return null;
 
         const lhs_data = try hostSliceForBuf(lhs_buf);
         const rhs_data = try hostSliceForBuf(rhs_buf);
@@ -18242,23 +18196,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer self.allocator.free(output);
         try self.dispatchSgemm(effective_rows, n_usize, effective_k, 1.0, lhs_data, rhs_data, 0.0, output);
 
-        var concrete_shape_i32_buf: [metal_tensor_mod.max_dims]i32 = undefined;
-        for (concrete_output_shape[0..output_rank], 0..) |dim, i| {
-            concrete_shape_i32_buf[i] = @intCast(dim);
-        }
-        const result = try denseBuf(self.allocator, output, true, concrete_shape_i32_buf[0..output_rank]);
-
-        var symbolic_differs = false;
-        for (0..output_rank) |i| {
-            if (symbolic_output_shape[i] != concrete_output_shape[i]) {
-                symbolic_differs = true;
-                break;
-            }
-        }
-        if (symbolic_differs or lhs_batch.len > 0) {
-            return self.withLogicalShape(result, symbolic_output_shape[0..output_rank]);
-        }
-        return result;
+        return try denseBufShape(i64, self.allocator, output, true, output_shape[0..output_rank]);
     }
 
     fn hostFallbackReshape(self: *MetalCompute, input: CT, new_shape: []const i64) !CT {
@@ -18909,7 +18847,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // downloading the whole input, slicing on the host, and uploading
         // the result for the next op.
         if (input_buf.metal_tensor) |*metal_tensor| if (metal_tensor.isDevice() and input_buf.view_strides == null and
-            input_buf.logical_view_strides == null and input_buf.view_index_map == null and input_buf.view_base_offset == 0 and
+            input_buf.view_index_map == null and input_buf.view_base_offset == 0 and
             input_buf.lazy_multiply == null and !getenvBool("TERMITE_METAL_DISABLE_DEVICE_STRIDED_SLICE"))
         {
             if (@import("slice_plan.zig").Plan.init(in_shape, starts, limits, strides, input_shape)) |plan| {
@@ -20622,7 +20560,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const right = toBuf(b);
         const owner: *anyopaque = @ptrCast(self);
         if (left.resident_owner != owner or right.resident_owner != owner or hasHostView(left) or hasHostView(right)) return null;
-        if (left.logical_view_strides != null or right.logical_view_strides != null or left.view_base_offset != 0 or right.view_base_offset != 0) return null;
+        if (left.view_base_offset != 0 or right.view_base_offset != 0) return null;
         const lhs = left.metal_tensor orelse return null;
         const rhs = right.metal_tensor orelse return null;
         if (!lhs.isDevice() or !rhs.isDevice() or lhs.dtype != rhs.dtype or (lhs.dtype != .i32 and lhs.dtype != .i64)) return null;
@@ -34158,7 +34096,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn denseDeviceF32(input: CT) ?MetalTensor {
         const buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(buf) or buf.lazy_multiply != null or buf.view_index_map != null or
-            buf.view_strides != null or buf.logical_view_strides != null or buf.view_base_offset != 0) return null;
+            buf.view_strides != null or buf.view_base_offset != 0) return null;
         const tensor = buf.metal_tensor orelse return null;
         if (!tensor.isDevice() or tensor.dtype != .f32) return null;
         return tensor;
@@ -34360,7 +34298,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const count = try std.math.mul(usize, rows, width);
         const buf = toBuf(input);
         if (bufHasAnyQuantizedStorage(buf) or buf.lazy_multiply != null or buf.view_index_map != null or buf.view_strides != null or
-            buf.logical_view_strides != null or buf.view_base_offset != 0) return null;
+            buf.view_base_offset != 0) return null;
         const source = buf.metal_tensor orelse return null;
         if (!source.isDevice() or source.dtype != .f32 or source.elemCount() != try std.math.mul(usize, count, 2)) return null;
         const request = ops.gliner_boundary_device.Kernel{
@@ -45936,6 +45874,35 @@ test "metal_compute: reshape inference preserves singleton axis when collapsing 
     }
 }
 
+test "Metal logical shape rebind preserves a failed view and refreshes dense traversal" {
+    const a = std.testing.allocator;
+    const compute = try a.create(MetalCompute);
+    defer a.destroy(compute);
+    var failing = std.testing.FailingAllocator.init(a, .{});
+    const allocator = failing.allocator();
+    var data = [_]f32{ 0, 1, 2, 3, 4, 5 };
+    var strides = [_]usize{ 1, 2 };
+    var buf = MetalCompute.Buf{ .data = &data, .allocator = allocator, .owned = false, .view_strides = &strides };
+    defer if (buf.logical_shape) |v| allocator.free(v);
+    defer if (buf.materialized_view_cache) |v| allocator.free(v);
+    const ct: CT = @ptrCast(&buf);
+    _ = try compute.withLogicalShape(ct, &.{ 2, 3 });
+    const original = buf.logical_shape.?;
+    const first = try MetalCompute.materializedViewSlice(&buf);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 2, 4, 1, 3, 5 }, first);
+    failing.fail_index = failing.alloc_index;
+    try std.testing.expectError(error.OutOfMemory, compute.withLogicalShape(ct, &.{ 1, 2, 3 }));
+    _ = try compute.withLogicalShape(ct, original);
+    try std.testing.expectEqual(original.ptr, buf.logical_shape.?.ptr);
+    try std.testing.expectEqual(first.ptr, buf.materialized_view_cache.?.ptr);
+    _ = try compute.withLogicalShape(ct, &.{ 3, 2 });
+    try std.testing.expect(buf.materialized_view_cache == null);
+    failing.fail_index = std.math.maxInt(usize);
+    try std.testing.expectEqualSlices(f32, &.{ 0, 2, 1, 3, 2, 4 }, try MetalCompute.materializedViewSlice(&buf));
+    _ = try compute.withLogicalShape(ct, original[1..]);
+    try std.testing.expectEqualSlices(i64, &.{2}, buf.logical_shape.?);
+}
+
 test "metal_compute: transpose resolves symbolic reshape target from buffer length" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -48265,20 +48232,7 @@ test "metal_compute: device middle-axis expand of transposed reshape preserves e
     }
 }
 
-test "metal_compute: view materialization traverses output in dense logical order despite stale cached strides" {
-    // Suspect-(a) regression for the GLiNER2 batch-tile operand
-    // permutation: materializeViewToOwnedSlice/logicalValueAtFlat used to
-    // drive the OUTPUT traversal with the cached `logical_view_strides`.
-    // That field is supposed to mirror dense(logical_shape), but it is
-    // duplicated across owned-copy paths (cloneOutputTensorOwned) and
-    // refreshed on shape rebinds — when it describes a DIFFERENT
-    // factorization with the same dims multiset, the traversal enumerates
-    // coordinates in the stale order while `view_strides` still selects
-    // the right elements: the materialized buffer holds the correct
-    // VALUES in a PERMUTED order (identical abs-sum, first element
-    // preserved, order-sensitive checksum wrong) — exactly the proven
-    // divergence signature. The materializers must compute dense strides
-    // from logical_shape themselves.
+test "metal_compute: view materialization traverses a transposed buffer in dense logical order" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
@@ -48297,18 +48251,12 @@ test "metal_compute: view materialization traverses output in dense logical orde
     const x = try MetalCompute.denseBuf(allocator, owned, true, &.{ 2, 3, 4 });
     defer metal_cb.free(x);
 
-    // Attach a transpose view of the last two axes: logical {2,4,3} over
-    // raw {2,3,4} bytes (view_strides {12,1,4}) — but with a STALE
-    // logical_view_strides carrying the dense strides of the PRE-rebind
-    // factorization {2,3,4} ({12,4,1}). Same rank, same dims multiset,
-    // different traversal order: the buggy traversal stays in bounds and
-    // silently permutes.
+    // Logical 2 × 4 × 3 over physical 2 × 3 × 4.
     {
         const x_buf = MetalCompute.toBuf(x);
         if (x_buf.logical_shape) |old| allocator.free(old);
         x_buf.logical_shape = try allocator.dupe(i64, &.{ 2, 4, 3 });
         x_buf.view_strides = try allocator.dupe(usize, &.{ 12, 1, 4 });
-        x_buf.logical_view_strides = try allocator.dupe(usize, &.{ 12, 4, 1 }); // stale: dense({2,3,4})
     }
 
     // Reference: dense logical order of the {2,4,3} transpose view.
@@ -48396,7 +48344,6 @@ test "metal_compute: metal-backed view operand multiplies by logical contents on
         if (x_buf.logical_shape) |old| allocator.free(old);
         x_buf.logical_shape = try allocator.dupe(i64, &.{ d0, d2, d1 });
         x_buf.view_strides = try allocator.dupe(usize, &.{ d1 * d2, 1, d2 });
-        x_buf.logical_view_strides = try allocator.dupe(usize, &.{ d1 * d2, d1, 1 });
     }
 
     // Device upload of the view must produce the logical byte order (the
@@ -63719,7 +63666,7 @@ test "Metal ordinary host linear fallback owns complete readable F32 rows withou
             denied.native_dense_bytes = &.{0};
             try std.testing.expect(!try Rows.supportsSource(&cb, @ptrCast(&denied), 2, 2));
             denied = original;
-            denied.logical_view_strides = @constCast(&[_]usize{ 1, 2 });
+            denied.view_strides = @constCast(&[_]usize{ 1, 2 });
             try std.testing.expect(!try Rows.supportsSource(&cb, @ptrCast(&denied), 2, 2));
             denied = original;
             denied.weight_handle_compute_owned = true;
