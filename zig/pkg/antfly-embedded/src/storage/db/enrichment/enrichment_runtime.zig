@@ -34397,10 +34397,7 @@ fn processOrderedChunkVectorRequest(
         null;
     defer if (budget) |*tracked| tracked.deinit();
     const alloc = if (budget) |*tracked| tracked.allocator() else runtime.alloc;
-    return processOrderedChunkVectorWithAllocator(runtime, alloc, request, dense, sparse, consumers) catch |err| {
-        if (err == error.OutOfMemory) if (budget) |*tracked| if (tracked.denied()) return error.ResourceBudgetExceeded;
-        return err;
-    };
+    return processOrderedChunkVectorWithAllocator(runtime, alloc, request, dense, sparse, consumers);
 }
 
 /// Accepted streams advance through the reserved publication control lane.
@@ -34921,7 +34918,20 @@ const OrderedDenseTextBatch = struct {
 };
 
 fn processOrderedChunkVectorWithAllocator(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8) !bool {
-    return processOrderedChunkVectorTracked(runtime, alloc, request, dense, sparse, consumers, null);
+    const budget = resource_manager_mod.BudgetedAllocator.fromAllocator(alloc);
+    const before = if (budget) |tracked| tracked.denialGeneration() else 0;
+    return processOrderedChunkVectorTracked(runtime, alloc, request, dense, sparse, consumers, null) catch |err| {
+        if (err != error.OutOfMemory) return err;
+        const tracked = budget orelse return err;
+        if (tracked.denialGeneration() == before) return err;
+        const failure = tracked.allocationFailureThreadSafe() orelse return err;
+        if (failure.cause != .admission) return err;
+        // A prior chunk can still own a dispatch when preparing the next
+        // chunk exhausts the working set, before its encoder even runs.
+        if (try runtime.publication_flights.reconcileAdmissionDenial(runtime, logicalRequestFingerprint(request)))
+            return error.ArtifactPublicationPending;
+        return error.ResourceBudgetExceeded;
+    };
 }
 
 fn processOrderedChunkVectorTracked(runtime: *EnrichmentRuntime, alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, dense: ?embedder_mod.DenseEmbedder, sparse: ?embedder_mod.SparseEmbedder, consumers: []const []const u8, shared: ?*OrderedDenseTextBatch) !bool {
@@ -35111,6 +35121,8 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                 var input_owned = true;
                 defer if (input_owned) input.deinit();
                 if (try input.token.acceptedProof(alloc, &read)) |accepted| {
+                    var proof = accepted;
+                    defer proof.deinit();
                     // A durable acceptance is publication authority, not a
                     // certificate for a mutable deployed model alias.
                     var reuse_accepted = true;
@@ -35131,8 +35143,6 @@ fn processOrderedChunkVectorWithBatch(runtime: *EnrichmentRuntime, alloc: Alloca
                             reuse_accepted = if (vector) |encoded| chunkVectorAtRevision(request, text, encoded, execution_revision) else false;
                         }
                     }
-                    var proof = accepted;
-                    defer proof.deinit();
                     if (reuse_accepted and !publishing) {
                         try observation.?.observeProof(request.doc_key, proof.owned.proof);
                         try census.?.append(next, proof.owned.proof.publication_digest);
@@ -48358,7 +48368,8 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
         defer scheduler.deinit(runtime.alloc);
         runtime.retry_scheduler = &scheduler;
         defer runtime.retry_scheduler = null;
-        var budget = runtime.media_window_capture.budget(&pressure_manager, alloc);
+        var failing = std.testing.FailingAllocator.init(alloc, .{});
+        var budget = runtime.media_window_capture.budget(&pressure_manager, failing.allocator());
         defer budget.deinit();
         harness.transport_pressure = &pressure_manager;
         harness.standalone_budget = &budget;
@@ -48380,6 +48391,14 @@ fn testOrderedChunkVectorCarry(dense: bool, batching: ChunkVectorBatchTest) !voi
         try std.testing.expect(budget.denialGeneration() != denial_before);
         try std.testing.expectEqual(before + 1, harness.publications);
         try std.testing.expect(!try scheduleScannerRetry(runtime, vector_request, error.ArtifactPublicationPending));
+        // A live dispatch and an earlier admission denial must not hide a
+        // backing allocation failure in the next pass.
+        harness.transport_reservation.?.release();
+        harness.transport_reservation = null;
+        failing.fail_index = failing.alloc_index;
+        try std.testing.expectError(error.OutOfMemory, processOrderedChunkVectorWithAllocator(runtime, budget.allocator(), vector_request, null, provider, &.{"vector"}));
+        failing.fail_index = std.math.maxInt(usize);
+        try std.testing.expectEqual(before + 1, harness.publications);
         var command = try @import("../artifact_publication_transport_codec.zig").decodeBorrowed(alloc, harness.encoded.?);
         defer command.deinit();
         {
