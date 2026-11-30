@@ -6376,7 +6376,6 @@ pub const NativeGenerationPipeline = struct {
 
         if (correction_added or had_bonus) {
             const accepted_seq_len = seq_len.* + accepted;
-            var target_decoder = self.physicalDecoder();
             try target_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
             var draft_decoder = draft_pipeline.physicalDecoder();
             try draft_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
