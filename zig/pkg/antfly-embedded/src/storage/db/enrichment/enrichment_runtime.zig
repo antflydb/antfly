@@ -22904,7 +22904,7 @@ fn processDocumentExtractionAsset(
         .incomplete_unit_count = collect_ctx.incomplete_unit_count,
         .retryable_incomplete_unit_count = collect_ctx.retryable_incomplete_unit_count,
         .ocr_retryable_failed_count = collect_ctx.ocr_retryable_failed_count,
-        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |err| @errorName(err) else null,
+        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |*code| code.slice() else null,
         .ocr_failed_page_numbers = collect_ctx.ocr_failed_page_numbers.items,
         .ocr_failure_details = ocr_failure_details,
     };
@@ -29048,7 +29048,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     incomplete_unit_count: usize = 0,
     retryable_incomplete_unit_count: usize = 0,
     ocr_retryable_failed_count: usize = 0,
-    retryable_unit_error: ?anyerror = null,
+    retryable_unit_error: ?reprocess_intent.RetryErrorCode = null,
     ocr_failed_page_numbers: std.ArrayListUnmanaged(u32) = .empty,
     ocr_failure_summaries: std.ArrayListUnmanaged(RuntimeOcrFailureSummary) = .empty,
     pdf_coordinator: ?*RuntimePdfOcrCoordinator = null,
@@ -29224,9 +29224,11 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 self.incomplete_unit_count += 1;
                 if (unit.ocr_failure_retryable orelse false) {
                     self.retryable_incomplete_unit_count += 1;
-                    if (self.retryable_unit_error == null) {
-                        if (unit.extraction_warning) |warning| self.retryable_unit_error = extraction_completion.retryErrorForName(extraction_completion.unitFailureCode(warning));
-                    }
+                    if (self.retryable_unit_error == null) if (unit.extraction_warning) |warning| {
+                        const code = extraction_completion.unitFailureCode(warning);
+                        if (extraction_completion.isUnitFailureCode(code))
+                            self.retryable_unit_error = reprocess_intent.RetryErrorCode.init(code);
+                    };
                 }
             }
         }
@@ -51342,6 +51344,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
         .ocr_attempted_count = 1,
         .ocr_failed_count = 2,
         .ocr_retryable_failed_count = 1,
+        .retryable_unit_error = "ReadTransientFailure",
         .ocr_failed_page_numbers = &.{ 5, 6 },
         .ocr_failure_details = &.{
             .{
@@ -51456,6 +51459,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"fingerprint_match\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_failure_details\":[{\"page_number\":5") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_retryable_failed_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"retryable_unit_error\":\"ReadTransientFailure\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_code\":\"ReadTransientFailure\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_message\":\"pdf_ocr failed: UnsupportedStreamFilter\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"failure_stage\":\"render\"") != null);
@@ -55608,11 +55612,12 @@ test "OCR retryability counts failures beyond the diagnostic sample" {
         .ocr_attempted = true,
         .extraction_status = @constCast("failed_ocr"),
         .ocr_failure_retryable = page == 32,
-        .extraction_warning = @constCast("ocr_text failed: RenderWorkerMemoryLimitExceeded"),
+        .extraction_warning = @constCast("ocr_text failed: JpegDecodeFailed"),
     });
     try std.testing.expectEqual(@as(usize, 33), collector.ocr_failed_count);
     try std.testing.expectEqual(@as(usize, 1), collector.ocr_retryable_failed_count);
-    try std.testing.expectEqual(error.RenderWorkerMemoryLimitExceeded, collector.retryable_unit_error.?);
+    try std.testing.expectEqualStrings("JpegDecodeFailed", collector.retryable_unit_error.?.slice());
+    try std.testing.expectEqual(error.ReadTransientFailure, extraction_completion.retryErrorForName(collector.retryable_unit_error.?.slice()));
     try std.testing.expectEqual(@as(usize, 32), collector.ocr_failure_summaries.items.len);
     for (collector.ocr_failure_summaries.items) |detail| try std.testing.expect(!detail.retryable);
 }
