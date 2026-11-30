@@ -194,7 +194,7 @@ pub fn acceptAlloc(
                 const origin: artifact_seeds.Origin = if (external) .external else .seeded;
                 const result: artifact_seeds.Result = if (!prior_valid)
                     .{ .outcome = .accepted }
-                else if (try jsonEqual(a, prior_value.?, value))
+                else if (try sameSeedOutput(a, cfg, prior_value.?, value))
                     .{ .outcome = .unchanged, .existing_origin = prior_origin }
                 else if (external or row_policy == .replace)
                     .{ .outcome = .replaced, .existing_origin = prior_origin }
@@ -637,9 +637,14 @@ fn validateSeed(a: Allocator, cfg: EnrichmentConfig, value: std.json.Value) !voi
     }
 }
 
-fn jsonEqual(a: Allocator, left: std.json.Value, right: std.json.Value) !bool {
+fn sameSeedOutput(a: Allocator, cfg: EnrichmentConfig, prior: std.json.Value, seed: std.json.Value) !bool {
     const canonical = local.storage_db_document_content_hash.canonicalJsonValueAlloc;
-    return std.mem.eql(u8, try canonical(a, left), try canonical(a, right));
+    if (cfg.kind == .chunk) return std.mem.eql(u8, try canonical(a, prior), try canonical(a, seed));
+    // Source bindings and caller provenance describe acceptance. Only the
+    // output value participates in the keep/replace decision.
+    if (prior != .object) return false;
+    const previous = prior.object.get("value") orelse return false;
+    return std.mem.eql(u8, try canonical(a, previous), try canonical(a, seed.object.get("value").?));
 }
 
 fn templateSource(a: Allocator, document: std.json.Value) !std.json.Value {
@@ -737,6 +742,13 @@ test "serverless named outputs accept seeds and keep them while their input stan
     try std.testing.expect(std.mem.indexOf(u8, first.body, "\"summary_v1\":{\"value\":\"short\"}") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.body, "\"origin\":\"seeded\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.body, "\"origin\":\"external\"") != null);
+
+    var asserted = try acceptAlloc(alloc, declarations, "doc:a", first.body,
+        \\{"body":"alpha beta","_artifacts":{"summary_v1":{"value":"short","provenance":{"producer":"importer"}},"notes":{"value":"n","provenance":{"revision":"one"}}}}
+    , .keep);
+    defer asserted.deinit(alloc);
+    try expectOutcome(asserted, "summary_v1", .unchanged);
+    try expectOutcome(asserted, "notes", .unchanged);
 
     const repeated = "{\"body\":\"alpha beta\",\"precise\":1.234567890123456789,\"_chunks\":{\"passages\":[{\"_chunk_id\":0,\"_content\":\"alpha beta\"}]}}";
     var unchanged = try acceptAlloc(alloc, declarations, "doc:a", first.body, repeated, .keep);
