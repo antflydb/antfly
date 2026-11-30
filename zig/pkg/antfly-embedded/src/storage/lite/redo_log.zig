@@ -769,8 +769,9 @@ fn writePositionalPairAll(file: File, io: Io, first: []const u8, second: []const
 pub const RecordView = struct {
     commit_sequence: u64,
     payload: []const u8,
-    /// The record's offset relative to the replay's `base_offset`.
+    /// Boundaries relative to the replay's `base_offset`.
     offset: u64 = 0,
+    end_offset: u64 = 0,
 };
 
 pub const StopReason = enum {
@@ -1147,7 +1148,7 @@ fn replayBoundedWithWindow(
 
         if (!superseded) {
             if (on_record) |cb| {
-                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = payload_buf.items, .offset = pos });
+                try cb(ctx, .{ .commit_sequence = header.commit_sequence, .payload = payload_buf.items, .offset = pos, .end_offset = pos + record_header_len + payload_len });
             }
             count += 1;
         }

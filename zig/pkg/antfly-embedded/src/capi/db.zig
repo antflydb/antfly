@@ -3710,6 +3710,20 @@ pub fn openLiteHandleAllocWithSharedInference(
     backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
     inference_source: ?*Handle,
 ) !*Handle {
+    return @import("lite_connection.zig").callOnOpenStack(null, openLiteHandleOnOpenStack, .{
+        alloc, path, resolved, create, borrowed_io, backend_runtime, inference_source,
+    });
+}
+
+fn openLiteHandleOnOpenStack(
+    alloc: Allocator,
+    path: []const u8,
+    resolved: LiteResolvedOpenOptions,
+    create: bool,
+    borrowed_io: ?std.Io,
+    backend_runtime: ?*db_mod.background_runtime.BackendRuntime,
+    inference_source: ?*Handle,
+) !*Handle {
     if (create and !liteOpenModeCanWrite(resolved.open_mode)) return error.InvalidArgument;
     var handle_owns_resources = false;
     @import("io_lifetime.zig").acquire();
@@ -3911,7 +3925,9 @@ pub fn openDirectoryHandleAlloc(path: []const u8, resolved: LiteResolvedOpenOpti
     // Restore providers before any generated replay can start. Resolution and
     // other optional runtimes may still be constructed by the ordinary open.
     if (resolved.profile == .native) options.enrichment = null;
-    var db = try db_mod.DB.open(alloc, path, options);
+    // On a sized stack, like every other runtime open: Debug frames on this
+    // path take megabytes, and the caller's thread is not ours.
+    var db = try @import("lite_connection.zig").callOnOpenStack(null, db_mod.DB.open, .{ alloc, path, options });
     var handle_owns_db = false;
     errdefer if (!handle_owns_db) db.close();
     const handle = alloc.create(Handle) catch return error.OutOfMemory;
