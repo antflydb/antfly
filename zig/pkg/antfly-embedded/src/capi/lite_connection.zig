@@ -1333,6 +1333,8 @@ pub const WriterLane = struct {
     /// well before the call's own durability wait). Valid only while
     /// `checked_out` is true.
     held_lease: ?native.PathWriterLock = null,
+    /// A local peer owns the outgoing lease and will close it outside the gate.
+    peer_handoff: bool = false,
     /// Same-process callers currently polling in `checkout`, waiting for
     /// `checked_out` to go false. Read by `checkin` to decide whether a
     /// local writer gets the parked lease unconditionally (zero cost, no
@@ -1857,7 +1859,7 @@ pub const WriterLane = struct {
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        if (self.closing or (!self.checked_out and self.parked == null)) return false;
+        if (self.closing or self.peer_handoff or (!self.checked_out and self.parked == null)) return false;
         self.local_reader_activity.begin();
         return true;
     }
@@ -2277,6 +2279,7 @@ pub const WriterLane = struct {
         self.parked = null;
         self.foreign_release_due = false;
         self.checked_out = true;
+        self.peer_handoff = true;
         self.noteTaken(.lane_hold_peer);
         self.holder = std.Thread.getCurrentId();
         self.local_reader_activity.begin();
@@ -2297,6 +2300,7 @@ pub const WriterLane = struct {
         release.lease.close();
         const io = h.handleLockIo();
         self.mutex.lockUncancelable(io);
+        self.peer_handoff = false;
         self.checked_out = false;
         self.noteReleased();
         self.mutex.unlock(io);
@@ -10806,6 +10810,14 @@ test "capi path replacement acquires the kernel lease from a parked local writer
     defer fixture.deinit();
     const connection = fixture.connection;
     const lane = &connection.owner.writer_lane;
+    const first = try lane.checkout(connection, .mutation);
+    lane.checkin(connection, first.owned_lite_backend.?.native_docstore.?);
+    var outgoing = lane.takeParkedForLocalPeer() orelse return error.TestUnexpectedResult;
+    const pinned = lane.pinForLocalRead();
+    if (pinned) lane.unpinLocalRead();
+    WriterLane.finishLocalPeerRelease(&outgoing);
+    try std.testing.expect(!pinned);
+
     const root = try lane.checkout(connection, .mutation);
     lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
     try std.testing.expect(lane.parked != null);
