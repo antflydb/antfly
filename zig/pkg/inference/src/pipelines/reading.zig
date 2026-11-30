@@ -3191,8 +3191,7 @@ test "reading default imported stages keep encoder resident and preserve host re
         defer reference_decoder.close();
         try std.testing.expectEqual(.resident_pair, stage_runtime.residentPairPlacement(encoder, shared_decoder, true));
         const independent = stage_runtime.residentPairPlacement(encoder, reference_decoder, true);
-        const expected_independent: @TypeOf(independent) = if (kind == .native) .resident_pair else .foreign_context;
-        try std.testing.expectEqual(expected_independent, independent);
+        try std.testing.expectEqual(.resident_pair, independent);
         const config = ReadConfig{ .image_size = 1, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 }, .max_length = 2, .decoder_start_token_id = 0, .eos_token_id = 1 };
         var candidate = ReadingPipeline.init(a, encoder, shared_decoder, tokenizer, config, null);
         var reference = ReadingPipeline.init(a, encoder, reference_decoder, tokenizer, config, null);

@@ -19966,15 +19966,44 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.tryScaledDotProductAttentionResident(q_ct, k_ct, v_ct, null, attn_bias_ct, batch, seq_len, num_heads, head_dim, .generic);
     }
 
+    /// Both packed and separate graph projections read the existing device bias.
+    /// The runtime retains command resources when encoding into a caller's frame.
+    pub fn relativeAttentionWithBias(cb: *const ops.ComputeBackend, operands: [5]CT, bias_ct: CT, attrs: anytype) !?CT {
+        if (cb.kind() != .metal) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        var planes: [5]MetalTensor = undefined;
+        for (operands, &planes) |value, *plane| {
+            plane.* = denseDeviceF32(value) orelse return null;
+            if (plane.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        }
+        const bias = denseDeviceF32(bias_ct) orelse return null;
+        if (bias.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        const result = (try metal_runtime.decoderRuntimeDisentangledRelativeAttentionF32Device(self.provider_impl, .{
+            .q = planes[0],
+            .k = planes[1],
+            .v = planes[2],
+            .q_r = planes[3],
+            .k_r = planes[4],
+            .batch = @as(usize, attrs.batch),
+            .seq_len = @as(usize, attrs.seq_len),
+            .num_heads = @as(usize, attrs.num_heads),
+            .head_dim = @as(usize, attrs.head_dim),
+            .mask = @as(?MetalTensor, bias),
+            .attention_bias = true,
+        })) orelse return null;
+        return try self.takeTensor(result);
+    }
+
     /// Bind contiguous graph operands directly. Each slice retains the packed
     /// allocation, and a supplied output is borrowed through command encoding.
-    pub fn packedRelativeAttention(cb: *const ops.ComputeBackend, qkv_ct: CT, relative_ct: CT, gradient_ct: ?CT, mask: []const i64, attrs: anytype, output: ?CT) !?CT {
+    pub fn packedRelativeAttention(cb: *const ops.ComputeBackend, qkv_ct: CT, relative_ct: CT, gradient_ct: ?CT, bias_ct: CT, attrs: anytype, output: ?CT) !?CT {
         if (cb.kind() != .metal) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         const rows = try std.math.mul(usize, attrs.batch, attrs.seq_len);
         const hidden = try std.math.mul(usize, attrs.num_heads, attrs.head_dim);
-        if (rows == 0 or hidden == 0 or mask.len < rows) return null;
+        if (rows == 0 or hidden == 0) return null;
         const rel_rows = 2 * @as(usize, attrs.seq_len) - 1;
         const token_shape = [2]i32{ std.math.cast(i32, rows) orelse return null, std.math.cast(i32, hidden) orelse return null };
         const rel_shape = [2]i32{ std.math.cast(i32, rel_rows) orelse return null, token_shape[1] };
@@ -19994,21 +20023,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             (gradient_ct != null and gradient.deviceByteLen() != token_bytes)) return null;
         if (output != null and (assigned.isReadOnlyPhysical() or assigned.deviceByteLen() !=
             (if (gradient_ct != null) try std.math.add(usize, qkv_bytes, relative_bytes) else token_bytes))) return null;
-        for ([_]MetalTensor{ qkv, relative, gradient, assigned }, 0..) |operand, index| {
+        const bias = denseDeviceF32(bias_ct) orelse return null;
+        for ([_]MetalTensor{ qkv, relative, gradient, bias, assigned }, 0..) |operand, index| {
             const storage = operand.device orelse continue;
             if (operand.dtype != .f32 or storage.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
-            if (index < 3 and output != null and operand.deviceHandle() == assigned.deviceHandle() and
+            if (index < 4 and output != null and operand.deviceHandle() == assigned.deviceHandle() and
                 kernel_geometry.byteRangesOverlap(operand.deviceByteOffset(), operand.deviceByteLen(), assigned.deviceByteOffset(), assigned.deviceByteLen())) return error.InvalidAssignedAlias;
         }
         var planes: [5]MetalTensor = @splat(MetalTensor.empty);
         defer for (&planes) |*plane| plane.deinit();
         for (planes[0..3], 0..) |*plane, index| plane.* = try qkv.retainedTypedView(index * token_bytes, &token_shape, .f32);
         for (planes[3..5], 0..) |*plane, index| plane.* = try relative.retainedTypedView(index * rel_bytes, &rel_shape, .f32);
-        var device_mask: ?MetalTensor = if (std.mem.indexOfScalar(i64, mask[0..rows], 0) != null)
-            try self.attentionMaskDeviceTensor(mask, attrs.batch, attrs.seq_len)
-        else
-            null;
-        defer if (device_mask) |*tensor| tensor.deinit();
         const request = .{
             .q = planes[0],
             .k = planes[1],
@@ -20019,7 +20044,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .seq_len = @as(usize, attrs.seq_len),
             .num_heads = @as(usize, attrs.num_heads),
             .head_dim = @as(usize, attrs.head_dim),
-            .mask = device_mask,
+            .mask = @as(?MetalTensor, bias),
+            .attention_bias = true,
             .d_out = gradient,
             .output = if (output != null) @as(?MetalTensor, assigned) else null,
         };
@@ -49021,6 +49047,7 @@ test "metal_compute: disentangled relative attention backward matches native at 
     const mask = try allocator.alloc(i64, batch * seq_len);
     defer allocator.free(mask);
     @memset(mask, 1);
+    mask[seq_len - 1] = 0;
 
     const token_shape = [_]i32{ @intCast(batch * seq_len), @intCast(hidden) };
     const rel_shape = [_]i32{ @intCast(rel_rows), @intCast(hidden) };
@@ -49119,11 +49146,20 @@ test "metal_compute: disentangled relative attention backward matches native at 
     const forward = try native_cb.toFloat32(native_forward, allocator);
     defer allocator.free(forward);
     const attrs = .{ .batch = batch, .seq_len = seq_len, .num_heads = num_heads, .head_dim = head_dim };
+    const bias_values = try allocator.alloc(f32, batch * num_heads * seq_len * seq_len);
+    defer allocator.free(bias_values);
+    @memset(bias_values, -1e9);
+    for (0..batch) |b| {
+        const start = b * num_heads * seq_len * seq_len;
+        for (0..seq_len) |k| bias_values[start + k] = if (mask[b * seq_len + k] == 0) -1e9 else -1e8;
+    }
+    const bias_ct = try metal_compute.importResidentF32(bias_values, &.{ @intCast(batch), @intCast(num_heads), @intCast(seq_len), @intCast(seq_len) });
+    defer metal_cb.free(bias_ct);
     for ([_]bool{ false, true }) |backward| {
         const reference = if (backward) native_data else forward;
         const destination = (try metal_cb.allocUninitF32Shape(&.{@intCast(reference.len)})).?;
         defer metal_cb.free(destination);
-        const out = (try MetalCompute.packedRelativeAttention(&metal_cb, packed_qkv, packed_rel, if (backward) gradient else null, mask, attrs, destination)) orelse return error.MissingAssignedOutput;
+        const out = (try MetalCompute.packedRelativeAttention(&metal_cb, packed_qkv, packed_rel, if (backward) gradient else null, bias_ct, attrs, destination)) orelse return error.MissingAssignedOutput;
         try std.testing.expect(out == destination);
         const actual = try metal_cb.toFloat32(out, allocator);
         defer allocator.free(actual);

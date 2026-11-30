@@ -8418,26 +8418,31 @@ fn executeDebertaAttentionPattern(
         return false;
     };
 
-    const mask = try attentionMaskFromBias(allocator, cb, attn_bias, pattern.batch, pattern.seq_len, pattern.num_heads);
-    defer allocator.free(mask);
+    const output = result: {
+        if (comptime build_options.enable_metal) {
+            if (try metal_compute_mod.MetalCompute.relativeAttentionWithBias(cb, .{ q, k, v, q_r, k_r }, attn_bias, pattern)) |out| break :result out;
+        }
+        const mask = try attentionMaskFromBias(allocator, cb, attn_bias, pattern.batch, pattern.seq_len, pattern.num_heads);
+        defer allocator.free(mask);
 
-    const output = cb.disentangledRelativeAttention(
-        q,
-        k,
-        v,
-        q_r,
-        k_r,
-        mask,
-        pattern.batch,
-        pattern.seq_len,
-        pattern.num_heads,
-        pattern.head_dim,
-    ) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => {
-            traceDebertaAttentionExecutionDecline(@errorName(err), pattern);
-            return false;
-        },
-        else => return err,
+        break :result cb.disentangledRelativeAttention(
+            q,
+            k,
+            v,
+            q_r,
+            k_r,
+            mask,
+            pattern.batch,
+            pattern.seq_len,
+            pattern.num_heads,
+            pattern.head_dim,
+        ) catch |err| switch (err) {
+            error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => {
+                traceDebertaAttentionExecutionDecline(@errorName(err), pattern);
+                return false;
+            },
+            else => return err,
+        };
     };
     errdefer cb.free(output);
 
@@ -14061,11 +14066,11 @@ fn tryExecuteMetalCommand(
                 valueFor(values, inputs[3]) orelse break :blk null
             else
                 null;
+            if (comptime build_options.enable_metal) {
+                if (try metal_compute_mod.MetalCompute.packedRelativeAttention(cb, qkv, qr_kr, gradient, bias, attrs, output_hint)) |out| break :blk out;
+            }
             const mask = try cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, inputs[2], bias, attrs.batch, attrs.seq_len, attrs.num_heads);
             defer if (attn_mask_cache == null) allocator.free(mask);
-            if (comptime build_options.enable_metal) {
-                if (try metal_compute_mod.MetalCompute.packedRelativeAttention(cb, qkv, qr_kr, gradient, mask, attrs, output_hint)) |out| break :blk out;
-            }
             const qkv_shape = [_]i64{ 3 * bs, hh };
             const qr_shape = [_]i64{ 2 * num_rel, hh };
             const q = cb.primSlice(qkv, &.{ 0, 0 }, &.{ bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;

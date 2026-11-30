@@ -8593,6 +8593,21 @@ pub fn decoderRuntimeDebertaTrainingAttentionV1Device(
     return output;
 }
 
+// Layout 1 is a compact [batch, key] validity mask. Layout 2 borrows
+// the [batch, head, query, key] bias and reads head zero, query zero.
+fn relativeMaskLayout(mask_tensor: ?MetalTensor, request: anytype) ?u32 {
+    const mask = mask_tensor orelse return 0;
+    if (!mask.isDevice() or mask.dtype != .f32) return null;
+    const rows = std.math.mul(usize, request.batch, request.seq_len) catch return null;
+    if (@hasField(@TypeOf(request), "attention_bias") and request.attention_bias) {
+        const head_rows = std.math.mul(usize, rows, request.num_heads) catch return null;
+        const count = std.math.mul(usize, head_rows, request.seq_len) catch return null;
+        if (mask.elemCount() < count or count > std.math.maxInt(u32)) return null;
+        return 2;
+    }
+    return if (mask.elemCount() == rows) 1 else null;
+}
+
 pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
@@ -8611,9 +8626,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
         if (!relative_index.isDevice() or relative_index.elemCount() != request.seq_len * 2 - 1) return null;
     } else if (relative_count != request.seq_len * 2 - 1) return null;
     const mask_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "mask")) request.mask else null;
-    if (mask_tensor) |mask| {
-        if (!mask.isDevice() or mask.elemCount() != request.batch * request.seq_len) return null;
-    }
+    const mask_layout = relativeMaskLayout(mask_tensor, request) orelse return null;
 
     const output_shape = [_]i32{ @intCast(request.batch * request.seq_len), @intCast(hidden) };
     const assigned: ?MetalTensor = if (@hasField(@TypeOf(request), "output")) request.output else null;
@@ -8641,7 +8654,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
         request.seq_len,
         request.num_heads,
         request.head_dim,
-        if (mask_tensor != null) 1 else 0,
+        mask_layout,
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
@@ -8666,9 +8679,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytyp
     if (request.q_r.elemCount() < rel_total or request.k_r.elemCount() < rel_total) return null;
 
     const mask_tensor: ?MetalTensor = if (@hasField(@TypeOf(request), "mask")) request.mask else null;
-    if (mask_tensor) |mask| {
-        if (!mask.isDevice() or mask.elemCount() != request.batch * request.seq_len) return null;
-    }
+    const mask_layout = relativeMaskLayout(mask_tensor, request) orelse return null;
 
     // One packed_out output [dQ; dK; dV; dQ_r; dK_r] = [3*B*S + 2*num_rel, H]; the
     // dispatch writes each region via a byte sub-offset into this buffer.
@@ -8696,7 +8707,7 @@ pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytyp
         request.k_r.deviceByteOffset(),
         if (mask_mut) |*t| t.deviceHandle() else null,
         if (mask_mut) |*t| t.deviceByteOffset() else 0,
-        if (mask_tensor != null) 1 else 0,
+        mask_layout,
         request.d_out.deviceHandle(),
         request.d_out.deviceByteOffset(),
         request.batch,

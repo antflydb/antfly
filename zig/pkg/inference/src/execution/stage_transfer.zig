@@ -125,7 +125,8 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
     };
     const download = route == .download;
     var permit = decoder.admitRetainedMedia(if (download) bound else 0, if (download) 0 else bound) catch |err| {
-        if (source == .host) return .{ .declined = .stage_storage };
+        if (source == .host and (err == error.ResourceLimitExceeded or err == error.ResourceTemporarilyUnavailable))
+            return .{ .declined = .stage_storage };
         return err;
     };
     defer permit.deinit();

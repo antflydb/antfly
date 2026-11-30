@@ -229,6 +229,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
             owner.lease = null;
         };
         const shape = try residentEncoderShape(encoder.outputInfo(), &values);
+        if (incremental == null) try validateDecoderHiddenShape(decoder, &shape);
         if (incremental == null) if (decoder.shared_compute_context) |target| {
             if (!session_mod.ResidentInput.backendCompatible(values.backend, target.stableBackend())) {
                 switch (try @import("stage_transfer.zig").copy(allocator, .{ .resident = &values }, &shape, encoder, decoder, control)) {
@@ -257,6 +258,7 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
         const shape = outputs[0].shape;
         if (shape.len != 3 or shape[0] != 1 or shape[1] <= 0 or shape[2] <= 0 or
             !compatibleResidentEncoderShape(shape, encoder.outputInfo()[0].shape)) return error.InvalidEncoderOutput;
+        try validateDecoderHiddenShape(decoder, shape);
         const dims: [3]i64 = shape[0..3].*;
         const elements = try std.math.mul(usize, @intCast(dims[1]), @intCast(dims[2]));
         if (outputs[0].data.len != try std.math.mul(usize, elements, @sizeOf(f32))) return error.InvalidEncoderOutput;
@@ -298,6 +300,16 @@ fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, d
     values.deinit();
     observePlacement(encoder, decoder, reason, .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = null, .observed_transfers = if (observe) movements.measurements() else null });
     return result;
+}
+
+// A dynamic encoder dimension becomes concrete after the single encoder run.
+fn validateDecoderHiddenShape(decoder: backends.Session, actual: []const i64) !void {
+    for (decoder.inputInfo()) |input| {
+        if (!std.mem.eql(u8, input.name, "encoder_hidden_states")) continue;
+        if (!compatibleResidentEncoderShape(actual, input.shape)) return error.InvalidEncoderOutput;
+        return;
+    }
+    return error.InvalidDecoderInputs;
 }
 
 fn residentEncoderShape(outputs: []const backends.TensorInfo, values: *const session_mod.ResidentOutputs) ![3]i64 {
@@ -705,6 +717,9 @@ test "encoder decoder resident stages retain hidden state and materialize only t
             fn outputInfo(_: *anyopaque) []const backends.TensorInfo {
                 return &.{.{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 2, -1, 4 } }};
             }
+            fn dynamicOutputInfo(_: *anyopaque) []const backends.TensorInfo {
+                return &.{.{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 1, -1, -1 } }};
+            }
             fn inputInfo(_: *anyopaque) []const backends.TensorInfo {
                 return &.{
                     .{ .name = "input_ids", .dtype = .i64, .shape = &.{ 1, 2 } },
@@ -722,6 +737,9 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         bad_encoder_table.outputInfo = Mismatched.outputInfo;
         bad_encoder.vtable = &bad_encoder_table;
         try std.testing.expectEqual(PlacementReason.unsupported_encoder_signature, residentPairPlacement(bad_encoder, decoder, true));
+        bad_encoder_table.outputInfo = Mismatched.dynamicOutputInfo;
+        try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(bad_encoder, bad_decoder, true));
+        try std.testing.expectError(error.InvalidEncoderOutput, encode(a, bad_encoder, bad_decoder, &.{input}, null, control));
         const Broker = struct {
             calls: usize = 0,
             encoder_calls: usize = 0,

@@ -8530,6 +8530,10 @@ static NSString *termite_metal_shader_source(void) {
            TERMITE_METAL_SDPA_SEGMENTS_F32_FIELDS(TERMITE_METAL_PARAM_MSL_ASSERT, termite_metal_sdpa_segments_f32_params)
            "struct antfly_segment_training_attention_params { uint tokens; uint seq_len; uint num_heads; uint head_dim; uint window; uint backward; float scale; float dropout_probability; ulong dropout_seed; };\n"
            TERMITE_METAL_ABI_MSL(disentangled_relative_attention_f32)
+           "inline bool antfly_relative_key_allowed(device const float *mask, constant termite_metal_disentangled_relative_attention_f32_params &p, uint b, uint key) {\n"
+           "    if (p.has_mask == 2u) return !(mask[((b * p.num_heads) * p.seq_len) * p.seq_len + key] < -1.0e8f);\n"
+           "    return p.has_mask == 0u || mask[b * p.seq_len + key] != 0.0f;\n"
+           "}\n"
            "struct termite_metal_transpose_f32_params { uint rank; uint total; uint reserved0; uint reserved1; uint dims[8]; uint in_strides[8]; uint out_strides[8]; uint perm[8]; };\n"
            TERMITE_METAL_ABI_MSL(transpose_last2)
            TERMITE_METAL_ABI_MSL(dot_general_2d_f32)
@@ -17486,7 +17490,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint d = gid % p.head_dim; uint tmp = gid / p.head_dim; uint h = tmp % p.num_heads; uint token = tmp / p.num_heads; uint qi = token % p.seq_len; uint b = token / p.seq_len; uint head_off = h * p.head_dim;\n"
            "    uint q_base = (b * p.seq_len + qi) * hidden + head_off; float scale = rsqrt(float(p.head_dim) * 3.0f); float best = -3.402823466e+38f;\n"
            "    for (uint ki = 0u; ki < p.seq_len; ++ki) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; if (!allowed) continue;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); if (!allowed) continue;\n"
            "        uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float score = 0.0f;        for (uint x = 0u; x < p.head_dim; ++x) {\n"
            "            score += q[q_base + x] * k[k_base + x] + q[q_base + x] * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x];\n"
            "\n"
@@ -17496,7 +17500,7 @@ static NSString *termite_metal_shader_source(void) {
            "    }\n"
            "    float sum = 0.0f; float accum = 0.0f;\n"
            "    for (uint ki = 0u; ki < p.seq_len; ++ki) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; if (!allowed) continue;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); if (!allowed) continue;\n"
            "        uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float score = 0.0f;        for (uint x = 0u; x < p.head_dim; ++x) {\n"
            "            score += q[q_base + x] * k[k_base + x] + q[q_base + x] * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x];\n"
            "\n"
@@ -17515,7 +17519,7 @@ static NSString *termite_metal_shader_source(void) {
            "    uint lid = uint(tid); uint width = uint(tpg.x); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
            "    float local_best = -3.402823466e+38f;\n"
            "    for (uint ki = lid; ki < p.seq_len; ki += width) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; float score = -3.402823466e+38f;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); float score = -3.402823466e+38f;\n"
            "        if (allowed) { uint k_base = (b * p.seq_len + ki) * hidden + head_off; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint rel_base = rel_row * hidden + head_off; float acc = 0.0f;\n"
            "            if (p.head_dim == 64u) { const device float4 *q4 = reinterpret_cast<const device float4 *>(q + q_base); const device float4 *k4 = reinterpret_cast<const device float4 *>(k + k_base); const device float4 *kr4 = reinterpret_cast<const device float4 *>(k_r + rel_base); const device float4 *qr4 = reinterpret_cast<const device float4 *>(q_r + rel_base); for (uint x4 = 0u; x4 < 16u; ++x4) { float4 qx = q4[x4]; float4 kx = k4[x4]; acc += dot(qx, kx) + dot(qx, kr4[x4]) + dot(qr4[x4], kx); } } else { for (uint x = 0u; x < p.head_dim; ++x) { float qx = q[q_base + x]; acc += qx * k[k_base + x] + qx * k_r[rel_base + x] + q_r[rel_base + x] * k[k_base + x]; } }\n"
            "            score = acc * scale; local_best = max(local_best, score); }\n"
@@ -17554,7 +17558,7 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup float *scores = scratch; threadgroup float *bests = scratch + 4u * p.seq_len; threadgroup float *partials = bests + 4u;\n"
            "    float local_best0 = -3.402823466e+38f; float local_best1 = -3.402823466e+38f; float local_best2 = -3.402823466e+38f; float local_best3 = -3.402823466e+38f;\n"
            "    for (uint ki = lid; ki < p.seq_len; ki += width) {\n"
-           "        bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; float s0 = -3.402823466e+38f; float s1 = -3.402823466e+38f; float s2 = -3.402823466e+38f; float s3 = -3.402823466e+38f;\n"
+           "        bool allowed = antfly_relative_key_allowed(mask, p, b, ki); float s0 = -3.402823466e+38f; float s1 = -3.402823466e+38f; float s2 = -3.402823466e+38f; float s3 = -3.402823466e+38f;\n"
            "        if (allowed) { uint k_base = (b * p.seq_len + ki) * hidden + head_off;\n"
            "            if (p.head_dim == 64u) { const device float4 *k4 = reinterpret_cast<const device float4 *>(k + k_base); float acc0 = 0.0f; float acc1 = 0.0f; float acc2 = 0.0f; float acc3 = 0.0f;\n"
            "                for (uint x4 = 0u; x4 < 16u; ++x4) { float4 kx = k4[x4];\n"
@@ -17613,7 +17617,7 @@ static NSString *termite_metal_shader_source(void) {
            "    threadgroup float *scores = scratch; threadgroup float *dP = scratch + S; threadgroup float *partials = scratch + 2u * S;\n"
            "    {\n"
            "        uint q_base = (b * S + qi) * hidden + head_off; uint rel_base = qi + S - 1u; float local_best = -3.402823466e+38f;\n"
-           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = p.has_mask == 0u || mask[b * S + ki] != 0.0f;\n"
+           "        for (uint ki = lid; ki < S; ki += width) { float s = -3.402823466e+38f; bool allowed = antfly_relative_key_allowed(mask, p, b, ki);\n"
            "            if (allowed) { uint k_base = (b * S + ki) * hidden + head_off; uint r_base = (rel_base - ki) * hidden + head_off; float acc = 0.0f;\n"
            "                for (uint d = 0u; d < p.head_dim; ++d) { float qd = q[q_base + d]; float kd = k[k_base + d]; acc += qd * kd + qd * k_r[r_base + d] + q_r[r_base + d] * kd; }\n"
            "                s = acc * scale; local_best = max(local_best, s); } scores[ki] = s; }\n"
@@ -17674,7 +17678,7 @@ static NSString *termite_metal_shader_source(void) {
            "kernel void termite_deberta_relative_score_softmax_pv_f32(device const float *cc [[buffer(0)]], device const float *c2p [[buffer(1)]], device const float *p2c [[buffer(2)]], device const float *v [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], device const float *relative_index [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    uint qi = tg.x; uint h = tg.y; uint b = tg.z; if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u || qi >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint relative_count = p.reserved0; uint bh = b * p.num_heads + h; uint cc_base = (bh * p.seq_len + qi) * p.seq_len; uint c2p_base = (bh * p.seq_len + qi) * relative_count; float scale = rsqrt(float(p.head_dim) * 3.0f); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
-           "    float local_best = -3.402823466e+38f; for (uint ki = lid; ki < p.seq_len; ki += width) { bool allowed = p.has_mask == 0u || mask[b * p.seq_len + ki] != 0.0f; uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint p2c_idx = (bh * p.seq_len + ki) * relative_count + rel_row; float c2p_score = p.reserved2 != 0u ? 0.0f : c2p[c2p_base + rel_row]; float score = allowed ? (cc[cc_base + ki] + c2p_score + p2c[p2c_idx]) * scale : -3.402823466e+38f; scores[ki] = score; local_best = max(local_best, score); } partials[lid] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
+           "    float local_best = -3.402823466e+38f; for (uint ki = lid; ki < p.seq_len; ki += width) { bool allowed = antfly_relative_key_allowed(mask, p, b, ki); uint rel_idx = qi + p.seq_len - 1u - ki; uint rel_row = p.reserved1 != 0u ? uint(relative_index[rel_idx]) : rel_idx; uint p2c_idx = (bh * p.seq_len + ki) * relative_count + rel_row; float c2p_score = p.reserved2 != 0u ? 0.0f : c2p[c2p_base + rel_row]; float score = allowed ? (cc[cc_base + ki] + c2p_score + p2c[p2c_idx]) * scale : -3.402823466e+38f; scores[ki] = score; local_best = max(local_best, score); } partials[lid] = local_best; threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    for (uint stride = width >> 1; stride > 0u; stride >>= 1) {\n"
            "        if (lid < stride) {\n"
            "            partials[lid] = max(partials[lid], partials[lid + stride]);\n"
@@ -57043,6 +57047,15 @@ static bool antfly_metal_relative_attention_workspace(
     return true;
 }
 
+// Validate exactly the layout indexed by the uint-based relative attention shaders.
+static bool antfly_relative_mask_bytes(uint32_t layout, size_t batch, size_t heads, size_t seq, size_t *bytes) {
+    size_t count = 1;
+    if (layout > 2u) return false;
+    if (layout != 0u && __builtin_mul_overflow(batch, seq, &count)) return false;
+    if (layout == 2u && (__builtin_mul_overflow(count, heads, &count) || __builtin_mul_overflow(count, seq, &count))) return false;
+    return count <= UINT32_MAX && !__builtin_mul_overflow(count, sizeof(float), bytes);
+}
+
 int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
     termite_metal_decode_runtime *runtime,
     void *q_handle,
@@ -57070,8 +57083,10 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || q_r_handle == NULL || k_r_handle == NULL || output_handle == NULL) return -1;
     if (runtime->disentangled_relative_attention_f32_pipeline == nil) return -2;
-    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || relative_count == 0 || has_mask > 1u) return -3;
+    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || relative_count == 0) return -3;
     if (has_mask != 0u && mask_handle == NULL) return -4;
+    size_t mask_bytes;
+    if (!antfly_relative_mask_bytes(has_mask, batch, num_heads, seq_len, &mask_bytes)) return -3;
     if (batch > UINT32_MAX || seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) return -5;
     if (batch > SIZE_MAX / seq_len || num_heads > SIZE_MAX / head_dim) return -6;
     if (seq_len > SIZE_MAX / 2u) return -8;
@@ -57109,7 +57124,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
         if (q_r_offset + rel_bytes > q_r_buffer.length || k_r_offset + rel_bytes > k_r_buffer.length) return -12;
         if (has_relative_index && relative_index_offset + rel_len * sizeof(float) > relative_index_buffer.length) return -12;
         if (output_offset + bytes > output_buffer.length) return -13;
-        if (has_mask != 0u && mask_offset + batch * seq_len * sizeof(float) > mask_buffer.length) return -14;
+        if (mask_offset > mask_buffer.length || mask_bytes > mask_buffer.length - mask_offset) return -14;
         termite_metal_disentangled_relative_attention_f32_params params = {
             .batch = (uint32_t)batch,
             .seq_len = (uint32_t)seq_len,
@@ -57142,7 +57157,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             termite_metal_planned_range_make(q_r_buffer, q_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[3], -16) != 0 ||
             termite_metal_planned_range_make(k_r_buffer, k_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[4], -16) != 0 ||
             termite_metal_planned_range_make(relative_index_buffer, relative_index_offset, has_relative_index ? rel_len * sizeof(float) : sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[5], -16) != 0 ||
-            termite_metal_planned_range_make(mask_buffer, mask_offset, has_mask != 0u ? batch * seq_len * sizeof(float) : sizeof(float), TERMITE_METAL_PLANNED_RANGE_READ, &accesses[6], -16) != 0 ||
+            termite_metal_planned_range_make(mask_buffer, mask_offset, mask_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[6], -16) != 0 ||
             termite_metal_planned_range_make(output_buffer, output_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[7], -16) != 0 ||
             termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 8, -16) != 0)
         {
@@ -57939,7 +57954,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         dq_handle == NULL || dk_handle == NULL || dv_handle == NULL || dq_r_handle == NULL || dk_r_handle == NULL) return -1;
     if (runtime->disentangled_relative_attention_bwd_scores_f32_pipeline == nil || runtime->disentangled_relative_attention_bwd_dv_f32_pipeline == nil ||
         runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline == nil || runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline == nil) return -2;
-    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 || has_mask > 1u) return -3;
+    if (batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0) return -3;
+    size_t mask_bytes;
+    if (!antfly_relative_mask_bytes(has_mask, batch, num_heads, seq_len, &mask_bytes)) return -3;
     if (batch > UINT32_MAX || seq_len > UINT32_MAX || num_heads > UINT32_MAX || head_dim > UINT32_MAX) return -5;
     if (seq_len > SIZE_MAX / 2u) return -8;
     const size_t hidden = num_heads * head_dim;
@@ -57970,6 +57987,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             mask_buffer = runtime->optional_dummy_buffer;
             mask_offset = 0;
         }
+        if (mask_offset > mask_buffer.length || mask_bytes > mask_buffer.length - mask_offset) return -14;
         const size_t score_bytes = score_count * sizeof(float);
         const size_t gradient_offset = termite_metal_align_forward_size(score_bytes, 256);
         size_t workspace_bytes;
@@ -57984,7 +58002,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         };
         const size_t bytes = total * sizeof(float);
         const size_t rel_bytes = rel_total * sizeof(float);
-        const size_t mask_bytes = has_mask != 0u ? batch * seq_len * sizeof(float) : sizeof(float);
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -15;
