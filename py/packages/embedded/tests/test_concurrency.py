@@ -964,11 +964,16 @@ def test_portable_restore_retains_reader_epoch_page_reuse(tmp_path: Path) -> Non
         # Distinct pages fill the redo log and force a checkpoint. Rewriting
         # the same compressible payload can finish entirely in the overlay.
         rng = random.Random(1912)
+        saw_reuse = False
         for value in range(80):
             payload = rng.randbytes(16 * 1024).hex()
             restored.batch_json({"inserts": {"doc": {"payload": payload, "value": value}}})
+            # The active allocator's counters can reset during reclamation.
+            # Observe a physical reuse while this restored database is writing.
+            if not saw_reuse:
+                saw_reuse = restored.status()["storage"]["reclamation"]["reused_pages"] > 0
         restored.run_until_idle()
-        assert restored.status()["storage"]["reclamation"]["reused_pages"] > 0
+        assert saw_reuse
         assert restored.lookup("doc")["value"] == 79
         assert restored.check()["valid"] is True
     with antfly_embedded.open(path, no_sync=True) as restored:
