@@ -74,6 +74,9 @@ class BoundedZigBuildTest(unittest.TestCase):
             binaries = root / "bin"
             binaries.mkdir()
             trace = root / "commands"
+            # This preflight fails before any test links or loads Wasmtime.
+            wasmtime = root / "libwasmtime.so"
+            wasmtime.touch()
             taskset = binaries / "taskset"
             taskset.write_text(
                 '#!/bin/sh\nprintf "%s\\n" "$*" >> "$PREFLIGHT_TRACE"\n'
@@ -93,6 +96,7 @@ class BoundedZigBuildTest(unittest.TestCase):
                     "PATH": f"{binaries}{os.pathsep}{os.environ['PATH']}",
                     "RUNNER_TEMP": str(root),
                     "PREFLIGHT_TRACE": str(trace),
+                    "ANTFLY_WASMTIME_LIB": str(wasmtime),
                 },
                 capture_output=True,
                 text=True,

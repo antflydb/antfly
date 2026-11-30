@@ -29,7 +29,9 @@ pub fn inferenceCompileMaxRss(os: std.Target.Os.Tag, shared: bool, measured_darw
     return (if (os == .macos and measured_darwin) @as(u64, 8) else 12) * gib;
 }
 
-pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, fallback: u64) u64 {
+pub fn nativeInferenceCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // Native x86_64 unstripped Debug peaked at 15,781,371,904 bytes.
+    if (!strip and nativeLinuxX86Debug(host, target, optimize)) return @max(fallback, 17 * 1024 * 1024 * 1024);
     if (host.os.tag != .linux or host.cpu.arch != .aarch64 or
         target.os.tag != .linux or target.cpu.arch != .aarch64 or target.abi != .gnu)
         return fallback;
@@ -59,30 +61,33 @@ pub fn storageCompileMaxRss(os: std.Target.Os.Tag, measured_sdk27: bool, measure
     return @as(u64, if (os == .macos and measured_cross) 16 else if (measured_sdk27) 14 else if (os == .macos and !measured_darwin) 24 else 16) * gib;
 }
 
-/// Physical storage has a separate compiler owner from the runtime adapter.
-/// Apply native measurements only to their qualified host/target/profile.
-pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, fallback: u64) u64 {
-    if (std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
+fn nativeLinuxX86Debug(host: std.Target, target: std.Target, optimize: std.lang.Optimize) bool {
+    return std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         host.os.tag == .linux and host.cpu.arch == .x86_64 and
         target.os.tag == .linux and target.cpu.arch == .x86_64 and target.abi == .gnu and
-        optimize == .debug)
-    {
-        // Main run 42491033320: 17,237,008,384 bytes. 18 GiB provides
-        // >=10% headroom while admitting a 2 GiB compile in a 20 GiB lane.
-        return @max(fallback, 18 * 1024 * 1024 * 1024);
-    }
+        optimize == .debug;
+}
+
+pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
+    // Run 46516018421 peaked at 19,831,230,464 bytes.
+    if (nativeLinuxX86Debug(host, target, optimize)) return @max(fallback, @as(u64, if (strip) 18 else 20) * 1024 * 1024 * 1024);
     return fallback;
 }
 
-test "native Debug storage covers its peak and retains small compiler overlap" {
+test "native Linux Debug provider claims cover archive peaks and fit the heavy runner" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const gib: u64 = 1024 * 1024 * 1024;
-    const peak: u64 = 17_237_008_384;
-    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, 16 * gib);
-    try std.testing.expect(claim >= peak + peak / 10);
-    try std.testing.expect(claim + 2 * gib <= 20 * gib);
-    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, 16 * gib));
-    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, 24 * gib));
+    const peak: u64 = 19_831_230_464;
+    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, false, 16 * gib);
+    try std.testing.expect(claim >= peak + gib);
+    try std.testing.expect(claim <= 20 * gib);
+    const inference = nativeInferenceCompileMaxRss(linux, linux, .debug, false, 12 * gib);
+    try std.testing.expect(inference >= 15_781_371_904 + gib);
+    try std.testing.expect(inference <= 20 * gib);
+    try std.testing.expectEqual(12 * gib, nativeInferenceCompileMaxRss(linux, linux, .debug, true, 12 * gib));
+    try std.testing.expectEqual(18 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, true, 16 * gib));
+    try std.testing.expectEqual(16 * gib, nativeStorageCompileMaxRss(linux, linux, .fast, false, 16 * gib));
+    try std.testing.expectEqual(24 * gib, nativeStorageCompileMaxRss(linux, linux, .debug, false, 24 * gib));
 }
 
 test "cross Darwin provider claims retain peak margins and admit storage with inference" {

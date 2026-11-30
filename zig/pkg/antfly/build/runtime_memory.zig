@@ -52,6 +52,23 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    if (target.cpu.arch == .x86_64 and target.os.tag == .linux and target.abi == .gnu and
+        profile.host.cpu.arch == .x86_64 and profile.host.os.tag == .linux and
+        profile.optimize == .debug and !profile.strip and profile.cpu_inference and !profile.sanitize_thread and
+        std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0"))
+    {
+        // Lite adds CMPXCHG16B to the x86_64 baseline. This is the actual
+        // unstripped production target measured in run 46516018421.
+        var features = baseline_cpu.features;
+        features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+        if (target.cpu.model == baseline_cpu.model and target.cpu.features.eql(features)) {
+            switch (unit) {
+                .api_kernel => return 22 * 1024 * 1024 * 1024,
+                .distributed => return 15 * 1024 * 1024 * 1024,
+                else => {},
+            }
+        }
+    }
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
         profile.host.os.tag == .linux and profile.host.cpu.arch == .x86_64 and profile.host.abi == .gnu and
@@ -682,6 +699,25 @@ test "native Linux LLVM Debug claims cover measured peaks and account for overla
     try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, fallback));
 }
 
+test "production x86_64 baseline with cx16 admits the measured unstripped archives" {
+    const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{
+        .cpu_arch = .x86_64,
+        .cpu_model = .baseline,
+        .cpu_features_add = std.Target.x86.featureSet(&.{.cx16}),
+        .os_tag = .linux,
+        .abi = .gnu,
+    });
+    var profile: CompileMemoryProfile = .{ .host = target, .target = target, .optimize = .debug, .strip = false, .cpu_inference = true };
+    const gib = 1024 * 1024 * 1024;
+    for ([_]RuntimeLibraryUnit{ .api_kernel, .distributed }, [_]usize{ 21_545_316_352, 14_297_915_392 }) |unit, peak| {
+        const claim = runtimeCompileMaxRss(unit, profile);
+        try std.testing.expect(claim >= peak + gib);
+        try std.testing.expect(claim <= 22 * gib);
+    }
+    profile.target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, profile));
+}
+
 test "native aarch64 Linux Debug API claim covers the measured CUDA build peak" {
     if (!std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return error.SkipZigTest;
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .cpu_model = .baseline, .os_tag = .linux, .abi = .gnu });
@@ -976,7 +1012,7 @@ test "public API test claims distinguish measured symbol profiles and retain sma
         try std.testing.expect(unstripped >= unstripped_peak + (unstripped_peak + 9) / 10);
         try std.testing.expect(stripped + 7 * gib <= 20 * gib);
         try std.testing.expect(linkedTestCompileMaxRss(name, macos, macos, .debug, false, 0) >=
-            testCompileMaxRss("public-api-parity", macos, macos, .debug, 15 * gib));
+            testCompileMaxRss(name, macos, macos, .debug, 15 * gib));
         try std.testing.expectEqual(24 * gib, linkedTestCompileMaxRss(name, linux, linux, .debug, true, 24 * gib));
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, macos, linux, .debug, true, 0));
         try std.testing.expectEqual(15 * gib, linkedTestCompileMaxRss(name, linux, linux, .safe, true, 0));

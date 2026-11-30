@@ -174,11 +174,13 @@ test "opaque read session rejects execution-private columnar and pattern state b
     var row = struct { typed_cells: ?Cells }{ .typed_cells = .{ .layout = @ptrFromInt(@alignOf(Catalog.Row.TypedLayout)), .values = &values, .columnar = .{ .blocks = blocks, .row = 0 } } };
     try std.testing.expectError(error.UnsupportedVersion, provider.validateExportedRow(row));
     row.typed_cells.?.columnar = null;
-    values[0].patterns = @ptrFromInt(@alignOf(@typeInfo(@typeInfo(@FieldType(Cell, "patterns")).optional.child).pointer.child));
+    var patterns: local.sql_scalar.PatternSet = undefined;
+    const pattern_cell = Cell.fromParts(.null, false, &patterns);
+    values[0] = pattern_cell;
     values[0].array = @ptrFromInt(@alignOf(Array));
     try std.testing.expectError(error.UnsupportedVersion, provider.validateExportedRow(row));
     values[0] = .{};
-    var element = [_]Cell{.{ .patterns = @ptrFromInt(@alignOf(@typeInfo(@typeInfo(@FieldType(Cell, "patterns")).optional.child).pointer.child)) }};
+    var element = [_]Cell{pattern_cell};
     var array: Array = .{ .element_type = .int64, .dimensions = &.{}, .elements = &element };
     values[0].array = &array;
     try std.testing.expectError(error.UnsupportedVersion, provider.validateExportedRow(row));
