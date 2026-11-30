@@ -28103,6 +28103,7 @@ fn tryApplyQuantizedRuntimeLinearPairWithOutputs(
     assigned: ?RuntimeLinearPairResult,
     current: @import("../execution/cleanup_context.zig").Context,
 ) !?RuntimeLinearPairResult {
+    if (slot_a >= decoder_runtime_linear_slot_capacity or slot_b >= decoder_runtime_linear_slot_capacity) return null;
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
@@ -28758,10 +28759,17 @@ pub fn tryApplyDenseRuntimeLinearPair(
     in_dim: usize,
     out_dim: usize,
 ) !?RuntimeLinearPairResult {
+    if (slot_a >= decoder_runtime_linear_slot_capacity or slot_b >= decoder_runtime_linear_slot_capacity) return null;
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     const frame_active = hasActiveFrame(self.raw_decode_runtime);
     if (self.raw_linear_slot_kinds[slot_a] != .dense or self.raw_linear_slot_kinds[slot_b] != .dense) return null;
+    if (rows == 0 or out_dim == 0 or in_dim == 0 or rows > std.math.maxInt(i32) or
+        out_dim > std.math.maxInt(i32) or in_dim > std.math.maxInt(i32) or
+        input.ndim() != 2 or input.dim(0) != @as(i32, @intCast(rows)) or input.dim(1) != @as(i32, @intCast(in_dim))) return null;
+    for ([_]usize{ slot_a, slot_b }) |slot| {
+        if (self.raw_linear_slot_in_dims[slot] != in_dim or self.raw_linear_slot_out_dims[slot] != out_dim) return null;
+    }
 
     if (input.isDevice()) {
         if (frame_active and rows != 1) {
