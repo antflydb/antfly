@@ -105,12 +105,44 @@ fn sameChunk(x: ChunkVector, y: ChunkVector) bool {
 const seed_records = @import("artifact_seed_chunks.zig");
 const Enrichment = @import("catalog/enrichment_catalog.zig").EnrichmentConfig;
 
+/// Scan callbacks may borrow an emitter instead of materializing a large row.
+/// Materialize it only when a seed binding or pending mapping needs the body.
+pub const SourceDocument = struct {
+    allocator: Allocator,
+    raw: ?[]const u8,
+    stream: ?@import("../scan_document.zig").Borrowed = null,
+    parsed: ?std.json.Value = null,
+
+    pub fn json(self: *SourceDocument) ![]const u8 {
+        if (self.raw) |raw| return raw;
+        const stream = self.stream orelse return "";
+        var output: std.Io.Writer.Allocating = .init(self.allocator);
+        defer output.deinit();
+        try stream.writeFields(&output.writer);
+        if (output.written().len == 0) {
+            self.raw = "{}";
+        } else {
+            // writeFields emits each field with a leading comma.
+            try output.writer.writeByte('}');
+            const raw = try output.toOwnedSlice();
+            raw[0] = '{';
+            self.raw = raw;
+        }
+        return self.raw.?;
+    }
+
+    fn value(self: *SourceDocument) !std.json.Value {
+        if (self.parsed == null) self.parsed = try std.json.parseFromSliceLeaky(std.json.Value, self.allocator, try self.json(), .{ .parse_numbers = false });
+        return self.parsed.?;
+    }
+};
+
 /// Resolve a scalar collection's input in the same snapshot as its acceptance
 /// record. Upstream text assets expose their bytes as the "text" field.
-pub fn currentChunkSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: []const u8, raw: []const u8, cfg: Enrichment, text_asset: bool) !?[]const u8 {
+pub fn currentChunkSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: []const u8, primary: *SourceDocument, cfg: Enrichment, text_asset: bool) !?[]const u8 {
     const key = try seed_records.keyAlloc(a, doc_key, cfg.name);
     const record = txn.get(key) catch |err| if (err == error.NotFound) return null else return err;
-    const document = if (cfg.source_artifact_name.len == 0) raw else document: {
+    const document = if (cfg.source_artifact_name.len == 0) try primary.json() else document: {
         const upstream_key = try internal_keys.artifactNamedPrefixAlloc(a, doc_key, "asset", cfg.source_artifact_name);
         const upstream = txn.get(upstream_key) catch |err| if (err == error.NotFound) return null else return err;
         if (!text_asset) break :document upstream;
@@ -142,7 +174,7 @@ pub fn currentChunkSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: 
         const rendered = try @import("template_stub.zig").renderDocument(a, cfg.source_template, document);
         break :text rendered;
     } else text: {
-        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, document, .{ .parse_numbers = false });
+        const parsed = if (cfg.source_artifact_name.len == 0) try primary.value() else try std.json.parseFromSliceLeaky(std.json.Value, a, document, .{ .parse_numbers = false });
         if (parsed != .object) return null;
         const field = parsed.object.get(cfg.source_field) orelse return null;
         if (field != .string) return null;
@@ -391,9 +423,10 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: 
             if (std.mem.startsWith(u8, first.key, seed_prefix)) {
                 const configs = definitions orelse try @import("artifact_inventory.zig").enrichmentDeclarations(a, txn);
                 const text_assets = try textAssetNames(a, configs);
+                var primary: SourceDocument = .{ .allocator = a, .raw = raw_doc };
                 for (configs) |cfg| {
                     if (cfg.kind != .chunk or chunk_sets.contains(cfg.name)) continue;
-                    const payload = try currentChunkSeed(a, txn, doc_key, raw_doc, cfg, text_assets.contains(cfg.source_artifact_name)) orelse continue;
+                    const payload = try currentChunkSeed(a, txn, doc_key, &primary, cfg, text_assets.contains(cfg.source_artifact_name)) orelse continue;
                     if (std.mem.eql(u8, payload, "[]")) try chunk_sets.put(a, cfg.name, .{ .array = std.json.Array.init(a) });
                 }
             }

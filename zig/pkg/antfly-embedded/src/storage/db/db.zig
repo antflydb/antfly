@@ -8771,6 +8771,7 @@ pub const DB = struct {
             txn: *docstore_mod.DocStore.Txn,
             scratch: *std.heap.ArenaAllocator,
             alloc: Allocator,
+            per_output: *std.heap.ArenaAllocator,
             counts: []Count,
             limit: u32,
             documents: u32 = 0,
@@ -8786,16 +8787,18 @@ pub const DB = struct {
                 }
                 ctx.documents += 1;
                 _ = ctx.scratch.reset(.retain_capacity);
-                const temp = ctx.scratch.allocator();
+                var primary: seed_view.SourceDocument = .{ .allocator = ctx.scratch.allocator(), .raw = document.document_json, .stream = document.document_stream };
                 const txn = ctx.txn;
                 for (ctx.counts) |*count| {
+                    _ = ctx.per_output.reset(.retain_capacity);
+                    const temp = ctx.per_output.allocator();
                     if (std.mem.eql(u8, count.kind, "embedding")) {
                         var origins = try embeddingOriginsForDocument(temp, txn, document.id, count.name, "");
                         if (count.upstream.len != 0) origins.setUnion(try embeddingOriginsForDocument(temp, txn, document.id, count.name, count.upstream));
                         if (origins.contains(.seeded)) count.seeded += 1;
                         if (origins.contains(.generated)) count.generated += 1;
                         if (origins.contains(.external)) count.external += 1;
-                        if (origins.count() == 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, document.document_json orelse "")) count.pending += 1;
+                        if (origins.count() == 0 and count.mapping.len != 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, try primary.json())) count.pending += 1;
                         continue;
                     }
                     const Origin = @import("artifact_seeds.zig").Origin;
@@ -8813,7 +8816,7 @@ pub const DB = struct {
                             break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
                         }
                         if (count.chunk) |cfg| {
-                            if (try seed_view.currentChunkSeed(temp, txn, document.id, document.document_json orelse "", cfg, count.upstream_text_asset) != null) break :origin .seeded;
+                            if (try seed_view.currentChunkSeed(temp, txn, document.id, &primary, cfg, count.upstream_text_asset) != null) break :origin .seeded;
                             if (try seed_view.hasCurrentUnitSeed(temp, txn, document.id, cfg)) break :origin .seeded;
                             var chunks = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(temp, txn, document.id, count.name);
                             defer chunks.close();
@@ -8825,15 +8828,17 @@ pub const DB = struct {
                         .seeded => count.seeded += 1,
                         .generated => count.generated += 1,
                         .external => count.external += 1,
-                    } else if (try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, document.document_json orelse "")) count.pending += 1;
+                    } else if (count.mapping.len != 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, try primary.json())) count.pending += 1;
                 }
             }
         };
-        var context = Visitor{ .txn = &read, .scratch = &scratch, .alloc = a, .counts = counts.items, .limit = limit, .end = end_key };
+        var per_output = std.heap.ArenaAllocator.init(alloc);
+        defer per_output.deinit();
+        var context = Visitor{ .txn = &read, .per_output = &per_output, .scratch = &scratch, .alloc = a, .counts = counts.items, .limit = limit, .end = end_key };
         const needs_document = for (counts.items) |count| {
             if (count.mapping.len != 0 or (count.chunk != null and count.upstream.len == 0)) break true;
         } else false;
-        try self.scanVisitNative(alloc, from_key, end_key, .{ .limit = limit + 1, .inclusive_from = true, .exclusive_to = true, .include_documents = needs_document }, .{ .context = &context, .visit = Visitor.visit }, null, &read);
+        try self.scanVisitNative(alloc, from_key, end_key, .{ .limit = limit + 1, .inclusive_from = true, .exclusive_to = true, .include_documents = needs_document }, .{ .context = &context, .visit = Visitor.visit, .borrow_documents = true }, null, &read);
         const Entry = struct { name: []const u8, kind: []const u8, seeded: u64, generated: u64, external: u64, pending: u64 };
         const entries = try a.alloc(Entry, counts.items.len);
         for (counts.items, entries) |count, *entry| entry.* = .{ .name = count.name, .kind = count.kind, .seeded = count.seeded, .generated = count.generated, .external = count.external, .pending = count.pending };

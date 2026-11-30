@@ -98,12 +98,17 @@ pub fn needsRenderReceipt(config: anytype) bool {
 /// A producer that actually reused the seed binds its decision to the local
 /// template inputs and recipe. Reads can then verify it without a remote call.
 pub fn renderReceipt(alloc: Allocator, document: []const u8, config: anytype) ![32]u8 {
-    const input = try @import("document_content_hash.zig").hashJson(alloc, document);
-    var hash = std.crypto.hash.sha2.Sha256.init(.{});
-    hash.update(&input);
-    hash.update(&configDigest(config));
-    hash.update(config.source_template);
-    return hash.finalResult();
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, document, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    var buffer: [1024]u8 = undefined;
+    var writer: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buffer);
+    // A template can observe nested _id fields, precise numbers, and object
+    // iteration order. Preserve all three when hashing its logical input.
+    try std.json.Stringify.value(parsed.value, .{}, &writer.writer);
+    try writer.writer.flush();
+    writer.hasher.update(&configDigest(config));
+    writer.hasher.update(config.source_template);
+    return writer.hasher.finalResult();
 }
 
 /// Input identity of a chunk request: its source text and the chunker
@@ -560,6 +565,15 @@ pub fn unitChunksForAlloc(comptime chunker: type, alloc: Allocator, record: ?[]c
     var index = (try UnitIndex.init(alloc, record orelse return null, config)) orelse return null;
     defer index.deinit(alloc);
     return index.chunksForAlloc(chunker, alloc, unit_id, unit_text);
+}
+
+test "chunk seed render receipts preserve template-visible fields and numeric tokens" {
+    const a = std.testing.allocator;
+    const config = .{ .source_template = "{{remoteText url=source}}", .chunker_json = "", .chunk_size = @as(u32, 8), .chunk_overlap = @as(u32, 0) };
+    const first = try renderReceipt(a, "{\"source\":{\"_id\":\"a\"},\"n\":9007199254740993.0}", config);
+    try std.testing.expectEqual(first, try renderReceipt(a, "{ \"source\": {\"_id\": \"a\"}, \"n\": 9007199254740993.0 }", config));
+    try std.testing.expect(!std.mem.eql(u8, &first, &try renderReceipt(a, "{\"source\":{\"_id\":\"b\"},\"n\":9007199254740993.0}", config)));
+    try std.testing.expect(!std.mem.eql(u8, &first, &try renderReceipt(a, "{\"source\":{\"_id\":\"a\"},\"n\":9007199254740992.0}", config)));
 }
 
 test "seeded unit chunk records bind each unit to its text" {
