@@ -1042,6 +1042,22 @@ const OutputBufferPool = struct {
         self.* = .{};
     }
 
+    const Candidate = struct { slot: *const buffer_plan_mod.LogicalSlot, bytes: u64, capacity: u64 };
+
+    fn candidate(self: *const OutputBufferPool, graph: *const Graph, plan: *const buffer_plan_mod.BufferPlan, id: NodeId, comptime persistent: bool) ?Candidate {
+        if (!self.built) return null;
+        const node = graph.node(id);
+        if (!opSupportsOutputHint(node.op)) return null;
+        const slot = plan.slotForNode(id) orelse return null;
+        if (!slot.reusable or slot.kind != .allocation or slot.roles.graph_output or
+            slot.backend != .metal or slot.storage != .metal_buffer or slot.allocation == buffer_plan_mod.invalid_allocation) return null;
+        if (!persistent and (slot.roles.partition_output or slot.roles.transfer_source)) return null;
+        const alloc = plan.allocationForSlot(slot.id) orelse return null;
+        if (!alloc.reusable or alloc.kind != .tensor or alloc.backend != .metal or alloc.storage != .metal_buffer) return null;
+        const bytes = f32BankBytes(node.output_shape, slot.desc) orelse return null;
+        return .{ .slot = slot, .bytes = bytes, .capacity = alloc.byte_size };
+    }
+
     fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, id: buffer_plan_mod.AllocationId, bytes: u64, comptime budget: fn () u64) ?CT {
         if (id >= self.banks.len) return null;
         const bank = &self.banks[id];
@@ -1130,20 +1146,11 @@ const MetalEagerArena = struct {
         values: []const ?CT,
         node_id: NodeId,
     ) ?CT {
-        if (!self.storage.built) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const byte_len = outputByteLen(node.output_shape) orelse return null;
+        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (byte_len < metalEagerArenaMinBytes()) return null;
-        if (allocation.byte_size < byte_len) {
+        if (bank.capacity < byte_len) {
             self.hazard_declines += 1;
             self.storage.spill_bytes += byte_len;
             return null;
@@ -1154,7 +1161,7 @@ const MetalEagerArena = struct {
             return null;
         }
         const arena_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalEagerArenaMaxBytes) orelse return null;
-        return viewCtForShape(cb, arena_ct, node.output_shape) catch {
+        return viewCtForShape(cb, arena_ct, slot.desc.shape) catch {
             self.storage.spill_bytes += byte_len;
             return null;
         };
@@ -1254,7 +1261,32 @@ fn outputByteLen(shape: Shape) ?u64 {
     if (rank == 0 or rank > ml.graph.shape.max_rank) return null;
     const numel = shape.numElements() orelse return null;
     if (numel == 0) return null;
-    return @as(u64, @intCast(numel)) * @sizeOf(f32);
+    return std.math.mul(u64, @intCast(numel), shape.dtype.byteSize()) catch null;
+}
+
+fn f32BankBytes(shape: Shape, desc: @import("backend_contracts.zig").TensorDesc) ?u64 {
+    if (shape.dtype != .f32 or !shape.eq(desc.shape) or desc.quant_format != null or
+        desc.attention_kv_format != null or desc.attention_storage != null or desc.view_source != null) return null;
+    const bytes = outputByteLen(shape) orelse return null;
+    if (bytes / @sizeOf(f32) > std.math.maxInt(i32)) return null;
+    const dense = @import("backend_contracts.zig").TensorStrides.dense(shape);
+    return if (std.mem.eql(i64, dense.asSlice(), desc.strides.asSlice())) bytes else null;
+}
+
+test "Metal output banks require dense F32 destinations and count other graph values at their actual width" {
+    const TensorDesc = @import("backend_contracts.zig").TensorDesc;
+    const shape = Shape.init(.f32, &.{ 2, 3 });
+    var desc = TensorDesc.init(shape, .metal_buffer);
+    try std.testing.expectEqual(@as(?u64, 24), f32BankBytes(shape, desc));
+    desc.strides.values[0] = 4;
+    try std.testing.expect(f32BankBytes(shape, desc) == null);
+    const wide = Shape.init(.f32, &.{ 65536, 65536 });
+    try std.testing.expect(f32BankBytes(wide, TensorDesc.init(wide, .metal_buffer)) == null);
+    inline for (.{ .i16, .i64, .u8 }) |dtype| {
+        const typed = Shape.init(dtype, &.{ 2, 3 });
+        try std.testing.expectEqual(@as(?u64, 6 * typed.dtype.byteSize()), outputByteLen(typed));
+        try std.testing.expect(f32BankBytes(typed, TensorDesc.init(typed, .metal_buffer)) == null);
+    }
 }
 
 fn viewCtForShape(cb: *const ComputeBackend, storage_ct: CT, shape: Shape) !CT {
@@ -1315,25 +1347,16 @@ const ChunkLocalOutputPool = struct {
         chunk_boundary_pos: usize,
         node_id: NodeId,
     ) ?CT {
-        if (!self.storage.built) return null;
         if (node_pos > chunk_boundary_pos or chunk_boundary_pos >= node_ids.len) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
+        const bank = self.storage.candidate(graph, buffer_plan, node_id, false) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (!nodeCanConsumeOutputHint(graph, cb, values, node_id)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output or slot.roles.partition_output or slot.roles.transfer_source) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
         const boundary_node_id = node_ids[chunk_boundary_pos];
         if (slot.last_use > buffer_plan.positionForNode(boundary_node_id)) return null;
         if (valueReferencedAfterBoundary(graph, node_ids, chunk_boundary_pos, node_id)) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const byte_len = outputByteLen(node.output_shape) orelse return null;
         if (byte_len < metalChunkLocalOutputsMinBytes()) return null;
-        if (allocation.byte_size < byte_len) {
+        if (bank.capacity < byte_len) {
             self.storage.spill_bytes += byte_len;
             return null;
         }
@@ -1343,7 +1366,7 @@ const ChunkLocalOutputPool = struct {
             return null;
         }
         const pool_ct = self.storage.ensureBuffer(cb, slot.allocation, byte_len, metalChunkLocalOutputsMaxBytes) orelse return null;
-        const view = viewCtForShape(cb, pool_ct, node.output_shape) catch {
+        const view = viewCtForShape(cb, pool_ct, slot.desc.shape) catch {
             self.storage.spill_bytes += byte_len;
             return null;
         };
@@ -1711,24 +1734,14 @@ pub const MetalPartitionExecutor = struct {
         values: []const ?CT,
         node_id: NodeId,
     ) ?CT {
-        if (!self.output_pool.built) return null;
-        const node = graph.node(node_id);
-        if (!opSupportsOutputHint(node.op)) return null;
-        const slot = buffer_plan.slotForNode(node_id) orelse return null;
-        if (!slot.reusable or slot.roles.graph_output) return null;
-        if (slot.kind != .allocation) return null;
-        if (slot.backend != .metal or slot.storage != .metal_buffer) return null;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return null;
-        const allocation = buffer_plan.allocationForSlot(slot.id) orelse return null;
-        if (!allocation.reusable or allocation.kind != .tensor) return null;
-        if (allocation.backend != .metal or allocation.storage != .metal_buffer) return null;
-        const out_shape = node.output_shape;
-        const byte_len = outputByteLen(out_shape) orelse return null;
+        const bank = self.output_pool.candidate(graph, buffer_plan, node_id, true) orelse return null;
+        const slot = bank.slot;
+        const byte_len = bank.bytes;
         if (byte_len < slotBoundOutputMinBytes()) return null;
-        if (allocation.byte_size < byte_len) return null;
+        if (bank.capacity < byte_len) return null;
         if (allocationHasMaterializedValue(buffer_plan, values, slot.allocation, node_id)) return null;
         const pool_ct = self.output_pool.ensureBuffer(cb, slot.allocation, byte_len, slotBoundOutputPoolMaxBytes) orelse return null;
-        return viewCtForShape(cb, pool_ct, out_shape) catch null;
+        return viewCtForShape(cb, pool_ct, slot.desc.shape) catch null;
     }
 
     fn partitionBufferView(
