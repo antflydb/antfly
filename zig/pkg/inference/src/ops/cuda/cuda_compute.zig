@@ -6727,22 +6727,10 @@ pub const CudaCompute = struct {
     // device-resident encodes make one H2D upload per request rather than one
     // per layer. The retained host copy prevents stale masks across requests.
     attention_mask_scratch: scratch_mod.DeviceScratch = .{},
-    cross_attention_split_scratch: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
+    attention_command_scratch: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
     attention_mask_cache_host: std.ArrayListUnmanaged(i64) = .empty,
     bf16_activation_scratch: scratch_mod.DeviceScratch = .{},
     f16_activation_scratch: scratch_mod.DeviceScratch = .{},
-    deberta_q_f16_scratch: scratch_mod.DeviceScratch = .{},
-    deberta_k_f16_scratch: scratch_mod.DeviceScratch = .{},
-    deberta_v_f16_scratch: scratch_mod.DeviceScratch = .{},
-    deberta_qr_f16_scratch: scratch_mod.DeviceScratch = .{},
-    deberta_kr_f16_scratch: scratch_mod.DeviceScratch = .{},
-    // Materialized attention uses one preflighted arena. A single allocation
-    // avoids ten independent grow/synchronize cycles and makes the complete
-    // retained workspace visible to admission before any CUDA allocation.
-    deberta_materialized_scratch: scratch_mod.DeviceScratch = .{},
-    // Official EmbeddingGemma2 vision attention keeps Q/K/V staging and its
-    // bounded score/probability tiles in one session-owned arena.
-    embedding_gemma2_vision_attention_scratch: scratch_mod.DeviceScratch = .{},
     embedding_gemma2_cudnn_attention_scratch: scratch_mod.DeviceScratch = .{},
     embedding_gemma2_global_scratch: embedding_gemma2_global.Scratch = .{},
     embedding_gemma2_cudnn: ?cudnn_sdpa_mod.Module = null,
@@ -6762,7 +6750,6 @@ pub const CudaCompute = struct {
     bf16_blas: ?@import("libraries.zig").Cublas = null,
     source_reduction_threads_per_sm: u32 = 0,
     decoder_replay_scratch: DecoderReplayScratch = .{},
-    operation_scratch_ticket: u32 = 0,
     source_linear_scratch: struct {
         active: bool = false,
         in_use: bool = false,
@@ -7435,8 +7422,8 @@ pub const CudaCompute = struct {
         if (stageBufferOverlap(plane, self.periodic_workspace_buffer)) return false;
         for (self.embedding_gemma2_execution.arenas) |arena| for (arena.buffers) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
         for (self.embedding_gemma2_resize.plans) |entry| if (entry) |plan| for (plan.device) |buffer| if (stageBufferOverlap(plane, buffer)) return false;
-        inline for (DecoderReplayScratch.names) |name| {
-            if (stageBufferOverlap(plane, @field(self.decoder_replay_scratch, name).buffer)) return false;
+        for (self.decoder_replay_scratch.banks) |bank| {
+            if (stageBufferOverlap(plane, bank.buffer)) return false;
         }
         for (self.debug_cuda_graph_slots) |slot| {
             const spans = [_]buffer_mod.DeviceBuffer{ slot.inputStorage(), slot.auxInputStorage(), slot.outputStorage() };
@@ -9548,17 +9535,10 @@ pub const CudaCompute = struct {
         self.deferred_device_frees.deinit(self.allocator);
         self.temp_ids_masks.deinit(&self.ctx);
         self.attention_mask_scratch.deinit(&self.ctx);
-        self.cross_attention_split_scratch.deinit(&self.ctx);
+        self.attention_command_scratch.deinit(&self.ctx);
         self.attention_mask_cache_host.deinit(self.allocator);
         self.bf16_activation_scratch.deinit(&self.ctx);
         self.f16_activation_scratch.deinit(&self.ctx);
-        self.deberta_q_f16_scratch.deinit(&self.ctx);
-        self.deberta_k_f16_scratch.deinit(&self.ctx);
-        self.deberta_v_f16_scratch.deinit(&self.ctx);
-        self.deberta_qr_f16_scratch.deinit(&self.ctx);
-        self.deberta_kr_f16_scratch.deinit(&self.ctx);
-        self.deberta_materialized_scratch.deinit(&self.ctx);
-        self.embedding_gemma2_vision_attention_scratch.deinit(&self.ctx);
         self.embedding_gemma2_cudnn_attention_scratch.deinit(&self.ctx);
         if (self.bf16_blas) |*blas| blas.deinit();
         self.bf16_blas = null;
@@ -16014,21 +15994,35 @@ fn stageF16ActivationForCublasLt(self: *CudaCompute, input: *const CudaTensor, r
     return scratch;
 }
 
-// DeBERTa's attention consumes five tensors at once (Q/K/V and two relative
-// projections), so it cannot reuse the one-buffer GEMM staging scratch. Keep
-// a small set of model-session-owned buffers and convert each F32 graph tensor
-// once per layer. The streaming attention kernel accumulates into F32 and
-// writes F32 output, preserving the residual/norm contract around it.
-fn acquireF16AttentionInput(
-    self: *CudaCompute,
-    scratch: *scratch_mod.DeviceScratch,
-    input: *const CudaTensor,
-    count: usize,
-) !?buffer_mod.DeviceBuffer {
-    if (input.dtype != .f32 or input.quant_type != null or input.elem_count != count) return null;
-    const bytes = try checkedMul(count, @sizeOf(u16));
-    return scratch.acquire(&self.ctx, bytes) catch return null;
-}
+/// One stream-ordered bank for ordinary attention commands. Recorded and
+/// assigned execution use their own lifetime and address authority.
+const AttentionWorkspace = struct {
+    buffer: buffer_mod.DeviceBuffer,
+    scoped: bool,
+
+    fn acquire(self: *CudaCompute, bytes: usize) !AttentionWorkspace {
+        if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            self.temp_arena_planner.observing or self.temp_arena_planner.active)
+            return .{ .buffer = try allocOperationScratch(self, bytes), .scoped = true };
+        const scratch = &self.attention_command_scratch;
+        if (self.run_budget) |budget| {
+            const limit = budget.limits.scratch_limit_bytes;
+            if (limit != 0 and bytes -| scratch.buffer.len > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
+        }
+        return .{ .buffer = try scratch.acquire(&self.ctx, bytes), .scoped = false };
+    }
+
+    fn optional(self: *CudaCompute, bytes: usize) !?AttentionWorkspace {
+        return acquire(self, bytes) catch |err| switch (err) {
+            error.CudaMemoryLimitExceeded => null,
+            else => return err,
+        };
+    }
+
+    fn deinit(self: *@This(), compute: *CudaCompute) void {
+        if (self.scoped) releaseDeviceBuffer(compute, &self.buffer);
+    }
+};
 
 const deberta_materialized_workspace_alignment: usize = 256;
 const default_deberta_materialized_workspace_limit_bytes: usize = 512 * 1024 * 1024;
@@ -16181,7 +16175,9 @@ fn tryDebertaMaterializedAttentionF16(
         self.stats.deberta_materialized_workspace_rejections += 1;
         return false;
     }
-    const arena = self.deberta_materialized_scratch.acquire(&self.ctx, layout.total_bytes) catch return false;
+    var command = (try AttentionWorkspace.optional(self, layout.total_bytes)) orelse return false;
+    defer command.deinit(self);
+    const arena = command.buffer;
     self.stats.deberta_materialized_workspace_peak_bytes = @max(
         self.stats.deberta_materialized_workspace_peak_bytes,
         layout.total_bytes,
@@ -18664,17 +18660,7 @@ fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffe
         // A nested operation needs independent space until the outer release.
         while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.temp_buffer_mutex.unlock();
-        if (self.operation_scratch_ticket == 0) {
-            if (try borrowDecoderReplayScratchLocked(self, &self.decoder_replay_scratch.operation, len, len)) |span| {
-                self.periodic_ticket +%= 1;
-                if (self.periodic_ticket == 0) self.periodic_ticket = 1;
-                self.operation_scratch_ticket = self.periodic_ticket;
-                var result = span;
-                result.periodic_slot = std.math.maxInt(u16);
-                result.periodic_ticket = self.periodic_ticket;
-                return result;
-            }
-        }
+        if (try borrowDecoderReplayScratchLocked(self, .operation, len, len)) |span| return span;
     }
     return allocDeviceBufferOrdinary(self, len);
 }
@@ -18999,12 +18985,7 @@ fn releaseDeviceBufferUsing(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer
         buffer.observation_epoch = 0;
         buffer.periodic_slot = 0;
     }
-    if (buffer.periodic_slot == std.math.maxInt(u16) and buffer.periodic_ticket != 0) {
-        if (buffer.periodic_ticket == self.operation_scratch_ticket and buffer.ptr == self.decoder_replay_scratch.operation.buffer.ptr)
-            self.operation_scratch_ticket = 0;
-        buffer.* = .{};
-        return;
-    }
+    if (self.decoder_replay_scratch.release(buffer)) return;
     if (releasePinnedTempSlot(self, buffer)) return;
     if (buffer.borrowed) {
         buffer.* = .{};
@@ -20974,6 +20955,7 @@ fn decodeGraphScratchGenerationMatches(self: *const CudaCompute, slot: *const Cu
 }
 
 fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraphReplaySlot, comptime check_trace: bool) ReplayArenaStatus {
+    if (self.decoder_replay_scratch.busy()) return .borrowed;
     if (!decodeGraphScratchGenerationMatches(self, slot)) return .stale;
 
     // Matching lengths do not imply matching addresses. Check the captured
@@ -23276,13 +23258,13 @@ const PreparedQ8Input = struct {
         const replay = if (rows == 1) span: {
             const width = if (self.gemma4_native_plan) |plan| @max(in_dim, plan.geometry.projection_input_width) else in_dim;
             const capacity = try checkedMul(width / 32, 36);
-            break :span try borrowDecoderReplayScratch(self, &self.decoder_replay_scratch.quantized_input, bytes, capacity);
+            break :span try borrowDecoderReplayScratch(self, .quantized_input, bytes, capacity);
         } else null;
         return .{ .buffer = replay orelse try allocOperationScratch(self, bytes), .owned = replay == null };
     }
 
     fn deinit(self: *@This(), compute: *CudaCompute) void {
-        if (self.owned) releaseDeviceBuffer(compute, &self.buffer);
+        if (self.owned or self.buffer.periodic_ticket != 0) releaseDeviceBuffer(compute, &self.buffer);
     }
 };
 
@@ -28346,56 +28328,93 @@ fn decoderReplayScratchBudgetAvailable(self: *const CudaCompute, required: usize
 }
 
 const DecoderReplayScratch = struct {
-    const names = @typeInfo(@This()).@"struct".field_names;
+    const Role = enum { projection_argmax, split_attention, quantized_input, operation };
+    const count = @typeInfo(Role).@"enum".field_names.len;
+    const Bank = struct { buffer: buffer_mod.DeviceBuffer = .{}, ticket: u32 = 0, role: Role = .operation };
 
-    projection_argmax: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
-    split_attention: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
-    quantized_input: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
-    operation: scratch_mod.DeviceScratch = .{ .purpose = .command_workspace },
+    banks: [count]Bank = @splat(.{}),
+    last: std.EnumArray(Role, ?u8) = .initFill(null),
 
+    fn lastBuffer(self: *const DecoderReplayScratch, role: Role) buffer_mod.DeviceBuffer {
+        return self.banks[self.last.get(role) orelse return .{}].buffer;
+    }
     fn physicalBytes(self: *const DecoderReplayScratch) usize {
         var bytes: usize = 0;
-        inline for (DecoderReplayScratch.names) |name| bytes +|= pinnedWorkspaceBytes(@field(self, name).buffer);
+        for (self.banks) |bank| bytes +|= pinnedWorkspaceBytes(bank.buffer);
         return bytes;
+    }
+    fn busy(self: *const DecoderReplayScratch) bool {
+        for (self.banks) |bank| if (bank.ticket != 0) return true;
+        return false;
+    }
+    fn release(self: *DecoderReplayScratch, buffer: *buffer_mod.DeviceBuffer) bool {
+        if (buffer.periodic_ticket == 0 or buffer.periodic_slot < max_temp_pinned_slots) return false;
+        const index = buffer.periodic_slot - max_temp_pinned_slots;
+        if (index >= count) return false;
+        const bank = &self.banks[index];
+        if (bank.ticket == buffer.periodic_ticket and bank.buffer.ptr == buffer.ptr) bank.ticket = 0;
+        buffer.* = .{};
+        return true;
     }
 };
 
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    if (self.operation_scratch_ticket != 0) return error.InvalidCudaState;
-    inline for (DecoderReplayScratch.names) |name| {
-        if (try @field(self.decoder_replay_scratch, name).buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
+    if (self.decoder_replay_scratch.busy()) return error.InvalidCudaState;
+    for (&self.decoder_replay_scratch.banks) |*bank| {
+        if (try bank.buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
+    self.decoder_replay_scratch = .{};
 }
 
-// Request-private scratch stays at a fixed address until graph retirement.
-fn borrowDecoderReplayScratch(self: *CudaCompute, owner: *scratch_mod.DeviceScratch, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
-    if (self.gemma4_request_replay_capacity == null or self.gemma4_request_replay_disabled or
-        self.execution_scope != null or self.temp_slot_config.configured_period != 0) return null;
-    // Existing role-specific storage is immutable until the request ends.
-    if (owner.buffer.ptr != 0) return if (bytes <= owner.buffer.len) try owner.buffer.borrowRange(0, bytes) else null;
+// Commands on the decode stream may share a stable address once its final
+// consumer is queued. Nested loans are disjoint; no published bank grows.
+fn borrowDecoderReplayScratch(self: *CudaCompute, role: DecoderReplayScratch.Role, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
+    if (self.gemma4_request_replay_capacity == null) return null;
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    return borrowDecoderReplayScratchLocked(self, owner, bytes, reserve_bytes);
+    return borrowDecoderReplayScratchLocked(self, role, bytes, reserve_bytes);
 }
-
-fn borrowDecoderReplayScratchLocked(self: *CudaCompute, owner: *scratch_mod.DeviceScratch, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
+fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScratch.Role, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
     if (self.gemma4_request_replay_capacity == null or self.gemma4_request_replay_disabled or
-        self.execution_scope != null or self.temp_slot_config.configured_period != 0) return null;
-    if (owner.buffer.ptr == 0) {
-        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
-            self.temp_arena_planner.active or reserve_bytes < bytes) return null;
-        const funded = if (decoderReplayScratchBudgetAvailable(self, reserve_bytes)) reserve_bytes else if (bytes < reserve_bytes and decoderReplayScratchBudgetAvailable(self, bytes)) bytes else return null;
-        _ = owner.acquire(&self.ctx, funded) catch |err| switch (err) {
+        self.execution_scope != null or self.temp_slot_config.configured_period != 0 or bytes == 0 or reserve_bytes < bytes) return null;
+    const storage = &self.decoder_replay_scratch;
+    var best: ?usize = null;
+    var empty: ?usize = null;
+    for (storage.banks, 0..) |bank, i| {
+        if (bank.ticket != 0) {
+            if (bank.role == role) return null;
+        } else if (bank.buffer.ptr == 0) {
+            if (empty == null) empty = i;
+        } else if (bank.buffer.len >= reserve_bytes and (best == null or bank.buffer.len < storage.banks[best.?].buffer.len)) best = i;
+    }
+    const index = best orelse select: {
+        if (storage.last.get(role)) |prior| {
+            const bank = storage.banks[prior];
+            if (bank.ticket == 0 and bank.buffer.len >= bytes) break :select prior;
+        }
+        const vacant = empty orelse return null;
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.temp_arena_planner.active) return null;
+        const funded = if (decoderReplayScratchBudgetAvailable(self, reserve_bytes)) reserve_bytes else if (decoderReplayScratchBudgetAvailable(self, bytes)) bytes else return null;
+        storage.banks[vacant].buffer = buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, funded, .command_workspace) catch |err| switch (err) {
             error.CudaMemoryLimitExceeded => return null,
             else => return err,
         };
         self.stats.device_alloc_calls += 1;
         self.noteDeviceBytes(funded);
-    }
-    // A graph may retain the bank already. Never grow it behind a capture.
-    return if (bytes <= owner.buffer.len) try owner.buffer.borrowRange(0, bytes) else null;
+        break :select vacant;
+    };
+    const bank = &storage.banks[index];
+    var loan = try bank.buffer.borrowRange(0, bytes);
+    self.periodic_ticket +%= 1;
+    if (self.periodic_ticket == 0) self.periodic_ticket = 1;
+    loan.periodic_slot = @intCast(max_temp_pinned_slots + index);
+    loan.periodic_ticket = self.periodic_ticket;
+    bank.ticket = loan.periodic_ticket;
+    bank.role = role;
+    storage.last.set(role, @intCast(index));
+    return loan;
 }
 
 // Projection reductions and any input packing share one scratch lifetime.
@@ -28437,10 +28456,10 @@ const ProjectionArgmaxScratch = struct {
 
     fn acquireForDecoderReplay(self: *CudaCompute, layout: Layout, suppressed: []const i32) !ProjectionArgmaxScratch {
         if (suppressed.len == 0) {
-            if (try borrowDecoderReplayScratch(self, &self.decoder_replay_scratch.projection_argmax, layout.bytes, layout.bytes)) |span| {
-                var scratch = try bind(span, layout);
-                scratch.bank = .{};
-                return scratch;
+            if (try borrowDecoderReplayScratch(self, .projection_argmax, layout.bytes, layout.bytes)) |span| {
+                var loan = span;
+                errdefer releaseDeviceBuffer(self, &loan);
+                return bind(loan, layout);
             }
         }
         return acquire(self, layout, suppressed, false);
@@ -33215,7 +33234,9 @@ fn sdpaEmbeddingGemma2Vision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batc
         const limit = budget.limits.scratch_limit_bytes;
         if (limit != 0 and arena_bytes > limit -| budget.scratchTotalBytes()) return null;
     }
-    const arena = self.embedding_gemma2_vision_attention_scratch.acquire(&self.ctx, arena_bytes) catch return null;
+    var command = (try AttentionWorkspace.optional(self, arena_bytes)) orelse return null;
+    defer command.deinit(self);
+    const arena = command.buffer;
     const q_bf16 = debertaWorkspaceRegion(arena, q_offset, activation_bytes);
     const k_bf16 = debertaWorkspaceRegion(arena, k_offset, activation_bytes);
     const v_bf16 = debertaWorkspaceRegion(arena, v_offset, activation_bytes);
@@ -33408,8 +33429,9 @@ fn tryUnmaskedTiledF32Attention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT
         try ensureCount(input, plan.elements);
         if (input.buffer.ptr == 0 or input.buffer.len < try checkedMul(plan.elements, 4)) return error.InvalidShape;
     }
-    var scores = try allocOperationScratch(self, plan.score_bytes);
-    defer releaseDeviceBuffer(self, &scores);
+    var command = (try AttentionWorkspace.optional(self, plan.score_bytes)) orelse return null;
+    defer command.deinit(self);
+    const scores = command.buffer;
     var output = try OwnedF32Output.alloc(self, q.shape, plan.elements);
     defer output.deinit();
     const workspace = cublasLtWorkspace(self);
@@ -34233,20 +34255,20 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             // Windowed and global layers share a bank. Reserve for capture's
             // physical extent even when ordinary compressed attention splits
             // only its current logical prefix.
-            const owner = &self.decoder_replay_scratch.split_attention;
-            const reserve_bytes = if (owner.buffer.ptr == 0) bytes: {
+            const previous = self.decoder_replay_scratch.lastBuffer(.split_attention);
+            const reserve_bytes = if (previous.len < scratch_layout.bytes) bytes: {
                 const capacity = @max(full_capacity, layer.capacity_tokens, request_capacity);
                 const dimension = if (self.gemma4_native_plan) |plan| @max(head_dim, plan.geometry.attention_head_dim) else head_dim;
                 const reserve = try SplitDecodeScratch.replayReservation(capacity, configured_chunk_size, warp_f16, num_heads, dimension);
                 break :bytes reserve.bytes;
-            } else owner.buffer.len;
-            break :span try borrowDecoderReplayScratch(self, owner, scratch_layout.bytes, reserve_bytes);
+            } else previous.len;
+            break :span try borrowDecoderReplayScratch(self, .split_attention, scratch_layout.bytes, reserve_bytes);
         } else null;
         var scratch = replay_scratch orelse allocOperationScratch(self, scratch_layout.bytes) catch |err| switch (err) {
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
             else => return err,
         };
-        defer if (replay_scratch == null) releaseDeviceBuffer(self, &scratch);
+        defer releaseDeviceBuffer(self, &scratch);
         const partials = try scratch_layout.bind(scratch, 0);
         const split_launched = self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(
             &self.ctx,
@@ -35170,29 +35192,15 @@ fn denseSplitCrossAttention(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, ma
         break :masked if (allOnesI64(live)) buffer_mod.DeviceBuffer{} else try uploadCachedAttentionMaskI64(self, live);
     } else buffer_mod.DeviceBuffer{};
     const bytes = try checkedMul(partial_count, 4);
-    const scoped = self.execution_scope != null;
-    var partial = if (scoped)
-        try allocOperationScratch(self, bytes)
-    else
-        try cachedDenseCrossWorkspace(self, bytes);
-    defer if (scoped) releaseDeviceBuffer(self, &partial);
+    var command = try AttentionWorkspace.acquire(self, bytes);
+    defer command.deinit(self);
+    const partial = command.buffer;
     var output = try OwnedF32Output.alloc(self, q.shape, q_count);
     defer output.deinit();
     errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     try self.kernels.launchCrossSplitHd64(&self.ctx, expected, output.buffer, q.buffer, k.buffer, v.buffer, mask_device, partial, batch, queries, keys, heads);
     self.stats.launch_attention += 2;
     return output.intoTensor();
-}
-
-fn cachedDenseCrossWorkspace(self: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
-    const scratch = &self.cross_attention_split_scratch;
-    if (bytes > scratch.buffer.len) {
-        if (self.run_budget) |budget| {
-            const limit = budget.limits.scratch_limit_bytes;
-            if (limit != 0 and bytes - scratch.buffer.len > limit -| budget.scratchTotalBytes()) return error.CudaMemoryLimitExceeded;
-        }
-    }
-    return scratch.acquire(&self.ctx, bytes);
 }
 
 fn crossAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, enc_mask: ?[]const i64, batch: usize, dec_seq: usize, enc_seq: usize, num_heads: usize, head_dim: usize) anyerror!CT {
@@ -35814,25 +35822,33 @@ fn debertaDisentangledAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, q
     }
     if (attention_mode == .streaming_f16 and seq_len <= 256 and head_dim == 64) {
         if (self.ctx.info.compute_major >= 8 and self.kernels.deberta_attention_stream_f16 != null) {
-            const q_f16 = try acquireF16AttentionInput(self, &self.deberta_q_f16_scratch, q_tensor, count);
-            const k_f16 = try acquireF16AttentionInput(self, &self.deberta_k_f16_scratch, k_tensor, count);
-            const v_f16 = try acquireF16AttentionInput(self, &self.deberta_v_f16_scratch, v_tensor, count);
-            const qr_f16 = try acquireF16AttentionInput(self, &self.deberta_qr_f16_scratch, q_r_tensor, rel_count);
-            const kr_f16 = try acquireF16AttentionInput(self, &self.deberta_kr_f16_scratch, k_r_tensor, rel_count);
-            if (q_f16 != null and k_f16 != null and v_f16 != null and qr_f16 != null and kr_f16 != null) {
-                // Every optional scratch decision precedes the first conversion.
-                inline for (.{ q_f16.?, k_f16.?, v_f16.?, qr_f16.?, kr_f16.? }, .{ q_tensor, k_tensor, v_tensor, q_r_tensor, k_r_tensor }) |staged, source| {
+            const operands = [_]*const CudaTensor{ q_tensor, k_tensor, v_tensor, q_r_tensor, k_r_tensor };
+            for (operands, [_]usize{ count, count, count, rel_count, rel_count }) |source, elements| {
+                try ensureF32(source);
+                try ensureCount(source, elements);
+                if (source.buffer.len < try checkedMul(elements, @sizeOf(f32))) return error.InvalidShape;
+            }
+            var total: usize = 0;
+            var spans: [operands.len]buffer_mod.ByteSpan = undefined;
+            for (operands, &spans) |source, *span|
+                span.* = try buffer_mod.ByteSpan.append(&total, try checkedMul(source.elem_count, @sizeOf(u16)), 256);
+            if (try AttentionWorkspace.optional(self, total)) |lease| {
+                var command = lease;
+                defer command.deinit(self);
+                var buffers: [operands.len]buffer_mod.DeviceBuffer = undefined;
+                for (&buffers, spans) |*buffer, span| buffer.* = try command.buffer.borrowRange(span.offset, span.bytes);
+                for (buffers, operands) |staged, source| {
                     try self.kernels.launchF32ToF16(&self.ctx, staged, source.buffer, source.elem_count);
                     self.stats.deberta_stream_f16_staging_calls += 1;
                 }
                 const launched = try self.kernels.launchDebertaAttentionStreamF16(
                     &self.ctx,
                     device,
-                    q_f16.?,
-                    k_f16.?,
-                    v_f16.?,
-                    qr_f16.?,
-                    kr_f16.?,
+                    buffers[0],
+                    buffers[1],
+                    buffers[2],
+                    buffers[3],
+                    buffers[4],
                     mask_device,
                     batch,
                     seq_len,
@@ -39496,10 +39512,11 @@ fn observeDecoderReplayScratch(self: *CudaCompute) ?@import("../../execution/run
     if (!self.temp_buffer_mutex.tryLock()) return null;
     defer self.temp_buffer_mutex.unlock();
     return .{
-        .projection_argmax_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.projection_argmax.buffer),
-        .split_attention_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.split_attention.buffer),
-        .quantized_input_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.quantized_input.buffer),
-        .operation_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.operation.buffer),
+        .physical_bytes = self.decoder_replay_scratch.physicalBytes(),
+        .projection_argmax_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.lastBuffer(.projection_argmax)),
+        .split_attention_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.lastBuffer(.split_attention)),
+        .quantized_input_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.lastBuffer(.quantized_input)),
+        .operation_bytes = pinnedWorkspaceBytes(self.decoder_replay_scratch.lastBuffer(.operation)),
     };
 }
 
@@ -45533,8 +45550,8 @@ test "CUDA projection argmax shares the temporary arena admission ceiling" {
     defer limit.restore(a);
     _ = setenv("ANTFLY_INFERENCE_CUDA_TEMP_ARENA_MAX_MB", "1", 1);
     const capacity = 1024 * 1024;
-    compute.decoder_replay_scratch.projection_argmax.buffer = .{ .ptr = 0x1000, .len = 64, .allocation_bytes = 256 };
-    compute.decoder_replay_scratch.split_attention.buffer = .{ .ptr = 0x3000, .len = 64, .allocation_bytes = 128 };
+    compute.decoder_replay_scratch.banks[0].buffer = .{ .ptr = 0x1000, .len = 64, .allocation_bytes = 256 };
+    compute.decoder_replay_scratch.banks[1].buffer = .{ .ptr = 0x3000, .len = 64, .allocation_bytes = 128 };
     try std.testing.expectEqual(@as(usize, capacity - 256 - 128), cudaTempArenaAdmissionBudgetBytes(&compute));
     compute.periodic_workspace_buffer = .{ .ptr = 0x2000, .len = 512, .allocation_bytes = 512 };
     try std.testing.expect(decoderReplayScratchBudgetAvailable(&compute, capacity - 256 - 128 - 512));
@@ -45575,13 +45592,14 @@ test "CUDA Q8 projection input replays on one bank without allocation ordinals" 
     compute.gemma4_native_plan = .{ .projection = .packed_q4, .geometry = .{ .donor_layers = 1, .projection_input_width = 256 } };
     const seq = compute.temp_trace_seq;
     var warmed = try prepareQ8Input(&compute, tensor, 1, 32);
-    defer warmed.deinit(&compute);
+    errdefer warmed.deinit(&compute);
     try std.testing.expect(!warmed.owned);
-    const bank = compute.decoder_replay_scratch.quantized_input.buffer;
+    const bank = compute.decoder_replay_scratch.lastBuffer(.quantized_input);
     try std.testing.expectEqual(@as(usize, 8 * 36), bank.len);
     try std.testing.expectEqual(bank.ptr, warmed.buffer.ptr);
     try std.testing.expect(!compute.independentlyOwnedStagePlane(bank, bank.len));
     try std.testing.expectEqual(bank.len, observeDecoderReplayScratch(&compute).?.quantized_input_bytes);
+    warmed.deinit(&compute);
     try compute.ctx.synchronize();
     try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
@@ -45589,7 +45607,8 @@ test "CUDA Q8 projection input replays on one bank without allocation ordinals" 
     defer recorded.deinit(&compute);
     var graph = try graph_mod.endRecording(&compute.ctx);
     defer compute.ctx.destroyGraphChecked(&graph) catch unreachable;
-    try std.testing.expectEqual(warmed.buffer.ptr, recorded.buffer.ptr);
+    try std.testing.expectEqual(bank.ptr, recorded.buffer.ptr);
+    recorded.deinit(&compute);
     compute.debug_cuda_graph_slots[0].exec = try compute.ctx.instantiateGraph(graph);
     const zeroes: [36]u8 = @splat(0);
     try copyFromHostTracked(&compute, bank, &zeroes);
@@ -45622,7 +45641,7 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     var loan = try allocOperationScratch(&compute, 64);
     try std.testing.expectEqual(address, loan.ptr);
     releaseDeviceBuffer(&compute, &stale);
-    try std.testing.expectEqual(loan.periodic_ticket, compute.operation_scratch_ticket);
+    try std.testing.expectEqual(loan.periodic_ticket, compute.decoder_replay_scratch.banks[loan.periodic_slot - max_temp_pinned_slots].ticket);
     try compute.kernels.launchFillF32(&compute.ctx, loan, 16, 9);
     releaseDeviceBuffer(&compute, &loan);
     var graph = try graph_mod.endRecording(&compute.ctx);
@@ -45630,10 +45649,34 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     compute.debug_cuda_graph_slots[0].exec = try compute.ctx.instantiateGraph(graph);
     try compute.ctx.launchGraph(compute.debug_cuda_graph_slots[0].exec);
     var actual: [16]f32 = undefined;
-    try copyToHostTrackedAndSync(&compute, compute.decoder_replay_scratch.operation.buffer, std.mem.sliceAsBytes(&actual));
+    try copyToHostTrackedAndSync(&compute, compute.decoder_replay_scratch.lastBuffer(.operation), std.mem.sliceAsBytes(&actual));
     try std.testing.expectEqual(@as([16]f32, @splat(9)), actual);
     try beginRequest(&compute);
     try std.testing.expectEqual(@as(usize, 0), observeDecoderReplayScratch(&compute).?.operation_bytes);
+}
+
+test "CUDA decoder replay loans share storage across sequential roles and isolate overlapping roles" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    var compute = try CudaCompute.testing.init(std.testing.allocator);
+    defer compute.deinit();
+    compute.temp_slot_config.configured_period = 0;
+    compute.gemma4_request_replay_capacity = 128;
+    var reduction = (try borrowDecoderReplayScratch(&compute, .projection_argmax, 256, 256)).?;
+    const first_address = reduction.ptr;
+    var stale = reduction;
+    releaseDeviceBuffer(&compute, &reduction);
+    var split = (try borrowDecoderReplayScratch(&compute, .split_attention, 128, 128)).?;
+    defer releaseDeviceBuffer(&compute, &split);
+    try std.testing.expectEqual(first_address, split.ptr);
+    releaseDeviceBuffer(&compute, &stale);
+    try std.testing.expect((try borrowDecoderReplayScratch(&compute, .split_attention, 64, 64)) == null);
+    var quantized = (try borrowDecoderReplayScratch(&compute, .quantized_input, 64, 64)).?;
+    defer releaseDeviceBuffer(&compute, &quantized);
+    try std.testing.expect(quantized.ptr != split.ptr);
+    const inventory = observeDecoderReplayScratch(&compute).?;
+    try std.testing.expectEqual(inventory.split_attention_bytes + inventory.quantized_input_bytes, inventory.physical_bytes);
+    try std.testing.expectEqual(inventory.projection_argmax_bytes, inventory.split_attention_bytes);
+    try std.testing.expectError(error.InvalidCudaState, retireDecoderReplayScratch(&compute));
 }
 
 test "CUDA decoder split replay scratch has a fixed address and retires after capture" {
@@ -45642,18 +45685,20 @@ test "CUDA decoder split replay scratch has a fixed address and retires after ca
     defer compute.deinit();
     compute.temp_slot_config.configured_period = 0;
     compute.gemma4_request_replay_capacity = 4096;
-    const owner = &compute.decoder_replay_scratch.split_attention;
     const layout = try SplitDecodeScratch.init(32, 8, 512);
     const trace = compute.temp_trace_seq;
-    const span = (try borrowDecoderReplayScratch(&compute, owner, layout.bytes, layout.bytes)).?;
+    var span = (try borrowDecoderReplayScratch(&compute, .split_attention, layout.bytes, layout.bytes)).?;
+    const address = span.ptr;
+    releaseDeviceBuffer(&compute, &span);
     try std.testing.expectEqual(layout.bytes, observeDecoderReplayScratch(&compute).?.split_attention_bytes);
     const allocs = compute.stats.device_alloc_calls;
     try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
-    const captured = (try borrowDecoderReplayScratch(&compute, owner, layout.bytes, layout.bytes)).?;
-    try std.testing.expectEqual(span.ptr, captured.ptr);
+    var captured = (try borrowDecoderReplayScratch(&compute, .split_attention, layout.bytes, layout.bytes)).?;
+    try std.testing.expectEqual(address, captured.ptr);
     const views = try layout.bind(captured, 0);
     try compute.kernels.launchFillF32(&compute.ctx, views.metadata, views.metadata.len / @sizeOf(f32), 7);
+    releaseDeviceBuffer(&compute, &captured);
     var graph = try graph_mod.endRecording(&compute.ctx);
     defer compute.ctx.destroyGraphChecked(&graph) catch unreachable;
     compute.debug_cuda_graph_slots[0].exec = try compute.ctx.instantiateGraph(graph);
@@ -45664,7 +45709,7 @@ test "CUDA decoder split replay scratch has a fixed address and retires after ca
     try std.testing.expectEqual(allocs, compute.stats.device_alloc_calls);
     try std.testing.expectEqual(trace, compute.temp_trace_seq);
     try beginRequest(&compute);
-    try std.testing.expectEqual(@as(usize, 0), owner.buffer.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.decoder_replay_scratch.lastBuffer(.split_attention).len);
     try std.testing.expectEqual(@as(usize, 0), observeDecoderReplayScratch(&compute).?.split_attention_bytes);
     try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
 }
@@ -45846,7 +45891,7 @@ test "CUDA projection argmax shares scratch across scalar and batched tails" {
         defer a.free(scalar);
         try std.testing.expectEqual(@as(f32, @floatFromInt(last)), scalar[0]);
         const layout = try ProjectionArgmaxScratch.Layout.tile4(1, 9, 0);
-        try std.testing.expectEqual(layout.bytes, compute.decoder_replay_scratch.projection_argmax.buffer.len);
+        try std.testing.expectEqual(layout.bytes, compute.decoder_replay_scratch.lastBuffer(.projection_argmax).len);
         const batch = (try cb.linearNoBiasArgmaxRowsSuppress(input, &weight, 2, 32, 9, suppressed, a)) orelse return error.ExpectedFusedArgmax;
         defer a.free(batch);
         try std.testing.expectEqualSlices(u32, &.{ first, last }, batch);
@@ -45972,24 +46017,25 @@ test "CUDA generated Q4_0 projection argmax packs into its declared scratch" {
         }
         try copyToHostTrackedAndSync(&compute, result.buffer, std.mem.sliceAsBytes(&token));
         try std.testing.expectEqual(@as(u32, 0), token[0]);
-        try std.testing.expectEqual(layout.bytes, compute.decoder_replay_scratch.projection_argmax.buffer.len);
+        try std.testing.expectEqual(layout.bytes, compute.decoder_replay_scratch.lastBuffer(.projection_argmax).len);
         try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     }
     try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
     // Keep the larger bank alive while the existing exec still references it.
     // A smaller declared layout must use a bounded view of the same bank.
-    const owner = compute.decoder_replay_scratch.projection_argmax.buffer;
+    const owner = compute.decoder_replay_scratch.lastBuffer(.projection_argmax);
     const smaller = try ProjectionArgmaxScratch.Layout.init(@sizeOf(f32), 0, 0);
     try std.testing.expect(smaller.bytes < owner.len);
     var reused = try ProjectionArgmaxScratch.acquireForDecoderReplay(&compute, smaller, &.{});
     defer reused.deinit(&compute);
     try std.testing.expectEqual(owner.ptr, reused.partial_values.ptr);
     try std.testing.expectEqual(owner.ptr + smaller.indices_offset, reused.partial_indices.ptr);
-    try std.testing.expectEqual(@as(usize, 0), reused.bank.len);
+    try std.testing.expectEqual(smaller.bytes, reused.bank.len);
+    reused.deinit(&compute);
     try std.testing.expectEqual(allocation_count + 1, compute.stats.device_alloc_calls);
     try std.testing.expectEqual(planned_trace, compute.temp_trace_seq);
     try beginRequest(&compute);
-    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.decoder_replay_scratch.projection_argmax.buffer.ptr);
+    try std.testing.expectEqual(@as(driver_mod.CUdeviceptr, 0), compute.decoder_replay_scratch.lastBuffer(.projection_argmax).ptr);
     try std.testing.expect(compute.debug_cuda_graph_slots[0].exec == null);
 }
 
@@ -58412,11 +58458,12 @@ test "CUDA stage input handoff keeps actual independent planes and copies actual
     try std.testing.expectEqual(original, root.buffer.ptr);
     try std.testing.expectEqual(before, compute.stats.d2d_bytes);
     compute.gemma4_request_replay_capacity = 128;
-    const bank = (try borrowDecoderReplayScratch(&compute, &compute.decoder_replay_scratch.projection_argmax, 64, 64)) orelse return error.ExpectedDecoderScratch;
+    var bank = (try borrowDecoderReplayScratch(&compute, .projection_argmax, 64, 64)) orelse return error.ExpectedDecoderScratch;
     // Even an owning-looking interior descriptor cannot publish bytes from a
     // request-private replay bank as an independently retired stage payload.
     try std.testing.expect(!compute.independentlyOwnedStagePlane(.{ .ptr = bank.ptr + 4, .len = 16, .allocation_bytes = 16 }, 16));
     try std.testing.expect(!compute.independentlyOwnedStagePlane(.{ .ptr = std.math.maxInt(u64) - 7, .len = 16, .allocation_bytes = 16 }, 16));
+    releaseDeviceBuffer(&compute, &bank);
     // SAME actual request boundary leaves live ordinary allocations intact.
     try cb.beginRequest();
     const host = try cb.toFloat32(input, a);
@@ -58832,11 +58879,11 @@ test "CUDA split cross static dtype cache survives source release and matches in
             defer cb.free(short_v);
             const short_mask = mask[keys..][0..short_keys];
             const launches_before_short = compute.stats.launch_attention;
-            const split_capacity_before_short = compute.cross_attention_split_scratch.buffer.len;
+            const split_capacity_before_short = compute.attention_command_scratch.buffer.len;
             const short_output = try cb.crossAttention(short_q, short_k, short_v, short_mask, 1, queries, short_keys, heads, dim);
             defer cb.free(short_output);
             try std.testing.expectEqual(launches_before_short + 1, compute.stats.launch_attention);
-            try std.testing.expectEqual(split_capacity_before_short, compute.cross_attention_split_scratch.buffer.len);
+            try std.testing.expectEqual(split_capacity_before_short, compute.attention_command_scratch.buffer.len);
             const short_values = try cb.toFloat32(short_output, a);
             defer a.free(short_values);
             try expectSplitCrossOracle(false, q[0 .. queries * heads * dim], k[0 .. short_keys * heads * dim], v[0 .. short_keys * heads * dim], short_mask, short_values, 1, queries, short_keys, heads);
@@ -58878,14 +58925,14 @@ test "CUDA split cross static dtype cache survives source release and matches in
             const actual = try cb.toFloat32(output, a);
             defer a.free(actual);
             try expectSplitCrossOracle(precision == .f16, &q, &k, &v, &mask, actual, batch, queries, keys, heads);
-            if (capacity) |bytes| try std.testing.expectEqual(bytes, compute.cross_attention_split_scratch.buffer.len);
-            capacity = compute.cross_attention_split_scratch.buffer.len;
+            if (capacity) |bytes| try std.testing.expectEqual(bytes, compute.attention_command_scratch.buffer.len);
+            capacity = compute.attention_command_scratch.buffer.len;
         }
         {
             const workspace = @import("../../execution/stream_workspace.zig");
             var recipe: workspace.Plan = .{};
             var observing = workspace.Scope.observe(&recipe);
-            const backing = compute.cross_attention_split_scratch.buffer;
+            const backing = compute.attention_command_scratch.buffer;
             compute.execution_scope = &observing;
             defer compute.execution_scope = null;
             const output = try cb.crossAttention(qt, selected_k, selected_v, &mask, batch, queries, keys, heads, dim);
@@ -58893,7 +58940,7 @@ test "CUDA split cross static dtype cache survives source release and matches in
             defer cb.free(output);
             try std.testing.expect(recipe.finish(tensorFromCt(output).buffer.ptr));
             try std.testing.expectEqual(@as(usize, 1), recipe.declared_operation_scratch_intervals);
-            try std.testing.expectEqual(backing.ptr, compute.cross_attention_split_scratch.buffer.ptr);
+            try std.testing.expectEqual(backing.ptr, compute.attention_command_scratch.buffer.ptr);
             const actual = try cb.toFloat32(output, a);
             defer a.free(actual);
             try expectSplitCrossOracle(precision == .f16, &q, &k, &v, &mask, actual, batch, queries, keys, heads);
@@ -63556,7 +63603,7 @@ test "embeddinggemma2 CUDA generic full batch attention keeps read operands disj
         if (expected) |values| {
             try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(values), std.mem.sliceAsBytes(actual));
         } else expected = try a.dupe(f32, actual);
-        const current_scratch = compute.embedding_gemma2_vision_attention_scratch.buffer.ptr;
+        const current_scratch = compute.attention_command_scratch.buffer.ptr;
         try std.testing.expect(current_scratch != 0);
         if (scratch == 0) scratch = current_scratch else try std.testing.expectEqual(scratch, current_scratch);
     }

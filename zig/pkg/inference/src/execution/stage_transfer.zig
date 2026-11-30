@@ -23,7 +23,7 @@ const Transfer = @import("diagnostics.zig").StagePlacement.Transfer;
 pub const Result = struct { values: union(enum) { resident: session_mod.ResidentOutputs, host: []Tensor }, transfer: Transfer };
 
 const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
-const Route = enum { upload, download, peer, bridge };
+const Route = enum { upload, download, peer, mapped_bridge, bridge };
 
 fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) ?Route {
     if (source.ptr == target.ptr) return null;
@@ -35,6 +35,7 @@ fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend
     if (producer.domain == .host) return if (receiver.domain == .device and write) .upload else null;
     if (receiver.domain == .host) return if (read) .download else null;
     if (receiver.peer) |peer| if (peer.accepts(target, source)) return .peer;
+    if (read and receiver.gatherIntoMappedStorage != null) return .mapped_bridge;
     return if (read and write) .bridge else null;
 }
 
@@ -52,7 +53,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const target = shared.stableBackend();
     const route = routeFor(source.backend, target) orelse return null;
     const bridge = route == .bridge;
-    if (bridge and (source.backend.operationToken() != null or target.operationToken() != null)) return null;
+    if (bridge and target.operationToken() != null) return null;
+    if ((bridge or route == .mapped_bridge) and
+        (source.backend.decoderRuntimeHasActiveFrame() or source.backend.decoderRuntimeHasSubmittedFrame() or
+            target.decoderRuntimeHasActiveFrame() or target.decoderRuntimeHasSubmittedFrame())) return null;
     if (control) |active| try active.check();
     const kernels = target.vtable.kernels orelse return null;
     const view = kernels.physicalTensorView orelse return null;
@@ -66,7 +70,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     }
     const upload = route == .upload;
     const receiver = kernels.stage_storage.?;
-    const usage: storage.Usage = if (upload or bridge) receiver.upload_usage else .ordinary;
+    const usage: storage.Usage = if (upload or bridge or route == .mapped_bridge) receiver.upload_usage else .ordinary;
     const bound = storage.reservationBytes(target.*, .{ .byte_size = bytes, .usage = usage }) catch |err| switch (err) {
         error.UnsupportedPhysicalStorageUsage => return null,
         else => return err,
@@ -78,7 +82,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const handles = try allocator.alloc(ops.CT, 1);
     var published = false;
     defer if (!published) allocator.free(handles);
-    var guard = if (control) |active| try active.enterUninterruptible(if (bridge) .uninterruptible else if (download) encoder.interruption() else decoder.interruption()) else null;
+    var guard = if (control) |active| try active.enterUninterruptible(if (bridge or route == .mapped_bridge) .uninterruptible else if (download) encoder.interruption() else decoder.interruption()) else null;
     defer if (guard) |*scope| scope.deinit();
 
     var staging_permit: ?session_mod.RunPermit = null;
@@ -97,7 +101,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     }
     const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
-    const mapped_gather = upload and borrowed == null and receiver.gatherFromHost != null;
+    const mapped_gather = route == .mapped_bridge or (upload and borrowed == null and receiver.gatherIntoMappedStorage != null);
     if (bridge or (upload and borrowed == null and !mapped_gather)) {
         staging_permit = try encoder.admitRetainedMedia(bytes, 0);
         staged = try source.backend.downloadFloat32(source.outputs[0], allocator, bytes / @sizeOf(f32));
@@ -117,7 +121,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
         defer bank.release();
         if ((bank.backing_byte_size orelse break :receiver) > bound) return error.PhysicalStorageExceededReservation;
-        if (mapped_gather and !try receiver.gatherFromHost.?(bank, source.backend, source.outputs[0])) break :receiver;
+        if (mapped_gather and !try receiver.gatherIntoMappedStorage.?(bank, source.backend, source.outputs[0])) break :receiver;
         if (download) {
             // Fill the sole writable owner before creating a shaped alias.
             const host = (try target.hostFloat32Write(bank.tensor)) orelse break :receiver;
@@ -152,7 +156,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         published = true;
         errdefer result.deinit();
         if (control) |active| try active.check();
-        return .{ .values = .{ .resident = result }, .transfer = .{ .transport = if (staged != null) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = if (staged != null) bytes else 0 } };
+        return .{ .values = .{ .resident = result }, .transfer = .{ .transport = if (staged != null or route == .mapped_bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = if (staged != null) bytes else 0 } };
     }
     // The read already completed. Publish the same admitted host allocation
     // if the destination cannot accept it, without reading the source again.

@@ -9733,7 +9733,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Gather into newly allocated shared storage before publishing its first
     /// view. The mapped pointer stays inside the initialization of this bank.
-    fn gatherStageFromHost(bank: *ops.physical_storage.Lease, source: *const ops.ComputeBackend, value: CT) !bool {
+    fn gatherIntoMappedStorage(bank: *ops.physical_storage.Lease, source: *const ops.ComputeBackend, value: CT) !bool {
         if (!isCanonicalVTable(bank.backend.vtable) or bank.usage != .host_input or bank.references.load(.acquire) != 1) return false;
         const bytes = bank.byte_size;
         const tensor = &toBuf(bank.tensor).metal_tensor.?;
@@ -24205,7 +24205,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         for (plan.workspaces) |entry| {
             const ct = entry orelse continue;
             const view = binding.view(ct) orelse continue;
-            if (metal_runtime.antfly_metal_can_reuse_ordered_scratch(runtime, view.deviceHandle()) != 0) return ct;
+            if (metal_runtime.antfly_metal_audio_scratch_available(runtime, view.deviceHandle(), true) != 0) return ct;
         }
         return null;
     }
@@ -24224,9 +24224,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn borrowAudioClampBank(self: *MetalCompute, binding: AudioClampBinding) !?MetalTensor {
         const bank = self.audio_clamp_bank orelse return null;
         const runtime = self.provider_impl.raw_decode_runtime;
-        if (bank.deviceByteLen() < binding.bytes or metal_runtime.antfly_metal_can_reuse_ordered_scratch(runtime, bank.deviceHandle()) == 0) return null;
+        if (bank.deviceByteLen() < binding.bytes) return null;
         // Only the storage owner and private clamp operands can see this root.
         if (bank.deviceHandle() == binding.input.deviceHandle() or bank.deviceHandle() == binding.output.deviceHandle()) return null;
+        if (metal_runtime.antfly_metal_audio_scratch_available(runtime, bank.deviceHandle(), true) == 0) return null;
         return try bank.retainedView(0, binding.bytes, binding.input.shape());
     }
 
@@ -24234,7 +24235,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// still works when caching is disabled, contended, or out of budget.
     fn createAudioClampScratch(self: *MetalCompute, bytes: usize, shape: []const i32) !MetalTensor {
         const runtime = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
-        if (metal_runtime.antfly_metal_ordered_scratch_scope(runtime) == 0)
+        if (metal_runtime.antfly_metal_audio_scratch_available(runtime, null, false) == 0)
             return MetalTensor.deviceAllocateFresh(runtime, bytes, .private, shape);
         if (self.audio_storage_depth == 0 or (self.audio_clamp_bank != null and self.audio_clamp_bank.?.deviceByteLen() >= bytes))
             return MetalTensor.deviceAllocate(runtime, bytes, .private, shape);
@@ -24246,7 +24247,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var root = try MetalTensor.deviceAllocateFresh(runtime, bytes, .private, shape);
         errdefer root.deinit();
         if (metal_runtime.termite_metal_buffer_allocated_size(root.deviceHandle()) > bound) return error.PhysicalStorageExceededReservation;
-        if (metal_runtime.antfly_metal_can_reuse_ordered_scratch(runtime, root.deviceHandle()) == 0) return root;
+        if (metal_runtime.antfly_metal_audio_scratch_available(runtime, root.deviceHandle(), false) == 0) return root;
         const view = try root.retainedView(0, bytes, shape);
         self.retireAudioClampBank();
         self.audio_clamp_bank = root;
@@ -42979,7 +42980,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return supportsAssignedDescriptor(descriptor);
     }
 
-    const kernel_backend_impl: ops.KernelBackend = .{ .stage_storage = &.{ .domain = .device, .upload_usage = .host_input, .gatherFromHost = gatherStageFromHost, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } }, .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
+    const kernel_backend_impl: ops.KernelBackend = .{ .stage_storage = &.{ .domain = .device, .upload_usage = .host_input, .gatherIntoMappedStorage = gatherIntoMappedStorage, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } }, .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
 
     const vtable_impl: ops.ComputeBackend.VTable = blk: {
         var vt = native_compute_mod.vtable_impl;
@@ -64048,9 +64049,12 @@ test "Metal prepared audio projection consumes disjoint clamp workspace after fu
     defer a.free(synced_values);
     try std.testing.expectEqualSlices(f32, expected, synced_values);
     plan.workspaces = workspaces[2..];
-    {
+    for ([_]bool{ false, true }) |planned| {
         try metal_runtime_mod.beginFrame(runtime);
         errdefer metal_runtime_mod.cancelFrame(runtime) catch {};
+        const scope = if (planned) try compute.beginPlannedGraphScopeForSelf(.ffn) else MetalCompute.PlannedGraphScope{};
+        var scope_open = planned;
+        defer if (scope_open) compute.abortPlannedGraphScopeForSelf(scope);
         const before_frames = metal_runtime_mod.frameCommandBufferCount(runtime);
         request.output = null;
         const first = (try compute.encodeAudioLinear(&compute, source, &request, .staged)).?;
@@ -64059,6 +64063,10 @@ test "Metal prepared audio projection consumes disjoint clamp workspace after fu
         const second = (try compute.encodeAudioLinear(&compute, second_input, &request, .staged)).?;
         defer cb.free(second);
         try std.testing.expectEqual(before_frames, metal_runtime_mod.frameCommandBufferCount(runtime));
+        if (scope_open) {
+            scope_open = false;
+            try compute.endPlannedGraphScopeForSelf(scope);
+        }
         try metal_runtime_mod.submitFrame(runtime);
         const binding: MetalCompute.AudioClampBinding = .{
             .input = source,
@@ -64083,8 +64091,8 @@ test "Metal prepared audio projection consumes disjoint clamp workspace after fu
 
     _ = observation.finish();
     const measured = observation.metal_serial_workspace orelse return error.MissingMetalAudioScratchObservation;
-    try std.testing.expectEqual(@as(u64, 11), measured.planned_clamp_bindings);
-    try std.testing.expectEqual(@as(u64, 11 * bytes), measured.planned_clamp_bytes);
+    try std.testing.expectEqual(@as(u64, 13), measured.planned_clamp_bindings);
+    try std.testing.expectEqual(@as(u64, 13 * bytes), measured.planned_clamp_bytes);
     try std.testing.expectEqual(@as(u64, 3), measured.temporary_clamp_bindings);
     try std.testing.expectEqual(@as(u64, 3 * bytes), measured.temporary_clamp_bytes);
     request.output = destination;

@@ -491,7 +491,7 @@ pub const TranscriptionPipeline = struct {
         for (temperatures, 0..) |temperature, attempt_index| {
             if (attempt_index > 0 and (!self.config.temperature_fallback or self.output_token_budget.remaining == 0)) break;
             observation.beginAttempt();
-            var attempt = try self.decodeAttempt(&owned_input.encoder, if (owned_input.source) |*source| source else null, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
+            var attempt = try self.decodeAttempt(&owned_input, !self.config.temperature_fallback or attempt_index + 1 == temperatures.len, enc_seq_len, enc_mask, prompt_prefix, temperature, attempt_index, &timing, &device_waiter);
             observation.completeAttempt();
             errdefer attempt.deinit(allocator);
             const needs_fallback = attempt.compression_ratio > self.config.compression_ratio_threshold or
@@ -658,8 +658,8 @@ pub const TranscriptionPipeline = struct {
 
     fn decodeAttempt(
         self: *TranscriptionPipeline,
-        encoder_output: *const stage_runtime.EncoderOutputs,
-        incremental_source: ?*const decoder_stage.RetainedEncoderSource,
+        input: *RootInput.OwnedIncrementalInput,
+        final_attempt: bool,
         enc_seq_len: usize,
         enc_mask: []const i64,
         prompt_prefix: []const i32,
@@ -710,14 +710,14 @@ pub const TranscriptionPipeline = struct {
         // exact same operation as later iterations. Dynamic slots stay pending.
         whisper_prompt.appendKnownForced(dec_ids, &dec_len, forced, &forced_index, offset);
         const initial_query_rows: ?usize = if (dec_len < max_len and !(dec_len >= prompt_end and self.output_token_budget.remaining == 0)) dec_len else null;
-        var decoder_runtime = try self.prepareDecoder(encoder_output, incremental_source, enc_seq_len, enc_mask, initial_query_rows, waiter);
+        var decoder_runtime = try self.prepareDecoder(&input.encoder, if (input.source) |*source| source else null, enc_seq_len, enc_mask, initial_query_rows, waiter);
         defer decoder_runtime.deinit();
         if (self.memory_trace_model_key) |key| {
             const held: @import("../runtime/tier/memory.zig").AdmissionAmounts =
-                if (decoder_runtime.native) |*native| native.admittedRunAmounts() catch .{} else .{};
+                if (decoder_runtime.nativeDecoder()) |native| native.admittedRunAmounts() catch .{} else .{};
             session_factory.traceCudaMemoryPhase(self.decoder, key, .decode, held);
         }
-        timing.kv_cached = decoder_runtime.native != null or decoder_runtime.compiled != null;
+        timing.kv_cached = decoder_runtime.route != .full_prefix;
         // Suppression list handed to the device token-choice kernel.
         var suppress_scratch = std.ArrayListUnmanaged(i32).empty;
         defer suppress_scratch.deinit(allocator);
@@ -744,7 +744,7 @@ pub const TranscriptionPipeline = struct {
                 generated_position == offset + 1;
 
             var stats_request: ?whisper_arch.StatsRequest = null;
-            if (decoder_runtime.native != null and temperature == 0 and !dynamic_language_slot) {
+            if (decoder_runtime.nativeDecoder() != null and temperature == 0 and !dynamic_language_slot) {
                 const free_text = generated_position >= prompt_end;
                 suppress_scratch.clearRetainingCapacity();
                 if (free_text) {
@@ -775,6 +775,7 @@ pub const TranscriptionPipeline = struct {
             // forward pass fills KV and predicts the first free token together.
             const prefill_step = decoder_position == 0 or generated_position < prompt_end;
             var decoder_row = try decoder_runtime.step(dec_ids[0..dec_len], decoder_position, stats_request, self.batch_dispatch);
+            if (final_attempt and decoder_position == 0) input.retireAfterPrefill(&decoder_runtime);
             decoder_position = dec_len;
             defer decoder_row.deinit();
             const step_stats = decoder_row.stats;
@@ -856,7 +857,7 @@ pub const TranscriptionPipeline = struct {
             // shape, so the device can choose tokens and keep the grammar
             // itself while the host runs one step ahead. Anything the
             // backend declines leaves the loop on the synchronous path.
-            if (decoder_runtime.native) |*decoder| {
+            if (decoder_runtime.nativeDecoder()) |decoder| {
                 if (temperature == 0 and step_stats != null and generated_position == prompt_end and dec_len < max_len and self.output_token_budget.remaining != 0) {
                     switch (try self.decodePipelined(decoder, dec_ids, &dec_len, &generated, &suppress_scratch, rules, rules_active, &logprob_sum, timing)) {
                         .declined => {},

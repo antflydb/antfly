@@ -71313,18 +71313,25 @@ int antfly_metal_audio_storage_clear(termite_metal_decode_runtime *r) {
     }
     return 0;
 }
-// Ordinary framed encoders and MPS use tracked Metal resources. A
-// concurrent planned scope needs its own explicit range/lifetime recipe.
-int antfly_metal_ordered_scratch_scope(termite_metal_decode_runtime *r) {
+// A submitted frame owns its buffers until retirement. In an open frame
+// Metal tracks dependencies between encoders. Within a concurrent encoder
+// order the previous read of this exact scratch resource before rewriting it.
+int antfly_metal_audio_scratch_available(termite_metal_decode_runtime *r, void *handle,
+                                        bool order_rewrite) {
     if (r == NULL || r->submitted_frame_cb != nil) return 0;
-    return r->active_frame_cb == nil || (r->active_planned_compute_encoder == nil &&
-        !r->audio_replay_scope && !termite_metal_lightonocr3_decode_coalescing_enabled(r));
-}
-
-int antfly_metal_can_reuse_ordered_scratch(termite_metal_decode_runtime *r, void *handle) {
-    if (handle == NULL || !antfly_metal_ordered_scratch_scope(r)) return 0;
+    if (handle == NULL) return !order_rewrite;
     id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
-    return r->active_frame_cb == nil || buffer.hazardTrackingMode != MTLHazardTrackingModeUntracked;
+    if (r->active_frame_cb == nil) return 1;
+    if (buffer.hazardTrackingMode == MTLHazardTrackingModeUntracked) return 0;
+    id<MTLComputeCommandEncoder> encoder = r->active_planned_compute_encoder;
+    if (order_rewrite && encoder != nil && encoder.dispatchType == MTLDispatchTypeConcurrent) {
+        id<MTLResource> resources[] = {buffer};
+        [encoder memoryBarrierWithResources:resources count:1];
+        r->active_frame_planned_barrier_count++;
+        r->active_frame_planned_resource_barrier_count++;
+        r->active_frame_planned_barrier_resource_count++;
+    }
+    return 1;
 }
 
 int antfly_metal_audio_storage_scope(termite_metal_decode_runtime *r, int begin) {

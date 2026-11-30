@@ -8156,13 +8156,19 @@ fn archRunCachedDecoder(ptr: *anyopaque, state: *@import("resident_decoder.zig")
     forward.residual_storage = self.backend_data.pjrt.residual_storage;
     forward.resident_capacity = state.capacity;
     forward.resident_initial = state.position == 0;
-    const declared = try allocator.alloc(@import("capture.zig").Input, inputs.len);
+    const detached = self.arch_config == .whisper and state.ownsEncoderCache() and
+        for (inputs) |input| {
+            if (std.mem.eql(u8, input.name, "encoder_hidden_states")) break false;
+        } else true;
+    const declared = try allocator.alloc(@import("capture.zig").Input, inputs.len + @intFromBool(detached));
     defer allocator.free(declared);
-    for (inputs, declared) |input, *value| {
+    for (inputs, declared[0..inputs.len]) |input, *value| {
         const visibility = std.mem.eql(u8, input.name, "attention_or_mask");
         if (visibility and state.position != 0) return error.UnsupportedResidentDecode;
         value.* = .{ .tensor = input, .specialize = visibility };
     }
+    const shape = [_]i64{ 1, @intCast(state.encoder_rows), if (state.encoder_decoder_config) |cfg| cfg.d_model else 0 };
+    if (detached) declared[inputs.len] = .{ .tensor = Tensor.borrowFloat32(allocator, "encoder_hidden_states", &shape, &.{}), .shape_only = true };
     if (state.resident == null) {
         const resident = try state.allocator.create(@import("../graph/pjrt_decoder_state.zig").State);
         resident.* = .{ .allocator = state.allocator, .capacity = state.capacity, .admitted_bytes = state.bank_bytes };
@@ -11855,9 +11861,9 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
     try std.testing.expectEqual(if (destination.backend() == .native) @as(@TypeOf(transfer.transport), .download) else .upload, transfer.transport);
     try std.testing.expectEqual(@as(?usize, 0), transfer.temporary_host_bytes);
     try std.testing.expect(transfer.receiver_backing_bytes.? >= transfer.logical_bytes);
-    try std.testing.expect(decoder.native.?.source_resources == null);
+    try std.testing.expect(decoder.route.native_incremental.source_resources == null);
     if (destination.backend() == .native) {
-        const state = &decoder.native.?;
+        const state = &decoder.route.native_incremental;
         try std.testing.expectEqual(@as(?usize, transfer.logical_bytes), transfer.receiver_backing_bytes);
         try std.testing.expectEqual(@as(usize, 0), state.base_permit.?.request.?.input_bytes);
     }

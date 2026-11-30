@@ -1163,7 +1163,7 @@ test "model program real Whisper resident full-window banks and first decode mat
         }
         const tokens = [_]i64{ cfg.decoder_start_token_id, cfg.bos_token_id, cfg.eos_token_id, cfg.decoder_start_token_id };
         for ([_]usize{ 3, 4 }) |length| {
-            var actual = try decoder.encoderDecoderSuffix(.{ .position = decoder.position, .tokens = tokens[decoder.position..length] }, hidden, mask, a, DecoderQualification.control);
+            var actual = try decoder.encoderDecoderSuffix(.{ .position = decoder.position, .tokens = tokens[decoder.position..length] }, if (decoder.position == 0) hidden else null, mask, a, DecoderQualification.control);
             defer actual.deinit();
             {
                 const state = decoder.resident.?;

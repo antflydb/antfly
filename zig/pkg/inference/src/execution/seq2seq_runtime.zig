@@ -728,7 +728,7 @@ fn checkImportedCacheHandoff(backend: backends.BackendType, require_independent:
     try std.testing.expectEqual(.merged_incremental, route.selected);
     try std.testing.expectEqual(.merged_resident, route.cache_custody);
     if (backend == .native) {
-        const state = if (decoder.incremental) |*value| value else return error.InvalidMergedDecoderFixture;
+        const state = if (decoder.route == .merged_incremental) &decoder.route.merged_incremental else return error.InvalidMergedDecoderFixture;
         var restricted = state.*;
         restricted.session.run_admission.?.limits.kv_limit_bytes = 1;
         defer if (restricted.resident_slots) |slots| {
@@ -760,14 +760,14 @@ fn checkImportedCacheHandoff(backend: backends.BackendType, require_independent:
             }
         };
         var probe: Cancel = .{};
-        const state = if (decoder.incremental) |*value| value else return error.InvalidMergedDecoderFixture;
+        const state = if (decoder.route == .merged_incremental) &decoder.route.merged_incremental else return error.InvalidMergedDecoderFixture;
         try std.testing.expectError(error.Cancelled, state.stepResidentDispatched(.{ .position = 1, .tokens = &.{5} }, .{ .native_call_policy = .in_process, .cancellation = .{ .ptr = &probe, .is_cancelled_fn = Cancel.check } }, .{ .ptr = &probe, .task = .rewrite, .run_fn = Cancel.unexpected, .run_stage_fn = Cancel.run }));
         try std.testing.expectEqual(@as(usize, 1), state.position);
     }
     var next = try decoder.stepSuffix(.{ .position = 1, .tokens = &.{5} }, null, null);
     defer next.deinit();
     try std.testing.expectEqualSlices(f32, &.{ 7, 8, 9, 10 }, next.logits);
-    const state = if (decoder.incremental) |*value| value else return error.InvalidMergedDecoderFixture;
+    const state = if (decoder.route == .merged_incremental) &decoder.route.merged_incremental else return error.InvalidMergedDecoderFixture;
     if (backend != .native) {
         const Selection = struct {
             fn accepts(_: *const anyopaque, candidate: u32) bool {
@@ -813,7 +813,7 @@ fn checkImportedCacheHandoff(backend: backends.BackendType, require_independent:
             defer transfer_audit.end();
             try std.testing.expectError(error.DeviceReadbackForbidden, selected_decoder.stepSelecting(&.{ 2, 5 }, 1, null, null, policy));
             try std.testing.expectEqual(@as(u64, 0), strict.download_bytes);
-            try std.testing.expectEqual(@as(usize, 1), selected_decoder.incremental.?.position);
+            try std.testing.expectEqual(@as(usize, 1), selected_decoder.route.merged_incremental.position);
         }
         var selected_next = try selected_decoder.stepSuffix(.{ .position = 1, .tokens = &.{5} }, null, null);
         defer selected_next.deinit();
@@ -895,7 +895,7 @@ fn checkImportedCacheHandoff(backend: backends.BackendType, require_independent:
         const resident_route = diagnostics.snapshot().?.report.?.decoder_route.?;
         try std.testing.expectEqual(.merged_incremental, resident_route.selected);
         try std.testing.expectEqual(.resident, resident_route.encoder_storage);
-        try std.testing.expect(resident_decoder.incremental.?.encoder == .resident);
+        try std.testing.expect(resident_decoder.route.merged_incremental.encoder == .resident);
         var resident_first = try resident_decoder.stepSuffix(.{ .position = 0, .tokens = &.{2} }, null, dispatch);
         defer resident_first.deinit();
         try std.testing.expectEqualSlices(f32, first.logits, resident_first.logits);

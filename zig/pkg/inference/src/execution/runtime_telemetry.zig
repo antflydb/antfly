@@ -218,6 +218,8 @@ pub const PeriodicWorkspace = struct {
 
 /// Physical request-owned replay backing, separate from learned ordinals.
 pub const DecoderReplayScratch = struct {
+    /// Unique physical backing; command roles may use the same bank in stream order.
+    physical_bytes: usize = 0,
     projection_argmax_bytes: usize,
     split_attention_bytes: usize,
     quantized_input_bytes: usize = 0,

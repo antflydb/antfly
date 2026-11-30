@@ -81,7 +81,8 @@ pub const StageStorage = struct {
     /// same tensor representation. Device peers normally require a copy.
     shared_representation: ?*const fn (*const ops.ComputeBackend.VTable) bool = null,
     upload_usage: physical_storage.Usage = .ordinary,
-    gatherFromHost: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
+    /// Gather logical F32 rows directly into the fresh CPU-writable receiver lease.
+    gatherIntoMappedStorage: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
     peer: ?struct {
         accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend) bool,
         copy: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, CT, CT) anyerror!bool,
