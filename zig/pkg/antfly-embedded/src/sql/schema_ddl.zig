@@ -74,6 +74,22 @@ fn indexOwned(unique: Value) bool {
     return origin == .string and std.mem.eql(u8, origin.string, "index");
 }
 
+/// Whether a constraint's failed coverage can be retried under its existing
+/// declaration. A declared NOT VALID rule needs historical validation instead,
+/// and an index-owned rule is repaired through its index.
+pub fn retryableConstraint(schema: Value, name: []const u8) bool {
+    if (schema != .object) return false;
+    for ([_][]const u8{ "unique_constraints", "checks", "foreign_keys" }) |key| {
+        const entries = schema.object.get(key) orelse continue;
+        if (entries != .array) return false;
+        const constraint = entries.array.items[named(entries.array.items, name, "name") orelse continue];
+        if (indexOwned(constraint)) return false;
+        const pending = constraint.object.get("not_valid") orelse return true;
+        return pending != .bool or !pending.bool;
+    }
+    return false;
+}
+
 fn renameConstraintCase(allocator: std.mem.Allocator) !void {
     var arena = std.heap.ArenaAllocator.init(allocator);
     defer arena.deinit();

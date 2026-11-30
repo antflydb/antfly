@@ -199,13 +199,31 @@ pub fn Adapter(comptime native: type) type {
             const schema = try native.public_api.tables.deriveRuntimeTableSchema(a, parsed);
             if (schema.storage_mode != .relational) return error.UnsupportedSqlShape;
             var candidate = try std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .parse_numbers = false });
-            if (!try dependencies.sql_schema_ddl.apply(a, &candidate, ddl_value)) return .{};
+            const validation = ddl_value.schema_change.? == .validate_constraint;
+            const retryable = validation and dependencies.sql_schema_ddl.retryableConstraint(candidate, ddl_value.schema_change.?.validate_constraint);
+            // PostgreSQL has no declared constraint that is not enforced.
+            // Here activation can fail on existing rows, and VALIDATE retries
+            // that exact coverage; an enforced one keeps PostgreSQL's rules.
+            const repair = retryable and blk: {
+                var current = try self.selected(ddl_value.name.table);
+                break :blk try current.ddlState(a, ddl_value.schema_change.?, bytes, schema.version) != .ready;
+            };
+            if (!repair and !try dependencies.sql_schema_ddl.apply(a, &candidate, ddl_value)) {
+                if (!validation) return .{};
+                return .{ .receipt = .{
+                    .database = try alloc.dupe(u8, "default"),
+                    .namespace = try alloc.dupe(u8, "public"),
+                    .table = try alloc.dupe(u8, ddl_value.name.table),
+                    .table_id = try std.fmt.allocPrint(alloc, "{d}", .{db.core.identity_namespace.table_id}),
+                    .schema_version = schema.version,
+                    .state = .ready,
+                } };
+            }
             // The low-level schema CAS changes future validation, not existing
             // row validity. Tightening needs staged validation/publication;
             // this embedded adapter has no metadata-owned rewrite service.
             if (ddl_value.schema_change.? == .set_nullability and !ddl_value.schema_change.?.set_nullability.nullable)
                 return error.SqlSchemaRewriteRequiresMetadataOwner;
-            const validation = ddl_value.schema_change.? == .validate_constraint;
             const version = if (validation) schema.version else std.math.add(u32, schema.version, 1) catch return error.SqlProgramLimitExceeded;
             try candidate.object.put(a, "version", .{ .integer = version });
             const proposed = try std.json.Stringify.valueAlloc(a, candidate, .{});

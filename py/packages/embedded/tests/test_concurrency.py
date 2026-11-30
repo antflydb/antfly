@@ -611,6 +611,11 @@ def test_runtime_full_text_index_keeps_overwrites_through_background_merges(tmp_
         assert wrong == []
 
 
+# Maintenance folds single-write (level-0) segments only in batches of at least
+# this many; fewer wait (`level0_fold_min_records`).
+LEVEL0_FOLD_MIN = 32
+
+
 def test_unrelated_busy_index_does_not_starve_maintenance(tmp_path: Path) -> None:
     # Maintenance fences publications per index: inline writes to one table's
     # index must not keep rejecting another index's merges.
@@ -632,10 +637,8 @@ def test_unrelated_busy_index_does_not_starve_maintenance(tmp_path: Path) -> Non
         db.create_table("busy", {})
         busy = db.open_table("busy")
         busy.add_index({"name": "busy_text", "type": "full_text", "config_json": {"field": "a"}})
-        for i in range(30):
+        for i in range(LEVEL0_FOLD_MIN + 8):
             db.batch_json({"inserts": {f"b{i}": {"b": f"quietdoc{i} " + "w " * 200}}, "sync_level": "full_index"})
-        initial = text_merge(db.stats())
-        assert initial is not None and initial["active_segments"] == 30
         writes = [0]
 
         def write_busy() -> None:
@@ -737,7 +740,7 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
                 sample()
             deadline = time.monotonic() + 30
             segments = sample()
-            while time.monotonic() < deadline and segments > 4:
+            while time.monotonic() < deadline and segments >= LEVEL0_FOLD_MIN:
                 time.sleep(0.05)
                 segments = sample()
             # Taken before the stop request: the peer kept writing.
@@ -748,10 +751,10 @@ def test_busy_index_in_another_process_does_not_starve_maintenance(tmp_path: Pat
             stop.touch()
             peer.wait(timeout=60)
     assert peer.returncode == 0
-    assert backlog > 4, backlog
+    assert backlog >= LEVEL0_FOLD_MIN, backlog
     assert overlapped, (backlog, folds_at_backlog, peer_progress())
     assert still_busy and writes_after > writes_before >= 20, (writes_before, writes_after)
-    assert segments <= 4, (backlog, segments)
+    assert segments < LEVEL0_FOLD_MIN, (backlog, segments)
 
 
 def test_writes_proceed_while_a_peer_keeps_invalidating_allocator_proofs(tmp_path: Path) -> None:

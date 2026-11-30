@@ -1055,7 +1055,14 @@ pub const HandleGuard = struct {
         if (!self.lane_managed or !self.writer_lane_released) return error.EnrichmentSourceChanged;
         _ = try self.resumeWriterLaneAfterIndexedWait(true, null);
         const root = self.resumed_root orelse self.lane_pinned_root orelse return error.EnrichmentSourceChanged;
-        try root.database().finishBatchOnReplacementRuntime(req, continuation);
+        // A table handle's write belongs to its table, in this runtime. One
+        // dropped and recreated meanwhile cannot answer for it.
+        const database = if (self.handle.selected_table_name) |name| table: {
+            const current = try @import("tables.zig").get(root, name);
+            if (current.core.identity_namespace.table_id != self.handle.selected_table_id) return error.EnrichmentSourceChanged;
+            break :table current;
+        } else root.database();
+        try database.finishBatchOnReplacementRuntime(req, continuation);
     }
 
     pub fn releaseWriterLaneBeforeWait(self: *HandleGuard) void {
@@ -1826,9 +1833,9 @@ pub fn trackedBatchReportingSeeds(
 
 /// Whether a batch that failed after its primary write committed, because
 /// its runtime was replaced while it waited, reached its sync level on the
-/// replacement. Table handles keep the stalled report.
-fn committedOnReplacedRuntime(guard: *HandleGuard, handle: *Handle, err: anyerror, primary_committed: bool, req: db_mod.types.BatchRequest) bool {
-    if (!primary_committed or err != error.EnrichmentSourceChanged or handle.selected_db != null) return false;
+/// replacement.
+fn committedOnReplacedRuntime(guard: *HandleGuard, err: anyerror, primary_committed: bool, req: db_mod.types.BatchRequest) bool {
+    if (!primary_committed or err != error.EnrichmentSourceChanged) return false;
     guard.finishCommittedOnCurrentRuntime(req) catch return false;
     return true;
 }
@@ -5658,7 +5665,7 @@ pub fn antfly_db_batch_json(
     defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
     // A table handle commits to its table's database, which holds the marker.
     trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
-        if (!committedOnReplacedRuntime(&guard, handle, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
     };
     // Committed: a response failure must not read as a failed batch.
     const response = batchResponseWithSeedsAlloc(owned.result(), seed_report.json) catch
@@ -5722,7 +5729,7 @@ pub fn antfly_db_batch_wire(
     var seed_report = execution_resources.SeedPlanCapture{ .alloc = std.heap.c_allocator };
     defer if (seed_report.json) |json| std.heap.c_allocator.free(json);
     trackedBatchReportingSeeds(handle.database(), req, &primary_committed, handle.selected_table_name, writerLaneHookFromGuard(&guard), &seed_report) catch |err| {
-        if (!committedOnReplacedRuntime(&guard, handle, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
+        if (!committedOnReplacedRuntime(&guard, err, primary_committed, req)) return batchFailureCode(err, primary_committed);
     };
     const response = batchResponseWithSeedsAlloc(.{
         .inserted = @as(u32, @intCast(decoded.writes.len)),

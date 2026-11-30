@@ -26,6 +26,22 @@ import antfly_embedded as af
 from antfly_embedded._sql import SQLStateError
 
 
+class numeric:
+    """Matches a NUMERIC result, which SQL returns as exact text, by value.
+
+    PostgreSQL's AVG over integers is NUMERIC, not double precision.
+    """
+
+    def __init__(self, expected, rel=1e-13, abs=1e-13):
+        self.expected = pytest.approx(expected, rel=rel, abs=abs)
+
+    def __eq__(self, actual):
+        return isinstance(actual, str) and float(actual) == self.expected
+
+    def __repr__(self):
+        return f"numeric({self.expected})"
+
+
 @pytest.fixture(params=[af.Storage.LITE, af.Storage.DIRECTORY])
 def graph_db(require_native, tmp_path, request):
     storage = request.param
@@ -848,12 +864,12 @@ def test_sql_graph_table_prunes_columns_pushes_filters_and_pulls_rows(graph_db):
         ]
     assert db.sql(f"SELECT x.score FROM (SELECT g.score FROM {relation} LIMIT 1) x WHERE x.score=999")["rows"] == []
     assert db.sql(f"SELECT count(*) FROM {relation} WHERE g.score=999.5")["rows"] == [["0"]]
-    assert (
+    # A cast of a bound parameter is a constant: PostgreSQL folds it, and
+    # reports its error, before any row is read.
+    with pytest.raises(SQLStateError, match="22P02"):
         db.sql(
             f"SELECT g.score FROM {relation} WHERE g.score<0 AND g.score=CAST(CAST($1 AS TEXT) AS BIGINT)", ["invalid"]
-        )["rows"]
-        == []
-    )
+        )
 
 
 def test_sql_graph_predicates_cross_safe_joins_and_short_circuit_null(graph_db):
@@ -1554,7 +1570,7 @@ def test_presence_reductions_do_not_enumerate_or_require_exact_path_counts(graph
         f"SELECT min(q.score),max(q.score),count(DISTINCT q.score),"
         f"sum(DISTINCT q.score),avg(DISTINCT q.score),"
         f"bool_and(q.score>0),bool_or(q.score<0),count(DISTINCT q.missing) FROM {relation}"
-    )["rows"] == [["64", "64", "1", "64", 64, True, False, "0"]]
+    )["rows"] == [["64", "64", "1", "64", numeric(64), True, False, "0"]]
     assert db.sql(
         f"SELECT q.score,min(q.score),count(DISTINCT q.score) FROM {relation} WHERE q.score IN (64,65) GROUP BY q.score"
     )["rows"] == [["64", "64", "1"]]
@@ -1746,9 +1762,8 @@ def test_pure_endpoint_expressions_keep_compressed_bags(graph_db):
         "rows"
     ] == [[str(start_total + paths), str(total * 2), str(paths)]]
     assert db.sql(
-        f"SELECT sum(d.score) FROM (SELECT CASE WHEN q.e>0 THEN q.e ELSE 1/0 END AS score FROM {mixed_relation}) d"
+        f"SELECT sum(d.score) FROM (SELECT CASE WHEN q.e>0 THEN q.e ELSE 1/(q.e-q.e) END AS score FROM {mixed_relation}) d"
     )["rows"] == [[str(total)]]
-    from antfly_embedded._sql import SQLStateError
 
     with pytest.raises(SQLStateError, match="22012"):
         db.sql(f"SELECT sum(d.e) FROM (SELECT q.e,1/(q.e-q.e) AS unused FROM {mixed_relation}) d")
@@ -1980,8 +1995,8 @@ def test_sql_weighted_reductions_batch_starting_nodes(graph_db):
                 str(sum(range(size - hops))),
                 total,
                 str(size - hops),
-                pytest.approx((size - hops - 1) / 2, rel=1e-14),
-                pytest.approx((hops + size - 1) / 2, rel=1e-14),
+                numeric((size - hops - 1) / 2, rel=1e-14),
+                numeric((hops + size - 1) / 2, rel=1e-14),
                 None,
                 "0",
             ]
@@ -2046,7 +2061,6 @@ def test_conditional_dimension_joins_preserve_graph_bags(graph_db):
     assert db.sql(f"SELECT count(*),sum(q.score),count(d.k) FROM {relation} LEFT JOIN {empty} ON q.score=d.k")[
         "rows"
     ] == [[str(full_count), str(full_sum), "0"]]
-    from antfly_embedded._sql import SQLStateError
 
     with pytest.raises(SQLStateError, match="22012"):
         db.sql(f"SELECT sum(q.score) FROM {relation} JOIN (SELECT 17 AS k) d ON q.score=d.k AND 1/(q.score-17)>0")
@@ -2205,11 +2219,11 @@ def test_weighted_chains_goals_and_promoted_producers(graph_db):
         f"(VALUES (1),(2)) d(x) CROSS JOIN {relation} q",
     )
     for source in sources:
-        assert db.sql(f"SELECT avg(q.score),sum(0) FROM {source}")["rows"] == [[66.0, "0"]]
+        assert db.sql(f"SELECT avg(q.score),sum(0) FROM {source}")["rows"] == [[numeric(66), "0"]]
     cte = f"WITH q AS MATERIALIZED (SELECT score FROM {relation} t) "
-    assert db.sql(cte + "SELECT avg(score),sum(0) FROM q")["rows"] == [[66.0, "0"]]
+    assert db.sql(cte + "SELECT avg(score),sum(0) FROM q")["rows"] == [[numeric(66), "0"]]
     assert db.sql(f"SELECT avg(score),count(*) FROM (SELECT score FROM {relation} q LIMIT 3) t")["rows"] == [
-        [66.0, "3"]
+        [numeric(66), "3"]
     ]
 
     # Each stage has only two live endpoint bindings. Equal bags must merge
@@ -3319,14 +3333,14 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
             assert db.sql(statement, [offset])["rows"][0] == [
                 str(1 + offset),
                 str(layers + offset),
-                pytest.approx(average + offset, rel=1e-13),
+                numeric(average + offset),
             ]
     assert db.sql(f"SELECT count(hops+$1),avg(hops+$1) FROM {relation}", [None])["rows"] == [["0", None]]
     grouped = relation.replace("length(p) AS hops", "length(p) AS hops,b.score AS depth")
     assert db.sql(f"SELECT min(hops+1),max(hops+1),avg(hops+1) FROM {grouped} WHERE depth>0")["rows"][0] == [
         "2",
         str(layers + 1),
-        pytest.approx(average + 1, rel=1e-13),
+        numeric(average + 1),
     ]
     endpoint_average = (sum(sums[1:]) + sum(depth * counts[depth] for depth in range(1, layers + 1))) / sum(counts[1:])
     coefficient_average = sum(depth * sums[depth] for depth in range(1, layers + 1)) / sum(counts[1:])
@@ -3335,14 +3349,14 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
         f"WITH t AS (SELECT depth+hops AS n,depth FROM {grouped} WHERE depth>0) SELECT min(n),max(n),avg(n) FROM t WHERE depth>0",
         f"SELECT min(hops+depth),max(hops+depth),avg(hops+depth) FROM (SELECT hops,depth FROM {grouped} UNION ALL SELECT hops,depth FROM {grouped}) u",
     ):
-        assert db.sql(statement)["rows"][0] == ["2", str(2 * layers), pytest.approx(endpoint_average, rel=1e-13)]
+        assert db.sql(statement)["rows"][0] == ["2", str(2 * layers), numeric(endpoint_average)]
     assert db.sql(f"SELECT min(hops*depth),max(hops*depth),avg(hops*depth) FROM {grouped}")["rows"][0] == [
         "1",
         str(layers * layers),
-        pytest.approx(coefficient_average, rel=1e-13),
+        numeric(coefficient_average),
     ]
     assert db.sql(f"WITH t AS (SELECT hops*depth AS n FROM {grouped}) SELECT avg(n) FROM t")["rows"] == [
-        [pytest.approx(coefficient_average, rel=1e-13)]
+        [numeric(coefficient_average)]
     ]
     squared_average = (sum(sums[1:]) + sum(depth * depth * counts[depth] for depth in range(1, layers + 1))) / sum(
         counts[1:]
@@ -3351,7 +3365,7 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
     assert db.sql(statement)["rows"][0] == [
         "2",
         str(layers * layers + layers),
-        pytest.approx(squared_average, rel=1e-13),
+        numeric(squared_average),
     ]
     correlated = relation.replace("length(p) AS hops", "length(p) AS hops,2*length(p) AS twice")
     for statement in (
@@ -3360,8 +3374,8 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
         f"WITH t AS (SELECT hops+twice AS total,twice-hops AS n FROM {correlated}) SELECT avg(total+n)-avg(n) FROM t",
         f"SELECT avg(hops+twice) FROM (SELECT hops,twice FROM {correlated} UNION ALL SELECT hops,twice FROM {correlated}) u",
     ):
-        assert db.sql(statement)["rows"] == [[pytest.approx(3 * average, rel=1e-13)]]
-    assert db.sql(f"SELECT avg(twice-hops) FROM {correlated}")["rows"] == [[pytest.approx(average, rel=1e-13)]]
+        assert db.sql(statement)["rows"] == [[numeric(3 * average)]]
+    assert db.sql(f"SELECT avg(twice-hops) FROM {correlated}")["rows"] == [[numeric(average)]]
     for tail, expected in (
         ("WHERE length(p)>=2 AND true RETURN avg(length(p))", average),
         ("WITH length(p) AS n WHERE n>=2 RETURN avg(n)", average),
@@ -3372,7 +3386,7 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
         assert result["rows"][0][0]["value"] == pytest.approx(expected, rel=1e-13)
     # Proved total source comparisons may coexist with the length guard.
     mixed = relation.replace("s.id='start'", "s.id='start' AND length(p)>=2")
-    assert db.sql(f"SELECT avg(hops) FROM {mixed}")["rows"] == [[pytest.approx(average, rel=1e-13)]]
+    assert db.sql(f"SELECT avg(hops) FROM {mixed}")["rows"] == [[numeric(average)]]
     # A length-only GRAPH_TABLE predicate uses the same range certificate.
     db.graph_catalog_json(
         {
@@ -3395,7 +3409,7 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
     assert db.sql(f"SELECT min(hops),max(hops),avg(hops) FROM {length_only}")["rows"][0] == [
         "2",
         str(layers),
-        pytest.approx(average, rel=1e-13),
+        numeric(average),
     ]
     query = f"WITH t AS (SELECT hops+1 AS n,depth FROM {grouped} WHERE depth>0) SELECT depth,min(n),max(n),avg(n) FROM t WHERE depth%4=0 GROUP BY depth ORDER BY depth"
     result = db.sql(query)["rows"]
@@ -3404,7 +3418,7 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
             str(depth),
             str((depth + 1) // 2 + 1),
             str(depth + 1),
-            pytest.approx(sums[depth] / counts[depth] + 1, rel=1e-13),
+            numeric(sums[depth] / counts[depth] + 1),
         ]
         for depth in range(4, layers + 1, 4)
     ]
@@ -3437,9 +3451,9 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
         [str(n), str(count), str((n + 1) * count)] for n, count in enumerate(paths, 1)
     ]
     filtered = db.sql(f"SELECT avg(hops+1) FROM {bounded} WHERE hops%2=0")["rows"][0][0]
-    assert filtered == pytest.approx((3 * 16 + 5 * 16) / (16 + 16))
+    assert filtered == numeric((3 * 16 + 5 * 16) / (16 + 16))
     nonlinear = db.sql(f"SELECT avg(hops*hops) FROM {bounded}")["rows"][0][0]
-    assert nonlinear == pytest.approx(sum(n * n * count for n, count in enumerate(paths, 1)) / sum(paths))
+    assert nonlinear == numeric(sum(n * n * count for n, count in enumerate(paths, 1)) / sum(paths))
     with pytest.raises(SQLStateError, match="22003"):
         db.sql(f"SELECT avg((hops+9223372036854775807)-9223372036854775807) FROM {bounded}")
     two_fields = bounded
@@ -3447,13 +3461,13 @@ def test_sql_graph_statistics_use_consumer_certificates(graph_db):
     ordinary = db.cypher_json(
         "g", {"query": "MATCH p=(s:D {id:'short'})-[:R*1..]->(b:D) RETURN avg((length(p)+b.score)*(length(p)-b.score))"}
     )["rows"][0][0]["value"]
-    assert nonlinear_joint == pytest.approx(ordinary, rel=1e-13)
+    assert nonlinear_joint == numeric(ordinary)
     with pytest.raises(SQLStateError, match="22003"):
         db.sql(f"SELECT avg((hops+depth+9223372036854775807)-9223372036854775807) FROM {two_fields}")
     small = "GRAPH_TABLE(g MATCH p=(s IS D)-[rs IS R*3]->(b IS D) WHERE s.id='start' COLUMNS(length(p) AS hops,size(rs) AS segment)) q"
     assert db.sql(
         f"SELECT count(hops),sum(hops),avg(segment),min(hops),max(segment),count(DISTINCT hops) FROM {small}"
-    )["rows"] == [["64", "192", 3.0, "3", "3", "1"]]
+    )["rows"] == [["64", "192", numeric(3), "3", "3", "1"]]
 
 
 def test_affine_and_fixed_unwind_keep_length_statistics_compressed(graph_db):
@@ -3686,7 +3700,7 @@ def test_independent_linear_reductions_use_first_moments(graph_db):
             [],
         ),
     ):
-        assert db.sql(query, parameters)["rows"][0][0] == pytest.approx(scale * expected + offset, rel=1e-13, abs=1e-13)
+        assert db.sql(query, parameters)["rows"][0][0] == numeric(scale * expected + offset)
 
 
 def test_typed_length_bounds_remain_invocation_local_and_compressed(graph_db):
@@ -3800,7 +3814,7 @@ def test_exact_floating_length_arithmetic_keeps_summary_compression(graph_db):
         )
         assert result["rows"][0][0]["value"] == pytest.approx(scale * expected, rel=1e-13)
     relation = "GRAPH_TABLE(g MATCH p=(s IS D)-[xs IS R*]->()-[ys IS R*]->(b IS D) WHERE s.id='start' COLUMNS(size(xs) AS a,size(ys) AS b)) q"
-    expected_sql = db.sql(f"SELECT avg(2*a) FROM {relation}")["rows"][0][0]
+    expected_sql = float(db.sql(f"SELECT avg(2*a) FROM {relation}")["rows"][0][0])
     for query in (
         f"SELECT avg(2.0*a) FROM {relation}",
         f"SELECT avg(CAST(a AS float8)/2.0)*4 FROM {relation}",
@@ -4065,11 +4079,11 @@ def test_richer_statistics_preserve_support_holes_filters_and_errors(graph_db):
         f"WITH t AS (SELECT n*n AS square,score FROM {relation} WHERE score>3) SELECT avg(square) FROM t",
         f"SELECT avg(n*n) FROM {relation} WHERE score>3",
     ):
-        assert db.sql(query)["rows"][0][0] == pytest.approx(sum(selected) / len(selected))
+        assert db.sql(query)["rows"][0][0] == numeric(sum(selected) / len(selected))
     assert int(db.sql(f"SELECT count(DISTINCT 2*a-b) FROM {relation}")["rows"][0][0]) == len(values)
     assert db.sql(
         f"SELECT score,min(2*a-b),avg(n*n),count(DISTINCT 2*a-b) FROM {relation} GROUP BY score ORDER BY score"
-    )["rows"] == [[str(n), str(3 - n), float(n * n), str(n - 1)] for n in range(2, 7)]
+    )["rows"] == [[str(n), str(3 - n), numeric(n * n), str(n - 1)] for n in range(2, 7)]
     assert db.cypher_json(
         "g",
         {
@@ -4151,7 +4165,7 @@ def test_statistic_cohorts_and_grouped_supports_stay_compressed(graph_db):
     # One shared moment basis, including through projected relation adapters.
     for source in (relation, f"(SELECT n FROM {relation}) t"):
         result = db.sql(f"SELECT {reducers} FROM {source}")
-        assert result["rows"][0] == pytest.approx(expected, rel=1e-13)
+        assert result["rows"][0] == [numeric(value) for value in expected]
     # One support or extreme direction must not allocate one lane per AVG.
     split = "MATCH p=(s:D {id:'start'})-[xs:R*1..]->()-[ys:R*1..]->(b:D) RETURN "
     native_reducers = ",".join(f"avg(length(p)*length(p)+{k}*length(p))" for k in range(32))
@@ -4166,7 +4180,7 @@ def test_statistic_cohorts_and_grouped_supports_stay_compressed(graph_db):
         assert [cell["value"] for cell in result["rows"][0][:-1]] == pytest.approx(expected, rel=1e-13)
         assert int(result["rows"][0][-1]["value"]) == wanted
     result = db.sql(f"SELECT {reducers},count(DISTINCT n) FROM {relation}")
-    assert result["rows"][0][:-1] == pytest.approx(expected, rel=1e-13)
+    assert result["rows"][0][:-1] == [numeric(value) for value in expected]
     assert int(result["rows"][0][-1]) == layers - 1
     single = "GRAPH_TABLE(g MATCH p=(s IS D)-[r IS R*]->(b IS D) WHERE s.id='start' COLUMNS(length(p) AS n,b.score AS depth)) q"
     wanted_groups = [[depth, depth // 2 + 1] for depth in range(1, 11)]
@@ -4346,7 +4360,7 @@ def test_demanded_moment_basis_scales_independently_of_unused_path_axes(graph_db
         )
         assert [cell["value"] for cell in native["rows"][0]] == pytest.approx(expected, rel=1e-13)
         relation = f"GRAPH_TABLE(g {sql_path} WHERE s.id='start' COLUMNS(size(x0) AS a,length(p) AS n)) q"
-        assert db.sql(f"SELECT avg(a*a),avg(n*n) FROM {relation}")["rows"][0] == pytest.approx(expected, rel=1e-13)
+        assert db.sql(f"SELECT avg(a*a),avg(n*n) FROM {relation}")["rows"][0] == [numeric(value) for value in expected]
         columns = ",".join(f"size(x{i}) AS s{i}" for i in range(axes))
         weighted_relation = f"GRAPH_TABLE(g {sql_path} WHERE s.id='start' COLUMNS({columns})) q"
         for signed in (False, True):
@@ -4376,7 +4390,7 @@ def test_demanded_moment_basis_scales_independently_of_unused_path_axes(graph_db
             assert actual["rows"][0][0]["value"] == pytest.approx(expected_square, rel=1e-13)
             sql_cost = "+".join(f"({coefficient}*s{i})" for i, coefficient in enumerate(coefficients))
             actual = db.sql(f"SELECT avg(({sql_cost})*({sql_cost})) FROM {weighted_relation}")
-            assert actual["rows"][0][0] == pytest.approx(expected_square, rel=1e-13)
+            assert actual["rows"][0][0] == numeric(expected_square)
 
 
 def test_wide_grouped_projection_retains_only_its_window(graph_db):

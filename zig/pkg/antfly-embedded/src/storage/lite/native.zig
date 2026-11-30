@@ -9166,18 +9166,28 @@ pub const NativeFile = struct {
             const live_writer = protected and if (scan_region) |r| r.hasReadyLogWriter() else false;
             var synced_without_region: ?redo_log.Frontier = null;
             if (protected and self.read_only and !holds_authority and !use_persisted_frontier and !live_writer) {
-                switch (self.holdSidecarReadFence(io)) {
+                const read_fence = self.holdSidecarReadFence(io);
+                switch (read_fence) {
                     .held => |fence| {
                         sidecar_fence = fence;
                         use_persisted_frontier = true;
                     },
                     .absent => use_persisted_frontier = true,
-                    .own, .busy => if (extent_fenced) {
-                        const synced = try self.readRegionlessRedoVisibility(io);
-                        if (synced) |cut| if (cut.sequence > (replay_ceiling orelse 0)) {
-                            synced_without_region = cut;
-                            use_persisted_frontier = true;
-                        };
+                    .own, .busy => {
+                        if (extent_fenced) {
+                            const synced = try self.readRegionlessRedoVisibility(io);
+                            if (synced) |cut| if (cut.sequence > (replay_ceiling orelse 0)) {
+                                synced_without_region = cut;
+                                use_persisted_frontier = true;
+                            };
+                        }
+                        // This process owns the writer lock and no live
+                        // session published the watermark: its publisher
+                        // died, perhaps between sealing a frontier and
+                        // publishing it. Nobody else can publish, so waiting
+                        // cannot help; recover the sealed frontier exactly
+                        // as the writer will.
+                        if (read_fence == .own and !live_watermark) use_persisted_frontier = true;
                     },
                 }
             }
@@ -41734,6 +41744,42 @@ test "lite redo log dead-writer recovery rebuilds a torn watermark" {
     try std.testing.expectEqual(expected.durable_sequence, rebuilt.durable_sequence);
     try std.testing.expectEqual(expected.durable_offset, rebuilt.durable_offset);
     try std.testing.expectEqual(expected.checkpoint_sequence, rebuilt.checkpoint_sequence);
+}
+
+// A writer killed between sealing a frontier and publishing it leaves the
+// watermark behind the file, coherent or torn. The next lease holder's own
+// certifying read must recover the sealed frontier: only it could publish,
+// so waiting for a publication locks the database out for good.
+test "lite redo log a lease holder reads past a dead writer's stale watermark" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |torn| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const path = try testPath(a, tmp, "redo-stale-watermark.aflite");
+        defer a.free(path);
+        var stale: shared_lock_region.Region.LogState = undefined;
+        {
+            var writer = try NativeFile.createWithRedoLog(a, io, path, .{}, 64 * 1024);
+            defer writer.close();
+            try writer.putDocument("alpha", "one");
+            stale = (try writer.regionForInode()).?.readLogStateChecked().?;
+            try writer.putDocument("beta", "two");
+        }
+        // Keep the sidecar mapped so no open reinitializes it.
+        var region = try shared_lock_region.Region.open(std.heap.page_allocator, io, path);
+        defer region.close();
+        region.publishLogState(stale);
+        if (torn) region.tearLogStateForTest();
+        var lease = try lockWriterPathWithIo(a, io, path);
+        defer lease.close();
+        const started = std.Io.Clock.awake.now(io).nanoseconds;
+        var probe = try NativeFile.openWithIo(a, io, path, .{ .read_only = true, .internal_reader = true });
+        defer probe.close();
+        try std.testing.expect(std.Io.Clock.awake.now(io).nanoseconds - started < NativeFile.cold_publish_wait_polls * NativeFile.cold_publish_wait_poll_ms * std.time.ns_per_ms);
+        try expectRedoDocument(&probe, "alpha", "one");
+        try expectRedoDocument(&probe, "beta", "two");
+    }
 }
 
 // A warm writer that finds the watermark torn rebuilds its append position
