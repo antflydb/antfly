@@ -4630,6 +4630,7 @@ pub const TxnManager = struct {
             (record.legacy_producer or record.source_purpose != null or record.source_scope != null or
                 (record.ordinary_producer and (record.native_pin != null or record.replication_source_required or !record.retain_terminal))))
             return error.InvalidTxnRecord;
+        if (record.dag_prepared and (record.external_decision_owner != null or record.source_purpose != null or record.source_scope != null)) return error.InvalidTxnRecord;
         const size: usize = if (record.dag_prepared) txn_record_dag_size else if (record.native_pin != null)
             txn_record_external_pinned_size
         else if (record.external_decision_owner != null)
@@ -4660,7 +4661,7 @@ pub const TxnManager = struct {
         if (record.dag_prepared) {
             buf[53] = @intFromBool(record.document_revisions);
             buf[54] = 0xd9;
-            buf[55] = 1;
+            buf[55] = if (record.ordinary_producer) 2 else if (record.legacy_producer) 3 else 1;
         } else if (record.external_decision_owner) |owner| {
             // Data Raft protocol 72 owns the external completion provenance bit.
             buf[txn_record_v6_size] = @as(u8, @intFromBool(record.document_revisions)) |
@@ -6082,11 +6083,13 @@ pub fn completionAcknowledgmentsPending(read: anytype, admission: completion.Adm
 
 fn decodeRecord(raw: []const u8) !TxnRecord {
     if (raw.len == txn_record_dag_size) {
-        if (raw[53] > 1 or raw[54] != 0xd9 or raw[55] != 1) return error.InvalidTxnRecord;
+        if (raw[53] > 1 or raw[54] != 0xd9 or raw[55] < 1 or raw[55] > 3) return error.InvalidTxnRecord;
         var record = try decodeRecord(raw[0..txn_record_v6_size]);
         if (!record.prepared or record.intents_resolved) return error.InvalidTxnRecord;
         record.document_revisions = raw[53] == 1;
         record.dag_prepared = true;
+        record.ordinary_producer = raw[55] == 2;
+        record.legacy_producer = raw[55] == 3;
         return record;
     }
     if (raw.len == 0 or raw[0] > @backingInt(TxnStatus.aborted)) return TxnError.InvalidTxnRecord;
@@ -10629,6 +10632,16 @@ test "DAG transaction prepare and resolution share the primary transaction" {
         .candidate = dag.Contributions.candidate(versions, &.{}),
     };
     try manager.initTransaction(id, 100);
+    var record = try manager.loadTransactionRecord(id);
+    record.prepared = true;
+    record.dag_prepared = true;
+    record.ordinary_producer = true;
+    const encoded_record = try manager.encodeRecord(record);
+    defer alloc.free(encoded_record);
+    const recovered_record = try decodeRecord(encoded_record);
+    try std.testing.expect(recovered_record.dag_prepared);
+    try std.testing.expect(recovered_record.ordinary_producer);
+
     const extra: MutationExtraBatch = .{ .dag_prepare = .{
         .domains = &.{.{
             .domain = domain,
