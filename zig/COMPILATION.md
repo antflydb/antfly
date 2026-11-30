@@ -396,38 +396,17 @@ warm builds, then verifies these source changes:
 This expensive check runs with `zig-full / build-cache`. The lightweight
 configuration fixtures remain useful for option and generator dependencies.
 
-The native Linux audit has a separate scheduling envelope from production
-builds. [Run 40380791678](https://github.com/antflydb/antfly/actions/runs/40380791678)
-completed its cold build in 1,364.871 seconds (1,637.813 CPU seconds), with a
-7,656,402,944-byte peak summed process RSS. The preceding run timed out at
-1,800 seconds with a similar 7.47 GB peak. Both used the immutable Nix
-`3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0` compiler, linked to glibc.
+The cold build exports the largest memory reservation in the actual audit
+graph. The audit clones both warmed caches into a new workspace and verifies
+cache hits there before it mutates any source, including in single-worker CI.
+It uses the production reservations throughout. The pinned Nix compiler uses
+stripped GNU Debug with baseline plus CX16 and Debug CPU inference.
 
-On that compiler the audit requests baseline GNU Debug, stripped symbols, CPU
-inference and Debug inference dependencies. Lite now adds CX16 to the baseline.
-The default runs one mutation at a time with two compiler slots sharing the
-production memory budget. The older `--case-workers 2` profile requires the
-exact CPU features used in the measurement. Its overlay caps larger
-reservations at **9 GiB per compile**,
-retains smaller authored claims, and keeps the **20 GiB** aggregate admission
-budget and **two-job** limit. The cap is over 25% above the largest sampled
-whole-build process RSS. Two large claims leave **2 GiB** for ready auxiliary
-work, whose reservation can precede its actual execution. They also fit the
-host-aware fallback budget (80% of a 24 GiB pod).
-
-[Run 40395513767](https://github.com/antflydb/antfly/actions/runs/40395513767)
-qualified the compiler/profile selection and diagnostics but timed out at
-1,800 seconds. Its previous 10 GiB caps still spent most samples on one
-compiler; the final API archive completed just before the timeout, and the
-source-owner fixture had only started. Peak summed process RSS was
-7,477,886,976 bytes; sampled anonymous memory peaked at 6,827,483,136 bytes,
-file cache at 8,177,479,680 bytes, and total cgroup memory at 14.01 GiB.
-This was active compilation, not an OOM. The tighter 9 GiB envelope retains
-measured headroom while reserving space for auxiliary work; its paired timing
-and memory qualification is pending CI. It affects only the audit's transitive
-compilation graph, not production reservations. Other compiler derivations
-retain existing claims until measured. No runner capacity or timeout was
-increased.
+By default one workspace uses both compiler slots. With `--case-workers 2`
+the audit divides both the compiler slots and the total memory budget between
+two independent Zig schedulers. If either share cannot admit the production
+graph, it runs the mutations in one relocated workspace using the full budget.
+The former 9 GiB per-step override was measured before Lite required CX16.
 
 Audit reports retain periodic active-process CPU time, state, RSS, artifact
 name and source root (including Zig response files). A timeout captures this

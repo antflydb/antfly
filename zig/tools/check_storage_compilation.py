@@ -268,18 +268,14 @@ def active_build_processes(root_pid: int, cwd: Path) -> list[dict]:
     return process_diagnostics(snapshot, root_pid, cwd)
 
 
-# Immutable Nix compiler from native run 40380791678 (glibc-linked Zig 0.17.0).
-# Its complete stripped Debug audit peaked at 7,656,402,944 bytes for the whole
-# process tree. The audit-only 9 GiB cap retains >25% above that sampled peak
-# and leaves 2 GiB for auxiliary claims inside the existing 20 GiB budget.
-# A different derivation must be measured before opting into this profile.
+# Keep the pinned CI compiler on its reproducible stripped Debug target.
 QUALIFIED_AUDIT_COMPILER = Path(
     "/nix/store/3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0/bin/zig"
 )
 
 
-def qualified_audit_memory(zig: str, jobs: int = 2) -> bool:
-    if jobs != 2 or sys.platform != "linux" or platform.machine() != "x86_64":
+def is_pinned_audit_compiler(zig: str) -> bool:
+    if sys.platform != "linux" or platform.machine() != "x86_64":
         return False
     executable = shutil.which(zig)
     return (
@@ -646,7 +642,7 @@ def main() -> None:
         type=int,
         choices=(1, 2),
         default=1,
-        help="Mutation workers (default 1); two opts into the measured Linux profile",
+        help="Maximum concurrent mutation workspaces, within the CPU and memory budgets",
     )
     catalog_mode = parser.add_mutually_exclusive_group()
     catalog_mode.add_argument("--write-control-catalog", action="store_true")
@@ -671,14 +667,9 @@ def main() -> None:
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
 
-    qualified_compiler = qualified_audit_memory(args.zig, args.jobs)
+    qualified_compiler = is_pinned_audit_compiler(args.zig)
     case_workers = args.case_workers
-    # Lite adds CX16 to the production baseline. The historical 9 GiB cap was
-    # measured without it. Use one scheduler with production claims by default.
-    if case_workers == 2 and not qualified_compiler:
-        parser.error(
-            "two mutation workers require the qualified two-slot Linux memory profile"
-        )
+    worker_max_rss = None
 
     def publish():
         with report_lock:
@@ -825,14 +816,12 @@ def main() -> None:
                         "-Dinference-optimize=debug",
                     ]
                 )
-            if case_workers == 2:
-                arguments.append("-Dnative-linux-ownership-memory=true")
+            if worker_max_rss is not None:
+                arguments.extend(["--maxrss", str(worker_max_rss)])
             command = bounded_build_command(args.zig, arguments)
             record = {
                 "case": label,
-                "memory_profile": "nix-glibc-0.17-stripped-debug"
-                if case_workers == 2
-                else "production",
+                "memory_profile": "production",
                 "status": "running",
                 "command": command,
                 "disk_free_before_bytes": shutil.disk_usage(work).free,
@@ -980,13 +969,33 @@ def main() -> None:
                 abort.set()
                 raise
 
-        if case_workers == 1:
-            run_cases(baseline, cases)
-            return
+        if case_workers == 2:
+            total = int(
+                subprocess.check_output(
+                    [
+                        sys.executable,
+                        str(ZIG_ROOT / "tools/run_bounded_zig_build.py"),
+                        "--print-max-rss",
+                    ],
+                    text=True,
+                )
+            )
+            largest = int((baseline.cwd / "zig-out/storage-audit-max-rss").read_text())
+            if args.jobs >= 2 and total // 2 >= largest:
+                worker_max_rss = total // 2
+            else:
+                print(
+                    f"Using one mutation workspace: {args.jobs} compiler slots, "
+                    f"{total} bytes available, {largest} bytes reserved per worker",
+                    flush=True,
+                )
+                case_workers = 1
 
         workers = []
         for index in range(case_workers):
-            workspace = AuditWorkspace(work / f"worker-{index}", 1)
+            workspace = AuditWorkspace(
+                work / f"worker-{index}", args.jobs // case_workers
+            )
             clone_audit_workspace(baseline, workspace)
             # Require real compiler cache hits before accepting relocation.
             # This fails closed if a future build starts embedding root paths.
@@ -999,6 +1008,10 @@ def main() -> None:
         # references so a worker's disk-pressure rollover can reclaim its work.
         shutil.rmtree(baseline.local_cache)
         shutil.rmtree(baseline.global_cache)
+        if case_workers == 1:
+            run_cases(workers[0], cases)
+            return
+
         executor = ThreadPoolExecutor(max_workers=case_workers)
         try:
             pending = [
