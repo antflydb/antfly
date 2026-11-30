@@ -6059,6 +6059,28 @@ fn tracePleResidualRuntimeSlot(self: anytype, label: []const u8, slot: usize, in
     );
 }
 
+/// Negative preflight codes precede the first possible encode. Once an
+/// encoder may have written into a frame, its failure must reach the owner.
+fn residualDispatchCompleted(comptime operation: enum { quantized_ple, rms_norm_add }, rc: c_int) !bool {
+    if (rc == 0) return true;
+    const first_encode_error: c_int = switch (operation) {
+        .quantized_ple => -15,
+        .rms_norm_add => -11,
+    };
+    if (rc < 0 and rc > first_encode_error) return false;
+    return error.MetalResidualDispatchFailed;
+}
+
+test "Metal residual fallback is limited to failures before an encode or submission" {
+    try std.testing.expect(try residualDispatchCompleted(.quantized_ple, 0));
+    try std.testing.expect(!try residualDispatchCompleted(.quantized_ple, -14));
+    try std.testing.expectError(error.MetalResidualDispatchFailed, residualDispatchCompleted(.quantized_ple, -15));
+    try std.testing.expectError(error.MetalResidualDispatchFailed, residualDispatchCompleted(.quantized_ple, -21));
+    try std.testing.expect(!try residualDispatchCompleted(.rms_norm_add, -10));
+    try std.testing.expectError(error.MetalResidualDispatchFailed, residualDispatchCompleted(.rms_norm_add, -11));
+    try std.testing.expectError(error.MetalResidualDispatchFailed, residualDispatchCompleted(.rms_norm_add, -13));
+}
+
 pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse {
         if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_early reason=no_runtime\n", .{});
@@ -6107,51 +6129,20 @@ pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?M
 
     const ple_gate_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, request.gate_linear_slot, request.hidden_size, request.ple_hidden_size);
     const ple_proj_kind = ensureQuantizedRuntimeLinearSlotPrepared(self, request.proj_linear_slot, request.ple_hidden_size, request.hidden_size);
-    if (ple_gate_kind == .q8_0 and ple_proj_kind == .q8_0) {
+    const format: ?MetalQuantFormat = if (ple_gate_kind != ple_proj_kind) null else switch (ple_gate_kind) {
+        .q8_0 => .q8_0,
+        .q4_0 => .q4_0,
+        .q4_k => .q4_k,
+        else => null,
+    };
+    if (format) |quant| {
         const out_shape = [_]i32{ @intCast(rows), @intCast(request.hidden_size) };
-        var output = try MetalTensor.deviceAllocate(
-            @ptrCast(runtime),
-            rows * request.hidden_size * @sizeOf(f32),
-            .private,
-            &out_shape,
-        );
-        errdefer output.deinit();
-        const rc = termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
-            runtime,
-            request.hidden.deviceHandle(),
-            request.hidden.deviceByteOffset(),
-            request.ple.deviceHandle(),
-            request.ple.deviceByteOffset(),
-            request.gate_linear_slot,
-            request.proj_linear_slot,
-            request.post_norm_slot,
-            rows,
-            request.hidden_size,
-            request.ple_hidden_size,
-            request.eps,
-            @backingInt(request.activation),
-            output.deviceHandle(),
-            output.deviceByteOffset(),
-        );
-        if (rc == 0) return output;
-        if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_direct_q8 rc={d}\n", .{rc});
-        output.deinit();
-    }
-    if ((ple_gate_kind == .q4_0 and ple_proj_kind == .q4_0) or
-        (ple_gate_kind == .q4_k and ple_proj_kind == .q4_k))
-    {
-        const ple_format: MetalQuantFormat = if (ple_gate_kind == .q4_0) .q4_0 else .q4_k;
-        const out_shape = [_]i32{ @intCast(rows), @intCast(request.hidden_size) };
-        var output = try MetalTensor.deviceAllocate(
-            @ptrCast(runtime),
-            rows * request.hidden_size * @sizeOf(f32),
-            .private,
-            &out_shape,
-        );
+        const elements = try std.math.mul(usize, rows, request.hidden_size);
+        var output = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, elements, @sizeOf(f32)), .private, &out_shape);
         errdefer output.deinit();
         const rc = termite_metal_decode_runtime_apply_ple_residual_quantized_device(
             runtime,
-            @backingInt(ple_format),
+            @backingInt(quant),
             request.hidden.deviceHandle(),
             request.hidden.deviceByteOffset(),
             request.ple.deviceHandle(),
@@ -6167,8 +6158,8 @@ pub fn decoderRuntimeApplyPleResidualDevice(self: anytype, request: anytype) !?M
             output.deviceHandle(),
             output.deviceByteOffset(),
         );
-        if (rc == 0) return output;
-        if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_direct_quantized kind={s} rc={d}\n", .{ @tagName(ple_gate_kind), rc });
+        if (try residualDispatchCompleted(.quantized_ple, rc)) return output;
+        if (tracePleResidualRuntimeEnabled()) std.debug.print("metal_graph_fusion_trace: ple_residual runtime_direct_quantized kind={s} rc={d}\n", .{ @tagName(quant), rc });
         output.deinit();
     }
 
@@ -10102,7 +10093,7 @@ pub fn decoderRuntimeApplyRmsNormAdd(self: anytype, request: anytype, stats: any
             output_device.deviceHandle(),
             output_device.deviceByteOffset(),
         );
-        if (device_rc == 0) return output_device;
+        if (try residualDispatchCompleted(.rms_norm_add, device_rc)) return output_device;
         output_device.deinit();
     }
 
@@ -34921,9 +34912,16 @@ fn testAttentionResidualHostCopyback(comptime tl2: bool) !void {
             @intCast(view.config.bmm),
         );
     try std.testing.expectEqual(@as(c_int, 0), prepare_rc);
-    const rc = termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, &input, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
-    try std.testing.expectEqual(@as(c_int, 0), rc);
-    for (output, residual) |actual, r| try std.testing.expectApproxEqAbs(dot + r, actual, 1e-4);
+    const cold = runtimeMemorySnapshot(runtime);
+    for (0..2) |_| {
+        const rc = termite_metal_decode_runtime_apply_attention_residual_ternary_slot(runtime, &input, none, 0, none, &residual, dim, dim, 1e-5, output.ptr);
+        try std.testing.expectEqual(@as(c_int, 0), rc);
+        for (output, residual) |actual, r| try std.testing.expectApproxEqAbs(dot + r, actual, 1e-4);
+        const warm = runtimeMemorySnapshot(runtime);
+        // Without pre/post normalization only the projected value needs a slot.
+        try std.testing.expectEqual(cold.graph_plan_slots + 1, warm.graph_plan_slots);
+        try std.testing.expectEqual(cold.graph_plan_allocations + 1, warm.graph_plan_allocations);
+    }
     try std.testing.expectEqual(@as(f32, 12345), backing[0]);
     try std.testing.expectEqual(@as(f32, -12345), backing[dim + 1]);
 }
@@ -40283,6 +40281,7 @@ test "metal native PLE residual q8_0 single row matches decomposed device path" 
     const hidden_shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
     var combined = try MetalTensor.deviceAllocate(runtime, rows * hidden_size * @sizeOf(f32), .private, &hidden_shape);
     defer combined.deinit();
+    const before_slots = runtimeMemorySnapshot(runtime).graph_plan_slots;
     try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
         runtime,
         hidden.deviceHandle(),
@@ -40300,6 +40299,8 @@ test "metal native PLE residual q8_0 single row matches decomposed device path" 
         combined.deviceHandle(),
         combined.deviceByteOffset(),
     ));
+
+    try std.testing.expectEqual(before_slots + 4, runtimeMemorySnapshot(runtime).graph_plan_slots);
 
     var stats: ops.NativeQuantTimingStats = .{};
     var gate = (try decoderRuntimeApplyLinear(&provider, .{
