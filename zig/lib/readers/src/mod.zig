@@ -44,8 +44,12 @@ fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
 }
 
 fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
+    return readClassifiedHttpError(alloc, status, capability_stale, body, document_failure.capacityReason(alloc, status, body, retry_after_ms));
+}
+
+fn readClassifiedHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8, capacity: ?document_failure.CapacityReason) anyerror {
     if (status == 413) return error.ReaderRequestTooLarge;
-    if (document_failure.captureCapacityRefusal(alloc, status, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
+    if (capacity != null) return error.InferenceCapacityUnavailable;
     if (status == 400) {
         if (document_failure.recognized(alloc, body)) |failure| {
             if (failure.cause) |cause| switch (cause) {
@@ -66,7 +70,9 @@ pub fn recordAdmissionRetryAfter(response: httpx.Response, io: std.Io, retry_aft
 
 fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
     var delay: ?u64 = null;
-    const cause = readAntflyHttpError(alloc, &delay, response.status.code, responseCapabilityStale(response), response.body orelse "");
+    const body = response.body orelse "";
+    const capacity = document_failure.capacityReason(alloc, response.status.code, body, &delay);
+    const cause = readClassifiedHttpError(alloc, response.status.code, responseCapabilityStale(response), body, capacity);
     recordAdmissionRetryAfter(response, io, &delay);
     if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
         if (retry_after_ms) |out| if (delay) |ms| {
@@ -75,8 +81,8 @@ fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.I
     }
     // Bodies, URLs and arbitrary header values may contain private input.
     // Restrict correlation to the two ID formats used by hosted ingress.
-    std.log.info("remote reader failure status={d} cause={s} request_id={s} retry_after_ms={?d}", .{
-        response.status.code, @errorName(cause), readerRequestId(response.headers.get("X-Request-ID")), delay,
+    std.log.info("remote reader failure status={d} cause={s} capacity_reason={s} request_id={s} retry_after_ms={?d}", .{
+        response.status.code, @errorName(cause), if (capacity) |reason| @tagName(reason) else "-", readerRequestId(response.headers.get("X-Request-ID")), delay,
     });
     return cause;
 }
