@@ -1636,7 +1636,7 @@ pub const Pool = struct {
         const facts = try self.allocator.alloc(route.Binding, graph.nodeCount());
         defer self.allocator.free(facts);
         for (facts, 0..) |*fact, node| fact.* = selected.binding(self, @intCast(node), selected.inputs.entries);
-        var owned = (try preparation.select(.{ .allocator = self.allocator, .graph = graph, .reachable = reachable, .plan = &self.plan, .backends = self.backends, .node_facts = facts, .execution_profile = self.region_execution_profile })) orelse return;
+        var owned = (try preparation.select(.{ .allocator = self.allocator, .graph = graph, .reachable = reachable, .plan = &self.plan, .backends = self.backends, .node_facts = facts, .dispatch_requirements = (self.root_pool orelse self).metal_dispatch_requirements, .execution_profile = self.region_execution_profile })) orelse return;
         errdefer owned.deinit();
         if (owned.owners.len == 0) {
             // Keep cold readiness watches so legacy slot warming forces a new

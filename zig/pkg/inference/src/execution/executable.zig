@@ -4745,16 +4745,23 @@ test "Metal standalone attention projection uses the pinned dense slot and retai
 }
 
 test "Metal interior QKV publishes three ordered projections into their frame slots" {
-    try checkInteriorQkv(1, false);
-    try checkInteriorQkv(128, false);
+    try checkInteriorQkv(1, .independent);
+    try checkInteriorQkv(128, .independent);
 }
 
 test "Metal grouped projection slices share an assigned decoder frame" {
-    try checkInteriorQkv(1, true);
-    try checkInteriorQkv(128, true);
+    try checkInteriorQkv(1, .grouped_head);
+    try checkInteriorQkv(128, .grouped_head);
 }
 
-fn checkInteriorQkv(comptime rows: usize, comptime grouped: bool) !void {
+test "Metal interior grouped QKV publishes its three outputs before their downstream consumer" {
+    try checkInteriorQkv(1, .grouped_interior);
+    try checkInteriorQkv(128, .grouped_interior);
+}
+
+fn checkInteriorQkv(comptime rows: usize, comptime form: enum { independent, grouped_head, grouped_interior }) !void {
+    const grouped = form != .independent;
+    const output_count = if (form == .grouped_head) 3 else 4;
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -4805,7 +4812,7 @@ fn checkInteriorQkv(comptime rows: usize, comptime grouped: bool) !void {
         for (&nodes, 0..) |*node, i| node.* = try builder.sliceLastDim(projection, @intCast(i * width), @intCast((i + 1) * width));
     } else for (&nodes, weights) |*node, weight| node.* = try builder.linearNoBias(x, weight.node_id, rows, width, width);
     for (nodes) |node| try graph.markOutput(node);
-    if (!grouped) try graph.markOutput(try builder.add(nodes[0], nodes[2]));
+    if (output_count == 4) try graph.markOutput(try builder.add(nodes[0], nodes[2]));
     var program = try ModelProgram.init(a, &graph, &bindings);
     defer program.deinit();
     var immutable: [3]route.InputBinding = undefined;
@@ -4917,7 +4924,7 @@ fn checkInteriorQkv(comptime rows: usize, comptime grouped: bool) !void {
         const dispatch = result.stats.assigned_regions orelse return error.MissingRegionDispatch;
         try std.testing.expectEqual(@as(u64, 1), dispatch.accepted_callbacks);
         try std.testing.expectEqual(@as(u64, if (grouped) 6 else 3), dispatch.covered_callback_nodes);
-        for (result.outputs, ([_]f32{ 2, 3, 4, 6 })[0..if (grouped) 3 else 4]) |output, factor| {
+        for (result.outputs, ([_]f32{ 2, 3, 4, 6 })[0..output_count]) |output, factor| {
             const actual = try cb.toFloat32(output, a);
             defer a.free(actual);
             try std.testing.expectEqual(@as(usize, rows * width), actual.len);
@@ -4928,7 +4935,7 @@ fn checkInteriorQkv(comptime rows: usize, comptime grouped: bool) !void {
             transferred = true;
         }
     }
-    for (held.?.outputs, ([_]f32{ 1, 1.5, 2, 3 })[0..if (grouped) 3 else 4]) |output, expected| {
+    for (held.?.outputs, ([_]f32{ 1, 1.5, 2, 3 })[0..output_count]) |output, expected| {
         const actual = try cb.toFloat32(output, a);
         defer a.free(actual);
         for (actual) |v| try std.testing.expectEqual(expected, v);

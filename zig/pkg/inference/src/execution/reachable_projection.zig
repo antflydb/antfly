@@ -74,6 +74,7 @@ fn materializeRegionViews(pool: anytype, owners: []const *const @import("region_
     if (pending.items.len == 0) return;
     const plan = &pool.plan;
     const old = plan.allocations.len;
+    if (plan.allocation_enabled.len != 0 and plan.allocation_enabled.len != old) return error.InvalidBufferPlan;
     const length = try std.math.add(usize, old, pending.items.len);
     if (length > buffers.invalid_allocation) return error.TooManyPhysicalAllocations;
     const enabled: []bool = if (plan.allocation_enabled.len != 0) try pool.allocator.alloc(bool, length) else &.{};

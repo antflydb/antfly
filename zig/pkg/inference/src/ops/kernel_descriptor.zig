@@ -598,12 +598,44 @@ fn projectionConcatLeaves(graph: *const ml.graph.Graph, node: ml.graph.NodeId, r
 /// matcher. Execution values, liveness, scheduling and backend policy remain
 /// obligations of the receiving owner.
 pub const ProjectionSliceSelection = struct {
+    strict_shapes: bool = false,
     context: *anyopaque,
     find: *const fn (*anyopaque, ml.graph.NodeId, usize, usize) ?ml.graph.NodeId,
 };
 
 pub fn groupedProjectionHead(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId) ?ProjectionHead {
     return groupedProjectionHeadWithSelection(graph, linear_id, null);
+}
+
+fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
+    if (id >= graph.nodeCount()) return false;
+    const node = graph.node(id);
+    if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear) return false;
+    const slice = node.op.slice;
+    return slice.num_axes == 2 and slice.starts[0] == 0 and slice.limits[0] == graph.node(linear).output_shape.dim(0) and
+        slice.strides[0] == 1 and slice.strides[1] == 1 and slice.starts[1] == start and slice.limits[1] == end;
+}
+
+/// Recheck just the three outputs selected by the partition's tuned schedule.
+/// Other regions and unreachable slices do not participate in this projection.
+pub fn groupedProjectionForOutputs(graph: *const ml.graph.Graph, linear: ml.graph.NodeId, outputs: [3]ml.graph.NodeId) ?ProjectionHead {
+    const Selection = struct {
+        graph: *const ml.graph.Graph,
+        outputs: [3]ml.graph.NodeId,
+        fn find(raw: *anyopaque, producer: ml.graph.NodeId, start: usize, end: usize) ?ml.graph.NodeId {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            for (self.outputs) |id| if (projectionSliceMatches(self.graph, id, producer, start, end)) return id;
+            return null;
+        }
+    };
+    var chosen = Selection{ .graph = graph, .outputs = outputs };
+    const head = groupedProjectionHeadWithSelection(graph, linear, .{ .context = &chosen, .find = Selection.find, .strict_shapes = true }) orelse return null;
+    if (!std.mem.eql(ml.graph.NodeId, &outputs, &head.outputs)) return null;
+    for (head.linears, 0..) |descriptor, i| {
+        if (descriptor.output_shape.dtype != .f32 or descriptor.input_shapes[0].dtype != .f32 or descriptor.input_shapes[1].dtype != .f32 or
+            std.mem.indexOfScalar(ml.graph.NodeId, head.weights[0..i], head.weights[i]) != null) return null;
+    }
+    return head;
 }
 
 pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_id: ml.graph.NodeId, selection: ?ProjectionSliceSelection) ?ProjectionHead {
@@ -615,7 +647,8 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
     const rows = std.math.cast(usize, linear.output_shape.dim(0)) orelse return null;
     const total = std.math.cast(usize, linear.output_shape.dim(1)) orelse return null;
     if (rows == 0 or total == 0) return null;
-    if (selection == null and (attrs.rows != rows or attrs.out_dim != total)) return null;
+    const strict = if (selection) |chosen| chosen.strict_shapes else true;
+    if (strict and (attrs.rows != rows or attrs.out_dim != total)) return null;
     var result = ProjectionHead{ .form = .grouped_qkv, .count = 3, .input = linear.inputs[0], .entry = linear_id };
     var leaves: [3]ml.graph.NodeId = undefined;
     var count: usize = 0;
@@ -628,16 +661,13 @@ pub fn groupedProjectionHeadWithSelection(graph: *const ml.graph.Graph, linear_i
         const columns = std.math.cast(usize, shape.dim(0)) orelse return null;
         const end = std.math.add(usize, cursor, columns) catch return null;
         var found: ?ml.graph.NodeId = if (selection) |chosen| chosen.find(chosen.context, linear_id, cursor, end) else null;
-        if (selection == null) for (graph.nodes.items, 0..) |node, id| {
-            if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear_id) continue;
-            const slice = node.op.slice;
-            if (slice.num_axes != 2 or slice.starts[0] != 0 or slice.limits[0] != rows or slice.strides[0] != 1 or slice.strides[1] != 1 or
-                slice.starts[1] != cursor or slice.limits[1] != end) continue;
+        if (selection == null) for (0..graph.nodeCount()) |id| {
+            if (!projectionSliceMatches(graph, @intCast(id), linear_id, cursor, end)) continue;
             if (found != null) return null;
             found = @intCast(id);
         };
         const output = found orelse return null;
-        if (!result.source(graph, index, weight, output, rows, attrs.in_dim, columns, selection == null) or !result.append(output)) return null;
+        if (!result.source(graph, index, weight, output, rows, attrs.in_dim, columns, strict) or !result.append(output)) return null;
         cursor = end;
     }
     if (cursor != total or result.linears[1].operation.linear.out_dim != result.linears[2].operation.linear.out_dim) return null;

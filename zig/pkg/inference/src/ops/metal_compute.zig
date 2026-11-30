@@ -11965,7 +11965,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (owned.vtable != &DenseProjectionRegion.table and owned.vtable != &DenseProjectionRegion.cache_row_table) return false;
         const self: *const DenseProjectionRegion = @ptrCast(@alignCast(owned.context));
         if (@as(*anyopaque, @ptrCast(self.compute)) != ctx or self.count < 2 or self.count > 3 or
-            owned.entry_node != self.nodes[0] or owned.vtable != self.dispatchTable()) return false;
+            owned.entry_node != (self.deferred_entry orelse self.nodes[0]) or owned.vtable != self.dispatchTable()) return false;
         const need = owned.requirements;
         if (need.dispatch_workspace.byte_size != self.scratch_bytes or need.dispatch_workspace.host_byte_size != 0 or
             need.preparation_workspace.byte_size != 0 or need.preparation_workspace.host_byte_size != 0) return false;
@@ -12810,6 +12810,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         allocator: std.mem.Allocator,
         compute: *MetalCompute,
         count: usize,
+        deferred_entry: ?ml.graph.NodeId = null,
         nodes: [6]ml.graph.NodeId,
         inputs: [7]ml.graph.NodeId,
         input_count: usize = 1,
@@ -13075,7 +13076,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (pack.count != semantic.count) return error.PreparedProjectionSourceChanged;
             break :expected pack;
         } else expected: {
-            if (!(semantic.transposed_weights or (ordinary and semantic.form == .grouped_qkv)) or (!ordinary and rows != 1)) return null;
+            if (!semantic.transposed_weights or (!ordinary and rows != 1)) return null;
             break :expected null;
         };
         if (request.node_facts.len != request.graph.nodeCount() or request.reachable.len != request.graph.nodeCount()) return error.InvalidRegionOrder;
@@ -13102,7 +13103,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const items = try request.allocator.alloc(region.Owned, 1);
         errdefer request.allocator.free(items);
-        if (try prepareProjectionOwner(self, request, &semantic, covered[0..covered_count], positions, expected)) |owner| {
+        if (try prepareProjectionOwner(self, request, &semantic, covered[0..covered_count], positions, expected, null)) |owner| {
             items[0] = owner;
             return .{ .allocator = request.allocator, .items = items };
         }
@@ -13110,12 +13111,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return null;
     }
 
-    fn prepareProjectionOwner(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare, semantic: *const ops.kernel_descriptor.ProjectionHead, covered: []const ml.graph.NodeId, positions: []const u32, expected: ?ProjectionPack.Request) !?@import("../execution/region_route.zig").Owned {
+    const ProjectionWatches = struct {
+        slots: *std.ArrayList(DenseRegionReadiness.Entry),
+        packs: *std.ArrayList(DenseRegionReadiness.Pack),
+    };
+
+    fn prepareProjectionOwner(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare, semantic: *const ops.kernel_descriptor.ProjectionHead, covered: []const ml.graph.NodeId, positions: []const u32, expected: ?ProjectionPack.Request, watches: ?ProjectionWatches) !?@import("../execution/region_route.zig").Owned {
         const route = @import("../execution/kernel_route.zig");
         const covered_count = covered.len;
         const rows = semantic.linears[0].operation.linear.rows;
         const ordinary = request.execution_profile == .unknown;
-        const entry = covered[0];
+        const entry = if (ordinary and semantic.form == .grouped_qkv) semantic.entry else covered[0];
         if (positions[semantic.input] >= positions[entry]) return null;
         const table: *const ops.ComputeBackend.VTable = @ptrCast(@alignCast(request.implementation.table));
         const owner = try request.allocator.create(DenseProjectionRegion);
@@ -13123,6 +13129,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var transferred = false;
         defer if (!transferred) DenseProjectionRegion.deinit(owner);
         if (ordinary) owner.frame_program = request.graph;
+        if (entry != covered[0]) owner.deferred_entry = entry;
         @memcpy(owner.nodes[0..covered_count], covered[0..covered_count]);
         owner.inputs[0] = semantic.input;
         var members: [3]ProjectionPackSlot = undefined;
@@ -13136,6 +13143,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 facts[2] = request.node_facts[bias];
             }
             const bytes = try std.math.mul(usize, descriptor.elements(), @sizeOf(f32));
+            if (watches) |watch| {
+                const source = facts[1].tensor;
+                if (source.implementation.context != request.implementation.context or !acceptsPhysicalImplementation(source.implementation.table)) return null;
+                const key = assignedDenseLinearKey(descriptor.operation.linear, source.value, null) orelse return null;
+                const slot = self.assignedDenseLinearSlot(key);
+                try watch.slots.append(request.allocator, .{ .key = key, .slot = slot, .declaration = if (slot) |value| self.provider_impl.privateSlotDeclaration(.linear, value) else 0 });
+            }
             const output_node = semantic.outputs[index];
             const output = route.OutputSlot{ .allocation = 0, .node = output_node, .epoch = 0, .logical = descriptor.output_shape, .writable_bytes = bytes };
             owner.linears[index] = (try PreparedDenseLinear.prepareRegion(self, .{ .allocator = request.allocator, .implementation = request.implementation, .descriptor = &descriptor, .inputs = facts[0..descriptor.input_count], .output = output }, table)) orelse return null;
@@ -13155,7 +13169,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const actual = self.projectionPackRequest(members[0..semantic.count]) orelse return null;
             if (expected) |pinned| {
                 if (!std.meta.eql(actual, pinned)) return null;
-            } else if (!self.hasInstalledProjectionPack(actual)) return null;
+            } else {
+                const available = self.hasInstalledProjectionPack(actual);
+                if (watches) |watch| try watch.packs.append(request.allocator, .{ .request = actual, .available = available });
+                if (!available) return null;
+            }
             owner.packed_request = actual;
             owner.scratch_bytes = try (try actual.layout()).outputBytes(rows);
         }
@@ -13644,7 +13662,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 count += 1;
             }
             if (count != nodes.len) return null;
-            return prepareProjectionOwner(compute, request, &head, ordered[0..count], positions, null);
+            return prepareProjectionOwner(compute, request, &head, ordered[0..count], positions, null, null);
         }
 
         fn destroyRegion(raw: *anyopaque) void {
@@ -13654,6 +13672,40 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         const table: region.Owned.VTable = .{ .matches = matches, .validate = validate, .dispatch = dispatch, .deinit = destroyRegion };
     };
+
+    fn appendGroupedFrameProjections(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare, positions: []const u32, watches: ProjectionWatches, result: *std.ArrayList(@import("../execution/region_route.zig").Owned)) !void {
+        const schedule = @import("../execution/region_schedule.zig");
+        var local: ?schedule.DeferralAnalysis = null;
+        defer if (local) |analysis| analysis.deinit(request.allocator);
+        groups: for (request.dispatch_requirements) |requirement| {
+            if (requirement != .qkv or requirement.qkv.intermediates == null) continue;
+            const qkv = requirement.qkv;
+            const slice = request.graph.node(qkv.outputs[0]);
+            if (slice.op != .slice or slice.num_inputs != 1) continue;
+            const head = ops.kernel_descriptor.groupedProjectionForOutputs(request.graph, slice.inputs[0], qkv.outputs) orelse continue;
+            if (head.input != qkv.input or !std.mem.eql(ml.graph.NodeId, &head.weights, &qkv.weights)) continue;
+            var ordered = head.covered;
+            const nodes = ordered[0..head.covered_count];
+            for (nodes) |id| if (!qkv.covers(id) or !schedule.isPartitionMember(id, request.partition_nodes, positions)) continue :groups;
+            const analysis = try schedule.DeferralAnalysis.get(request.deferral_analysis orelse &local, request.allocator, request.graph, request.reachable);
+            for (qkv.intermediates.?) |id| {
+                if (std.mem.indexOfScalar(ml.graph.NodeId, request.graph.outputs.items, id) != null) continue :groups;
+                // The tuned schedule already checked all consumers of the joined linear.
+                // A separately used concatenation must still publish its original value.
+                if (id != head.entry and analysis.use_counts[id] != 1) continue :groups;
+            }
+            std.mem.sort(ml.graph.NodeId, nodes, positions, struct {
+                fn before(order: []const u32, lhs: ml.graph.NodeId, rhs: ml.graph.NodeId) bool {
+                    return order[lhs] < order[rhs];
+                }
+            }.before);
+            if (try prepareProjectionOwner(self, request, &head, nodes, positions, null, watches)) |owner| {
+                var owned = owner;
+                errdefer owned.deinit();
+                try result.append(request.allocator, owned);
+            }
+        }
+    }
 
     fn prepareDenseProjectionRegions(ctx: *anyopaque, request: @import("../execution/region_route.zig").Prepare) !?@import("../execution/region_route.zig").OwnedList {
         const region = @import("../execution/region_route.zig");
@@ -13667,9 +13719,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         } else if (request.execution_profile != .synchronous) return null;
         if (request.policy_key == 2) return prepareSemanticProjectionRegions(self, request);
         if (request.policy_key != 1) return null;
-        if (ordinary and request.graph.outputs.items.len == 3 and request.graph.node(request.graph.outputs.items[0]).op == .slice) {
-            if (try prepareSemanticProjectionRegions(self, request)) |group| return group;
-        }
         if (request.graph.outputs.items.len == 2) switch (request.graph.node(request.graph.outputs.items[0]).op) {
             .dot_general, .add, .fused_elem_add => if (try prepareSemanticProjectionRegions(self, request)) |pair| return pair,
             else => {},
@@ -13694,6 +13743,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer watched.deinit(request.allocator);
         var packs: std.ArrayList(DenseRegionReadiness.Pack) = .empty;
         defer packs.deinit(request.allocator);
+        if (ordinary) try self.appendGroupedFrameProjections(request, positions, .{ .slots = &watched, .packs = &packs }, &result);
         for (request.partition_nodes) |node| {
             const descriptor = DenseProjectionRegion.candidate(request.graph, node) orelse continue;
             const weight = request.graph.node(node).inputs[1];
