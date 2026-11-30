@@ -4225,7 +4225,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, checkedTransactionRoute(std.testing.allocator, source, "rows", decision, true, 7));
             // Exercise both ends of the routed batch dispatch. Replace the
             // leader catalog after the caller issues its fence, before proposal.
-            const writes = @import("table_writes.zig");
+            const writes = test_owner_root.antfly_sources.table_writes;
             const types = @import("antfly_local_sources").storage_db_types;
             const Probe = struct {
                 source: *writes.ProvisionedTableWriteSource,

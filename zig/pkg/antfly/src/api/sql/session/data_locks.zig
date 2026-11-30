@@ -246,7 +246,7 @@ pub fn observe(server: *Server, a: A, context: operation.RequestContext, table: 
             // Resume only the immutable native query, not SQL evaluation or
             // effect allocation. Owner publication can briefly fence a read
             // immediately after the preceding lock effect was committed.
-            const operational = @import("../../table_reads.zig").normalizeDistributedQueryOperationalError(err);
+            const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
             if ((!retryOwnerAdmission(err) and operational != error.DistributedQueryUnavailable) or attempt == 8) return err;
             try pauseAdmission(server, context, attempt);
             attempt += 1;
@@ -843,7 +843,6 @@ test "SQL native lock observation retains captured group independently of shard 
 
 test "SQL relation lifetime native frozen lock delivery reaches the receiving owner before ABORT fallback" {
     const P = local.common_topology_records.RelationPersistence;
-    const writes = @import("../../table_writes.zig");
     const Probe = struct {
         deliveries: usize = 0,
         metadata_reads: usize = 0,
@@ -891,7 +890,7 @@ test "SQL relation lifetime native frozen lock delivery reaches the receiving ow
     var server: Server = undefined;
     server.cfg = .{ .deployment_mode = .standalone };
     server.source = .{ .ptr = &probe, .vtable = &.{ .status = Probe.status, .system_catalog = Probe.catalog } };
-    server.table_writes = writes.TableWriteSource{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.write } };
+    server.table_writes = .{ .ptr = &probe, .vtable = &.{ .batch = Probe.batch, .batch_group_local = Probe.write } };
     // Real submission must defer to the receiving native boundary, which has
     // the actual sealed state; the API has no authority to guess its absence.
     try submitOnce(&server, std.testing.allocator, .{}, "rows", probe.expected);

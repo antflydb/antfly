@@ -228,16 +228,16 @@ class BuildFailureEvidence(unittest.TestCase):
     def test_contract_reuses_both_caches_when_disk_has_headroom(self):
         self.exercise_contract_cache(low_disk=False)
 
-    def test_measured_audit_selects_only_its_qualified_profile(self):
+    def test_default_audit_keeps_production_claims_on_the_qualified_compiler(self):
         with mock.patch.object(
             measurement, "qualified_audit_memory", return_value=True
         ):
-            self.exercise_contract_cache(low_disk=False, measured_memory=True)
+            self.exercise_contract_cache(low_disk=False, qualified_compiler=True)
 
     def test_disk_pressure_rollover_discards_both_caches_and_keeps_mutations(self):
         self.exercise_contract_cache(low_disk=True)
 
-    def exercise_contract_cache(self, *, low_disk, measured_memory=False):
+    def exercise_contract_cache(self, *, low_disk, qualified_compiler=False):
         expected = (
             ("cold", set()),
             ("warm", set()),
@@ -287,8 +287,9 @@ class BuildFailureEvidence(unittest.TestCase):
             self.assertNotIn("--global-cache-dir", command)
             self.assertEqual(env["ZIG_LOCAL_CACHE_DIR"], ".zig-cache")
             self.assertIn("-Dstrip=true", command)
-            if measured_memory:
-                self.assertIn("-Dnative-linux-ownership-memory=true", command)
+            self.assertNotIn("-Dnative-linux-ownership-memory=true", command)
+            if qualified_compiler:
+                self.assertIn("-j2", command)
                 self.assertIn("-Dcpu=baseline", command)
                 self.assertIn("-Dcuda=false", command)
                 self.assertIn("-Dinference-optimize=debug", command)
@@ -369,8 +370,6 @@ class BuildFailureEvidence(unittest.TestCase):
                         "check_storage_compilation.py",
                         "--report",
                         str(report),
-                        "--case-workers",
-                        "1",
                     ],
                 ),
                 mock.patch.object(
@@ -721,6 +720,7 @@ class ParallelAuditIsolation(unittest.TestCase):
         )
 
         def fake_build(command, cwd, *, progress, env, **kwargs):
+            self.assertIn("-Dnative-linux-ownership-memory=true", command)
             self.assertEqual(command[command.index("--build-file") + 1], "./build.zig")
             current = {
                 source
@@ -797,7 +797,13 @@ class ParallelAuditIsolation(unittest.TestCase):
                 mock.patch.object(
                     sys,
                     "argv",
-                    ["check_storage_compilation.py", "--report", str(report)],
+                    [
+                        "check_storage_compilation.py",
+                        "--report",
+                        str(report),
+                        "--case-workers",
+                        "2",
+                    ],
                 ),
             ):
                 if dirty_clone:

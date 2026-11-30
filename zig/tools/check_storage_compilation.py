@@ -645,7 +645,8 @@ def main() -> None:
         "--case-workers",
         type=int,
         choices=(1, 2),
-        help="Parallel mutation workers; two requires the measured Linux profile",
+        default=1,
+        help="Mutation workers (default 1); two opts into the measured Linux profile",
     )
     catalog_mode = parser.add_mutually_exclusive_group()
     catalog_mode.add_argument("--write-control-catalog", action="store_true")
@@ -667,12 +668,14 @@ def main() -> None:
     records = []
     report_lock = threading.RLock()
     abort = threading.Event()
-    measured_memory = qualified_audit_memory(args.zig, args.jobs)
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
 
-    case_workers = args.case_workers or (2 if measured_memory else 1)
-    if case_workers == 2 and not measured_memory:
+    qualified_compiler = qualified_audit_memory(args.zig, args.jobs)
+    case_workers = args.case_workers
+    # Lite adds CX16 to the production baseline. The historical 9 GiB cap was
+    # measured without it. Use one scheduler with production claims by default.
+    if case_workers == 2 and not qualified_compiler:
         parser.error(
             "two mutation workers require the qualified two-slot Linux memory profile"
         )
@@ -814,22 +817,21 @@ def main() -> None:
                 "--cache-dir",
                 ".zig-cache",
             ]
-            if measured_memory:
-                # Keep every qualified axis explicit; other compiler/profile
-                # combinations retain the production reservations unchanged.
+            if qualified_compiler:
                 arguments.extend(
                     [
-                        "-Dnative-linux-ownership-memory=true",
                         "-Dcpu=baseline",
                         "-Dcuda=false",
                         "-Dinference-optimize=debug",
                     ]
                 )
+            if case_workers == 2:
+                arguments.append("-Dnative-linux-ownership-memory=true")
             command = bounded_build_command(args.zig, arguments)
             record = {
                 "case": label,
                 "memory_profile": "nix-glibc-0.17-stripped-debug"
-                if measured_memory
+                if case_workers == 2
                 else "production",
                 "status": "running",
                 "command": command,

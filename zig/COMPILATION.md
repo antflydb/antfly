@@ -403,9 +403,12 @@ completed its cold build in 1,364.871 seconds (1,637.813 CPU seconds), with a
 1,800 seconds with a similar 7.47 GB peak. Both used the immutable Nix
 `3swwykg6la02jblm03z3s4fxhiqdmpsm-zig-0.17.0` compiler, linked to glibc.
 
-For that exact compiler on native x86_64 Linux, the audit tool explicitly
-selects baseline GNU Debug, stripped symbols, CPU inference, and Debug inference
-dependencies. Its overlay caps larger reservations at **9 GiB per compile**,
+On that compiler the audit requests baseline GNU Debug, stripped symbols, CPU
+inference and Debug inference dependencies. Lite now adds CX16 to the baseline.
+The default runs one mutation at a time with two compiler slots sharing the
+production memory budget. The older `--case-workers 2` profile requires the
+exact CPU features used in the measurement. Its overlay caps larger
+reservations at **9 GiB per compile**,
 retains smaller authored claims, and keeps the **20 GiB** aggregate admission
 budget and **two-job** limit. The cap is over 25% above the largest sampled
 whole-build process RSS. Two large claims leave **2 GiB** for ready auxiliary
