@@ -9666,6 +9666,7 @@ pub const CudaCompute = struct {
     pub const AttentionMatchRepeatScope = struct {
         compute: *CudaCompute,
         previous: @FieldType(kernels_mod.KernelModule, "gqa_prefill_profile"),
+        workspace: ?*@import("../../execution/stream_workspace.zig").Scope,
         pub fn begin(cb: *const ops.ComputeBackend, split: bool, max_queries: usize, control: AttentionMatchControl) !AttentionMatchRepeatScope {
             const owner = attentionMatchReceiver(cb) orelse return error.UnsupportedCompactionQueryRoute;
             const scope = try owner.beginAttentionMatchRepeat(split, max_queries);
@@ -9686,8 +9687,13 @@ pub const CudaCompute = struct {
             scope.compute.kernels.attention_match_repeat_split = false;
             scope.compute.kernels.attention_match_repeat_check_ctx = null;
             scope.compute.kernels.attention_match_repeat_check_fn = null;
-            // cuMemFree fences this allocation; failed frees remain charged.
-            scope.compute.kernels.attention_match_repeat_scratch.free(&scope.compute.ctx);
+            const scratch = &scope.compute.kernels.attention_match_repeat_scratch;
+            if (scratch.ptr != 0) {
+                if (scope.workspace) |workspace| workspace.release(scratch.ptr);
+                // A bound bank stays with its stream owner. An ordinary bank
+                // fences its own last use and remains charged on failed free.
+                scratch.free(&scope.compute.ctx);
+            }
         }
     };
 
@@ -9701,9 +9707,16 @@ pub const CudaCompute = struct {
         if (split) {
             if (self.kernels.gqa_repeat_split_scores == null or self.kernels.gqa_repeat_split_coefficients == null or
                 self.kernels.gqa_repeat_split_values == null) return error.UnsupportedCompactionQueryRoute;
-            scratch = try buffer_mod.DeviceBuffer.alloc(&self.ctx, try kernels_mod.attentionMatchSplitScratchBytes(max_queries));
+            const bytes = try kernels_mod.attentionMatchSplitScratchBytes(max_queries);
+            scratch = if (self.execution_scope != null and self.execution_scope.?.isBound())
+                try allocScopedDeviceBuffer(self, self.execution_scope.?, bytes, .operation_scratch)
+            else blk: {
+                const bank = try buffer_mod.DeviceBuffer.allocWithPurpose(&self.ctx, bytes, .command_workspace);
+                if (self.execution_scope) |workspace| workspace.recordScratchAllocation(bytes, bank.ptr);
+                break :blk bank;
+            };
         }
-        const scope = AttentionMatchRepeatScope{ .compute = self, .previous = self.kernels.gqa_prefill_profile };
+        const scope = AttentionMatchRepeatScope{ .compute = self, .previous = self.kernels.gqa_prefill_profile, .workspace = self.execution_scope };
         self.kernels.gqa_prefill_profile = .tiled_f16_exact;
         self.kernels.attention_match_repeat = true;
         self.kernels.attention_match_repeat_launches = 0;
@@ -40808,6 +40821,37 @@ test "attention match repeat scope restores profile on error" {
     compute.kernels.gqa_repeat_hd512 = null;
     try std.testing.expectError(error.UnsupportedCompactionQueryRoute, compute.beginAttentionMatchRepeat(false, 256));
     try std.testing.expectEqual(@FieldType(kernels_mod.KernelModule, "gqa_prefill_profile").required_fast, compute.kernels.gqa_prefill_profile);
+}
+
+test "attention match repeat split consumes the declared command workspace and rejects a different size before activation" {
+    const workspace = @import("../../execution/stream_workspace.zig");
+    const bytes = try kernels_mod.attentionMatchSplitScratchBytes(2);
+    var plan: workspace.Plan = .{};
+    try plan.declare(&.{ .{ .allocate_scratch = bytes }, .{ .release = 0 } }, null);
+    const layout = try plan.layout(0);
+
+    var compute = metadataOnlyTestCompute();
+    compute.ctx.info.compute_major = 8;
+    compute.ctx.info.compute_minor = 9;
+    compute.kernels.gqa_repeat_hd256 = @ptrFromInt(1);
+    compute.kernels.gqa_repeat_hd512 = @ptrFromInt(1);
+    compute.kernels.gqa_repeat_split_scores = @ptrFromInt(1);
+    compute.kernels.gqa_repeat_split_coefficients = @ptrFromInt(1);
+    compute.kernels.gqa_repeat_split_values = @ptrFromInt(1);
+
+    var scope = try workspace.Scope.bind(&plan, layout, 0x1000, layout.bytes);
+    compute.execution_scope = &scope;
+    try std.testing.expectError(error.InvalidExecutionPlan, compute.beginAttentionMatchRepeat(true, 3));
+    try std.testing.expect(!compute.kernels.attention_match_repeat);
+    try std.testing.expectEqual(@as(usize, 0), compute.kernels.attention_match_repeat_scratch.len);
+    scope = try workspace.Scope.bind(&plan, layout, 0x1000, layout.bytes);
+    var repeat = try compute.beginAttentionMatchRepeat(true, 2);
+    try std.testing.expectEqual(@as(u64, 0x1000), compute.kernels.attention_match_repeat_scratch.ptr);
+    try std.testing.expectEqual(bytes, repeat.counts().scratch_bytes);
+    try std.testing.expect(!scope.complete());
+    repeat.deinit();
+    try std.testing.expect(scope.complete());
+    try std.testing.expectEqual(@as(usize, 0), compute.ctx.device_allocations.snapshot().live);
 }
 
 test "attention match CUDA split admission failure and queued cancellation release scratch" {
