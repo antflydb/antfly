@@ -138,13 +138,19 @@ test "native index owner adapter rejects cancellation deadline and foreign group
 test "query joins cold owner recovery and rechecks admission on wake" {
     const Source = ProvisionedKernelOwnerSource;
     const Job = struct {
-        fn run(source: *Source) !void {
+        fn observe(ptr: *const anyopaque) bool {
+            const checks: *std.atomic.Value(usize) = @ptrCast(@alignCast(@constCast(ptr)));
+            _ = checks.fetchAdd(1, .release);
+            return false;
+        }
+        fn run(source: *Source, checks: *std.atomic.Value(usize)) !void {
             const descriptor: descriptor_contract.Descriptor = .{
                 .lsm_root_generation = 2,
                 .identity = .{ .table_id = 1, .shard_id = 1, .range_id = 1 },
             };
             var lease = try source.acquireDescriptorWithMode(7, "docs", "unused", descriptor, false, .resident, .{
                 .join_cold_open = true,
+                .cancellation = .{ .ptr = checks, .is_cancelled_fn = observe },
                 .execution_deadline_ns = platform_time.monotonicNs() +| 15 * std.time.ns_per_s,
             });
             defer lease.deinit();
@@ -156,7 +162,8 @@ test "query joins cold owner recovery and rechecks admission on wake" {
     defer source.deinit();
     Source.lock(&source.mutex);
     source.cold_open.begin();
-    var job = io.concurrent(Job.run, .{&source}) catch |err| {
+    var checks = std.atomic.Value(usize).init(0);
+    var job = io.concurrent(Job.run, .{ &source, &checks }) catch |err| {
         source.cold_open.finish();
         source.mutex.unlock();
         return err;
@@ -173,9 +180,18 @@ test "query joins cold owner recovery and rechecks admission on wake" {
     // lease, bypass a fence, or return an unpublished handle.
     source.quiescing = true;
     source.cold_open.finish();
+    // Hold the registry across several retries after the wake. The opener
+    // still owns it, so none of those retries can consume the admission claim.
+    const target = checks.load(.acquire) + 16;
+    while (checks.load(.acquire) < target and platform_time.monotonicNs() < deadline)
+        io.sleep(.fromMilliseconds(1), .awake) catch break;
+    const retained = source.cold_open.hasPendingRechecks();
     source.mutex.unlock();
     try std.testing.expectError(error.Canceled, job.await(io));
     try std.testing.expect(subscribed);
+    try std.testing.expect(checks.load(.acquire) >= target);
+    try std.testing.expect(retained);
+    try std.testing.expect(!source.cold_open.hasPendingRechecks());
 }
 
 test "query joins cold owner recovery with bounded cancellation and a foreground handoff" {
@@ -224,6 +240,14 @@ test "query joins cold owner recovery before another shard can start a backgroun
         .{},
     ));
     try std.testing.expectEqual(@as(usize, 0), source.entries.items.len);
+
+    // Another foreground open can be joined with the same claim.
+    source.cold_open.begin();
+    try std.testing.expect(source.cold_open.subscribe(&waiter));
+    try std.testing.expect(!waiter.done.isSet());
+    source.cold_open.finish();
+    source.cold_open.unsubscribe(&waiter);
+    try std.testing.expect(!source.cold_open.hasPendingRechecks());
 }
 
 test "distributed txn native lookup read-index rejects leader loss before storage execution" {
@@ -4686,6 +4710,7 @@ pub const ProvisionedKernelOwnerSource = struct {
             node: std.DoublyLinkedList.Node = .{},
             done: std.Io.Event = .unset,
             io: std.Io,
+            pending: bool = false,
         };
 
         fn begin(self: *@This()) void {
@@ -4709,16 +4734,23 @@ pub const ProvisionedKernelOwnerSource = struct {
             lock(&self.mutex);
             defer self.mutex.unlock();
             if (!self.active) return false;
-            self.pending_rechecks += 1;
+            // A different foreground query may already be opening another
+            // owner. Keep one admission claim while joining its completion.
+            if (!waiter.pending) self.pending_rechecks += 1;
+            waiter.pending = true;
+            waiter.done.reset();
             self.waiters.append(&waiter.node);
             return true;
         }
 
         fn unsubscribe(self: *@This(), waiter: *Waiter) void {
+            // Only the query that owns the waiter changes its claim.
+            if (!waiter.pending) return;
             lock(&self.mutex);
             defer self.mutex.unlock();
             if (!waiter.done.isSet()) self.waiters.remove(&waiter.node);
             self.pending_rechecks -= 1;
+            waiter.pending = false;
         }
 
         fn hasPendingRechecks(self: *@This()) bool {
@@ -4743,6 +4775,7 @@ pub const ProvisionedKernelOwnerSource = struct {
 
     const ReadControls = struct {
         join_cold_open: bool = false,
+        cold_recheck: ?*ColdOwnerOpen.Waiter = null,
 
         native_published_restore: ?PublishedRestoreControl = null,
         native_route: ?metadata_api.CatalogRouteFence = null,
@@ -8501,12 +8534,13 @@ pub const ProvisionedKernelOwnerSource = struct {
         const transition_wait_ns = 5 * std.time.ns_per_s;
         var deadline_ns = platform_time.monotonicNs() +| transition_wait_ns;
         var registry_contended = initial_registry_contention;
+        var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
+        defer self.cold_open.unsubscribe(&waiter);
+        var retry_controls = controls;
+        if (controls.join_cold_open) retry_controls.cold_recheck = &waiter;
         while (true) {
             try controls.check();
-            var waiter: ColdOwnerOpen.Waiter = .{ .io = wait_io };
-            const subscribed = registry_contended and self.cold_open.subscribe(&waiter);
-            defer if (subscribed) self.cold_open.unsubscribe(&waiter);
-            if (subscribed) {
+            if (registry_contended and self.cold_open.subscribe(&waiter)) {
                 // A cold open owns the registry for every shard. Exclude only
                 // the observed recovery wait from the ordinary contention
                 // budget. The request's own deadline runs throughout.
@@ -8517,7 +8551,7 @@ pub const ProvisionedKernelOwnerSource = struct {
                 try wait_io.sleep(std.Io.Duration.fromMilliseconds(1), .awake);
             }
             try controls.check();
-            return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, controls) catch |err| switch (err) {
+            return self.acquireDescriptorOnce(group_id, table_name, path, descriptor, if (exclusive) .exclusive else .shared, residency, retry_controls) catch |err| switch (err) {
                 error.StorageKernelOwnerStaleDescriptor => return err,
                 error.StorageKernelOwnerTransitionRequired, error.StorageKernelOwnerRegistryContended => {
                     registry_contended = err == error.StorageKernelOwnerRegistryContended;
@@ -8831,6 +8865,9 @@ pub const ProvisionedKernelOwnerSource = struct {
         else
             error.StorageKernelOwnerTransitionRequired;
         defer self.mutex.unlock();
+        // Holding the registry guarantees this attempt can inspect admission
+        // before a background cold open starts, including on a failed fence.
+        if (controls.cold_recheck) |waiter| self.cold_open.unsubscribe(waiter);
         if (self.quiescing) return error.Canceled;
         if (controls.apply_open) |request| {
             if (request.claimed or self.apply_control_stopping) return error.Canceled;
