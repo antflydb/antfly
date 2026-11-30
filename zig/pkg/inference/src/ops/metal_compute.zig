@@ -8530,7 +8530,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (!self.provider_impl.hasDecoderRuntime()) return null;
         const key = quantizedStorageLinearSlotKey(tensor, in_dim, out_dim);
         const prior = self.livePreparedSlot("dynamic_linear_slots", .linear, key);
-        if (prior) |entry| if ((parameterCacheReusable(key.weight_value)) or (0 != 0 and entry.preparation_scope == 0)) return entry.slot;
+        if (prior) |entry| if (parameterCacheReusable(key.weight_value)) return entry.slot;
         const slot = if (prior) |entry| entry.slot else self.nextFreeDynamicLinearSlot() orelse return null;
         if (prior != null) {
             try self.prepareSlotMutation();
@@ -12275,7 +12275,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const linear = prepared.descriptor.operation.linear;
         if (linear.bias or (compute.require_f32_linears and compute.shared_provider_lease_io != null and toBuf(source.value).lazy_entry != null)) return false;
         const key = assignedDenseLinearKey(linear, source.value, null) orelse return false;
-        return std.meta.eql(key, prepared.key) and compute.assignedDenseLinearSlot(key) == prepared.slot;
+        // Ordinary preparation rebuilds unversioned payloads across requests.
+        // A slot pin alone cannot establish freshness for a borrowed source.
+        return parameterCacheReusable(key.weight_value) and parameterCacheReusable(key.bias_value) and
+            std.meta.eql(key, prepared.key) and compute.assignedDenseLinearSlot(key) == prepared.slot;
     }
 
     fn ownedPayloadRoute(ctx: *anyopaque, owned: *const @import("../execution/kernel_route.zig").Owned) bool {
