@@ -5038,3 +5038,63 @@ submission still holds the authority it needs. The foreign Metal fixture
 retires the producer, executes both initial and cached decoding, and reenters
 both providers after their gates reopen. On M4 Max the pipelined Whisper
 fixture also passed; the broader 36-test run skipped the optional PJRT fixture.
+
+## Decoder scratch, encoder workspaces and stage handoff
+
+The shared decoder owns CUDA scratch loans, captured addresses and replay
+eligibility. A live loan blocks only a graph that captured that bank. The
+ordinary and captured paths use the same allocation ceiling. Independent K/V,
+exported tensors and opaque SDK storage retain separate lifetimes and charges.
+
+| Serving path | Ownership change | Physical evidence |
+| --- | --- | --- |
+| Gemma 4 A4B routed experts | Six allocations became one phase-reused bank, with the original routing and projection kernels | 250,281,984 → 197,656,576 bytes at the qualified geometry |
+| Inkling decoder and vision | One decoder bank replaces up to 21 temporaries. Metal and CUDA share image-plane offsets. CUDA uses one allocation for 14 image scratch roles | 1024 × 768 image plan fell from 77,798,400 to 42,975,232 bytes. Greedy publication waited once per batch across 24 mixed positions and replayed through position 130 |
+| EmbeddingGemma 2 CUDA vision | Projection, vendor GEMM scratch and attention share one admitted backing in eager execution and capture | At 2,520 rows, 346,526,464 → 282,006,272 bytes. At 192 rows, 88,397,824 → 41,867,264 bytes |
+| EmbeddingGemma 2 encoder | One aligned backing replaces 11 private allocations. Eager execution, capture and replay consume the same invocation. Pooled singletons can adopt their readback and batched rows are allocated by the requesting caller | GB10 passed 35 focused tests at `363e3df495`, including failed capture, refreshed graph input, admission and imported T5 |
+| Whisper, seq2seq and ONNX | The decoding stage owns its four cache banks per layer. An independent receiver can retire its encoder after cross-K/V projection. Mapped Metal or bounded CUDA pinned storage accepts a strided F32 source | Released T5-small exercised prefixes 1, 8, 32 and 64. The cancellation fixture drains submitted DMA before refunding pinned staging |
+| Metal graph partitions | Both chunk triggers use the same submit and retirement boundary. Exported and foreign handles survive. Owned buffers and physical leases can cross the boundary directly. Recyclable views require an independent copy | The first export test misidentified an independently owned buffer as recyclable. The revised fixture exercises both ownership classes |
+| CPU and WASM embedding head | The provider pools directly from its tensor view into a compact owned result. Both use the same strided tile reduction. Reduced-precision projection stays ahead of pooling | The former model-local host activation copy, scalar mean, per-row centroid allocation and result re-upload are removed |
+
+Generation calls the physical decoder for compiled setup, speculative
+verification and KV advancement. The activation owner seeds the draft from
+the final prefill row when available and recomputes the prompt for another
+hidden representation. The deletion at `26c7e9f789` removed 417 lines and
+added 36 across nine files. Those edits also retired unreachable vision,
+Metal release, admission and timing adapters. This count excludes generated
+device code, artifacts and file moves.
+
+### Serving comparisons
+
+The frozen #1771 baseline was `9e4af7f847`. On M4 Max native CPU against
+`0980b2185d`, mixed-arm p50 for Gemma 4 text/image/audio/video moved from
+8,172/5,701/1,276/5,207 ms to 3,093/3,637/950/3,036 ms. Responses matched
+on those four cases and on EG2, GLiNER, DECIDE and Qwen3. Qwen3 moved
+from 1,499 to 1,511 ms inside same-version variation. Whisper and LightOnOCR
+changed their versioned response envelopes. The raw comparisons are distinct
+from task-content checks across versions.
+
+On Spark GB10, the release server at `363e3df495` matched all 17 recent-main
+HTTP references. In the mixed arm against `abc3d529d8`, EG2 p50 in ms was
+8.04 → 8.16 for text, 125.14 → 125.50 for image, 16.88 → 17.20 for audio and
+160.55 → 161.72 for video. All returned vectors matched. The separate vision
+comparison at `3024fd194b` measured 125.26 → 124.63 ms for image and
+160.15 → 160.47 ms for video. The measured benefit is lower workspace use.
+Isolated Spark Whisper p50/p95 was 385.88/388.01 → 384.81/386.28 ms across
+32 samples per revision. Two- and four-lane Inkling returned the scalar
+tokens at 28.11 → 28.13 and 30.02 → 30.03 tokens/s respectively.
+
+Google E2B Q4_0 and the matching projector were compared with llama.cpp
+b12706 at 16 generated tokens with prompt caching disabled. The GB10 text,
+image and audio medians were 240.72/324.79/274.27 ms for Antfly and
+195.18/237.46/193.08 ms for llama.cpp. The image routes processed different
+prompt lengths. On M4 Max the corrected silent-video comparison measured
+Antfly at 596 and 603 ms across two arms, and llama.cpp at 350 and 353 ms.
+Gemma 4 now probes MP4 sample descriptions and routes supported AAC/ALAC
+tracks through the audio projector alongside the timestamped frame rows.
+
+The [closure audit](#issue-closure-audit) still applies to undeclared
+decoder layouts, specialized Metal outputs lacking assigned custody, and
+opaque stage imports. Each requires a physical replacement, a verified
+fallback reason or a documented provider boundary before its compatibility
+owner can retire.
