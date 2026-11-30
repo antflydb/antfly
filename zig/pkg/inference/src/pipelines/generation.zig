@@ -8012,7 +8012,7 @@ pub const NativeGenerationPipeline = struct {
         packed_greedy_tokens: ?[]const u32 = null,
         prefix_logits_layout: PrefixLogitsLayout = .all_host_rows,
         second_greedy_tokens: ?[]const u32 = null,
-        logits: ?[]const f32,
+        logits: ?[]f32,
         max_query_seq_len: usize,
 
         last_rows_only: bool = false,
@@ -8118,7 +8118,7 @@ pub const NativeGenerationPipeline = struct {
     fn dispatchStepLogits(
         vocab_size: usize,
         claimed: []const runtime.scheduler.native_generate.StepItem,
-        logits: ?[]const f32,
+        logits: ?[]f32,
         max_query_seq_len: usize,
     ) void {
         dispatchStepLogitsLayout(vocab_size, claimed, logits, max_query_seq_len, false, .{});
@@ -8178,7 +8178,7 @@ pub const NativeGenerationPipeline = struct {
         };
     }
 
-    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, max_query_seq_len: usize, last_rows_only: bool, current: @import("../execution/cleanup_context.zig").Context) void {
+    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]f32, max_query_seq_len: usize, last_rows_only: bool, current: @import("../execution/cleanup_context.zig").Context) void {
         const logits_buf = logits orelse {
             for (claimed) |item| {
                 switch (item.phase) {
@@ -8209,15 +8209,8 @@ pub const NativeGenerationPipeline = struct {
                         continue;
                     };
                     if (pendingSequence(work)) |sequence| {
-                        const allocator = work.allocator;
-                        const masked = allocator.dupe(f32, slice) catch |err| {
-                            work.failure = err;
-                            work.ready.store(true, .release);
-                            continue;
-                        };
-                        applySuppressTokenMask(masked, sequence.model_config.suppressTokenIds());
-                        const token = activations.argmax(masked);
-                        allocator.free(masked);
+                        // Each ordinal owns a disjoint row until publication returns.
+                        const token = activations.argmaxSuppressedInPlace(slice, sequence.model_config.suppressTokenIds());
                         publishGreedyToken(work, @intCast(token), current);
                         continue;
                     }
@@ -9444,7 +9437,7 @@ test "dispatchStepLogits dupes per-item rows and respects wants_last_logits" {
     // floats. The dispatch reads the (query_sequence_len - 1)th row.
     const vocab_size: usize = 2;
     const max_query: usize = 2;
-    const logits = [_]f32{
+    var logits = [_]f32{
         // Item 0 (decode, q=1) → row 0 starts at 0; (q-1) = 0
         10, 11, 0,  0,
         // Item 1 (prefill q=2, wants logits) → (q-1)=1 → row at idx*max_query + 1 = 3
@@ -9502,7 +9495,7 @@ test "dispatchStepLogits records dupe failure per-work without aborting peers" {
     defer if (dec_c.logits) |buf| allocator.free(buf);
 
     const vocab_size: usize = 2;
-    const logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
     const items = [_]runtime.scheduler.native_generate.StepItem{
         .{ .work_ptr = @ptrCast(&dec_a), .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 1, .kv_sequence_len = 1, .kv_position_offset = 0 },
         .{ .work_ptr = @ptrCast(&dec_b), .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 1, .kv_sequence_len = 1, .kv_position_offset = 0 },
@@ -13896,7 +13889,8 @@ test "LightOnOCR3 packed last logits publish independent rows for unequal query 
     decode.ready.store(false, .release);
     prefill.ready.store(false, .release);
 
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 7, 8, 9 }, 555, true, .{});
+    var short_row = [_]f32{ 7, 8, 9 };
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &short_row, 555, true, .{});
     try std.testing.expectEqualSlices(f32, &.{ 7, 8, 9 }, decode.logits.?);
     try std.testing.expectEqual(error.InvalidBatchDecodeState, prefill.failure.?);
     try std.testing.expect(prefill.logits == null and prefill.ready.load(.acquire));
@@ -15045,7 +15039,8 @@ test "cooperative decode publication cancels only the expired row after a shared
         .{ .work_ptr = &x, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 100, .kv_sequence_len = 100, .kv_position_offset = 0 },
         .{ .work_ptr = &y, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 9000, .kv_sequence_len = 9000, .kv_position_offset = 0 },
     };
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 1, 2, 3, 4, 5, 6 }, 1, false, .{});
+    var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 1, false, .{});
     try std.testing.expect(x.logits == null and x.ready.load(.acquire));
     defer a.free(y.logits.?);
     try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, y.logits.?);
