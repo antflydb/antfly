@@ -28372,7 +28372,7 @@ const DecoderReplayScratch = struct {
     const Role = enum { projection_argmax, split_attention, quantized_input, operation };
     const count = @typeInfo(Role).@"enum".field_names.len;
     const Mask = std.StaticBitSet(count);
-    const Bank = struct { buffer: buffer_mod.DeviceBuffer = .{}, ticket: u32 = 0, role: Role = .operation };
+    const Bank = struct { buffer: buffer_mod.DeviceBuffer = .{}, ticket: u32 = 0 };
 
     banks: [count]Bank = @splat(.{}),
     last: std.EnumArray(Role, ?u8) = .initFill(null),
@@ -28424,19 +28424,20 @@ fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScrat
         self.execution_scope != null or self.temp_slot_config.configured_period != 0 or bytes == 0 or reserve_bytes < bytes) return null;
     const storage = &self.decoder_replay_scratch;
     var best: ?usize = null;
+    var fits_current: ?usize = null;
     var empty: ?usize = null;
     for (storage.banks, 0..) |bank, i| {
-        if (bank.ticket != 0) {
-            if (bank.role == role) return null;
-        } else if (bank.buffer.ptr == 0) {
+        if (bank.ticket != 0) continue;
+        const capacity = bank.buffer.len;
+        if (bank.buffer.ptr == 0) {
             if (empty == null) empty = i;
-        } else if (bank.buffer.len >= reserve_bytes and (best == null or bank.buffer.len < storage.banks[best.?].buffer.len)) best = i;
-    }
-    const index = best orelse select: {
-        if (storage.last.get(role)) |prior| {
-            const bank = storage.banks[prior];
-            if (bank.ticket == 0 and bank.buffer.len >= bytes) break :select prior;
+        } else if (capacity >= reserve_bytes) {
+            if (best == null or capacity < storage.banks[best.?].buffer.len) best = i;
+        } else if (capacity >= bytes and (fits_current == null or capacity < storage.banks[fits_current.?].buffer.len)) {
+            fits_current = i;
         }
+    }
+    const index = best orelse fits_current orelse select: {
         const vacant = empty orelse return null;
         if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or self.temp_arena_planner.active) return null;
         const funded = if (decoderReplayScratchBudgetAvailable(self, reserve_bytes)) reserve_bytes else if (decoderReplayScratchBudgetAvailable(self, bytes)) bytes else return null;
@@ -28455,7 +28456,6 @@ fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScrat
     loan.periodic_slot = @intCast(max_temp_pinned_slots + index);
     loan.periodic_ticket = self.periodic_ticket;
     bank.ticket = loan.periodic_ticket;
-    bank.role = role;
     if (self.debug_cuda_graph_capture_active) self.capturing_command_banks.set(index);
     storage.last.set(role, @intCast(index));
     return loan;
@@ -45669,10 +45669,12 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     compute.temp_arena_planner.observing = true;
     compute.temp_slot_config.configured_period = 0;
     var outer = try allocOperationScratch(&compute, 256);
-    const address = outer.ptr;
-    var stale = outer;
+    const trace = compute.temp_trace_seq;
     var nested = try allocOperationScratch(&compute, 64);
-    try std.testing.expect(nested.ptr != address);
+    const address = nested.ptr;
+    var stale = nested;
+    try std.testing.expect(address != outer.ptr);
+    try std.testing.expectEqual(trace, compute.temp_trace_seq);
     releaseDeviceBuffer(&compute, &nested);
     try std.testing.expectError(error.InvalidCudaState, retireDecoderReplayScratch(&compute));
     releaseDeviceBuffer(&compute, &outer);
@@ -45717,7 +45719,7 @@ test "CUDA decoder replay loans share storage across sequential roles and isolat
     graph_slot.command_banks.set(split.periodic_slot - max_temp_pinned_slots);
     try std.testing.expectEqual(.borrowed, cudaGraphReplayArenaStatusUnlocked(&compute, &graph_slot, false));
     releaseDeviceBuffer(&compute, &stale);
-    try std.testing.expect((try borrowDecoderReplayScratch(&compute, .split_attention, 64, 64)) == null);
+    try std.testing.expectEqual(.borrowed, cudaGraphReplayArenaStatusUnlocked(&compute, &graph_slot, false));
     var quantized = (try borrowDecoderReplayScratch(&compute, .quantized_input, 64, 64)).?;
     defer releaseDeviceBuffer(&compute, &quantized);
     try std.testing.expect(quantized.ptr != split.ptr);
