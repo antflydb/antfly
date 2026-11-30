@@ -48,6 +48,19 @@ pub const Arena = struct {
     grid_x: usize = 0,
     grid_y: usize = 0,
     sizes: [11]usize,
+
+    pub const VisionBanks = @import("buffer.zig").WorkspaceLayout(enum { state, a, b, c, d, joined, rotary_q, rotary_k, positions, matmul, attention });
+
+    pub fn visionLayout(sizes: [11]usize) !VisionBanks {
+        return VisionBanks.init(.{ .values = sizes });
+    }
+
+    pub fn storageBytes(kind: @FieldType(Arena, "kind"), sizes: [11]usize) !usize {
+        if (kind == .vision) return (try visionLayout(sizes)).bytes;
+        var bytes: usize = 0;
+        for (sizes) |size| bytes = try std.math.add(usize, bytes, size);
+        return bytes;
+    }
 };
 /// Exact immutable BF16 concatenation, in the producer's original copy order.
 /// Only numeric identities are copied; no borrowed model/header/phase pointer.

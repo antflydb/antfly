@@ -168,9 +168,9 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
         fn sync(_: driver.CUstream) callconv(.c) driver.CUresult {
             return 0;
         }
-        fn alloc(ptr: *driver.CUdeviceptr, _: usize) callconv(.c) driver.CUresult {
+        fn alloc(ptr: *driver.CUdeviceptr, bytes: usize) callconv(.c) driver.CUresult {
             ptr.* = next;
-            next += 256;
+            next += std.mem.alignForward(usize, bytes, 256);
             return 0;
         }
         fn free(_: driver.CUdeviceptr) callconv(.c) driver.CUresult {
@@ -241,15 +241,30 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
     try std.testing.expect(large == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1024, .mask_kind = 1, .sizes = @splat(16) })).?);
     const smaller_batch = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 2, .sequence = 1024, .mask_kind = 1, .sizes = @splat(16) })).?;
     try std.testing.expect(large != smaller_batch);
-    const vision = (try cache.bindArenaRequest(&ctx, .{ .kind = .vision, .batch = 2, .sequence = 32 * 32, .grid_x = 32, .grid_y = 32, .sizes = @splat(16) })).?;
+    const vision_request: prepared.Arena = .{ .kind = .vision, .batch = 2, .sequence = 32 * 32, .grid_x = 32, .grid_y = 32, .sizes = .{ 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0 } };
+    var over_budget = vision_request;
+    over_budget.sizes = @splat(16);
+    const before_vision = ctx.device_allocations.snapshot();
+    try std.testing.expect((try cache.bindArenaRequest(&ctx, over_budget)) == null);
+    try std.testing.expectEqualDeep(before_vision, ctx.device_allocations.snapshot());
+    const vision = (try cache.bindArenaRequest(&ctx, vision_request)).?;
     try std.testing.expect(vision != smaller_batch);
+    try std.testing.expectEqual(before_vision.allocations + 1, ctx.device_allocations.snapshot().allocations);
+    try std.testing.expectEqual(265, vision.bytes());
+    try std.testing.expectEqual(vision.buffers[0].ptr + 256, vision.buffers[8].ptr);
+    try std.testing.expect(vision.buffers[8].borrowed);
     vision.geometry_ready = true;
-    try std.testing.expect(vision == (try cache.bindArenaRequest(&ctx, .{ .kind = .vision, .batch = 2, .sequence = 32 * 32, .grid_x = 32, .grid_y = 32, .sizes = @splat(16) })).?);
+    try std.testing.expect(vision == (try cache.bindArenaRequest(&ctx, vision_request)).?);
     try std.testing.expect(vision.geometry_ready);
-    const rotated = (try cache.bindArenaRequest(&ctx, .{ .kind = .vision, .batch = 2, .sequence = 64 * 16, .grid_x = 64, .grid_y = 16, .sizes = @splat(16) })).?;
+    var rotated_request = vision_request;
+    rotated_request.grid_x = 64;
+    rotated_request.grid_y = 16;
+    const rotated = (try cache.bindArenaRequest(&ctx, rotated_request)).?;
     try std.testing.expect(vision != rotated and !rotated.geometry_ready);
-    try std.testing.expectEqual(@as(usize, 704), controller.snapshot().backend_scratch_bytes);
-    try std.testing.expect((try cache.bindArenaRequest(&ctx, .{ .kind = .vision, .batch = 8, .sequence = 32 * 32, .grid_x = 32, .grid_y = 32, .sizes = @splat(16) })) == null);
+    try std.testing.expectEqual(@as(usize, 882), controller.snapshot().backend_scratch_bytes);
+    var wide = vision_request;
+    wide.batch = 8;
+    try std.testing.expect((try cache.bindArenaRequest(&ctx, wide)) == null);
 }
 
 test "embeddinggemma2 graph cancellation keeps capture retryable" {

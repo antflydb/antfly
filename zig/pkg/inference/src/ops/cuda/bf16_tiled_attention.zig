@@ -18,17 +18,19 @@
 //! workspace region belongs to the admitted invocation/arena, not a lazy pool.
 const std = @import("std");
 const Context = @import("context.zig").CudaContext;
-const Buffer = @import("buffer.zig").DeviceBuffer;
+const buffer = @import("buffer.zig");
+const Buffer = buffer.DeviceBuffer;
+const Region = buffer.ByteSpan;
 const Blas = @import("cublaslt.zig").CublasLt;
 const Module = @import("encoder_multimodal.zig").Module;
 const SourceRows = @import("../kernel_geometry.zig").SourceGemmRows;
 
 pub const tile_rows: usize = 1024;
 
-pub const Region = struct {
-    offset: usize,
-    bytes: usize,
-};
+// Keep every BF16 head plane 256-byte aligned, including odd key lengths.
+fn queryCapacity(sequence: usize) usize {
+    return std.mem.alignForward(usize, @min(sequence, tile_rows), Buffer.allocation_alignment / @sizeOf(u16));
+}
 
 pub const WorkspaceLayout = struct {
     scores: Region,
@@ -36,43 +38,16 @@ pub const WorkspaceLayout = struct {
     library: Region,
     bytes: usize,
 
-    fn append(cursor: *usize, bytes: usize) !Region {
-        const offset = try aligned(cursor.*);
-        cursor.* = try std.math.add(usize, offset, bytes);
-        return .{ .offset = offset, .bytes = bytes };
-    }
-
     pub fn resolve(sequence: usize, heads: usize, library_bytes: usize) !WorkspaceLayout {
         if (sequence == 0 or sequence > 8192 or heads == 0 or heads > 64) return error.InvalidShape;
-        const scores = try std.math.mul(usize, try std.math.mul(usize, heads, tile_rows), sequence);
+        const scores = try std.math.mul(usize, try std.math.mul(usize, heads, queryCapacity(sequence)), sequence);
         var cursor: usize = 0;
-        const score_region = try append(&cursor, try std.math.mul(usize, scores, @sizeOf(f32)));
-        const probability_region = try append(&cursor, try std.math.mul(usize, scores, @sizeOf(u16)));
-        const library_region = try append(&cursor, library_bytes);
-        return .{ .scores = score_region, .probabilities = probability_region, .library = library_region, .bytes = try aligned(cursor) };
+        const score_region = try Region.append(&cursor, try std.math.mul(usize, scores, @sizeOf(f32)), 256);
+        const probability_region = try Region.append(&cursor, try std.math.mul(usize, scores, @sizeOf(u16)), 256);
+        const library_region = try Region.append(&cursor, library_bytes, 256);
+        return .{ .scores = score_region, .probabilities = probability_region, .library = library_region, .bytes = try Region.alignedEnd(cursor, 256) };
     }
 };
-
-fn aligned(bytes: usize) !usize {
-    return (try std.math.add(usize, bytes, 255)) & ~@as(usize, 255);
-}
-
-fn region(buffer: Buffer, span: Region) Buffer {
-    if (span.bytes == 0) return .{};
-    return .{ .ptr = buffer.ptr + span.offset, .len = span.bytes };
-}
-
-fn checkedBuffer(buffer: Buffer, bytes: usize, alignment: usize) !void {
-    if (bytes == 0 or buffer.ptr == 0 or buffer.ptr % alignment != 0 or buffer.len < bytes) return error.InvalidShape;
-    _ = try std.math.add(usize, buffer.ptr, bytes);
-}
-
-fn disjoint(a: Buffer, a_bytes: usize, b: Buffer, b_bytes: usize) !void {
-    if (a_bytes == 0 or b_bytes == 0) return;
-    const a_end = try std.math.add(usize, a.ptr, a_bytes);
-    const b_end = try std.math.add(usize, b.ptr, b_bytes);
-    if (a.ptr < b_end and b.ptr < a_end) return error.InvalidShape;
-}
 
 pub const Plan = struct {
     batch: usize,
@@ -91,82 +66,59 @@ pub const Plan = struct {
         const workspace = try WorkspaceLayout.resolve(source.physical, heads, library_bytes);
         const hidden = try std.math.mul(usize, heads, head_dim);
         const image_bytes = try std.math.mul(usize, try std.math.mul(usize, source.physical, hidden), @sizeOf(u16));
-        return .{ .batch = batch, .source = source, .heads = heads, .head_dim = head_dim, .hidden = hidden, .image_bytes = image_bytes, .tensor_bytes = try std.math.mul(usize, batch, image_bytes), .score_stride = try std.math.mul(usize, tile_rows, source.physical), .workspace = workspace };
+        return .{ .batch = batch, .source = source, .heads = heads, .head_dim = head_dim, .hidden = hidden, .image_bytes = image_bytes, .tensor_bytes = try std.math.mul(usize, batch, image_bytes), .score_stride = try std.math.mul(usize, queryCapacity(source.physical), source.physical), .workspace = workspace };
     }
 
     fn validate(self: Plan, output: Buffer, q: Buffer, k: Buffer, v: Buffer, scratch: Buffer) !void {
         // Re-resolve public value metadata before any context/library access.
         const expected = try resolve(self.batch, self.source, self.heads, self.head_dim, self.workspace.library.bytes);
         if (!std.meta.eql(self, expected)) return error.InvalidShape;
-        try checkedBuffer(output, self.tensor_bytes, 2);
-        try checkedBuffer(q, self.tensor_bytes, 2);
-        try checkedBuffer(k, self.tensor_bytes, 2);
-        try checkedBuffer(v, self.tensor_bytes, 2);
-        try checkedBuffer(scratch, self.workspace.bytes, 256);
-        inline for (.{ q, k, v }) |input| {
-            try disjoint(output, self.tensor_bytes, input, self.tensor_bytes);
-            try disjoint(scratch, self.workspace.bytes, input, self.tensor_bytes);
-        }
-        try disjoint(output, self.tensor_bytes, scratch, self.workspace.bytes);
+        try buffer.validateRegions(5, .{ q, k, v, output, scratch }, .{ self.tensor_bytes, self.tensor_bytes, self.tensor_bytes, self.tensor_bytes, self.workspace.bytes }, .{ 2, 2, 2, 2, 256 }, 3);
     }
 
     /// Metadata-only eligibility: false means ordinary warm execution must
     /// populate the exact immutable full/tail plans before graph capture.
     pub fn captureReady(self: Plan, ctx: *Context, blas: *Blas, output: Buffer, q: Buffer, k: Buffer, v: Buffer, scratch: Buffer) !bool {
         try self.validate(output, q, k, v, scratch);
-        const scores = region(scratch, self.workspace.scores);
-        const probabilities = region(scratch, self.workspace.probabilities);
-        const library = region(scratch, self.workspace.library);
-        // Plan alignment is batch/address-specific, so include every image.
-        for (0..self.batch) |image| {
-            const image_offset = image * self.image_bytes;
-            const qi: Buffer = .{ .ptr = q.ptr + image_offset, .len = self.image_bytes };
-            const ki: Buffer = .{ .ptr = k.ptr + image_offset, .len = self.image_bytes };
-            const vi: Buffer = .{ .ptr = v.ptr + image_offset, .len = self.image_bytes };
-            const oi: Buffer = .{ .ptr = output.ptr + image_offset, .len = self.image_bytes };
-            var query: usize = 0;
-            while (query < self.source.physical) : (query += tile_rows) {
-                const rows = @min(tile_rows, self.source.physical - query);
-                const offset = query * self.hidden * @sizeOf(u16);
-                const q_view: Buffer = .{ .ptr = qi.ptr + offset, .len = qi.len - offset };
-                const out_view: Buffer = .{ .ptr = oi.ptr + offset, .len = oi.len - offset };
-                if (!try blas.hasBf16AttentionPlan(ctx, scores, q_view, ki, library, rows, self.source.physical, self.head_dim, self.hidden, self.hidden, self.source.physical, self.heads, self.head_dim, self.head_dim, self.score_stride, false, true, true)) return false;
-                if (!try blas.hasBf16AttentionPlan(ctx, out_view, probabilities, vi, library, rows, self.head_dim, self.source.physical, self.source.physical, self.hidden, self.hidden, self.heads, self.score_stride, self.head_dim, self.head_dim, false, false, false)) return false;
-            }
-        }
+        return self.walk(true, ctx, blas, null, output, q, k, v, scratch);
+    }
+
+    /// A capture preflights all exact QK and PV descriptors before submitting
+    /// the first tile. Ordinary execution can learn them in the bounded cache.
+    pub fn run(self: Plan, ctx: *Context, blas: *Blas, module: *Module, output: Buffer, q: Buffer, k: Buffer, v: Buffer, scratch: Buffer) !void {
+        try self.validate(output, q, k, v, scratch);
+        if (try ctx.streamCaptureActive() and !try self.walk(true, ctx, blas, null, output, q, k, v, scratch)) return error.CublasLtUnsupported;
+        _ = try self.walk(false, ctx, blas, module, output, q, k, v, scratch);
+    }
+
+    fn gemm(comptime preflight: bool, arguments: anytype, alpha: f32) !bool {
+        if (preflight) return @call(.auto, Blas.hasBf16AttentionPlan, arguments);
+        try @call(.auto, Blas.matmulEmbeddingGemma2Attention, arguments ++ .{alpha});
         return true;
     }
 
-    /// No device/host allocations in this body. Outside capture the existing
-    /// bounded library cache may learn immutable plans. During capture every
-    /// exact full/tail QK and PV key is checked before the first submission.
-    pub fn run(self: Plan, ctx: *Context, blas: *Blas, module: *Module, output: Buffer, q: Buffer, k: Buffer, v: Buffer, scratch: Buffer) !void {
-        try self.validate(output, q, k, v, scratch);
-        const scores = region(scratch, self.workspace.scores);
-        const probabilities = region(scratch, self.workspace.probabilities);
-        const library = region(scratch, self.workspace.library);
-        if (try ctx.streamCaptureActive()) {
-            if (!try self.captureReady(ctx, blas, output, q, k, v, scratch)) return error.CublasLtUnsupported;
-        }
+    fn walk(self: Plan, comptime preflight: bool, ctx: *Context, blas: *Blas, module: if (preflight) @TypeOf(null) else *Module, output: Buffer, q: Buffer, k: Buffer, v: Buffer, scratch: Buffer) !bool {
+        const scores = try self.workspace.scores.view(scratch);
+        const probabilities = try self.workspace.probabilities.view(scratch);
+        const library = try self.workspace.library.view(scratch);
+        const sequence = self.source.physical;
         for (0..self.batch) |image| {
-            const image_offset = image * self.image_bytes;
-            const qi: Buffer = .{ .ptr = q.ptr + image_offset, .len = self.image_bytes };
-            const ki: Buffer = .{ .ptr = k.ptr + image_offset, .len = self.image_bytes };
-            const vi: Buffer = .{ .ptr = v.ptr + image_offset, .len = self.image_bytes };
-            const oi: Buffer = .{ .ptr = output.ptr + image_offset, .len = self.image_bytes };
+            const base = image * self.image_bytes;
+            const ki = try k.borrowRange(base, self.image_bytes);
+            const vi = try v.borrowRange(base, self.image_bytes);
             var query: usize = 0;
-            while (query < self.source.physical) : (query += tile_rows) {
-                const rows = @min(tile_rows, self.source.physical - query);
+            while (query < sequence) : (query += tile_rows) {
+                const rows = @min(tile_rows, sequence - query);
                 const offset = query * self.hidden * @sizeOf(u16);
-                const q_view: Buffer = .{ .ptr = qi.ptr + offset, .len = qi.len - offset };
-                const out_view: Buffer = .{ .ptr = oi.ptr + offset, .len = oi.len - offset };
-                // Q is already multiplied by sqrt(64), matching the retained
-                // old vendor route; alpha restores source scale-one logits.
-                try blas.matmulEmbeddingGemma2Attention(ctx, scores, q_view, ki, library, rows, self.source.physical, self.head_dim, self.hidden, self.hidden, self.source.physical, self.heads, self.head_dim, self.head_dim, self.score_stride, false, true, true, 1.0 / 8.0);
-                try module.launchSourceAttentionSoftmax(ctx, probabilities, scores, @intCast(self.source.physical), @intCast(self.source.logical), @intCast(query), @intCast(rows), @intCast(self.heads), @intCast(tile_rows));
-                try blas.matmulEmbeddingGemma2Attention(ctx, out_view, probabilities, vi, library, rows, self.head_dim, self.source.physical, self.source.physical, self.hidden, self.hidden, self.heads, self.score_stride, self.head_dim, self.head_dim, false, false, false, 1.0);
+                const qi = try q.borrowRange(base + offset, self.image_bytes - offset);
+                const oi = try output.borrowRange(base + offset, self.image_bytes - offset);
+                // The tower has scaled Q by sqrt(64). Undo that scale in QK.
+                if (!try gemm(preflight, .{ blas, ctx, scores, qi, ki, library, rows, sequence, self.head_dim, self.hidden, self.hidden, sequence, self.heads, self.head_dim, self.head_dim, self.score_stride, false, true, true }, 1.0 / 8.0)) return false;
+                if (!preflight) try module.launchSourceAttentionSoftmax(ctx, probabilities, scores, @intCast(sequence), @intCast(self.source.logical), @intCast(query), @intCast(rows), @intCast(self.heads), @intCast(queryCapacity(sequence)));
+                if (!try gemm(preflight, .{ blas, ctx, oi, probabilities, vi, library, rows, self.head_dim, sequence, sequence, self.hidden, self.hidden, self.heads, self.score_stride, self.head_dim, self.head_dim, false, false, false }, 1.0)) return false;
             }
         }
+        return true;
     }
 };
 
@@ -185,6 +137,15 @@ test "tiled BF16 attention sizes full source rows and reuses workspace across ba
     try std.testing.expectError(error.InvalidShape, Plan.resolve(1, .{ .logical = 1, .physical = 1 }, 65, 64, 0));
     try std.testing.expectError(error.InvalidShape, Plan.resolve(1, .{ .logical = 1, .physical = 1 }, 12, 32, 0));
     try std.testing.expectError(error.Overflow, WorkspaceLayout.resolve(3136, 12, std.math.maxInt(usize)));
+}
+
+test "short tiled BF16 attention keeps aligned head planes and the actual key stride" {
+    for ([_]usize{ 1, 127, 128, 129, 1023, 1024, 1025 }, [_]usize{ 128, 128, 128, 256, 1024, 1024, 1024 }) |sequence, capacity| {
+        const plan = try Plan.resolve(2, .{ .logical = 1, .physical = sequence }, 3, 64, 0);
+        try std.testing.expectEqual(capacity * sequence, plan.score_stride);
+        try std.testing.expectEqual(0, plan.score_stride * 2 % 256);
+        try std.testing.expectEqual(3 * plan.score_stride * 6, plan.workspace.bytes);
+    }
 }
 
 test "tiled BF16 attention rejects malformed buffers before context access" {

@@ -221,8 +221,38 @@ pub fn Program(comptime Recipe: type) type {
             }
             pub fn bytes(self: *const Arena) usize {
                 var total: usize = 0;
-                for (self.buffers) |b| total += b.len;
+                for (self.buffers) |b| {
+                    if (self.kind == .vision and b.allocation_bytes != 0) return b.allocation_bytes;
+                    total += b.len;
+                }
                 return total;
+            }
+
+            fn allocateStorage(self: *Arena, ctx: *Context, request: prepared.Arena) !void {
+                errdefer for (&self.buffers) |*part| {
+                    _ = part.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+                };
+                if (self.kind == .vision) {
+                    const layout = try prepared.Arena.visionLayout(request.sizes);
+                    if (layout.bytes == 0) return;
+                    var bank = try Buffer.allocWithPurpose(ctx, layout.bytes, .model_cache);
+                    errdefer _ = bank.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+                    self.buffers = try layout.bind(bank);
+                    // The first nonempty span starts at offset zero. It retains
+                    // the ledger token and full allocation size for retirement.
+                    for (&self.buffers) |*part| {
+                        if (part.len == 0) continue;
+                        bank.len = part.len;
+                        part.* = bank;
+                        break;
+                    }
+                } else {
+                    for (&self.buffers, request.sizes) |*part, size| part.* = try Buffer.allocWithPurpose(ctx, size, .model_cache);
+                    if (self.kind == .encoder) {
+                        self.logical_upload = try std.heap.smp_allocator.create(LogicalUpload);
+                        self.logical_upload.?.* = .{};
+                    }
+                }
             }
             pub const GraphAction = enum { eager, capture, replay };
             pub fn graphAction(self: *const Arena, capture_ready: bool) GraphAction {
@@ -323,9 +353,7 @@ pub fn Program(comptime Recipe: type) type {
                     return std.mem.eql(usize, &self.sizes, &sizes);
                 }
                 fn bytes(self: *const @This()) usize {
-                    var total: usize = 0;
-                    for (self.sizes) |size| total += size;
-                    return total;
+                    return prepared.Arena.storageBytes(@fromBackingInt(@intCast(@backingInt(self.kind))), self.sizes) catch unreachable;
                 }
                 fn hasBacking(self: *const @This()) bool {
                     return self.has_backing;
@@ -378,8 +406,7 @@ pub fn Program(comptime Recipe: type) type {
                 if (!entry.sizesMatch(request.sizes)) return error.InvalidCudaState;
                 return .{ .index = index, .hit = true, .victims = 0, .bytes = entry.bytes() };
             };
-            var bytes: usize = 0;
-            for (request.sizes) |size| bytes = try std.math.add(usize, bytes, size);
+            const bytes = try prepared.Arena.storageBytes(request.kind, request.sizes);
             const entry_allowance = try std.math.add(usize, arena_limit, try Recipe.extraEntryBytes(request));
             if (bytes > entry_allowance) return null;
             var selected: ?usize = null;
@@ -586,36 +613,11 @@ pub fn Program(comptime Recipe: type) type {
                     value.deinit(ctx); // Explicit raw path only; bound path proved empty.
                 };
                 var lease = prepared.acquire(ctx, .{ .arena = request }, .{ .backend_scratch_bytes = selected.bytes, .host_scratch_bytes = logicalUploadHostBytes(request.kind) }) catch return null;
-                errdefer lease.releaseAfterSdkDeath();
                 var candidate = Arena{ .kind = kind, .grid_x = request.grid_x, .grid_y = request.grid_y, .sequence = request.sequence, .batch = request.batch, .mask_kind = request.mask_kind };
-                errdefer for (&candidate.buffers) |*buffer| {
-                    if (lease.funded()) {
-                        _ = buffer.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-                    } else buffer.free(ctx);
+                candidate.allocateStorage(ctx, request) catch {
+                    lease.releaseAfterSdkDeath();
+                    return null;
                 };
-                for (&candidate.buffers, request.sizes) |*buffer, size| {
-                    buffer.* = Buffer.allocWithPurpose(ctx, size, .model_cache) catch {
-                        for (&candidate.buffers) |*allocated| {
-                            if (lease.funded()) {
-                                _ = allocated.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-                            } else allocated.free(ctx);
-                        }
-                        lease.releaseAfterSdkDeath();
-                        return null;
-                    };
-                }
-                if (kind == .encoder) {
-                    candidate.logical_upload = std.heap.smp_allocator.create(LogicalUpload) catch {
-                        for (&candidate.buffers) |*allocated| {
-                            if (lease.funded()) {
-                                _ = allocated.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-                            } else allocated.free(ctx);
-                        }
-                        lease.releaseAfterSdkDeath();
-                        return null;
-                    };
-                    candidate.logical_upload.?.* = .{};
-                }
                 candidate.last_used = self.clock;
                 candidate.uses = 1;
                 const quotas = lease.publishArenaQuotas();

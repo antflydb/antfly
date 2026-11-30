@@ -8362,17 +8362,33 @@ pub const CudaCompute = struct {
         return self.visionSourceArenaRequest(batch, grid_x, grid_y, null, rotary);
     }
     pub fn visionSourceArenaRequest(self: *const CudaCompute, batch: usize, grid_x: usize, grid_y: usize, source_sequence: ?usize, rotary: bool) !CacheFunding.Request {
-        const logical = try checkedMul(grid_x, grid_y);
-        const sequence = (try @import("../kernel_geometry.zig").SourceGemmRows.resolve(logical, source_sequence)).physical;
-        try (embedding_gemma2_vision.Plan{ .sequence = logical, .grid_x = grid_x, .grid_y = grid_y, .source_sequence = source_sequence }).validate();
-        var sizes = try embedding_gemma2_vision.scratchSizes(try checkedMul(batch, sequence), self.embedding_gemma2_policy.packed_projections, rotary);
-        // The same source-selected arithmetic and exact physical workspace
-        // are used by cold cache funding and the uncached numerical receiver.
-        // Slot 9 is independent of every live projection/activation region.
-        sizes[9] = try self.embedding_gemma2_policy.matmul_arithmetic.workspaceBytes(self.ctx.info.compute_major);
-        if (source_sequence != null and try self.embedding_gemma2_policy.prefixAttentionSchedule(cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor)) == .tiled_bf16)
-            sizes[10] = (try @import("bf16_tiled_attention.zig").WorkspaceLayout.resolve(sequence, embedding_gemma2_vision.head_count, self.runtime_policy.workspace_bytes)).bytes;
-        return .{ .arena = .{ .kind = .vision, .batch = batch, .sequence = sequence, .mask_kind = if (source_sequence != null) 1 else 0, .grid_x = grid_x, .grid_y = grid_y, .sizes = sizes } };
+        return .{ .arena = (try self.visionWorkspace(batch, grid_x, grid_y, source_sequence, rotary)).request };
+    }
+
+    const TiledVisionAttention = @import("bf16_tiled_attention.zig").Plan;
+    const SourceVisionAttention = union(embedding_gemma2_policy_mod.PrefixAttentionSchedule) {
+        tiled_bf16: TiledVisionAttention,
+        online_wmma_bf16,
+        register_bf16_q64_k64,
+    };
+    const VisionWorkspace = struct { layout: embedding_gemma2_vision.Workspace, request: CacheFunding.Arena, source: ?SourceVisionAttention };
+
+    fn visionWorkspace(self: *const CudaCompute, batch: usize, grid_x: usize, grid_y: usize, source_sequence: ?usize, rotary: bool) !VisionWorkspace {
+        const plan = embedding_gemma2_vision.Plan{ .sequence = try checkedMul(grid_x, grid_y), .grid_x = grid_x, .grid_y = grid_y, .source_sequence = source_sequence };
+        const sequence = try plan.physicalSequence();
+        try plan.validate();
+        const policy = self.embedding_gemma2_policy;
+        const source: ?SourceVisionAttention = if (source_sequence == null) null else switch (try policy.prefixAttentionSchedule(cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor))) {
+            .tiled_bf16 => .{ .tiled_bf16 = try TiledVisionAttention.resolve(batch, .{ .logical = plan.sequence, .physical = sequence }, embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_dim, self.runtime_policy.workspace_bytes) },
+            .online_wmma_bf16 => .online_wmma_bf16,
+            .register_bf16_q64_k64 => .register_bf16_q64_k64,
+        };
+        const attention_bytes = if (source) |schedule| switch (schedule) {
+            .tiled_bf16 => |tile| tile.workspace.bytes,
+            else => 0,
+        } else 0;
+        const layout = try embedding_gemma2_vision.Workspace.resolve(try checkedMul(batch, sequence), policy.packed_projections, rotary, try policy.matmul_arithmetic.workspaceBytes(self.ctx.info.compute_major), attention_bytes);
+        return .{ .layout = layout, .source = source, .request = .{ .kind = .vision, .batch = batch, .sequence = sequence, .mask_kind = @intFromBool(source_sequence != null), .grid_x = grid_x, .grid_y = grid_y, .sizes = layout.sizes } };
     }
     /// This explicit cold qualification may initialize the existing cuDNN
     /// descriptor/private scratch under the ALREADY admitted actual Stage.
@@ -32923,38 +32939,23 @@ fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_sequ
 
     const module = try self.encoderMultimodalModule();
     if (prefix_rf) try module.prepareBf16BshdPrefixRfAttention(&self.ctx);
-    var owned = std.ArrayListUnmanaged(buffer_mod.DeviceBuffer).empty;
-    defer {
-        for (owned.items) |*buffer| releaseDeviceBuffer(self, buffer);
-        owned.deinit(self.allocator);
-    }
-    errdefer self.ctx.synchronize() catch {
-        if (source_sequence != null) platform.inference_process_supervisor.restartWorker();
-    };
-    const allocBuf = struct {
-        fn f(list: *std.ArrayListUnmanaged(buffer_mod.DeviceBuffer), allocator: std.mem.Allocator, compute: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
-            var buffer = try allocDeviceBuffer(compute, bytes);
-            errdefer releaseDeviceBuffer(compute, &buffer);
-            try list.append(allocator, buffer);
-            return buffer;
-        }
-    }.f;
     const fused = if (source_sequence == null and policy.fused_vision and !policy.native_vision)
         try embeddingGemma2VisionPlan(self, batch, sequence)
     else
         null;
     const native = policy.native_vision and cuda_artifact.hasBf16WmmaCodeFor(self.ctx.info.compute_major, self.ctx.info.compute_minor);
-    const cache_request = try self.visionSourceArenaRequest(batch, grid_x, grid_y, source_sequence, source_sequence != null or fused != null or native);
-    const sizes = cache_request.arena.sizes;
-    const position_bytes = sizes[8];
-    const arena = if (policy.graph_replay)
-        try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, cache_request.arena)
-    else
-        null;
+    const workspace = try self.visionWorkspace(batch, grid_x, grid_y, source_sequence, source_sequence != null or fused != null or native);
+    const arena = if (policy.graph_replay) try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, workspace.request) else null;
     defer if (arena) |entry| entry.noteUse(&self.ctx);
-    var buffers: [9]buffer_mod.DeviceBuffer = undefined;
-    for (&buffers, sizes[0..9], 0..) |*buffer, bytes, i|
-        buffer.* = if (arena) |entry| entry.buffers[i] else try allocBuf(&owned, self.allocator, self, bytes);
+    var eager: buffer_mod.DeviceBuffer = .{};
+    defer releaseDeviceBuffer(self, &eager);
+    const buffers = try workspace.layout.bind(if (arena) |entry| entry.buffers else uncached: {
+        const layout = try CudaCompute.CacheFunding.Arena.visionLayout(workspace.request.sizes);
+        eager = try allocOperationScratch(self, layout.bytes);
+        break :uncached try layout.bind(eager);
+    });
+    const position_bytes = buffers[8].len;
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     const state = buffers[0];
     try self.kernels.launchF32ToBf16(&self.ctx, state, input.buffer, count);
     if (arena == null or !arena.?.geometry_ready) {
@@ -32968,20 +32969,8 @@ fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_sequ
         try copyFromHostTracked(self, buffers[8], std.mem.sliceAsBytes(positions));
         if (arena) |entry| entry.geometry_ready = true;
     }
-    const matmul_workspace = if (sizes[9] == 0)
-        buffer_mod.DeviceBuffer{}
-    else if (arena) |entry|
-        entry.buffers[9]
-    else
-        try allocBuf(&owned, self.allocator, self, sizes[9]);
-    const attention_workspace = if (sizes[10] == 0)
-        buffer_mod.DeviceBuffer{}
-    else if (arena) |entry|
-        entry.buffers[10]
-    else
-        try allocBuf(&owned, self.allocator, self, sizes[10]);
-    const matmul = Bf16MatmulProgram{ .arithmetic = self.embedding_gemma2_policy.matmul_arithmetic, .workspace = matmul_workspace };
-    const run = EmbeddingGemma2VisionRun{ .compute = self, .module = module, .batch = batch, .sequence = sequence, .valid_sequence = logical_sequence, .source_phase = source_sequence != null, .attention_workspace = attention_workspace, .buffers = buffers, .fused = fused, .native = native, .prefix_rf = prefix_rf, .control = control, .matmul = matmul };
+    const matmul = Bf16MatmulProgram{ .arithmetic = self.embedding_gemma2_policy.matmul_arithmetic, .workspace = buffers[9] };
+    const run = EmbeddingGemma2VisionRun{ .compute = self, .module = module, .batch = batch, .sequence = sequence, .valid_sequence = logical_sequence, .source = workspace.source, .attention_workspace = buffers[10], .buffers = buffers[0..9].*, .fused = fused, .native = source_sequence == null and native, .control = control, .matmul = matmul };
     // Generic F32 attention owns transient tensors. Only the allocation-free
     // BF16 routes may capture; the reusable arena/geometry remains useful on
     // an eager fallback. Warm actual plans before entering driver capture.
@@ -33031,20 +33020,20 @@ const EmbeddingGemma2VisionRun = struct {
     batch: usize,
     sequence: usize,
     valid_sequence: usize,
-    source_phase: bool,
+    source: ?CudaCompute.SourceVisionAttention,
     attention_workspace: buffer_mod.DeviceBuffer,
     buffers: [9]buffer_mod.DeviceBuffer,
     fused: ?EmbeddingGemma2VisionPlan,
     native: bool,
-    prefix_rf: bool = false,
     control: ?InferenceExecutionControl,
     matmul: Bf16MatmulProgram,
     fn captureReady(job: @This()) !bool {
-        if (!job.source_phase) return job.native or job.fused != null;
-        if (job.prefix_rf) return job.module.bf16_bshd_prefix_rf != null;
-        if (job.native) return true;
-        const plan = try @import("bf16_tiled_attention.zig").Plan.resolve(job.batch, try @import("../kernel_geometry.zig").SourceGemmRows.resolve(job.valid_sequence, job.sequence), embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_dim, job.compute.runtime_policy.workspace_bytes);
-        return plan.captureReady(&job.compute.ctx, &job.compute.cublaslt.?, job.buffers[4], job.buffers[6], job.buffers[7], job.buffers[3], job.attention_workspace);
+        const source = job.source orelse return job.native or job.fused != null;
+        return switch (source) {
+            .register_bf16_q64_k64 => job.module.bf16_bshd_prefix_rf != null,
+            .online_wmma_bf16 => true,
+            .tiled_bf16 => |tile| try tile.captureReady(&job.compute.ctx, &job.compute.cublaslt.?, job.buffers[4], job.buffers[6], job.buffers[7], job.buffers[3], job.attention_workspace),
+        };
     }
     fn execute(job: @This()) !void {
         const self = job.compute;
@@ -33057,7 +33046,7 @@ const EmbeddingGemma2VisionRun = struct {
         // Legacy dense calls retain their earlier reference-row association.
         // The source phase instead owns every padded row throughout the tower.
         // Its RMS launch geometry therefore uses the actual physical extent.
-        const reference_rows = try checkedMul(batch, if (job.source_phase) sequence else embedding_gemma2_vision.max_patches);
+        const reference_rows = try checkedMul(batch, if (job.source != null) sequence else embedding_gemma2_vision.max_patches);
         const hidden = embedding_gemma2_vision.hidden_size;
         const intermediate = embedding_gemma2_vision.intermediate_size;
         const count = rows * hidden;
@@ -33073,7 +33062,7 @@ const EmbeddingGemma2VisionRun = struct {
         const fused_k = job.buffers[7];
         const positions_device = job.buffers[8];
         const fused = job.fused;
-        const native = job.native and !job.source_phase;
+        const native = job.native;
         const control = job.control;
         var names: embedding_gemma2_vision.WeightNameStorage = .{};
         const weight = struct {
@@ -33094,29 +33083,26 @@ const EmbeddingGemma2VisionRun = struct {
                 try module.launchRmsNormScheduled(&self.ctx, b, c, try weight(self, w.k_norm), @intCast(rows * embedding_gemma2_vision.head_count), @intCast(try checkedMul(reference_rows, embedding_gemma2_vision.head_count)), embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, .source_contiguous);
                 try module.launchRmsNormScheduled(&self.ctx, c, d, null, @intCast(rows * embedding_gemma2_vision.head_count), @intCast(try checkedMul(reference_rows, embedding_gemma2_vision.head_count)), embedding_gemma2_vision.head_dim, embedding_gemma2_vision.rms_norm_eps, .source_contiguous);
             }
-            if (job.source_phase) {
+            if (job.source) |source| {
                 // Every physical row remains live. Signed source RoPE consumes
                 // the actual -1 padded coordinates without changing valid rows.
                 try module.launchSourceVisionRopePack(&self.ctx, fused_q, fused_k, a, b, positions_device, @intCast(count), embedding_gemma2_vision.rope_theta, embedding_gemma2_vision.q_attention_scale);
-                if (job.prefix_rf) {
-                    try module.launchBf16BshdPrefixRfAttention(&self.ctx, d, fused_q, fused_k, c, .{
+                switch (source) {
+                    .register_bf16_q64_k64 => try module.launchBf16BshdPrefixRfAttention(&self.ctx, d, fused_q, fused_k, c, .{
                         .batch = @intCast(batch),
                         .physical_sequence = @intCast(sequence),
                         .query_sequence = @intCast(sequence),
                         .key_sequence = @intCast(job.valid_sequence),
                         .heads = embedding_gemma2_vision.head_count,
                         .score_scale = 1.0 / 8.0,
-                    });
-                    self.stats.launch_attention += 1;
-                } else if (job.native) {
-                    try module.launchSourceNativeVision(&self.ctx, d, fused_q, fused_k, c, batch, sequence, job.valid_sequence);
-                    self.embedding_gemma2_native_vision_launches += 1;
-                    self.stats.launch_attention += 1;
-                } else {
-                    const attention = try @import("bf16_tiled_attention.zig").Plan.resolve(batch, try @import("../kernel_geometry.zig").SourceGemmRows.resolve(job.valid_sequence, sequence), embedding_gemma2_vision.head_count, embedding_gemma2_vision.head_dim, self.runtime_policy.workspace_bytes);
-                    try attention.run(&self.ctx, &self.cublaslt.?, module, d, fused_q, fused_k, c, job.attention_workspace);
-                    self.stats.launch_attention += 1;
+                    }),
+                    .online_wmma_bf16 => {
+                        try module.launchSourceNativeVision(&self.ctx, d, fused_q, fused_k, c, batch, sequence, job.valid_sequence);
+                        self.embedding_gemma2_native_vision_launches += 1;
+                    },
+                    .tiled_bf16 => |tile| try tile.run(&self.ctx, &self.cublaslt.?, module, d, fused_q, fused_k, c, job.attention_workspace),
                 }
+                self.stats.launch_attention += 1;
             } else if (native) {
                 if (!packed_rotary) try module.launchVisionRopePack(&self.ctx, fused_q, fused_k, a, b, positions_device, @intCast(count), embedding_gemma2_vision.rope_theta, embedding_gemma2_vision.q_attention_scale);
                 try module.launchNativeVision(&self.ctx, d, fused_q, fused_k, c, batch, sequence);
@@ -41772,6 +41758,44 @@ test "embeddinggemma2 CUDA native BF16 vision matches previous native output bit
     };
 }
 
+test "CUDA tiled vision attention preserves independent heads images and padded query tails" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(allocator);
+    defer compute.deinit();
+    if (compute.cublaslt == null or compute.ctx.info.compute_major < 8) return error.SkipZigTest;
+    const module = try compute.encoderMultimodalModule();
+    for ([_]usize{ 192, 1088 }) |sequence| {
+        const plan = try CudaCompute.TiledVisionAttention.resolve(2, .{ .logical = 2, .physical = sequence }, 4, 64, compute.runtime_policy.workspace_bytes);
+        var storage: [4]buffer_mod.DeviceBuffer = @splat(.{});
+        defer for (&storage) |*device| device.free(&compute.ctx);
+        for (&storage, [_]usize{ plan.tensor_bytes, plan.tensor_bytes, plan.tensor_bytes, plan.workspace.bytes }) |*device, bytes| device.* = try .alloc(&compute.ctx, bytes);
+        const values = try allocator.alloc(u16, plan.tensor_bytes / 2);
+        defer allocator.free(values);
+        const actual = try allocator.alloc(u16, values.len);
+        defer allocator.free(actual);
+        errdefer compute.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        @memset(actual, 0);
+        try storage[0].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(actual));
+        for (values, 0..) |*value, index| {
+            const row = (index / plan.hidden) % sequence;
+            const head = (index / plan.head_dim) % plan.heads;
+            const image = index / (sequence * plan.hidden);
+            value.* = if (row < 2) f32ToBf16BitsRoundNearestEven(@floatFromInt(1 + image * plan.heads + head + 2 * row)) else 0x42c8;
+        }
+        try storage[1].copyFromHost(&compute.ctx, std.mem.sliceAsBytes(values));
+        try plan.run(&compute.ctx, &compute.cublaslt.?, module, storage[2], storage[0], storage[0], storage[1], storage[3]);
+        try storage[2].copyToHost(&compute.ctx, std.mem.sliceAsBytes(actual));
+        try compute.ctx.synchronize();
+        // Uniform logits average only the first two keys, even for padded queries.
+        for (actual, 0..) |value, index| {
+            const head = (index / plan.head_dim) % plan.heads;
+            const image = index / (sequence * plan.hidden);
+            try std.testing.expectEqual(f32ToBf16BitsRoundNearestEven(@floatFromInt(2 + image * plan.heads + head)), value);
+        }
+    }
+}
+
 test "embeddinggemma2 CUDA whole PLE bank preserves full source projection geometry" {
     const bank = @import("../../backends/embedding_gemma2_cuda.zig").encoderPleBytes;
     try std.testing.expectEqual(@as(usize, 192 * 1024 * 1024), try bank(8192, 512, 24));
@@ -42121,7 +42145,7 @@ test "embeddinggemma2 CUDA vision graphs replay fresh batches with bounded geome
     for ([_]bool{ false, true }) |source_native| {
         try compute.embedding_gemma2_execution.clear(a, &compute.ctx);
         compute.embedding_gemma2_policy.native_vision = source_native;
-        compute.embedding_gemma2_policy.packed_projections = false;
+        compute.embedding_gemma2_policy.packed_projections = !source_native;
         compute.embedding_gemma2_policy.fused_backbone = false;
         const replay_before = compute.embedding_gemma2_vision_graph_replays;
         var source_values: [24 * 768]f32 = undefined;
@@ -42144,6 +42168,13 @@ test "embeddinggemma2 CUDA vision graphs replay fresh batches with bounded geome
         try std.testing.expectEqual(@as(u8, 1), source_arena.mask_kind);
         try std.testing.expect(source_arena.geometry_ready);
         try std.testing.expectEqual(!source_native, source_arena.buffers[10].len != 0);
+        const backing = source_arena.buffers[0];
+        try std.testing.expect(!backing.borrowed and backing.allocation_bytes == source_arena.bytes());
+        for (source_arena.buffers[1..]) |view| {
+            if (view.len == 0) continue;
+            try std.testing.expect(view.borrowed and view.allocation_token == null);
+            try std.testing.expect(view.ptr >= backing.ptr and view.ptr + view.len <= backing.ptr + backing.allocation_bytes);
+        }
     }
 }
 
@@ -66505,7 +66536,9 @@ test "efficient prefix source vision funds only the selected arena workspace" {
     compute.embedding_gemma2_policy.prefix_rf_q64_k64 = true;
     const efficient = try compute.visionSourceArenaRequest(1, 60, 39, 2520, true);
     try std.testing.expectEqual(@as(usize, 0), efficient.arena.sizes[10]);
-    try std.testing.expectEqualSlices(usize, vendor.arena.sizes[0..10], efficient.arena.sizes[0..10]);
+    try std.testing.expectEqualSlices(usize, vendor.arena.sizes[0..9], efficient.arena.sizes[0..9]);
+    try std.testing.expectEqual(0, vendor.arena.sizes[9]);
+    try std.testing.expectEqual(try compute.embedding_gemma2_policy.matmul_arithmetic.workspaceBytes(8), efficient.arena.sizes[9]);
     try std.testing.expectEqual(vendor.arena.sequence, efficient.arena.sequence);
     try std.testing.expectEqual(vendor.arena.mask_kind, efficient.arena.mask_kind);
     // Legacy dense storage never acquires this source-only workspace.
