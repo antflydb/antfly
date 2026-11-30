@@ -73,13 +73,43 @@ pub const Region = struct {
     tables: []const Table = &.{},
     fields: ?std.json.Value = null,
 };
+fn writeGridObject(value: anytype, jw: *std.json.Stringify) !void {
+    try jw.beginObject();
+    inline for (@typeInfo(@TypeOf(value)).@"struct".field_names) |name| {
+        const field = @field(value, name);
+        if (@typeInfo(@TypeOf(field)) != .optional or field != null) {
+            try jw.objectField(name);
+            try jw.write(field);
+        }
+    }
+    try jw.endObject();
+}
+pub const MarkupBlock = struct {
+    kind: enum { heading, paragraph, list, table, code },
+    start: usize,
+    end: usize,
+    table_id: ?usize = null,
+    grounding_label: ?[]const u8 = null,
+    bbox_1000: ?[4]u16 = null,
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
+    }
+};
+
 pub const Cell = struct {
+    header: ?bool = null,
+    value: ?std.json.Value = null,
+    formula: ?[]const u8 = null,
+    shared_formula_id: ?u32 = null,
     row: usize,
     column: usize,
     row_span: usize = 1,
     column_span: usize = 1,
     text: []const u8,
     bbox: ?[4]f64 = null,
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
+    }
 };
 pub const Table = struct {
     id: usize,
@@ -97,9 +127,16 @@ pub const Table = struct {
     pub fn validate(self: Table) error{InvalidDocumentModelResult}!void {
         if (self.rows == 0 or self.columns == 0) return error.InvalidDocumentModelResult;
         for (self.cells) |cell| {
+            if (cell.value) |value| switch (value) {
+                .integer, .number_string, .float, .bool, .string => {},
+                else => return error.InvalidDocumentModelResult,
+            };
             if (cell.row >= self.rows or cell.column >= self.columns or cell.row_span == 0 or cell.column_span == 0 or
                 cell.row_span > self.rows - cell.row or cell.column_span > self.columns - cell.column) return error.InvalidDocumentModelResult;
         }
+    }
+    pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+        try writeGridObject(self, jw);
     }
 };
 pub const InheritedPart = struct {
@@ -158,6 +195,7 @@ pub const Page = struct {
     text: []const u8 = "",
     regions: []const Region = &.{},
     tables: []const Table = &.{},
+    blocks: []const MarkupBlock = &.{},
     fields: ?std.json.Value = null,
     status: Status = .unresolved,
     origin: Origin = .native,

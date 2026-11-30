@@ -2119,6 +2119,33 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/db/v1/tables/{tableName}/enrichments/counts": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Count enrichment outputs by origin
+         * @description Counts each enrichment's outputs by origin (seeded, generated,
+         *     external, pending) over one page of documents in key order, for
+         *     migration and readiness tracking (#1791). Page with `next`. Range
+         *     owners count their own documents; counts are exact per page rather
+         *     than maintained counters. Relational tables are not supported.
+         */
+        post: operations["countEnrichmentOutputs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/db/v1/tables/{tableName}/repair/issues": {
         parameters: {
             query?: never;
@@ -2599,6 +2626,67 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+                /** @description Percent-encoded source document key. */
+                key: string;
+                /** @description Name of an asset enrichment that declares context sources. */
+                artifactName: string;
+            };
+            cookie?: never;
+        };
+        /**
+         * Inspect an artifact's context dependencies and freshness
+         * @description Returns the dependency state of one generated artifact: its freshness,
+         *     live subscriptions, and retained lineage manifests. With
+         *     `freshness=require_current` the read waits up to `wait_timeout_ms` for
+         *     a read barrier: every group of every source table the enrichment reads
+         *     has delivered all committed change notices for this table, this
+         *     group's inbox has applied them, and the artifact's state is current.
+         *     Otherwise it answers 409 `artifact_not_current`. The route is
+         *     shard-aware and requires read permission on the table.
+         */
+        get: operations["getArtifactDependencies"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/db/v1/tables/{tableName}/dependencies/impact": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the source table */
+                tableName: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Find generated artifacts that consumed a source document
+         * @description Reverse lineage for one source document key: retained dependent artifact
+         *     versions confirmed against their lineage manifests, from every table
+         *     whose enrichments read this table, and optionally their same-document
+         *     downstream consumers. Rows from tables the caller may not read are
+         *     omitted and make the response incomplete.
+         */
+        post: operations["analyzeDependencyImpact"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess": {
         parameters: {
             query?: never;
@@ -2624,9 +2712,9 @@ export interface paths {
          *     reprocessing regenerates vectors even when the source chunks are unchanged.
          *     Embedding requests and document-extraction requests on servers with an
          *     enrichment runtime are committed durably and queued for supervised
-         *     inference. Acceptance does not wait for inference. For extraction, inspect
-         *     the artifact generation, merge status and per-page failures; for embeddings,
-         *     inspect index coverage and repair issues. Embedded databases without an
+         *     inference. Acceptance does not wait for inference. For native extraction,
+         *     inspect the artifact's reprocess intent and its published generation, merge
+         *     status and per-page failures. For embeddings, inspect index coverage and repair issues. Embedded databases without an
          *     enrichment runtime execute document extraction inline.
          */
         post: operations["reprocessDocumentArtifact"];
@@ -9568,6 +9656,106 @@ export interface components {
             text_bytes?: number | null;
         };
         /**
+         * @description Dependency state of one document artifact whose enrichment declares
+         *     `context_sources`. `freshness` is null when the artifact was never
+         *     generated with context dependencies. Freshness (`current`, `stale`,
+         *     `failed`, `pending`) is reported separately from rebuild execution
+         *     state. `versions` lists retained lineage manifests, newest first.
+         */
+        ArtifactDependencies: {
+            /** @description State, generation, published generation, version, validated-through frontier, input fingerprint, rebuild state, and bounded change reasons. */
+            freshness: {
+                [key: string]: unknown;
+            } | null;
+            /**
+             * Format: int64
+             * @description Live subscription tuples registered for this artifact.
+             */
+            subscriptions?: number;
+            versions: {
+                [key: string]: unknown;
+            }[];
+            /** @description Each declared context source with its effective tracking. A ranked query (or a source declared `snapshot`) keeps the artifact `unverified`. */
+            sources?: {
+                name?: string;
+                /** @enum {string} */
+                kind?: "document" | "query";
+                /** @enum {string} */
+                tracking?: "live" | "snapshot";
+                ranked?: boolean;
+                /** @description A live graph traversal (`graph_queries` traverse). */
+                traversal?: boolean;
+            }[];
+            /**
+             * @description Present when `freshness=require_current` was requested: true when a
+             *     read barrier observed no undelivered committed change to any of the
+             *     artifact's source tables and its dependency state is current.
+             */
+            current?: boolean;
+        };
+        ArtifactNotCurrent: {
+            /** @enum {string} */
+            error: "artifact_not_current";
+            message: string;
+            retryable: boolean;
+            /** @description What kept the artifact from being current when the wait ended (for example `stale`, `inbox`, or `outbox:<table>`). */
+            pending?: string[];
+            dependencies: components["schemas"]["ArtifactDependencies"];
+        };
+        DependencyImpactRequest: {
+            /** @description Source document key whose dependents are requested. */
+            key: string;
+            /** @description Optional hex input revision; only outputs that consumed that revision are returned. */
+            revision?: string;
+            /**
+             * @description `transitive` follows every dependent output onward: same-document artifacts that consume it (live candidates with their path) and rows of any table whose declarations read it as `_artifacts.<name>` (with `via`), up to `max_depth` hops.
+             * @default direct
+             * @enum {string}
+             */
+            traversal?: "direct" | "transitive";
+            /** @default 8 */
+            max_depth?: number;
+            /** @default 100 */
+            limit?: number;
+        };
+        DependencyImpactRow: {
+            table_id: string;
+            /** @description Public name of the dependent table, when visible to the caller. */
+            table?: string;
+            key: string;
+            artifact: string;
+            /** Format: int64 */
+            version?: number;
+            historical?: boolean;
+            live_candidate?: boolean;
+            freshness: string;
+            /** @description Same-document artifact chain from the consumed input to this output. */
+            path: string[];
+            /** @description Transitive rows only, the generated outputs (in other rows or tables) this dependent consumed on the way from the input, nearest the input first. */
+            via?: {
+                table?: string;
+                key?: string;
+                artifact?: string;
+            }[];
+        };
+        /**
+         * @description Reverse lineage of one source document: dependent artifact versions that
+         *     consumed it, across every table whose enrichments read this table. A
+         *     dependency establishes possible impact, not that regenerated bytes
+         *     differ. `complete` is false whenever a depth or row budget was reached
+         *     or a group could not be read.
+         */
+        DependencyImpactResponse: {
+            input: {
+                table_id?: string;
+                key?: string;
+            };
+            dependents: components["schemas"]["DependencyImpactRow"][];
+            complete: boolean;
+            traversal: string;
+            semantics?: string;
+        };
+        /**
          * @description Inspection view for a derived document artifact produced from a source
          *     table row. The typed fields form the stable summary contract. The
          *     embedded manifest/state JSON fields are optional raw detail intended
@@ -9647,16 +9835,176 @@ export interface components {
             last_error_code?: string | null;
             /** @description Human-readable last extraction or materialization error summary, when available. */
             last_error_message?: string | null;
+            reprocess?: components["schemas"]["DocumentArtifactReprocessStatus"];
             /** @description Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it. */
             manifest_json?: string;
             /** @description Optional opaque JSON state for incremental processing. Present only for raw detail responses. */
             state_json?: string | null;
+        };
+        /** @description Latest explicit native document-extraction reprocess intent for this artifact. Present on single-artifact inspection when an intent exists. When the first publication is pending, the summary has generation zero and no raw manifest. */
+        DocumentArtifactReprocessStatus: {
+            /**
+             * Format: uint64
+             * @description Target generation recorded by the accepted request.
+             */
+            requested_generation: number;
+            /**
+             * Format: uint64
+             * @description Replay sequence committed with the request in the accepting shard, when available.
+             */
+            accepted_sequence?: number;
+            /**
+             * @description Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+             * @enum {string}
+             */
+            status: "pending" | "published" | "superseded" | "unverified";
+            worker?: components["schemas"]["DocumentArtifactReprocessWorker"];
+            last_retry?: components["schemas"]["DocumentArtifactReprocessRetry"];
+        };
+        /** @description Most recent durable deferral for this accepted extraction attempt, retained independently of publication status. This is a historical observation and does not imply the attempt is still waiting. */
+        DocumentArtifactReprocessRetry: {
+            /** @enum {string} */
+            reason: "provider_capacity" | "provider_retry_after" | "transient";
+            /**
+             * Format: uint64
+             * @description Unix timestamp in milliseconds before which this attempt is deferred.
+             */
+            retry_at_ms: number;
+            /**
+             * @description Enrichment stage identified by the retry outcome, when available. Enrichment is used when the failure does not identify a narrower stage.
+             * @enum {string}
+             */
+            stage?: "source_fetch" | "pdf_prepare" | "pdf_inspect" | "pdf_render" | "ocr" | "publication" | "enrichment";
+            /** @description Stable error identifier associated with the deferral, when available. */
+            error_code?: string;
+        };
+        /** @description Shard-wide retry debt sampled from the replay worker. */
+        DocumentArtifactRetryBacklog: {
+            /** Format: uint32 */
+            active_tickets: number;
+            /** Format: uint32 */
+            sleeping_tickets: number;
+            /** Format: uint64 */
+            oldest_unresolved_sequence?: number;
+            /**
+             * @description Admission constraint preventing replay from admitting fresh work, when blocked.
+             * @enum {string}
+             */
+            admission_blocked_by?: "document_workset" | "backlog_ticket_limit" | "backlog_byte_limit";
+        };
+        /** @description Sample of the owning shard's enrichment worker, when present. The worker services multiple documents and producers. Sequence values use the shard's enrichment replay sequence space. */
+        DocumentArtifactReprocessWorker: {
+            /**
+             * Format: uint64
+             * @description Replay scan watermark, which can run ahead of the contiguous applied watermark while requests wait.
+             */
+            scanned_sequence: number;
+            /**
+             * Format: uint64
+             * @description Contiguous applied enrichment watermark.
+             */
+            applied_sequence: number;
+            /**
+             * Format: uint64
+             * @description Latest enrichment replay watermark requested of the worker.
+             */
+            target_sequence: number;
+            /** @description Whether retry debt is preventing the worker from admitting new source groups. */
+            retry_queue_full: boolean;
+            backlog?: components["schemas"]["DocumentArtifactRetryBacklog"];
+            /** @description Whether the worker has retry work. */
+            retrying: boolean;
+            /**
+             * Format: uint64
+             * @description Unix timestamp in milliseconds for the worker's next scheduled retry, when available. This is shard-wide.
+             */
+            next_retry_at_ms?: number;
+            /** @description Whether the shard's worker has failed. */
+            failed: boolean;
+            /** @description Latest known worker error such as a publication wait. This is shard-wide. */
+            last_error_code?: string;
+            /**
+             * Format: uint64
+             * @description Unix timestamp of the last observed worker activity, when available. This is shard-wide.
+             */
+            last_progress_at_ms?: number;
+            /** @description Whether a background worker has started. Embedded callers can also drive replay inline. */
+            background_running: boolean;
         };
         /** @description Available derived document artifact manifests for a source document. */
         DocumentArtifactManifestList: {
             /** @description Stable identity of the source document. */
             document_id: string;
             artifacts: components["schemas"]["DocumentArtifactManifest"][];
+        };
+        /** @description One page of an enrichment output count walk. */
+        EnrichmentCountsRequest: {
+            /**
+             * @description Document key to resume from (a previous response's `next`); empty starts at the first key.
+             * @default
+             */
+            from?: string;
+            /**
+             * Format: uint32
+             * @description Documents to count in this page.
+             * @default 1000
+             */
+            limit?: number;
+        };
+        EnrichmentOriginCount: {
+            name: string;
+            /** @description `asset`, `chunk` or `embedding`. */
+            kind: string;
+            /**
+             * Format: uint64
+             * @description Outputs accepted from artifact seeds for their current input.
+             */
+            seeded: number;
+            /**
+             * Format: uint64
+             * @description Outputs Antfly's producers generated.
+             */
+            generated: number;
+            /**
+             * Format: uint64
+             * @description Externally maintained assets and authored vectors.
+             */
+            external: number;
+            /**
+             * Format: uint64
+             * @description Outputs held waiting for a seed (`on_missing: pending`), or, on serverless tables, awaiting generation.
+             */
+            pending: number;
+            /**
+             * Format: uint64
+             * @description Serverless only. Outputs whose generation failed its bounded retries for the current input.
+             */
+            failed?: number;
+        };
+        /**
+         * @description Enrichment output counts by origin over one page of documents, for
+         *     migration and readiness. Counts are exact for the page; page with
+         *     `next` and sum. They are not a snapshot across ranges.
+         */
+        EnrichmentCounts: {
+            /**
+             * Format: uint64
+             * @description Documents counted in this page.
+             */
+            documents: number;
+            /** @description Key to resume from, or null when the walk is complete. */
+            next?: string | null;
+            enrichments: components["schemas"]["EnrichmentOriginCount"][];
+            /**
+             * Format: uint64
+             * @description Serverless only. The published version counted.
+             */
+            head_version?: number;
+            /**
+             * Format: uint64
+             * @description Serverless only. Documents awaiting named enrichment generation (table-wide).
+             */
+            pending_documents?: number;
         };
         /** @description Table-level generated artifact enrichments configured for a table. */
         TableArtifactEnrichmentList: {
@@ -10063,6 +10411,11 @@ export interface components {
              * @enum {string}
              */
             reprocess: "triggered";
+            /**
+             * Format: uint64
+             * @description Committed replay sequence for a deferred native extraction request. Scope to the accepting shard and the artifact identified by this route.
+             */
+            accepted_sequence?: number;
         };
         /** @description Bounded request for reprocessing a derived artifact across source rows in key order. */
         DocumentArtifactTableReprocessRequest: {
@@ -11518,12 +11871,259 @@ export interface components {
         TransformOp: {
             op: components["schemas"]["TransformOpType"];
             /**
-             * @description JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name")
+             * @description JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name").
+             *
+             *     Reserved DB-owned paths take exactly two segments and accept only
+             *     `$set` and `$unset` (`$unset` deletes, like a `null` value in an
+             *     insert); every other operator is rejected:
+             *     - `_embeddings.<index>`: explicit vectors for an external index.
+             *     - `_artifacts.<name>`: an artifact seed for an asset or embedding
+             *       enrichment (see `ArtifactSeed`).
+             *     - `_chunks.<name>`: an artifact seed for a chunk enrichment.
+             *
+             *     `_edges.<index>.<type>` accepts `$push`, `$pull` and `$addToSet`.
              * @example $.views
              */
             path: string;
             /** @description Value for operation (not required for $unset). Type depends on the supported operator. `$pull` removes every array element exactly equal to this JSON value; projected graph-edge values identify the relationship by `target`. */
             value?: unknown;
+        };
+        /**
+         * @description Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly
+         *     the artifact seed write shapes, vectors included, and omits descriptive
+         *     and internal fields. Document extraction assets export their extracted
+         *     text. Outputs without a seed write shape (explicit external vectors,
+         *     unit-scoped extraction children) are omitted.
+         * @default descriptive
+         * @enum {string}
+         */
+        ArtifactView: "descriptive" | "seed";
+        /**
+         * @description What a seed does when the enrichment already has accepted output for
+         *     the same input (same source version, producer and configuration)
+         *     that differs from the seed. `keep` leaves the accepted output in
+         *     place and the rest of the write commits; the item is reported as
+         *     `conflict` with the existing output's origin. Identical output is
+         *     reported `unchanged`. `replace` publishes the seed. Embedded and Lite
+         *     batches return these outcomes in the batch response (`seeds`); on a
+         *     server, plan the batch with `validate_only` to see them before
+         *     writing. A document or transform may set its own
+         *     policy with the reserved `_seed_conflict` member, which wins over the
+         *     request. During distributed transaction resolution a conflict never
+         *     fails: the existing output is kept.
+         * @default keep
+         * @enum {string}
+         */
+        SeedConflictPolicy: "keep" | "replace";
+        SeedOutcome: {
+            key: string;
+            /** @description Enrichment name. Absent for items rejected as a whole. */
+            name?: string;
+            /**
+             * @description - `accepted`: the seed becomes the output.
+             *     - `unchanged`: identical output is already accepted for this input.
+             *     - `conflict`: different output is already accepted (kept).
+             *     - `replaced`: different output is replaced by the seed.
+             *     - `deleted`: a `null` seed drops the accepted output.
+             *     - `missing`: no seed was supplied; the producer will run.
+             *     - `pending`: no seed was supplied and the field mapping waits for
+             *       one (`on_missing: pending`); nothing generates it.
+             *     - `rejected`: the write would fail with `error`.
+             * @enum {string}
+             */
+            outcome: "accepted" | "unchanged" | "conflict" | "replaced" | "deleted" | "missing" | "pending" | "rejected";
+            /** @enum {string} */
+            existing_origin?: "generated" | "seeded" | "external";
+            /**
+             * @description Where the seed came from: an explicit `_artifacts`/`_chunks` seed
+             *     in the write, which wins, or the enrichment's field mapping.
+             *     Absent for `missing` and `rejected`.
+             * @enum {string}
+             */
+            via?: "explicit" | "mapping";
+            error?: string;
+        };
+        SeedPlanResponse: {
+            seeds: components["schemas"]["SeedOutcome"][];
+        };
+        /**
+         * @description An already computed result for a named enrichment, written as
+         *     `_artifacts.<name>` in a document or transform. The enrichment defines
+         *     the output contract (content type, dimensions, vector space); the seed
+         *     does not repeat it. `"<name>": null` drops the accepted output so its
+         *     producer regenerates it; omitting a name leaves it unchanged.
+         *
+         *     `value` by enrichment kind:
+         *     - Text asset: a string (`""` is a valid, complete empty result), or
+         *       `{ "text": "..." }`.
+         *     - JSON asset: any JSON value.
+         *     - Document extraction asset: `{ "text": "..." }`, the already
+         *       extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the
+         *       extracted units themselves with their pages, layout and transcript
+         *       phrases. No fetch, OCR or transcription runs; `source` identifies
+         *       the remote object it was extracted from. With `"partial": true`
+         *       the units are some pages of the document (each with its
+         *       `page_number`, once): the producer extracts the document after the
+         *       write and uses these pages in place of its own, so only the other
+         *       pages are extracted, OCRed or transcribed. Unit-scoped chunks and
+         *       vectors cannot be seeded in that write.
+         *     - Document embedding: an array of finite numbers.
+         *     - Chunk-derived embedding: an array of `ChunkVectorSeed`.
+         *     - Sparse embedding: `{ "indices": [...], "values": [...] }` with
+         *       unique indices.
+         *     - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`.
+         *
+         *     For chunk-derived vectors (dense or sparse, including those of a
+         *     document extraction's unit chunks), `null` embeds the chunks again in
+         *     the same write; an embedder must be configured.
+         *
+         *     Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`,
+         *     `status`, `dims`, `items`, `content_type`) and internal routing
+         *     fields are rejected.
+         * @example {
+         *       "value": [
+         *         0.12,
+         *         0.34,
+         *         0.56
+         *       ]
+         *     }
+         */
+        ArtifactSeed: {
+            /** @description The seeded result; its shape follows the enrichment kind. */
+            value: unknown;
+            /** @description Optional identity of the remote content the result was computed from. */
+            source?: {
+                /** @description Immutable object generation or version. */
+                generation?: string;
+                /** @description Hex SHA-256 of the fetched bytes. */
+                sha256?: string;
+                /** @description The `source_hash` of an Antfly artifact read, `xxh64:<hex>`. */
+                source_hash?: string;
+            };
+            /** @description Optional caller assertion about the producer; never proof that Antfly ran it. */
+            provenance?: {
+                producer?: string;
+                model?: string;
+                revision?: string;
+            };
+        };
+        /**
+         * @description One seeded vector of a chunk-derived embedding. An entry without
+         *     `window_index` is the chunk's only vector, stored unsplit (window 0).
+         *     If any entry for a chunk has a `window_index`, that chunk's windows
+         *     must be supplied contiguously from 0. Chunks without a seeded vector
+         *     are embedded as usual.
+         *
+         *     Vectors of a document extraction's unit chunks name their unit with
+         *     `unit_id` or its alias `parent_unit_id` (every entry, no
+         *     `window_index`: unit chunks are embedded whole) and are accepted with the extraction seed in the
+         *     same write; each must name a text chunk of an extracted unit.
+         */
+        ChunkVectorSeed: {
+            /** @description The extraction unit of the chunk, e.g. `page:000003`. */
+            unit_id?: string;
+            /** @description Alias of `unit_id`; both may appear only when equal. */
+            parent_unit_id?: string;
+            /** Format: int64 */
+            chunk_id: number;
+            /** Format: int64 */
+            window_index?: number;
+            vector: number[];
+        };
+        /**
+         * @description One seeded sparse vector of a chunk. Sparse chunk vectors are never
+         *     windowed. Vectors of a document extraction's unit chunks name their
+         *     unit with `unit_id` or its alias `parent_unit_id` (every entry) and
+         *     are accepted with the extraction seed in the same write; plain chunk
+         *     vectors must not name one. Every entry must name a chunk of this revision; chunks without a
+         *     seeded vector are embedded as usual.
+         */
+        SparseChunkVectorSeed: {
+            /** Format: int64 */
+            chunk_id: number;
+            unit_id?: string;
+            /** @description Alias of `unit_id`; both may appear only when equal. */
+            parent_unit_id?: string;
+            indices: number[];
+            values: number[];
+        };
+        /**
+         * @description One chunk of a seeded chunk collection (`_chunks.<name>`), the plain
+         *     shape a `_chunks` read returns minus internal fields. Chunk ids must be
+         *     unique and ascending; character spans must lie within the source text.
+         *
+         *     Chunks of a document extraction's chunk consumer are unit-scoped: each
+         *     names its unit with `_parent_unit_id` (ids ascend within a unit) and
+         *     may carry its `_speaker`. They are accepted together with the
+         *     extraction seed in the same write and must name one of its units.
+         *     A collection is either entirely unit-scoped or not at all.
+         *
+         *     The accepted collection is kept for its input: later edits and replays
+         *     that leave the source text (or unit text) and the chunker
+         *     configuration unchanged keep it; a changed input is chunked again.
+         */
+        ChunkSeed: {
+            /**
+             * Format: int64
+             * @description Chunk ordinal. `_id` is accepted as an alias and must agree.
+             */
+            _chunk_id?: number;
+            _content: string;
+            /** Format: int64 */
+            _start_char?: number;
+            /** Format: int64 */
+            _end_char?: number;
+            _start_time_ms?: number;
+            _end_time_ms?: number;
+            /** @description The extraction unit this chunk belongs to, e.g. `page:000003`. */
+            _parent_unit_id?: string;
+            /** @description Diarized speaker, `SPEAKER_NN` as reads label it, or its index. */
+            _speaker?: string | number;
+        };
+        /**
+         * @description One unit of a rich document extraction seed. Only data the caller has
+         *     is recorded; nothing absent (coordinates, timing) is fabricated. Unit
+         *     ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+         */
+        ExtractionUnitSeed: {
+            text: string;
+            /** @description Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit). */
+            unit_type?: string;
+            page_number?: number;
+            page_label?: string;
+            page_bbox?: number[];
+            /** @enum {integer} */
+            page_rotation?: 0 | 90 | 180 | 270;
+            /** @description Ordered, disjoint transcript phrases in unit text coordinates. */
+            spans?: components["schemas"]["TranscriptSpanSeed"][];
+            /** @description Grounded text regions (citations, highlights), ordered by span start. Requires `page_bbox`. */
+            text_regions?: components["schemas"]["TextBoxSeed"][];
+            /** @description Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`. */
+            text_blocks?: components["schemas"]["TextBoxSeed"][];
+        };
+        /**
+         * @description Geometry of a span of unit text on its page. `span` holds UTF-8 byte
+         *     offsets into the unit text on character boundaries. `bbox` is
+         *     `[x0, y0, x1, y1]` in the page's own coordinate space, the space of
+         *     `page_bbox` (source page points, as native extraction records them),
+         *     and lies within the page box.
+         */
+        TextBoxSeed: {
+            span: number[];
+            bbox: number[];
+            font_size?: number;
+            bold?: boolean;
+            italic?: boolean;
+            /** @description Blocks only; must equal the block's position. */
+            reading_order?: number;
+        };
+        TranscriptSpanSeed: {
+            char_start: number;
+            char_end: number;
+            start_ms: number;
+            end_ms: number;
+            /** @description `SPEAKER_NN` or a speaker index. */
+            speaker?: string | number;
         };
         /**
          * @description In-place document transformation using MongoDB-style operators. Transforms are applied atomically
@@ -11554,10 +12154,23 @@ export interface components {
             /** @description List of operations to apply in sequence */
             operations: components["schemas"]["TransformOp"][];
             /**
-             * @description If true, create document if it doesn't exist (like MongoDB upsert)
+             * @description If true, create document if it doesn't exist (like MongoDB upsert).
+             *     A transform that only writes artifact seeds never creates a
+             *     document: it is rejected for a missing key with or without
+             *     `upsert`.
              * @default false
              */
             upsert?: boolean;
+            /**
+             * @description Optional precondition: the document's current version, as returned
+             *     in the `X-Antfly-Version` header of a lookup. The whole batch is
+             *     rejected when the stored version differs. Required for a transform
+             *     whose operations only write artifact seeds (`_artifacts.<name>`,
+             *     `_chunks.<name>`), which binds those seeds to the source version
+             *     they were computed from.
+             * @example 4182
+             */
+            expected_version?: string;
         };
         /**
          * @description Request to scan keys in a table within a key range.
@@ -11605,6 +12218,7 @@ export interface components {
              *     ]
              */
             fields?: string[];
+            artifact_view?: components["schemas"]["ArtifactView"];
             /**
              * @description Structured subset of the Antfly query AST used to filter a primary-key
              *     scan. Only documents matching this query are included in results.
@@ -11781,6 +12395,23 @@ export interface components {
              *     - Use consistent key naming schemes (e.g., "user:123", "article:456")
              *     - Key length affects storage and performance - keep them reasonably short
              *     - Keys are sorted lexicographically, so choose prefixes that support range scans
+             *
+             *     Artifact seeds: a document may carry existing results for its named
+             *     enrichments beside its source fields, under `_artifacts.<name>`
+             *     (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>`
+             *     (chunk collections, an array of `ChunkSeed`). Seeds are stripped
+             *     from the stored document, bound atomically to this source version,
+             *     and published as that enrichment's accepted output without invoking
+             *     its producer. Unseeded outputs are generated as usual. Invalid
+             *     seeds, names that match no enrichment of the document, and seeds a
+             *     producer cannot accept reject the batch; they never fall back to
+             *     inference silently. A document carrying only seeds is rejected; use
+             *     a transform with `expected_version` to seed an existing document.
+             *
+             *     Chains seed in one write: an asset, the chunks of that asset (bound
+             *     to the seeded output) and the vectors of those chunks are all
+             *     accepted together, as are a document extraction and the
+             *     unit-scoped chunks of its units.
              * @example {
              *       "user:123": {
              *         "name": "John Doe",
@@ -11859,6 +12490,16 @@ export interface components {
              *     ]
              */
             transforms?: components["schemas"]["Transform"][];
+            seed_conflict?: components["schemas"]["SeedConflictPolicy"];
+            /**
+             * @description Plan the batch's artifact seeds without writing anything. Each
+             *     seeded insert or transform is planned by its owning shard with the
+             *     write's exact producer preparation; the response (200,
+             *     `SeedPlanResponse`) reports one outcome per seeded output, and
+             *     items the write would reject are reported as `rejected` with the
+             *     error instead of failing the request.
+             */
+            validate_only?: boolean;
             commit_requires?: components["schemas"]["CommitRequires"];
             sync_level?: components["schemas"]["SyncLevel"];
         };
@@ -11879,6 +12520,17 @@ export interface components {
             /** @description Number of documents successfully transformed */
             transformed?: number;
             failure?: components["schemas"]["BatchCommittedFailure"];
+            /**
+             * @description Per-item outcomes of the artifact seeds the batch carried, when any
+             *     did. Serverless tables and embedded databases report them. A
+             *     distributed table reports them for a single-shard write whose
+             *     seeds the Raft leader prepared (all replicas decode seed
+             *     preparation). Multi-shard transactions, `sync_level: propose`,
+             *     standalone servers, and writes whose preparation kept losing
+             *     races accept seeds at apply and omit `seeds` (plan those with
+             *     `validate_only`).
+             */
+            seeds?: components["schemas"]["SeedOutcome"][];
         };
         /**
          * @description Additive details for a committed batch that needs operator action. The
@@ -17189,7 +17841,8 @@ export interface components {
         CloudflareGeneratorConfig: {
             /** @enum {string} */
             provider: "cloudflare";
-            account_id: string;
+            /** @description Required for a direct model. A connection-qualified model takes the account from its connection. */
+            account_id?: string;
             /** @description Optional AI Gateway ID, sent through cf-aig-gateway-id. */
             gateway_id?: string;
             /** @default @cf/meta/llama-3.3-70b-instruct-fp8-fast */
@@ -17666,7 +18319,8 @@ export interface components {
              * @enum {string}
              */
             provider: "cloudflare";
-            account_id: string;
+            /** @description Required for a direct model. A connection-qualified model takes the account from its connection. */
+            account_id?: string;
             /** @description Optional AI Gateway ID, sent through cf-aig-gateway-id. */
             gateway_id?: string;
             /** @default @cf/baai/bge-base-en-v1.5 */
@@ -18590,7 +19244,8 @@ export interface components {
         CloudflareSTTConfig: {
             /** @enum {string} */
             provider: "cloudflare";
-            account_id: string;
+            /** @description Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection. */
+            account_id?: string;
             gateway_id?: string;
             /** @default @cf/openai/whisper-large-v3-turbo */
             model: string;
@@ -18763,7 +19418,7 @@ export interface components {
                  * @description Extractor for matching sources. `image` is an alias of `ocr` and `transcript` of `audio`. An `ocr` route requires an `ocr` block and an `audio` route requires a `transcription` block; otherwise the configuration is rejected with `DocumentExtractionModelRequired`.
                  * @enum {string}
                  */
-                type: "pdf" | "html" | "text" | "email" | "docx" | "pptx" | "xlsx" | "archive" | "ocr" | "image" | "audio" | "transcript" | "unsupported";
+                type: "pdf" | "html" | "text" | "email" | "docx" | "pptx" | "xlsx" | "csv" | "archive" | "ocr" | "image" | "audio" | "transcript" | "unsupported";
                 /** @description Unit type recorded for the extracted units, such as `page` or `transcript_segment`. */
                 unit?: string;
             };
@@ -18847,6 +19502,160 @@ export interface components {
              */
             limit?: number;
         };
+        EnrichmentContextDocument: {
+            /** @description Table holding the referenced document; omitted means the enrichment's own table. Resolved to an immutable table identity at admission, so renaming or recreating a table cannot retarget the dependency. */
+            table?: string;
+            /** @description JSON pointer into the source document yielding the referenced key. */
+            key_from: string;
+        };
+        /** @description Ranking clause: a read-only Cypher statement against a graph, run as the principal that declared the enrichment (its graph and table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the nodes of the source `table` the statement returns, anywhere in a row (bare nodes, paths, lists, maps), in result order, each once, up to `limit`, and render as those rows' `fields`. Nodes of other tables are context the statement used, not members. Only `limit` may sit beside it. A Cypher source is a snapshot: a statement's result depends on rows it does not return, so dependents rebuild on `refresh_interval` or manually. Statements that write (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) or `EXPLAIN` are rejected. */
+        EnrichmentContextCypher: {
+            /** @description Graph name (see `/graphs/{graphName}`). */
+            graph: string;
+            /** @description Cypher statement. */
+            query: string;
+            /** @description Statement parameters; values are literals or `{"$source":"/pointer"}` bindings from the dependent row. */
+            parameters?: {
+                [key: string]: unknown;
+            };
+        };
+        /** @description Ranking clause: a read-only SQL `SELECT` (see `POST /sql`), run as the principal that declared the enrichment (its table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the rows of the source `table` named by the result's `_id` column (every table exposes its document key as `_id`; alias another key column `AS _id`), in result order, each once, up to `limit`, and render as those rows' `fields`. A result without an `_id` column fails. Results are admitted up to 4096 rows; a larger result fails rather than truncating, so bound it with `LIMIT`. Only `limit` may sit beside it. A SQL source is a snapshot: dependents rebuild on `refresh_interval` or manually. Any statement but a `SELECT` is rejected. Embedded Lite resolves names in its single catalog and rejects `database` and `namespace`. */
+        EnrichmentContextSql: {
+            /** @description One SQL SELECT statement. */
+            statement: string;
+            /** @description Positional parameters (`$1`, `$2`, ...); values are literals or `{"$source":"/pointer"}` bindings from the dependent row. */
+            parameters?: unknown[];
+            /** @description Database used to resolve unqualified names (default `default`). */
+            database?: string;
+            /** @description Namespace used to resolve unqualified table names (default `public`). */
+            namespace?: string;
+        };
+        /** @description A filter (tracked live) or a ranked retrieval (a snapshot). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse `semantic_search` (data servers have no query embedder); pass precomputed vectors in `embeddings` instead. */
+        EnrichmentContextQuery: {
+            /** @description Table queried; omitted means the enrichment's own table. */
+            table?: string;
+            /** @description An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`, filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range` (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`, `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words; `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}` over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp, fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`) is lowered at admission into the storage engine's per-row filter and evaluated per changed row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter; express them as a ranking clause (`full_text_search`) instead. */
+            filter_query?: Record<string, never>;
+            /** @description Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation tracks the current boundary. */
+            order_by?: {
+                field: string;
+                /**
+                 * @default asc
+                 * @enum {string}
+                 */
+                order?: "asc" | "desc";
+            };
+            /** @description Ranking clause: full-text relevance (QueryRequest shape). */
+            full_text_search?: Record<string, never>;
+            /** @description Ranking clause: query text embedded for vector search (QueryRequest shape). */
+            semantic_search?: unknown;
+            /** @description Ranking clause: precomputed query vectors by index (QueryRequest shape). */
+            embeddings?: Record<string, never>;
+            indexes?: string[];
+            merge_config?: Record<string, never>;
+            reranker?: Record<string, never>;
+            exclusion_query?: Record<string, never>;
+            /** @description Graph operations (QueryRequest shape). Exactly one `traverse` from the dependent row (or `start: {keys: [{"$source": "/pointer"}]}`) with only `edge_types`, `direction`, `max_depth` (at most 3), and the context options `max_fanout` (edges per visited node, default 100) and `include_generated` (also follow field-derived and enrichment-generated edges) is a live traversal: dependents watch every visited node's edges and every reached row, members render with depth, edge type, and direction, and `max_documents` bounds the rows reached. A `filter_query` beside it narrows the reached rows and stays live. Anything else (`match`, shortest paths, `edge_filter`, `edge_weight`, `limit`, metrics, deeper traversals, several operations) runs in the query engine as a snapshot. */
+            graph_queries?: Record<string, never>;
+            cypher?: components["schemas"]["EnrichmentContextCypher"];
+            sql?: components["schemas"]["EnrichmentContextSql"];
+            /** @description Ranked queries: member count. */
+            limit?: number;
+            /** @description Shorthand ranking clause: query text literal or `{"$source":"/pointer"}`, with `text_field`. */
+            text?: unknown;
+            text_field?: string;
+            /** @description Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent row, with `vector_index`. */
+            vector?: Record<string, never>;
+            vector_index?: string;
+            /** @default 10 */
+            k?: number;
+        };
+        /** @description One named context source: exactly one of `document` (a referenced row) or `query` (a filter, a graph traversal, or a ranked retrieval). `tracking` decides the freshness guarantee. A query whose membership is decided row by row is tracked live: subscriptions invalidate dependents exactly and they can be `current`. That covers a `filter_query` (optionally with a top-N `order_by`) and one plain bounded `graph_queries` traverse (optionally with a `filter_query` narrowing the rows it reaches). A query with any ranking clause (`full_text_search`, `semantic_search`, `embeddings`, `indexes`, `merge_config`, `reranker`, `exclusion_query`, `limit`, `cypher`, `sql`, the `text`/`vector` shorthands, or `graph_queries` beyond one plain bounded traverse) depends on the whole corpus and is a snapshot: its dependents are `unverified` and rebuild on `refresh_interval` or manually. Registration reports each source's effective tracking and, for a snapshot, the clause that made it one. */
+        EnrichmentContextSource: {
+            document?: components["schemas"]["EnrichmentContextDocument"];
+            query?: components["schemas"]["EnrichmentContextQuery"];
+            /** @description Projected fields consumed by the producer (dotted paths). Only these fields, predicate fields, and the order field participate in fingerprints and invalidation. `_artifacts.<artifact>[.<path>]` reads a row's generated output (asset: parsed JSON or text; chunk: array of chunk payloads; embedding: document vector) and may be used in projections and predicates; when the artifact is regenerated, dependents are invalidated like for a field change. Admission rejects artifacts that depend on the consuming enrichment (directly, through artifact streams, through other context sources, or across tables). Other fields starting with `_` are reserved and rejected. */
+            fields: string[];
+            /**
+             * @description Document sources only: a missing referenced document fails the rebuild explicitly instead of rendering null.
+             * @default false
+             */
+            required?: boolean;
+            /**
+             * Format: uint32
+             * @description Query sources: maximum members (for a traversal, rows reached). Exceeding it fails explicitly; with `order_by` it is the declared top-N.
+             * @default 100
+             */
+            max_documents?: number;
+            /**
+             * Format: uint32
+             * @description Query sources with residual predicates (range, prefix, match, similar) or `order_by`: maximum candidate rows examined after equality filtering. Exceeding it fails explicitly.
+             * @default 1000
+             */
+            max_candidates?: number;
+            /**
+             * Format: uint64
+             * @description Maximum rendered bytes for this source.
+             * @default 1048576
+             */
+            max_bytes?: number;
+            /**
+             * @default error
+             * @enum {string}
+             */
+            overflow?: "error";
+            /**
+             * @description Defaults to the strongest guarantee the source supports: `live` for filters, `snapshot` for ranked queries. `live` registers subscriptions and keeps dependents current. `snapshot` registers nothing: dependents publish with freshness `unverified` (never `current`), rebuild on `refresh_interval` or manually, and `freshness=require_current` dependency reads refuse them. Declaring `live` asserts the guarantee: a query with a ranking clause is then rejected (400 `context_source_requires_snapshot`) instead of silently becoming a snapshot. Declaring `snapshot` opts a filter out of live tracking.
+             * @enum {string}
+             */
+            tracking?: "live" | "snapshot";
+            /** @description Snapshot sources only: rebuild interval (at least 1s). */
+            refresh_interval?: string;
+        };
+        /**
+         * @description Accepts an existing result for this enrichment from an ordinary field
+         *     of the written record instead of invoking its producer (artifact
+         *     seeding). The mapped field stays an ordinary document field; its value
+         *     is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>`
+         *     seed and bound to the same source version. An explicit seed in the
+         *     write wins over the mapping. The mapping is not part of the
+         *     enrichment's artifact identity: adding or changing it never rebuilds
+         *     existing output.
+         */
+        EnrichmentSeedMapping: {
+            /** @description Dotted path of the record field holding the existing result. */
+            field: string;
+            /**
+             * @description How the field value is read. `text` and `json` are asset values,
+             *     `vector` is a dense document embedding, `chunk_vectors` is an array
+             *     of per-chunk vectors in chunk order, and `chunks` is an array of
+             *     `ChunkSeed`. `auto` infers the format from the enrichment kind.
+             * @default auto
+             * @enum {string}
+             */
+            format?: "auto" | "text" | "json" | "vector" | "chunk_vectors" | "chunks";
+            /**
+             * @description When the field is absent: `generate` runs the producer as usual;
+             *     `fail` rejects the write (`ArtifactSeedMissing`); `pending` runs no
+             *     producer, now or on later edits and replays, and the output stays
+             *     absent (reported `pending`) until a write supplies a seed,
+             *     explicitly or through this field.
+             * @default generate
+             * @enum {string}
+             */
+            on_missing?: "generate" | "fail" | "pending";
+        };
+        /** @description Rebuild policy for context-source invalidation. Invalidation (stale freshness) is always reported immediately; debounce only coalesces rebuild work. */
+        EnrichmentRefreshConfig: {
+            /**
+             * @description `background` journals rebuilds automatically; `manual` only marks dependents stale (rebuild with the reprocess endpoints).
+             * @default background
+             * @enum {string}
+             */
+            mode?: "background" | "manual";
+            /** @description Coalescing delay before a background rebuild (for example `2s`). */
+            debounce?: string;
+        };
         /** @description Non-semantic execution policy for one producer or index maintenance operation. Updates persist separately from the frozen publication catalog and affect future invocations without invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use the bounded reprocess APIs. Node/provider ceilings still apply. */
         ExecutionPolicy: {
             /**
@@ -18926,7 +19735,7 @@ export interface components {
              */
             download_assets?: boolean;
         };
-        /** @description Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams. */
+        /** @description Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target source rows or previously generated artifact streams. An asset enrichment with no producer and no input (no field, template or source artifact) is maintained outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its `seed` field mapping). Its seeds bind to no input, so they are accepted unconditionally, a differing value always replaces the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it. Reads report it with `origin: external`. Chunk collections and asset producers may consume it: they bind to its seeded bytes and are regenerated when a seed changes them. Full-text projection of the asset itself may not. */
         EnrichmentConfig: {
             /** @description Stable generated artifact name. */
             name: string;
@@ -18978,6 +19787,12 @@ export interface components {
             producer_json?: string;
             /** @description Optional bounded sample of the document's graph neighbors appended to the producer input. Only valid on asset enrichments whose producer consumes rendered prompt text (generator, extractor, or decision); producers that treat the source as a media locator (copy, reader, transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph index without local state for a document yields empty neighbors at runtime while the graph index reference itself is validated at admission. */
             neighbor_context?: components["schemas"]["EnrichmentNeighborContextConfig"];
+            /** @description Named cross-document context consumed by this asset producer, rendered as a canonical `{"context":{<name>:...}}` block appended to the producer input and folded into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match, deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where context sources are declared through the artifact enrichment endpoint (not inline at table creation) and admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the declaring principal: it must be able to read every source table, and its row filter on each is conjoined into query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the enrichment to re-capture changed policies. */
+            context_sources?: {
+                [key: string]: components["schemas"]["EnrichmentContextSource"];
+            };
+            seed?: components["schemas"]["EnrichmentSeedMapping"];
+            refresh?: components["schemas"]["EnrichmentRefreshConfig"];
             /** @description Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity. */
             execution?: components["schemas"]["ExecutionPolicy"];
             /** @description Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json. */
@@ -19464,9 +20279,9 @@ export interface components {
             output?: components["schemas"]["ConstrainedOutput"];
             probabilities?: components["schemas"]["ConstrainedProbabilities"];
             batch?: components["schemas"]["ConstrainedGenerationBatch"];
-            /** @description Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash. */
+            /** @description Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash. */
             model?: string;
-            /** @description Required with the cloudflare provider; Workers AI account identifier. */
+            /** @description Workers AI account identifier. Required for a direct Cloudflare model. A connection-qualified model takes it from its connection. */
             account_id?: string;
             /** @description Optional Cloudflare AI Gateway identifier. */
             gateway_id?: string;
@@ -23523,7 +24338,8 @@ export interface components {
         CloudflareRerankerConfig: {
             /** @enum {string} */
             provider: "cloudflare";
-            account_id: string;
+            /** @description Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection. */
+            account_id?: string;
             /** @description Optional AI Gateway ID, sent through cf-aig-gateway-id. */
             gateway_id?: string;
             /** @default @cf/baai/bge-reranker-base */
@@ -25706,6 +26522,14 @@ export interface components {
              * @example 256
              */
             max_tokens?: number;
+            /**
+             * @description Optional attention cache format for a native LightOnOCR-3 image reader.
+             *     The default is selected by the model and backend. The experimental
+             *     polar4 and turbo3 formats require supported CUDA attention geometry.
+             *     They reduce cache memory and can change the extracted text.
+             * @enum {string}
+             */
+            cache_dtype?: "f16" | "polar4" | "turbo3";
         };
         InferenceTextRegion: {
             /** @description Region identity within its parent; nested regions use qualified paths. */
@@ -25730,9 +26554,7 @@ export interface components {
                 [key: string]: unknown;
             }[];
             /** @description Tables owned by this region, including cells and provenance. */
-            tables?: {
-                [key: string]: unknown;
-            }[];
+            tables?: components["schemas"]["InferenceDocumentTable"][];
             /** @description Structured output owned by this region. */
             fields?: {
                 [key: string]: unknown;
@@ -25745,6 +26567,46 @@ export interface components {
             confidence?: number;
             /** @description Semantic label from layout analysis (e.g., text, title, table) */
             label?: string;
+        };
+        InferenceDocumentTableCell: {
+            row: number;
+            column: number;
+            /** @default 1 */
+            row_span?: number;
+            /** @default 1 */
+            column_span?: number;
+            /** @description Literal transcription or displayed cell text. */
+            text: string;
+            header?: boolean;
+            formula?: string;
+            /** @description Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group. */
+            shared_formula_id?: number;
+            /** @description Native worksheet scalar or cached formula result. */
+            value?: string | number | boolean;
+            bbox?: number[] | null;
+        };
+        InferenceDocumentTable: {
+            id: number;
+            rows: number;
+            columns: number;
+            cells: components["schemas"]["InferenceDocumentTableCell"][];
+            /** @enum {string} */
+            origin?: "native" | "transcription" | "interpretation" | "derived" | "estimated";
+            region_id?: number | null;
+            projection?: boolean;
+        };
+        InferenceDocumentMarkupBlock: {
+            /** @enum {string} */
+            kind: "heading" | "paragraph" | "list" | "table" | "code";
+            /** @description Inclusive UTF-8 byte offset in text. */
+            start: number;
+            /** @description Exclusive UTF-8 byte offset in text. */
+            end: number;
+            table_id?: number;
+            /** @description Original reader-supplied region label. */
+            grounding_label?: string;
+            /** @description Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom). */
+            bbox_1000?: number[];
         };
         InferenceReadResult: {
             audio?: components["schemas"]["InferenceAudioReadMetadata"] | null;
@@ -25779,9 +26641,8 @@ export interface components {
                 [key: string]: unknown;
             } | null;
             /** @description Tables and cells in source coordinates with provenance. */
-            tables?: {
-                [key: string]: unknown;
-            }[];
+            tables?: components["schemas"]["InferenceDocumentTable"][];
+            blocks?: components["schemas"]["InferenceDocumentMarkupBlock"][];
             findings?: string[];
             /**
              * @description Extracted text from the image
@@ -26461,7 +27322,7 @@ export interface components {
              *     affect generation quality. Default auto-selects based on backend (f16 for GPU, f32 for CPU).
              * @enum {string}
              */
-            cache_dtype?: "f16" | "f32" | "int8" | "fp8" | "int4";
+            cache_dtype?: "f16" | "f32" | "int8" | "fp8" | "int4" | "polar4" | "turbo3";
             /**
              * Format: float
              * @description inference-native KV cache compaction ratio applied after prefill via Attention Matching.
@@ -32352,6 +33213,15 @@ export interface components {
             inputs?: components["schemas"]["ExtractionInput"][];
             schema: components["schemas"]["ExtractionSchema"];
             options?: components["schemas"]["ExtractionOptions"];
+            /**
+             * @description Optional attention cache format for the native LightOnOCR-3 reader
+             *     used by the documents input. The experimental polar4 and turbo3
+             *     formats require supported CUDA attention geometry. Applies to OCR
+             *     performed for this request. Existing read artifacts reuse their
+             *     published text and do not accept this option.
+             * @enum {string}
+             */
+            read_cache_dtype?: "f16" | "polar4" | "turbo3";
         };
         GeneratedExtractionInput: {
             id?: string;
@@ -37432,6 +38302,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Validation-only seed plan (`validate_only` set); nothing was written. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedPlanResponse"];
+                };
+            };
             /** @description Batch operation successful */
             201: {
                 headers: {
@@ -37810,6 +38689,15 @@ export interface operations {
                  */
                 fields?: string;
                 /**
+                 * @description How selected `_artifacts` and `_chunks` render. `descriptive` (the
+                 *     default) returns artifact metadata. `seed` returns exactly the
+                 *     artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+                 *     included, so the response can be written into another table to
+                 *     publish the same outputs without invoking producers. Example:
+                 *     `fields=*,_artifacts,_chunks&artifact_view=seed`.
+                 */
+                artifact_view?: components["schemas"]["ArtifactView"];
+                /**
                  * @description Read consistency for the lookup. The default `read_index` routes to
                  *     the primary for linearizable reads. `stale` allows a hot standby to
                  *     serve the lookup at its safe-read LSN.
@@ -37911,6 +38799,37 @@ export interface operations {
                 };
             };
             404: components["responses"]["NotFound"];
+            500: components["responses"]["InternalServerError"];
+        };
+    };
+    countEnrichmentOutputs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["EnrichmentCountsRequest"];
+            };
+        };
+        responses: {
+            /** @description Enrichment output counts */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["EnrichmentCounts"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
             500: components["responses"]["InternalServerError"];
         };
     };
@@ -38370,13 +39289,27 @@ export interface operations {
             };
         };
         responses: {
-            /** @description Artifact enrichment registered */
+            /**
+             * @description Artifact enrichment registered. With `context_sources`, reports each
+             *     source's effective tracking (`live` or `snapshot`) and, for a
+             *     snapshot, the ranking clause that made it one (or `declared`).
+             */
             201: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": Record<string, never>;
+                    "application/json": {
+                        context_sources?: {
+                            [key: string]: {
+                                /** @enum {string} */
+                                kind?: "document" | "query";
+                                /** @enum {string} */
+                                tracking?: "live" | "snapshot";
+                                reason?: string;
+                            };
+                        };
+                    };
                 };
             };
             400: components["responses"]["BadRequest"];
@@ -38616,6 +39549,80 @@ export interface operations {
                     };
                 };
             };
+            500: components["responses"]["InternalServerError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    getArtifactDependencies: {
+        parameters: {
+            query?: {
+                freshness?: "any" | "require_current";
+                wait_timeout_ms?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Name of the table */
+                tableName: string;
+                /** @description Percent-encoded source document key. */
+                key: string;
+                /** @description Name of an asset enrichment that declares context sources. */
+                artifactName: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Dependency state */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactDependencies"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
+            /** @description The artifact did not become current before the wait ended. */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ArtifactNotCurrent"];
+                };
+            };
+            500: components["responses"]["InternalServerError"];
+            503: components["responses"]["ServiceUnavailable"];
+        };
+    };
+    analyzeDependencyImpact: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Name of the source table */
+                tableName: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DependencyImpactRequest"];
+            };
+        };
+        responses: {
+            /** @description Impact rows */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DependencyImpactResponse"];
+                };
+            };
+            400: components["responses"]["BadRequest"];
+            404: components["responses"]["NotFound"];
             500: components["responses"]["InternalServerError"];
             503: components["responses"]["ServiceUnavailable"];
         };
@@ -40264,6 +41271,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Validation-only seed plan (`validate_only` set); nothing was written. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedPlanResponse"];
+                };
+            };
             /** @description Batch operation successful */
             201: {
                 headers: {
@@ -40448,6 +41464,15 @@ export interface operations {
             query?: {
                 /** @description Comma-separated list of fields to include in the response. */
                 fields?: string;
+                /**
+                 * @description How selected `_artifacts` and `_chunks` render. `descriptive` (the
+                 *     default) returns artifact metadata. `seed` returns exactly the
+                 *     artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+                 *     included, so the response can be written into another table to
+                 *     publish the same outputs without invoking producers. Example:
+                 *     `fields=*,_artifacts,_chunks&artifact_view=seed`.
+                 */
+                artifact_view?: components["schemas"]["ArtifactView"];
                 /** @description Read consistency; defaults to read_index. */
                 consistency?: "read_index" | "stale";
             };

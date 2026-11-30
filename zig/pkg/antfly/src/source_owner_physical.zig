@@ -20,6 +20,8 @@ pub const physical_db = @import("antfly_local_sources").storage_db_db;
 pub const selected_db = @import("antfly_local_sources").storage_db_mod;
 pub const table_reads = @import("api/table_reads.zig");
 pub const table_writes = @import("api/table_writes.zig");
+/// The storage owner's C ABI, for implementation tests of physical owners.
+pub const server_owner = @import("capi/server_owner.zig");
 pub const local_query = @import("antfly_local_sources").storage_local_query;
 pub const local_write = @import("antfly_local_sources").storage_local_write;
 

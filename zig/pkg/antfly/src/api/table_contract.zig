@@ -97,6 +97,12 @@ pub fn classifyCreateTableRequestError(err: anyerror) CreateTableRequestErrorDis
 }
 
 pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tables_api.CreateTableRequest {
+    return parseCreateTableRequestWithOptions(alloc, body, .{});
+}
+
+const EmbeddingInitOptions = @import("antfly_local_sources").inference_managed_embedder.InitOptions;
+
+pub fn parseCreateTableRequestWithOptions(alloc: std.mem.Allocator, body: []const u8, embedding_options: EmbeddingInitOptions) !tables_api.CreateTableRequest {
     if (body.len == 0) return .{ .indexes_json = try coverage_policy.withMissingIncarnationsAlloc(alloc, tables_api.default_indexes_json) };
     if (try @import("relational_index/mutation.zig").normalizeCreateTableBody(alloc, body)) |normalized| {
         defer alloc.free(normalized);
@@ -181,6 +187,7 @@ pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tabl
             try validateCreateTableIndexSemantics(
                 alloc,
                 fallback.indexes_json orelse tables_api.default_indexes_json,
+                embedding_options,
             );
             try @import("antfly_local_sources").schema_relational_index_namespace.validate(alloc, fallback.schema_json orelse "", fallback.indexes_json orelse tables_api.default_indexes_json);
             return fallback;
@@ -211,7 +218,7 @@ pub fn parseCreateTableRequest(alloc: std.mem.Allocator, body: []const u8) !tabl
     } else {
         req.indexes_json = try coverage_policy.withMissingIncarnationsAlloc(alloc, implicit_indexes);
     }
-    try validateCreateTableIndexSemantics(alloc, req.indexes_json.?);
+    try validateCreateTableIndexSemantics(alloc, req.indexes_json.?, embedding_options);
 
     // The generated scalar parser and artifact validators use machine
     // numbers. Extract only schema separately so typed literals retain their
@@ -266,6 +273,20 @@ pub fn normalizeTableDefinitionIndexesValueAlloc(alloc: std.mem.Allocator, value
 
     var it = object.iterator();
     while (it.next()) |entry| {
+        // Table-level enrichment declarations ride beside the indexes as the
+        // reserved `enrichments` array (validated by the table's runtime).
+        // Other reserved entries are private control state.
+        if (std.mem.eql(u8, entry.key_ptr.*, "enrichments")) {
+            if (entry.value_ptr.* != .array) return error.InvalidCreateTableRequest;
+            const canonical = try @import("antfly_local_sources").storage_db_document_content_hash.canonicalJsonValueAlloc(alloc, entry.value_ptr.*);
+            defer alloc.free(canonical);
+            if (!first) try out.append(alloc, ',');
+            first = false;
+            try appendJsonString(alloc, &out, entry.key_ptr.*);
+            try out.append(alloc, ':');
+            try out.appendSlice(alloc, canonical);
+            continue;
+        }
         if (entry.value_ptr.* != .object) return error.InvalidCreateTableRequest;
         const index_type = extractPublicIndexType(entry.value_ptr.object) orelse "full_text";
         const is_full_text = isPublicFullTextType(index_type);
@@ -479,8 +500,8 @@ pub fn parseCreateIndexRequest(alloc: std.mem.Allocator, index_name: []const u8,
     return normalized;
 }
 
-fn validateCreateTableIndexSemantics(alloc: std.mem.Allocator, indexes_json: []const u8) !void {
-    indexes_api.validateArtifactEnrichmentsForTableIndexesJson(alloc, indexes_json) catch |err| switch (err) {
+fn validateCreateTableIndexSemantics(alloc: std.mem.Allocator, indexes_json: []const u8, embedding_options: EmbeddingInitOptions) !void {
+    indexes_api.validateArtifactEnrichmentsForTableIndexesJsonWithOptions(alloc, indexes_json, embedding_options) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidCreateTableRequest,
     };
@@ -691,6 +712,7 @@ fn appendNormalizedInlineEnrichmentsField(
         if (item != .object) return error.InvalidCreateIndexRequest;
         const name = item.object.get("name") orelse return error.InvalidCreateIndexRequest;
         if (name != .string or name.string.len == 0) return error.InvalidCreateIndexRequest;
+        try rejectInlineContextSources(item.object);
         const normalized = normalizeArtifactEnrichmentConfigJson(alloc, item.object, name.string) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidCreateIndexRequest,
@@ -930,6 +952,7 @@ fn validatePublicInlineArtifactEnrichments(object: anytype) !void {
         if (!public_index_contract.createdValueMatchesShape(.enrichment, item))
             return error.InvalidCreateIndexRequest;
         if (item != .object) return error.InvalidCreateIndexRequest;
+        try rejectInlineContextSources(item.object);
         validatePublicArtifactEnrichmentObject(item.object) catch
             return error.InvalidCreateIndexRequest;
     }
@@ -1040,6 +1063,15 @@ fn normalizeArtifactEnrichmentConfigJson(
     return try out.toOwnedSlice(alloc);
 }
 
+/// Context sources need the table's catalog identity to resolve and check;
+/// declare them through the enrichment endpoint once the table exists.
+fn rejectInlineContextSources(object: std.json.ObjectMap) !void {
+    inline for (.{ "context_sources", "refresh" }) |field| if (object.get(field)) |value| if (value != .null) {
+        std.log.warn("inline enrichment rejected: field={s} is declared through PUT /tables/{{table}}/enrichments/{{name}}", .{field});
+        return error.InvalidCreateIndexRequest;
+    };
+}
+
 fn validatePublicArtifactEnrichmentObject(object: anytype) !void {
     const Object = @TypeOf(object);
     if (@hasField(Object, "map")) {
@@ -1061,6 +1093,14 @@ fn validatePublicArtifactEnrichmentObject(object: anytype) !void {
 }
 
 fn validatePublicArtifactEnrichmentField(field: []const u8, value: std.json.Value) !void {
+    // Context-source dependencies (#1634): the public declaration is
+    // admitted by the enrichment endpoint, which resolves table identities
+    // and checks cycles against the catalog; the stored form is internal.
+    if (std.mem.eql(u8, field, "context_sources_json")) return error.InvalidArtifactEnrichmentRequest;
+    if (std.mem.eql(u8, field, "context_sources") or std.mem.eql(u8, field, "refresh")) {
+        if (value != .null and value != .object) return error.InvalidArtifactEnrichmentRequest;
+        return;
+    }
     if (!public_index_contract.isAllowedEnrichmentRequestField(field)) return error.InvalidArtifactEnrichmentRequest;
     if (value == .null) return;
     if (std.mem.eql(u8, field, "producer")) {
@@ -1078,6 +1118,9 @@ fn validatePublicArtifactEnrichmentField(field: []const u8, value: std.json.Valu
     }
     if (std.mem.eql(u8, field, "neighbor_context")) {
         validatePublicCreatedShape(value, .enrichment_neighbor_context) catch return error.InvalidArtifactEnrichmentRequest;
+    }
+    if (std.mem.eql(u8, field, "seed")) {
+        validatePublicCreatedShape(value, .enrichment_seed_mapping) catch return error.InvalidArtifactEnrichmentRequest;
     }
 }
 
@@ -1438,6 +1481,21 @@ test "table contract preserves multi shard create table requests" {
     );
     defer req.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(?u32, 4), req.num_shards);
+}
+
+test "table contract admits embedding indexes backed by configured inference connections" {
+    const a = std.testing.allocator;
+    var config = try @import("antfly_local_sources").common_config.Config.parseFromSlice(a,
+        \\{"connections":{"provider":{"kind":"inference","capabilities":["models.embed"],"inference":{"provider":"openai","url":"https://gateway.internal/v1"}}}}
+    );
+    defer config.deinit();
+    const body =
+        \\{"num_shards":1,"indexes":{"semantic":{"type":"embeddings","field":"body","dimension":2,"embedder":{"provider":"openai","model":"connections/provider/models/text-embedding-3-small"}}}}
+    ;
+    try std.testing.expectError(error.InvalidCreateTableRequest, parseCreateTableRequest(a, body));
+    var req = try parseCreateTableRequestWithOptions(a, body, .{ .inference_connections = &config.connections });
+    defer req.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, req.indexes_json.?, "connections/provider/models/text-embedding-3-small") != null);
 }
 
 test "table contract rejects zero shard create table requests" {
@@ -2260,6 +2318,22 @@ test "table contract normalizes public artifact enrichment request" {
     try std.testing.expect(std.mem.indexOf(u8, asset_config_json, "\"kind\":\"asset\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, asset_config_json, "\"full_text_index\":true") != null);
 
+    // Field mappings (#1791): the member is public and its shape is closed.
+    const seeded_config_json = try parseArtifactEnrichmentRequest(
+        std.testing.allocator,
+        "labels",
+        "{\"kind\":\"asset\",\"content_type\":\"text/plain\",\"seed\":{\"field\":\"legacy\",\"format\":\"text\",\"on_missing\":null}}",
+    );
+    defer std.testing.allocator.free(seeded_config_json);
+    try std.testing.expect(std.mem.indexOf(u8, seeded_config_json, "\"seed\":{\"field\":\"legacy\"") != null);
+    for ([_][]const u8{
+        "{\"kind\":\"asset\",\"seed\":\"legacy\"}",
+        "{\"kind\":\"asset\",\"seed\":{\"format\":\"text\"}}",
+        "{\"kind\":\"asset\",\"seed\":{\"field\":\"legacy\",\"on_missing\":\"ignore\"}}",
+        "{\"kind\":\"asset\",\"seed\":{\"field\":\"legacy\",\"fields\":1}}",
+        "{\"kind\":\"asset\",\"seed_json\":\"{}\"}",
+    }) |invalid| try std.testing.expectError(error.InvalidArtifactEnrichmentRequest, parseArtifactEnrichmentRequest(std.testing.allocator, "labels", invalid));
+
     const embedding_config_json = try parseArtifactEnrichmentRequest(
         std.testing.allocator,
         "document_dense_v1",
@@ -2713,4 +2787,32 @@ test "create table rejects replication sources for an external binding with defa
     defer external.deinit(a);
     var native = try parseCreateTableRequest(a, "{" ++ sources[1..]);
     defer native.deinit(a);
+}
+
+test "artifact replacement preserves the dense and sparse index owner on public readmission" {
+    const a = std.testing.allocator;
+    const route = (try @import("antfly_local_sources").common_config.provider_transport_route.configured()) orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, route.transport, "https://new.review.test/ai/v1")) return error.SkipZigTest;
+    const model = "embed@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_]bool{ false, true }) |sparse| {
+        const proposal = try std.json.Stringify.valueAlloc(a, .{ .type = "embeddings", .field = "body", .sparse = sparse, .embedder = .{ .provider = "antfly", .model = model } }, .{});
+        defer a.free(proposal);
+        const request = try parseCreateIndexRequest(a, "vectors", proposal);
+        defer a.free(request);
+        var installed = try std.json.parseFromSlice(std.json.Value, a, proposal, .{});
+        defer installed.deinit();
+        const arena = installed.arena.allocator();
+        try installed.value.object.getPtr("embedder").?.object.put(arena, "url", .{ .string = route.logical });
+        if (!sparse) try installed.value.object.put(arena, "dimension", .{ .integer = 3 });
+        const identity = try @import("antfly_local_sources").inference_managed_embedder.embeddingSemanticProducerJsonAlloc(arena, installed.value);
+        try installed.value.object.put(arena, "semantic_producer", .{ .string = identity });
+        try installed.value.object.put(arena, "_index_incarnation", .{ .integer = 981 });
+        const catalog = try std.json.Stringify.valueAlloc(a, .{ .vectors = installed.value }, .{});
+        defer a.free(catalog);
+        const normalized = try table_index_config.normalizeManagedEmbeddingIndexDimensionForCatalogJsonWithOptions(a, "vectors", request, catalog, .{ .inference_api_url = route.transport });
+        defer a.free(normalized);
+        const original = try std.json.Stringify.valueAlloc(a, installed.value, .{});
+        defer a.free(original);
+        try std.testing.expectEqualStrings(original, normalized);
+    }
 }

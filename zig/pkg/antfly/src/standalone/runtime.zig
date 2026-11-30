@@ -7352,7 +7352,10 @@ pub fn runFromIterator(
         });
         try storage_kernel_context.configureRemoteContent(remote_content);
         try storage_kernel_context.configureSecrets(&secret_store);
-        if (loaded_config) |*cfg| try storage_kernel_context.configureInferenceDefaults(cfg.inference.api_url, cfg.inference.api_key);
+        if (loaded_config) |*cfg| {
+            try storage_kernel_context.configureInferenceDefaults(cfg.inference.api_url, cfg.inference.api_key);
+            try storage_kernel_context.configureInferenceConnections(&cfg.connections);
+        }
         const retained_setup = try @import("../api/native_query_repository.zig").Repository.setupJsonAlloc(alloc, if (loaded_config) |*cfg| cfg else null, .standalone, data_dir);
         defer alloc.free(retained_setup);
         try storage_kernel_context.configureNativeQueries(retained_setup);
@@ -8172,6 +8175,7 @@ pub fn runFromIterator(
     if (standaloneNativeAuthorityInitiallyPermitted(cli)) {
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
+    data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     // Control callers are joined by the later unified lifecycle defer. Release
     // borrowed resource-manager charges before DataServer destroys that owner.
@@ -8354,12 +8358,9 @@ pub fn runFromIterator(
         std.log.err("standalone startup failed step=register_node err={}", .{err});
         return err;
     };
-    // Warm the query owner before starting recovery. The warmup completion is
-    // the single handoff into provisioned startup catch-up; launching both
-    // workers concurrently lets catch-up win the gate while warmup exits as
-    // "already active", leaving neither a query owner nor a retry for the
-    // warmup. If warmup itself cannot be scheduled, retain availability by
-    // falling back to the durable catch-up owner directly.
+    // Prepare retained donors and any read-only caches, then hand off to
+    // startup catch-up. Linked serving owners are opened by catch-up or the
+    // first request. Scheduling catch-up independently can race the handoff.
     data_server.requestProvisionedCacheWarmup() catch |warmup_err| {
         std.log.warn("standalone startup provisioned cache warmup skipped err={}", .{warmup_err});
         data_server.requestProvisionedStartupCatchUpNow() catch |catch_up_err| {
@@ -8461,6 +8462,7 @@ pub fn runFromIterator(
     };
     var future_awaited = false;
     defer if (!future_awaited) {
+        data_server.stopPhysicalMaintenance();
         unified_lifecycle.stop();
         _ = unified_future.await(control_io);
     };
@@ -8508,6 +8510,7 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    data_server.stopPhysicalMaintenance();
     unified_lifecycle.shutdown(process_shutdown_deadline);
     _ = unified_future.await(control_io);
     future_awaited = true;

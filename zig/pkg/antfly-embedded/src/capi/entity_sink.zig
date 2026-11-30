@@ -451,7 +451,7 @@ fn adjudicationProducer(handle: *h.Handle) !@import("../storage/db/enrichment/as
     if (database.enrichment_runtime) |runtime| if (runtime.config.asset_producer) |producer| return producer;
     handle.query_producer_mutex.lockUncancelable(io);
     defer handle.query_producer_mutex.unlock(io);
-    if (handle.query_producer == null) handle.query_producer = try @import("../asset_producer_runtime.zig").Runtime.createOwned(handle.alloc, io, .{ .antfly_provider = handle.liteAntflyProvider() });
+    if (handle.query_producer == null) handle.query_producer = try @import("../asset_producer_runtime.zig").Runtime.createOwned(handle.alloc, io, .{ .antfly_provider = handle.liteAntflyProvider(), .inference_connections = @import("db.zig").inferenceConnections(handle) });
     return handle.query_producer.?.producer();
 }
 
@@ -536,7 +536,7 @@ pub fn upsertBatch(ptr: *anyopaque, allocator: std.mem.Allocator, entries: []con
     // Publish the canonical merge and decision under the owner/path fence.
     if (handle.maintenance_publication) |publication| return publication.publishPromotions(allocator, entries);
     const admission = if (handle.owned_lite_backend) |backend|
-        if (backend.native_docstore) |store| store.writer_admission else null
+        if (backend.native_docstore) |store| store.writerAdmission() else null
     else
         null;
     // A detached promoter must retain the database fence across the entire
@@ -789,8 +789,8 @@ test "capi Lite promotion retains writer admission across coordinator and partic
     };
     var admission: Admission = .{ .handle = handle };
     const store = handle.owned_lite_backend.?.native_docstore.?;
-    store.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
-    defer store.writer_admission = null;
+    store.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
+    defer store.setWriterAdmission(null);
     try handle.db.entity_sink.?.upsertBatch(a, &.{.{ .table = "entities", .key = "person/ada", .doc_json = "{\"canonical_name\":\"Ada\",\"aliases\":[\"Ada\"]}" }});
     try std.testing.expectEqual(@as(usize, 0), admission.depth);
     try std.testing.expectEqual(@as(usize, 1), admission.acquisitions);

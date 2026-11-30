@@ -64,7 +64,7 @@ test {
 /// rows or admits writes. Pure row normalization is also pre-admission; never
 /// apply this classifier to an unknown mutation outcome or an advanced page.
 fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror) anyerror {
-    const normalized = switch (@import("../../table_reads.zig").normalizeDistributedQueryOperationalError(err)) {
+    const normalized = switch (@import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err)) {
         error.ReadUnavailable, error.DistributedQueryUnavailable => error.SqlStatementReadUnavailable,
         else => |unchanged| unchanged,
     };
@@ -75,7 +75,7 @@ fn statementReadAdmissionError(context: operation.RequestContext, err: anyerror)
 /// error boundary. This does not turn an admitted operation into a retryable
 /// pre-admission failure: live requests retain their exact original error.
 fn statementFailure(context: operation.RequestContext, err: anyerror) anyerror {
-    const operational = @import("../../table_reads.zig").normalizeDistributedQueryOperationalError(err);
+    const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(err);
     if (operational == error.ReadUnavailable or operational == error.DistributedQueryUnavailable or operational == error.SqlStatementReadUnavailable)
         context.ensureActive() catch |expired| return expired;
     return err;
@@ -507,7 +507,7 @@ const ImplicitTransaction = struct {
         // advanced. Preserve the original admission/iteration distinction.
         const classified = statementFailure(self.root.context, err);
         if (!self.mutation) return classified;
-        const operational = @import("../../table_reads.zig").normalizeDistributedQueryOperationalError(classified);
+        const operational = @import("../../read_operational_errors.zig").normalizeDistributedQueryOperationalError(classified);
         if (classified == error.IntegrityCatalogUnavailable or operational == error.ReadUnavailable or
             operational == error.DistributedQueryUnavailable or operational == error.SqlStatementReadUnavailable)
         {
@@ -820,6 +820,9 @@ pub const Adapter = struct {
                     .antfly_provider = self.server.antfly_provider,
                     .antfly_url = config.inference.api_url,
                     .antfly_api_key = config.inference.api_key,
+                    .inference_connections = &config.connections,
+                    .attribution_principal = if (self.identity.*) |identity| identity.username else null,
+                    .attribution_metadata_json = if (self.identity.*) |identity| identity.metadata_json else "",
                 };
             }
         }

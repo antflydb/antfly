@@ -49,11 +49,23 @@ pub const Provider = struct {
     chunk_page_with_context_callback: ?*const anyopaque = null,
     execution: execution_context.Context = .{},
     dispatch_accounting: ?DispatchAccounting = null,
+    legacy_linked_admission: enum { allow, defer_to_worker, require_control } = .allow,
     owned_allocator: ?std.mem.Allocator = null,
     owned_default_endpoint: ?[]u8 = null,
+    owned_route_bases: ?[]u8 = null,
     owned_source_table: ?[]u8 = null,
     owned_default_credential_reference: ?[]u8 = null,
     owned_http_client: ?*httpx.Client = null,
+
+    /// Called only when this route would invoke a linked input callback.
+    pub fn admitLinkedInput(self: Provider) !void {
+        if (self.chunk_input_with_context_callback != null) return;
+        return switch (self.legacy_linked_admission) {
+            .allow => {},
+            .defer_to_worker => error.EnrichmentRetryInProgress,
+            .require_control => error.UncancellableInferenceProvider,
+        };
+    }
 
     /// Create the persistent form stored by an enrichment runtime. The
     /// execution context otherwise borrows its strings for one invocation;
@@ -66,6 +78,7 @@ pub const Provider = struct {
         // borrowed inputs to this construction.
         owned.owned_allocator = null;
         owned.owned_default_endpoint = null;
+        owned.owned_route_bases = null;
         owned.owned_source_table = null;
         owned.owned_default_credential_reference = null;
         // Transports are never implicitly copied: ownership and the borrowed
@@ -75,6 +88,11 @@ pub const Provider = struct {
         if (self.owned_http_client != null) owned.execution.http_client = null;
         owned.owned_allocator = alloc;
         errdefer owned.deinit();
+        if (self.execution.equivalent_route) |route| {
+            const bases = try std.mem.concat(alloc, u8, &.{ route.logical, route.transport });
+            owned.owned_route_bases = bases;
+            owned.execution.equivalent_route = .{ .logical = bases[0..route.logical.len], .transport = bases[route.logical.len..] };
+        }
         if (self.execution.default_endpoint) |endpoint| {
             owned.owned_default_endpoint = try alloc.dupe(u8, endpoint);
             owned.execution.default_endpoint = owned.owned_default_endpoint;
@@ -103,6 +121,7 @@ pub const Provider = struct {
         client.* = httpx.Client.initWithConfig(std.heap.smp_allocator, io, .{
             .keep_alive = true,
             .cookies_enabled = false,
+            .equivalent_route = self.execution.equivalent_route,
         });
         self.owned_http_client = client;
         self.execution.http_client = client;
@@ -118,6 +137,7 @@ pub const Provider = struct {
             alloc.destroy(client);
         }
         if (self.owned_default_endpoint) |value| alloc.free(value);
+        if (self.owned_route_bases) |value| alloc.free(value);
         if (self.owned_source_table) |value| alloc.free(value);
         if (self.owned_default_credential_reference) |value| alloc.free(value);
         self.* = undefined;
@@ -145,12 +165,14 @@ test "durable chunk provider owns execution routing strings" {
 }
 
 test "durable chunk provider owns one thread-safe HTTP pool" {
-    var provider = try (Provider{}).ownExecutionStrings(std.testing.allocator);
+    const binding = try httpx.EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1");
+    var provider = try (Provider{ .execution = .{ .equivalent_route = binding } }).ownExecutionStrings(std.testing.allocator);
     defer provider.deinit();
     try provider.attachOwnedHttpClient(std.Io.Threaded.global_single_threaded.io());
     try std.testing.expect(provider.execution.http_client == provider.owned_http_client);
     try std.testing.expect(provider.owned_http_client.?.allocator.vtable == std.heap.smp_allocator.vtable);
     try std.testing.expect(!provider.owned_http_client.?.config.cookies_enabled);
+    try std.testing.expectEqualStrings(binding.transport, provider.owned_http_client.?.config.equivalent_route.?.transport);
 
     // Copying durable routing data must not duplicate or alias transport
     // ownership. Its caller may explicitly attach a new lifetime client.
@@ -158,4 +180,5 @@ test "durable chunk provider owns one thread-safe HTTP pool" {
     defer copy.deinit();
     try std.testing.expect(copy.execution.http_client == null);
     try std.testing.expect(copy.owned_http_client == null);
+    try std.testing.expect(copy.execution.equivalent_route.?.logical.ptr != provider.execution.equivalent_route.?.logical.ptr);
 }

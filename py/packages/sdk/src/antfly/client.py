@@ -3,6 +3,7 @@
 import base64
 import json
 import math
+import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -1689,6 +1690,7 @@ class AntflyClient:
         semantic_search: str | None = None,
         embedding_template: str | None = None,
         indexes: list[str] | None = None,
+        hierarchy: dict[str, Any] | None = None,
         filter_prefix: str | None = None,
         filter_query: dict[str, Any] | None = None,
         exclusion_query: dict[str, Any] | None = None,
@@ -1728,6 +1730,7 @@ class AntflyClient:
             semantic_search: Natural-language vector search query
             embedding_template: Optional multimodal embedding template
             indexes: Vector index names for semantic search
+            hierarchy: Select document hierarchy nodes, such as the units of a source document
             filter_prefix: Key prefix filter
             filter_query: Structured or full-text filter query
             exclusion_query: Structured or full-text exclusion query
@@ -1781,6 +1784,7 @@ class AntflyClient:
             "semantic_search": semantic_search,
             "embedding_template": embedding_template,
             "indexes": indexes,
+            "hierarchy": hierarchy,
             "filter_prefix": filter_prefix,
             "filter_query": filter_query,
             "exclusion_query": exclusion_query,
@@ -1925,6 +1929,99 @@ class AntflyClient:
             "DELETE",
             f"/db/v1/tables/{quote(table, safe='')}/artifacts/{quote(artifact, safe='')}/enrichment",
         )
+
+    def document_units(
+        self,
+        table: str,
+        document: str,
+        *,
+        artifact: str,
+        fields: list[str] | None = None,
+        page_size: int = 32,
+        wait_timeout: float | None = None,
+        after_generation: int | None = None,
+        expected_source_url: str | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield one extraction artifact's unit sources in hierarchy order.
+
+        With wait_timeout (seconds), wait for a converged publication before
+        browsing. Set after_generation when replacing a source to wait for a
+        strictly newer generation. For an immutable source URL (including data
+        URIs), expected_source_url accepts an already published copy of the
+        same input. Without wait_timeout the readiness check is immediate. A stale
+        cursor raises the server error so callers can discard a partial traversal
+        and retry from the beginning.
+        """
+        if not artifact or page_size < 1:
+            raise ValueError("artifact must be nonempty and page_size must be positive")
+        if wait_timeout is not None and (not math.isfinite(wait_timeout) or wait_timeout < 0):
+            raise ValueError("wait_timeout must be finite and nonnegative")
+        if after_generation is not None and after_generation < 0:
+            raise ValueError("after_generation must be nonnegative")
+        if expected_source_url == "":
+            raise ValueError("expected_source_url must be nonempty")
+        generation = None
+        if wait_timeout is not None or after_generation is not None or expected_source_url is not None:
+            deadline = time.monotonic() + (wait_timeout or 0)
+            while True:
+                try:
+                    manifest = self.get_document_artifact(table, document, artifact, detail="summary")
+                except AntflyNotFoundError:
+                    manifest = {}
+                same_source = expected_source_url is None or manifest.get("source_url") == expected_source_url
+                if same_source and manifest.get("generation", 0) > (after_generation or 0):
+                    if manifest.get("last_error_code"):
+                        raise AntflyException(f"{artifact} extraction failed: {manifest['last_error_code']}")
+                    if manifest.get("merge_status") == "converged":
+                        generation = manifest["generation"]
+                        break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Timed out waiting for {table}/{document} artifact {artifact!r}")
+                time.sleep(min(remaining, 0.2))
+
+        projection = (
+            fields
+            if fields is not None
+            else [
+                "unit_id",
+                "unit_type",
+                "source_path",
+                "text",
+                "tables",
+                "blocks",
+                "findings",
+                "extraction_status",
+            ]
+        )
+        cursor = None
+        while True:
+            result = self.query(
+                table,
+                hierarchy={"children": {"parent": {"level": "source", "id": document}, "level": "unit"}},
+                fields=projection,
+                order_by=[{"field": "_hierarchy.position"}],
+                search_after=cursor,
+                limit=page_size,
+            ).to_dict()["responses"][0]
+            if result.get("status") != 200:
+                raise AntflyResponseError(f"Document unit query failed: {result}")
+            # The first query acquires the source-fenced cursor. Check the
+            # manifest across that query before exposing any part of its snapshot.
+            if expected_source_url is not None and cursor is None:
+                current = self.get_document_artifact(table, document, artifact, detail="summary")
+                if current.get("source_url") != expected_source_url or current.get("generation") != generation:
+                    raise AntflyResponseError("Source changed while opening document units")
+            hits = result["hits"]["hits"]
+            for hit in hits:
+                if hit["hierarchy"]["artifact"]["name"] == artifact:
+                    yield hit.get("_source", {})
+            if len(hits) < page_size:
+                return
+            next_cursor = hits[-1].get("_sort")
+            if not next_cursor or next_cursor == cursor:
+                raise AntflyResponseError("Document unit query returned an invalid continuation cursor")
+            cursor = next_cursor
 
     def list_document_artifacts(
         self,

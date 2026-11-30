@@ -4082,9 +4082,15 @@ test "relational index system NUMERIC modifiers survive immutable schemas and re
     corrupt[offset] = 2;
     try std.testing.expectError(error.InvalidSchema, deserializeSchema(none.allocator(), corrupt));
     @memcpy(corrupt, bytes);
-    const v23 = try serializeSchemaFormat(a, current, 23);
-    defer a.free(v23);
-    const numeric_flag_offset = v23.len - 1; // Last field in fixed format 23.
+    // Flipping only this flag locates it without fixing the current layout.
+    var plain_columns: TableSchema = .{ .storage_mode = .relational, .requires_public_schema = true, .relational_columns = &.{.{ .name = "n", .path = "n", .column_type = .numeric, .sql_element_type = .numeric }} };
+    const flag_clear = try serializeSchema(a, plain_columns);
+    defer a.free(flag_clear);
+    plain_columns.requires_numeric_modifiers = true;
+    const flag_set = try serializeSchema(a, plain_columns);
+    defer a.free(flag_set);
+    try std.testing.expectEqual(flag_clear.len, flag_set.len);
+    const numeric_flag_offset = bytes.len - (flag_set.len - std.mem.indexOfDiff(u8, flag_clear, flag_set).?);
     try std.testing.expectEqual(@as(u8, 1), bytes[numeric_flag_offset]);
     corrupt[numeric_flag_offset] = 0;
     try std.testing.expectError(error.InvalidSchema, deserializeSchema(a, corrupt));

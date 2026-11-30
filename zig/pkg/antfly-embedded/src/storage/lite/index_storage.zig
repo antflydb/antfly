@@ -306,11 +306,39 @@ const CatalogWrite = struct {
     }
 };
 
+const indexScope = @import("redo_overlay.zig").indexFileScope;
+
+test "lite detached index scope preserves long catalog names" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const name: [512]u8 = @splat('q');
+    const base = "__antfly_lite/indexes/" ++ name;
+    var short: [512]u8 = undefined;
+    try std.testing.expectEqualStrings(base ++ "/index", (try indexScope(&short, arena.allocator(), base ++ "/segments/1")).?);
+}
+
+/// A detached writer's file write must not land over a newer owner's
+/// version of that index (redo-diverted writes leave the catalog root that
+/// admission compares in place); the per-index fence refuses it.
+fn submitCatalogWrite(self: *Store, mutation: *CatalogWrite, durable: bool) !void {
+    if (self.docs.write_target == null) return self.docs.submitIndexMutation(mutation, CatalogWrite.apply, durable);
+    var arena = std.heap.ArenaAllocator.init(self.allocator);
+    defer arena.deinit();
+    var first: [512]u8 = undefined;
+    var second: [512]u8 = undefined;
+    const scope = try indexScope(&first, arena.allocator(), mutation.path);
+    const target = if (mutation.kind == .rename) try indexScope(&second, arena.allocator(), mutation.value) else null;
+    if (scope != null and target != null and !std.mem.eql(u8, scope.?, target.?))
+        return self.docs.submitIndexMutationForScopes(&.{ scope.?, target.? }, mutation, CatalogWrite.apply);
+    if (scope orelse target) |only| return self.docs.submitIndexMutationForScope(only, mutation, CatalogWrite.apply, durable);
+    return self.docs.submitIndexMutation(mutation, CatalogWrite.apply, durable);
+}
+
 fn writeFileReserved(self: *Store, path: []const u8, contents: []const u8) !void {
     const wal_trace_scope = wal_trace.scope(.vfs_write);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .put, .path = path, .value = contents };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn appendFileAbsolute(ptr: *anyopaque, path: []const u8, contents: []const u8, sync: bool) !void {
@@ -319,7 +347,7 @@ fn appendFileAbsolute(ptr: *anyopaque, path: []const u8, contents: []const u8, s
     const wal_trace_scope = wal_trace.scope(.vfs_append);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .append, .path = path, .value = contents };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, sync);
+    try submitCatalogWrite(self, &mutation, sync);
 }
 
 fn beginAtomicWrite(ptr: *anyopaque, allocator: Allocator, path: []const u8) !AtomicWriteSink {
@@ -336,7 +364,7 @@ fn renameAbsolute(ptr: *anyopaque, old_path: []const u8, new_path: []const u8) !
     const wal_trace_scope = wal_trace.scope(.vfs_rename);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .rename, .path = old_path, .value = new_path };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn deleteFileAbsolute(ptr: *anyopaque, path: []const u8) !void {
@@ -345,7 +373,7 @@ fn deleteFileAbsolute(ptr: *anyopaque, path: []const u8) !void {
     const wal_trace_scope = wal_trace.scope(.vfs_delete);
     defer wal_trace_scope.end();
     var mutation = CatalogWrite{ .kind = .delete, .path = path };
-    try self.docs.submitIndexMutation(&mutation, CatalogWrite.apply, true);
+    try submitCatalogWrite(self, &mutation, true);
 }
 
 fn deleteTree(ptr: *anyopaque, path: []const u8) !void {
@@ -1866,6 +1894,7 @@ test "lite index read limits reject from pinned metadata before payload allocati
 
 test "lite subtree deletion bounds heap across private batches and preserves snapshots" {
     const a = std.testing.allocator;
+    var short_key_peak: ?usize = null;
     for ([_]struct { count: usize, key_len: usize }{
         .{ .count = 4096, .key_len = 128 },
         .{ .count = 16384, .key_len = 128 },
@@ -1905,6 +1934,13 @@ test "lite subtree deletion bounds heap across private batches and preserves sna
         budget.limit = baseline + 512 * 1024;
         try store.storage().deleteTree("/scope");
         try std.testing.expect(budget.peak - baseline <= 512 * 1024);
+        // Bounded means independent of how many keys go: four times as many
+        // of the same size cost about the same.
+        if (case.key_len == 128) {
+            if (short_key_peak) |first| {
+                try std.testing.expect(budget.peak - baseline <= first + 64 * 1024);
+            } else short_key_peak = budget.peak - baseline;
+        }
         budget.limit = std.math.maxInt(usize);
         try std.testing.expectEqual(pinned.commit_sequence + 1, docs.file.activeCheckpoint().commit_sequence);
         try std.testing.expect((try docs.file.getIndexCatalogRecordSize("/scope")) == null);
@@ -2557,9 +2593,9 @@ test "lite artifact leases close without reentering writer admission" {
     var source = try docs.openArtifactSource("/segment");
     defer source.close();
     var admission: Admission = .{};
-    docs.writer_admission = .{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave };
+    docs.setWriterAdmission(.{ .ptr = &admission, .enter = Admission.enter, .leave = Admission.leave });
     source.close();
-    docs.writer_admission = null;
+    docs.setWriterAdmission(null);
     try std.testing.expectEqual(@as(usize, 0), admission.calls);
     try docs.maintainOnce(false);
     var cursor = try docs.file.metadataCatalogCursor(docs.file.activeCheckpoint(), native.NativeFile.artifact_lease_key_prefix);

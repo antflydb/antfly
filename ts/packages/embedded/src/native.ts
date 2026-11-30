@@ -255,6 +255,9 @@ export interface NativeLibrary {
   dbRunUntilIdle: KoffiFunc<(handle: unknown) => number>;
   dbRunUntilIdleJson: KoffiFunc<(handle: unknown, out: object) => number>;
   dbReplayGeneratedEnrichmentsJson: KoffiFunc<(handle: unknown, out: object) => number>;
+  dbArtifactOriginCountsJson?: KoffiFunc<
+    (handle: unknown, fromKey: object, limit: number, out: object) => number
+  >;
   dbPendingWorkStatsJson: KoffiFunc<(handle: unknown, out: object) => number>;
 
   dbBatch: KoffiFunc<
@@ -493,6 +496,17 @@ function buildNative(): NativeLibrary {
   const handle = koffi.load(resolved.path);
 
   const f = handle.func.bind(handle);
+  let dbArtifactOriginCountsJson: NativeLibrary["dbArtifactOriginCountsJson"];
+  try {
+    dbArtifactOriginCountsJson = f("antfly_db_artifact_origin_counts_json", "uint32_t", [
+      PAntflyDb,
+      AntflySlice,
+      "uint32_t",
+      PAntflyBufferOut,
+    ]);
+  } catch {
+    dbArtifactOriginCountsJson = undefined;
+  }
   let dbGraphCatalogJson: NativeLibrary["dbGraphCatalogJson"];
   let dbCypherJson: NativeLibrary["dbCypherJson"];
   let dbGraphWriteStatusJson: NativeLibrary["dbGraphWriteStatusJson"];
@@ -624,6 +638,7 @@ function buildNative(): NativeLibrary {
       PAntflyDb,
       PAntflyBufferOut,
     ]),
+    dbArtifactOriginCountsJson,
 
     dbBatch: f("antfly_db_batch", "uint32_t", [
       PAntflyDb,

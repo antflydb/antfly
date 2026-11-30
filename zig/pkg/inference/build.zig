@@ -46,6 +46,10 @@ fn selectTestFilters(b: *std.Build, default_filters: []const []const u8) []const
     );
 }
 
+fn tileModule(b: *std.Build, source: std.Build.LazyPath, target: std.Build.ResolvedTarget, optimize: std.builtin.Optimize) *std.Build.Module {
+    return b.createModule(.{ .root_source_file = source, .target = target, .optimize = optimize });
+}
+
 fn targetRunsOnBuildHost(b: *std.Build, target: std.Build.ResolvedTarget) bool {
     const host = b.graph.host.result;
     return target.result.os.tag == host.os.tag and
@@ -350,11 +354,11 @@ pub fn build(b: *std.Build) void {
     // Shared Tile kernels (lib/tile), with inference adapters in src/tile:
     // one Zig description lowered to
     // CPU @Vector code, Metal and CUDA. Host-only; no GPU needed.
-    const host_tile_mod = b.createModule(.{
-        .root_source_file = b.path(b.pathJoin(&.{ shared_lib_root, "lib/tile/src/mod.zig" })),
-        .target = b.graph.host,
-        .optimize = optimize,
-    });
+    // Modules carry their own profile, so every consumer that fixes a target or
+    // optimize mode takes a Tile module built for that same profile.
+    const tile_source = b.path(b.pathJoin(&.{ shared_lib_root, "lib/tile/src/mod.zig" }));
+    const host_tile_mod = tileModule(b, tile_source, b.graph.host, optimize);
+    const host_fast_tile_mod = tileModule(b, tile_source, b.graph.host, .ReleaseFast);
     const tile_kernel_tests = b.addTest(.{ .root_module = b.createModule(.{
         .root_source_file = workflow_ctx.path("src/tile/tests.zig"),
         .target = b.graph.host,
@@ -378,7 +382,7 @@ pub fn build(b: *std.Build) void {
             .optimize = .debug,
         }),
     });
-    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", host_tile_mod);
+    tile_kernel_codegen_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, b.graph.host, .debug));
     const tile_kernel_codegen_run = workflow_ctx.addRunArtifact(tile_kernel_codegen_exe);
     tile_kernel_codegen_run.addPassthruArgs();
     b.step("tile-kernel-codegen", "Verify (or --write) sources rendered from tile kernels").dependOn(&tile_kernel_codegen_run.step);
@@ -406,20 +410,25 @@ pub fn build(b: *std.Build) void {
         b.graph.host
     else
         target;
+    const tile_whisper_optimize: std.builtin.Optimize = if (optimize == .debug) .fast else optimize;
     const tile_whisper_exe = b.addExecutable(.{
         .name = "antfly-tile-whisper",
         .root_module = b.createModule(.{
             .root_source_file = workflow_ctx.path("src/tile/whisper_main.zig"),
             .target = tile_whisper_target,
-            .optimize = if (optimize == .debug) .fast else optimize,
+            .optimize = tile_whisper_optimize,
         }),
     });
-    tile_whisper_exe.root_module.addImport("antfly_tile", b.createModule(.{
-        .root_source_file = b.path(b.pathJoin(&.{ shared_lib_root, "lib/tile/src/mod.zig" })),
+    tile_whisper_exe.root_module.addImport("antfly_tile", tileModule(b, tile_source, tile_whisper_target, tile_whisper_optimize));
+    // The runtime's audio module carries the product target and mode; the CLI
+    // decodes with its own profile.
+    const tile_whisper_audio_mod = b.createModule(.{
+        .root_source_file = b.path(b.pathJoin(&.{ shared_lib_root, "lib/audio/src/mod.zig" })),
         .target = tile_whisper_target,
-        .optimize = if (optimize == .debug) .fast else optimize,
-    }));
-    tile_whisper_exe.root_module.addImport("inference_audio", runtime_graph.inference_audio_mod);
+        .optimize = tile_whisper_optimize,
+    });
+    @import("antfly_media").support.attach(b, tile_whisper_audio_mod, b.path(b.pathJoin(&.{ shared_lib_root, "lib/media" })));
+    tile_whisper_exe.root_module.addImport("inference_audio", tile_whisper_audio_mod);
     b.step("check-tile-whisper", "Compile the prototype CPU Whisper CLI without model fixtures").dependOn(&tile_whisper_exe.step);
     const tile_whisper_run = b.addRunArtifact(tile_whisper_exe);
     tile_whisper_run.addPassthruArgs();
@@ -1901,7 +1910,7 @@ pub fn build(b: *std.Build) void {
         .name = "antfly-quant-recipe-fixtures",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/quant_recipe_conformance.zig"), .target = b.graph.host, .optimize = .ReleaseFast }),
     });
-    quant_recipe_fixtures.root_module.addImport("antfly_tile", host_tile_mod);
+    quant_recipe_fixtures.root_module.addImport("antfly_tile", host_fast_tile_mod);
     const emit_quant_recipe_fixtures = b.addRunArtifact(quant_recipe_fixtures);
     const quant_recipe_cpp = emit_quant_recipe_fixtures.addOutputFileArg("quant_recipes.cpp");
     const quant_recipe_host_check = b.addExecutable(.{
@@ -1915,7 +1924,7 @@ pub fn build(b: *std.Build) void {
         .name = "antfly-kernel-recipe-cuda-fixtures",
         .root_module = b.createModule(.{ .root_source_file = b.path("src/kernel_recipe_cuda_conformance.zig"), .target = b.graph.host, .optimize = .ReleaseFast }),
     });
-    recipe_cuda_fixtures.root_module.addImport("antfly_tile", host_tile_mod);
+    recipe_cuda_fixtures.root_module.addImport("antfly_tile", host_fast_tile_mod);
     const emit_recipe_cuda = b.addRunArtifact(recipe_cuda_fixtures);
     const recipe_cuda_source = emit_recipe_cuda.addOutputFileArg("kernel_recipes.cu");
     const recipe_cuda_source_step = b.step("kernel-recipe-cuda-source", "Generate model-free NVIDIA device conformance source");
@@ -2078,43 +2087,9 @@ pub fn build(b: *std.Build) void {
 
     const wasm_compute_tests = b.addTest(.{
         .name = "wasm-compute-tests",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("src/inference.zig"),
-            .target = target,
-            .optimize = optimize,
-        }),
+        .root_module = tests.root_module,
         .filters = &.{"wasm_compute:"},
     });
-    wasm_compute_tests.root_module.addImport("antfly_document_runs", runtime_graph.document_runs_mod);
-    wasm_compute_tests.root_module.addImport("build_options", runtime_graph.qualification_build_options_mod);
-    wasm_compute_tests.root_module.addImport("httpx", httpx_mod);
-    wasm_compute_tests.root_module.addImport("inference_api", inference_api_mod);
-    wasm_compute_tests.root_module.addImport("inference_audio", inference_audio_mod);
-    wasm_compute_tests.root_module.addImport("inference_chunker", inference_chunker_mod);
-    wasm_compute_tests.root_module.addImport("jinja", jinja_mod);
-    wasm_compute_tests.root_module.addImport("inference_tokenizer", inference_tokenizer_mod);
-    wasm_compute_tests.root_module.addImport("inference_hf_tokenizer", inference_hf_tokenizer_mod);
-    wasm_compute_tests.root_module.addImport("inference_linalg", inference_linalg_mod);
-    wasm_compute_tests.root_module.addImport("antfly_tile", runtime_graph.tile_mod);
-    wasm_compute_tests.root_module.addImport("inference_fixed_tokenizer_data", inference_fixed_tokenizer_data_mod);
-    wasm_compute_tests.root_module.addImport("antfly_jsonschema", antfly_jsonschema_mod);
-    wasm_compute_tests.root_module.addImport("antfly_scraping", antfly_scraping_mod);
-    wasm_compute_tests.root_module.addImport("antfly_image", antfly_image_mod);
-    wasm_compute_tests.root_module.addImport("ml", ml_mod);
-    wasm_compute_tests.root_module.addImport("onnx_graph", onnx.graph);
-    wasm_compute_tests.root_module.addImport("onnx_data", onnx.data);
-    wasm_compute_tests.root_module.addImport("pjrt", runtime_graph.qualification_pjrt_mod);
-    wasm_compute_tests.root_module.addImport("prometheus", prometheus_mod);
-    wasm_compute_tests.root_module.addImport("structlog", structlog_mod);
-    wasm_compute_tests.root_module.addImport("antfly_reader_config", reader_config_mod);
-    if (client_mod) |mod| {
-        wasm_compute_tests.root_module.addImport("inference_client", mod);
-    }
-    if (enable_system_blas) {
-        configureSystemBlas(b, wasm_compute_tests.root_module, target, blas_root);
-    }
-    configureMetal(b, wasm_compute_tests.root_module, target, enable_metal);
-    wasm_compute_tests.root_module.link_libc = true;
     const run_wasm_compute_tests = b.addRunArtifact(wasm_compute_tests);
     const test_wasm_compute_step = b.step("test-wasm-compute", "Run focused WasmCompute backend tests");
     test_wasm_compute_step.dependOn(&run_wasm_compute_tests.step);

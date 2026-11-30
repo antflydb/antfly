@@ -4,6 +4,7 @@ from enum import StrEnum
 class DocumentExtractionRouteExtractorType(StrEnum):
     ARCHIVE = "archive"
     AUDIO = "audio"
+    CSV = "csv"
     DOCX = "docx"
     EMAIL = "email"
     HTML = "html"

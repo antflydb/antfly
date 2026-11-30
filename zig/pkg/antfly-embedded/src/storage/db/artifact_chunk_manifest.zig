@@ -259,7 +259,7 @@ test "ordered artifact inventory chunk preparation owns canonical rows through a
             try std.testing.expect(projection.mutations[1].value == null);
         }
     };
-    try std.testing.checkAllAllocationFailures(alloc, Check.run, .{@as([]const Chunk, &chunks)});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Check.run, .{@as([]const Chunk, &chunks)});
     const moved = rows.takeRow(0);
     defer alloc.free(moved.key);
     defer alloc.free(moved.value.?);

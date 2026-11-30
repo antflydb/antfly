@@ -151,7 +151,9 @@ class AntflyOpenOptions(ctypes.Structure):
         ("inference_kv_budget_mb", ctypes.c_uint32),
         ("inference_scratch_budget_mb", ctypes.c_uint32),
         ("busy_timeout_ms", ctypes.c_uint64),
-        ("reserved", ctypes.c_uint64 * 6),
+        ("reserved", ctypes.c_uint64 * 4),
+        ("inference_connections_json", AntflySlice),
+        ("inference_connections_padding", ctypes.c_uint8 * (16 - ctypes.sizeof(AntflySlice))),
         ("models_dir", AntflySlice),
     ]
 
@@ -287,6 +289,7 @@ _FUNCTIONS: list[tuple[str, list[object], object]] = [
     ("antfly_db_run_until_idle", [_VOID_P], _ERR),
     ("antfly_db_run_until_idle_json", [_VOID_P, _BUF_P], _ERR),
     ("antfly_db_pending_work_stats_json", [_VOID_P, _BUF_P], _ERR),
+    ("antfly_db_artifact_origin_counts_json", [_VOID_P, AntflySlice, ctypes.c_uint32, _BUF_P], _ERR),
     ("antfly_db_close", [_VOID_P], None),
     ("antfly_buffer_free", [_BUF_P], None),
     (
@@ -432,6 +435,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_cypher_json",
         "antfly_db_graph_write_status_json",
         "antfly_db_batch_wire",
+        "antfly_db_artifact_origin_counts_json",
     }
 )
 

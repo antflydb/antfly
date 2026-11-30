@@ -240,6 +240,11 @@ pub const CatalogSource = struct {
         fence.native_participant = pin;
     }
 
+    pub fn requireArtifactPublicationRouting(self: CatalogSource) !void {
+        if (self.vtable.acquire_routing_generation == null and self.vtable.admin_snapshot_with_budget == null)
+            return error.CatalogRoutingUnavailable;
+    }
+
     pub fn adminSnapshot(self: CatalogSource) !metadata_api.AdminSnapshot {
         return try self.vtable.admin_snapshot(self.ptr);
     }
@@ -1555,14 +1560,7 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
     }
 
     pub fn coversKeyspace(self: *const @This()) bool {
-        if (self.ranges.len == 0 or self.ranges[0].start_key.len != 0) return false;
-        for (self.ranges[0 .. self.ranges.len - 1], self.ranges[1..]) |left, right| {
-            const end_key = left.end_key orelse return false;
-            if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
-            if (!std.mem.eql(u8, end_key, right.start_key)) return false;
-        }
-        const last = self.ranges[self.ranges.len - 1];
-        return last.end_key == null;
+        return rangesCoverKeyspace(self.ranges);
     }
 
     /// Materialize the complete immutable capability selected with a route.
@@ -1584,6 +1582,17 @@ pub const AuthoritativeTableRoutingSnapshot = struct {
         };
     }
 };
+
+pub fn rangesCoverKeyspace(ranges: []const *const metadata_table_manager.RangeRecord) bool {
+    if (ranges.len == 0 or ranges[0].start_key.len != 0) return false;
+    for (ranges[0 .. ranges.len - 1], ranges[1..]) |left, right| {
+        const end_key = left.end_key orelse return false;
+        if (std.mem.order(u8, left.start_key, end_key) != .lt) return false;
+        if (!std.mem.eql(u8, end_key, right.start_key)) return false;
+    }
+    const last = ranges[ranges.len - 1];
+    return last.end_key == null;
+}
 
 fn tableRoutingSnapshotFromOwned(
     alloc: std.mem.Allocator,
@@ -4220,7 +4229,7 @@ fn consumerTests() type {
             try std.testing.expectError(error.TopologyChanged, checkedTransactionRoute(std.testing.allocator, source, "rows", decision, true, 7));
             // Exercise both ends of the routed batch dispatch. Replace the
             // leader catalog after the caller issues its fence, before proposal.
-            const writes = @import("table_writes.zig");
+            const writes = @import("antfly_source_root").antfly_sources.table_writes;
             const types = @import("antfly_local_sources").storage_db_types;
             const Probe = struct {
                 source: *writes.ProvisionedTableWriteSource,

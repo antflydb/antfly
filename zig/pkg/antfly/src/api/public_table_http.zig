@@ -205,6 +205,7 @@ pub const TableApi = struct {
         EmbedRateLimited,
         EmbedTransientFailure,
         EmbedUpstreamFailure,
+        InferenceAttributionDenied,
         RerankRateLimited,
         RerankTransientFailure,
         RerankUpstreamFailure,
@@ -395,6 +396,11 @@ pub const TableApi = struct {
         InferenceEndpointAccessDenied,
         ModelNotFound,
         AmbiguousModelIdentifier,
+        Forbidden,
+        InvalidContextSources,
+        ContextSourceTableUnavailable,
+        ContextSourceFeedbackCycle,
+        ContextSourceRequiresSnapshot,
         InternalFailure,
     };
 
@@ -603,7 +609,7 @@ pub const TableApi = struct {
             doc_key: []const u8,
             artifact_name: []const u8,
             request: operation.RequestContext,
-        ) ExecuteReprocessDocumentArtifactError!void = null,
+        ) ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance = null,
         execute_reprocess_document_artifact_range: ?*const fn (
             ptr: *anyopaque,
             alloc: std.mem.Allocator,
@@ -789,7 +795,7 @@ pub const TableApi = struct {
         table_name: []const u8,
         doc_key: []const u8,
         artifact_name: []const u8,
-    ) ExecuteReprocessDocumentArtifactError!void {
+    ) ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance {
         const fn_ptr = self.vtable.execute_reprocess_document_artifact orelse return error.MethodNotAllowed;
         try self.ensureActive();
         return try fn_ptr(self.ptr, alloc, table_name, doc_key, artifact_name, self.request);
@@ -1729,7 +1735,10 @@ pub fn handleTableBatch(
             else => return err,
         }
     };
-    var batch_req = batch_api.takePublic(&public_request);
+    var batch_req = batch_api.takePublic(alloc, &public_request) catch |err| {
+        public_request.deinit(alloc);
+        return err;
+    };
     defer batch_req.deinit(alloc);
 
     return executeOwnedTableBatch(alloc, table_name, batch_req, api);
@@ -1815,8 +1824,64 @@ pub fn handleNativeTableBatch(alloc: std.mem.Allocator, table_name: []const u8, 
     return executeOwnedTableBatch(alloc, table_name, .{ .req = req, .writes = @constCast(req.writes), .deletes = @constCast(req.deletes) }, api);
 }
 
+/// Receives a write's per-item seed outcomes from the proposing Raft leader
+/// (`SeedReportSink`, #1791): the JSON array of the leader's preparation
+/// packet, kept as the response's `seeds`.
+pub const SeedCollector = struct {
+    alloc: std.mem.Allocator,
+    json: ?[]u8 = null,
+
+    pub fn sink(self: *SeedCollector) @import("antfly_local_sources").storage_db_types.SeedReportSink {
+        return .{ .ptr = self, .report = report };
+    }
+
+    fn report(ptr: *anyopaque, seeds_json: []const u8) void {
+        const self: *SeedCollector = @ptrCast(@alignCast(ptr));
+        if (self.json != null) return;
+        self.json = self.alloc.dupe(u8, seeds_json) catch null;
+    }
+
+    pub fn deinit(self: *SeedCollector) void {
+        if (self.json) |bytes| self.alloc.free(bytes);
+        self.json = null;
+    }
+
+    /// `body` (a JSON object) with `"seeds": <collected>` appended; takes
+    /// ownership of `body`.
+    pub fn spliceAlloc(self: *const SeedCollector, alloc: std.mem.Allocator, body: []u8) ![]u8 {
+        const seeds = self.json orelse return body;
+        defer alloc.free(body);
+        const end = std.mem.lastIndexOfScalar(u8, body, '}') orelse return error.InvalidResponse;
+        const separator: []const u8 = if (std.mem.trim(u8, body[0..end], " \t\r\n").len > 1) "," else "";
+        return std.mem.concat(alloc, u8, &.{ body[0..end], separator, "\"seeds\":", seeds, body[end..] });
+    }
+};
+
+test "seed collector splices leader outcomes into a batch response" {
+    const alloc = std.testing.allocator;
+    var collector = SeedCollector{ .alloc = alloc };
+    defer collector.deinit();
+    const sink = collector.sink();
+    sink.report(sink.ptr, "[{\"key\":\"a\",\"name\":\"s\",\"outcome\":\"accepted\"}]");
+    // Only the first report counts.
+    sink.report(sink.ptr, "[]");
+    const body = try collector.spliceAlloc(alloc, try alloc.dupe(u8, "{\"status\":\"committed\",\"inserted\":1}"));
+    defer alloc.free(body);
+    try std.testing.expectEqualStrings("{\"status\":\"committed\",\"inserted\":1,\"seeds\":[{\"key\":\"a\",\"name\":\"s\",\"outcome\":\"accepted\"}]}", body);
+    var empty = SeedCollector{ .alloc = alloc };
+    const unchanged = try empty.spliceAlloc(alloc, try alloc.dupe(u8, "{}"));
+    defer alloc.free(unchanged);
+    try std.testing.expectEqualStrings("{}", unchanged);
+}
+
 fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batch_req: batch_api.OwnedBatchRequest, api: TableApi) !OwnedResponse {
-    api.executeTableBatch(alloc, table_name, batch_req.req) catch |err| switch (err) {
+    // The proposing leader reports per-item seed outcomes through this
+    // process-local sink; writes without a seed packet report none.
+    var seed_collector = SeedCollector{ .alloc = alloc };
+    defer seed_collector.deinit();
+    var execute_req = batch_req.req;
+    execute_req.seed_report = seed_collector.sink();
+    api.executeTableBatch(alloc, table_name, execute_req) catch |err| switch (err) {
         error.RelationalIndexKeyTooLarge => return .{ .status = 413, .json = true, .body = try alloc.dupe(u8, "{\"error\":\"RelationalIndexKeyTooLarge\",\"message\":\"encoded relational index keys, including the document ID, must not exceed 1048576 bytes\"}") },
         error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "write permission required for every table affected by this mutation") },
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid batch request") },
@@ -1958,7 +2023,7 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
 
     return .{
         .status = 201,
-        .body = try batch_api.encodeBatchResponse(alloc, batch_req.result()),
+        .body = try seed_collector.spliceAlloc(alloc, try batch_api.encodeBatchResponse(alloc, batch_req.result())),
         .json = true,
     };
 }
@@ -2172,6 +2237,7 @@ pub fn handleTableQueryRequest(
             error.ValueSearchRequiresScan => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_requires_scan", "no compatible indexed candidate plan; explicitly permit scans with execution.value_verification.allow_scan", false),
             error.ValueSearchLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "value_verification_limit_exceeded", "logical value search exceeded its verification budget", false),
             error.DecisionLimitExceeded => return try queryDependencyErrorOwnedResponse(alloc, 422, "decision_limit_exceeded", "decision evaluation budget exceeded", false),
+            error.InferenceAttributionDenied => return try queryDependencyErrorOwnedResponse(alloc, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.RerankRateLimited => {
                 return try queryDependencyErrorOwnedResponse(alloc, 429, "reranker_rate_limited", "reranker rate limited", true);
             },
@@ -2708,6 +2774,11 @@ pub fn handlePutArtifactEnrichment(
         error.AmbiguousModelIdentifier => return .{ .status = 409, .body = try alloc.dupe(u8, "{\"error\":\"ambiguous_model\",\"message\":\"model selection matches multiple installed artifacts; specify a variant and revision\",\"retryable\":false}"), .json = true },
         error.InferenceEndpointAccessDenied => return .{ .status = 400, .body = try alloc.dupe(u8, inference_endpoint_access_denied_message) },
         error.InvalidEnrichmentRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported artifact enrichment configuration") },
+        error.Forbidden => return .{ .status = 403, .body = try alloc.dupe(u8, "{\"error\":\"forbidden\",\"message\":\"the declaring principal may not read a context source (missing read permission, or a row filter on a document source, a ranked graph operation, or the text/vector shorthands)\",\"retryable\":false}"), .json = true },
+        error.InvalidContextSources => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"invalid_context_sources\",\"message\":\"context_sources declaration is not supported\",\"retryable\":false}"), .json = true },
+        error.ContextSourceTableUnavailable => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"context_source_table_not_found\",\"message\":\"a context source names a table that does not exist\",\"retryable\":false}"), .json = true },
+        error.ContextSourceFeedbackCycle => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"context_source_cycle\",\"message\":\"context sources would form a generated-input cycle\",\"retryable\":false}"), .json = true },
+        error.ContextSourceRequiresSnapshot => return .{ .status = 400, .body = try alloc.dupe(u8, "{\"error\":\"context_source_requires_snapshot\",\"message\":\"a query with ranking clauses (full_text_search, semantic_search, embeddings, indexes, merge_config, reranker, exclusion_query, graph_queries, limit, or the text/vector shorthands) is a snapshot: remove tracking: live, or remove the ranking clause to keep the source live\",\"retryable\":false}"), .json = true },
         error.MissingEmbeddingArtifactEnrichment => return .{ .status = 400, .body = try alloc.dupe(u8, "embedding index source has no matching embedding enrichment") },
         error.MissingEmbeddingArtifactProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "embedding enrichment has no producer configuration") },
         error.InvalidEmbeddingArtifactProducer => return .{ .status = 400, .body = try alloc.dupe(u8, "embedding enrichment producer is not runnable") },
@@ -2720,7 +2791,20 @@ pub fn handlePutArtifactEnrichment(
             .retryable = false,
         }, .{}), .json = true },
     };
-    return .{ .status = 201, .body = try alloc.dupe(u8, "{}") };
+    return .{ .status = 201, .body = try putEnrichmentResponseAlloc(alloc, body), .json = true };
+}
+
+/// Registration response. With `context_sources`, reports each source's
+/// effective tracking (and what made a snapshot one), so a ranking clause
+/// can never silently turn a live source into a snapshot.
+fn putEnrichmentResponseAlloc(alloc: std.mem.Allocator, body: []const u8) ![]u8 {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, body, .{}) catch return alloc.dupe(u8, "{}");
+    defer parsed.deinit();
+    if (parsed.value != .object) return alloc.dupe(u8, "{}");
+    const sources = parsed.value.object.get("context_sources") orelse return alloc.dupe(u8, "{}");
+    const summary = try @import("antfly_local_sources").storage_db_enrichment_context_sources.trackingSummaryJsonAlloc(alloc, sources);
+    defer alloc.free(summary);
+    return std.fmt.allocPrint(alloc, "{{\"context_sources\":{s}}}", .{summary});
 }
 
 pub fn handleDeleteArtifactEnrichment(
@@ -2831,6 +2915,7 @@ pub fn handleDocumentArtifactManifest(
         last_error_message: ?[]const u8,
         manifest_json: ?[]const u8 = null,
         state_json: ?[]const u8,
+        reprocess: ?db_mod.types.DocumentArtifactReprocessStatus,
     };
     const child_ranges = try alloc.alloc(ChildRangeResponse, manifest.child_ranges.len);
     defer alloc.free(child_ranges);
@@ -2882,7 +2967,8 @@ pub fn handleDocumentArtifactManifest(
             .merge_operation_count = manifest.merge_operation_count,
             .last_error_code = manifest.last_error_code,
             .last_error_message = manifest.last_error_message,
-            .manifest_json = if (opts.detail == .raw) manifest.manifest_json else null,
+            .reprocess = manifest.reprocess,
+            .manifest_json = if (opts.detail == .raw and (manifest.manifest_json.len != 0 or manifest.reprocess == null)) manifest.manifest_json else null,
             .state_json = if (opts.detail == .raw) manifest.state_json else null,
         }, .{ .emit_null_optional_fields = false }),
     };
@@ -3037,7 +3123,7 @@ pub fn handleReprocessDocumentArtifact(
     artifact_name: []const u8,
     api: TableApi,
 ) !OwnedResponse {
-    api.executeReprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name) catch |err| switch (err) {
+    const accepted = api.executeReprocessDocumentArtifact(alloc, table_name, doc_key, artifact_name) catch |err| switch (err) {
         error.Canceled, error.DeadlineExceeded => return err,
         error.NotFound => return .{ .status = 404, .body = try alloc.dupe(u8, "not found") },
         error.MethodNotAllowed => return .{ .status = 405, .body = try alloc.dupe(u8, "method not allowed") },
@@ -3047,7 +3133,10 @@ pub fn handleReprocessDocumentArtifact(
     };
     return .{
         .status = 202,
-        .body = try alloc.dupe(u8, "{\"reprocess\":\"triggered\"}"),
+        .body = try std.json.Stringify.valueAlloc(alloc, .{
+            .reprocess = "triggered",
+            .accepted_sequence = accepted.accepted_sequence,
+        }, .{ .emit_null_optional_fields = false }),
     };
 }
 
@@ -6605,6 +6694,7 @@ test "public document artifact manifest handler returns summary and raw state" {
                 .child_range_count = 1,
                 .merge_status = alloc.dupe(u8, "converged") catch return error.InternalFailure,
                 .merge_operation_count = 4,
+                .reprocess = .{ .requested_generation = 8, .status = .pending },
             };
         }
 
@@ -6670,6 +6760,7 @@ test "public document artifact manifest handler returns summary and raw state" {
         unit_count: usize,
         manifest_json: []const u8,
         state_json: ?[]const u8,
+        reprocess: ?db_mod.types.DocumentArtifactReprocessStatus = null,
     };
     var parsed = try std.json.parseFromSlice(Parsed, std.testing.allocator, resp.body, .{
         .ignore_unknown_fields = true,
@@ -6679,6 +6770,8 @@ test "public document artifact manifest handler returns summary and raw state" {
     try std.testing.expectEqual(@as(u16, 200), resp.status);
     try std.testing.expectEqualStrings("doc:a", parsed.value.document_id);
     try std.testing.expectEqual(@as(u64, 7), parsed.value.generation);
+    try std.testing.expectEqual(@as(u64, 8), parsed.value.reprocess.?.requested_generation);
+    try std.testing.expectEqual(.pending, parsed.value.reprocess.?.status);
     try std.testing.expectEqualStrings("text", parsed.value.route_type);
     try std.testing.expectEqual(@as(usize, 2), parsed.value.unit_count);
     try std.testing.expectEqualStrings("{\"manifest_version\":2}", parsed.value.manifest_json);
@@ -6704,6 +6797,7 @@ test "public document artifact manifest handler returns summary and raw state" {
     try std.testing.expectEqual(@as(u16, 200), list_resp.status);
     try std.testing.expectEqualStrings("doc:a", parsed_list.value.document_id);
     try std.testing.expectEqual(@as(usize, 1), parsed_list.value.artifacts.len);
+    try std.testing.expect(parsed_list.value.artifacts[0].reprocess == null);
     try std.testing.expectEqualStrings("doc:a", parsed_list.value.artifacts[0].document_id);
     try std.testing.expectEqual(@as(u64, 7), parsed_list.value.artifacts[0].generation);
 
@@ -6750,11 +6844,12 @@ test "public document artifact reprocess handler returns accepted" {
             doc_key: []const u8,
             artifact_name: []const u8,
             _: operation.RequestContext,
-        ) TableApi.ExecuteReprocessDocumentArtifactError!void {
+        ) TableApi.ExecuteReprocessDocumentArtifactError!db_mod.types.DocumentArtifactReprocessAcceptance {
             if (!std.mem.eql(u8, table_name, "docs")) return error.InternalFailure;
             if (std.mem.eql(u8, doc_key, "doc:retry")) return error.InferenceUnavailable;
             if (!std.mem.eql(u8, doc_key, "doc:a")) return error.InternalFailure;
             if (!std.mem.eql(u8, artifact_name, "document_units_v1")) return error.InternalFailure;
+            return .{ .handled = true, .accepted_sequence = 41 };
         }
     };
 
@@ -6768,7 +6863,7 @@ test "public document artifact reprocess handler returns accepted" {
     defer resp.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(@as(u16, 202), resp.status);
-    try std.testing.expectEqualStrings("{\"reprocess\":\"triggered\"}", resp.body);
+    try std.testing.expectEqualStrings("{\"reprocess\":\"triggered\",\"accepted_sequence\":41}", resp.body);
     var retry = try handleReprocessDocumentArtifact(std.testing.allocator, "docs", "doc:retry", "document_units_v1", Backend.iface());
     defer retry.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(u16, 503), retry.status);

@@ -66,7 +66,7 @@ fn bindTemplate(alloc: std.mem.Allocator, txn: anytype, request: requests.Genera
 pub fn authorizeDocument(alloc: std.mem.Allocator, txn: anytype, request: requests.GeneratedEnrichmentRequest, plan: *const @import("catalog/index_manager.zig").IndexManager.WritePlanSnapshot) !?DocumentAuthority {
     const authority = (try publication.authority(txn)) orelse return null;
     if (request.input_kind != .document or request.embedding_input != .text or request.chunk_size != 0 or
-        request.neighbor_context_json.len != 0 or request.upstream_artifact_name.len != 0 or
+        (request.neighbor_context_json.len != 0 or request.context_sources_json.len != 0) or request.upstream_artifact_name.len != 0 or
         (request.kind != .dense_embedding and request.kind != .sparse_embedding)) return error.OnlineMergeArtifactTailsUnsupported;
     const bound = try bindTemplate(alloc, txn, request, plan, authority);
     const requirement = bound.requirement;
@@ -200,7 +200,7 @@ pub fn sameDefinition(a: requests.GeneratedEnrichmentRequest, b: requests.Genera
 }
 
 fn definitionField(comptime name: []const u8) bool {
-    return !std.mem.eql(u8, name, "execution_json") and !std.mem.eql(u8, name, "expected_vector_digest") and !std.mem.eql(u8, name, "expected_source_hash") and !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "consumer_indexes");
+    return !std.mem.eql(u8, name, "execution_json") and !std.mem.eql(u8, name, "expected_vector_digest") and !std.mem.eql(u8, name, "expected_source_hash") and !std.mem.eql(u8, name, "doc_key") and !std.mem.eql(u8, name, "sequence") and !std.mem.eql(u8, name, "reprocess_generation") and !std.mem.eql(u8, name, "consumer_indexes") and !std.mem.eql(u8, name, "seed_mapping_json");
 }
 
 /// Stable identity for exactly the fields used by sameDefinition. Framed

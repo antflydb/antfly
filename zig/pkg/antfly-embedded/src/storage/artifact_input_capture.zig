@@ -48,6 +48,8 @@ pub const Capture = struct {
     artifacts: std.StringHashMapUnmanaged(void) = .empty,
     artifact_owners: std.StringHashMapUnmanaged(void) = .empty,
     raft_marker: ?[16]u8 = null,
+    window_set_fenced: ?bool = null,
+    invalidate_empty_windows: std.AutoHashMapUnmanaged(@import("db/artifact_chunk_vector_publication.zig").EmptyWindowKey, void) = .empty,
     native_position: ?u64 = null,
     replay_sequence: ?u64 = null,
     replay_next: ?u64 = null,
@@ -95,6 +97,7 @@ pub const Capture = struct {
         var graph_keys = self.dag_graph_preimages.keyIterator();
         while (graph_keys.next()) |key| alloc.free(key.*);
         self.dag_graph_preimages.deinit(alloc);
+        self.invalidate_empty_windows.deinit(alloc);
     }
 
     fn rememberArtifact(self: *Capture, alloc: std.mem.Allocator, key: []const u8) !void {
@@ -102,6 +105,19 @@ pub const Capture = struct {
         const owned = try alloc.dupe(u8, key);
         errdefer alloc.free(owned);
         try self.artifacts.put(alloc, owned, {});
+    }
+
+    fn invalidateEmptyWindows(self: *Capture, alloc: std.mem.Allocator, txn: anytype, namespace: publication.Namespace, scalar: []const u8) !void {
+        const witness = @import("db/artifact_chunk_vector_publication.zig").emptyWindowKey(namespace, scalar);
+        if (self.window_set_fenced != true) {
+            // Markerless restored writers still invalidate any previously
+            // certified set. Legacy tables with no witness write nothing.
+            _ = txn.get(&witness) catch |err| switch (err) {
+                error.NotFound => return,
+                else => return err,
+            };
+        }
+        try self.invalidate_empty_windows.put(alloc, witness, {});
     }
 
     pub fn touch(self: *Capture, alloc: std.mem.Allocator, txn: anytype, key: []const u8, value: ?[]const u8) !void {
@@ -189,8 +205,8 @@ pub const Capture = struct {
                 try self.dag_graph_preimages.put(alloc, owned_key, generation);
             }
         }
-        const artifact = publication.guardedArtifactKey(key);
-        const source = keys.isStoredSourceRowKey(key) or keys.isTtlKey(key);
+        const artifact = publication.guardedOutputKey(key);
+        const source = keys.isStoredSourceRowKey(key) or keys.isTtlKey(key) or @import("db/artifact_seed_chunks.zig").isProducerInputKey(key);
         self.dag_source_mutation = self.dag_source_mutation or artifact or source or keys.isInternalUserKey(key);
         if (!artifact and !source) return;
         if (self.staged) return error.RetainedEffectsMixedControl;
@@ -199,6 +215,18 @@ pub const Capture = struct {
             self.checked = true;
         }
         if (artifact) {
+            if (self.selected) |active| if (try keys.mediaWindowVectorParentAlloc(alloc, key)) |parent| {
+                defer alloc.free(parent);
+                if (self.window_set_fenced == null) self.window_set_fenced = try @import("db/artifact_catalog_activation.zig").windowSetFenced(txn, active);
+                if (self.window_set_fenced.?) try self.rememberArtifact(alloc, parent);
+                if (value != null) try self.invalidateEmptyWindows(alloc, txn, active.namespace, parent);
+            };
+            if (value == null) if (self.selected) |active| if (keys.derivedEmbeddingBaseKey(key)) |base| {
+                if (keys.isChunkArtifactRecordKey(base) and keys.mediaWindowIndex(base) == null) {
+                    if (self.window_set_fenced == null) self.window_set_fenced = try @import("db/artifact_catalog_activation.zig").windowSetFenced(txn, active);
+                    try self.invalidateEmptyWindows(alloc, txn, active.namespace, key);
+                }
+            };
             if (self.artifacts.contains(key)) return;
             const document = try @import("db/artifact_publication_owner.zig").documentAlloc(alloc, key);
             var owned = true;
@@ -400,6 +428,11 @@ pub const Capture = struct {
             try txn.put(&publication.materializationRevisionKey(expected.namespace, document.*), &materialization);
             _ = try @import("db/artifact_producer_obligations.zig").mark(self.allocator orelse return error.ArtifactCatalogCorrupt, txn, expected, document.*, position);
         }
+        var invalidated = self.invalidate_empty_windows.keyIterator();
+        while (invalidated.next()) |key| txn.delete(key) catch |err| switch (err) {
+            error.NotFound => {},
+            else => return err,
+        };
         var artifacts = self.artifacts.keyIterator();
         while (artifacts.next()) |artifact| try txn.put(&publication.artifactRevisionKey(expected.namespace, artifact.*), &encoded);
         // A producer's closed result is invalidated by changes to that stream,
@@ -673,6 +706,35 @@ test "ordered artifact inventory input capture requires same transaction authori
         }
         try replacement.stage(&txn, false);
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
+
+        // Seed-only replacement and removal leave the primary row unchanged.
+        // An ordered producer which captured the preceding revision must lose
+        // its fence for both transitions.
+        const seeds = @import("db/artifact_seed_chunks.zig");
+        const seed_key = try seeds.keyAlloc(alloc, "doc", "chunks");
+        defer alloc.free(seed_key);
+        const origin_key = try seeds.assetKeyAlloc(alloc, "doc", "asset");
+        defer alloc.free(origin_key);
+        var previous = (try publication.inputRevision(&txn, namespace, "doc")).?;
+        for ([_]?[]const u8{ "accepted", null }, 15..) |value, index| {
+            var seed_capture: Capture = .{};
+            defer seed_capture.deinit(alloc);
+            try seed_capture.touch(alloc, &txn, origin_key, "origin");
+            try std.testing.expectEqual(@as(usize, 0), seed_capture.documents.count());
+            try seed_capture.touch(alloc, &txn, seed_key, value);
+            if (value) |bytes| try txn.put(seed_key, bytes) else try txn.delete(seed_key);
+            if (kind == .raft) {
+                var marker: [16]u8 = undefined;
+                std.mem.writeInt(u64, marker[0..8], 2, .little);
+                std.mem.writeInt(u64, marker[8..16], @intCast(index), .little);
+                try seed_capture.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
+            }
+            try seed_capture.stage(&txn, false);
+            const next = (try publication.inputRevision(&txn, namespace, "doc")).?;
+            try std.testing.expect(!std.meta.eql(previous, next));
+            try std.testing.expectEqualStrings("replacement", try txn.get(document));
+            previous = next;
+        }
     }
 }
 

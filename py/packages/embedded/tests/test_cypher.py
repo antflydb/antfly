@@ -1197,7 +1197,7 @@ def test_timestamp_mutations_use_lossless_native_graph_values(require_native, af
             [{"type": "integer", "value": str(epoch)}]
         ]
         assert database.sql("SELECT g.ts FROM GRAPH_TABLE(g MATCH (n IS D) COLUMNS(n.ts AS ts)) g")["rows"] == [
-            ["2020-01-02T03:04:05.000000000Z"]
+            ["2020-01-02 03:04:05+00"]
         ]
     with af.open_hosted(aflite_path) as database:
         assert database.cypher_json("g", {"query": "MATCH (n:D) RETURN n.ts"})["rows"] == [

@@ -657,6 +657,7 @@ pub const OwnedBatchRequest = struct {
     dag_source_fence: ?std.json.Parsed(@import("../graph/dag_authority.zig").SourceFenceCommand) = null,
     online_source: ?std.json.Parsed(@import("../storage/db/online_source_contract.zig").Command) = null,
     group_source: ?std.json.Parsed(@import("../storage/db/group_source_contract.zig").Command) = null,
+    context_dependency: ?std.json.Parsed(@import("../storage/db/enrichment/context_dependency_command.zig").Command) = null,
     sql_lock: ?std.json.Parsed(@import("../storage/pessimistic_lock/control.zig").Command) = null,
     resolver_review: ?std.json.Parsed(@import("../storage/db/resolver_review.zig").Command) = null,
     artifact_catalog: ?std.json.Parsed(@import("../storage/db/artifact_inventory.zig").Command) = null,
@@ -726,6 +727,7 @@ pub const OwnedBatchRequest = struct {
         if (self.dag_source_fence) |*control| control.deinit();
         if (self.online_source) |*control| control.deinit();
         if (self.group_source) |*control| control.deinit();
+        if (self.context_dependency) |*control| control.deinit();
         if (self.sql_lock) |*control| control.deinit();
         if (self.resolver_review) |*control| control.deinit();
         if (self.artifact_catalog) |*control| control.deinit();
@@ -823,14 +825,22 @@ test "internal batch commit requirements survive native owner and forwarded code
     }
 }
 
-pub fn takePublic(owned: *public_codec.OwnedBatchRequest) OwnedBatchRequest {
-    const result_value: OwnedBatchRequest = .{ .writes = owned.writes, .deletes = owned.deletes, .transforms = owned.transforms, .graph_writes = owned.graph_writes, .graph_deletes = owned.graph_deletes, .req = fromPublic(owned.req) };
+pub fn takePublic(alloc: std.mem.Allocator, owned: *public_codec.OwnedBatchRequest) !OwnedBatchRequest {
+    // Public `expected_version` preconditions become the batch version
+    // predicates checked atomically with commit. Keys transfer ownership.
+    const predicates: []db_types.TransactionVersionPredicate = if (owned.expected_versions.len == 0) &.{} else try alloc.alloc(db_types.TransactionVersionPredicate, owned.expected_versions.len);
+    for (owned.expected_versions, predicates) |expected, *predicate| predicate.* = .{ .key = expected.key, .expected_version = expected.version };
+    if (owned.expected_versions.len > 0) alloc.free(owned.expected_versions);
+    owned.expected_versions = &.{};
+    var result_value: OwnedBatchRequest = .{ .writes = owned.writes, .deletes = owned.deletes, .transforms = owned.transforms, .graph_writes = owned.graph_writes, .graph_deletes = owned.graph_deletes, .predicates = predicates, .req = fromPublic(owned.req) };
+    result_value.req.predicates = predicates;
     owned.* = .{};
     return result_value;
 }
 pub fn parseBatchRequest(alloc: std.mem.Allocator, body: []const u8) !OwnedBatchRequest {
     var owned = try public_codec.parseBatchRequest(alloc, body);
-    return takePublic(&owned);
+    errdefer owned.deinit(alloc);
+    return try takePublic(alloc, &owned);
 }
 
 const exact_prepare_envelope = "exact-prepare-batch-v1";
@@ -1363,6 +1373,17 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
         try parsed_control.value.validate();
         break :control @as(?std.json.Parsed(@import("../storage/db/group_source_contract.zig").Command), parsed_control);
     } else null;
+    out.context_dependency = if (root.get("_context_dependency")) |value| control: {
+        if (!allow_internal) return error.InvalidBatchRequest;
+        const marker = root.get("_merge_checkpoint") orelse return error.InvalidBatchRequest;
+        if (marker != .object or marker.object.count() != 1) return error.InvalidBatchRequest;
+        const kind = marker.object.get("kind") orelse return error.InvalidBatchRequest;
+        if (kind != .string or !std.mem.eql(u8, kind.string, "context_dependency_v1")) return error.InvalidBatchRequest;
+        const parsed_control = try std.json.parseFromValue(@import("../storage/db/enrichment/context_dependency_command.zig").Command, alloc, value, .{ .allocate = .alloc_always });
+        errdefer parsed_control.deinit();
+        parsed_control.value.validate() catch return error.InvalidBatchRequest;
+        break :control @as(?std.json.Parsed(@import("../storage/db/enrichment/context_dependency_command.zig").Command), parsed_control);
+    } else null;
     out.sql_lock = if (root.get("_sql_lock")) |value| control: {
         if (!allow_internal) return error.InvalidBatchRequest;
         const marker = root.get("_merge_checkpoint") orelse return error.InvalidBatchRequest;
@@ -1500,15 +1521,21 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
     }
 
     out.predicates = predicates: {
-        const value = root.get("_predicates") orelse break :predicates &.{};
-        if (!allow_internal or value != .array) return error.InvalidBatchRequest;
-        const items = try alloc.alloc(db_types.TransactionVersionPredicate, value.array.items.len);
+        // Public per-transform `expected_version` lowers to the same version
+        // predicate as the private wire, checked atomically with the batch.
+        const public_count = try countTransformExpectedVersions(root, !allow_internal);
+        const internal_items: []const std.json.Value = if (root.get("_predicates")) |value| internal: {
+            if (!allow_internal or value != .array) return error.InvalidBatchRequest;
+            break :internal value.array.items;
+        } else &.{};
+        if (internal_items.len + public_count == 0) break :predicates &.{};
+        const items = try alloc.alloc(db_types.TransactionVersionPredicate, internal_items.len + public_count);
         var initialized: usize = 0;
         errdefer {
             for (items[0..initialized]) |predicate| alloc.free(@constCast(predicate.key));
             alloc.free(items);
         }
-        for (value.array.items, 0..) |item, i| {
+        for (internal_items, 0..) |item, i| {
             if (item != .object) return error.InvalidBatchRequest;
             const key_value = item.object.get("key") orelse return error.InvalidBatchRequest;
             const version_value = item.object.get("expected_version") orelse return error.InvalidBatchRequest;
@@ -1535,6 +1562,19 @@ noinline fn parseBatchRowsAndControls(alloc: std.mem.Allocator, root: std.json.O
             };
             initialized += 1;
         }
+        if (public_count != 0) for (root.get("transforms").?.array.items) |item| {
+            const version_value = item.object.get("expected_version") orelse continue;
+            if (version_value == .null) continue;
+            const version = try parseInternalU64(version_value);
+            // A public precondition names an existing version; absence is
+            // expressed by inserting, not by version zero.
+            if (version == 0) return error.InvalidBatchRequest;
+            items[initialized] = .{
+                .key = try alloc.dupe(u8, item.object.get("key").?.string),
+                .expected_version = version,
+            };
+            initialized += 1;
+        };
         break :predicates items;
     };
 }
@@ -1560,7 +1600,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         // single-purpose validators correctly reject. Ordinary unmarked row
         // replay retains its historical legacy interpretation.
         const isolated_control = graph_endpoint_cleanup or out.req.activate_range_tracking or out.relational_topology != null or out.relational_generation_gc != null or
-            out.row_policy_publication != null or out.artifact_catalog != null or out.group_source != null or
+            out.row_policy_publication != null or out.artifact_catalog != null or out.group_source != null or out.context_dependency != null or
             out.resolver_review != null or out.artifact_publication != null or out.artifact_publication_transport != null or
             out.leann_record_index != null or out.merge_proof_adoption != null;
         const value = root.get("_document_version_scheme") orelse break :scheme if (!allow_internal or local_owner or isolated_control) .admit_current else .legacy;
@@ -1825,6 +1865,10 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         }
         if (std.mem.eql(u8, kind_value.string, "group_source_v1")) {
             if (out.group_source == null or object.count() != 1) return error.InvalidBatchRequest;
+            break :merge null;
+        }
+        if (std.mem.eql(u8, kind_value.string, "context_dependency_v1")) {
+            if (out.context_dependency == null or object.count() != 1) return error.InvalidBatchRequest;
             break :merge null;
         }
         if (std.mem.eql(u8, kind_value.string, "sql_lock_v1")) {
@@ -2302,6 +2346,7 @@ noinline fn finishBatchRequest(root: std.json.ObjectMap, allow_internal: bool, l
     out.req.restore_staging = if (out.restore_staging) |control| control.value else null;
     out.req.online_source = if (out.online_source) |control| control.value else null;
     out.req.group_source = if (out.group_source) |control| control.value else null;
+    out.req.context_dependency = if (out.context_dependency) |control| control.value else null;
     out.req.sql_lock = if (out.sql_lock) |control| control.value else null;
     out.req.resolver_review = if (out.resolver_review) |control| control.value else null;
     out.req.artifact_catalog = if (out.artifact_catalog) |control| control.value else null;
@@ -2912,6 +2957,12 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
         defer alloc.free(encoded);
         try writer.writeAll(encoded);
     }
+    if (req.context_dependency) |control| {
+        try writer.writeAll(",\"_merge_checkpoint\":{\"kind\":\"context_dependency_v1\"},\"_context_dependency\":");
+        const encoded = try std.json.Stringify.valueAlloc(alloc, control, .{});
+        defer alloc.free(encoded);
+        try writer.writeAll(encoded);
+    }
     if (req.sql_lock) |control| {
         try writer.writeAll(",\"_merge_checkpoint\":{\"kind\":\"sql_lock_v1\"},\"_sql_lock\":");
         const encoded = try std.json.Stringify.valueAlloc(alloc, control, .{});
@@ -3509,6 +3560,29 @@ fn parseGraphDeletes(alloc: std.mem.Allocator, value: std.json.Value) ![]db_type
         initialized += 1;
     }
     return deletes;
+}
+
+/// Counts public `expected_version` preconditions on transforms. A transform
+/// whose every operation writes an artifact seed has no source fields of its
+/// own, so it must name the source version the seeds were computed from.
+fn countTransformExpectedVersions(root: std.json.ObjectMap, require_seed_binding: bool) !usize {
+    _ = require_seed_binding;
+    const transforms = root.get("transforms") orelse return 0;
+    if (transforms != .array) return 0;
+    var count: usize = 0;
+    for (transforms.array.items) |item| {
+        if (item != .object) return error.InvalidBatchRequest;
+        const key = item.object.get("key") orelse return error.InvalidBatchRequest;
+        if (key != .string) return error.InvalidBatchRequest;
+        const expected = item.object.get("expected_version");
+        if (expected != null and expected.? != .null) {
+            count += 1;
+            continue;
+        }
+        // An unbound seed-only transform is rejected by the database, which
+        // knows whether its seeds are externally maintained.
+    }
+    return count;
 }
 
 fn parseTransforms(alloc: std.mem.Allocator, value: std.json.Value) ![]db_types.DocumentTransform {
@@ -4729,7 +4803,7 @@ test "distributed txn public mutation promotion borrows exact values and transfe
     const a = std.testing.allocator;
     var owned = try public_codec.parseBatchRequest(a, "{\"inserts\":{\"row\":{\"n\":9007199254740993}}}");
     const original = owned.req.writes[0].value.ptr;
-    var internal = takePublic(&owned);
+    var internal = try takePublic(a, &owned);
     defer internal.deinit(a);
     owned.deinit(a);
     try std.testing.expectEqual(original, internal.req.writes[0].value.ptr);
@@ -4993,7 +5067,8 @@ pub fn completionPrepareInput(a: std.mem.Allocator, request: db_types.BatchReque
         input.trigger_preparation_command_digest = null;
         input.trigger_preparation_admitted_at_seconds = 0;
     }
-    if (input.commit_requires == .direct_enrichments) input.prepared_enrichments_json = null;
+    // Both packet kinds: direct preparation and seed preparation (#1791).
+    input.prepared_enrichments_json = null;
     return encodeBatchRequest(a, input);
 }
 

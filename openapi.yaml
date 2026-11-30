@@ -6304,6 +6304,12 @@ paths:
             schema:
               $ref: '#/components/schemas/BatchRequest'
       responses:
+        '200':
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeedPlanResponse'
         '201':
           description: Batch operation successful
           content:
@@ -6900,6 +6906,23 @@ paths:
           schema:
             type: string
           example: title,author,metadata.tags
+        - name: artifact_view
+          in: query
+          required: false
+          description: >
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+
+            default) returns artifact metadata. `seed` returns exactly the
+
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+
+            included, so the response can be written into another table to
+
+            publish the same outputs without invoking producers. Example:
+
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: '#/components/schemas/ArtifactView'
         - name: consistency
           in: query
           required: false
@@ -7041,6 +7064,54 @@ paths:
                 $ref: '#/components/schemas/TableArtifactEnrichmentList'
         '404':
           $ref: '#/components/responses/NotFound'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
+  /db/v1/tables/{tableName}/enrichments/counts:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the table
+        schema:
+          type: string
+    post:
+      summary: Count enrichment outputs by origin
+      description: >
+        Counts each enrichment's outputs by origin (seeded, generated,
+
+        external, pending) over one page of documents in key order, for
+
+        migration and readiness tracking (#1791). Page with `next`. Range
+
+        owners count their own documents; counts are exact per page rather
+
+        than maintained counters. Relational tables are not supported.
+      tags:
+        - index_management
+      operationId: countEnrichmentOutputs
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/EnrichmentCountsRequest'
+      responses:
+        '200':
+          description: Enrichment output counts
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/EnrichmentCounts'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
         '500':
           $ref: '#/components/responses/InternalServerError'
       security:
@@ -7705,11 +7776,34 @@ paths:
               $ref: '#/components/schemas/EnrichmentConfig'
       responses:
         '201':
-          description: Artifact enrichment registered
+          description: >
+            Artifact enrichment registered. With `context_sources`, reports each
+
+            source's effective tracking (`live` or `snapshot`) and, for a
+
+            snapshot, the ranking clause that made it one (or `declared`).
           content:
             application/json:
               schema:
                 type: object
+                properties:
+                  context_sources:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      properties:
+                        kind:
+                          type: string
+                          enum:
+                            - document
+                            - query
+                        tracking:
+                          type: string
+                          enum:
+                            - live
+                            - snapshot
+                        reason:
+                          type: string
         '400':
           $ref: '#/components/responses/BadRequest'
         '404':
@@ -8085,6 +8179,138 @@ paths:
         - BasicAuth: []
         - ApiKeyAuth: []
         - BearerAuth: []
+  /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/dependencies:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the table
+        schema:
+          type: string
+      - name: key
+        in: path
+        required: true
+        description: Percent-encoded source document key.
+        schema:
+          type: string
+      - name: artifactName
+        in: path
+        required: true
+        description: Name of an asset enrichment that declares context sources.
+        schema:
+          type: string
+    get:
+      summary: Inspect an artifact's context dependencies and freshness
+      description: >
+        Returns the dependency state of one generated artifact: its freshness,
+
+        live subscriptions, and retained lineage manifests. With
+
+        `freshness=require_current` the read waits up to `wait_timeout_ms` for
+
+        a read barrier: every group of every source table the enrichment reads
+
+        has delivered all committed change notices for this table, this
+
+        group's inbox has applied them, and the artifact's state is current.
+
+        Otherwise it answers 409 `artifact_not_current`. The route is
+
+        shard-aware and requires read permission on the table.
+      tags:
+        - data_operations
+      operationId: getArtifactDependencies
+      parameters:
+        - name: freshness
+          in: query
+          required: false
+          schema:
+            type: string
+            enum:
+              - any
+              - require_current
+            default: any
+        - name: wait_timeout_ms
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 0
+            maximum: 30000
+            default: 0
+      responses:
+        '200':
+          description: Dependency state
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactDependencies'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The artifact did not become current before the wait ended.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ArtifactNotCurrent'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
+  /db/v1/tables/{tableName}/dependencies/impact:
+    parameters:
+      - name: tableName
+        in: path
+        required: true
+        description: Name of the source table
+        schema:
+          type: string
+    post:
+      summary: Find generated artifacts that consumed a source document
+      description: >
+        Reverse lineage for one source document key: retained dependent artifact
+
+        versions confirmed against their lineage manifests, from every table
+
+        whose enrichments read this table, and optionally their same-document
+
+        downstream consumers. Rows from tables the caller may not read are
+
+        omitted and make the response incomplete.
+      tags:
+        - data_operations
+      operationId: analyzeDependencyImpact
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/DependencyImpactRequest'
+      responses:
+        '200':
+          description: Impact rows
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DependencyImpactResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/ServiceUnavailable'
+        '500':
+          $ref: '#/components/responses/InternalServerError'
+      security:
+        - BasicAuth: []
+        - ApiKeyAuth: []
+        - BearerAuth: []
   /db/v1/tables/{tableName}/documents/{key}/artifacts/{artifactName}/reprocess:
     parameters:
       - name: tableName
@@ -8122,11 +8348,12 @@ paths:
 
         enrichment runtime are committed durably and queued for supervised
 
-        inference. Acceptance does not wait for inference. For extraction, inspect
+        inference. Acceptance does not wait for inference. For native extraction,
 
-        the artifact generation, merge status and per-page failures; for embeddings,
+        inspect the artifact's reprocess intent and its published generation, merge
 
-        inspect index coverage and repair issues. Embedded databases without an
+        status and per-page failures. For embeddings, inspect index coverage and repair issues. Embedded
+        databases without an
 
         enrichment runtime execute document extraction inline.
       tags:
@@ -9765,6 +9992,12 @@ paths:
             schema:
               $ref: '#/components/schemas/BatchRequest'
       responses:
+        '200':
+          description: Validation-only seed plan (`validate_only` set); nothing was written.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SeedPlanResponse'
         '201':
           description: Batch operation successful
           content:
@@ -10077,6 +10310,23 @@ paths:
           description: Comma-separated list of fields to include in the response.
           schema:
             type: string
+        - name: artifact_view
+          in: query
+          required: false
+          description: >
+            How selected `_artifacts` and `_chunks` render. `descriptive` (the
+
+            default) returns artifact metadata. `seed` returns exactly the
+
+            artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+
+            included, so the response can be written into another table to
+
+            publish the same outputs without invoking producers. Example:
+
+            `fields=*,_artifacts,_chunks&artifact_view=seed`.
+          schema:
+            $ref: '#/components/schemas/ArtifactView'
         - name: consistency
           in: query
           required: false
@@ -29068,6 +29318,203 @@ components:
           type: integer
           nullable: true
           description: Approximate extracted text bytes covered by this range when available.
+    ArtifactDependencies:
+      type: object
+      description: >
+        Dependency state of one document artifact whose enrichment declares
+
+        `context_sources`. `freshness` is null when the artifact was never
+
+        generated with context dependencies. Freshness (`current`, `stale`,
+
+        `failed`, `pending`) is reported separately from rebuild execution
+
+        state. `versions` lists retained lineage manifests, newest first.
+      required:
+        - freshness
+        - versions
+      properties:
+        freshness:
+          type: object
+          nullable: true
+          additionalProperties: true
+          description: State, generation, published generation, version, validated-through frontier, input
+            fingerprint, rebuild state, and bounded change reasons.
+        subscriptions:
+          type: integer
+          format: int64
+          description: Live subscription tuples registered for this artifact.
+        versions:
+          type: array
+          items:
+            type: object
+            additionalProperties: true
+        sources:
+          type: array
+          description: Each declared context source with its effective tracking. A ranked query (or a
+            source declared `snapshot`) keeps the artifact `unverified`.
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              kind:
+                type: string
+                enum:
+                  - document
+                  - query
+              tracking:
+                type: string
+                enum:
+                  - live
+                  - snapshot
+              ranked:
+                type: boolean
+              traversal:
+                type: boolean
+                description: A live graph traversal (`graph_queries` traverse).
+        current:
+          type: boolean
+          description: >
+            Present when `freshness=require_current` was requested: true when a
+
+            read barrier observed no undelivered committed change to any of the
+
+            artifact's source tables and its dependency state is current.
+    ArtifactNotCurrent:
+      type: object
+      required:
+        - error
+        - message
+        - retryable
+        - dependencies
+      properties:
+        error:
+          type: string
+          enum:
+            - artifact_not_current
+        message:
+          type: string
+        retryable:
+          type: boolean
+        pending:
+          type: array
+          description: What kept the artifact from being current when the wait ended (for example `stale`,
+            `inbox`, or `outbox:<table>`).
+          items:
+            type: string
+        dependencies:
+          $ref: '#/components/schemas/ArtifactDependencies'
+    DependencyImpactRequest:
+      type: object
+      required:
+        - key
+      properties:
+        key:
+          type: string
+          description: Source document key whose dependents are requested.
+        revision:
+          type: string
+          description: Optional hex input revision; only outputs that consumed that revision are returned.
+        traversal:
+          type: string
+          enum:
+            - direct
+            - transitive
+          default: direct
+          description: '`transitive` follows every dependent output onward: same-document artifacts that
+            consume it (live candidates with their path) and rows of any table whose declarations read
+            it as `_artifacts.<name>` (with `via`), up to `max_depth` hops.'
+        max_depth:
+          type: integer
+          minimum: 1
+          maximum: 64
+          default: 8
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 10000
+          default: 100
+    DependencyImpactRow:
+      type: object
+      required:
+        - table_id
+        - key
+        - artifact
+        - freshness
+        - path
+      properties:
+        table_id:
+          type: string
+        table:
+          type: string
+          description: Public name of the dependent table, when visible to the caller.
+        key:
+          type: string
+        artifact:
+          type: string
+        version:
+          type: integer
+          format: int64
+        historical:
+          type: boolean
+        live_candidate:
+          type: boolean
+        freshness:
+          type: string
+        path:
+          type: array
+          description: Same-document artifact chain from the consumed input to this output.
+          items:
+            type: string
+        via:
+          type: array
+          description: Transitive rows only, the generated outputs (in other rows or tables) this dependent
+            consumed on the way from the input, nearest the input first.
+          items:
+            type: object
+            properties:
+              table:
+                type: string
+              key:
+                type: string
+              artifact:
+                type: string
+    DependencyImpactResponse:
+      type: object
+      required:
+        - input
+        - dependents
+        - complete
+        - traversal
+      description: >
+        Reverse lineage of one source document: dependent artifact versions that
+
+        consumed it, across every table whose enrichments read this table. A
+
+        dependency establishes possible impact, not that regenerated bytes
+
+        differ. `complete` is false whenever a depth or row budget was reached
+
+        or a group could not be read.
+      properties:
+        input:
+          type: object
+          properties:
+            table_id:
+              type: string
+            key:
+              type: string
+        dependents:
+          type: array
+          items:
+            $ref: '#/components/schemas/DependencyImpactRow'
+        complete:
+          type: boolean
+        traversal:
+          type: string
+        semantics:
+          type: string
     DocumentArtifactManifest:
       type: object
       description: >
@@ -29196,6 +29643,8 @@ components:
           type: string
           nullable: true
           description: Human-readable last extraction or materialization error summary, when available.
+        reprocess:
+          $ref: '#/components/schemas/DocumentArtifactReprocessStatus'
         manifest_json:
           type: string
           description: Opaque JSON manifest for the artifact units and provenance. Present only for raw
@@ -29207,6 +29656,149 @@ components:
           nullable: true
           description: Optional opaque JSON state for incremental processing. Present only for raw detail
             responses.
+    DocumentArtifactReprocessStatus:
+      type: object
+      description: Latest explicit native document-extraction reprocess intent for this artifact. Present
+        on single-artifact inspection when an intent exists. When the first publication is pending, the
+        summary has generation zero and no raw manifest.
+      required:
+        - requested_generation
+        - status
+      properties:
+        requested_generation:
+          type: integer
+          format: uint64
+          description: Target generation recorded by the accepted request.
+        accepted_sequence:
+          type: integer
+          format: uint64
+          description: Replay sequence committed with the request in the accepting shard, when available.
+        status:
+          type: string
+          enum:
+            - pending
+            - published
+            - superseded
+            - unverified
+          description: Published has a manifest receipt for the accepted request and can include extraction
+            failures. Pending has no matching publication. Superseded no longer matches the configured
+            producer. Unverified is a legacy intent whose target generation was reached without a publication
+            receipt.
+        worker:
+          $ref: '#/components/schemas/DocumentArtifactReprocessWorker'
+        last_retry:
+          $ref: '#/components/schemas/DocumentArtifactReprocessRetry'
+    DocumentArtifactReprocessRetry:
+      type: object
+      description: Most recent durable deferral for this accepted extraction attempt, retained independently
+        of publication status. This is a historical observation and does not imply the attempt is still
+        waiting.
+      required:
+        - reason
+        - retry_at_ms
+      properties:
+        reason:
+          type: string
+          enum:
+            - provider_capacity
+            - provider_retry_after
+            - transient
+        retry_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp in milliseconds before which this attempt is deferred.
+        stage:
+          type: string
+          enum:
+            - source_fetch
+            - pdf_prepare
+            - pdf_inspect
+            - pdf_render
+            - ocr
+            - publication
+            - enrichment
+          description: Enrichment stage identified by the retry outcome, when available. Enrichment is
+            used when the failure does not identify a narrower stage.
+        error_code:
+          type: string
+          maxLength: 96
+          description: Stable error identifier associated with the deferral, when available.
+    DocumentArtifactRetryBacklog:
+      type: object
+      description: Shard-wide retry debt sampled from the replay worker.
+      required:
+        - active_tickets
+        - sleeping_tickets
+      properties:
+        active_tickets:
+          type: integer
+          format: uint32
+        sleeping_tickets:
+          type: integer
+          format: uint32
+        oldest_unresolved_sequence:
+          type: integer
+          format: uint64
+        admission_blocked_by:
+          type: string
+          enum:
+            - document_workset
+            - backlog_ticket_limit
+            - backlog_byte_limit
+          description: Admission constraint preventing replay from admitting fresh work, when blocked.
+    DocumentArtifactReprocessWorker:
+      type: object
+      description: Sample of the owning shard's enrichment worker, when present. The worker services multiple
+        documents and producers. Sequence values use the shard's enrichment replay sequence space.
+      required:
+        - scanned_sequence
+        - applied_sequence
+        - target_sequence
+        - retry_queue_full
+        - retrying
+        - failed
+        - background_running
+      properties:
+        scanned_sequence:
+          type: integer
+          format: uint64
+          description: Replay scan watermark, which can run ahead of the contiguous applied watermark
+            while requests wait.
+        applied_sequence:
+          type: integer
+          format: uint64
+          description: Contiguous applied enrichment watermark.
+        target_sequence:
+          type: integer
+          format: uint64
+          description: Latest enrichment replay watermark requested of the worker.
+        retry_queue_full:
+          type: boolean
+          description: Whether retry debt is preventing the worker from admitting new source groups.
+        backlog:
+          $ref: '#/components/schemas/DocumentArtifactRetryBacklog'
+        retrying:
+          type: boolean
+          description: Whether the worker has retry work.
+        next_retry_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp in milliseconds for the worker's next scheduled retry, when available.
+            This is shard-wide.
+        failed:
+          type: boolean
+          description: Whether the shard's worker has failed.
+        last_error_code:
+          type: string
+          description: Latest known worker error such as a publication wait. This is shard-wide.
+        last_progress_at_ms:
+          type: integer
+          format: uint64
+          description: Unix timestamp of the last observed worker activity, when available. This is shard-wide.
+        background_running:
+          type: boolean
+          description: Whether a background worker has started. Embedded callers can also drive replay
+            inline.
     DocumentArtifactManifestList:
       type: object
       description: Available derived document artifact manifests for a source document.
@@ -29221,6 +29813,92 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/DocumentArtifactManifest'
+    EnrichmentCountsRequest:
+      type: object
+      additionalProperties: false
+      description: One page of an enrichment output count walk.
+      properties:
+        from:
+          type: string
+          description: Document key to resume from (a previous response's `next`); empty starts at the
+            first key.
+          default: ''
+        limit:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 100000
+          default: 1000
+          description: Documents to count in this page.
+    EnrichmentOriginCount:
+      type: object
+      required:
+        - name
+        - kind
+        - seeded
+        - generated
+        - external
+        - pending
+      properties:
+        name:
+          type: string
+        kind:
+          type: string
+          description: '`asset`, `chunk` or `embedding`.'
+        seeded:
+          type: integer
+          format: uint64
+          description: Outputs accepted from artifact seeds for their current input.
+        generated:
+          type: integer
+          format: uint64
+          description: Outputs Antfly's producers generated.
+        external:
+          type: integer
+          format: uint64
+          description: Externally maintained assets and authored vectors.
+        pending:
+          type: integer
+          format: uint64
+          description: 'Outputs held waiting for a seed (`on_missing: pending`), or, on serverless tables,
+            awaiting generation.'
+        failed:
+          type: integer
+          format: uint64
+          description: Serverless only. Outputs whose generation failed its bounded retries for the current
+            input.
+    EnrichmentCounts:
+      type: object
+      required:
+        - documents
+        - enrichments
+      description: >
+        Enrichment output counts by origin over one page of documents, for
+
+        migration and readiness. Counts are exact for the page; page with
+
+        `next` and sum. They are not a snapshot across ranges.
+      properties:
+        documents:
+          type: integer
+          format: uint64
+          description: Documents counted in this page.
+        next:
+          type: string
+          nullable: true
+          description: Key to resume from, or null when the walk is complete.
+        enrichments:
+          type: array
+          items:
+            $ref: '#/components/schemas/EnrichmentOriginCount'
+        head_version:
+          type: integer
+          format: uint64
+          description: Serverless only. The published version counted.
+        pending_documents:
+          type: integer
+          format: uint64
+          description: Serverless only. Documents awaiting named enrichment generation (table-wide).
     TableArtifactEnrichmentList:
       type: object
       description: Table-level generated artifact enrichments configured for a table.
@@ -29815,6 +30493,11 @@ components:
           enum:
             - triggered
           description: Indicates that reprocessing was accepted.
+        accepted_sequence:
+          type: integer
+          format: uint64
+          description: Committed replay sequence for a deferred native extraction request. Scope to the
+            accepting shard and the artifact identified by this route.
     DocumentArtifactTableReprocessRequest:
       type: object
       description: Bounded request for reprocessing a derived artifact across source rows in key order.
@@ -32089,12 +32772,495 @@ components:
           $ref: '#/components/schemas/TransformOpType'
         path:
           type: string
-          description: JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name")
+          description: >
+            JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name").
+
+
+            Reserved DB-owned paths take exactly two segments and accept only
+
+            `$set` and `$unset` (`$unset` deletes, like a `null` value in an
+
+            insert); every other operator is rejected:
+
+            - `_embeddings.<index>`: explicit vectors for an external index.
+
+            - `_artifacts.<name>`: an artifact seed for an asset or embedding
+              enrichment (see `ArtifactSeed`).
+            - `_chunks.<name>`: an artifact seed for a chunk enrichment.
+
+
+            `_edges.<index>.<type>` accepts `$push`, `$pull` and `$addToSet`.
           example: $.views
         value:
           description: Value for operation (not required for $unset). Type depends on the supported operator.
             `$pull` removes every array element exactly equal to this JSON value; projected graph-edge
             values identify the relationship by `target`.
+    ArtifactView:
+      type: string
+      enum:
+        - descriptive
+        - seed
+      default: descriptive
+      description: >
+        Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly
+
+        the artifact seed write shapes, vectors included, and omits descriptive
+
+        and internal fields. Document extraction assets export their extracted
+
+        text. Outputs without a seed write shape (explicit external vectors,
+
+        unit-scoped extraction children) are omitted.
+    SeedConflictPolicy:
+      type: string
+      enum:
+        - keep
+        - replace
+      default: keep
+      description: >
+        What a seed does when the enrichment already has accepted output for
+
+        the same input (same source version, producer and configuration)
+
+        that differs from the seed. `keep` leaves the accepted output in
+
+        place and the rest of the write commits; the item is reported as
+
+        `conflict` with the existing output's origin. Identical output is
+
+        reported `unchanged`. `replace` publishes the seed. Embedded and Lite
+
+        batches return these outcomes in the batch response (`seeds`); on a
+
+        server, plan the batch with `validate_only` to see them before
+
+        writing. A document or transform may set its own
+
+        policy with the reserved `_seed_conflict` member, which wins over the
+
+        request. During distributed transaction resolution a conflict never
+
+        fails: the existing output is kept.
+    SeedOutcome:
+      type: object
+      required:
+        - key
+        - outcome
+      properties:
+        key:
+          type: string
+        name:
+          type: string
+          description: Enrichment name. Absent for items rejected as a whole.
+        outcome:
+          type: string
+          enum:
+            - accepted
+            - unchanged
+            - conflict
+            - replaced
+            - deleted
+            - missing
+            - pending
+            - rejected
+          description: >
+            - `accepted`: the seed becomes the output.
+
+            - `unchanged`: identical output is already accepted for this input.
+
+            - `conflict`: different output is already accepted (kept).
+
+            - `replaced`: different output is replaced by the seed.
+
+            - `deleted`: a `null` seed drops the accepted output.
+
+            - `missing`: no seed was supplied; the producer will run.
+
+            - `pending`: no seed was supplied and the field mapping waits for
+              one (`on_missing: pending`); nothing generates it.
+            - `rejected`: the write would fail with `error`.
+        existing_origin:
+          type: string
+          enum:
+            - generated
+            - seeded
+            - external
+        via:
+          type: string
+          enum:
+            - explicit
+            - mapping
+          description: >
+            Where the seed came from: an explicit `_artifacts`/`_chunks` seed
+
+            in the write, which wins, or the enrichment's field mapping.
+
+            Absent for `missing` and `rejected`.
+        error:
+          type: string
+    SeedPlanResponse:
+      type: object
+      required:
+        - seeds
+      properties:
+        seeds:
+          type: array
+          items:
+            $ref: '#/components/schemas/SeedOutcome'
+    ArtifactSeed:
+      type: object
+      description: >
+        An already computed result for a named enrichment, written as
+
+        `_artifacts.<name>` in a document or transform. The enrichment defines
+
+        the output contract (content type, dimensions, vector space); the seed
+
+        does not repeat it. `"<name>": null` drops the accepted output so its
+
+        producer regenerates it; omitting a name leaves it unchanged.
+
+
+        `value` by enrichment kind:
+
+        - Text asset: a string (`""` is a valid, complete empty result), or
+          `{ "text": "..." }`.
+        - JSON asset: any JSON value.
+
+        - Document extraction asset: `{ "text": "..." }`, the already
+          extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the
+          extracted units themselves with their pages, layout and transcript
+          phrases. No fetch, OCR or transcription runs; `source` identifies
+          the remote object it was extracted from. With `"partial": true`
+          the units are some pages of the document (each with its
+          `page_number`, once): the producer extracts the document after the
+          write and uses these pages in place of its own, so only the other
+          pages are extracted, OCRed or transcribed. Unit-scoped chunks and
+          vectors cannot be seeded in that write.
+        - Document embedding: an array of finite numbers.
+
+        - Chunk-derived embedding: an array of `ChunkVectorSeed`.
+
+        - Sparse embedding: `{ "indices": [...], "values": [...] }` with
+          unique indices.
+        - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`.
+
+
+        For chunk-derived vectors (dense or sparse, including those of a
+
+        document extraction's unit chunks), `null` embeds the chunks again in
+
+        the same write; an embedder must be configured.
+
+
+        Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`,
+
+        `status`, `dims`, `items`, `content_type`) and internal routing
+
+        fields are rejected.
+      required:
+        - value
+      properties:
+        value:
+          description: The seeded result; its shape follows the enrichment kind.
+        source:
+          type: object
+          description: Optional identity of the remote content the result was computed from.
+          additionalProperties: false
+          properties:
+            generation:
+              type: string
+              description: Immutable object generation or version.
+            sha256:
+              type: string
+              description: Hex SHA-256 of the fetched bytes.
+            source_hash:
+              type: string
+              description: The `source_hash` of an Antfly artifact read, `xxh64:<hex>`.
+        provenance:
+          type: object
+          description: Optional caller assertion about the producer; never proof that Antfly ran it.
+          additionalProperties: false
+          properties:
+            producer:
+              type: string
+            model:
+              type: string
+            revision:
+              type: string
+      example:
+        value:
+          - 0.12
+          - 0.34
+          - 0.56
+    ChunkVectorSeed:
+      type: object
+      description: >
+        One seeded vector of a chunk-derived embedding. An entry without
+
+        `window_index` is the chunk's only vector, stored unsplit (window 0).
+
+        If any entry for a chunk has a `window_index`, that chunk's windows
+
+        must be supplied contiguously from 0. Chunks without a seeded vector
+
+        are embedded as usual.
+
+
+        Vectors of a document extraction's unit chunks name their unit with
+
+        `unit_id` or its alias `parent_unit_id` (every entry, no
+
+        `window_index`: unit chunks are embedded whole) and are accepted with the extraction seed in the
+
+        same write; each must name a text chunk of an extracted unit.
+      required:
+        - chunk_id
+        - vector
+      properties:
+        unit_id:
+          type: string
+          description: The extraction unit of the chunk, e.g. `page:000003`.
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        window_index:
+          type: integer
+          format: int64
+          minimum: 0
+        vector:
+          type: array
+          items:
+            type: number
+            format: float
+    SparseChunkVectorSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - chunk_id
+        - indices
+        - values
+      description: >
+        One seeded sparse vector of a chunk. Sparse chunk vectors are never
+
+        windowed. Vectors of a document extraction's unit chunks name their
+
+        unit with `unit_id` or its alias `parent_unit_id` (every entry) and
+
+        are accepted with the extraction seed in the same write; plain chunk
+
+        vectors must not name one. Every entry must name a chunk of this revision; chunks without a
+
+        seeded vector are embedded as usual.
+      properties:
+        chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+        unit_id:
+          type: string
+        parent_unit_id:
+          type: string
+          description: Alias of `unit_id`; both may appear only when equal.
+        indices:
+          type: array
+          items:
+            type: integer
+            minimum: 0
+        values:
+          type: array
+          items:
+            type: number
+    ChunkSeed:
+      type: object
+      description: >
+        One chunk of a seeded chunk collection (`_chunks.<name>`), the plain
+
+        shape a `_chunks` read returns minus internal fields. Chunk ids must be
+
+        unique and ascending; character spans must lie within the source text.
+
+
+        Chunks of a document extraction's chunk consumer are unit-scoped: each
+
+        names its unit with `_parent_unit_id` (ids ascend within a unit) and
+
+        may carry its `_speaker`. They are accepted together with the
+
+        extraction seed in the same write and must name one of its units.
+
+        A collection is either entirely unit-scoped or not at all.
+
+
+        The accepted collection is kept for its input: later edits and replays
+
+        that leave the source text (or unit text) and the chunker
+
+        configuration unchanged keep it; a changed input is chunked again.
+      required:
+        - _content
+      properties:
+        _chunk_id:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Chunk ordinal. `_id` is accepted as an alias and must agree.
+        _content:
+          type: string
+        _start_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _end_char:
+          type: integer
+          format: int64
+          minimum: 0
+        _start_time_ms:
+          type: number
+          minimum: 0
+        _end_time_ms:
+          type: number
+          minimum: 0
+        _parent_unit_id:
+          type: string
+          description: The extraction unit this chunk belongs to, e.g. `page:000003`.
+        _speaker:
+          description: Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
+          oneOf:
+            - type: string
+              pattern: ^SPEAKER_[0-9]{1,3}$
+            - type: integer
+              minimum: 0
+              maximum: 254
+    ExtractionUnitSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - text
+      description: >
+        One unit of a rich document extraction seed. Only data the caller has
+
+        is recorded; nothing absent (coordinates, timing) is fabricated. Unit
+
+        ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+      properties:
+        text:
+          type: string
+        unit_type:
+          type: string
+          pattern: ^[a-z0-9_]{1,64}$
+          description: Defaults to `page` with a page number, `transcript` with spans, else `document`
+            (the plain text route's unit).
+        page_number:
+          type: integer
+          minimum: 1
+        page_label:
+          type: string
+        page_bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        page_rotation:
+          type: integer
+          enum:
+            - 0
+            - 90
+            - 180
+            - 270
+        spans:
+          type: array
+          description: Ordered, disjoint transcript phrases in unit text coordinates.
+          items:
+            $ref: '#/components/schemas/TranscriptSpanSeed'
+        text_regions:
+          type: array
+          description: Grounded text regions (citations, highlights), ordered by span start. Requires
+            `page_bbox`.
+          items:
+            $ref: '#/components/schemas/TextBoxSeed'
+        text_blocks:
+          type: array
+          description: Reading-order text blocks, listed in reading order (an explicit `reading_order`
+            must equal the position). Requires `page_bbox`.
+          items:
+            $ref: '#/components/schemas/TextBoxSeed'
+    TextBoxSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - span
+        - bbox
+      description: >
+        Geometry of a span of unit text on its page. `span` holds UTF-8 byte
+
+        offsets into the unit text on character boundaries. `bbox` is
+
+        `[x0, y0, x1, y1]` in the page's own coordinate space, the space of
+
+        `page_bbox` (source page points, as native extraction records them),
+
+        and lies within the page box.
+      properties:
+        span:
+          type: array
+          minItems: 2
+          maxItems: 2
+          items:
+            type: integer
+            minimum: 0
+        bbox:
+          type: array
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+        font_size:
+          type: number
+          minimum: 0
+          exclusiveMinimum: true
+        bold:
+          type: boolean
+        italic:
+          type: boolean
+        reading_order:
+          type: integer
+          minimum: 0
+          description: Blocks only; must equal the block's position.
+    TranscriptSpanSeed:
+      type: object
+      additionalProperties: false
+      required:
+        - char_start
+        - char_end
+        - start_ms
+        - end_ms
+      properties:
+        char_start:
+          type: integer
+          minimum: 0
+        char_end:
+          type: integer
+          minimum: 0
+        start_ms:
+          type: integer
+          minimum: 0
+        end_ms:
+          type: integer
+          minimum: 0
+        speaker:
+          description: '`SPEAKER_NN` or a speaker index.'
+          oneOf:
+            - type: string
+              pattern: ^SPEAKER_[0-9]{1,3}$
+            - type: integer
+              minimum: 0
+              maximum: 254
     Transform:
       type: object
       required:
@@ -32124,7 +33290,29 @@ components:
         upsert:
           type: boolean
           default: false
-          description: If true, create document if it doesn't exist (like MongoDB upsert)
+          description: >
+            If true, create document if it doesn't exist (like MongoDB upsert).
+
+            A transform that only writes artifact seeds never creates a
+
+            document: it is rejected for a missing key with or without
+
+            `upsert`.
+        expected_version:
+          type: string
+          description: >
+            Optional precondition: the document's current version, as returned
+
+            in the `X-Antfly-Version` header of a lookup. The whole batch is
+
+            rejected when the stored version differs. Required for a transform
+
+            whose operations only write artifact seeds (`_artifacts.<name>`,
+
+            `_chunks.<name>`), which binds those seeds to the source version
+
+            they were computed from.
+          example: '4182'
       example:
         key: article:123
         operations:
@@ -32195,6 +33383,8 @@ components:
             - title
             - author
             - metadata.tags
+        artifact_view:
+          $ref: '#/components/schemas/ArtifactView'
         filter_query:
           $ref: '#/components/schemas/RawQuery'
           description: >
@@ -32485,6 +33675,38 @@ components:
             - Key length affects storage and performance - keep them reasonably short
 
             - Keys are sorted lexicographically, so choose prefixes that support range scans
+
+
+            Artifact seeds: a document may carry existing results for its named
+
+            enrichments beside its source fields, under `_artifacts.<name>`
+
+            (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>`
+
+            (chunk collections, an array of `ChunkSeed`). Seeds are stripped
+
+            from the stored document, bound atomically to this source version,
+
+            and published as that enrichment's accepted output without invoking
+
+            its producer. Unseeded outputs are generated as usual. Invalid
+
+            seeds, names that match no enrichment of the document, and seeds a
+
+            producer cannot accept reject the batch; they never fall back to
+
+            inference silently. A document carrying only seeds is rejected; use
+
+            a transform with `expected_version` to seed an existing document.
+
+
+            Chains seed in one write: an asset, the chunks of that asset (bound
+
+            to the seeded output) and the vectors of those chunks are all
+
+            accepted together, as are a document extraction and the
+
+            unit-scoped chunks of its units.
           additionalProperties:
             type: object
             description: Document object with arbitrary fields matching your table schema.
@@ -32560,6 +33782,22 @@ components:
                 - op: $addToSet
                   path: $.tags
                   value: vip
+        seed_conflict:
+          $ref: '#/components/schemas/SeedConflictPolicy'
+        validate_only:
+          type: boolean
+          description: >
+            Plan the batch's artifact seeds without writing anything. Each
+
+            seeded insert or transform is planned by its owning shard with the
+
+            write's exact producer preparation; the response (200,
+
+            `SeedPlanResponse`) reports one outcome per seeded output, and
+
+            items the write would reject are reported as `rejected` with the
+
+            error instead of failing the request.
         commit_requires:
           $ref: '#/components/schemas/CommitRequires'
         sync_level:
@@ -32612,6 +33850,26 @@ components:
           description: Number of documents successfully transformed
         failure:
           $ref: '#/components/schemas/BatchCommittedFailure'
+        seeds:
+          type: array
+          description: >
+            Per-item outcomes of the artifact seeds the batch carried, when any
+
+            did. Serverless tables and embedded databases report them. A
+
+            distributed table reports them for a single-shard write whose
+
+            seeds the Raft leader prepared (all replicas decode seed
+
+            preparation). Multi-shard transactions, `sync_level: propose`,
+
+            standalone servers, and writes whose preparation kept losing
+
+            races accept seeds at apply and omit `seeds` (plan those with
+
+            `validate_only`).
+          items:
+            $ref: '#/components/schemas/SeedOutcome'
     BatchCommittedFailure:
       type: object
       description: >
@@ -42129,6 +43387,8 @@ components:
         account_id:
           type: string
           minLength: 1
+          description: Required for a direct model. A connection-qualified model takes the account from
+            its connection.
         gateway_id:
           type: string
           minLength: 1
@@ -42167,7 +43427,6 @@ components:
           maximum: 2
       required:
         - provider
-        - account_id
         - model
     GoogleGeneratorConfig:
       type: object
@@ -42908,6 +44167,8 @@ components:
         account_id:
           type: string
           minLength: 1
+          description: Required for a direct model. A connection-qualified model takes the account from
+            its connection.
         gateway_id:
           type: string
           minLength: 1
@@ -42932,7 +44193,6 @@ components:
           description: Alias of dimensions.
       required:
         - provider
-        - account_id
         - model
     EmbeddingRetrievalConfig:
       type: object
@@ -44277,7 +45537,6 @@ components:
       description: Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
       required:
         - provider
-        - account_id
         - model
       properties:
         provider:
@@ -44286,6 +45545,8 @@ components:
             - cloudflare
         account_id:
           type: string
+          description: Required for a direct Cloudflare model. A connection-qualified model takes the
+            account from its connection.
         gateway_id:
           type: string
         model:
@@ -44536,6 +45797,7 @@ components:
                 - docx
                 - pptx
                 - xlsx
+                - csv
                 - archive
                 - ocr
                 - image
@@ -44707,6 +45969,342 @@ components:
           default: 8
           description: Maximum neighbors rendered into the producer input, applied after deterministic
             ordering.
+    EnrichmentContextDocument:
+      type: object
+      additionalProperties: false
+      required:
+        - key_from
+      properties:
+        table:
+          type: string
+          description: Table holding the referenced document; omitted means the enrichment's own table.
+            Resolved to an immutable table identity at admission, so renaming or recreating a table cannot
+            retarget the dependency.
+        key_from:
+          type: string
+          description: JSON pointer into the source document yielding the referenced key.
+    EnrichmentContextCypher:
+      type: object
+      additionalProperties: false
+      required:
+        - graph
+        - query
+      description: 'Ranking clause: a read-only Cypher statement against a graph, run as the principal
+        that declared the enrichment (its graph and table permissions and row policies apply; the server
+        binds the declaration to that principal, and revoking the credential stops rebuilds). Members
+        are the nodes of the source `table` the statement returns, anywhere in a row (bare nodes, paths,
+        lists, maps), in result order, each once, up to `limit`, and render as those rows'' `fields`.
+        Nodes of other tables are context the statement used, not members. Only `limit` may sit beside
+        it. A Cypher source is a snapshot: a statement''s result depends on rows it does not return, so
+        dependents rebuild on `refresh_interval` or manually. Statements that write (`CREATE`, `MERGE`,
+        `SET`, `DELETE`, `REMOVE`) or `EXPLAIN` are rejected.'
+      properties:
+        graph:
+          type: string
+          description: Graph name (see `/graphs/{graphName}`).
+        query:
+          type: string
+          maxLength: 16384
+          description: Cypher statement.
+        parameters:
+          type: object
+          additionalProperties: true
+          description: Statement parameters; values are literals or `{"$source":"/pointer"}` bindings
+            from the dependent row.
+    EnrichmentContextSql:
+      type: object
+      additionalProperties: false
+      required:
+        - statement
+      description: 'Ranking clause: a read-only SQL `SELECT` (see `POST /sql`), run as the principal that
+        declared the enrichment (its table permissions and row policies apply; the server binds the declaration
+        to that principal, and revoking the credential stops rebuilds). Members are the rows of the source
+        `table` named by the result''s `_id` column (every table exposes its document key as `_id`; alias
+        another key column `AS _id`), in result order, each once, up to `limit`, and render as those rows''
+        `fields`. A result without an `_id` column fails. Results are admitted up to 4096 rows; a larger
+        result fails rather than truncating, so bound it with `LIMIT`. Only `limit` may sit beside it.
+        A SQL source is a snapshot: dependents rebuild on `refresh_interval` or manually. Any statement
+        but a `SELECT` is rejected. Embedded Lite resolves names in its single catalog and rejects `database`
+        and `namespace`.'
+      properties:
+        statement:
+          type: string
+          maxLength: 16384
+          description: One SQL SELECT statement.
+        parameters:
+          type: array
+          maxItems: 1024
+          description: Positional parameters (`$1`, `$2`, ...); values are literals or `{"$source":"/pointer"}`
+            bindings from the dependent row.
+          items: {}
+        database:
+          type: string
+          description: Database used to resolve unqualified names (default `default`).
+        namespace:
+          type: string
+          description: Namespace used to resolve unqualified table names (default `public`).
+    EnrichmentContextQuery:
+      type: object
+      additionalProperties: false
+      description: A filter (tracked live) or a ranked retrieval (a snapshot). Any ranking clause makes
+        the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}`
+        bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`,
+        `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables
+        refuse `semantic_search` (data servers have no query embedder); pass precomputed vectors in `embeddings`
+        instead.
+      properties:
+        table:
+          type: string
+          description: Table queried; omitted means the enrichment's own table.
+        filter_query:
+          type: object
+          description: 'An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`,
+            filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and
+            leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top
+            of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range`
+            (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`,
+            `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words;
+            `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}`
+            over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp,
+            fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`)
+            is lowered at admission into the storage engine''s per-row filter and evaluated per changed
+            row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document
+            (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries
+            (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter;
+            express them as a ranking clause (`full_text_search`) instead.'
+        order_by:
+          type: object
+          additionalProperties: false
+          required:
+            - field
+          description: 'Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation
+            tracks the current boundary.'
+          properties:
+            field:
+              type: string
+            order:
+              type: string
+              enum:
+                - asc
+                - desc
+              default: asc
+        full_text_search:
+          type: object
+          description: 'Ranking clause: full-text relevance (QueryRequest shape).'
+        semantic_search:
+          description: 'Ranking clause: query text embedded for vector search (QueryRequest shape).'
+        embeddings:
+          type: object
+          description: 'Ranking clause: precomputed query vectors by index (QueryRequest shape).'
+        indexes:
+          type: array
+          items:
+            type: string
+        merge_config:
+          type: object
+        reranker:
+          type: object
+        exclusion_query:
+          type: object
+        graph_queries:
+          type: object
+          description: 'Graph operations (QueryRequest shape). Exactly one `traverse` from the dependent
+            row (or `start: {keys: [{"$source": "/pointer"}]}`) with only `edge_types`, `direction`, `max_depth`
+            (at most 3), and the context options `max_fanout` (edges per visited node, default 100) and
+            `include_generated` (also follow field-derived and enrichment-generated edges) is a live traversal:
+            dependents watch every visited node''s edges and every reached row, members render with depth,
+            edge type, and direction, and `max_documents` bounds the rows reached. A `filter_query` beside
+            it narrows the reached rows and stays live. Anything else (`match`, shortest paths, `edge_filter`,
+            `edge_weight`, `limit`, metrics, deeper traversals, several operations) runs in the query
+            engine as a snapshot.'
+        cypher:
+          $ref: '#/components/schemas/EnrichmentContextCypher'
+        sql:
+          $ref: '#/components/schemas/EnrichmentContextSql'
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          description: 'Ranked queries: member count.'
+        text:
+          description: 'Shorthand ranking clause: query text literal or `{"$source":"/pointer"}`, with
+            `text_field`.'
+        text_field:
+          type: string
+        vector:
+          type: object
+          description: 'Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent
+            row, with `vector_index`.'
+        vector_index:
+          type: string
+        k:
+          type: integer
+          minimum: 1
+          maximum: 1000
+          default: 10
+    EnrichmentContextSource:
+      type: object
+      additionalProperties: false
+      required:
+        - fields
+      description: 'One named context source: exactly one of `document` (a referenced row) or `query`
+        (a filter, a graph traversal, or a ranked retrieval). `tracking` decides the freshness guarantee.
+        A query whose membership is decided row by row is tracked live: subscriptions invalidate dependents
+        exactly and they can be `current`. That covers a `filter_query` (optionally with a top-N `order_by`)
+        and one plain bounded `graph_queries` traverse (optionally with a `filter_query` narrowing the
+        rows it reaches). A query with any ranking clause (`full_text_search`, `semantic_search`, `embeddings`,
+        `indexes`, `merge_config`, `reranker`, `exclusion_query`, `limit`, `cypher`, `sql`, the `text`/`vector`
+        shorthands, or `graph_queries` beyond one plain bounded traverse) depends on the whole corpus
+        and is a snapshot: its dependents are `unverified` and rebuild on `refresh_interval` or manually.
+        Registration reports each source''s effective tracking and, for a snapshot, the clause that made
+        it one.'
+      properties:
+        document:
+          $ref: '#/components/schemas/EnrichmentContextDocument'
+        query:
+          $ref: '#/components/schemas/EnrichmentContextQuery'
+        fields:
+          type: array
+          minItems: 1
+          maxItems: 64
+          items:
+            type: string
+            minLength: 1
+          description: 'Projected fields consumed by the producer (dotted paths). Only these fields, predicate
+            fields, and the order field participate in fingerprints and invalidation. `_artifacts.<artifact>[.<path>]`
+            reads a row''s generated output (asset: parsed JSON or text; chunk: array of chunk payloads;
+            embedding: document vector) and may be used in projections and predicates; when the artifact
+            is regenerated, dependents are invalidated like for a field change. Admission rejects artifacts
+            that depend on the consuming enrichment (directly, through artifact streams, through other
+            context sources, or across tables). Other fields starting with `_` are reserved and rejected.'
+        required:
+          type: boolean
+          default: false
+          description: 'Document sources only: a missing referenced document fails the rebuild explicitly
+            instead of rendering null.'
+        max_documents:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 10000
+          default: 100
+          description: 'Query sources: maximum members (for a traversal, rows reached). Exceeding it fails
+            explicitly; with `order_by` it is the declared top-N.'
+        max_candidates:
+          type: integer
+          format: uint32
+          minimum: 1
+          maximum: 100000
+          default: 1000
+          description: 'Query sources with residual predicates (range, prefix, match, similar) or `order_by`:
+            maximum candidate rows examined after equality filtering. Exceeding it fails explicitly.'
+        max_bytes:
+          type: integer
+          format: uint64
+          minimum: 1
+          maximum: 16777216
+          default: 1048576
+          description: Maximum rendered bytes for this source.
+        overflow:
+          type: string
+          enum:
+            - error
+          default: error
+        tracking:
+          type: string
+          enum:
+            - live
+            - snapshot
+          description: 'Defaults to the strongest guarantee the source supports: `live` for filters, `snapshot`
+            for ranked queries. `live` registers subscriptions and keeps dependents current. `snapshot`
+            registers nothing: dependents publish with freshness `unverified` (never `current`), rebuild
+            on `refresh_interval` or manually, and `freshness=require_current` dependency reads refuse
+            them. Declaring `live` asserts the guarantee: a query with a ranking clause is then rejected
+            (400 `context_source_requires_snapshot`) instead of silently becoming a snapshot. Declaring
+            `snapshot` opts a filter out of live tracking.'
+        refresh_interval:
+          type: string
+          pattern: ^[0-9]+(ms|s|m|h)$
+          description: 'Snapshot sources only: rebuild interval (at least 1s).'
+    EnrichmentSeedMapping:
+      type: object
+      additionalProperties: false
+      required:
+        - field
+      description: >
+        Accepts an existing result for this enrichment from an ordinary field
+
+        of the written record instead of invoking its producer (artifact
+
+        seeding). The mapped field stays an ordinary document field; its value
+
+        is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>`
+
+        seed and bound to the same source version. An explicit seed in the
+
+        write wins over the mapping. The mapping is not part of the
+
+        enrichment's artifact identity: adding or changing it never rebuilds
+
+        existing output.
+      properties:
+        field:
+          type: string
+          minLength: 1
+          description: Dotted path of the record field holding the existing result.
+        format:
+          type: string
+          enum:
+            - auto
+            - text
+            - json
+            - vector
+            - chunk_vectors
+            - chunks
+          default: auto
+          description: >
+            How the field value is read. `text` and `json` are asset values,
+
+            `vector` is a dense document embedding, `chunk_vectors` is an array
+
+            of per-chunk vectors in chunk order, and `chunks` is an array of
+
+            `ChunkSeed`. `auto` infers the format from the enrichment kind.
+        on_missing:
+          type: string
+          enum:
+            - generate
+            - fail
+            - pending
+          default: generate
+          description: >
+            When the field is absent: `generate` runs the producer as usual;
+
+            `fail` rejects the write (`ArtifactSeedMissing`); `pending` runs no
+
+            producer, now or on later edits and replays, and the output stays
+
+            absent (reported `pending`) until a write supplies a seed,
+
+            explicitly or through this field.
+    EnrichmentRefreshConfig:
+      type: object
+      additionalProperties: false
+      description: Rebuild policy for context-source invalidation. Invalidation (stale freshness) is always
+        reported immediately; debounce only coalesces rebuild work.
+      properties:
+        mode:
+          type: string
+          enum:
+            - background
+            - manual
+          default: background
+          description: '`background` journals rebuilds automatically; `manual` only marks dependents stale
+            (rebuild with the reprocess endpoints).'
+        debounce:
+          type: string
+          pattern: ^[0-9]+(ms|s|m|h)$
+          description: Coalescing delay before a background rebuild (for example `2s`).
     ExecutionPolicy:
       type: object
       additionalProperties: false
@@ -44836,8 +46434,15 @@ components:
             on-device Speech assets.
     EnrichmentConfig:
       type: object
-      description: Inline managed enrichment definition. Enrichments materialize generated artifacts before
-        indexing and may target source rows or previously generated artifact streams.
+      description: 'Inline managed enrichment definition. Enrichments materialize generated artifacts
+        before indexing and may target source rows or previously generated artifact streams. An asset
+        enrichment with no producer and no input (no field, template or source artifact) is maintained
+        outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its `seed` field mapping).
+        Its seeds bind to no input, so they are accepted unconditionally, a differing value always replaces
+        the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it.
+        Reads report it with `origin: external`. Chunk collections and asset producers may consume it:
+        they bind to its seeded bytes and are regenerated when a seed changes them. Full-text projection
+        of the asset itself may not.'
       required:
         - name
         - kind
@@ -44952,6 +46557,28 @@ components:
             transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph
             index without local state for a document yields empty neighbors at runtime while the graph
             index reference itself is validated at admission.
+        context_sources:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/EnrichmentContextSource'
+          maxProperties: 16
+          description: 'Named cross-document context consumed by this asset producer, rendered as a canonical
+            `{"context":{<name>:...}}` block appended to the producer input and folded into its skip state.
+            Changes to consumed inputs (projected fields, query membership, insertion of a first match,
+            deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild
+            the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments
+            whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table
+            Lite) and by distributed tables, where context sources are declared through the artifact enrichment
+            endpoint (not inline at table creation) and admission resolves table names and rejects cross-table
+            generated-input cycles. Context reads execute as the declaring principal: it must be able
+            to read every source table, and its row filter on each is conjoined into query sources (filters,
+            traversals, and ranked queries) at declaration (document sources, ranked graph operations,
+            and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the
+            enrichment to re-capture changed policies.'
+        seed:
+          $ref: '#/components/schemas/EnrichmentSeedMapping'
+        refresh:
+          $ref: '#/components/schemas/EnrichmentRefreshConfig'
         execution:
           $ref: '#/components/schemas/ExecutionPolicy'
           description: Non-semantic execution policy for this enrichment producer. This does not participate
@@ -45928,11 +47555,13 @@ components:
           $ref: '#/components/schemas/ConstrainedGenerationBatch'
         model:
           type: string
-          description: Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Cloudflare
-            uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash.
+          description: Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed
+            deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef
+            or @cf/cloudflare/clef-flash.
         account_id:
           type: string
-          description: Required with the cloudflare provider; Workers AI account identifier.
+          description: Workers AI account identifier. Required for a direct Cloudflare model. A connection-qualified
+            model takes it from its connection.
         gateway_id:
           type: string
           description: Optional Cloudflare AI Gateway identifier.
@@ -53379,6 +55008,8 @@ components:
             - cloudflare
         account_id:
           type: string
+          description: Required for a direct Cloudflare model. A connection-qualified model takes the
+            account from its connection.
           minLength: 1
         gateway_id:
           type: string
@@ -53395,7 +55026,6 @@ components:
           description: Optional deployment-owned endpoint override.
       required:
         - provider
-        - account_id
         - model
     AntflyRerankerConfig:
       type: object
@@ -58128,6 +59758,20 @@ components:
           minimum: 1
           maximum: 8192
           example: 256
+        cache_dtype:
+          type: string
+          enum:
+            - f16
+            - polar4
+            - turbo3
+          description: >
+            Optional attention cache format for a native LightOnOCR-3 image reader.
+
+            The default is selected by the model and backend. The experimental
+
+            polar4 and turbo3 formats require supported CUDA attention geometry.
+
+            They reduce cache memory and can change the extracted text.
     InferenceTextRegion:
       type: object
       required:
@@ -58168,8 +59812,7 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/InferenceDocumentTable'
           description: Tables owned by this region, including cells and provenance.
         fields:
           type: object
@@ -58195,6 +59838,130 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+    InferenceDocumentTableCell:
+      type: object
+      required:
+        - row
+        - column
+        - text
+      properties:
+        row:
+          type: integer
+          minimum: 0
+        column:
+          type: integer
+          minimum: 0
+        row_span:
+          type: integer
+          minimum: 1
+          default: 1
+        column_span:
+          type: integer
+          minimum: 1
+          default: 1
+        text:
+          type: string
+          description: Literal transcription or displayed cell text.
+        header:
+          type: boolean
+        formula:
+          type: string
+        shared_formula_id:
+          x-go-type-skip-optional-pointer: false
+          type: integer
+          minimum: 0
+          description: Worksheet-local XLSX shared formula group. The cell carrying formula holds the
+            anchor expression for the group.
+        value:
+          description: Native worksheet scalar or cached formula result.
+          oneOf:
+            - type: string
+            - type: number
+              format: double
+            - type: boolean
+        bbox:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items:
+            type: number
+    InferenceDocumentTable:
+      type: object
+      required:
+        - id
+        - rows
+        - columns
+        - cells
+      properties:
+        id:
+          type: integer
+          minimum: 0
+        rows:
+          type: integer
+          minimum: 1
+        columns:
+          type: integer
+          minimum: 1
+        cells:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceDocumentTableCell'
+        origin:
+          type: string
+          enum:
+            - native
+            - transcription
+            - interpretation
+            - derived
+            - estimated
+        region_id:
+          type: integer
+          minimum: 0
+          nullable: true
+          x-go-type-skip-optional-pointer: false
+        projection:
+          type: boolean
+    InferenceDocumentMarkupBlock:
+      type: object
+      required:
+        - kind
+        - start
+        - end
+      properties:
+        kind:
+          type: string
+          enum:
+            - heading
+            - paragraph
+            - list
+            - table
+            - code
+        start:
+          type: integer
+          minimum: 0
+          description: Inclusive UTF-8 byte offset in text.
+        end:
+          type: integer
+          minimum: 0
+          description: Exclusive UTF-8 byte offset in text.
+        table_id:
+          type: integer
+          minimum: 0
+          x-go-type-skip-optional-pointer: false
+        grounding_label:
+          type: string
+          description: Original reader-supplied region label.
+        bbox_1000:
+          type: array
+          description: Reader-supplied block bounds in normalized page coordinates (left, top, right,
+            bottom).
+          minItems: 4
+          maxItems: 4
+          items:
+            type: integer
+            minimum: 0
+            maximum: 1000
     InferenceReadResult:
       type: object
       required:
@@ -58262,9 +60029,12 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/InferenceDocumentTable'
           description: Tables and cells in source coordinates with provenance.
+        blocks:
+          type: array
+          items:
+            $ref: '#/components/schemas/InferenceDocumentMarkupBlock'
         findings:
           type: array
           items:
@@ -59420,6 +61190,8 @@ components:
             - int8
             - fp8
             - int4
+            - polar4
+            - turbo3
           description: >
             inference-native KV cache quantization format. Lower precision reduces memory usage but may
 
@@ -73677,6 +75449,22 @@ components:
           $ref: '#/components/schemas/ExtractionSchema'
         options:
           $ref: '#/components/schemas/ExtractionOptions'
+        read_cache_dtype:
+          type: string
+          enum:
+            - f16
+            - polar4
+            - turbo3
+          description: >
+            Optional attention cache format for the native LightOnOCR-3 reader
+
+            used by the documents input. The experimental polar4 and turbo3
+
+            formats require supported CUDA attention geometry. Applies to OCR
+
+            performed for this request. Existing read artifacts reuse their
+
+            published text and do not accept this option.
     GeneratedExtractionInput:
       type: object
       additionalProperties: false

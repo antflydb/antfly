@@ -37,6 +37,7 @@ const Record = struct {
     owner: u64 = 0,
     ptr: usize = 0,
     bytes: usize = 0,
+    purpose: accounting.OwnedPurpose = .unclassified,
     failed: bool = false,
     retired: bool = false,
     retryable: bool = false,
@@ -166,17 +167,24 @@ pub const Ledger = struct {
         return record.live and record.generation == token.generation;
     }
 
-    pub fn publish(self: *Ledger, token: Token, ptr: usize) void {
+    pub fn publish(self: *Ledger, token: Token, ptr: usize, purpose: accounting.OwnedPurpose) void {
         self.lock();
         defer self.mutex.unlock();
-        std.debug.assert(ptr != 0);
-        self.get(token).ptr = ptr;
+        const record = self.get(token);
+        std.debug.assert(ptr != 0 and record.ptr == 0);
+        record.ptr = ptr;
+        record.purpose = purpose;
+        self.budget.allocatedWithPurpose(record.bytes, purpose);
     }
 
     fn releaseUnlocked(self: *Ledger, index: usize) usize {
         const record = &self.records.items[index];
         const bytes = record.bytes;
-        self.budget.release(bytes);
+        if (record.ptr == 0) {
+            self.budget.release(bytes);
+        } else {
+            self.budget.freedWithPurpose(bytes, record.purpose);
+        }
         record.live = false;
         record.next_free = self.free_head;
         self.free_head = index;
@@ -318,19 +326,33 @@ test "CUDA allocation ownership survives free failure until confirmed primary te
     var ledger = Ledger{ .allocator = std.testing.allocator, .budget = &budget };
     defer ledger.deinit();
     var owner: u64 = 0;
+    const pending = try ledger.reserve(7, &owner, 8);
+    try std.testing.expectEqual(@as(usize, 8), budget.snapshot().live);
+    try std.testing.expectEqual(@as(usize, 0), budget.snapshot().physical_live);
+    ledger.release(pending);
+    try std.testing.expectEqual(@as(u64, 0), budget.snapshot().frees);
+
     const token = try ledger.reserve(7, &owner, 24);
-    ledger.publish(token, 123);
+    ledger.publish(token, 123, .kv_state);
+    const allocated = budget.snapshot();
+    try std.testing.expectEqual(@as(usize, 24), allocated.physical_live);
+    try std.testing.expectEqual(@as(u64, 24), allocated.purpose_live[@backingInt(accounting.OwnedPurpose.kv_state)]);
     ledger.failedFree(token);
     ledger.retire(owner, false);
     try std.testing.expectEqual(@as(usize, 24), budget.snapshot().live);
     try std.testing.expectError(error.CudaMemoryLimitExceeded, ledger.reserve(7, &owner, 16));
     // Other primary-context retainers keep the allocation charged.
     try std.testing.expectEqual(@as(usize, 1), ledger.outstanding());
+    try std.testing.expectEqual(@as(usize, 24), budget.snapshot().physical_live);
     ledger.confirmedPrimaryTeardown(7);
-    try std.testing.expectEqual(@as(usize, 0), budget.snapshot().live);
+    const retired = budget.snapshot();
+    try std.testing.expectEqual(@as(usize, 0), retired.live);
+    try std.testing.expectEqual(@as(usize, 0), retired.physical_live);
+    try std.testing.expectEqual(@as(usize, 24), retired.physical_peak);
+    try std.testing.expectEqual(@as(u64, 1), retired.frees);
     var reloaded: u64 = 0;
     const next = try ledger.reserve(9, &reloaded, 32);
-    ledger.publish(next, 456);
+    ledger.publish(next, 456, .unclassified);
     ledger.release(next);
 }
 
@@ -349,7 +371,7 @@ test "CUDA retired allocation retries release only physically confirmed frees" {
     defer ledger.deinit();
     var owner: u64 = 0;
     const failed = try ledger.reserve(7, &owner, 24);
-    ledger.publish(failed, 123);
+    ledger.publish(failed, 123, .unclassified);
     ledger.failedFree(failed);
     ledger.retire(owner, true);
     Free.success = false;
@@ -388,8 +410,8 @@ test "CUDA quarantine requires a continuous retain and releases it only after ev
     var owner: u64 = 0;
     const first = try ledger.reserve(7, &owner, 24);
     const second = try ledger.reserve(7, &owner, 16);
-    ledger.publish(first, 123);
-    ledger.publish(second, 456);
+    ledger.publish(first, 123, .unclassified);
+    ledger.publish(second, 456, .unclassified);
     ledger.retire(owner, false);
     // Matching a handle by itself must never authorize a cross-owner retry.
     ledger.retryRetired(7, 0, Mock.free, Mock.release);
@@ -427,10 +449,10 @@ test "CUDA allocation ledger handoff is all-or-none and allocates nothing after 
     var source: u64 = 0;
     var destination: u64 = 0;
     const one = try ledger.reserve(7, &source, 24);
-    ledger.publish(one, 0x1000);
+    ledger.publish(one, 0x1000, .unclassified);
     defer if (ledger.isLive(one)) ledger.release(one);
     const two = try ledger.reserve(7, &source, 16);
-    ledger.publish(two, 0x2000);
+    ledger.publish(two, 0x2000, .unclassified);
     defer if (ledger.isLive(two)) ledger.release(two);
     try ledger.prepareOwner(7, &destination);
     const allocations = metadata.alloc_index;
@@ -459,7 +481,7 @@ test "CUDA allocation hot reserve reuses metadata with many cold owners and fail
     defer ledger.deinit();
     var owner: u64 = 0;
     const initial = try ledger.reserve(7, &owner, 16);
-    ledger.publish(initial, 0x1000);
+    ledger.publish(initial, 0x1000, .unclassified);
     ledger.release(initial);
     for (0..128) |_| {
         var cold: u64 = 0;
@@ -469,7 +491,7 @@ test "CUDA allocation hot reserve reuses metadata with many cold owners and fail
     metadata.fail_index = allocations;
     for (0..8) |_| {
         const token = try ledger.reserve(7, &owner, 16);
-        ledger.publish(token, 0x1000);
+        ledger.publish(token, 0x1000, .unclassified);
         ledger.release(token);
     }
     try std.testing.expectEqual(allocations, metadata.alloc_index);

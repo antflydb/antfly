@@ -42,29 +42,51 @@ fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
         error.ReadRequestFailed;
 }
 
-fn readAntflyHttpError(alloc: Allocator, status: u16, capability_stale: bool, body: []const u8) anyerror {
+fn readAntflyHttpError(alloc: Allocator, retry_after_ms: ?*?u64, status: u16, capability_stale: bool, body: []const u8) anyerror {
     if (status == 413) return error.ReaderRequestTooLarge;
-    if (document_failure.capacityRefusal(alloc, status, body)) return error.InferenceCapacityUnavailable;
+    if (document_failure.captureCapacityRefusal(alloc, status, body, retry_after_ms)) return error.InferenceCapacityUnavailable;
     if (status == 400) {
         if (document_failure.recognized(alloc, body)) |failure| {
-            if (failure.cause) |cause|
-                if (cause == error.ReadOutputTruncated) return error.ReadOutputTruncated;
+            if (failure.cause) |cause| switch (cause) {
+                error.ReadOutputTruncated, error.InvalidReadCacheDType, error.UnsupportedReadCacheDType => return cause,
+                else => {},
+            };
         }
     }
     return readHttpStatusError(status, capability_stale);
 }
 
+pub fn recordAdmissionRetryAfter(response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) void {
+    const out = retry_after_ms orelse return;
+    const header = response.headers.get("Retry-After") orelse return;
+    const now_ms: u64 = @intCast(@max(@divFloor(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms), 0));
+    if (@import("antfly_scraping").retryAfterMs(header, now_ms)) |delay| out.* = @max(out.* orelse 0, delay);
+}
+
+fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
+    const cause = readAntflyHttpError(alloc, retry_after_ms, response.status.code, responseCapabilityStale(response), response.body orelse "");
+    if (cause == error.InferenceCapacityUnavailable) {
+        recordAdmissionRetryAfter(response, io, retry_after_ms);
+        if (response.headers.get("X-Request-ID")) |request_id| {
+            if (request_id.len != 32) return cause;
+            for (request_id) |byte| if (!std.ascii.isHex(byte)) return cause;
+            std.log.info("remote reader capacity refusal request_id={s}", .{request_id});
+        }
+    }
+    return cause;
+}
+
 test "reader preserves native OCR truncation across HTTP without accepting arbitrary errors" {
     const a = std.testing.allocator;
     for ([_][]const u8{ "{\"error\":\"OUTPUT_TRUNCATED\"}", "{\"error\":\"ReadOutputTruncated\"}" }) |body| {
-        try std.testing.expectEqual(error.ReadOutputTruncated, readAntflyHttpError(a, 400, false, body));
-        try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, 503, false, body));
+        try std.testing.expectEqual(error.ReadOutputTruncated, readAntflyHttpError(a, null, 400, false, body));
+        try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, body));
     }
     for ([_][]const u8{ "invalid", "{}", "{\"error\":\"private error\"}", "{\"error\":\"OUTPUT_TRUNCATED\",\"error\":\"Timeout\"}" }) |body|
-        try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 400, false, body));
-    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 400, false, &@as([4097]u8, @splat(' '))));
-    try std.testing.expectEqual(error.InferenceCapabilitiesStale, readAntflyHttpError(a, 409, true, "{}"));
-    try std.testing.expectEqual(error.ReaderRequestTooLarge, readAntflyHttpError(a, 413, false, "{}"));
+        try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 400, false, body));
+    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 400, false, &@as([4097]u8, @splat(' '))));
+    try std.testing.expectEqual(error.InferenceCapabilitiesStale, readAntflyHttpError(a, null, 409, true, "{}"));
+    try std.testing.expectEqual(error.ReaderRequestTooLarge, readAntflyHttpError(a, null, 413, false, "{}"));
 }
 
 test "reader classifies retryable HTTP statuses" {
@@ -76,6 +98,14 @@ test "reader classifies retryable HTTP statuses" {
 }
 
 pub const Provider = config.Provider;
+
+pub fn defaultRemoteBaseUrl(provider: Provider) ?[]const u8 {
+    return switch (provider) {
+        .openai => "https://api.openai.com/v1",
+        .vertex => "https://aiplatform.googleapis.com/v1",
+        .antfly, .apple, .cloudflare => null,
+    };
+}
 pub const Config = config.Config;
 pub const max_output_tokens = config.max_output_tokens;
 pub const apple = @import("apple.zig");
@@ -450,7 +480,7 @@ pub const Registry = struct {
     }
 
     pub fn registerConfig(self: *Registry, name: []const u8, cfg: Config) !void {
-        try cfg.validate();
+        try cfg.validateForRegistry();
         const key = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(key);
         const owned = try cloneConfig(self.allocator, cfg);
@@ -524,6 +554,8 @@ fn deinitConfigValue(alloc: Allocator, cfg: Config) void {
 }
 
 pub const RemoteOptions = struct {
+    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    retry_after_ms: ?*?u64 = null,
     image_first: bool = false,
     json_size_hint: ?usize = null,
     max_request_bytes: ?usize = null,
@@ -724,6 +756,8 @@ fn encodeReadRequestSized(alloc: Allocator, request: inference_api.ReadRequest, 
 }
 
 const AntflyReaderState = struct {
+    /// Borrowed for this invocation. Receives the longest authenticated provider admission delay.
+    retry_after_ms: ?*?u64 = null,
     alloc: Allocator,
     http: *httpx.Client,
     api_url: []const u8,
@@ -771,6 +805,7 @@ const AntflyReaderState = struct {
             .capability_revision = capability_revision,
             .source_table = source_table,
             .timeout_ms = options.timeout_ms,
+            .retry_after_ms = options.retry_after_ms,
             .max_request_bytes = options.max_request_bytes,
             .json_size_hint = options.json_size_hint,
             .max_attachments = options.max_attachments,
@@ -842,7 +877,7 @@ const AntflyReaderState = struct {
             defer wire_timer.finish();
             var response = try self.http.post(url, .{ .json = body, .headers = headers[0..count], .timeout_ms = self.timeout_ms, .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms", .cancellation = self.cancellation, .max_response_size = req.max_response_bytes });
             defer response.deinit();
-            if (!response.ok()) return readAntflyHttpError(alloc, response.status.code, responseCapabilityStale(response), response.body orelse "");
+            if (!response.ok()) return readAntflyResponseError(alloc, response, self.http.io, self.retry_after_ms);
             const response_body = response.body orelse return error.InvalidReadResultCount;
             var batch = try documentBatchResult(alloc, response_body);
             batch.response_body_bytes = response_body.len;
@@ -896,7 +931,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);
@@ -976,7 +1011,7 @@ const AntflyReaderState = struct {
             .cancellation = self.cancellation,
         });
         defer resp.deinit();
-        if (!resp.ok()) return readAntflyHttpError(alloc, resp.status.code, responseCapabilityStale(resp), resp.body orelse "");
+        if (!resp.ok()) return readAntflyResponseError(alloc, resp, self.http.io, self.retry_after_ms);
 
         const response_body = resp.body orelse return error.EmptyResponse;
         var batch = try decodeReadBatch(alloc, response_body, req.images.len);
@@ -1087,11 +1122,7 @@ fn CloudReaderState(comptime provider: Provider) type {
             state.* = .{ .alloc = alloc, .http = http, .options = options, .base_url = "", .model = "", .max_tokens = cfg.max_tokens };
             errdefer state.deinitState();
             state.gateway_id = try dupOpt(alloc, cfg.gateway_id);
-            state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse (if (provider == .openai) cfg.resolvedUrl() else null) orelse switch (provider) {
-                .openai => "https://api.openai.com/v1",
-                .vertex => "https://aiplatform.googleapis.com/v1",
-                else => unreachable,
-            });
+            state.base_url = if (provider == .cloudflare) try config.cloudflare.baseUrl(alloc, cfg.account_id, cfg.base_url orelse cfg.url) else try alloc.dupe(u8, cfg.base_url orelse (if (provider == .openai) cfg.resolvedUrl() else null) orelse defaultRemoteBaseUrl(provider).?);
             state.model = try alloc.dupe(u8, cfg.model orelse switch (provider) {
                 .cloudflare => return error.InvalidReaderConfig,
                 .openai => "gpt-4.1-mini",
@@ -2191,7 +2222,22 @@ test {
 test "reader cold start is admission refusal while execution errors remain budgeted" {
     const a = std.testing.allocator;
     const body = "{\"error\":\"INFERENCE_STARTING\",\"retryable\":true}";
-    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, 503, false, body));
-    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, 403, false, body));
-    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyHttpError(a, null, 503, false, body));
+    try std.testing.expectEqual(error.ReadRequestFailed, readAntflyHttpError(a, null, 403, false, body));
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyHttpError(a, null, 503, false, "{\"error\":\"MODEL_FAILED\",\"retryable\":true}"));
+}
+
+test "weighted HTTP admission preserves Retry-After only for the refused invocation" {
+    const a = std.testing.allocator;
+    var response = httpx.Response.init(a, 503);
+    defer response.deinit();
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true,\"reason\":\"inference_admission\"}";
+    try response.headers.set("Retry-After", "12");
+    var delay: ?u64 = null;
+    try std.testing.expectEqual(error.InferenceCapacityUnavailable, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
+    response.body = "{\"error\":\"SERVICE_UNAVAILABLE\",\"retryable\":true}";
+    delay = null;
+    try std.testing.expectEqual(error.ReadTransientFailure, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, null), delay);
 }

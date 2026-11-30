@@ -149,7 +149,9 @@ def verify_source_snapshot(source_dir: Path, commit: str) -> list[Path]:
     return [*verified, manifest_path]
 
 
-def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
+def verify_release_spec(
+    path: Path, tag: str, commit: str, repo_root: Path | None = None
+) -> dict[str, object]:
     if not path.is_file():
         raise SystemExit(f"missing release spec: {path}")
     document = json.loads(path.read_text(encoding="utf-8"))
@@ -159,6 +161,15 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
     channel = document.get("channel")
     if not isinstance(build_controller_commit, str) or not isinstance(channel, str):
         raise SystemExit("release spec does not match the release identity")
+    platforms = None
+    if document.get("build_profile") is not None:
+        from release_profiles import controller_platform_inventory
+
+        platforms = controller_platform_inventory(
+            build_controller_commit,
+            document["build_profile"],
+            repo_root,
+        )
     build_contract_schema = document.get("build_contract_schema")
     schema_version = document.get("schema_version")
     if schema_version == 4:
@@ -168,7 +179,8 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
             commit,
             build_controller_commit,
             build_contract_schema=build_contract_schema,
-        ).document()
+            build_profile=document.get("build_profile"),
+        ).document(platforms=platforms)
     elif schema_version == 5:
         release_line = document.get("release_line")
         source_ref = document.get("source_ref")
@@ -187,7 +199,8 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
             source_ref=source_ref,
             source_ref_head=source_ref_head,
             build_contract_schema=build_contract_schema,
-        ).document()
+            build_profile=document.get("build_profile"),
+        ).document(platforms=platforms)
     else:
         raise SystemExit("release spec uses an unsupported schema")
     if document != expected:
@@ -195,10 +208,26 @@ def verify_release_spec(path: Path, tag: str, commit: str) -> dict[str, object]:
     return document
 
 
-def collect_runtime_archives(archive_dir: Path, schema: int) -> list[Path]:
-    from validate_source_contract import runtime_products
+def collect_runtime_archives(
+    archive_dir: Path,
+    schema: int,
+    profile: str | None = None,
+    version: str | None = None,
+    inventory: list[dict[str, str]] | None = None,
+) -> list[Path]:
+    from release_profiles import expected_runtime_names, products_for_profile
 
-    products = runtime_products(schema)
+    products = products_for_profile(schema, profile)
+    if profile is not None:
+        if version is None:
+            raise SystemExit("explicit build profiles require a release version")
+        expected = expected_runtime_names(version, schema, profile, inventory)
+        expected.discard(f"antfly-embedded-source_{version}.tar.gz")
+        actual = {path.name for path in archive_dir.glob("*.tar.gz")}
+        if actual != expected:
+            raise SystemExit(
+                f"release profile archive set mismatch: expected {sorted(expected)}, got {sorted(actual)}"
+            )
     server_archives = sorted(archive_dir.glob("antfly_*.tar.gz"))
     if not server_archives:
         raise SystemExit(f"no antfly release archives found in {archive_dir}")
@@ -305,13 +334,23 @@ def main() -> int:
 
     copied: list[Path] = []
     archives = collect_runtime_archives(
-        args.archive_dir, release_spec["build_contract_schema"]
+        args.archive_dir,
+        release_spec["build_contract_schema"],
+        release_spec.get("build_profile"),
+        version,
+        release_spec.get("platforms"),
     )
 
     for archive in archives:
         copied.append(copy_payload_file(archive, out_dir))
 
-    registry_versions = None
+    registry_versions = (
+        release_spec["registry_versions"] if "build_profile" in release_spec else None
+    )
+    if release_spec.get("build_profile") == "prerelease" and args.extra_dir:
+        raise SystemExit("prerelease profile does not include CLI package snapshots")
+    if release_spec.get("build_profile") == "full" and args.extra_dir is None:
+        raise SystemExit("full profile requires a CLI package snapshot")
     if args.extra_dir:
         extra_files = sorted(
             path for path in args.extra_dir.iterdir() if path.is_file()
@@ -345,7 +384,11 @@ def main() -> int:
             raise SystemExit("CLI registry versions do not match the release spec")
         registry_versions = release_registry_versions
 
-    if requires_embedded_zig_source(release_spec["build_contract_schema"]):
+    if release_spec.get(
+        "build_profile"
+    ) != "prerelease" and requires_embedded_zig_source(
+        release_spec["build_contract_schema"]
+    ):
         if args.embedded_source_dir is None:
             raise SystemExit(
                 f"build contract schema {release_spec['build_contract_schema']} "
@@ -406,6 +449,14 @@ def main() -> int:
             }
         )
 
+    if "build_profile" in release_spec:
+        metadata.update(
+            {
+                key: release_spec[key]
+                for key in ("build_profile", "build_contract_schema", "platforms")
+            }
+        )
+
     metadata_path = out_dir / "metadata.json"
     artifacts_path = out_dir / "artifacts.json"
     metadata_path.write_text(
@@ -438,6 +489,13 @@ def main() -> int:
                 "release_line": release_spec["release_line"],
                 "source_ref": release_spec["source_ref"],
                 "source_ref_head": release_spec["source_ref_head"],
+            }
+        )
+    if "build_profile" in release_spec:
+        ledger.update(
+            {
+                key: release_spec[key]
+                for key in ("build_profile", "build_contract_schema", "platforms")
             }
         )
     artifacts_path.write_text(

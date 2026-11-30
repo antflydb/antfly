@@ -384,6 +384,9 @@ fn getEnrichment(self: *DB, alloc: Allocator, kind: types.EnrichmentKind, name: 
     return .{ .value = self.getEnrichment(alloc, kind, name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn runScheduledLsmMaintenanceStep(self: *DB, primary_only: bool) engine.Outcome(bool) {
+    return .{ .value = self.runScheduledLsmMaintenanceStep(primary_only) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn runLsmMaintenanceStep(self: *DB) engine.Outcome(bool) {
     return .{ .value = self.runLsmMaintenanceStep() catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -619,6 +622,10 @@ fn updateRange(self: *DB, byte_range: types.ByteRange) engine.Outcome(void) {
 
 fn setSplitDeltaFinalSeq(self: *DB, seq: u64) engine.Outcome(void) {
     return .{ .value = self.setSplitDeltaFinalSeq(seq) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn importContextMergeState(self: *DB, donor: *DB, byte_range: types.ByteRange) engine.Outcome(void) {
+    return .{ .value = self.importContextMergeState(donor, byte_range) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn mergeArtifactsPage(self: *DB, alloc: std.mem.Allocator, byte_range: types.ByteRange, after_key: ?[]const u8) engine.Outcome([]types.BatchWrite) {
@@ -1758,6 +1765,14 @@ fn setPromotionOwner(self: *DB, owner: ?@import("db/promotion_runtime.zig").Prom
     return .{ .value = self.setPromotionOwner(owner) };
 }
 
+fn installContextHost(self: *DB, config: DB.ContextHostConfig) engine.Outcome(void) {
+    return .{ .value = self.installContextHost(config) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
+fn runContextMaintenance(self: *DB) engine.Outcome(bool) {
+    return .{ .value = self.runContextMaintenance() catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn advanceGeneratedArtifactCleanupPage(self: *DB, index_name: ?[]const u8) engine.Outcome(DB.GeneratedArtifactCleanupAdvanceResult) {
     return .{ .value = self.advanceGeneratedArtifactCleanupPage(index_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -1990,6 +2005,10 @@ fn recoverReplicatedRestoreFinish(self: *DB, finish: @FieldType(@import("db/rest
     return .{ .value = self.recoverReplicatedRestoreFinish(finish) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn reprocessDocumentArtifactAcceptance(self: *DB, alloc: Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(types.DocumentArtifactReprocessAcceptance) {
+    return .{ .value = self.reprocessDocumentArtifactAcceptance(alloc, doc_key, artifact_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
+
 fn reprocessDocumentArtifact(self: *DB, alloc: std.mem.Allocator, doc_key: []const u8, artifact_name: []const u8) engine.Outcome(bool) {
     return .{ .value = self.reprocessDocumentArtifact(alloc, doc_key, artifact_name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
@@ -2180,12 +2199,12 @@ fn writeConfigureRestoreOwnerDb(alloc: std.mem.Allocator, database: *@import("db
     return .{ .value = @import("write.zig").configureRestoreOwnerDb(alloc, database, bootstrap, allow_canceled, hot_standby_replay) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn writeCreateManagedDbEnrichments(allocator: std.mem.Allocator, raw_indexes_json: []const u8, runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, local_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, store: ?*@import("../common/secrets.zig").FileStore, remote: ?*const @import("write.zig").scraping.RemoteContentConfig) engine.Outcome(@import("write.zig").ManagedDbEnrichmentSet) {
-    return .{ .value = @import("write.zig").createManagedDbEnrichments(allocator, raw_indexes_json, runtime, local_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, store, remote) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn writeCreateManagedDbEnrichments(allocator: std.mem.Allocator, raw_indexes_json: []const u8, runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, local_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, store: ?*@import("../common/secrets.zig").FileStore, remote: ?*const @import("write.zig").scraping.RemoteContentConfig, inference_connections: ?*const @import("write.zig").InferenceConnections) engine.Outcome(@import("write.zig").ManagedDbEnrichmentSet) {
+    return .{ .value = @import("write.zig").createManagedDbEnrichments(allocator, raw_indexes_json, runtime, local_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, store, remote, inference_connections) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn writeReconfigureManagedDbEnrichmentRuntime(ignored_allocator: std.mem.Allocator, database: *@import("db/mod.zig").DB, indexes_json: []const u8, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, secret_store: ?*@import("../common/secrets.zig").FileStore, remote_content: ?*const @import("write.zig").scraping.RemoteContentConfig) engine.Outcome(void) {
-    return .{ .value = @import("write.zig").reconfigureManagedDbEnrichmentRuntime(ignored_allocator, database, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn writeReconfigureManagedDbEnrichmentRuntime(ignored_allocator: std.mem.Allocator, database: *@import("db/mod.zig").DB, indexes_json: []const u8, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, secret_store: ?*@import("../common/secrets.zig").FileStore, remote_content: ?*const @import("write.zig").scraping.RemoteContentConfig, inference_connections: ?*const @import("write.zig").InferenceConnections) engine.Outcome(void) {
+    return .{ .value = @import("write.zig").reconfigureManagedDbEnrichmentRuntime(ignored_allocator, database, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content, inference_connections) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn writePrepareManagedSchemaBeforeIndexLoad(alloc: std.mem.Allocator, mode: @import("../api/write_contract.zig").ManagedDbOpenMode, schema_json: ?[]const u8) engine.Outcome(?@import("db/mod.zig").SchemaBeforeIndexLoad) {
@@ -2300,8 +2319,8 @@ fn writeRunGraphMetricMaintenanceOrActionJsonAlloc(alloc: std.mem.Allocator, dat
     return .{ .value = @import("write.zig").runGraphMetricMaintenanceOrActionJsonAlloc(alloc, database, body) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
-fn writeReconfigureManagedDbEnrichmentRuntimePaused(ignored_allocator: std.mem.Allocator, database: *@import("db/mod.zig").DB, indexes_json: []const u8, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, secret_store: ?*@import("../common/secrets.zig").FileStore, remote_content: ?*const @import("write.zig").scraping.RemoteContentConfig) engine.Outcome(void) {
-    return .{ .value = @import("write.zig").reconfigureManagedDbEnrichmentRuntimePaused(ignored_allocator, database, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content) catch |err| return .{ .failure = .init(@errorName(err)) } };
+fn writeReconfigureManagedDbEnrichmentRuntimePaused(ignored_allocator: std.mem.Allocator, database: *@import("db/mod.zig").DB, indexes_json: []const u8, backend_runtime: ?*@import("db/mod.zig").background_runtime.BackendRuntime, antfly_provider: ?@import("../inference/managed_embedder.zig").AntflyProvider, remote_capability_cache: ?*@import("antfly_inference_remote_capabilities").Cache, inference_api_url: ?[]const u8, inference_api_key: ?[]const u8, source_table: []const u8, secret_store: ?*@import("../common/secrets.zig").FileStore, remote_content: ?*const @import("write.zig").scraping.RemoteContentConfig, inference_connections: ?*const @import("write.zig").InferenceConnections) engine.Outcome(void) {
+    return .{ .value = @import("write.zig").reconfigureManagedDbEnrichmentRuntimePaused(ignored_allocator, database, indexes_json, backend_runtime, antfly_provider, remote_capability_cache, inference_api_url, inference_api_key, source_table, secret_store, remote_content, inference_connections) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
 fn writeExportPortableBackupFileWithSource(alloc: std.mem.Allocator, store: *@import("db/mod.zig").docstore.DocStore, path: []const u8, io: native.IoBorrow, sealed: ?@import("write.zig").PortableCohortSource) engine.Outcome(void) {
@@ -2567,7 +2586,14 @@ fn getCAllocator() callconv(.c) ?*const Allocator {
 fn getDescriptor() callconv(.c) *const engine.Descriptor {
     return &descriptor;
 }
+const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
+
+fn pipelineMetricsSnapshot(out: *pipeline_metrics.Snapshot) callconv(.c) void {
+    out.* = pipeline_metrics.snapshot();
+}
+
 comptime {
+    @export(&pipelineMetricsSnapshot, .{ .name = "antfly_storage_engine_pipeline_metrics_v1", .visibility = .hidden });
     for (@typeInfo(engine.VTable).@"struct".field_names) |name| {
         const Accessor = struct {
             fn get() callconv(.c) *const anyopaque {

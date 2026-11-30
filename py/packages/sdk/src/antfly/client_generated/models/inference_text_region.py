@@ -10,9 +10,9 @@ from ..models.inference_text_region_origin import InferenceTextRegionOrigin
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
+    from ..models.inference_document_table import InferenceDocumentTable
     from ..models.inference_text_region_children_item import InferenceTextRegionChildrenItem
     from ..models.inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
-    from ..models.inference_text_region_tables_item import InferenceTextRegionTablesItem
 
 
 T = TypeVar("T", bound="InferenceTextRegion")
@@ -33,8 +33,7 @@ class InferenceTextRegion:
         text_end (int | None | Unset): Exclusive end UTF-8 byte offset in the containing page text.
         children (list[InferenceTextRegionChildrenItem] | Unset): Accepted subregions in the same source coordinate
             space and page text offsets.
-        tables (list[InferenceTextRegionTablesItem] | Unset): Tables owned by this region, including cells and
-            provenance.
+        tables (list[InferenceDocumentTable] | Unset): Tables owned by this region, including cells and provenance.
         fields (InferenceTextRegionFieldsType0 | None | Unset): Structured output owned by this region.
         confidence (float | Unset): Recognition confidence score (0-1)
         label (str | Unset): Semantic label from layout analysis (e.g., text, title, table)
@@ -47,7 +46,7 @@ class InferenceTextRegion:
     text_start: int | None | Unset = UNSET
     text_end: int | None | Unset = UNSET
     children: list[InferenceTextRegionChildrenItem] | Unset = UNSET
-    tables: list[InferenceTextRegionTablesItem] | Unset = UNSET
+    tables: list[InferenceDocumentTable] | Unset = UNSET
     fields: InferenceTextRegionFieldsType0 | None | Unset = UNSET
     confidence: float | Unset = UNSET
     label: str | Unset = UNSET
@@ -140,9 +139,9 @@ class InferenceTextRegion:
 
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
+        from ..models.inference_document_table import InferenceDocumentTable
         from ..models.inference_text_region_children_item import InferenceTextRegionChildrenItem
         from ..models.inference_text_region_fields_type_0 import InferenceTextRegionFieldsType0
-        from ..models.inference_text_region_tables_item import InferenceTextRegionTablesItem
 
         d = dict(src_dict)
         text = d.pop("text")
@@ -199,11 +198,11 @@ class InferenceTextRegion:
                 children.append(children_item)
 
         _tables = d.pop("tables", UNSET)
-        tables: list[InferenceTextRegionTablesItem] | Unset = UNSET
+        tables: list[InferenceDocumentTable] | Unset = UNSET
         if _tables is not UNSET:
             tables = []
             for tables_item_data in _tables:
-                tables_item = InferenceTextRegionTablesItem.from_dict(tables_item_data)
+                tables_item = InferenceDocumentTable.from_dict(tables_item_data)
 
                 tables.append(tables_item)
 

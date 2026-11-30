@@ -400,7 +400,7 @@ pub const Destination = struct {
         if (byte_range.end.len != 0 and std.mem.order(u8, byte_range.start, byte_range.end) != .lt) return error.InvalidRange;
         const lower = try internal_keys.documentRangeLowerAlloc(alloc, byte_range.start);
         defer alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try internal_keys.documentRangeUpperAlloc(alloc, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
         defer if (upper) |buf| alloc.free(buf);
         var after: ?[]u8 = null;
         defer if (after) |key| alloc.free(key);
@@ -1076,6 +1076,9 @@ pub const MergeCoordinator = struct {
                 .start = donor_range.start,
                 .end = donor_range.end,
             });
+            // Context dependency state (per-document freshness, lineage,
+            // shadows, hints, unapplied inbox) moves with the documents.
+            try self.receiver.db.importContextMergeState(lease.db, .{ .start = donor_range.start, .end = donor_range.end });
         } else {
             var donor_db_options = self.donor_db_options;
             donor_db_options.open_mode = .query_readonly;
@@ -1088,6 +1091,7 @@ pub const MergeCoordinator = struct {
                 .start = donor_range.start,
                 .end = donor_range.end,
             });
+            try self.receiver.db.importContextMergeState(&donor_db, .{ .start = donor_range.start, .end = donor_range.end });
         }
 
         // Publish the watermark only after both documents and artifacts are
@@ -2378,6 +2382,38 @@ test "db merge receiver cleanup retires orphan graph ttl artifacts" {
     const due = try receiver.db.core.store.scanPrefix(alloc, &internal_keys.graph_edge_expiration_index_prefix);
     defer @import("antfly_local_sources").storage_docstore.DocStore.freeResults(alloc, due);
     try std.testing.expectEqual(@as(usize, 0), due.len);
+}
+
+test "db merge receiver keeps its own documents at and past the donor range end" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/db-merge-range-end", .{tmp.sub_path});
+    defer alloc.free(root);
+    var receiver = try Destination.init(alloc, .{ .root_dir = root });
+    defer receiver.deinit();
+    try receiver.db.updateRange(.{ .start = "a", .end = "z" });
+    // "l" is the donor's; the rest begin at or share the prefix of its end.
+    const keys = [_][]const u8{ "l", "m", "m\x00", "m1", "ma", "n" };
+    for (keys) |key| try receiver.db.batch(.{ .writes = &.{.{ .key = key, .value = "{\"v\":1}" }}, .sync_level = .write });
+
+    const page = try receiver.db.mergeDocumentsPage(alloc, .{ .start = "a", .end = "m" }, null);
+    defer {
+        for (page) |row| {
+            alloc.free(row.key);
+            alloc.free(row.value);
+        }
+        alloc.free(page);
+    }
+    try std.testing.expectEqual(@as(usize, 1), page.len);
+    try std.testing.expectEqualStrings("l", page[0].key);
+
+    try receiver.deleteDocsInRange(alloc, .{ .start = "a", .end = "m" });
+    for (keys, 0..) |key, i| {
+        const value = try receiver.db.get(alloc, key);
+        defer if (value) |bytes| alloc.free(bytes);
+        try std.testing.expectEqual(i != 0, value != null);
+    }
 }
 
 test "db merge coordinator bootstraps receiver for donor range" {

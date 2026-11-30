@@ -230,6 +230,7 @@ async function run(env, input, signal, collection, host, trace,readAdmission,req
     const settings = input.op === "latest" ? {} : { ...(["conditional","bounded-journal"].includes(env.METADATA_ROOT_BACKEND)&&["lookup","list","count","search","status"].includes(input.op)?{bounded_manifest_reads:true}:{}), ...(env.NATIVE_READ_STATE==="true"?{native_read_state:true}:{}),...(env.WAL_DOCUMENT_INDEX==="true"?{wal_document_index:true}:{}), wal_inline_tail:env.WAL_INLINE_TAIL==="true", coarse_probes:Number(input.coarse_probes??env.ANN_COARSE_PROBES??0), enrichment: Boolean(env.EMBEDDING_MODEL), embedding_dimensions: Number(env.EMBEDDING_DIMENSIONS ?? 384), publication_records: publicationBudget,
       publication_lease:preparedPublication?.lease??null,
       reindex_records: Math.min(64, publicationBudget),
+      ...(env.ANTFLY_INDEXES_JSON !== undefined && ["mutate", "publish"].includes(input.op) ? {indexes_json: env.ANTFLY_INDEXES_JSON} : {}),
       enrichment_documents: Number(env.ENRICHMENT_DOCUMENTS ?? 1),
       ...(readAdmission?.nativePlan?{native_read_plan_mode:true,native_read_plan:readAdmission.nativePlan.hint}:{}),
       ...(readAdmission?.nativePreparation?{native_read_plan_mode:true,native_read_plan:readAdmission.nativePreparation.hint,native_read_prepare:readAdmission.nativePreparation.ticket,native_read_spent_bytes:readAdmission.nativePreparation.spentBytes??0}:{}),
@@ -251,6 +252,13 @@ async function run(env, input, signal, collection, host, trace,readAdmission,req
       compaction_max_documents: Number(env.COMPACTION_MAX_DOCUMENTS ?? 1000),
       compaction_max_artifact_bytes: Number(env.COMPACTION_MAX_ARTIFACT_BYTES ?? 4 * 1024 * 1024) };
     const inference = async request => {
+      // Named enrichment assets (#1791): a Workers AI text model serves
+      // generator-style producers; anything else stays pending in Antfly.
+      if (request.task === "asset") {
+        if (!env.ASSET_MODEL?.startsWith("@cf/") || !env.AI_GATEWAY || typeof request.source !== "string" || request.source.length > 65536) throw new Error("HostedAssetCapabilityUnsupported");
+        const result = await env.AI.run(env.ASSET_MODEL, {prompt: request.source}, {gateway: {id: env.AI_GATEWAY}});
+        return {json: {output: typeof result?.response === "string" ? result.response : JSON.stringify(result ?? null)}};
+      }
       if (request.task !== "embedding" || !env.EMBEDDING_MODEL?.startsWith("@cf/") || !env.AI_GATEWAY ||
         request.dimensions !== Number(env.EMBEDDING_DIMENSIONS ?? 384) || !Array.isArray(request.texts) || request.texts.length < 1 || request.texts.length > 64 || request.texts.some(text => typeof text !== "string" || text.length > 16384)) throw new Error("HostedEmbeddingCapabilityUnsupported");
       return {json: await env.AI.run(env.EMBEDDING_MODEL, {text: request.texts}, {gateway: {id: env.AI_GATEWAY}})};

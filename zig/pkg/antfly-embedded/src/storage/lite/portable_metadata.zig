@@ -76,7 +76,7 @@ pub fn tableIndexesJsonFromPortableMetadata(
                     try item.object.put(arena, names[1], entry.value);
                 }
             }
-            inline for (.{ .{ "neighbor_context_json", "neighbor_context" }, .{ "execution_json", "execution" } }) |names| {
+            inline for (.{ .{ "neighbor_context_json", "neighbor_context" }, .{ "execution_json", "execution" }, .{ "seed_json", "seed" } }) |names| {
                 if (item.object.fetchOrderedRemove(names[0])) |entry| {
                     if (entry.value != .string or item.object.contains(names[1])) return error.InvalidBackupRequest;
                     if (entry.value.string.len > 0) {

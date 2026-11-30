@@ -108,6 +108,7 @@ pub const AntflyRootImports = struct {
     reranking_openapi: *std.Build.Module,
     extraction_openapi: *std.Build.Module,
     transcribing: *std.Build.Module,
+    documents: *std.Build.Module,
     reader_config: *std.Build.Module,
     readers: *std.Build.Module,
     extracting: *std.Build.Module,
@@ -190,6 +191,7 @@ pub const AntflyRootImports = struct {
         .{ .name = "antfly_reranking_openapi", .field = "reranking_openapi" },
         .{ .name = "antfly_extraction_openapi", .field = "extraction_openapi" },
         .{ .name = "antfly_transcribing", .field = "transcribing" },
+        .{ .name = "antfly_documents", .field = "documents" },
         .{ .name = "antfly_reader_config", .field = "reader_config" },
         .{ .name = "antfly_readers", .field = "readers" },
         .{ .name = "antfly_extracting", .field = "extracting" },
@@ -332,6 +334,7 @@ pub const AntflyRootImports = struct {
         // Document extraction carries cancellation through this shared contract.
         mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
         self.addImport(mod, "chunking_api_openapi");
+        self.addImport(mod, "documents");
         inline for (.{
             "bloom",            "chunking",           "common_openapi",    "credentials",
             "embeddings",       "embeddings_openapi", "extracting",        "generating",
@@ -434,7 +437,7 @@ pub const AntflyRootImports = struct {
         // Extraction clients carry the caller's request deadline/cancellation.
         mod.addImport("antfly_inference_execution_context", self.inference_execution_context);
         mod.link_libc = link_libc;
-        inline for (.{ "image", "font", "pdf", "json", "scraping", "scraping_openapi", "reader_config", "chunking", "hash", "httpx", "structlog" }) |field| implementation.addImport(mod, field);
+        inline for (.{ "image", "font", "pdf", "json", "scraping", "scraping_openapi", "reader_config", "documents", "chunking", "hash", "httpx", "structlog" }) |field| implementation.addImport(mod, field);
         if (self.pdf_implementation) |raw_pdf| mod.addImport("antfly_pdf", raw_pdf);
         if (self.pdf_native_contract) |contract| mod.addImport("pdf_native_contract", contract);
         if (self.image_native_contract) |contract| mod.addImport("image_native_contract", contract);
@@ -457,6 +460,8 @@ pub const AntflyRootImports = struct {
         mod.addImport("lake_execution_options", self.lake_provider_options);
         mod.addImport("antfly_provision_contract", self.provision_contract);
         inline for (object_runtime_imports) |field| self.addImport(mod, field);
+        // Named enrichment asset producers (#1791) parse extraction schemas.
+        self.addImport(mod, "extraction_openapi");
         addSnowballModule(b, mod);
     }
 

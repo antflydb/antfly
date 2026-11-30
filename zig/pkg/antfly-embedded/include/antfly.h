@@ -168,7 +168,12 @@ typedef struct antfly_open_options {
      * replayed by this admission retry. A successful proof may admit an
      * unchanged tip after the timeout if no lease wait is needed. */
     uint64_t busy_timeout_ms;
-    uint64_t reserved[6];
+    uint64_t reserved[4];
+    /* Optional operator-owned JSON object of inference connections, copied on open. */
+    antfly_slice inference_connections_json;
+#if UINTPTR_MAX == UINT32_MAX
+    uint8_t inference_connections_padding[8];
+#endif
     /* Optional model directory for database enrichments; empty uses default. */
     antfly_slice models_dir;
 } antfly_open_options;
@@ -415,6 +420,13 @@ antfly_error_code antfly_db_batch(
     uint64_t timestamp_ns,
     uint8_t sync_level
 );
+/* request_json is the public batch body ("inserts", "deletes", "transforms"
+ * with per-transform "expected_version", "seed_conflict", "sync_level").
+ * The response reports the committed counts and, when the batch carried
+ * artifact seeds, "seeds": [{key, name, outcome, existing_origin?}], one per
+ * seeded output. Under the default "keep" a differing seed for output that is
+ * already accepted is not applied and reports "conflict"; the rest of the
+ * batch commits. */
 antfly_error_code antfly_db_batch_json(
     antfly_db *db,
     antfly_slice request_json,
@@ -423,15 +435,20 @@ antfly_error_code antfly_db_batch_json(
 /*
  * Binary counterpart to antfly_db_batch_json: request_buf is one length-
  * prefixed buffer instead of a JSON object (format in capi/batch_wire.zig),
- * carrying only writes, deletes, and the sync_level option -- no transforms
- * or graph writes/deletes, which remain JSON-only. All integers are little-
+ * carrying writes, deletes, transforms (version 2) and the sync_level
+ * option; graph writes/deletes remain JSON-only. All integers are little-
  * endian and fixed width:
- *   u32 magic ("AFBW" = 0x41464257), u16 version (1),
+ *   u32 magic ("AFBW" = 0x41464257), u16 version (1 or 2),
  *   u8 sync_level (0 propose, 1 write, 2 full_text, 3 enrichments,
  *     4 full_index), u8 reserved (0),
  *   u32 write_count, u32 delete_count,
  *   write_count * { u32 key_len, key bytes, u32 value_len, value bytes },
- *   delete_count * { u32 key_len, key bytes }.
+ *   delete_count * { u32 key_len, key bytes },
+ *   version 2 only: u32 transforms_len, transforms bytes -- the JSON batch
+ *     "transforms" array (with per-transform "expected_version"), parsed by
+ *     the same codec as antfly_db_batch_json; 0 means none.
+ * As with antfly_db_batch_json, the response carries "seeds", the per-item
+ * outcomes of any artifact seeds the batch carried.
  * Decoding never copies key/value bytes out of request_buf, so, like every
  * antfly_slice, it must stay valid for the duration of this call; out is an
  * ordinary owned antfly_buffer the caller frees with antfly_buffer_free.
@@ -531,6 +548,12 @@ antfly_error_code antfly_db_set_schema_json(antfly_db *db, antfly_slice schema_j
 antfly_error_code antfly_db_run_until_idle(antfly_db *db);
 antfly_error_code antfly_db_run_until_idle_json(antfly_db *db, antfly_buffer *out);
 antfly_error_code antfly_db_pending_work_stats_json(antfly_db *db, antfly_buffer *out);
+/* Migration progress for artifact seeding: per-enrichment output counts by
+ * origin (seeded, generated, external, pending) over one page of at most
+ * `limit` documents starting at `from_key` (inclusive). The response is
+ * {"documents":n,"next":key|null,"enrichments":[{name,kind,seeded,generated,
+ * external,pending}]}; page with `next` until it is null and sum. */
+antfly_error_code antfly_db_artifact_origin_counts_json(antfly_db *db, antfly_slice from_key, uint32_t limit, antfly_buffer *out);
 antfly_error_code antfly_db_replay_generated_enrichments_json(antfly_db *db, antfly_buffer *out);
 antfly_error_code antfly_db_list_indexes_json(antfly_db *db, antfly_buffer *out);
 /** Render a durable resolver's key without writes. Mention JSON: {"text","label"}.
@@ -672,6 +695,24 @@ antfly_error_code antfly_db_create_table_json(antfly_db *db, antfly_slice table_
 antfly_error_code antfly_db_open_table(antfly_db *db, antfly_slice table_name, antfly_db **out_table);
 antfly_error_code antfly_db_drop_table(antfly_db *db, antfly_slice table_name);
 antfly_error_code antfly_db_list_tables_json(antfly_db *db, antfly_buffer *out);
+
+/* Context-source dependencies (enrichment `context_sources`).
+ * antfly_db_artifact_dependencies_json returns
+ * {"freshness":{state,generation,published_generation,version,
+ * validated_through,input_fingerprint,rebuild,reasons,...}|null,
+ * "subscriptions":n,"versions":[manifest...]} for one document artifact,
+ * newest retained lineage manifest first. Freshness (current, stale, failed,
+ * pending) is reported separately from rebuild execution state.
+ * antfly_db_dependency_impact_json takes
+ * {"table","key","revision"?,"traversal":"direct"|"transitive","max_depth","limit"}
+ * and returns retained dependent output versions plus live downstream
+ * candidates with paths; "complete" is false whenever a budget was reached.
+ * A dependency establishes possible impact, not that regenerated bytes differ.
+ * antfly_db_refresh_context_dependencies delivers pending change notices,
+ * drains due debounced rebuilds, and advances shadow backfill. */
+antfly_error_code antfly_db_artifact_dependencies_json(antfly_db *db, antfly_slice doc_key, antfly_slice artifact_name, antfly_buffer *out);
+antfly_error_code antfly_db_dependency_impact_json(antfly_db *db, antfly_slice request_json, antfly_buffer *out);
+antfly_error_code antfly_db_refresh_context_dependencies(antfly_db *db);
 
 /* Describe binds without executing; returns columns and parameter_types. */
 antfly_error_code antfly_db_sql_describe_json(antfly_db *db, antfly_slice request_json, antfly_buffer *out);

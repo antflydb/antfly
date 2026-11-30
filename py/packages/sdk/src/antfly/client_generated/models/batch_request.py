@@ -7,6 +7,7 @@ from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
 from ..models.commit_requires import CommitRequires
+from ..models.seed_conflict_policy import SeedConflictPolicy
 from ..models.sync_level import SyncLevel
 from ..types import UNSET, Unset
 
@@ -63,6 +64,23 @@ class BatchRequest:
                 - Use consistent key naming schemes (e.g., "user:123", "article:456")
                 - Key length affects storage and performance - keep them reasonably short
                 - Keys are sorted lexicographically, so choose prefixes that support range scans
+
+                Artifact seeds: a document may carry existing results for its named
+                enrichments beside its source fields, under `_artifacts.<name>`
+                (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>`
+                (chunk collections, an array of `ChunkSeed`). Seeds are stripped
+                from the stored document, bound atomically to this source version,
+                and published as that enrichment's accepted output without invoking
+                its producer. Unseeded outputs are generated as usual. Invalid
+                seeds, names that match no enrichment of the document, and seeds a
+                producer cannot accept reject the batch; they never fall back to
+                inference silently. A document carrying only seeds is rejected; use
+                a transform with `expected_version` to seed an existing document.
+
+                Chains seed in one write: an asset, the chunks of that asset (bound
+                to the seeded output) and the vectors of those chunks are all
+                accepted together, as are a document extraction and the
+                unit-scoped chunks of its units.
                  Example: {'user:123': {'name': 'John Doe', 'email': 'john@example.com', 'age': 30, 'tags': ['customer',
                 'premium']}, 'user:456': {'name': 'Jane Smith', 'email': 'jane@example.com', 'age': 25, 'tags': ['customer']}}.
             deletes (list[str] | Unset): Array of document IDs to delete. Documents are removed from all indexes.
@@ -88,6 +106,24 @@ class BatchRequest:
                  Example: [{'key': 'article:123', 'operations': [{'op': '$inc', 'path': '$.views', 'value': 1}, {'op': '$set',
                 'path': '$.lastViewed', 'value': '2026-07-28T12:00:00Z'}]}, {'key': 'user:456', 'operations': [{'op':
                 '$addToSet', 'path': '$.tags', 'value': 'vip'}]}].
+            seed_conflict (SeedConflictPolicy | Unset): What a seed does when the enrichment already has accepted output for
+                the same input (same source version, producer and configuration)
+                that differs from the seed. `keep` leaves the accepted output in
+                place and the rest of the write commits; the item is reported as
+                `conflict` with the existing output's origin. Identical output is
+                reported `unchanged`. `replace` publishes the seed. Embedded and Lite
+                batches return these outcomes in the batch response (`seeds`); on a
+                server, plan the batch with `validate_only` to see them before
+                writing. A document or transform may set its own
+                policy with the reserved `_seed_conflict` member, which wins over the
+                request. During distributed transaction resolution a conflict never
+                fails: the existing output is kept.
+            validate_only (bool | Unset): Plan the batch's artifact seeds without writing anything. Each
+                seeded insert or transform is planned by its owning shard with the
+                write's exact producer preparation; the response (200,
+                `SeedPlanResponse`) reports one outcome per seeded output, and
+                items the write would reject are reported as `rejected` with the
+                error instead of failing the request.
             commit_requires (CommitRequires | Unset): Admission prerequisite independent of sync_level. Explicit none
                 commits the
                 source without precomputing enrichments. direct_enrichments requires eligible
@@ -125,6 +161,8 @@ class BatchRequest:
     inserts: BatchRequestInserts | Unset = UNSET
     deletes: list[str] | Unset = UNSET
     transforms: list[Transform] | Unset = UNSET
+    seed_conflict: SeedConflictPolicy | Unset = UNSET
+    validate_only: bool | Unset = UNSET
     commit_requires: CommitRequires | Unset = UNSET
     sync_level: SyncLevel | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -145,6 +183,12 @@ class BatchRequest:
                 transforms_item = transforms_item_data.to_dict()
                 transforms.append(transforms_item)
 
+        seed_conflict: str | Unset = UNSET
+        if not isinstance(self.seed_conflict, Unset):
+            seed_conflict = self.seed_conflict.value
+
+        validate_only = self.validate_only
+
         commit_requires: str | Unset = UNSET
         if not isinstance(self.commit_requires, Unset):
             commit_requires = self.commit_requires.value
@@ -162,6 +206,10 @@ class BatchRequest:
             field_dict["deletes"] = deletes
         if transforms is not UNSET:
             field_dict["transforms"] = transforms
+        if seed_conflict is not UNSET:
+            field_dict["seed_conflict"] = seed_conflict
+        if validate_only is not UNSET:
+            field_dict["validate_only"] = validate_only
         if commit_requires is not UNSET:
             field_dict["commit_requires"] = commit_requires
         if sync_level is not UNSET:
@@ -193,6 +241,15 @@ class BatchRequest:
 
                 transforms.append(transforms_item)
 
+        _seed_conflict = d.pop("seed_conflict", UNSET)
+        seed_conflict: SeedConflictPolicy | Unset
+        if isinstance(_seed_conflict, Unset):
+            seed_conflict = UNSET
+        else:
+            seed_conflict = SeedConflictPolicy(_seed_conflict)
+
+        validate_only = d.pop("validate_only", UNSET)
+
         _commit_requires = d.pop("commit_requires", UNSET)
         commit_requires: CommitRequires | Unset
         if isinstance(_commit_requires, Unset):
@@ -211,6 +268,8 @@ class BatchRequest:
             inserts=inserts,
             deletes=deletes,
             transforms=transforms,
+            seed_conflict=seed_conflict,
+            validate_only=validate_only,
             commit_requires=commit_requires,
             sync_level=sync_level,
         )

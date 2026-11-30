@@ -58,7 +58,12 @@ test "mutation plan retains JSON null provenance for batch and transaction write
     var plan = try prepare(alloc, &writes, &.{}, &.{}, &.{});
     defer plan.deinit(alloc);
     try std.testing.expectEqualStrings("payload", plan.writes[0].json_null_fields[0]);
-    try std.testing.expectError(error.UnsupportedTransformOperation, prepare(alloc, &writes, &.{}, &.{.{ .key = "row", .operations = &.{} }}, &.{}));
+    // A transform keeps the provenance of the columns its snapshot declares JSON.
+    const snapshot: ReadSnapshot = .{ .json_columns = &.{"payload"} };
+    var transformed = try prepare(alloc, &writes, &.{}, &.{.{ .key = "row", .operations = &.{} }}, &snapshot);
+    defer transformed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), transformed.writes[0].json_null_fields.len);
+    try std.testing.expectEqualStrings("payload", transformed.writes[0].json_null_fields[0]);
 }
 
 test "mutation plan frees graph and document effects at every allocation failure" {

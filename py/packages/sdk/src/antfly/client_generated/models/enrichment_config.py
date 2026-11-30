@@ -12,8 +12,11 @@ from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
     from ..models.chunker_config import ChunkerConfig
+    from ..models.enrichment_config_context_sources import EnrichmentConfigContextSources
     from ..models.enrichment_neighbor_context_config import EnrichmentNeighborContextConfig
     from ..models.enrichment_producer_config import EnrichmentProducerConfig
+    from ..models.enrichment_refresh_config import EnrichmentRefreshConfig
+    from ..models.enrichment_seed_mapping import EnrichmentSeedMapping
     from ..models.execution_policy import ExecutionPolicy
     from ..models.grouped_artifact_source import GroupedArtifactSource
     from ..models.prior_artifact_context import PriorArtifactContext
@@ -26,7 +29,12 @@ T = TypeVar("T", bound="EnrichmentConfig")
 @_attrs_define
 class EnrichmentConfig:
     """Inline managed enrichment definition. Enrichments materialize generated artifacts before indexing and may target
-    source rows or previously generated artifact streams.
+    source rows or previously generated artifact streams. An asset enrichment with no producer and no input (no field,
+    template or source artifact) is maintained outside Antfly: only artifact seeds write it (`_artifacts.<name>` or its
+    `seed` field mapping). Its seeds bind to no input, so they are accepted unconditionally, a differing value always
+    replaces the stored one, a seed-only transform needs no `expected_version`, and source rewrites keep it. Reads
+    report it with `origin: external`. Chunk collections and asset producers may consume it: they bind to its seeded
+    bytes and are regenerated when a seed changes them. Full-text projection of the asset itself may not.
 
         Attributes:
             name (str): Stable generated artifact name.
@@ -66,6 +74,28 @@ class EnrichmentConfig:
                 key. A conceptualizer enrichment on an entities table can thereby ground its abstractions in adjacent facts
                 ("started_by -> John Andrew Rice"). The sampled block participates in the producer's skip state, so a changed
                 adjacency re-runs the producer.
+            context_sources (EnrichmentConfigContextSources | Unset): Named cross-document context consumed by this asset
+                producer, rendered as a canonical `{"context":{<name>:...}}` block appended to the producer input and folded
+                into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match,
+                deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact;
+                unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt
+                text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where
+                context sources are declared through the artifact enrichment endpoint (not inline at table creation) and
+                admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the
+                declaring principal: it must be able to read every source table, and its row filter on each is conjoined into
+                query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph
+                operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the
+                enrichment to re-capture changed policies.
+            seed (EnrichmentSeedMapping | Unset): Accepts an existing result for this enrichment from an ordinary field
+                of the written record instead of invoking its producer (artifact
+                seeding). The mapped field stays an ordinary document field; its value
+                is decoded like an explicit `_artifacts.<name>` or `_chunks.<name>`
+                seed and bound to the same source version. An explicit seed in the
+                write wins over the mapping. The mapping is not part of the
+                enrichment's artifact identity: adding or changing it never rebuilds
+                existing output.
+            refresh (EnrichmentRefreshConfig | Unset): Rebuild policy for context-source invalidation. Invalidation (stale
+                freshness) is always reported immediately; debounce only coalesces rebuild work.
             execution (ExecutionPolicy | Unset): Non-semantic execution policy for one producer or index maintenance
                 operation. Updates persist separately from the frozen publication catalog and affect future invocations without
                 invalidating accepted artifacts. To retry incomplete extraction or regenerate accepted output, explicitly use
@@ -110,6 +140,9 @@ class EnrichmentConfig:
     producer: EnrichmentProducerConfig | Unset = UNSET
     producer_json: str | Unset = UNSET
     neighbor_context: EnrichmentNeighborContextConfig | Unset = UNSET
+    context_sources: EnrichmentConfigContextSources | Unset = UNSET
+    seed: EnrichmentSeedMapping | Unset = UNSET
+    refresh: EnrichmentRefreshConfig | Unset = UNSET
     execution: ExecutionPolicy | Unset = UNSET
     transcriber: TranscriberEnrichmentConfig | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
@@ -165,6 +198,18 @@ class EnrichmentConfig:
         if not isinstance(self.neighbor_context, Unset):
             neighbor_context = self.neighbor_context.to_dict()
 
+        context_sources: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.context_sources, Unset):
+            context_sources = self.context_sources.to_dict()
+
+        seed: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.seed, Unset):
+            seed = self.seed.to_dict()
+
+        refresh: dict[str, Any] | Unset = UNSET
+        if not isinstance(self.refresh, Unset):
+            refresh = self.refresh.to_dict()
+
         execution: dict[str, Any] | Unset = UNSET
         if not isinstance(self.execution, Unset):
             execution = self.execution.to_dict()
@@ -215,6 +260,12 @@ class EnrichmentConfig:
             field_dict["producer_json"] = producer_json
         if neighbor_context is not UNSET:
             field_dict["neighbor_context"] = neighbor_context
+        if context_sources is not UNSET:
+            field_dict["context_sources"] = context_sources
+        if seed is not UNSET:
+            field_dict["seed"] = seed
+        if refresh is not UNSET:
+            field_dict["refresh"] = refresh
         if execution is not UNSET:
             field_dict["execution"] = execution
         if transcriber is not UNSET:
@@ -225,8 +276,11 @@ class EnrichmentConfig:
     @classmethod
     def from_dict(cls: type[T], src_dict: Mapping[str, Any]) -> T:
         from ..models.chunker_config import ChunkerConfig
+        from ..models.enrichment_config_context_sources import EnrichmentConfigContextSources
         from ..models.enrichment_neighbor_context_config import EnrichmentNeighborContextConfig
         from ..models.enrichment_producer_config import EnrichmentProducerConfig
+        from ..models.enrichment_refresh_config import EnrichmentRefreshConfig
+        from ..models.enrichment_seed_mapping import EnrichmentSeedMapping
         from ..models.execution_policy import ExecutionPolicy
         from ..models.grouped_artifact_source import GroupedArtifactSource
         from ..models.prior_artifact_context import PriorArtifactContext
@@ -301,6 +355,27 @@ class EnrichmentConfig:
         else:
             neighbor_context = EnrichmentNeighborContextConfig.from_dict(_neighbor_context)
 
+        _context_sources = d.pop("context_sources", UNSET)
+        context_sources: EnrichmentConfigContextSources | Unset
+        if isinstance(_context_sources, Unset):
+            context_sources = UNSET
+        else:
+            context_sources = EnrichmentConfigContextSources.from_dict(_context_sources)
+
+        _seed = d.pop("seed", UNSET)
+        seed: EnrichmentSeedMapping | Unset
+        if isinstance(_seed, Unset):
+            seed = UNSET
+        else:
+            seed = EnrichmentSeedMapping.from_dict(_seed)
+
+        _refresh = d.pop("refresh", UNSET)
+        refresh: EnrichmentRefreshConfig | Unset
+        if isinstance(_refresh, Unset):
+            refresh = UNSET
+        else:
+            refresh = EnrichmentRefreshConfig.from_dict(_refresh)
+
         _execution = d.pop("execution", UNSET)
         execution: ExecutionPolicy | Unset
         if isinstance(_execution, Unset):
@@ -335,6 +410,9 @@ class EnrichmentConfig:
             producer=producer,
             producer_json=producer_json,
             neighbor_context=neighbor_context,
+            context_sources=context_sources,
+            seed=seed,
+            refresh=refresh,
             execution=execution,
             transcriber=transcriber,
         )
