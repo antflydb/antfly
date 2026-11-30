@@ -2239,7 +2239,7 @@ pub const Frame = struct {
     claim_nonce: u64 = 0,
     retired: bool = false,
     managed_terminal_evidence: @import("backend_operation.zig").TerminalEvidence = .{},
-    private_decoder_drained: bool = false,
+    managed_metal_drained: bool = false,
     stats: Stats = .{},
     scope_backends: usize = 0,
     scope_cleanup: @import("cleanup_context.zig").Context = .{},
@@ -2469,7 +2469,7 @@ pub const Frame = struct {
                     proven = true;
                 };
             };
-            if (!proven and kind == .metal and self.pool.backends.len == 1 and self.private_decoder_drained) proven = true;
+            if (!proven and kind == .metal and self.managed_metal_drained) proven = true;
             if (!proven and kind == .metal and self.pool.backends.len == 1) {
                 const backend = self.pool.backends[0];
                 try self.managed_terminal_evidence.validateTerminal(.{ .context = backend.ptr, .table = backend.vtable });
@@ -2714,14 +2714,35 @@ pub const Frame = struct {
     pub fn finish(self: *Frame) !Stats {
         return self.finishWithCleanup(.{});
     }
+    fn managedMetalDrainTarget(self: *const Frame) ?*const ops.ComputeBackend {
+        const pool = self.pool;
+        if (self.prepared_program and pool.private_decoder_program and pool.backends.len == 1 and pool.backends[0].kind() == .metal)
+            return &pool.backends[0];
+        if (self.scope_backends != pool.backends.len or self.scope_cleanup.operation == null or
+            !pool.metal_frame_dispatch or !pool.requiresManagedExecution() or pool.replay_backend != null or
+            pool.transfers.len != 0 or pool.completeOwnedPayload() == null) return null;
+        const owner = pool.coverage_backend orelse return null;
+        // Imported partitions can register an idle CPU fallback. Only the
+        // attested Metal receiver may own device work in this failed frame.
+        var receiver: ?*const ops.ComputeBackend = null;
+        for (pool.backends) |*backend| switch (backend.kind()) {
+            .native => {},
+            .metal => {
+                if (receiver != null or backend.ptr != owner.ptr or backend.vtable != owner.vtable) return null;
+                receiver = backend;
+            },
+            else => return null,
+        };
+        return receiver;
+    }
     pub fn finishWithCleanup(self: *Frame, cleanup: @import("cleanup_context.zig").Context) !Stats {
         if (comptime @import("build_options").enable_metal) {
-            if (self.retired and self.prepared_program and self.pool.private_decoder_program and self.pool.backends.len == 1 and self.pool.backends[0].kind() == .metal) {
+            if (self.retired) if (self.managedMetalDrainTarget()) |backend| {
                 const operation = self.scope_cleanup.operation orelse return error.PhysicalCompletionUnavailable;
                 const graph = self.pool.coverage_graph orelse return error.PhysicalCompletionUnavailable;
-                try @import("../ops/metal_compute.zig").MetalCompute.drainPrivateDecoderFrame(&self.pool.backends[0], graph, operation);
-                self.private_decoder_drained = true;
-            }
+                try @import("../ops/metal_compute.zig").MetalCompute.drainManagedFrame(backend, graph, operation);
+                self.managed_metal_drained = true;
+            };
         }
         try self.releaseRegionClaimsChecked();
         if (self.prepared_program) {

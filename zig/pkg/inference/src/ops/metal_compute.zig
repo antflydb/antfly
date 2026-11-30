@@ -1055,7 +1055,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         if (metal_runtime.hasSubmittedFrame(runtime)) try metal_runtime.waitFrame(runtime);
     }
-    pub fn drainPrivateDecoderFrame(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, operation: operation_mod.Borrowed) !void {
+    pub fn drainManagedFrame(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, operation: operation_mod.Borrowed) !void {
         if (!operationAccepts(cb.vtable)) return error.BackendOperationChanged;
         try operation.validate(.{ .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .program = graph, .mode = .managed });
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));

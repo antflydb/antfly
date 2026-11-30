@@ -4837,6 +4837,37 @@ fn checkInteriorQkv(comptime rows: usize) !void {
         const data: [rows * width]f32 = @splat(value);
         var host = try @import("../backends/tensor.zig").Tensor.initFloat32(a, "x", &.{ rows, width }, &data);
         defer host.deinit();
+        if (rows > 1 and held != null) {
+            // The concrete weight can change after route preparation and after
+            // earlier commands have entered the same frame.
+            for ([_]bool{ false, true }) |submit| {
+                var pending = switch (try routes.claimRegions(a, null, &facts)) {
+                    .ready => |set| set,
+                    else => return error.MissingPreparedRegionClaims,
+                };
+                defer pending.releaseUnsubmitted();
+                var cleanup = try @import("cleanup_owner.zig").Owner.beginOutsideCleanup();
+                defer cleanup.finishAfterUnlock();
+                var op = try @import("backend_operation.zig").enter(cb, executable.graph, null, .managed);
+                defer op.deinitChecked() catch unreachable;
+                try std.testing.expect(try op.bindCleanupEpoch(cleanup.epoch().?));
+                const current = @import("cleanup_context.zig").Context{ .operation = op.token(), .boundary = cleanup.epoch() };
+                const frame = (try routes.pool.acquirePreparedWithRegionsAndOperation(null, null, &pending, executable.graph, op.token())) orelse return error.MissingPreparedFrame;
+                try frame.beginWithCleanup(current);
+                try std.testing.expect(try cb.decoderRuntimeBeginFrame());
+                const previous = try cb.add(weights[0].value, weights[1].value);
+                defer cb.free(previous);
+                var input_facts: [4]route.Binding = undefined;
+                for (installed.owner.input_nodes, &input_facts) |node, *fact| fact.* = routes.pool.selection.?.binding(routes.pool, node, &facts);
+                const wrong = [_]@import("../ops/ops.zig").CT{ weights[0].value, weights[1].value, weights[0].value, weights[2].value };
+                try std.testing.expectError(error.PreparedRegionBindingChanged, frame.executeRegion(installed, &input_facts, &wrong));
+                try std.testing.expect(frame.retired);
+                if (submit) try cb.decoderRuntimeSubmitFrame();
+                _ = try frame.finishWithCleanup(current);
+                try std.testing.expect(!cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame());
+                try op.finish();
+            }
+        }
         var claims = switch (try routes.claimRegions(a, null, &facts)) {
             .ready => |owned| owned,
             else => return error.MissingPreparedRegionClaims,

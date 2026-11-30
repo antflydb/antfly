@@ -4704,3 +4704,52 @@ Metal also covered Inkling short text and both images. The release binary SHA-25
 was `4bfdc5d257df0de8415ed92533409d5053e4fe80d3aed77836985f50366632c5`.
 These single requests verify output parity. Warm latency comparisons are in the
 table above.
+
+### Assigned Metal QKV and mapped CPU handoff at `a2621684c5`
+
+A Metal frame can now publish three ordered dense F32 query, key and value
+projections through one assigned region, including when later operations consume
+the projections. Selection checks the ordinary projection slots and immutable
+weight identities. Multirow execution also needs the existing packed schedule
+and an operation with a live cleanup epoch. Cold preparation funds missing
+packs outside the numerical lane. A denied pack leaves its bytes available
+for ordinary execution. A caller reusing an explicitly prepared route without
+the required epoch receives an error before acquiring a frame.
+
+On M4 Max, the one-row and 128-row fixtures verified all three projections
+and a downstream sum across two different inputs while retaining the first
+result. The 128-row case also exhausted the shared admission budget, verified
+rollback, and reused the subsequently funded pack. A strided Native encoder
+activation now gathers directly into newly allocated Metal shared storage.
+The real ONNX stage fixture preserved the transposed values with a one-byte
+encoder staging budget and reported zero temporary host bytes. Independent
+Native receivers can borrow the canonical Native tensor representation.
+A foreign callback table reporting the same backend kind requires an explicit
+transfer. All ten selected CPU/Metal checks passed, including the independent
+Whisper stages. The wasm32 build and all 96 browser compute tests passed.
+On Spark GB10 all seven selected CUDA/Native tests passed, including the real
+ONNX handoff, bounded decoder drain, and declared projection scratch.
+
+An optimized M4 Max microbenchmark compared the ordinary partition route with
+the assigned region in the same binary. Both arms consumed the same host input,
+retained an earlier result, and read and checked all four outputs. Four runs
+used AA, AB, BA and BB order with four warmups and twelve observations per arm.
+The pooled mixed-order sample has 96 observations per route and shape.
+
+| Dense F32 input | Ordinary median / p95 | Assigned median / p95 |
+| --- | ---: | ---: |
+| 1 row × 64 | 725.5 / 830 µs | 737 / 854 µs |
+| 128 rows × 128 | 1,034.5 / 1,363 µs | 690 / 904 µs |
+
+For 128 rows, the assigned route reduced median time by 33.3% in this fixture.
+Its same-route control medians were 688.5 and 693 µs. The one-row mixed orders
+disagreed on direction, and its assigned-only medians were 679.5 and 631.5 µs.
+These measurements include graph execution and output readback for the fixture.
+
+The follow-up fault-injection test changed a concrete weight after route
+selection and queued real work in the same Metal frame. It exercised both
+cancellation of a recording command and retirement of a submitted command.
+After each error the provider had no active or submitted frame. The same
+executable then served its next input and preserved the earlier held outputs.
+Eight focused checks passed on M4 Max. The cleanup applies when the complete
+frame has one attested Metal receiver, including with an idle CPU fallback.
