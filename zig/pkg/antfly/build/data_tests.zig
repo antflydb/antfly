@@ -131,6 +131,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "data runtime startup catch-up retains deferred inspection despite clean cached status",
         "data runtime provisioned root refresh spawn failure preserves retry bookkeeping",
         "data runtime background maintenance is due for dense posting cadence without lsm debt",
+        "data runtime lsm maintenance shutdown releases the reservation before posting repair",
         "remote metadata source pins one cluster incarnation across cache invalidation",
         "remote metadata source restore staging authority binds every owner read",
         "remote table descriptors prefer ordered peers before legacy fallback",

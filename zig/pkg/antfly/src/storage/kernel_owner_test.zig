@@ -2543,6 +2543,47 @@ test "opaque storage owner performs coarse batch and query on one live DB" {
     );
 }
 
+test "linked storage context stops optional maintenance for its own live owners" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(root);
+    const other_path = try std.fs.path.join(alloc, &.{ root, "other" });
+    defer alloc.free(other_path);
+    const path = try std.fs.path.join(alloc, &.{ root, "stopping" });
+    defer alloc.free(path);
+
+    var stopping: client.Context = .{};
+    try stopping.ensure();
+    defer stopping.deinit();
+    var other: client.Context = .{};
+    try other.ensure();
+    defer other.deinit();
+    var first = try client.Owner.open(.{ .context = stopping.handle, .path = .fromSlice(path), .table_name = .fromSlice("docs"), .group_id = 1 });
+    defer first.deinit();
+    var second = try client.Owner.open(.{ .context = other.handle, .path = .fromSlice(other_path), .table_name = .fromSlice("docs"), .group_id = 2 });
+    defer second.deinit();
+
+    _ = try first.maintenance("docs", .lsm_step_best_effort);
+    stopping.stopPhysicalMaintenance();
+    stopping.stopPhysicalMaintenance();
+    try std.testing.expectError(error.Canceled, first.maintenance("docs", .lsm_step_best_effort));
+    try std.testing.expectError(error.Canceled, first.maintenance("docs", .lsm_step));
+    _ = try second.maintenance("docs", .lsm_step);
+    _ = try second.maintenance("docs", .lsm_step_best_effort);
+
+    var acknowledged = try first.batchJson("docs",
+        \\{"inserts":{"a":{"value":"committed"}},"sync_level":"write"}
+    );
+    defer acknowledged.deinit();
+    var result = try first.lookupJson("docs",
+        \\{"key":"a"}
+    );
+    defer result.deinit();
+    try std.testing.expect(std.mem.indexOf(u8, result.bytes(), "committed") != null);
+}
+
 test "opaque storage owner validates ABI and destruction is idempotent" {
     var invalid_context: ?*anyopaque = undefined;
     try std.testing.expectEqual(

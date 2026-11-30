@@ -507,6 +507,7 @@ pub const VTable = struct {
     getSchemaJson: *const fn (self: *DB, alloc: Allocator) Outcome(?[]u8),
     primaryDocCount: *const fn (self: *DB, alloc: Allocator) Outcome(u64),
     getEnrichment: *const fn (self: *DB, alloc: Allocator, kind: types.EnrichmentKind, name: []const u8) Outcome(?types.EnrichmentConfig),
+    runScheduledLsmMaintenanceStep: *const fn (self: *DB, primary_only: bool) Outcome(bool),
     runLsmMaintenanceStep: *const fn (self: *DB) Outcome(bool),
     constraintValidationStatus: *const fn (self: *DB) Outcome(DB.ConstraintValidationStatus),
     validateConstraintsStep: *const fn (self: *DB, budget: @import("db/relational_constraint_jobs.zig").Budget) Outcome(bool),

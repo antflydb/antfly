@@ -5823,6 +5823,9 @@ pub const DataServer = struct {
     owner_apply_control_lease: ?backend_runtime_mod.BackendRuntime.WorkerLease = null,
     storage_kernel_context: ?StorageKernelContext = null,
     borrowed_storage_kernel_context: ?*anyopaque = null,
+    /// Set by the process owner when this server drives the whole process shutdown.
+    /// An ordinary borrower must leave other users of the shared context running.
+    stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     replica_catalog_path: ?[]const u8 = null,
@@ -9811,11 +9814,23 @@ pub const DataServer = struct {
         );
     }
 
+    pub fn stopPhysicalMaintenance(self: *DataServer) void {
+        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        if (comptime linked_storage) {
+            if (self.storage_kernel_context) |context| {
+                context.stopPhysicalMaintenance();
+            } else if (self.stops_borrowed_context_on_shutdown) {
+                const context: StorageKernelContext = .{ .handle = self.borrowed_storage_kernel_context };
+                context.stopPhysicalMaintenance();
+            }
+        }
+    }
+
     /// Publish every long-lived DataServer owner stop without joining it.
     /// A deployment using one borrowed deterministic scheduler calls this,
     /// drives the scheduler to quiescence, and only then calls `deinit`.
     pub fn beginTeardown(self: *DataServer) void {
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        self.stopPhysicalMaintenance();
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
@@ -9838,7 +9853,7 @@ pub const DataServer = struct {
     ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        self.stopPhysicalMaintenance();
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;
         self.background_worker_mutex.unlock();
@@ -10141,6 +10156,7 @@ pub const DataServer = struct {
     }
 
     fn requestLsmMaintenanceBackground(self: *DataServer) !void {
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (!self.hotStandbyOwnerJobCanRun(.compaction_publish)) return;
         const now_ns = self.backgroundMonotonicNs();
         if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) return;
@@ -10374,9 +10390,18 @@ pub const DataServer = struct {
         }
     }
 
+    fn lsmMaintenanceWorkerStopping(self: *const DataServer) bool {
+        return self.lsm_maintenance_stop.load(.acquire) or
+            self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire);
+    }
+
+    fn isLsmMaintenanceShutdown(self: *const DataServer, err: anyerror) bool {
+        return (err == error.Canceled or err == error.Cancelled) and self.lsmMaintenanceWorkerStopping();
+    }
+
     fn lsmMaintenanceWorkerMain(self: *DataServer) void {
         var consecutive_lock_deferrals: usize = 0;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsmMaintenanceWorkerStopping()) {
             const now_ns = self.backgroundMonotonicNs();
             if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) {
                 self.sleepLsmMaintenanceWorker();
@@ -10409,6 +10434,7 @@ pub const DataServer = struct {
                 self.runtime_status_dirty.store(true, .release);
                 self.markStoreStatusDirtyImmediate();
                 const vector_steps = live_write_source.runVectorBlockMaintenanceRoundBestEffort() catch |err| blk: {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("vector block maintenance round failed: {}", .{err});
                     self.runtime_status_dirty.store(true, .release);
                     self.markStoreStatusDirtyImmediate();
@@ -10423,6 +10449,7 @@ pub const DataServer = struct {
                     self.markStoreStatusDirtyImmediate();
                 }
             }
+            if (self.lsmMaintenanceWorkerStopping()) break;
             if (self.resourcePressureDefersBackgroundMaintenance()) {
                 self.deferLsmMaintenance(now_ns, lsm_maintenance_worker_pressure_defer_ns);
                 _ = self.lsm_maintenance_capacity_denied.fetchAdd(1, .monotonic);
@@ -10446,8 +10473,9 @@ pub const DataServer = struct {
             var maintenance_progressed_group_count: usize = 0;
             var maintenance_progressed_unscoped = false;
             var steps: usize = 0;
-            while (steps < lsm_maintenance_worker_max_steps_per_wake and !self.lsm_maintenance_stop.load(.acquire)) : (steps += 1) {
+            while (steps < lsm_maintenance_worker_max_steps_per_wake and !self.lsmMaintenanceWorkerStopping()) : (steps += 1) {
                 if (self.work_cost_port) |port| port.charge(.lsm_maintenance_step, 1) catch |err| {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("lsm maintenance work-cost charge failed: {}", .{err});
                     _ = self.lsm_maintenance_failed.fetchAdd(1, .monotonic);
                     break;
@@ -10459,6 +10487,7 @@ pub const DataServer = struct {
                     live_write_source.runLsmMaintenanceRoundDetailed()
                 else
                     live_write_source.runLsmMaintenanceRoundBestEffortDetailed()) catch |err| {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     switch (err) {
                         error.ReadOnly,
                         error.FileNotFound,
@@ -10521,6 +10550,7 @@ pub const DataServer = struct {
                 self.runtime_status_dirty.store(true, .release);
                 self.markStoreStatusDirtyImmediate();
             }
+            if (self.lsmMaintenanceWorkerStopping()) break;
             // Bulk loads can leave leaf postings with stale quantized payloads
             // (deferred splits), which forces exact member scoring on every
             // query that visits them. Drain a bounded amount of that repair
@@ -10528,6 +10558,7 @@ pub const DataServer = struct {
             const posting_now_ns = self.backgroundMonotonicNs();
             if (self.densePostingMaintenanceDue(posting_now_ns)) {
                 const posting = live_write_source.runDensePostingMaintenanceRoundBestEffort() catch |err| blk: {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("dense posting refresh deferred: {}", .{err});
                     break :blk @import("antfly_local_sources").storage_posting_refresh_progress.Progress{ .pending = true };
                 };
@@ -32144,6 +32175,7 @@ pub fn runFromIterator(
             .node_config = if (loaded_config) |*cfg| cfg else null,
         },
     }, metadata_api_urls.urls);
+    data_server.stops_borrowed_context_on_shutdown = process_storage_kernel_context != null;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     if (secret_store_initialized) {
         if (secret_store.native_config) |native| {
@@ -32234,6 +32266,7 @@ pub fn runFromIterator(
         try data_server.ensureHttpRuntime(),
     );
     defer if (health_server) |hs| hs.deinitWithDeadline(supervisor.deadline());
+    defer data_server.stopPhysicalMaintenance();
 
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
@@ -45860,6 +45893,38 @@ fn consumerTests() type {
             try std.testing.expectEqual(@as(u16, 200), admin_status.status);
             try std.testing.expect(std.mem.indexOf(u8, admin_status.body, "\"last_error\":\"HAReplicationRecordMissingTableId\"") != null);
             try std.testing.expect(std.mem.indexOf(u8, admin_status.body, "\"replication_failures_total\":1") != null);
+        }
+
+        test "data runtime lsm maintenance shutdown releases the reservation before posting repair" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init("", catalog, antfly.raft.read_gate.alreadyReadSafeBarrier()),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init("", catalog),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            server.work_cost_port = .{ .ptr = &server, .charge_fn = struct {
+                fn charge(ptr: *anyopaque, _: DataServerWorkKind, _: u64) !void {
+                    const target: *DataServer = @ptrCast(@alignCast(ptr));
+                    target.stopPhysicalMaintenance();
+                    return error.Canceled;
+                }
+            }.charge };
+            server.lsm_maintenance_wake.store(true, .release);
+            server.vector_block_maintenance_next_eligible_ns.store(std.math.maxInt(u64), .release);
+            server.lsmMaintenanceWorkerMain();
+
+            try std.testing.expectEqual(@as(u64, 1), server.lsm_maintenance_started.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.lsm_maintenance_failed.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.dense_posting_maintenance_next_eligible_ns.load(.acquire));
+            try std.testing.expect(!server.lsm_maintenance_active.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.provisioned_storage.resource_manager.sliceStats(.lsm_compaction_work).used_bytes);
         }
 
         test "data runtime lsm maintenance scheduler defers under resource pressure" {

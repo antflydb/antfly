@@ -959,6 +959,11 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     return context;
 }
 
+pub fn storageOwnerContextStopPhysicalMaintenance(context: ?*anyopaque) callconv(.c) void {
+    const owner_context = asStorageOwnerContext(context) orelse return;
+    owner_context.resources.resource_manager.physical_maintenance_stopping.store(true, .release);
+}
+
 pub fn storageOwnerContextDestroy(context: ?*anyopaque) callconv(.c) kernel_owner_abi.Status {
     const owner_context = asStorageOwnerContext(context) orelse return .ok;
     return if (owner_context.deinitIfIdle()) .ok else .busy;
@@ -6649,7 +6654,7 @@ pub fn storageOwnerMaintenance(
     switch (action) {
         .inspect, .inspect_best_effort => {},
         .lsm_step => {
-            out_result.progressed = @intFromBool(handle.db.runLsmMaintenanceStep() catch |err|
+            out_result.progressed = @intFromBool(handle.db.runScheduledLsmMaintenanceStep(false) catch |err|
                 return storageOwnerStatusFromError(err));
         },
         .lsm_step_best_effort => {
