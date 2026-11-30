@@ -158,8 +158,10 @@ Deep web research needs full pages, so the retrieval agent's `fetch` tool (`web_
 
 ## Open work
 
-- A server-owned driver that advances queued jobs in the background, with per-tenant concurrency limits in
-  `request_admission_policy.zig`.
+- Per-tenant concurrency limits for background job passes in `request_admission_policy.zig`. MCP tasks
+  already advance jobs in the background: each authenticated `tasks/get` poll schedules the next bounded pass
+  in the backend runtime lane under the poller's identity (see [MCP.md](MCP.md)). A driver that runs with no
+  request at all still needs a delegated credential model.
 - A reserved Lite namespace for research jobs, and cluster-wide job visibility.
 - A tokenizer-backed budget when the generator's tokenizer is available locally.
 - Writing reports back into a table so research compounds across runs.

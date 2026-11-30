@@ -2734,6 +2734,8 @@ pub const AntflyApiHandler = struct {
             .trusted_principal = ctx.header(http_server_mod.trusted_principal_header),
             .session_id = ctx.header(mcp.session_id_header),
             .last_event_id = ctx.header(mcp.last_event_id_header),
+            .protocol_version = ctx.header(mcp.protocol_version_header),
+            .mcp_method = ctx.header(mcp.method_header),
             .body = body,
         };
         var response = if (is_memory)

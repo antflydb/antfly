@@ -31,11 +31,12 @@ const docstore_mod = @import("antfly_local_sources").storage_docstore;
 const backend_erased = @import("antfly_local_sources").storage_backend_erased;
 const platform_time = @import("antfly_platform").time;
 const research_agent = @import("research_agent.zig");
+const retrieval_agent = @import("retrieval_agent.zig");
 const agent_tools = @import("agent_tools.zig");
 const platform_sync = @import("antfly_platform").sync;
 
 pub const StoreConfig = struct {
-    namespace: enum { research, documents } = .research,
+    namespace: enum { research, documents, retrieval } = .research,
     path: ?[]const u8 = null,
     retention_ms: ?u64 = null,
     /// Jobs per owner that may be queued or running at once.
@@ -130,6 +131,7 @@ pub const Outcome = struct {
 };
 
 const key_prefix = "__api_research_jobs__:";
+const retrieval_key_prefix = "__api_retrieval_jobs__:";
 
 pub const Store = struct {
     alloc: std.mem.Allocator,
@@ -159,7 +161,11 @@ pub const Store = struct {
     const Meta = struct { owner: []u8, active: bool };
 
     fn keyPrefix(self: *const Store) []const u8 {
-        return if (self.cfg.namespace == .documents) "__api_document_runs__:" else key_prefix;
+        return switch (self.cfg.namespace) {
+            .documents => "__api_document_runs__:",
+            .retrieval => retrieval_key_prefix,
+            .research => key_prefix,
+        };
     }
     pub fn durable(self: *const Store) bool {
         return self.opened_store != null or self.runtime != null or self.replicated != null;
@@ -820,6 +826,43 @@ pub fn advanceClaimed(
     }
 }
 
+/// Run a claimed retrieval job in one pass. The stored request is a
+/// non-streaming retrieval agent request; its result is the
+/// RetrievalAgentResult JSON. Transient upstream failures leave the job
+/// queued for the next pass; anything else is terminal.
+pub fn advanceRetrievalClaimed(
+    store: *Store,
+    arena: std.mem.Allocator,
+    query_runner: research_agent.QueryRunner,
+    generator: research_agent.GenerationRunner,
+    claimed: Record,
+) !Record {
+    const Silent = struct {
+        fn emit(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: []const u8) anyerror!void {}
+    };
+    var token: u8 = 0;
+    const response = retrieval_agent.executeWithEventSink(arena, query_runner, generator, claimed.request, .{
+        .sse_only = true,
+        .ptr = &token,
+        .emit_json_fn = Silent.emit,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return store.finish(arena, claimed, .{
+            .state = if (transient(err)) .queued else .failed,
+            .phase = "retrieve",
+            .request = claimed.request,
+            .result = claimed.result orelse "{}",
+            .last_error = @errorName(err),
+        }),
+    };
+    return store.finish(arena, claimed, .{
+        .state = .succeeded,
+        .phase = "done",
+        .request = claimed.request,
+        .result = response.body,
+    });
+}
+
 /// Public ResearchJob JSON for a record. The stored request is not exposed.
 pub fn jobJson(arena: std.mem.Allocator, record: Record) ![]const u8 {
     var object = std.json.ObjectMap.empty;
@@ -996,4 +1039,33 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
+}
+
+test "research job retrieval namespace never recovers research records from a shared root" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const pid: u64 = @intCast(std.posix.system.getpid());
+    const db_path = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/agent-jobs-{d}-{x}", .{ tmp.sub_path, pid, std.testing.random_seed });
+    defer alloc.free(db_path);
+    var arena_impl = std.heap.ArenaAllocator.init(alloc);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    {
+        var research = Store.init(alloc, .{});
+        defer research.deinit();
+        const opened = try alloc.create(OpenedStore);
+        opened.* = try OpenedStore.open(alloc, db_path);
+        try research.attachOpenedStore(opened);
+        alloc.free(try research.create(alloc, "rsj_research", "alice", "q", "{\"query\":\"q\"}"));
+    }
+    var retrieval = Store.init(alloc, .{ .namespace = .retrieval });
+    defer retrieval.deinit();
+    const opened = try alloc.create(OpenedStore);
+    opened.* = try OpenedStore.open(alloc, db_path);
+    try retrieval.attachOpenedStore(opened);
+    try std.testing.expect((try retrieval.load(arena, "rsj_research", "alice")) == null);
+    alloc.free(try retrieval.create(alloc, "rsj_retrieval", "alice", "q", "{\"query\":\"q\",\"queries\":[{\"table\":\"docs\"}]}"));
+    try std.testing.expectEqual(JobState.queued, (try retrieval.load(arena, "rsj_retrieval", "alice")).?.state);
+    try std.testing.expect((try retrieval.load(arena, "rsj_retrieval", "mallory")) == null);
 }

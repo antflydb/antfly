@@ -132,10 +132,49 @@ const DefaultSkillManifest = struct {
     tags: []const []const u8 = &.{ "skill", "workflow" },
     capabilities: []const []const u8,
     representative_queries: []const []const u8,
-    body: []const u8,
+    /// Legacy inline body. Built-in skills ship their markdown in
+    /// `ard/skills/<slug>/` instead; see `default_skill_assets`.
+    body: []const u8 = "",
     admin_only: bool = false,
     required_permission: []const u8 = "none",
 };
+
+/// A supporting file served next to a skill's SKILL.md.
+pub const SkillAssetFile = struct {
+    path: []const u8,
+    content: []const u8,
+};
+
+const DefaultSkillAsset = struct {
+    slug: []const u8,
+    body: []const u8,
+    files: []const SkillAssetFile = &.{},
+};
+
+/// Source-controlled skill markdown. One source serves ARD
+/// (`/ard/v1/skills/{slug}`) and MCP skills (`skill://antfly/{slug}/...`).
+const default_skill_assets = [_]DefaultSkillAsset{
+    .{ .slug = "antfly-query-builder", .body = @embedFile("ard/skills/antfly-query-builder/SKILL.md") },
+    .{
+        .slug = "antfly-retrieval",
+        .body = @embedFile("ard/skills/antfly-retrieval/SKILL.md"),
+        .files = &.{.{ .path = "references/hierarchy.md", .content = @embedFile("ard/skills/antfly-retrieval/references/hierarchy.md") }},
+    },
+    .{ .slug = "antfly-research", .body = @embedFile("ard/skills/antfly-research/SKILL.md") },
+    .{ .slug = "antfly-schema-design", .body = @embedFile("ard/skills/antfly-schema-design/SKILL.md") },
+    .{ .slug = "antfly-extension-management", .body = @embedFile("ard/skills/antfly-extension-management/SKILL.md") },
+};
+
+fn defaultSkillAsset(slug: []const u8) ?DefaultSkillAsset {
+    for (default_skill_assets) |asset| {
+        if (std.mem.eql(u8, asset.slug, slug)) return asset;
+    }
+    return null;
+}
+
+fn defaultSkillBody(skill: DefaultSkillManifest) []const u8 {
+    return if (defaultSkillAsset(skill.slug)) |asset| asset.body else skill.body;
+}
 
 const static_entries = [_]Entry{
     .{
@@ -428,7 +467,7 @@ pub fn skillMarkdownAlloc(alloc: std.mem.Allocator, options: CatalogOptions, slu
     const skill = findDefaultSkill(parsed_skills.value, slug) orelse return null;
     const entry = try defaultSkillEntry(skill);
     if (!catalogOptionsAllowStaticEntry(options, entry)) return null;
-    return try alloc.dupe(u8, skill.body);
+    return try alloc.dupe(u8, defaultSkillBody(skill));
 }
 
 pub fn extensionSkillMarkdownAlloc(alloc: std.mem.Allocator, options: CatalogOptions, route: []const u8, ctx: ExtensionCatalogContext) !?[]u8 {
@@ -448,6 +487,83 @@ pub fn extensionSkillMarkdownAlloc(alloc: std.mem.Allocator, options: CatalogOpt
         }
     }
     return null;
+}
+
+/// A skill the caller may load, ready to serve through MCP skills. Built-in
+/// skills live at `antfly/<slug>`; extension skills at
+/// `antfly/extensions/<extension>/<skill>`, each segment normalized to the
+/// Agent Skills name grammar.
+pub const VisibleSkill = struct {
+    path: []const u8,
+    name: []const u8,
+    description: []const u8,
+    body: []const u8,
+    files: []const SkillAssetFile = &.{},
+};
+
+/// List every skill the same ARD visibility rules would serve to this
+/// caller. Strings are allocated with `arena` and live as long as it does.
+pub fn visibleSkillsAlloc(arena: std.mem.Allocator, options: CatalogOptions, extension_context: ?ExtensionCatalogContext, extension_filter: ?[]const u8) ![]VisibleSkill {
+    var out: std.ArrayListUnmanaged(VisibleSkill) = .empty;
+    if (extension_filter == null) {
+        const parsed_skills = try parseDefaultSkills(arena);
+        for (parsed_skills.value) |skill| {
+            const entry = try defaultSkillEntry(skill);
+            if (!catalogOptionsAllowStaticEntry(options, entry)) continue;
+            const asset = defaultSkillAsset(skill.slug);
+            try out.append(arena, .{
+                .path = try std.fmt.allocPrint(arena, "antfly/{s}", .{skill.slug}),
+                .name = skill.slug,
+                .description = skill.description,
+                .body = defaultSkillBody(skill),
+                .files = if (asset) |value| value.files else &.{},
+            });
+        }
+    }
+    const ctx = extension_context orelse return out.toOwnedSlice(arena);
+    for (ctx.installed_extensions) |installed| {
+        if (extension_filter) |name| if (!std.mem.eql(u8, installed.name, name)) continue;
+        for (ctx.extension_members) |member| {
+            if (member.object_kind != .skill) continue;
+            if (!std.mem.eql(u8, member.extension_name, installed.name)) continue;
+            if (!(try extensionMemberVisible(arena, installed, member, ctx.permissions))) continue;
+            var skill = parseExtensionSkillDescriptor(arena, installed, member) catch continue;
+            if (!extensionSkillAllowedAndMatches(options, installed, member, skill, null, null)) {
+                skill.deinit();
+                continue;
+            }
+            const body = if (skill.body.len > 0) try arena.dupe(u8, skill.body) else try extensionSkillMarkdownFromDescriptorAlloc(arena, installed, member, skill);
+            const description = try arena.dupe(u8, if (skill.description.len > 0) skill.description else skill.display_name);
+            skill.deinit();
+            const name = (try skillNameSegmentAlloc(arena, member.object_name)) orelse continue;
+            const extension_segment = (try skillNameSegmentAlloc(arena, installed.name)) orelse continue;
+            if (description.len == 0) continue;
+            try out.append(arena, .{
+                .path = try std.fmt.allocPrint(arena, "antfly/extensions/{s}/{s}", .{ extension_segment, name }),
+                .name = name,
+                .description = description,
+                .body = body,
+            });
+        }
+    }
+    return out.toOwnedSlice(arena);
+}
+
+/// Normalize a name to lowercase letters, digits and single hyphens.
+fn skillNameSegmentAlloc(arena: std.mem.Allocator, raw: []const u8) !?[]const u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    var pending_hyphen = false;
+    for (raw) |byte| {
+        if (std.ascii.isAlphanumeric(byte)) {
+            if (pending_hyphen and out.items.len > 0) try out.append(arena, '-');
+            pending_hyphen = false;
+            try out.append(arena, std.ascii.toLower(byte));
+        } else pending_hyphen = true;
+        if (out.items.len >= 64) break;
+    }
+    while (out.items.len > 0 and out.items[out.items.len - 1] == '-') out.items.len -= 1;
+    if (out.items.len == 0) return null;
+    return try out.toOwnedSlice(arena);
 }
 
 pub fn mcpDescriptorJsonAlloc(alloc: std.mem.Allocator, name: []const u8, options: CatalogOptions, extension_context: ?ExtensionCatalogContext) !?[]u8 {
@@ -3615,4 +3731,48 @@ fn findCatalogEntryByIdentifierSuffix(root: std.json.Value, suffix: []const u8) 
         if (std.mem.endsWith(u8, identifier, suffix)) return entry;
     }
     return error.CatalogEntryNotFound;
+}
+
+test "ARD built-in skills ship source-controlled markdown for every manifest entry" {
+    var parsed_skills = try parseDefaultSkills(std.testing.allocator);
+    defer parsed_skills.deinit();
+    for (parsed_skills.value) |skill| {
+        const asset = defaultSkillAsset(skill.slug) orelse return error.TestExpectedSkillAsset;
+        try std.testing.expect(std.mem.startsWith(u8, asset.body, "# "));
+    }
+    try std.testing.expectEqual(parsed_skills.value.len, default_skill_assets.len);
+}
+
+test "ARD visible skills follow catalog permissions for MCP skill listings" {
+    var arena_impl = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var read_permission = [_]usermgr.Permission{
+        try usermgr.Permission.initOwned(std.testing.allocator, .table, "docs", .read),
+    };
+    defer read_permission[0].deinit(std.testing.allocator);
+
+    const none = try visibleSkillsAlloc(arena, .{ .mode = .tenant, .permissions = &.{} }, null, null);
+    for (none) |skill| try std.testing.expect(!std.mem.eql(u8, skill.name, "antfly-retrieval"));
+
+    const reader = try visibleSkillsAlloc(arena, .{ .mode = .tenant, .is_admin = false, .permissions = &read_permission }, null, null);
+    var saw_retrieval = false;
+    for (reader) |skill| {
+        try std.testing.expect(!std.mem.eql(u8, skill.name, "antfly-extension-management"));
+        if (std.mem.eql(u8, skill.name, "antfly-retrieval")) {
+            saw_retrieval = true;
+            try std.testing.expectEqualStrings("antfly/antfly-retrieval", skill.path);
+            try std.testing.expectEqual(@as(usize, 1), skill.files.len);
+            try std.testing.expect(std.mem.startsWith(u8, skill.body, "# Antfly Retrieval"));
+        }
+    }
+    try std.testing.expect(saw_retrieval);
+
+    const admin = try visibleSkillsAlloc(arena, .{ .mode = .tenant, .is_admin = true, .permissions = &read_permission }, null, null);
+    var saw_admin_skill = false;
+    for (admin) |skill| saw_admin_skill = saw_admin_skill or std.mem.eql(u8, skill.name, "antfly-extension-management");
+    try std.testing.expect(saw_admin_skill);
+
+    try std.testing.expectEqualStrings("memoryaf-recall", (try skillNameSegmentAlloc(arena, "Memoryaf Recall!")).?);
+    try std.testing.expect((try skillNameSegmentAlloc(arena, "***")) == null);
 }

@@ -10,6 +10,8 @@ order: 16
 - Which tools does the Antfly MCP server expose?
 - How do I stop an agent from writing to my tables over MCP?
 - Why does my agent see fewer MCP tools than expected?
+- Does Antfly serve MCP skills and tasks?
+- Can an agent run long research jobs over MCP?
 </Questions>
 
 ## The Result
@@ -68,7 +70,7 @@ Save the printed value as `ANTFLY_MCP_KEY`. It is shown once. The key carries it
 
 ### 2. Check the Endpoint by Hand
 
-MCP runs over streamable HTTP, protocol version `2025-06-18`. `initialize` returns an `Mcp-Session-Id` header that later requests send back, along with the credential on every request:
+MCP runs over streamable HTTP. Antfly serves both the stateless `2026-07-28` revision and the session-based `2025-06-18` revision on the same endpoint; clients pick one and need no configuration. With `2025-06-18`, `initialize` returns an `Mcp-Session-Id` header that later requests send back, along with the credential on every request:
 
 ```bash
 SESSION=$(curl -s -D - -o /dev/null -X POST http://127.0.0.1:8080/mcp/v1 \
@@ -93,6 +95,21 @@ curl -s -X POST http://127.0.0.1:8080/mcp/v1 \
 ```
 
 The second call returns the tool list from The Result. A `401` means the key is missing or wrong. A request with no session ID returns `400`, and one with an unknown session ID returns `404`; run `initialize` again. `DELETE /mcp/v1` with the session header closes the session.
+
+A `2026-07-28` client skips the handshake. Each request names the protocol version and the client's capabilities in `params._meta`, repeats the version in the `MCP-Protocol-Version` header, and needs no session:
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/mcp/v1 \
+  -H "Authorization: Bearer $ANTFLY_MCP_KEY" \
+  -H "MCP-Protocol-Version: 2026-07-28" \
+  -H "Content-Type: application/json" \
+  -H "Accept: application/json, text/event-stream" \
+  -d '{"jsonrpc": "2.0", "id": 1, "method": "server/discover",
+       "params": {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                            "io.modelcontextprotocol/clientCapabilities": {}}}}'
+```
+
+The result lists the supported versions and the `io.modelcontextprotocol/skills` and `io.modelcontextprotocol/tasks` extensions described below. A missing or mismatched `MCP-Protocol-Version` header returns `400` with error `-32020`.
 
 ### 3. Add Antfly to Your Agent
 
@@ -143,11 +160,34 @@ Agents do best with a discovery pass first: `describe_mcp_capabilities`, then `d
 | Permission needed | Tools |
 |---|---|
 | none | `describe_mcp_capabilities`, `describe_query_request` |
-| `read` | `list_tables` (returns only the tables the key can read), `describe_table`, `list_indexes`, `describe_indexes`, `get_document`, `sample_documents`, `query` |
+| `read` | `list_tables` (returns only the tables the key can read), `describe_table`, `list_indexes`, `describe_indexes`, `get_document`, `sample_documents`, `query`, `retrieval`, `research` |
 | `write` | `batch` (inserts, deletes, and transforms) |
 | `admin` | `create_table`, `drop_table`, `create_index`, `drop_index`, `backup`, `restore` |
 
 Installed extensions can add their own tools. Native agent memory has separate MCP servers at `/memory/v1/mcp/agent` and `/memory/v1/mcp`, covered in [Agent memory](/docs/guides/agent-memory).
+
+`retrieval` and `research` check `read` on every table named in the request, not just one `tableName`, and the agent re-checks the grant on every query it runs.
+
+### Skills
+
+The server publishes Antfly's workflow guidance as MCP skills: `antfly-query-builder`, `antfly-retrieval`, `antfly-research` and `antfly-schema-design` for keys that can use them, `antfly-extension-management` for admins, plus skills contributed by installed extensions. The memory endpoints publish `antfly-memory`. A client that supports skills, such as Claude Code, loads one only when the task needs it, so the guidance costs no context until then. Clients without skills support can read the same files as `skill://` resources. The skills are the same documents ARD serves at `/ard/v1/skills/{skill}`, filtered by the same grants.
+
+### Long-Running Agents as Tasks
+
+`retrieval` runs Antfly's retrieval agent and `research` runs the research agent: plan, research the tables (and the web when enabled), then write a cited report. When the client declares the `io.modelcontextprotocol/tasks` extension, the call returns a task ID at once and the agent keeps working while the client polls `tasks/get`:
+
+```json
+{ "resultType": "task", "taskId": "research:rsj_6f1c...", "status": "working",
+  "statusMessage": "phase: plan", "ttlMs": 604800000, "pollIntervalMs": 10000 }
+```
+
+Each poll is an authenticated request from the task's owner, and it lets the server run the next bounded pass in the background under that key's current grants; a revoked key stops the job at its next query. Progress is checkpointed after every research phase, so a restart resumes from the last completed phase. `tasks/cancel` stops the job cooperatively. Another key's task reads as unknown. In a cluster, a poll that reaches a different node is forwarded to the node that owns the job.
+
+Without the tasks extension, `retrieval` runs synchronously and `research` returns an error pointing at the REST job API (`POST /db/v1/agents/research/jobs`). `restore` also returns a task for task-capable clients, which then poll the restore job instead of calling `GET /db/v1/restore/jobs/{id}`.
+
+### Confirmations
+
+`drop_table`, `drop_index` and `restore` ask the user to confirm before they run when the client supports form elicitation (`2026-07-28`). The client shows a form asking the user to type the table or index name; a wrong name, a decline or an expired confirmation (10 minutes) changes nothing. The confirmation is bound to the key, the tool and its exact arguments, so it cannot be replayed for another call. Clients without elicitation run these tools without the prompt, as before, so scope keys accordingly.
 
 ## Tradeoffs
 
@@ -156,6 +196,8 @@ The decision you own is the key's scope, because it is the only thing between th
 Tool results are capped at 96 KiB by default, including text and structured content. An oversized result is replaced with an error that tells the agent to reduce `limit` or `fields`; it is never truncated. Raise or disable the cap with `mcp.max_tool_result_bytes` in the config file (0 disables it, and nonzero values must be at least 512) only if your client accepts larger results. On hierarchical documents, request focused `fields` instead of `_chunks.*`, which expands the whole chunk array.
 
 Antfly serves MCP over HTTP only. A client that supports only stdio servers cannot connect to it directly.
+
+A confirmation prompt protects against an agent acting on its own, not against a key that should never have had `admin`. Clients without elicitation, including every `2025-06-18` client, are not prompted.
 
 ## Use Agent Skills
 

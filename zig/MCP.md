@@ -40,7 +40,21 @@ so an identical retry replays the first receipt. Grants are unchanged.
 
 - `zig/lib/mcp`
   - JSON-RPC 2.0 request/response handling.
+  - Dual-era protocol. Legacy (`2025-06-18`) clients use `initialize` and sessions. Stateless (`2026-07-28`)
+    requests carry `io.modelcontextprotocol/protocolVersion` and `.../clientCapabilities` in `params._meta`,
+    skip session enforcement, and must send a matching `MCP-Protocol-Version` header (and a matching
+    `Mcp-Method` header when present). `server/discover`, `ping`, `resultType`, `ttlMs`/`cacheScope` cache
+    hints, and the `-32020`/`-32021`/`-32022` error codes follow that revision.
   - MCP `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`.
+  - Skills extension (`skills.zig`): `skills/list`, `skills/get`, `resources/list`, `resources/read` and an
+    empty `resources/templates/list`. Skills are served at `skill://<path>/SKILL.md` with sha256 digests and
+    sizes computed from the served bytes; SKILL.md frontmatter is rendered with JSON-quoted values.
+  - Tasks extension (`tasks.zig`): tools may answer with a `CreateTaskResult`; a `TaskProvider` answers
+    `tasks/get`, `tasks/update` and `tasks/cancel`. Completed task results obey the tool result budget.
+    Tasks and input requests are never returned to a client that did not declare them (`-32021`).
+  - Multi round-trip requests: tools may return `InputRequiredResult` with form `elicitation/create`
+    requests; retries carry `inputResponses` and the echoed `requestState`. `request_state.zig` seals
+    state with HMAC-SHA256 bound to principal, tool, a canonical argument digest, purpose and expiry.
   - Tool registry API with `Server`, `Tool`, `ToolHandler`, and `CallToolResult`.
   - Text content, structured JSON results, and tool error results.
   - Transport-shaped streamable HTTP helpers for POST responses and GET endpoint events.
@@ -63,6 +77,30 @@ so an identical retry replays the first receipt. Grants are unchanged.
     which tokens are accepted. Issuer names are provider-owned; Antfly
     only verifies the configured trust boundary and maps the token's permissions, row filters, and metadata into the
     normal authenticated identity model.
+- Antfly MCP skills
+  - `/mcp/v1` serves the built-in ARD skills (`antfly-query-builder`, `antfly-retrieval` with
+    `references/hierarchy.md`, `antfly-research`, `antfly-schema-design`, `antfly-extension-management`) and
+    visible extension skills, through `ard_catalog.visibleSkillsAlloc` so MCP and ARD apply the same
+    grants. Skill markdown lives in `pkg/antfly/src/api/ard/skills/`. Extension endpoints serve only their
+    extension's skills. The memory endpoints serve `antfly-memory`.
+- Antfly MCP tasks
+  - `retrieval` and `research` create durable agent jobs (`research_jobs.Store`, research and retrieval
+    namespaces) and return tasks to task-capable clients. `retrieval` runs synchronously otherwise;
+    `research` requires tasks and points other clients at the REST job API.
+  - `restore` returns a task over the replicated restore job for task-capable clients.
+  - Task ids are `<kind>:<job>`, or `<kind>:n<node>:<job>` when a session router is configured. A
+    `tasks/*` request naming another node is forwarded there with the caller's credentials and the peer
+    hop header, so it cannot loop.
+  - Every `tasks/get` is an authenticated request from the owner. It starts the next bounded pass in the
+    backend runtime's job lane under a snapshot of that request's identity (research: up to 10 checkpointed
+    phases; retrieval: one pass), so jobs progress between polls without storing credentials. Without a
+    threaded lane the pass runs inline, bounded to one phase. A failed pass backs off for 5 seconds.
+    Passes stop when the server closes.
+- Antfly MCP elicitation
+  - `drop_table`, `drop_index` and `restore` ask form-eliciting clients to type the target name. The
+    sealed `requestState` (10-minute expiry) binds the confirmation to principal, tool and arguments; a
+    mismatch, decline or forged state changes nothing. Clients without elicitation keep the previous
+    behavior.
 - Antfly MCP tools
   - `create_table`
   - `drop_table`
@@ -80,6 +118,8 @@ so an identical retry replays the first receipt. Grants are unchanged.
   - `backup`
   - `restore`
   - `batch`
+  - `retrieval`
+  - `research`
 
 ## MCP Query Request Design
 
@@ -253,6 +293,7 @@ validation, and error behavior aligned with the product API.
 ## Verification
 
 - `zig build lib-mcp-test`
+- `zig build antfly-api-mcp-auth-test` (includes stateless discovery, skills, confirmations and tasks)
 - `zig build antfly-raft-transport-test`
 - `zig build antfly-api-auth-test`
 - `zig build root-test -- --test-filter "api http server serves fielded full-text search through mcp tools"`
@@ -270,6 +311,13 @@ The standalone protocol tests also cover parse errors, invalid params, unknown M
   implemented yet.
 - MCP has a line-oriented stdio JSON-RPC dispatcher in `zig/lib/mcp`; the product CLI does not yet expose a long-running
   stdio server mode.
+- Stateless (`2026-07-28`) responses are always `application/json`; per-request SSE streams and
+  `subscriptions/listen` / `notifications/tasks` are not implemented, so task clients poll.
+- An agent job only progresses while its owner polls (or advances it over REST). A job whose client stops
+  polling waits at its last checkpoint until the next poll or until it expires; running it with no
+  request at all would require storing a delegated credential.
+- Research and retrieval jobs are node-local; polls are forwarded to the owning node, which must be
+  reachable. Restore jobs are replicated through metadata Raft.
 - The Antfly adapters now live in `protocol_adapters.zig`. MCP-specific adapter code can move to a dedicated module if
   the surface grows.
 - Protocol structs are intentionally minimal. Dynamic `std.json.Value` remains the extension path for evolving MCP
@@ -288,8 +336,9 @@ registered outside the libraries.
 
 The next durability improvements should be:
 
-1. Add MCP historical event replay if clients need more than cursor-aware stream continuation.
-2. Expose the `zig/lib/mcp` stdio dispatcher through a product CLI/server mode if local agent hosts need it.
-3. Broaden adapter failure mapping and tool schema stability tests.
-4. Extend OpenAPI-derived compact schema fragments selectively when another MCP tool has a substantial structured
+1. Add `subscriptions/listen` task notifications if polling cadence becomes a cost.
+2. Add MCP historical event replay if clients need more than cursor-aware stream continuation.
+3. Expose the `zig/lib/mcp` stdio dispatcher through a product CLI/server mode if local agent hosts need it.
+4. Broaden adapter failure mapping and tool schema stability tests.
+5. Extend OpenAPI-derived compact schema fragments selectively when another MCP tool has a substantial structured
    request; keep simple scalar tools and runtime permission filtering in the Zig registry.

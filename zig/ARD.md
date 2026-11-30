@@ -302,10 +302,15 @@ Skills should be first-class discovery artifacts, not extension runtimes.
 
 Antfly-owned default skills should be packaged as source-controlled ARD skill artifacts, not handwritten Zig entries. The default Antfly distribution can embed a manifest such as `pkg/antfly/src/api/ard/default_skills.json` so a fresh tenant has useful Antfly skills even before installing extensions.
 
+Default skill metadata lives in `default_skills.json`; each skill's markdown (SKILL.md body and supporting
+files) lives in `pkg/antfly/src/api/ard/skills/<slug>/`. The same files are served by ARD and by MCP skills
+(`skill://antfly/<slug>/...`), filtered by the same grants.
+
 Initial Antfly default skills:
 
 - `antfly-query-builder`: translate user intent into Antfly queries.
 - `antfly-retrieval`: retrieve and synthesize context from Antfly tables.
+- `antfly-research`: run durable, cited research jobs as MCP tasks or over REST.
 - `antfly-schema-design`: design tables, schemas, indexes, enrichments, and query processors.
 - `antfly-extension-management`: install, configure, enable, disable, and inspect extensions.
 
