@@ -11658,7 +11658,7 @@ pub const AntflyApiHandler = struct {
         }
         // Validation-only artifact seed planning: plan every seeded item on
         // its owning shard and report outcomes; nothing is written.
-        if (@import("seed_planning.zig").requested(body_data)) {
+        if (try @import("seed_planning.zig").requested(ctx.allocator, body_data)) {
             const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
             const planned = @import("seed_planning.zig").planTableBatch(ctx.allocator, source, decoded_table_name, body_data) catch |err| switch (err) {
                 error.OutOfMemory => return err,

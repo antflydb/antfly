@@ -116,9 +116,19 @@ pub fn decodeBatchRequest(alloc: std.mem.Allocator, buf: []const u8) !DecodedBat
     if (wire_version == transforms_version) {
         const json = try reader.readBytes(try reader.readInt(u32));
         if (json.len != 0) {
-            const body = try std.mem.concat(alloc, u8, &.{ "{\"transforms\":", json, "}" });
-            defer alloc.free(body);
-            transforms = batch_api.parseBatchRequest(alloc, body) catch |err| switch (err) {
+            const parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
+                .parse_numbers = false,
+                .max_value_len = @import("antfly_public_limits").max_json_value_len,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.InvalidArgument,
+            };
+            defer parsed.deinit();
+            if (parsed.value != .array) return error.InvalidArgument;
+            var batch = std.json.ObjectMap.empty;
+            defer batch.deinit(alloc);
+            try batch.put(alloc, "transforms", parsed.value);
+            transforms = batch_api.parseBatchValue(alloc, .{ .object = batch }) catch |err| switch (err) {
                 error.OutOfMemory => return err,
                 else => return error.InvalidArgument,
             };
@@ -266,6 +276,11 @@ test "batch wire version 2 carries transforms with expected versions and seed pa
     var unbound_decoded = try decodeBatchRequest(alloc, unbound);
     defer unbound_decoded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), unbound_decoded.expectedVersions().len);
+    for ([_][]const u8{ "null", "{}", "[] trailing" }) |invalid| {
+        const frame = try encodeBatchRequestWithTransformsAlloc(alloc, &writes, &.{}, invalid, .write);
+        defer alloc.free(frame);
+        try std.testing.expectError(error.InvalidArgument, decodeBatchRequest(alloc, frame));
+    }
     // An empty section is no transforms; a truncated one is malformed.
     const none = try encodeBatchRequestWithTransformsAlloc(alloc, &writes, &.{}, "", .write);
     defer alloc.free(none);

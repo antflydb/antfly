@@ -390,7 +390,11 @@ class Database:
         """Per-enrichment output counts by origin (seeded, generated, external,
         pending) over at most ``limit`` documents from ``from_key``. Page with
         the response's ``next`` key until it is None and sum the counts."""
-        fn = self._lib.antfly_db_artifact_origin_counts_json
+        fn = getattr(self._lib, "antfly_db_artifact_origin_counts_json", None)
+        if fn is None:
+            raise errors.UnsupportedError(message="This native library does not expose artifact origin counts")
+        if not 1 <= limit <= 100_000:
+            raise errors.InvalidArgumentError(message="limit must be between 1 and 100000")
         data = self._with_input_output(
             lambda handle, sl, out: fn(handle, sl, ctypes.c_uint32(limit), out), encode_text(from_key)
         )

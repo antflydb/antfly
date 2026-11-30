@@ -8752,11 +8752,10 @@ pub const DB = struct {
         if (limit == 0 or limit > 100_000) return error.InvalidArgument;
         var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
-        const catalog_bytes = (try @import("artifact_inventory.zig").catalogs(&read)).enrichments;
         var counts = std.ArrayListUnmanaged(Count).empty;
-        if (catalog_bytes.len != 0) for (try enrichment_catalog.deserializeCatalog(a, catalog_bytes)) |entry| {
+        for (try @import("artifact_inventory.zig").enrichmentDeclarations(a, &read)) |entry| {
             try counts.append(a, .{ .name = entry.name, .kind = @tagName(entry.kind), .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = entry.seed_json, .upstream = entry.source_artifact_name });
-        };
+        }
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
         const Visitor = struct {

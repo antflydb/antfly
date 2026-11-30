@@ -424,7 +424,10 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
         .asset => asset: {
             // A field asset without a producer copies its source.
             if (cfg.producer_json.len == 0) {
-                const source = sourceValue(cfg, document, artifacts) orelse return .skip;
+                const source = if (cfg.template.len > 0)
+                    std.json.Value{ .string = (try sourceTextAlloc(a, cfg, document, artifacts)) orelse return .skip }
+                else
+                    sourceValue(cfg, document, artifacts) orelse return .skip;
                 break :asset try envelopeValue(a, source);
             }
             const produce = producers.asset orelse break :asset null;
@@ -551,6 +554,12 @@ fn sourceValue(cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.j
 /// Producer input text: strings as they are, an extraction value's `text`,
 /// anything else as JSON. Null when the source is absent or empty.
 fn sourceTextAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.json.ObjectMap) !?[]const u8 {
+    if (cfg.template.len > 0) {
+        const input = try std.json.Stringify.valueAlloc(a, try templateSource(a, document), .{});
+        const text = try local.storage_db_template_stub.renderDocument(a, cfg.template, input);
+        if (local.storage_db_template_stub.containsErrorDirective(text)) return error.PermanentPromptFailure;
+        return if (text.len == 0) null else text;
+    }
     const value = sourceValue(cfg, document, artifacts) orelse return null;
     const text: []const u8 = switch (value) {
         .string => |text| text,
@@ -632,6 +641,15 @@ fn jsonEqual(a: Allocator, left: std.json.Value, right: std.json.Value) !bool {
     return std.mem.eql(u8, try canonical(a, left), try canonical(a, right));
 }
 
+fn templateSource(a: Allocator, document: std.json.Value) !std.json.Value {
+    var record = std.json.ObjectMap.empty;
+    var it = document.object.iterator();
+    while (it.next()) |entry| {
+        if (!isOutputField(entry.key_ptr.*)) try record.put(a, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return .{ .object = record };
+}
+
 /// Hex SHA-256 of the declaration and its source value, or null for an
 /// externally maintained asset (bound to nothing) or an absent source.
 fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.json.ObjectMap, chunks: std.json.ObjectMap) !?[]const u8 {
@@ -645,16 +663,7 @@ fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.V
         if (cfg.source_artifact_name.len != 0) {
             break :source artifacts.get(cfg.source_artifact_name) orelse chunks.get(cfg.source_artifact_name);
         }
-        if (cfg.template.len != 0) {
-            // The template reads the whole record; outputs are not input.
-            var record = std.json.ObjectMap.empty;
-            var it = document.object.iterator();
-            while (it.next()) |entry| {
-                if (isOutputField(entry.key_ptr.*)) continue;
-                try record.put(a, entry.key_ptr.*, entry.value_ptr.*);
-            }
-            break :source .{ .object = record };
-        }
+        if (cfg.template.len != 0) break :source try templateSource(a, document);
         var current = document;
         var parts = std.mem.splitScalar(u8, cfg.field, '.');
         while (parts.next()) |part| {
@@ -664,6 +673,7 @@ fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.V
         break :source current;
     };
     const value = source orelse return null;
+    if (value == .null) return null;
     hashPart(&hash, try canonical(a, value));
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -770,6 +780,18 @@ test "serverless named outputs accept seeds and keep them while their input stan
     var forged = try acceptAlloc(alloc, declarations, "doc:b", null, "{\"body\":\"x\",\"_enrichment\":{\"named\":{\"summary_v1\":{\"origin\":\"seeded\"}}}}", .keep);
     defer forged.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, forged.body, "\"origin\"") == null);
+}
+
+test "serverless named seed declarations generate template values from source fields" {
+    const a = std.testing.allocator;
+    var declarations = try named_enrichments.parseAlloc(a,
+        \\{"enrichments":[{"kind":"asset","name":"label","template":"Title: {{title}}","content_type":"text/plain"}]}
+    );
+    defer declarations.deinit(a);
+    const generated = try generateAlloc(a, declarations, "{\"title\":\"one\"}", .{});
+    defer if (generated.body) |body| a.free(body);
+    try std.testing.expectEqual(@as(usize, 1), generated.generated);
+    try std.testing.expect(std.mem.indexOf(u8, generated.body.?, "Title: one") != null);
 }
 
 test "serverless named outputs generate chains in dependency order and leave unavailable producers pending" {

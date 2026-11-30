@@ -340,6 +340,12 @@ test "leann protocol readiness caches catalog discovery across floor upgrades" {
     } else |_| {}
 }
 
+pub fn enrichmentDeclarations(alloc: std.mem.Allocator, txn: anytype) ![]const @import("catalog/enrichment_catalog.zig").EnrichmentConfig {
+    const bytes = try get(txn, enrichment_key);
+    if (bytes.len == 0) return &.{};
+    return try @import("catalog/enrichment_catalog.zig").deserializeCatalog(alloc, bytes);
+}
+
 pub fn catalogs(txn: anytype) !Catalogs {
     return .{ .indexes = try get(txn, index_key), .enrichments = try get(txn, enrichment_key), .resolvers = try get(txn, resolver_key) };
 }

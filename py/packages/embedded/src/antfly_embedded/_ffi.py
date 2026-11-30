@@ -435,6 +435,7 @@ _OPTIONAL_FUNCTIONS = frozenset(
         "antfly_db_cypher_json",
         "antfly_db_graph_write_status_json",
         "antfly_db_batch_wire",
+        "antfly_db_artifact_origin_counts_json",
     }
 )
 

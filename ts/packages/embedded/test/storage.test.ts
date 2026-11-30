@@ -43,6 +43,14 @@ describeWithLibrary("restore into directory storage", () => {
         1
       );
       await liteDb.runUntilIdle();
+      const first = await liteDb.artifactOriginCounts("", 1);
+      expect(first.documents).toBe(1);
+      expect(first.next).toBe("doc:b");
+      expect(await liteDb.artifactOriginCounts(first.next!, 1)).toEqual({
+        documents: 1,
+        next: null,
+        enrichments: [],
+      });
       const backup = await liteDb.backup();
 
       const dirPath = join(dir, "restored-dir");

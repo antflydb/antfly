@@ -657,24 +657,7 @@ pub fn loadSeedViewTxn(self: Source, alloc: Allocator, doc_key: []const u8, read
         defer read.abort();
         return loadSeedViewTxn(self, alloc, doc_key, &read);
     }
-    return try @import("artifact_seed_view.zig").loadTxn(alloc, doc_key, read_txn.?, .{ .ctx = self.core, .lookup = seedViewAssetContract });
-}
-
-fn seedViewAssetContract(ctx: *const anyopaque, alloc: Allocator, name: []const u8) anyerror!?@import("artifact_seed_view.zig").AssetContract.Asset {
-    const core: *db_core.DBCore = @ptrCast(@alignCast(@constCast(ctx)));
-    const cfg = core.index_manager.getEnrichment(.asset, name) orelse return null;
-    var producer = @import("enrichment/asset_producer.zig").parseProducerConfig(alloc, cfg.producer_json) catch return null;
-    defer producer.deinit(alloc);
-    return .{
-        .content_type = try alloc.dupe(u8, if (cfg.content_type.len > 0) cfg.content_type else "text/plain"),
-        // A copy is free to regenerate and is never seeded. Document
-        // extraction rows are manifests; their units' text is the seed.
-        .mode = if (@import("catalog/enrichment_catalog.zig").externallyMaintained(cfg.*)) .value else switch (producer.type) {
-            .copy => .none,
-            .document_extraction => .extraction_text,
-            else => .value,
-        },
-    };
+    return @import("artifact_seed_view.zig").loadTxn(alloc, doc_key, read_txn.?);
 }
 
 pub fn loadSeedViewTxnCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8) anyerror!?std.json.Value {

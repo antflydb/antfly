@@ -32,26 +32,9 @@ const codec = @import("enrichment/artifact_codec.zig");
 const db_query_projection = @import("query/projection.zig");
 const assetContentTypeIsJson = @import("document_collectors.zig").assetContentTypeIsJson;
 
-/// Supplies the enrichment contract for asset outputs. Returns null for names
-/// that no enrichment declares; `exportable` is false for producers whose
-/// stored rows are not their seed shape (document extraction manifests).
-pub const AssetContract = struct {
-    ctx: *const anyopaque,
-    lookup: *const fn (ctx: *const anyopaque, alloc: Allocator, name: []const u8) anyerror!?Asset,
-
-    pub const Asset = struct {
-        content_type: []const u8,
-        mode: Mode,
-    };
-
-    pub const Mode = enum {
-        /// The stored value bytes are the seed value.
-        value,
-        /// Document extraction: the seed is the units' text, `{"text": ...}`.
-        extraction_text,
-        /// No seed shape (e.g. a free `copy`).
-        none,
-    };
+const Asset = struct {
+    content_type: []const u8,
+    mode: enum { value, extraction_text, none },
 };
 
 /// Stored regions and blocks without nulls or the positional reading order.
@@ -122,7 +105,7 @@ fn sameChunk(x: ChunkVector, y: ChunkVector) bool {
 /// Returns `{ "_artifacts": {...}, "_chunks": {...} }` (only non-empty
 /// members), owned by `alloc`, or null when the document has no exportable
 /// output.
-pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStore.Txn, contract: AssetContract) !?std.json.Value {
+pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStore.Txn) !?std.json.Value {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const a = arena_state.allocator();
@@ -135,6 +118,30 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
     {
         const prefix = try internal_keys.artifactTypePrefixAlloc(a, doc_key, "asset");
         const rows = try docstore_mod.DocStore.scanPrefixTxn(a, txn, prefix);
+        var contracts = std.StringHashMapUnmanaged(Asset).empty;
+        if (rows.len != 0) {
+            // Definitions and output bytes must come from the same read
+            // transaction, including while a concurrent writer changes a producer.
+            for (try @import("artifact_inventory.zig").enrichmentDeclarations(a, txn)) |cfg| {
+                if (cfg.kind != .asset) continue;
+                const external = @import("catalog/enrichment_catalog.zig").externallyMaintained(cfg);
+                const asset: Asset = .{
+                    .content_type = if (cfg.content_type.len > 0) cfg.content_type else "text/plain",
+                    .mode = if (external) .value else mode: {
+                        const producer = @import("enrichment/asset_producer.zig").parseProducerConfig(a, cfg.producer_json) catch |err| switch (err) {
+                            error.OutOfMemory => return err,
+                            else => continue,
+                        };
+                        break :mode switch (producer.type) {
+                            .copy => .none,
+                            .document_extraction => .extraction_text,
+                            else => .value,
+                        };
+                    },
+                };
+                try contracts.put(a, cfg.name, asset);
+            }
+        }
         var extraction_text = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(u8)).empty;
         var extraction_units = std.StringArrayHashMapUnmanaged(std.json.Value).empty;
         var rich_extractions = std.StringHashMapUnmanaged(void).empty;
@@ -142,7 +149,7 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             const ref = (try decodeRef(a, row.key)) orelse continue;
             if (ref.kind != .asset or ref.chunk_id != null) continue;
             if (@import("../../privacy/document.zig").isManagedArtifactName(ref.name)) continue;
-            const asset = (try contract.lookup(contract.ctx, a, ref.name)) orelse continue;
+            const asset = contracts.get(ref.name) orelse continue;
             if (asset.mode == .extraction_text) {
                 const text = try extraction_text.getOrPut(a, ref.name);
                 if (!text.found_existing) text.value_ptr.* = .empty;
