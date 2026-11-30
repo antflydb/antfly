@@ -128,7 +128,6 @@ pub const Banks = struct {
 pub const Slot = struct {
     bytes: usize,
     offset: usize,
-    bank: u16,
     ticket: u32 = 0,
     // An idle bank may serve any interior value of this physical size. Banks
     // carrying a value through an iteration boundary keep their own address.
@@ -175,7 +174,7 @@ pub const PhysicalLayout = struct {
             if (banks.index(i) != i) continue;
             const offset = try slotOffset(end);
             end = try std.math.add(usize, offset, width);
-            result.slots[next] = .{ .offset = offset, .bytes = width, .bank = @intCast(next) };
+            result.slots[next] = .{ .offset = offset, .bytes = width };
             if (compact and !banks.interior[i]) result.boundary.putAssumeCapacity(i, @intCast(next));
             next += 1;
         }
@@ -208,6 +207,23 @@ pub const PhysicalLayout = struct {
     /// The caller holds the submission lock and supplies a ticket sequence
     /// that outlives individual layouts, including reuse of a parked backing.
     pub const Claim = struct { bank: u16, ticket: u32, offset: usize };
+
+    pub fn ordinal(seq: usize, skip: usize, period: usize) ?usize {
+        if (period == 0 or seq < skip) return null;
+        return (seq - skip) % period;
+    }
+
+    pub fn bankFor(self: *const PhysicalLayout, bytes: usize, seq: usize, skip: usize, period: usize) ?u16 {
+        if (self.compact) {
+            const class = self.classes.get(bytes);
+            // Interior-only widths do not depend on the schedule phase.
+            if (class) |bank| if (!self.slots[bank].has_boundary_width) return bank;
+            const index = ordinal(seq, skip, period) orelse return null;
+            return self.boundary.get(index) orelse class;
+        }
+        const index = ordinal(seq, skip, period) orelse return null;
+        return if (index < self.slots.len) @intCast(index) else null;
+    }
 
     pub fn claim(self: *PhysicalLayout, root: u16, bytes: usize, sequence: *u32) error{ WorkspaceBusy, InvalidExecutionPlan }!Claim {
         if (root >= self.slots.len) return error.InvalidExecutionPlan;
@@ -249,7 +265,7 @@ pub const PhysicalLayout = struct {
         } else if (lengths.len != slots.len) return false;
         var end: usize = 0;
         for (slots, 0..) |slot, index| {
-            if (slot.bytes == 0 or slot.bank != index or (!self.compact and slot.bytes != lengths[index])) return false;
+            if (slot.bytes == 0 or (!self.compact and slot.bytes != lengths[index])) return false;
             const offset = slotOffset(end) catch return false;
             if (slot.offset != offset or offset > backing_bytes or slot.bytes > backing_bytes - offset) return false;
             end = offset + slot.bytes;
