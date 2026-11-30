@@ -6947,6 +6947,57 @@ fn tryExecuteAttentionOutputResidualPattern(
     );
 }
 
+/// Finish the provider scope before publishing a result into the graph. The
+/// output may alias an operand, so a failed fence only retires a new handle.
+const PlannedResultScope = struct {
+    cb: *const ComputeBackend,
+    scope: metal_compute_mod.MetalCompute.PlannedGraphScope,
+
+    fn begin(cb: *const ComputeBackend, kind: metal_compute_mod.MetalCompute.PlannedGraphScopeKind) !@This() {
+        return .{ .cb = cb, .scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, kind) };
+    }
+
+    fn abort(self: *@This()) void {
+        metal_compute_mod.MetalCompute.abortPlannedGraphScope(self.cb, self.scope);
+    }
+
+    fn finish(self: *@This(), output: ?CT, operands: []const CT) !?CT {
+        const scope = self.scope;
+        self.scope = .{};
+        metal_compute_mod.MetalCompute.endPlannedGraphScope(self.cb, scope) catch |err| {
+            if (output) |value| if (std.mem.indexOfScalar(CT, operands, value) == null) self.cb.free(value);
+            return err;
+        };
+        return output;
+    }
+};
+
+test "Metal graph completion failure releases private outputs and preserves borrowed operands" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Context = @import("../backends/compute_context.zig").BackendContext;
+    var gpu = try Context.init(a, .metal, null);
+    defer gpu.deinit(a);
+    var host = try Context.init(a, .native, null);
+    defer host.deinit(a);
+    var metal = gpu.computeBackend();
+    var native = host.computeBackend();
+    var valid = try PlannedResultScope.begin(&metal, .ffn);
+    defer valid.abort();
+    try std.testing.expect(valid.scope.active);
+    const operand = try native.fromFloat32Shape(&.{7}, &.{1});
+    defer native.free(operand);
+    const result = try native.fromFloat32Shape(&.{9}, &.{1});
+    for ([_]CT{ result, operand }) |value| {
+        var foreign = PlannedResultScope{ .cb = &native, .scope = valid.scope };
+        try std.testing.expectError(error.ForeignPlannedGraphScope, foreign.finish(value, &.{operand}));
+        foreign.abort();
+    }
+    try std.testing.expectEqualSlices(f32, &.{7}, (try native.hostFloat32Read(operand)).?);
+    try std.testing.expect((try valid.finish(null, &.{})) == null);
+}
+
 fn executeAttentionOutputResidualPattern(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -6977,8 +7028,8 @@ fn executeAttentionOutputResidualPattern(
     )) orelse return false;
     errdefer cb.free(attention_output);
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .attention_project);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
+    var scope = try PlannedResultScope.begin(cb, .attention_project);
+    defer scope.abort();
     const fused = cb.runAttentionOutputResidual(&.{
         .attention_output = attention_output,
         .residual = residual,
@@ -6994,7 +7045,7 @@ fn executeAttentionOutputResidualPattern(
         else => return err,
     };
 
-    if (fused) |output| {
+    if (try scope.finish(fused, &.{ attention_output, residual })) |output| {
         if (output != attention_output) cb.free(attention_output);
         values[@intCast(pattern.attention_id)] = output;
         values[@intCast(pattern.add_id)] = output;
@@ -7381,9 +7432,9 @@ fn executeGatedFfnResidualPattern(
         break :blk prepared.post_down_rms_norm_slot orelse return traceGatedFfnDeclinedNull("norm_slot_unavailable", norm_id);
     } else null;
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ffn);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-    const output = (try cb.runGatedFfnResidual(&.{
+    var scope = try PlannedResultScope.begin(cb, .ffn);
+    defer scope.abort();
+    const fused = try cb.runGatedFfnResidual(&.{
         .gate_linear_slot = prepared.gate_slot,
         .up_linear_slot = prepared.up_slot,
         .down_linear_slot = prepared.down_slot,
@@ -7395,7 +7446,8 @@ fn executeGatedFfnResidualPattern(
         .intermediate_size = pattern.intermediate_size,
         .eps = pattern.eps,
         .activation = pattern.activation,
-    })) orelse return traceGatedFfnDeclinedNull("backend_returned_null", pattern.pair_id);
+    });
+    const output = (try scope.finish(fused, &.{ input, residual })) orelse return traceGatedFfnDeclinedNull("backend_returned_null", pattern.pair_id);
 
     values[@intCast(current_output_id)] = output;
     if (publish_pair_output) values[@intCast(pattern.pair_id)] = output;
@@ -7493,9 +7545,9 @@ fn executePleResidualPattern(
     const hidden = valueFor(values, pattern.hidden_id) orelse return false;
     const ple = valueFor(values, pattern.ple_id) orelse return false;
 
-    const planned_scope = try metal_compute_mod.MetalCompute.beginPlannedGraphScope(cb, .ple);
-    defer metal_compute_mod.MetalCompute.endPlannedGraphScope(cb, planned_scope) catch {};
-    const output = (try runMetalPleResidual(
+    var scope = try PlannedResultScope.begin(cb, .ple);
+    defer scope.abort();
+    const fused = try runMetalPleResidual(
         cb,
         hidden,
         ple,
@@ -7506,7 +7558,8 @@ fn executePleResidualPattern(
         pattern.ple_hidden_size,
         pattern.eps,
         pattern.activation,
-    )) orelse return tracePleDeclined("backend_unavailable", pattern.gate_id);
+    );
+    const output = (try scope.finish(fused, &.{ hidden, ple })) orelse return tracePleDeclined("backend_unavailable", pattern.gate_id);
 
     values[@intCast(pattern.gate_id)] = output;
     values[@intCast(pattern.add_id)] = output;
@@ -19343,6 +19396,66 @@ test "metal partition executor recognizes a structural packed biased qkv slice g
     g.nodeMut(k).op.slice.limits[0] += 1;
     try g.markOutput(qkv);
     try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
+}
+
+test "Metal packed biased projection installs and executes distinct unequal column groups" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    var cb = context.computeBackend();
+    const width = 32;
+    const q = 32;
+    const kv = 16;
+    const total = q + 2 * kv;
+    var weight: [total][width]f32 = @splat(@splat(0));
+    var biases: [total]f32 = undefined;
+    for (&weight, &biases, 0..) |*row, *bias, index| {
+        row[index % width] = 2;
+        bias.* = @floatFromInt(index);
+    }
+    var input: [width]f32 = undefined;
+    for (&input, 0..) |*element, index| element.* = @floatFromInt(index);
+    var values = [_]?CT{ null, null, null };
+    defer for (values) |value| {
+        if (value) |handle| cb.free(handle);
+    };
+    values[0] = try cb.fromFloat32Shape(&input, &.{ 1, width });
+    values[1] = try cb.fromFloat32Shape(@as(*const [total * width]f32, @ptrCast(&weight)), &.{ total, width });
+    values[2] = try cb.fromFloat32Shape(&biases, &.{total});
+    const slots = (try preparePackedLinearQkvSliceRegion(a, &.{ .backend = &cb, .nonce = metal_compute_mod.nextPreparationNonce() }, &values, .{
+        .linear_id = 3,
+        .q_slice_id = 4,
+        .k_slice_id = 5,
+        .v_slice_id = 6,
+        .input_id = 0,
+        .weight_id = 1,
+        .bias_id = 2,
+        .rows = 1,
+        .in_dim = width,
+        .q_out_dim = q,
+        .kv_out_dim = kv,
+    }, null)) orelse return error.MissingPackedProjectionSlots;
+    const outputs = (try cb.decoderRuntimeApplyLinearQkv(&.{
+        .input = values[0].?,
+        .q_slot = slots.q_slot,
+        .k_slot = slots.k_slot,
+        .v_slot = slots.v_slot,
+        .in_dim = width,
+        .q_out_dim = q,
+        .kv_out_dim = kv,
+    })) orelse return error.MissingPackedProjectionDispatch;
+    const parts = [_]CT{ outputs.first, outputs.second, outputs.third };
+    defer for (parts) |part| cb.free(part);
+    var start: usize = 0;
+    for (parts, [_]usize{ q, kv, kv }) |part, columns| {
+        const actual = try cb.toFloat32(part, a);
+        defer a.free(actual);
+        try std.testing.expectEqual(columns, actual.len);
+        for (actual, start..) |value, index| try std.testing.expectEqual(biases[index] + 2 * input[index % width], value);
+        start += columns;
+    }
 }
 
 test "metal partition executor preserves an escaped packed biased qkv linear" {

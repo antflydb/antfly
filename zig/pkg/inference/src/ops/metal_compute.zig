@@ -3802,12 +3802,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     };
 
     pub const PlannedGraphScope = struct {
+        owner: ?*anyopaque = null,
         active: bool = false,
         owns_frame: bool = false,
     };
 
     pub fn beginPlannedGraphScope(cb: *const ops.ComputeBackend, kind: PlannedGraphScopeKind) !PlannedGraphScope {
-        if (cb.kind() != .metal) return .{};
+        if (!isCanonicalVTable(cb.vtable)) return .{};
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.beginPlannedGraphScopeForSelf(kind);
     }
@@ -3816,7 +3817,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const runtime = self.provider_impl.raw_decode_runtime orelse return .{};
         var scope: PlannedGraphScope = .{};
         const was_active = metal_runtime.hasActiveFrame(runtime);
-        if (!metal_runtime.hasActiveFrame(runtime)) {
+        if (!was_active) {
             scope.owns_frame = try self.beginDecoderRuntimeFrame(runtime);
         }
         defer if (scope.owns_frame and !scope.active) {
@@ -3840,19 +3841,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 .{ @tagName(kind), was_active, scope.owns_frame },
             );
         }
+        scope.owner = self;
         scope.active = true;
         return scope;
     }
 
     pub fn endPlannedGraphScope(cb: *const ops.ComputeBackend, scope: PlannedGraphScope) !void {
-        if (cb.kind() != .metal) return;
         if (!scope.active and !scope.owns_frame) return;
+        if (!isCanonicalVTable(cb.vtable) or scope.owner != cb.ptr) return error.ForeignPlannedGraphScope;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         return self.endPlannedGraphScopeForSelf(scope);
     }
 
     pub fn abortPlannedGraphScope(cb: *const ops.ComputeBackend, scope: PlannedGraphScope) void {
-        if (cb.kind() != .metal or !scope.active) return;
+        if (!scope.active or scope.owner != cb.ptr or !isCanonicalVTable(cb.vtable)) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         self.abortPlannedGraphScopeForSelf(scope);
     }
@@ -43403,6 +43405,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     };
 
     pub const PlannedGraphScope = struct {
+        owner: ?*anyopaque = null,
         active: bool = false,
         owns_frame: bool = false,
     };
