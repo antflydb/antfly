@@ -225,7 +225,7 @@ pub fn extractCanonicalAlloc(alloc: Allocator, object: std.json.ObjectMap) !?[]u
         if (value != .string or ConflictPolicy.parse(value.string) == null) return error.InvalidArtifactSeed;
     }
     if (artifacts) |value| try validateArtifactsField(value);
-    if (chunks) |value| try validateChunksField(value);
+    if (chunks) |value| try validateChunksField(alloc, value);
     if (artifacts != null and chunks != null) {
         // One write path per kind: a name may not be seeded through both.
         var it = artifacts.?.object.iterator();
@@ -334,24 +334,26 @@ fn validateProvenance(value: std.json.Value) !void {
     }
 }
 
-fn validateChunksField(value: std.json.Value) !void {
+fn validateChunksField(alloc: Allocator, value: std.json.Value) !void {
     if (value != .object) return error.InvalidArtifactSeed;
     if (value.object.count() > max_seed_names) return error.InvalidArtifactSeed;
     var it = value.object.iterator();
     while (it.next()) |entry| {
         try validateName(entry.key_ptr.*);
-        try validateChunkCollection(entry.value_ptr.*);
+        try validateChunkCollection(alloc, entry.value_ptr.*);
     }
 }
 
 /// `null` deletes accepted output; otherwise the plain `_chunks` read array.
-pub fn validateChunkCollection(value: std.json.Value) !void {
+pub fn validateChunkCollection(alloc: Allocator, value: std.json.Value) !void {
     switch (value) {
         .null => return,
         .array => {},
         else => return error.InvalidArtifactSeed,
     }
     if (value.array.items.len > max_staged_seed_chunks) return error.InvalidArtifactSeed;
+    var completed_units = std.StringHashMapUnmanaged(void).empty;
+    defer completed_units.deinit(alloc);
     var previous: ?ChunkFields = null;
     var scoped: ?bool = null;
     for (value.array.items) |item| {
@@ -362,7 +364,12 @@ pub fn validateChunkCollection(value: std.json.Value) !void {
         if (previous) |prior| {
             // Unit-scoped collections list each unit's chunks contiguously.
             const same_unit = !is_scoped or std.mem.eql(u8, prior.parent_unit_id.?, parsed.parent_unit_id.?);
-            if (same_unit and parsed.chunk_id <= prior.chunk_id) return error.InvalidArtifactSeed;
+            if (same_unit) {
+                if (parsed.chunk_id <= prior.chunk_id) return error.InvalidArtifactSeed;
+            } else {
+                try completed_units.put(alloc, prior.parent_unit_id.?, {});
+                if (completed_units.contains(parsed.parent_unit_id.?)) return error.InvalidArtifactSeed;
+            }
         }
         previous = parsed;
     }
@@ -511,7 +518,7 @@ pub const Seeds = struct {
         // Canonical bytes may arrive from a durable intent or a peer; repeat
         // the envelope checks rather than trusting their producer.
         if (parsed.value.object.get(artifacts_field)) |value| try validateArtifactsField(value);
-        if (parsed.value.object.get(chunks_field)) |value| try validateChunksField(value);
+        if (parsed.value.object.get(chunks_field)) |value| try validateChunksField(alloc, value);
         if (parsed.value.object.get(conflict_field)) |value| {
             if (value != .string or ConflictPolicy.parse(value.string) == null) return error.InvalidArtifactSeed;
         }
@@ -727,7 +734,10 @@ pub fn pendingMappingUnsatisfied(alloc: Allocator, canonical: []const u8, docume
     const a = arena.allocator();
     const mapping = try parseMapping(a, canonical);
     if (mapping.on_missing != .pending) return false;
-    const document = std.json.parseFromSliceLeaky(std.json.Value, a, document_json, .{ .parse_numbers = false }) catch return false;
+    const document = std.json.parseFromSliceLeaky(std.json.Value, a, document_json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return !mappedFieldPresent(mapping, document);
 }
 
@@ -747,13 +757,16 @@ fn mappedFieldPresent(mapping: Mapping, document: std.json.Value) bool {
 }
 
 pub fn parseMapping(a: Allocator, canonical: []const u8) !Mapping {
-    return std.json.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch error.InvalidArtifactSeed;
+    return std.json.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArtifactSeed,
+    };
 }
 
 /// The seed a field mapping derives from `document`, or null when the field
 /// is absent or null. `chunk_collection` selects the `_chunks` shape. The
 /// entry borrows `document`'s values.
-pub fn mappedEntry(mapping: Mapping, document: std.json.Value, chunk_collection: bool) !?Entry {
+pub fn mappedEntry(alloc: Allocator, mapping: Mapping, document: std.json.Value, chunk_collection: bool) !?Entry {
     var current = document;
     var parts = std.mem.splitScalar(u8, mapping.field, '.');
     while (parts.next()) |part| {
@@ -763,7 +776,7 @@ pub fn mappedEntry(mapping: Mapping, document: std.json.Value, chunk_collection:
     if (current == .null) return null;
     if (chunk_collection) {
         if (mapping.format != .auto and mapping.format != .chunks) return error.InvalidArtifactSeed;
-        try validateChunkCollection(current);
+        try validateChunkCollection(alloc, current);
         return .{ .chunks = current.array.items };
     }
     switch (mapping.format) {
@@ -792,12 +805,12 @@ test "enrichment field mappings derive typed seeds from record fields" {
         \\{"legacy":{"ocr":"scanned text"},"chunks":[{"_chunk_id":0,"_content":"a"}]}
     );
     defer doc.deinit();
-    const entry = (try mappedEntry(mapping, doc.value, false)).?;
+    const entry = (try mappedEntry(alloc, mapping, doc.value, false)).?;
     try std.testing.expectEqualStrings("scanned text", entry.artifact.value.string);
     const chunk_mapping: Mapping = .{ .field = "chunks" };
-    try std.testing.expectEqual(@as(usize, 1), (try mappedEntry(chunk_mapping, doc.value, true)).?.chunks.len);
-    try std.testing.expect((try mappedEntry(.{ .field = "absent" }, doc.value, false)) == null);
-    try std.testing.expectError(error.InvalidArtifactSeed, mappedEntry(.{ .field = "legacy", .format = .text }, doc.value, false));
+    try std.testing.expectEqual(@as(usize, 1), (try mappedEntry(alloc, chunk_mapping, doc.value, true)).?.chunks.len);
+    try std.testing.expect((try mappedEntry(alloc, .{ .field = "absent" }, doc.value, false)) == null);
+    try std.testing.expectError(error.InvalidArtifactSeed, mappedEntry(alloc, .{ .field = "legacy", .format = .text }, doc.value, false));
 
     for ([_][]const u8{
         \\{"field":""}
@@ -1589,6 +1602,8 @@ test "artifact seeds reject descriptive and internal read fields" {
         \\{"_chunks":{"c":[{"_chunk_id":0,"_content":"x","_parent_unit_id":"page:000001"},{"_chunk_id":1,"_content":"y"}]}}
         ,
         \\{"_chunks":{"c":[{"_chunk_id":1,"_content":"x","_parent_unit_id":"p"},{"_chunk_id":0,"_content":"y","_parent_unit_id":"p"}]}}
+        ,
+        \\{"_chunks":{"c":[{"_chunk_id":0,"_content":"x","_parent_unit_id":"p"},{"_chunk_id":0,"_content":"y","_parent_unit_id":"q"},{"_chunk_id":0,"_content":"z","_parent_unit_id":"p"}]}}
         ,
         \\{"_chunks":{"c":[{"_chunk_id":0,"_content":"x","_speaker":"SPEAKER_X"}]}}
     }) |bad| {

@@ -159,7 +159,7 @@ pub fn acceptAlloc(
             if (cfg.seed_json.len == 0) break :seed null;
             const mapping = try artifact_seeds.parseMapping(a, cfg.seed_json);
             via = .mapping;
-            const entry = (try artifact_seeds.mappedEntry(mapping, document, chunk_kind)) orelse switch (mapping.on_missing) {
+            const entry = (try artifact_seeds.mappedEntry(a, mapping, document, chunk_kind)) orelse switch (mapping.on_missing) {
                 .fail => return error.ArtifactSeedMissing,
                 .pending => break :seed if (prior_valid) null else .pending,
                 .generate => break :seed null,
@@ -612,7 +612,7 @@ fn envelopeValue(a: Allocator, value: std.json.Value) !std.json.Value {
 }
 
 fn validateSeed(a: Allocator, cfg: EnrichmentConfig, value: std.json.Value) !void {
-    if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(value);
+    if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(a, value);
     try artifact_seeds.validateArtifactEnvelope(value);
     // Admission has the declaration and the source, but no pinned native
     // embedder revision with which to verify a caller's xxh64 identity.

@@ -2353,7 +2353,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// or null when the field is absent and the mapping generates.
         fn mappedSeed(arena: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, document: std.json.Value) !?artifact_seeds.Entry {
             const mapping = try artifact_seeds.parseMapping(arena, request.seed_mapping_json);
-            return try artifact_seeds.mappedEntry(mapping, document, request.kind == .chunk_text) orelse {
+            return try artifact_seeds.mappedEntry(arena, mapping, document, request.kind == .chunk_text) orelse {
                 if (mapping.on_missing == .fail) return error.ArtifactSeedMissing;
                 return null;
             };
@@ -2485,7 +2485,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const json = (try extracted.logicalJson()) orelse return false;
             const document = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return false;
             const mapping = try artifact_seeds.parseMapping(a, request.seed_mapping_json);
-            return (try artifact_seeds.mappedEntry(mapping, document, false)) != null;
+            return (try artifact_seeds.mappedEntry(a, mapping, document, false)) != null;
         }
 
         fn externalAsset(db: anytype, name: []const u8) ?*const @import("catalog/enrichment_catalog.zig").EnrichmentConfig {
@@ -2531,7 +2531,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (document == null) document = try std.json.parseFromSliceLeaky(std.json.Value, a, (try extracted.logicalJson()) orelse continue, .{ .parse_numbers = false });
                     const mapping = try artifact_seeds.parseMapping(a, entry.seed_json);
                     via = .mapping;
-                    break :explicit (try artifact_seeds.mappedEntry(mapping, document.?, false)) orelse {
+                    break :explicit (try artifact_seeds.mappedEntry(a, mapping, document.?, false)) orelse {
                         if (mapping.on_missing == .fail) return error.ArtifactSeedMissing;
                         continue;
                     };

@@ -1196,17 +1196,9 @@ pub const HttpHandler = struct {
             try cancel.check();
             if (read.live != null or read.documents != null) return;
             read.live = try handler.openSeedRead(namespace, read.point, cancel);
-            if (read.live) |live| {
-                _ = live.ensureReader() catch |err| switch (err) {
-                    error.HostedDocumentFactsRequired => legacy: {
-                        live.deinit();
-                        read.live = null;
-                        break :legacy null;
-                    },
-                    else => return err,
-                };
-                if (read.live != null) return;
-            }
+            // LiveSession.open checks the published manifest for document facts.
+            // A point read satisfied by the WAL overlay need not fetch the root.
+            if (read.live != null) return;
             if (!allow_materialized) return error.CommitRequirementUnavailable;
             read.documents = try handler.allocLatestDocumentsAlloc(namespace);
             for (read.documents.?) |*doc| try read.index.put(handler.alloc, doc.doc_id, doc);
@@ -6123,7 +6115,10 @@ pub const HttpHandler = struct {
             for (keys, versions) |key, *version| version.* = try session.documentVersion(key);
             return versions;
         }
-        @memset(versions, 0);
+        var by_key = std.StringArrayHashMapUnmanaged(u64).empty;
+        defer by_key.deinit(self.alloc);
+        try by_key.ensureTotalCapacity(self.alloc, keys.len);
+        for (keys) |key| by_key.putAssumeCapacity(key, 0);
         latest.* = try self.api.wal.latestLsn(namespace);
         var published_lsn: u64 = 0;
         const head = self.progress.getHead(namespace) catch |err| switch (err) {
@@ -6137,13 +6132,13 @@ pub const HttpHandler = struct {
             var remaining: u64 = 512 * 1024 * 1024;
             if (try document_facts_reader.Reader.create(self.alloc, &session, &remaining)) |reader| {
                 defer reader.destroy();
-                for (keys, versions) |key, *version| {
+                for (by_key.keys(), by_key.values()) |key, *version| {
                     if (try reader.lookup(key)) |fact| version.* = fact.last_lsn;
                 }
             } else {
                 const published = try self.allocPublishedDocumentsAlloc(&session);
                 defer query_materializer.freeDocuments(self.alloc, published);
-                for (published) |document| for (keys, versions) |key, *version| {
+                for (published) |document| for (by_key.keys(), by_key.values()) |key, *version| {
                     if (std.mem.eql(u8, document.doc_id, key)) version.* = document.last_lsn;
                 };
             }
@@ -6156,11 +6151,10 @@ pub const HttpHandler = struct {
                 var mutation = try @import("codec.zig").decodeMutationAlloc(self.alloc, record.payload);
                 defer mutation.deinit(self.alloc);
                 if (mutation.kind == .catalog) continue;
-                for (keys, versions) |key, *version| {
-                    if (std.mem.eql(u8, mutation.doc_id, key)) version.* = if (mutation.kind == .delete) 0 else record.lsn;
-                }
+                if (by_key.getPtr(mutation.doc_id)) |version| version.* = if (mutation.kind == .delete) 0 else record.lsn;
             }
         }
+        for (keys, versions) |key, *version| version.* = by_key.get(key).?;
         return versions;
     }
 
