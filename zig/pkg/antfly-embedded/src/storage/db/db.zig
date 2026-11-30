@@ -8742,6 +8742,8 @@ pub const DB = struct {
             name: []const u8,
             kind: []const u8,
             external_asset: bool,
+            chunk: ?enrichment_catalog.EnrichmentConfig,
+            upstream_text_asset: bool,
             mapping: []const u8,
             upstream: []const u8,
             seeded: u64 = 0,
@@ -8753,8 +8755,11 @@ pub const DB = struct {
         var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
         var counts = std.ArrayListUnmanaged(Count).empty;
-        for (try @import("artifact_inventory.zig").enrichmentDeclarations(a, &read)) |entry| {
-            try counts.append(a, .{ .name = entry.name, .kind = @tagName(entry.kind), .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = entry.seed_json, .upstream = entry.source_artifact_name });
+        const declarations = try @import("artifact_inventory.zig").enrichmentDeclarations(a, &read);
+        const seed_view = @import("artifact_seed_view.zig");
+        const text_assets = try seed_view.textAssetNames(a, declarations);
+        for (declarations) |entry| {
+            try counts.append(a, .{ .name = entry.name, .chunk = if (entry.kind == .chunk) entry else null, .upstream_text_asset = text_assets.contains(entry.source_artifact_name), .kind = @tagName(entry.kind), .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = entry.seed_json, .upstream = entry.source_artifact_name });
         }
         var scratch = std.heap.ArenaAllocator.init(alloc);
         defer scratch.deinit();
@@ -8803,10 +8808,9 @@ pub const DB = struct {
                             const state = txn.get(state_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
                             break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
                         }
-                        if (std.mem.eql(u8, count.kind, "chunk")) {
-                            for ([_][]const u8{ try seed_records.keyAlloc(temp, document.id, count.name), try seed_records.unitKeyAlloc(temp, document.id, count.name) }) |record| {
-                                if (txn.get(record)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
-                            }
+                        if (count.chunk) |cfg| {
+                            if (try seed_view.currentChunkSeed(temp, txn, document.id, document.document_json orelse "", cfg, count.upstream_text_asset) != null) break :origin .seeded;
+                            if (try seed_view.hasCurrentUnitSeed(temp, txn, document.id, cfg)) break :origin .seeded;
                             var chunks = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(temp, txn, document.id, count.name);
                             defer chunks.close();
                             break :origin if (try chunks.next() != null) .generated else null;
@@ -8823,7 +8827,7 @@ pub const DB = struct {
         };
         var context = Visitor{ .txn = &read, .scratch = &scratch, .alloc = a, .counts = counts.items, .limit = limit, .end = end_key };
         const needs_document = for (counts.items) |count| {
-            if (count.mapping.len != 0) break true;
+            if (count.mapping.len != 0 or (count.chunk != null and count.upstream.len == 0)) break true;
         } else false;
         try self.scanVisitNative(alloc, from_key, end_key, .{ .limit = limit + 1, .inclusive_from = true, .exclusive_to = true, .include_documents = needs_document }, .{ .context = &context, .visit = Visitor.visit }, null, &read);
         const Entry = struct { name: []const u8, kind: []const u8, seeded: u64, generated: u64, external: u64, pending: u64 };
@@ -61659,9 +61663,9 @@ fn loadArtifactFieldValueCallback(
     return try loadArtifactFieldValue(self, alloc, doc_key);
 }
 
-fn loadSeedViewCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8) anyerror!?std.json.Value {
+fn loadSeedViewCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8, document: []const u8) anyerror!?std.json.Value {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    return try read_projection.loadSeedViewTxn(.{ .core = self.core }, alloc, doc_key, null);
+    return try read_projection.loadSeedViewTxn(.{ .core = self.core }, alloc, doc_key, document, null);
 }
 
 const TransactionProjectionContext = read_projection.TransactionProjectionContext;
@@ -110380,6 +110384,26 @@ test "db artifact vector seeds of staged chunk collections publish on replay" {
     const windowed_doc = try DocJson.build(alloc, body.items, "{\"value\":[{\"chunk_id\":0,\"window_index\":0,\"vector\":[1,0,0]}]}");
     defer alloc.free(windowed_doc);
     try std.testing.expectError(error.ArtifactSeedNotAccepted, db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = windowed_doc }}, .sync_level = .write }));
+}
+
+test "db artifact seed view exports an accepted empty chunk collection" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(a, std.mem.span(path), .{ .enrichment = .{ .owner_id = "chunk-worker" } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 8 });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"chunk_name\":\"parts\"}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"first input\",\"_chunks\":{\"parts\":[]}}" }} });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(a, &db, "doc", "parts", &.{});
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"different\":true}" }} });
+    try db.runUntilIdle();
+    var view = (try db.lookup(a, "doc", .{ .fields = &.{"_chunks"}, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, view.json, "\"parts\"") == null);
 }
 
 test "db artifact seeded chunk collections survive unrelated edits and replays of the same input" {

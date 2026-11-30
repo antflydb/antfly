@@ -651,18 +651,18 @@ pub fn assetPayloadJsonValue(alloc: Allocator, content_type: []const u8, raw: []
 }
 
 /// Seed view (`artifact_view=seed`, see `artifact_seed_view.zig`).
-pub fn loadSeedViewTxn(self: Source, alloc: Allocator, doc_key: []const u8, read_txn: ?*docstore_mod.DocStore.Txn) !?std.json.Value {
+pub fn loadSeedViewTxn(self: Source, alloc: Allocator, doc_key: []const u8, document: []const u8, read_txn: ?*docstore_mod.DocStore.Txn) !?std.json.Value {
     if (read_txn == null) {
         var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
         defer read.abort();
-        return loadSeedViewTxn(self, alloc, doc_key, &read);
+        return loadSeedViewTxn(self, alloc, doc_key, document, &read);
     }
-    return @import("artifact_seed_view.zig").loadTxn(alloc, doc_key, read_txn.?);
+    return @import("artifact_seed_view.zig").loadTxn(alloc, doc_key, document, read_txn.?);
 }
 
-pub fn loadSeedViewTxnCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8) anyerror!?std.json.Value {
+pub fn loadSeedViewTxnCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8, document: []const u8) anyerror!?std.json.Value {
     const projection: *TransactionProjectionContext = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
-    return try loadSeedViewTxn(projection.source, alloc, doc_key, projection.read_txn);
+    return try loadSeedViewTxn(projection.source, alloc, doc_key, document, projection.read_txn);
 }
 
 pub const TransactionProjectionContext = struct {

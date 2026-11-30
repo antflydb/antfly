@@ -72,6 +72,15 @@ pub fn encodeAlloc(alloc: Allocator, digest: [32]u8, items: []const std.json.Val
     return try std.mem.concat(alloc, u8, &.{ magic, &digest, json });
 }
 
+/// Returns the encoded collection if this record was accepted for the rendered
+/// input. Counts can verify the binding without decoding a large chunk array.
+pub fn payloadForInput(bytes: []const u8, text: []const u8, config: anytype) ?[]const u8 {
+    if (bytes.len < magic.len + 32 or !std.mem.startsWith(u8, bytes, magic)) return null;
+    const digest = inputDigest(text, config);
+    if (!std.mem.eql(u8, bytes[magic.len..][0..32], &digest)) return null;
+    return bytes[magic.len + 32 ..];
+}
+
 /// The seeded chunk fields as chunker output.
 pub fn chunksFromFieldsAlloc(comptime chunker: type, alloc: Allocator, fields: []const artifact_seeds.ChunkFields) ![]chunker.Chunk {
     const chunks = try alloc.alloc(chunker.Chunk, fields.len);
@@ -99,10 +108,8 @@ pub fn chunksFromFieldsAlloc(comptime chunker: type, alloc: Allocator, fields: [
 /// is absent, foreign, or was accepted for another input.
 pub fn chunksForInputAlloc(comptime chunker: type, alloc: Allocator, record: ?[]const u8, source_text: []const u8, request: anytype) !?[]chunker.Chunk {
     const bytes = record orelse return null;
-    if (bytes.len < magic.len + 32 or !std.mem.eql(u8, bytes[0..magic.len], magic)) return null;
-    const expected = inputDigest(source_text, request);
-    if (!std.mem.eql(u8, bytes[magic.len..][0..32], &expected)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[magic.len + 32 ..], .{ .parse_numbers = false }) catch |err| switch (err) {
+    const payload = payloadForInput(bytes, source_text, request) orelse return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -387,6 +394,13 @@ pub const UnitSeed = struct {
     items: []const std.json.Value,
 };
 
+pub fn unitPayload(record: []const u8, config: anytype) ?[]const u8 {
+    if (record.len < unit_magic.len + 32 or !std.mem.startsWith(u8, record, unit_magic)) return null;
+    const digest = configDigest(config);
+    if (!std.mem.eql(u8, record[unit_magic.len..][0..32], &digest)) return null;
+    return record[unit_magic.len + 32 ..];
+}
+
 /// Each unit's seeded chunks with the digest of the unit text they were
 /// accepted for; units are matched by id and text when chunked again.
 pub fn encodeUnitRecordAlloc(alloc: Allocator, config: anytype, units: []const UnitSeed) ![]u8 {
@@ -416,10 +430,8 @@ pub fn encodeUnitRecordAlloc(alloc: Allocator, config: anytype, units: []const U
 /// this unit text and chunker configuration; null otherwise.
 pub fn unitChunksForAlloc(comptime chunker: type, alloc: Allocator, record: ?[]const u8, unit_id: []const u8, unit_text: []const u8, config: anytype) !?[]chunker.Chunk {
     const bytes = record orelse return null;
-    if (bytes.len < unit_magic.len + 32 or !std.mem.eql(u8, bytes[0..unit_magic.len], unit_magic)) return null;
-    const expected = configDigest(config);
-    if (!std.mem.eql(u8, bytes[unit_magic.len..][0..32], &expected)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes[unit_magic.len + 32 ..], .{ .parse_numbers = false }) catch |err| switch (err) {
+    const payload = unitPayload(bytes, config) orelse return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, payload, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };

@@ -186,13 +186,29 @@ def test_validation_only_batch_leaves_documents_unchanged(tmp_path: Path) -> Non
             db.lookup("new")
 
 
-@pytest.mark.parametrize("no_sync", [False, True])
 def test_undeclared_artifact_seed_is_a_client_error(tmp_path: Path) -> None:
     with antfly_embedded.create(tmp_path / "invalid-seed.aflite", no_sync=True) as db:
         with pytest.raises(antfly_embedded.InvalidArgumentError, match="UnknownArtifactSeed"):
             db.batch_json({"inserts": {"doc": {"body": "x", "_artifacts": {"undeclared": {"value": "y"}}}}})
 
 
+def test_chunk_counts_follow_the_current_source(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "chunk-origins.aflite", no_sync=True) as db:
+        db.add_enrichment({"kind": "chunk", "name": "pieces", "field": "body", "chunk_size": 8})
+        db.add_index({"name": "text", "kind": "full_text", "config_json": '{"chunk_name":"pieces"}'})
+        for document, origin in [
+            ({"body": "first input", "_chunks": {"pieces": []}}, "seeded"),
+            ({"body": "first input", "other": True}, "seeded"),
+            ({"body": "a changed input"}, "generated"),
+        ]:
+            db.batch_json({"inserts": {"doc": document}})
+            db.run_until_idle()
+            counts = next(entry for entry in db.artifact_origin_counts()["enrichments"] if entry["name"] == "pieces")
+            assert counts[origin] == 1
+            assert counts["seeded"] + counts["generated"] == 1
+
+
+@pytest.mark.parametrize("no_sync", [False, True])
 def test_independent_writable_connections(tmp_path: Path, no_sync: bool) -> None:
     path = tmp_path / "connections.aflite"
     with antfly_embedded.create(path, no_sync=no_sync) as first:

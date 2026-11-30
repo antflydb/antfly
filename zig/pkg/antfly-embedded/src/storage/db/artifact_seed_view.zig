@@ -102,14 +102,82 @@ fn sameChunk(x: ChunkVector, y: ChunkVector) bool {
     return x.unit_id == null or std.mem.eql(u8, x.unit_id.?, y.unit_id.?);
 }
 
+const seed_records = @import("artifact_seed_chunks.zig");
+const Enrichment = @import("catalog/enrichment_catalog.zig").EnrichmentConfig;
+
+/// Resolve a scalar collection's input in the same snapshot as its acceptance
+/// record. Upstream text assets expose their bytes as the "text" field.
+pub fn currentChunkSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: []const u8, raw: []const u8, cfg: Enrichment, text_asset: bool) !?[]const u8 {
+    const key = try seed_records.keyAlloc(a, doc_key, cfg.name);
+    const record = txn.get(key) catch |err| if (err == error.NotFound) return null else return err;
+    const document = if (cfg.source_artifact_name.len == 0) raw else document: {
+        const upstream_key = try internal_keys.artifactNamedPrefixAlloc(a, doc_key, "asset", cfg.source_artifact_name);
+        const upstream = txn.get(upstream_key) catch |err| if (err == error.NotFound) return null else return err;
+        if (!text_asset) break :document upstream;
+        if (cfg.source_template.len == 0) return if (std.mem.eql(u8, cfg.source_field, "text")) seed_records.payloadForInput(record, upstream, cfg) else null;
+        break :document try std.json.Stringify.valueAlloc(a, .{ .text = upstream }, .{});
+    };
+    if (document.len == 0) return null;
+    const text = if (cfg.source_template.len != 0) text: {
+        const inspection = @import("../../template_inspection.zig");
+        if (!try inspection.canReplayLocally(a, cfg.source_template, document)) return null;
+        const rendered = try @import("template_stub.zig").renderDocument(a, cfg.source_template, document);
+        break :text rendered;
+    } else text: {
+        const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, document, .{ .parse_numbers = false });
+        if (parsed != .object) return null;
+        const field = parsed.object.get(cfg.source_field) orelse return null;
+        if (field != .string) return null;
+        break :text field.string;
+    };
+    return seed_records.payloadForInput(record, text, cfg);
+}
+
+/// A unit-scoped collection is seeded while at least one recorded unit still
+/// has the text it was accepted for. Skip the chunk payloads during counting.
+pub fn hasCurrentUnitSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: []const u8, cfg: Enrichment) !bool {
+    if (cfg.source_artifact_name.len == 0) return false;
+    const key = try seed_records.unitKeyAlloc(a, doc_key, cfg.name);
+    const record = txn.get(key) catch |err| if (err == error.NotFound) return false else return err;
+    const payload = seed_records.unitPayload(record, cfg) orelse return false;
+    const Unit = struct { unit_id: []const u8, text_sha256: []const u8 };
+    const data = try std.json.parseFromSliceLeaky(struct { units: []const Unit }, a, payload, .{ .ignore_unknown_fields = true });
+    var scratch = std.heap.ArenaAllocator.init(a);
+    defer scratch.deinit();
+    for (data.units) |unit| {
+        _ = scratch.reset(.retain_capacity);
+        const temp = scratch.allocator();
+        const unit_key = try internal_keys.documentUnitArtifactKeyAlloc(temp, doc_key, cfg.source_artifact_name, unit.unit_id);
+        const bytes = txn.get(unit_key) catch |err| if (err == error.NotFound) continue else return err;
+        const current = try std.json.parseFromSliceLeaky(struct { text: []const u8 }, temp, bytes, .{ .ignore_unknown_fields = true });
+        if (unit.text_sha256.len != 64) continue;
+        var expected: [32]u8 = undefined;
+        _ = std.fmt.hexToBytes(&expected, unit.text_sha256) catch continue;
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(current.text, &digest, .{});
+        if (std.mem.eql(u8, &expected, &digest)) return true;
+    }
+    return false;
+}
+
+pub fn textAssetNames(a: Allocator, definitions: []const Enrichment) !std.StringHashMapUnmanaged(void) {
+    var names = std.StringHashMapUnmanaged(void).empty;
+    errdefer names.deinit(a);
+    for (definitions) |cfg| if (cfg.kind == .asset and std.mem.eql(u8, cfg.content_type, "text/plain")) {
+        try names.put(a, cfg.name, {});
+    };
+    return names;
+}
+
 /// Returns `{ "_artifacts": {...}, "_chunks": {...} }` (only non-empty
 /// members), owned by `alloc`, or null when the document has no exportable
 /// output.
-pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStore.Txn) !?std.json.Value {
+pub fn loadTxn(alloc: Allocator, doc_key: []const u8, raw_doc: []const u8, txn: *docstore_mod.DocStore.Txn) !?std.json.Value {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const a = arena_state.allocator();
 
+    var definitions: ?[]const Enrichment = null;
     var artifacts = std.json.ObjectMap.empty;
     var chunk_sets = std.json.ObjectMap.empty;
 
@@ -122,7 +190,8 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
         if (rows.len != 0) {
             // Definitions and output bytes must come from the same read
             // transaction, including while a concurrent writer changes a producer.
-            for (try @import("artifact_inventory.zig").enrichmentDeclarations(a, txn)) |cfg| {
+            definitions = try @import("artifact_inventory.zig").enrichmentDeclarations(a, txn);
+            for (definitions.?) |cfg| {
                 if (cfg.kind != .asset) continue;
                 const external = @import("catalog/enrichment_catalog.zig").externallyMaintained(cfg);
                 const asset: Asset = .{
@@ -292,6 +361,24 @@ pub fn loadTxn(alloc: Allocator, doc_key: []const u8, txn: *docstore_mod.DocStor
             const set = try chunk_sets.getOrPut(a, ref.name);
             if (!set.found_existing) set.value_ptr.* = .{ .array = std.json.Array.init(a) };
             try set.value_ptr.array.append(.{ .object = chunk });
+        }
+
+        // Empty seeded collections have no member rows. A prefix probe avoids
+        // loading the catalog for documents that never accepted scalar chunks.
+        const empty_key = try seed_records.keyAlloc(a, doc_key, "");
+        const seed_prefix = empty_key[0 .. empty_key.len - 2];
+        var markers = try txn.openPhysicalKeyCursorAdapter();
+        defer markers.close();
+        if (try markers.seekAtOrAfter(seed_prefix)) |first| {
+            if (std.mem.startsWith(u8, first.key, seed_prefix)) {
+                const configs = definitions orelse try @import("artifact_inventory.zig").enrichmentDeclarations(a, txn);
+                const text_assets = try textAssetNames(a, configs);
+                for (configs) |cfg| {
+                    if (cfg.kind != .chunk or chunk_sets.contains(cfg.name)) continue;
+                    const payload = try currentChunkSeed(a, txn, doc_key, raw_doc, cfg, text_assets.contains(cfg.source_artifact_name)) orelse continue;
+                    if (std.mem.eql(u8, payload, "[]")) try chunk_sets.put(a, cfg.name, .{ .array = std.json.Array.init(a) });
+                }
+            }
         }
 
         var vectors = std.StringArrayHashMapUnmanaged(std.ArrayListUnmanaged(ChunkVector)).empty;

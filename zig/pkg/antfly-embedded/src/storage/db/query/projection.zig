@@ -58,6 +58,7 @@ pub const SpecialFieldLoader = struct {
         ctx: ?*anyopaque,
         alloc: Allocator,
         doc_key: []const u8,
+        document: []const u8,
     ) anyerror!?std.json.Value = null,
 };
 
@@ -254,7 +255,7 @@ fn projectWithSelectionAndOutput(alloc: Allocator, output: Allocator, doc_key: [
     const names = [_][]const u8{ "_artifacts", "_chunks", "_embeddings" };
     if (selection.projection.artifact_view == .seed and (selection.special.all_artifacts or selection.special.all_chunks)) {
         const load_seed_view = loader.load_seed_view orelse return error.UnsupportedArtifactView;
-        if (try load_seed_view(loader.ctx, alloc, doc_key)) |loaded| {
+        if (try load_seed_view(loader.ctx, alloc, doc_key, raw)) |loaded| {
             var view = loaded;
             defer freeJsonValue(alloc, &view);
             for (names[0..2], 0..) |name, i| {
