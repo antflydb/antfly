@@ -112,7 +112,7 @@ test "ordered artifact inventory private batch roundtrip rejects public and mixe
 
 test "distributed txn private control wire carries only an isolated DAG source fence" {
     const alloc = std.testing.allocator;
-    const request: db_mod.types.BatchRequest = .{ .dag_source_fence = .{
+    const request: db_types.BatchRequest = .{ .dag_source_fence = .{
         .namespace = @splat(1),
         .action = .acquire,
         .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
@@ -669,7 +669,7 @@ pub const OwnedBatchRequest = struct {
     logical_publication_gc: ?std.json.Parsed(@import("../system_catalog/logical_replication_publisher.zig").GcPermission) = null,
     merge_proof_adoption: ?std.json.Parsed(@import("../storage/db/merge_proof_adoption.zig").Command) = null,
     transaction_participants: [][]const u8 = &.{},
-    dag_domains: ?std.json.Parsed([]const db_mod.types.DagDomainPrepare) = null,
+    dag_domains: ?std.json.Parsed([]const db_types.DagDomainPrepare) = null,
     transaction_completion_admission: ?[]u8 = null,
     transaction_completion_certificate: ?[]u8 = null,
     transaction_source_checkpoint: ?std.json.Parsed(@import("../storage/source_checkpoint.zig").Command) = null,
@@ -2196,7 +2196,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         if (dag_prepare) {
             const domains = object.get("domains") orelse return error.InvalidBatchRequest;
             if (domains != .array or domains.array.items.len == 0 or domains.array.items.len > 64) return error.InvalidBatchRequest;
-            out.dag_domains = std.json.parseFromValue([]const db_mod.types.DagDomainPrepare, alloc, domains, .{ .allocate = .alloc_always }) catch |err| {
+            out.dag_domains = std.json.parseFromValue([]const db_types.DagDomainPrepare, alloc, domains, .{ .allocate = .alloc_always }) catch |err| {
                 if (err == error.OutOfMemory) return err;
                 return error.InvalidBatchRequest;
             };

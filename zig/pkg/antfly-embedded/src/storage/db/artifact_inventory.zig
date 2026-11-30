@@ -268,7 +268,7 @@ pub const Command = struct {
             if (!self.nativeJsonSkipField(name)) {
                 try stream.objectField(name);
                 if (comptime std.mem.eql(u8, name, "dag_activations")) {
-                    try @import("relational_integrity_json.zig").writeCompact(self.dag_activations, stream);
+                    try @import("relational/integrity/json.zig").writeCompact(self.dag_activations, stream);
                 } else try stream.write(@field(self, name));
             }
         }

@@ -2412,12 +2412,9 @@ fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.Catalog
         }
         for (table.dag_owners) |owner| {
             if (owner.domains.len == 0 or owner.domains.len > 64 or table.restore_staging_scope != null) return error.InvalidTxnRequest;
-            for (owner.domains) |domain| {
-                if (!std.mem.eql(u8, &domain.attempt.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
-            }
             const fence = owner.fence;
-            if (routing.snapshot.status.metadata_group_id != fence.metadata_group_id or
-                !std.meta.eql(routing.snapshot.status.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
+            if (routing.metadata_group_id != fence.metadata_group_id or
+                !std.meta.eql(routing.metadata_incarnation, fence.metadata_incarnation) or topology_epoch != fence.topology_epoch)
                 return error.TopologyChanged;
             const range = for (routing.ranges) |candidate| {
                 if (candidate.group_id == fence.route.group_id) break candidate;
@@ -2697,7 +2694,7 @@ fn executeMultiTableCommitOnce(
     }
 
     const special_routes = for (tables) |table| {
-        if (table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
+        if (table.dag_owners.len != 0 or table.trigger_receipts.len != 0 or table.sql_persistence != null or table.restore_staging_scope != null) break true;
     } else false;
     const admitted = if (special_routes) special: {
         participants = try buildParticipantTxns(alloc, catalog, tables, false);
@@ -2735,6 +2732,12 @@ fn executeMultiTableCommitOnce(
     for (participants.items) |participant| if (participant.route_fence) |fence| {
         if (fence.route.execution == .native_local) return error.SqlPreparedDurabilityUnavailable;
     };
+
+    for (participants.items) |participant| {
+        for (participant.dag_domains) |domain| {
+            if (!std.mem.eql(u8, &domain.attempt.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
+        }
+    }
 
     const participant_ids = try alloc.alloc([]const u8, participants.items.len);
     var participant_ids_initialized: usize = 0;
@@ -4831,8 +4834,8 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         .object => |obj| obj,
         else => return error.InvalidTxnRequest,
     };
-    if (obj.get("dag_domains")) |domains| {
-        if (!dag or domains != .array or domains.array.items.len == 0 or domains.array.items.len > 64) return error.InvalidTxnRequest;
+    if (obj.get("dag_domains")) |dag_domains| {
+        if (!dag or dag_domains != .array or dag_domains.array.items.len == 0 or dag_domains.array.items.len > 64) return error.InvalidTxnRequest;
     } else if (dag) return error.InvalidTxnRequest;
     try requireProducerMarker(obj, envelope.producer);
     if (obj.contains("native_batch") or obj.contains("document_revision_handoff") or obj.contains("publication_capture")) return error.InvalidTxnRequest;
