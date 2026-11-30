@@ -373,7 +373,7 @@ pub fn Work(comptime Server: type) type {
                 while (self.binding_live.load(.acquire)) self.server.inferenceIo().sleep(.fromMilliseconds(1), .awake) catch {};
             }
             var transport_budget: sources.sql_memory_budget = .{ .backing = self.server.alloc, .limit = 256 * 1024 * 1024 };
-            var client = httpx.Client.initWithConfig(transport_budget.allocator(), self.server.inferenceIo(), .{ .keep_alive = false, .max_response_size = 1024 * 1024 * 1024, .max_error_response_size = 64 * 1024, .retry_policy = .{ .max_retries = 0 } });
+            var client = httpx.Client.initWithConfig(transport_budget.allocator(), self.server.inferenceIo(), .{ .keep_alive = false, .equivalent_route = try sources.common_config.provider_transport_route.configured(), .max_response_size = 1024 * 1024 * 1024, .max_error_response_size = 64 * 1024, .retry_policy = .{ .max_retries = 0 } });
             defer client.deinit();
             var response = connections.invokeInferenceConnectionWithRequest(a, &client, self.server.cfg.node_config, self.server.cfg.local_inference_connection_target, self.server.cfg.secret_store, record.connection, @tagName(record.operation), request, httpx.CancellationToken.fromCallback(self, cancelledFn), @import("antfly_platform").time.monotonicNs() + 1_800_000 * std.time.ns_per_ms, .{}, .post, .{ .document_store = binding.view(), .document_allocator = transport_budget.allocator() }) catch |err| {
                 if (cancelledFn(self)) return;

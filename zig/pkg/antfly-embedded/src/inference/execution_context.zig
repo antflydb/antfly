@@ -146,13 +146,23 @@ pub const ExecutionEnvironment = struct {
     /// Credential for `default_endpoint` only; see `defaultAuthorizationAlloc`.
     default_credential: ?DefaultCredential = null,
 
+    /// A trusted node binding selects the physical endpoint before looking up
+    /// scoped credentials or acquiring a capability lease.
+    equivalent_route: ?httpx.EquivalentRoute = null,
+
     pub fn resolveAntflyEndpoint(
         self: ExecutionEnvironment,
         explicit_endpoint: ?[]const u8,
         linked_callback_available: bool,
     ) ?[]const u8 {
         if (explicit_endpoint) |endpoint| {
-            if (std.mem.trim(u8, endpoint, " \t\r\n").len > 0) return endpoint;
+            if (std.mem.trim(u8, endpoint, " \t\r\n").len > 0) {
+                if (self.equivalent_route) |route| {
+                    if (std.mem.eql(u8, endpoint, route.logical) and
+                        isDefaultEndpoint(route.transport, self.default_endpoint)) return route.transport;
+                }
+                return endpoint;
+            }
         }
         if (linked_callback_available) return null;
         if (self.default_endpoint) |endpoint| {

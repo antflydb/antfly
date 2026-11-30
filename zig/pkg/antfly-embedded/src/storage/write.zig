@@ -545,6 +545,7 @@ pub fn chunkProviderForRuntime(
     var result = db_mod.enrichment_runtime.ChunkProvider{
         .execution = .{
             .default_endpoint = inference_api_url,
+            .equivalent_route = try @import("../common/provider_transport_route.zig").configured(),
             .capability_cache = resolved_cache,
             .io = io,
             .routing = .{ .source_table = source_table },
