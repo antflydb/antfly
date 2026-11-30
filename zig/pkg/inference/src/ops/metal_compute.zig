@@ -6183,29 +6183,28 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn materializeViewToOwnedSlice(buf: *const Buf, source: []const f32) ![]f32 {
         const logical_shape = buf.logical_shape orelse return error.InvalidTensorShape;
         const numel = try shapeNumel(logical_shape);
-        if (source.len == 0) return error.UnsupportedShape;
-
-        if (buf.view_index_map) |index_map| {
-            if (index_map.len != numel) return error.InvalidTensorShape;
-            const output = try buf.allocator.alloc(f32, numel);
-            errdefer buf.allocator.free(output);
-            for (0..numel) |i| {
-                const base_idx = buf.view_base_offset + index_map[i];
-                if (base_idx >= source.len) return error.InvalidTensorShape;
-                output[i] = source[base_idx];
-            }
-            return output;
-        }
-
-        const view_strides = buf.view_strides orelse return error.InvalidTensorShape;
-        // Stored strides describe buf.logical_shape axis-for-axis; a rank
-        // mismatch (e.g. logical_shape rebound after the view was created)
-        // would read garbage strides — fail loudly instead.
-        if (view_strides.len != logical_shape.len) return error.InvalidTensorShape;
         const output = try buf.allocator.alloc(f32, numel);
         errdefer buf.allocator.free(output);
-        try @import("antfly_tile").layout.copyAffineF32(.repeat_whole_buffer, source, buf.view_base_offset, logical_shape, view_strides, null, output);
+        try copyViewInto(buf, source, null, output);
         return output;
+    }
+
+    fn copyViewInto(buf: *const Buf, source: []const f32, start: ?usize, output: []f32) !void {
+        const shape = buf.logical_shape orelse return error.InvalidTensorShape;
+        if (source.len == 0) return error.UnsupportedShape;
+        if (buf.view_index_map) |indices| {
+            const count = try shapeNumel(shape);
+            const offset = start orelse 0;
+            if (indices.len != count or (start == null and output.len != count) or offset > count or output.len > count - offset) return error.InvalidTensorShape;
+            for (indices[offset..][0..output.len], output) |index, *value| {
+                const physical = std.math.add(usize, buf.view_base_offset, index) catch return error.InvalidTensorShape;
+                if (physical >= source.len) return error.InvalidTensorShape;
+                value.* = source[physical];
+            }
+        } else {
+            const strides = buf.view_strides orelse return error.InvalidTensorShape;
+            try @import("antfly_tile").layout.copyAffineF32(.repeat_whole_buffer, source, buf.view_base_offset, shape, strides, start, output);
+        }
     }
 
     /// Dense contents of a stride-annotated view materialized with the
@@ -14738,7 +14737,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     fn readFloat32IntoOp(_: *anyopaque, tensor: CT, start: ?usize, output: []f32) anyerror!bool {
         const buf = toBuf(tensor);
-        if (buf.integer_storage or hasHostView(buf) or buf.lazy_multiply != null or buf.quantized_storage != null or buf.runtime_quantized_storage != null or buf.owned_quantized_storage != null) return false;
+        if (buf.integer_storage or buf.lazy_multiply != null or buf.quantized_storage != null or buf.runtime_quantized_storage != null or buf.owned_quantized_storage != null) return false;
+        if (hasHostView(buf)) {
+            if (buf.metal_tensor != null or buf.data.len == 0) return false;
+            try copyViewInto(buf, buf.data, start, output);
+            return true;
+        }
         const source = buf.metal_tensor orelse return false;
         if (!source.isDevice() or source.dtype != .f32) return false;
         const bytes = std.mem.sliceAsBytes(output);
@@ -24565,7 +24569,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.metadata_allocation_declined);
                 return null;
             };
-            plan.* = .{ .key = k, .warmed = true, .linear_only = selection.policy & 8 != 0 };
+            plan.* = .{ .key = k, .linear_only = selection.policy & 8 != 0 };
             // Keep the warm schedule usable until its replacement is funded
             // and initialized. A declined cold request still runs eagerly.
             _ = p.dropAudioSchedule(victim);
@@ -24579,19 +24583,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.disabled_schedule);
             return null;
         }
-        if (!plan.warmed) {
-            plan.warmed = true;
-            if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.waiting_for_reuse);
-            return null;
-        }
+        // History has already observed this shape on an ordinary invocation.
+        // Record the recurrent invocation immediately; only completed trials
+        // participate in the policy that chooses eager encoding or replay.
         const cb = self.computeBackend();
-        const start = @import("antfly_platform").time.monotonicNs();
-        if (plan.eager_ns == 0) {
-            if (observation.kernelObservationActive()) observation.metalSerialScheduleDecision(.eager_reference);
-            const out = try run(context, inputs);
-            plan.eager_ns = @import("antfly_platform").time.monotonicNs() -| start;
-            return out;
-        }
         if (plan.ready) {
             try self.audioTryPrepare(plan, defer_arena);
             if (defer_arena and !plan.prepared) {
@@ -24611,6 +24606,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (inside_frame) self.audio_encoding_trial = null;
             var out: CT = undefined;
             const stats = audioExecutionFlag("ANTFLY_EMBEDDINGGEMMA2_METAL_AUDIO_STATS");
+            const start = if (!inside_frame or stats) platform.time.monotonicNs() else 0;
             const before_encoders = if (stats) metal_runtime.runtimeMemorySnapshot(p.raw_decode_runtime).compute_encoder_count else 0;
             if (replay) {
                 const previous_scope = metal_runtime.antfly_metal_audio_replay_scope(p.raw_decode_runtime, 1);
@@ -24627,13 +24623,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 defer self.audio_eager_plan = null;
                 out = try run(context, inputs);
             }
-            const elapsed = @import("antfly_platform").time.monotonicNs() -| start;
+            const elapsed = if (!inside_frame or stats) platform.time.monotonicNs() -| start else 0;
             if (inside_frame) {
                 self.audio_encoding_trial = frame_trial;
             } else if (!metal_runtime.hasSubmittedFrame(runtime) and !metal_runtime.hasActiveFrame(runtime)) {
                 plan.selection.record(replay, elapsed);
             }
-            if (replay) plan.replay_ns = elapsed else plan.eager_ns = elapsed;
             if (observation.kernelObservationActive()) observation.metalSerialWorkspace(replay, metal_runtime.hasActiveFrame(p.raw_decode_runtime) or metal_runtime.hasSubmittedFrame(p.raw_decode_runtime), .{
                 .planned_output_bytes = plan.arena_recipe.outputs_bytes,
                 .planned_scratch_bytes = plan.arena_recipe.input_workspace_bytes,
@@ -46344,6 +46339,19 @@ test "metal_compute: reshape of transposed host view stays lazy and exports corr
     defer allocator.free(out_shape);
     try std.testing.expectEqualSlices(i64, &.{ 2, 3 }, out_shape);
 
+    // A decoder can request a range or its entire activation directly in
+    // its own bank, without caching a dense copy on the producing backend.
+    for ([_]CT{ transposed, reshaped }) |view| {
+        var range: [3]f32 = undefined;
+        try std.testing.expect(try metal_cb.readFloat32RangeInto(view, 2, &range));
+        try std.testing.expectEqualSlices(f32, &.{ 2, 5, 3 }, &range);
+        try std.testing.expectError(error.InvalidTensorShape, metal_cb.readFloat32RangeInto(view, 4, &range));
+        var all: [6]f32 = undefined;
+        try std.testing.expect(try metal_cb.readFloat32Into(view, &all));
+        try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, &all);
+        try std.testing.expect(MetalCompute.toBuf(view).materialized_view_cache == null);
+    }
+
     const out_data = try metal_cb.toFloat32(reshaped, allocator);
     defer allocator.free(out_data);
     try std.testing.expectEqualSlices(f32, &.{
@@ -54502,15 +54510,14 @@ test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and re
         _ = scope.finish();
         try std.testing.expect(scope.metal_serial_workspace != null);
         const measured = scope.metal_serial_workspace.?;
-        if (request < 3) {
+        if (request < 2) {
             try std.testing.expect(measured.latest == null);
             switch (request) {
                 0 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.waiting_for_reuse),
-                1 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.eager_reference),
-                2 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.learning),
+                1 => try std.testing.expectEqual(@as(u64, 1), measured.decisions.learning),
                 else => unreachable,
             }
-        } else if (request >= 4) {
+        } else if (request >= 3) {
             try std.testing.expectEqual(@as(u64, 1), measured.successful_replays + measured.successful_eager_calls);
             try std.testing.expectEqual(@as(u64, 1), measured.callbacks_with_pending_frame);
             const banks = measured.latest.?;
@@ -54522,7 +54529,7 @@ test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and re
         defer a.free(actual);
         const z = value + 1;
         for (actual) |v| try std.testing.expectApproxEqAbs(2 * z / (1 + @exp(-z)), v, 1e-5);
-        if (request >= 4) {
+        if (request >= 3) {
             var replays: u64 = 0;
             for (compute.provider_impl.audio_schedules) |entry| if (entry) |plan| {
                 replays += plan.replays;
@@ -54552,7 +54559,8 @@ test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and re
         var checks: usize = 0;
         for (compute.provider_impl.audio_schedules) |entry| if (entry) |plan| {
             plan.disabled = false;
-            plan.selection = .{ .eager_count = 5, .replay_count = 5 };
+            // The cancellation is injected inside a replay in the caller-owned frame.
+            plan.frame_selection = .{ .eager_count = 5, .replay_count = 5 };
         };
         var cancelled = cb;
         cancelled.execution_control = .{ .ptr = &checks, .check_fn = Check.call, .native_call_policy = .in_process };
@@ -54574,6 +54582,7 @@ test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and re
         } else return error.TestUnexpectedResult;
         const victim = schedules[victim_index].?;
         const victim_key = victim.key;
+        const victim_bytes = victim.chargedBackendBytes();
         victim.stamp = 0;
         const charged_backend = store.tier_cache.?.backend_bytes;
         try std.testing.expect(try cb.decoderRuntimeBeginFrame());
@@ -54596,7 +54605,7 @@ test "embeddinggemma2 Metal audio instruction schedule binds fresh inputs and re
         const replacement = (try cb.audioExecution(200, &.{ x, y }, &run, Run.call)) orelse return error.TestUnexpectedResult;
         cb.free(replacement);
         try std.testing.expect(victim_key != schedules[victim_index].?.key);
-        try std.testing.expect(store.tier_cache.?.backend_bytes < charged_backend);
+        try std.testing.expectEqual(charged_backend - victim_bytes + schedules[victim_index].?.chargedBackendBytes(), store.tier_cache.?.backend_bytes);
         var count: usize = 0;
         for (compute.provider_impl.audio_schedules) |entry| if (entry != null) {
             count += 1;

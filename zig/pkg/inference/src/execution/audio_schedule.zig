@@ -338,12 +338,9 @@ pub const Constant = struct { id: u16, model: bool, name: [256]u8, len: u16, req
 pub const Plan = struct {
     key: u64 = 0,
     stamp: u64 = 0,
-    warmed: bool = false,
     ready: bool = false,
     disabled: bool = false,
     replays: u64 = 0,
-    eager_ns: u64 = 0,
-    replay_ns: u64 = 0,
     selection: Selection = .{},
     frame_selection: Selection = .{},
     storage: @import("prepared_tensor_storage.zig").Storage = .{ .host_bytes = @sizeOf(Plan) },

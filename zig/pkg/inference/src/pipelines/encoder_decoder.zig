@@ -650,6 +650,34 @@ test "encoder decoder task shares actual resident and host route owner without c
                     try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
                 },
             }
+            if (kind == .metal) {
+                const metal = encoder.shared_compute_context.?.stableBackend();
+                const handoff = copied_view: {
+                    const base = try metal.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6 }, &.{ 2, 3 });
+                    defer metal.free(base);
+                    const transposed_view = try metal.primTranspose(base, &.{ 1, 0 }, &.{ 2, 3 });
+                    defer metal.free(transposed_view);
+                    const indexed = try metal.primReshape(transposed_view, &.{ 2, 3 });
+                    defer metal.free(indexed);
+                    var items = [_]@import("../ops/ops.zig").CT{indexed};
+                    const logical = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = metal, .allocator = a };
+                    break :copied_view (try transfer_stage.copy(a, &logical, &.{ 2, 3 }, encoder, cpu_decoder, null)) orelse return error.MissingResidentResult;
+                };
+                var retained = switch (handoff.values) {
+                    .resident => |value| value,
+                    .host => |host| {
+                        var fallback = stage_runtime.EncoderOutputs{ .host = host };
+                        fallback.deinit(a);
+                        return error.MissingResidentResult;
+                    },
+                };
+                defer retained.deinit();
+                try std.testing.expectEqual(.download, handoff.transfer.transport);
+                try std.testing.expectEqual(0, handoff.transfer.temporary_host_bytes);
+                const host = try retained.backend.toFloat32(retained.outputs[0], a);
+                defer a.free(host);
+                try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, host);
+            }
             var mixed = try stage_runtime.encode(a, cpu_encoder, decoder, &.{pixels}, null, null);
             defer mixed.deinit(a);
             try std.testing.expect(mixed == .resident);
