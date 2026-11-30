@@ -6216,29 +6216,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // mismatch (e.g. logical_shape rebound after the view was created)
         // would read garbage strides — fail loudly instead.
         if (view_strides.len != logical_shape.len) return error.InvalidTensorShape;
-        const can_wrap_repeated = numel > source.len and source.len > 0 and numel % source.len == 0;
-
         const output = try buf.allocator.alloc(f32, numel);
         errdefer buf.allocator.free(output);
-        // The output is dense in the current logical order.
-        var local_out_strides: [metal_tensor_mod.max_dims]usize = undefined;
-        computeStrides(logical_shape, local_out_strides[0..logical_shape.len]);
-        const out_strides = local_out_strides[0..logical_shape.len];
-        for (0..numel) |flat_out| {
-            var remaining = flat_out;
-            var flat_in = buf.view_base_offset;
-            for (0..logical_shape.len) |d| {
-                const coord = remaining / out_strides[d];
-                remaining %= out_strides[d];
-                flat_in += coord * view_strides[d];
-            }
-            if (flat_in >= source.len) {
-                if (!can_wrap_repeated) return error.InvalidTensorShape;
-                output[flat_out] = source[flat_in % source.len];
-            } else {
-                output[flat_out] = source[flat_in];
-            }
-        }
+        try @import("antfly_tile").layout.copyAffineF32(.repeat_whole_buffer, source, buf.view_base_offset, logical_shape, view_strides, null, output);
         return output;
     }
 
@@ -6275,16 +6255,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (view_strides.len != resolved_shape.len) return null;
         if (resolved_shape.len > metal_tensor_mod.max_dims) return null;
         const logical_shape = buf.logical_shape orelse return null;
-        if (logical_shape.len == resolved_shape.len) {
-            var same = true;
-            for (logical_shape, resolved_shape) |have, want| {
-                if (have != want) {
-                    same = false;
-                    break;
-                }
-            }
-            if (same) return null;
-        }
+        if (std.mem.eql(i64, logical_shape, resolved_shape)) return null;
         const numel = safeShapeNumel(resolved_shape) orelse return null;
         if (numel == 0) return null;
         const logical_numel = safeShapeNumel(logical_shape) orelse return null;
@@ -6296,18 +6267,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (source.len == 0) return null;
         const output = try self.allocator.alloc(f32, numel);
         errdefer self.allocator.free(output);
-        var out_strides: [metal_tensor_mod.max_dims]usize = undefined;
-        computeStrides(resolved_shape, out_strides[0..resolved_shape.len]);
-        for (0..numel) |flat_out| {
-            var remaining = flat_out;
-            var flat_in = buf.view_base_offset;
-            for (0..resolved_shape.len) |d| {
-                const coord = remaining / out_strides[d];
-                remaining %= out_strides[d];
-                flat_in += coord * view_strides[d];
-            }
-            output[flat_out] = source[wrapRepeatedBufferIndex(flat_in, source.len)];
-        }
+        try @import("antfly_tile").layout.copyAffineF32(.wrap, source, buf.view_base_offset, resolved_shape, view_strides, null, output);
         return output;
     }
 

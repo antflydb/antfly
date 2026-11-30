@@ -1177,7 +1177,7 @@ fn materializeViewData(buf: *Buf) !void {
     const output = try buf.allocator.alloc(f32, out_len);
     errdefer buf.allocator.free(output);
 
-    try copyAffineF32Into(buf.data, buf.view_base_offset, materialized_shape, view_strides, output);
+    try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, materialized_shape, view_strides, null, output);
 
     // Publish only after every allocation succeeds. In particular, a failed
     // refcount allocation must leave the original data, strides and shape
@@ -40725,7 +40725,7 @@ fn readFloat32IntoOp(ctx: *anyopaque, tensor: CT, start: ?usize, output: []f32) 
                 resolved = resolveShapeFromDataLen(shape, source.data.len - source.view_base_offset) orelse return error.InvalidTensorShape;
                 break :dims resolved[0..shape.len];
             };
-            try copyAffineF32Range(source.data, source.view_base_offset, dimensions, strides, start, output);
+            try @import("antfly_tile").layout.copyAffineF32(.strict, source.data, source.view_base_offset, dimensions, strides, start, output);
             return true;
         }
     }
@@ -41061,7 +41061,7 @@ fn exportTensorDataOp(ctx: *anyopaque, tensor: CT, allocator: std.mem.Allocator)
         if (buf.declared_dtype == null or buf.declared_dtype == .f32) if (buf.view_strides) |strides| if (buf.logical_shape) |shape| if (safeShapeNumel(shape)) |count| {
             const bytes = try allocator.alloc(u8, try std.math.mul(usize, count, @sizeOf(f32)));
             errdefer allocator.free(bytes);
-            try copyAffineF32Into(buf.data, buf.view_base_offset, shape, strides, std.mem.bytesAsSlice(f32, bytes));
+            try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, shape, strides, null, std.mem.bytesAsSlice(f32, bytes));
             return .{ .dtype = .f32, .payload = .{ .bytes = bytes } };
         };
         const dense = try getDataChecked(tensor);
@@ -56558,7 +56558,7 @@ fn copyPhysicalInputOp(ctx: *anyopaque, destination: CT, source: CT) anyerror!vo
             const dst = @intFromPtr(target.data.ptr);
             if (src < dst + target.data.len * @sizeOf(f32) and dst < src + input.data.len * @sizeOf(f32))
                 return error.InvalidPhysicalTransferSize;
-            return copyAffineF32Into(input.data, input.view_base_offset, shape, strides, target.data) catch error.InvalidPhysicalTransferSize;
+            return @import("antfly_tile").layout.copyAffineF32(.strict, input.data, input.view_base_offset, shape, strides, null, target.data) catch error.InvalidPhysicalTransferSize;
         }
     }
     if (target.data.len != input.data.len or target.view_base_offset != input.view_base_offset) return error.InvalidPhysicalTransferSize;
@@ -58972,54 +58972,6 @@ fn createMetadataAliasOp(ctx: *anyopaque, input: CT, request: *const @import("..
 
 /// Copy initialized affine F32 values directly into their declared dense owner.
 /// The destination may be an unaligned byte export. No source mutation occurs.
-fn copyAffineF32Into(data: []const f32, base: usize, shape: []const i64, strides: []const usize, output: []align(1) f32) !void {
-    return copyAffineF32Range(data, base, shape, strides, null, output);
-}
-
-fn copyAffineF32Range(data: []const f32, base: usize, shape: []const i64, strides: []const usize, start: ?usize, output: []align(1) f32) !void {
-    if (shape.len > 8 or shape.len != strides.len) return error.InvalidTensorShape;
-    const count = safeShapeNumel(shape) orelse return error.InvalidTensorShape;
-    const offset = start orelse 0;
-    if ((start == null and output.len != count) or offset > count or output.len > count - offset) return error.InvalidTensorShape;
-    var dense: [8]usize = undefined;
-    computeStrides(shape, dense[0..shape.len]);
-    // Validate the entire source footprint before writing any destination.
-    var last = base;
-    if (count != 0) {
-        for (shape, strides) |dimension, stride| {
-            if (dimension <= 0) return error.InvalidTensorShape;
-            last = try std.math.add(usize, last, try std.math.mul(usize, @intCast(dimension - 1), stride));
-        }
-        if (last >= data.len) return error.InvalidTensorShape;
-    }
-    if (count == 0) return;
-    // Copy the contiguous suffix as a span. Cache views typically retain
-    // dense channels, so recalculate affine coordinates only once per row.
-    var axes = shape.len;
-    var span: usize = 1;
-    while (axes != 0) {
-        const axis = axes - 1;
-        const extent: usize = @intCast(shape[axis]);
-        if (extent > 1 and strides[axis] != span) break;
-        span *= extent;
-        axes = axis;
-    }
-    var written: usize = 0;
-    while (written < output.len) {
-        var remainder = offset + written;
-        var source = base;
-        for (strides[0..axes], dense[0..axes]) |stride, divisor| {
-            const coordinate = remainder / divisor;
-            remainder %= divisor;
-            source += coordinate * stride; // bounded by the validated footprint
-        }
-        source += remainder;
-        const n = @min(span - remainder, output.len - written);
-        if (n == 1) output[written] = data[source] else @memcpy(output[written..][0..n], data[source..][0..n]);
-        written += n;
-    }
-}
-
 fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     const affine = @import("../execution/metadata_alias.zig");
     const Shape = @import("ml").graph.Shape;
@@ -59078,9 +59030,9 @@ test "Native affine metadata and direct export preserve retained backing without
     try nativeAffineMetadataParity(std.testing.allocator);
     var spans: [4]f32 = undefined;
     var crossing: [2]f32 = undefined;
-    try copyAffineF32Range(&.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, 1, &crossing);
+    try @import("antfly_tile").layout.copyAffineF32(.strict, &.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, 1, &crossing);
     try std.testing.expectEqualSlices(f32, &.{ 2, 5 }, &crossing);
-    try copyAffineF32Into(&.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, &spans);
+    try @import("antfly_tile").layout.copyAffineF32(.strict, &.{ 0, 1, 2, 3, 4, 5, 6 }, 1, &.{ 2, 1, 2 }, &.{ 4, 99, 1 }, null, &spans);
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 5, 6 }, &spans);
 }
 test "Native affine metadata and export unwind every allocation failure" {
