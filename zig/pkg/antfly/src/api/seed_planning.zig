@@ -96,6 +96,7 @@ pub fn planTableBatch(alloc: std.mem.Allocator, source: anytype, table_name: []c
     const a = arena.allocator();
     const Item = struct {
         write: ?[]const u8 = null,
+        deleted: bool = false,
         transforms: std.ArrayList(db_types.DocumentTransform) = .empty,
         version: ?u64 = null,
     };
@@ -107,6 +108,9 @@ pub fn planTableBatch(alloc: std.mem.Allocator, source: anytype, table_name: []c
         if (!entry.found_existing) entry.value_ptr.* = .{};
         try entry.value_ptr.transforms.append(a, transform);
     }
+    for (owned.deletes) |key| if (items.getPtr(key)) |item| {
+        item.deleted = true;
+    };
     for (owned.expected_versions) |expected| {
         const item = items.getPtr(expected.key).?;
         if (item.version != null and item.version.? != expected.version) return error.InvalidBatchRequest;
@@ -122,6 +126,11 @@ pub fn planTableBatch(alloc: std.mem.Allocator, source: anytype, table_name: []c
             var inserts = std.json.ObjectMap.empty;
             try inserts.put(tmp, key, try std.json.parseFromSliceLeaky(std.json.Value, tmp, value, .{ .parse_numbers = false }));
             try plan.put(tmp, "inserts", .{ .object = inserts });
+        }
+        if (item.deleted) {
+            var deletes = std.json.Array.init(tmp);
+            try deletes.append(.{ .string = key });
+            try plan.put(tmp, "deletes", .{ .array = deletes });
         }
         if (item.transforms.items.len > 0) {
             var transforms = std.json.Array.init(tmp);
@@ -152,7 +161,10 @@ test "seed planning plans each seeded item and reports rejections per item" {
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, key) != null);
             if (std.mem.eql(u8, key, "plain")) return .{ .json = try a.dupe(u8, "{\"seeds\":[]}") };
-            if (std.mem.eql(u8, key, "b")) try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, "\"expected_version\":\"2\"") != null);
+            if (std.mem.eql(u8, key, "b")) {
+                try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, "\"expected_version\":\"2\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, "\"deletes\":[\"b\"]") != null);
+            }
             if (std.mem.eql(u8, key, "unavailable")) return error.GroupLeaderUnavailable;
             if (std.mem.eql(u8, key, "bad")) return error.UnknownArtifactSeed;
             return .{ .json = try std.fmt.allocPrint(a, "{{\"seeds\":[{{\"key\":\"{s}\",\"name\":\"v\",\"outcome\":\"accepted\"}}]}}", .{key}) };
@@ -163,7 +175,7 @@ test "seed planning plans each seeded item and reports rejections per item" {
     fake.calls = 0;
     const body =
         \\{"validate_only":true,"inserts":{"a":{"t":1,"_artifacts":{"v":{"value":[1]}}},"plain":{"t":2},"bad":{"t":3,"_artifacts":{"x":{"value":"y"}}}},
-        \\ "transforms":[{"key":"b","expected_version":"2","operations":[{"op":"$set","path":"_artifacts.v","value":{"value":[2]}}]}]}
+        \\ "deletes":["b","ignored"],"transforms":[{"key":"b","expected_version":"2","operations":[{"op":"$set","path":"_artifacts.v","value":{"value":[2]}}]}]}
     ;
     try std.testing.expect(requested(body));
     try std.testing.expect(!requested("{\"inserts\":{}}"));

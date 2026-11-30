@@ -1135,6 +1135,10 @@ fn maybeReleaseAssumeLocked(entry: *Entry, io: Io) void {
 pub fn cedeParked(entry: *Entry, io: Io) void {
     entry.mutex.lockUncancelable(io);
     defer entry.mutex.unlock(io);
+    cedeParkedLocked(entry, io);
+}
+
+fn cedeParkedLocked(entry: *Entry, io: Io) void {
     if (entry.shared_count != 0 or entry.exclusive_count != 0 or entry.state == .none) return;
     const fd = entry.fd orelse return;
     fd.unlock(io);
@@ -1146,12 +1150,9 @@ pub fn cedeParked(entry: *Entry, io: Io) void {
 /// release-time probe never runs in a process that has gone idle, so its
 /// background turn bounds how long a foreign process can be kept out.
 pub fn cedeIdle(entry: *Entry, io: Io) void {
-    {
-        entry.mutex.lockUncancelable(io);
-        defer entry.mutex.unlock(io);
-        if (Io.Clock.awake.now(io).nanoseconds - entry.last_transition_ns < fairness_quantum_ns) return;
-    }
-    cedeParked(entry, io);
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    if (Io.Clock.awake.now(io).nanoseconds - entry.last_transition_ns >= fairness_quantum_ns) cedeParkedLocked(entry, io);
 }
 
 fn ensureFd(entry: *Entry, io: Io) !Io.File {

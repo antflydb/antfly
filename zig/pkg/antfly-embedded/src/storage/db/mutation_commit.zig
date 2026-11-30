@@ -556,8 +556,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 &transform_snapshot,
             );
             // After coalescing, so a missing document reports as such.
-            try @import("artifact_seeds.zig").requireSeedOnlyTransformBindings(S.ownerField(self, "core").*.index_manager, req.transforms, req.predicates);
             defer effective_ops.deinit(commit_alloc);
+            const seeds = @import("artifact_seeds.zig");
+            try seeds.requireSeedOnlyTransformBindings(commit_alloc, req, S.ownerField(self, "core").*.index_manager, seeds.externallyMaintainedAsset);
             if (req.commit_requires == .direct_enrichments)
                 _ = try @import("commit_requirements.zig").sourceBudget(effective_ops.writes, effective_ops.deletes);
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.resolve_transforms_ns, resolve_transforms_start_ns);

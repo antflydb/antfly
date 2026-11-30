@@ -115,6 +115,7 @@ pub fn acceptAlloc(
 
     // Seeds of undeclared names fail visibly, as in embedded writes.
     for ([_]?std.json.ObjectMap{ incoming_artifacts, incoming_chunks }, [_]bool{ false, true }) |incoming, chunk_field| if (incoming) |map| {
+        if (map.count() > artifact_seeds.max_seed_names) return error.InvalidArtifactSeed;
         for (map.keys()) |name| {
             const cfg = declarations.find(name) orelse return error.UnknownArtifactSeed;
             if ((cfg.kind == .chunk) != chunk_field) return error.UnknownArtifactSeed;
@@ -324,16 +325,21 @@ pub const Producers = struct {
 pub fn outputValue(a: Allocator, content_type: []const u8, bytes: []const u8) !std.json.Value {
     const media = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, content_type, ';')) |end| content_type[0..end] else content_type, " ");
     if (std.ascii.eqlIgnoreCase(media, "application/json") or std.ascii.endsWithIgnoreCase(media, "+json"))
-        return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always }) catch error.InvalidProducerOutput;
+        return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidProducerOutput,
+        };
     return .{ .string = bytes };
 }
 
 pub const SparseVector = struct { indices: []const u32, values: []const f32 };
 
 fn sparseValue(a: Allocator, vector: SparseVector) !std.json.Value {
+    if (vector.indices.len != vector.values.len or vector.indices.len > artifact_seeds.max_vector_dims) return error.InvalidEmbeddingResponse;
     var indices = std.json.Array.init(a);
     var values = std.json.Array.init(a);
     for (vector.indices, vector.values) |index, weight| {
+        if (!std.math.isFinite(weight)) return error.InvalidEmbeddingResponse;
         try indices.append(.{ .integer = index });
         try values.append(.{ .float = weight });
     }
@@ -405,7 +411,7 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
                 for (vectors, ids) |vector, id| {
                     var row = std.json.ObjectMap.empty;
                     try row.put(a, "chunk_id", .{ .integer = id });
-                    try row.put(a, "vector", try vectorValue(a, vector));
+                    try row.put(a, "vector", try vectorValue(a, vector, cfg.expected_dims));
                     try rows.append(.{ .object = row });
                 }
                 break :embedding try envelopeValue(a, .{ .array = rows });
@@ -413,7 +419,7 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
             const text = (try sourceTextAlloc(a, cfg, document, artifacts)) orelse return .skip;
             const vectors = embed(producers.ctx, a, cfg, &.{text}) catch |err| if (err == error.EmbedderUnavailable) break :embedding null else return err;
             if (vectors.len != 1) return error.InvalidEmbeddingResponse;
-            break :embedding try envelopeValue(a, try vectorValue(a, vectors[0]));
+            break :embedding try envelopeValue(a, try vectorValue(a, vectors[0], cfg.expected_dims));
         },
         .asset => asset: {
             // A field asset without a producer copies its source.
@@ -515,9 +521,13 @@ pub fn generateAlloc(alloc: Allocator, declarations: named_enrichments.Declarati
     return result;
 }
 
-fn vectorValue(a: Allocator, vector: []const f32) !std.json.Value {
+fn vectorValue(a: Allocator, vector: []const f32, expected_dims: u32) !std.json.Value {
     var array = std.json.Array.init(a);
-    for (vector) |component| try array.append(.{ .float = component });
+    if (vector.len == 0 or vector.len > artifact_seeds.max_vector_dims or (expected_dims != 0 and vector.len != expected_dims)) return error.InvalidEmbeddingResponse;
+    for (vector) |component| {
+        if (!std.math.isFinite(component)) return error.InvalidEmbeddingResponse;
+        try array.append(.{ .float = component });
+    }
     return .{ .array = array };
 }
 
@@ -554,7 +564,6 @@ fn reservedObject(document: *std.json.Value, name: []const u8) !?std.json.Object
     const entry = document.object.fetchSwapRemove(name) orelse return null;
     return switch (entry.value) {
         .object => |map| map,
-        .null => null,
         else => error.InvalidArtifactSeed,
     };
 }
@@ -596,6 +605,9 @@ fn envelopeValue(a: Allocator, value: std.json.Value) !std.json.Value {
 fn validateSeed(a: Allocator, cfg: EnrichmentConfig, value: std.json.Value) !void {
     if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(value);
     try artifact_seeds.validateArtifactEnvelope(value);
+    // Admission has the declaration and the source, but no pinned native
+    // embedder revision with which to verify a caller's xxh64 identity.
+    if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
     if (cfg.kind != .embedding) return;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
     switch (inner) {
@@ -746,6 +758,11 @@ test "serverless named outputs accept seeds and keep them while their input stan
     defer conflicting.deinit(alloc);
     try expectOutcome(conflicting, "passages", .conflict);
     try std.testing.expect(std.mem.indexOf(u8, conflicting.body, "\"_content\":\"alpha beta\"") != null);
+
+    try std.testing.expectError(error.ArtifactSeedNotAccepted, acceptAlloc(alloc, declarations, "doc:b", null,
+        \\{"_artifacts":{"notes":{"value":"n","source":{"source_hash":"xxh64:1"}}}}
+    , .keep));
+    try std.testing.expectError(error.InvalidArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_chunks\":null}", .keep));
 
     // Clients cannot assert acceptance records, and undeclared names fail.
     try std.testing.expectError(error.UnknownArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_artifacts\":{\"missing\":{\"value\":1}}}", .keep));

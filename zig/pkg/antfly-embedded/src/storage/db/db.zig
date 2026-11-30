@@ -8833,12 +8833,12 @@ pub const DB = struct {
         return try std.json.Stringify.valueAlloc(alloc, .{ .documents = context.documents, .next = context.next, .enrichments = entries }, .{});
     }
 
-    /// `planArtifactSeeds` for the `{inserts, transforms}` subset of a public
+    /// `planArtifactSeeds` for the `{inserts, deletes, transforms}` subset of a public
     /// batch (`artifact_seed_plan.zig`), as routed through private lookups.
     pub fn planArtifactSeedsJson(self: *DB, alloc: Allocator, plan_json: []const u8) ![]u8 {
         var request = try @import("artifact_seed_plan.zig").parse(alloc, plan_json);
         defer request.deinit();
-        return self.planArtifactSeeds(alloc, .{ .writes = request.writes, .transforms = request.transforms, .predicates = request.predicates });
+        return self.planArtifactSeeds(alloc, .{ .writes = request.writes, .deletes = request.deletes, .transforms = request.transforms, .predicates = request.predicates });
     }
 
     /// Leader seed preparation for an ordinary (non-transactional) write:
@@ -109913,6 +109913,11 @@ test "db artifact seed-only transforms still require expected_version for bound 
     try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\"}" }}, .sync_level = .write });
     const ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.body_dense_v1", .value_json = "{\"value\":[1,2,3]}" }};
     try std.testing.expectError(error.ArtifactSeedSourceBindingRequired, db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &ops }}, .sync_level = .write }));
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"new source\"}" }},
+        .transforms = &.{.{ .key = "doc:b", .operations = &ops }},
+        .sync_level = .write,
+    });
 }
 
 fn expectStoredAssetForTest(alloc: Allocator, db: *DB, doc_key: []const u8, name: []const u8, expected: []const u8) !void {

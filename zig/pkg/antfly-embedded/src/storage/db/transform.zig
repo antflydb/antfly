@@ -465,6 +465,9 @@ pub fn resolveDocumentTransformWithReservedFields(alloc: Allocator, existing_jso
         } else try document.append(alloc, operation);
     }
     if (reserved.items.len == 0) return resolveDocumentTransform(alloc, existing_json, transform);
+    if (existing_json == null and (!transform.upsert or document.items.len == 0)) {
+        for (reserved.items) |op| if (op.path.field == .artifacts or op.path.field == .chunks) return error.ArtifactSeedDocumentNotFound;
+    }
     const resolved = try resolveDocumentTransform(alloc, existing_json, .{ .key = transform.key, .operations = document.items, .upsert = transform.upsert }) orelse return null;
     defer alloc.free(resolved);
     return try applyReservedProjectionOperationsAlloc(alloc, resolved, reserved.items);

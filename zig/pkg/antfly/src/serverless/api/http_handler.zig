@@ -1188,8 +1188,8 @@ pub const HttpHandler = struct {
             _ = table;
             var plan = try @import("antfly_local_sources").storage_db_artifact_seed_plan.parse(a, opts.seed_plan_json);
             defer plan.deinit();
-            const req = db_types.BatchRequest{ .writes = plan.writes, .transforms = plan.transforms, .predicates = plan.predicates };
-            try requireSeedSourceBindings(self.declarations, req);
+            const req = db_types.BatchRequest{ .writes = plan.writes, .deletes = plan.deletes, .transforms = plan.transforms, .predicates = plan.predicates };
+            try local_artifact_seeds.requireSeedOnlyTransformBindings(a, req, self.declarations, externallyMaintainedSeed);
             if (req.predicates.len != 0) {
                 var latest: u64 = 0;
                 const versions = try self.handler.documentVersionsAlloc(self.namespace, &.{key}, &latest, self.cancellation);
@@ -6054,26 +6054,9 @@ pub const HttpHandler = struct {
         return catalog_mod.named_enrichments.parseAlloc(self.alloc, table.indexes_json);
     }
 
-    fn requireSeedSourceBindings(declarations: catalog_mod.named_enrichments.Declarations, req: db_types.BatchRequest) !void {
-        for (req.transforms) |transform| {
-            if (transform.operations.len == 0) continue;
-            var bound_required = false;
-            const seed_only = for (transform.operations) |operation| {
-                const reserved = (try db_transform.reservedProjectionPath(operation.path)) orelse break false;
-                switch (reserved.field) {
-                    .seed_conflict => {},
-                    .embeddings => break false,
-                    .artifacts, .chunks => {
-                        const external = reserved.field == .artifacts and if (declarations.find(reserved.name)) |cfg| catalog_mod.named_enrichments.externallyMaintained(cfg.*) else false;
-                        if (!external) bound_required = true;
-                    },
-                }
-            } else true;
-            if (!seed_only or !bound_required) continue;
-            for (req.predicates) |predicate| {
-                if (std.mem.eql(u8, predicate.key, transform.key)) break;
-            } else return error.ArtifactSeedSourceBindingRequired;
-        }
+    fn externallyMaintainedSeed(declarations: catalog_mod.named_enrichments.Declarations, name: []const u8) bool {
+        const cfg = declarations.find(name) orelse return false;
+        return catalog_mod.named_enrichments.externallyMaintained(cfg.*);
     }
 
     /// Each key's version: the LSN of its last WAL mutation (source writes and
@@ -6344,7 +6327,7 @@ pub const HttpHandler = struct {
         // Seed-only transforms bind to the source version their seeds were
         // computed from; preconditions are checked against the namespace LSN
         // they were read at, and the append is conditional on it (#1791).
-        requireSeedSourceBindings(declarations, req) catch return error.InvalidBatchRequest;
+        local_artifact_seeds.requireSeedOnlyTransformBindings(self.alloc, req, declarations, externallyMaintainedSeed) catch |err| return if (err == error.OutOfMemory) error.InternalFailure else error.InvalidBatchRequest;
         const version_fence: ?u64 = if (req.predicates.len == 0) null else fence: {
             const keys = self.alloc.alloc([]const u8, req.predicates.len) catch return error.InternalFailure;
             defer self.alloc.free(keys);
@@ -6367,7 +6350,7 @@ pub const HttpHandler = struct {
             self.resolveTableBatchMutationsAlloc(namespace, req, request.cancellation)) catch |err| switch (err) {
             error.CommitRequirementTooLarge => return error.InvalidBatchRequest,
             error.CommitRequirementUnavailable => return error.Unavailable,
-            error.InvalidArgument => return error.InvalidBatchRequest,
+            error.InvalidArgument, error.UnsupportedTransformOperation, error.ArtifactSeedDocumentNotFound => return error.InvalidBatchRequest,
             error.Canceled => return error.Canceled,
             error.DeadlineExceeded => return error.DeadlineExceeded,
             error.WalReadBudgetExceeded, error.WalVisibilityUnavailable, error.WalSnapshotExpired => return error.Backpressured,
@@ -14347,6 +14330,16 @@ test "http handler accepts named enrichment seeds on serverless table batches" {
             std.debug.print("stored {s} lacks {s}\n", .{ stored, expected });
             return error.TestUnexpectedResult;
         }
+    }
+
+    for ([_]bool{ false, true }) |upsert| {
+        const absent_body = try std.fmt.allocPrint(alloc,
+            \\{{"transforms":[{{"key":"doc:none","upsert":{},"operations":[{{"op":"$set","path":"_artifacts.notes","value":{{"value":"orphan"}}}}]}}]}}
+        , .{upsert});
+        defer alloc.free(absent_body);
+        var absent = try handler.handle(.{ .method = .post, .path = "/tables/docs/batch", .body = absent_body });
+        defer absent.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 400), absent.status);
     }
 
     // A seed-only transform of an output with an input binds to a version.

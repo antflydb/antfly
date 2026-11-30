@@ -44,8 +44,9 @@ pub const Service = struct {
         };
 
         for (req.mutations) |mutation| try validatePublicMutation(self.alloc, mutation);
-        if (req.expected_latest_lsn) |expected| {
-            if (req.mutations.len > 1024) return error.CommitRequirementTooLarge;
+        if (req.expected_latest_lsn != null or req.operation_id != null) {
+            const guarded = req.expected_latest_lsn != null or req.source_cut != null or req.catalog_fence != null;
+            if (guarded and req.mutations.len > 1024) return error.CommitRequirementTooLarge;
             var arena = std.heap.ArenaAllocator.init(self.alloc);
             defer arena.deinit();
             const temporary = arena.allocator();
@@ -54,24 +55,23 @@ pub const Service = struct {
             for (req.mutations, payloads) |mutation, *payload| {
                 payload.* = try api_codec.encodeMutationAlloc(temporary, mutation);
                 bytes +|= payload.len +| 32;
-                if (bytes > 8 * 1024 * 1024) return error.CommitRequirementTooLarge;
+                if (guarded and bytes > 8 * 1024 * 1024) return error.CommitRequirementTooLarge;
             }
             var generated: [32]u8 = undefined;
             const operation_id = req.operation_id orelse id: {
                 generated = freshOperationId();
                 break :id &generated;
             };
-            const admitted = if (req.catalog_fence) |fence| @min(expected, fence.latest_lsn) else @min(expected, req.source_cut orelse expected);
-            const result = try self.wal.appendBatchIdempotentIfLatest(req.namespace, req.timestamp_ns, payloads, operation_id, admitted);
-            return .{ .namespace = namespace, .mutation_count = req.mutations.len, .start_lsn = result.start_lsn, .end_lsn = result.end_lsn };
-        }
-        if (req.operation_id) |operation_id| {
-            var arena = std.heap.ArenaAllocator.init(self.alloc);
-            defer arena.deinit();
-            const temporary = arena.allocator();
-            const payloads = try temporary.alloc([]const u8, req.mutations.len);
-            for (req.mutations, payloads) |mutation, *payload| payload.* = try api_codec.encodeMutationAlloc(temporary, mutation);
-            const result = try self.wal.appendBatchIdempotent(req.namespace, req.timestamp_ns, payloads, operation_id);
+            const result = if (req.expected_latest_lsn != null or req.source_cut != null) conditional: {
+                const maximum = std.math.maxInt(u64);
+                const expected = @min(req.expected_latest_lsn orelse maximum, req.source_cut orelse maximum);
+                const admitted = if (req.catalog_fence) |fence| @min(expected, fence.latest_lsn) else expected;
+                break :conditional try self.wal.appendBatchIdempotentIfLatest(req.namespace, req.timestamp_ns, payloads, operation_id, admitted);
+            } else if (req.catalog_fence) |fence| conditional: {
+                const keys = try temporary.alloc([]const u8, req.mutations.len);
+                for (req.mutations, keys) |mutation, *key| key.* = mutation.doc_id;
+                break :conditional try self.wal.appendPreparedWithReadSet(req.namespace, req.timestamp_ns, payloads, operation_id, fence, keys);
+            } else try self.wal.appendBatchIdempotent(req.namespace, req.timestamp_ns, payloads, operation_id);
             return .{ .namespace = namespace, .mutation_count = req.mutations.len, .start_lsn = result.start_lsn, .end_lsn = result.end_lsn };
         }
 
@@ -461,10 +461,15 @@ test "serverless seed acceptance fences the source while unrelated writes procee
     var first = try service.ingestBatch(request);
     defer first.deinit(a);
     try std.testing.expectError(error.VersionConflict, service.ingestBatch(request));
+    request.operation_id = "guarded-write";
+    try std.testing.expectError(error.VersionConflict, service.ingestBatch(request));
     request.mutations = &.{.{ .kind = .upsert, .doc_id = "other", .body = "{}" }};
     var unrelated = try service.ingestBatch(request);
     defer unrelated.deinit(a);
     try std.testing.expectEqual(@as(u64, 2), unrelated.end_lsn);
+    var retry = try service.ingestBatch(request);
+    defer retry.deinit(a);
+    try std.testing.expectEqual(unrelated.end_lsn, retry.end_lsn);
 }
 
 test "commit requirements serverless prepared batch commits source outputs and deletes atomically" {

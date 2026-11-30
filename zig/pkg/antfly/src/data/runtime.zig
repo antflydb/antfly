@@ -15,7 +15,6 @@
 
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
-const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
 const store_report_update = @import("../metadata/store_report_update.zig");
@@ -61023,7 +61022,7 @@ fn implementationTests() type {
                 _ = standby.write_source.withReplicaRetirementOwnership(standby.replicaRetirementOwnership());
                 try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_impl.io(), canceled_root, .{}));
                 try standby.write_source.clearWriteCache();
-                try replication_ingress.applyRecord(&standby, cancel_record);
+                try standby.applyHotStandbyReplicationRecord(cancel_record);
                 const canceled_registry_root = try standby.hotStandbyRestoreOwnerMetadataRoot(scratch);
                 var canceled_registry = try @import("../storage/hot_standby/restore_owner_registry.zig").load(alloc, io_impl.io(), canceled_registry_root);
                 defer canceled_registry.deinit();
@@ -61120,7 +61119,7 @@ fn implementationTests() type {
                     wrong_cancel.payload = try antfly.hot_standby.effects.encodeBatchMutationRequestAlloc(scratch, .{ .restore_staging = .{ .finish = .{ .scope = active_descriptor.scope.digest(), .phase = .canceled } } });
                     try std.testing.expectError(error.RestoreStagingScopeChanged, next_standby.applyHotStandbyReplicationRecord(wrong_cancel));
                     wrong_cancel.payload = try antfly.hot_standby.effects.encodeBatchMutationRequestAlloc(scratch, .{ .writes = &.{.{ .key = "resurrect", .value = "{}" }}, .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } } });
-                    try std.testing.expectError(error.InvalidBatchRequest, replication_ingress.applyRecord(&next_standby, wrong_cancel));
+                    try std.testing.expectError(error.InvalidBatchRequest, next_standby.applyHotStandbyReplicationRecord(wrong_cancel));
                     var terminal_view = try (try next_standby.hotStandbyRestoreTerminalLedger()).snapshot();
                     defer terminal_view.deinit();
                     const canceled = (try terminal_view.get(88)).?;

@@ -654,31 +654,44 @@ fn transformOnlySeeds(transform_mod: anytype, transform: anytype) !bool {
     return seeds;
 }
 
-pub fn requireSeedOnlyTransformBindings(manager: anytype, transforms: anytype, predicates: anytype) !void {
+/// A new source supplied by this batch binds its seeds atomically. A seed
+/// against stored source needs a predicate unless the catalog says the
+/// output is externally maintained. Index just the keys needing a binding.
+pub fn requireSeedOnlyTransformBindings(alloc: Allocator, req: anytype, catalog: anytype, comptime isExternal: anytype) !void {
     const transform_mod = @import("transform.zig");
-    const enrichment_catalog = @import("catalog/enrichment_catalog.zig");
-    for (transforms) |transform| {
-        if (transform.operations.len == 0) continue;
-        var seeds = false;
-        var bound_required = false;
+    var required = std.StringHashMapUnmanaged(void).empty;
+    defer required.deinit(alloc);
+    for (req.transforms) |transform| {
+        var needs_binding = false;
         for (transform.operations) |operation| {
             const reserved = (try transform_mod.reservedProjectionPath(operation.path)) orelse break;
             switch (reserved.field) {
-                .artifacts, .chunks => {
-                    seeds = true;
-                    const external = if (reserved.field == .artifacts) if (manager.getEnrichment(.asset, reserved.name)) |entry| enrichment_catalog.externallyMaintained(entry.*) else false else false;
-                    if (!external) bound_required = true;
+                .artifacts => if (!isExternal(catalog, reserved.name)) {
+                    needs_binding = true;
                 },
+                .chunks => needs_binding = true,
                 .seed_conflict => {},
                 .embeddings => break,
             }
-        } else {
-            if (!seeds or !bound_required) continue;
-            for (predicates) |predicate| {
-                if (std.mem.eql(u8, predicate.key, transform.key)) break;
-            } else return error.ArtifactSeedSourceBindingRequired;
-        }
+        } else if (needs_binding) try required.put(alloc, transform.key, {});
     }
+    if (required.count() == 0) return;
+    for (req.predicates) |predicate| _ = required.remove(predicate.key);
+    if (required.count() == 0) return;
+    // Writes precede deletes. A deleted row cannot supply source to a
+    // subsequent seed-only transform (resolution also checks existence).
+    var deleted = std.StringHashMapUnmanaged(void).empty;
+    defer deleted.deinit(alloc);
+    for (req.deletes) |key| if (required.contains(key)) try deleted.put(alloc, key, {});
+    for (req.writes) |write| if (!deleted.contains(write.key)) {
+        _ = required.remove(write.key);
+    };
+    if (required.count() != 0) return error.ArtifactSeedSourceBindingRequired;
+}
+
+pub fn externallyMaintainedAsset(manager: anytype, name: []const u8) bool {
+    const entry = manager.getEnrichment(.asset, name) orelse return false;
+    return @import("catalog/enrichment_catalog.zig").externallyMaintained(entry.*);
 }
 
 pub fn canonicalMappingAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
@@ -831,16 +844,16 @@ pub fn decodeSparseVectorAlloc(alloc: Allocator, value: std.json.Value) !SparseV
     defer pairs.deinit(alloc);
     if (value.object.get("indices")) |indices| {
         const weights = value.object.get("values") orelse return error.InvalidArtifactSeed;
-        if (value.object.count() != 2 or indices != .array or weights != .array or indices.array.items.len != weights.array.items.len) return error.InvalidArtifactSeed;
+        if (value.object.count() != 2 or indices != .array or weights != .array or indices.array.items.len > max_vector_dims or indices.array.items.len != weights.array.items.len) return error.InvalidArtifactSeed;
         for (indices.array.items, weights.array.items) |index, weight| try pairs.append(alloc, .{ .index = try jsonU32(index), .weight = try jsonF32(weight) });
     } else {
+        if (value.object.count() > max_vector_dims) return error.InvalidArtifactSeed;
         var it = value.object.iterator();
         while (it.next()) |entry| {
             const index = std.fmt.parseUnsigned(u32, entry.key_ptr.*, 10) catch return error.InvalidArtifactSeed;
             try pairs.append(alloc, .{ .index = index, .weight = try jsonF32(entry.value_ptr.*) });
         }
     }
-    if (pairs.items.len > max_vector_dims) return error.InvalidArtifactSeed;
     std.mem.sort(@TypeOf(pairs.items[0]), pairs.items, {}, struct {
         fn less(_: void, a: @TypeOf(pairs.items[0]), b: @TypeOf(pairs.items[0])) bool {
             return a.index < b.index;

@@ -607,6 +607,10 @@ checked against the namespace LSN they were read at and the batch is appended
 only while that LSN is still the latest (`409` otherwise), and a transform
 that only writes seeds for outputs with an input must carry one (`400`).
 
+Serverless admission rejects a seed carrying `source.source_hash` with
+`ArtifactSeedNotAccepted`. It has the declaration and document digest at
+admission, while that hash requires the native embedder's pinned revision.
+
 The hosted (wasm) runtime runs the same stage with `enrich` and
 `"named_enrichment": true`. Requests carry the table's `indexes_json`; with it,
 `mutate` accepts seeds for the written body (hosted writes are blind, so
