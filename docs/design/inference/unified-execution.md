@@ -4673,3 +4673,34 @@ A later isolated CPU DECIDE run with 24 timings per side measured 97.26 → 113.
 On Spark an isolated repeat with 60 samples per side measured EG2 at 7.89 → 7.70 ms and GLiNER at 10.18 → 10.39 ms. The table uses the EG2 repeat and 200 timings per binary from the interleaved GLiNER comparison. Both GLiNER server orders reproduced a small increase, with individual-arm medians 10.56 → 10.65 and 10.47 → 10.54 ms. Same-binary median within-pair changes were +1.03% and −1.12%. These are shared-device measurements. The Inkling cases use short prompts. The data above compare native serving against main. Earlier external-engine and long-window results retain their original revisions.
 
 After merging main through `79e8f2e73f`, the ReleaseFast server at `bfcd90bcd4` built in all 18 steps. Under the same 21 GiB combined budget, the merged binary returned HTTP 200 and the answers 4, Red and Blue. The requests used 28, 33 and 33 prompt tokens respectively and one completion token each. The intervening main change affected PDF table extraction.
+
+At `20a19fff3e`, the standalone Metal query projection can publish to the
+assigned output when it uses the existing direct dense slot. The graph proof
+checks both operands and the projection geometry. The provider checks the
+immutable weight, pinned declaration, destination and ordinary slot selection.
+At `8ab9b6274c` it also requires the same reusable source versions as ordinary
+cross-request preparation. The M4 Max fixture ran query projection and causal
+attention in two assigned dispatches, rejected a different weight with identical
+values, and retained the first output across the second invocation. Five related
+physical/graph checks passed, including the MPS and gather-bias controls. The
+version guard passed in a separate physical run. Quantized projections and
+specialized QKV, attention and FFN regions retain their individual admission gates.
+
+At `6919d6f369`, a host-dispatched encoder reports the actual payload length
+at publication. Borrowed outputs can leave backing extent unknown. Opaque
+dispatcher staging is also reported as unknown. A real imported ONNX fixture
+checked the host and resident paths end to end on native CPU, Metal and CUDA.
+The same revision passed 13 selected Spark checks, including bounded decoder
+storage, KV rebinding and learned workspace reuse, with zero skips. The Zig
+build also passed all 37 tests counted by its auxiliary test steps. The wasm32
+module built and all 96 browser compute tests passed.
+
+The final ReleaseFast HTTP server at `8ab9b6274c` matched the saved main
+response hashes for all 14 supported CPU and all 17 Metal requests. Each request
+returned HTTP 200 on its first attempt. Server logs confirmed the requested
+backend in each model group. This pass checked the released Whisper, EG2,
+LightOnOCR, GLiNER, DECIDE, Qwen3, and all four Gemma 4 E4B and E2B modalities.
+Metal also covered Inkling short text and both images. The release binary SHA-256
+was `4bfdc5d257df0de8415ed92533409d5053e4fe80d3aed77836985f50366632c5`.
+These single requests verify output parity. Warm latency comparisons are in the
+table above.
