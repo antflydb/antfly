@@ -1575,16 +1575,16 @@ measurement identifies the revision that ran.
 The [decoder, audio and stage handoff results](#decoder-audio-and-stage-handoff-at-47f4704ead) cover the later projection pairs, CUDA FFN fallbacks, cross-session activation custody, Metal workspace loans and portable admission wakeups.
 
 The seven remaining #1166 requirements map to the #1771 implementation,
-deletion and qualification gates. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2) cover the later Metal slot, CUDA replay and cross-session handoff migrations.
+deletion and qualification gates. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2) cover the later Metal slot, CUDA replay and cross-session handoff migrations. The [physical banks and stage ownership results](#physical-banks-and-stage-ownership) cover independently owned Whisper handoffs, CUDA replay and Metal output allocation.
 
 | Requirement | State | Evidence and remaining gate |
 | --- | --- | --- |
 | Shared liveness and authoritative storage | Partial | Assigned execution and admitted storage share dependency analysis. Metal image and video use the admitted vision region. CUDA decoder attention, recurrent projections, norm adjustment and dense FFN share admitted layer storage. At `e32afca66d`, the released cache-disabled 0.8B reader replayed with no learned bytes and the 4B graph recorded zero allocations at 98 rows. Released BF16 and F32 grouped audio derive their lifetimes before dispatch. F32 warms vendor storage once and binds the declared schedule without learning allocation lifetimes. At `ee73544213`, the Metal planner owns the column-bias destination and the subsequent integer gather output, including immutable index validation before submission. The corresponding Spark CUDA regression cohort passed all eight checks, including early rejection of both column-bias operand orders by the flat assigned path. Dense F32 QKV can now publish into an assigned Metal region. At `59d9ae0873`, CUDA split-repeat scratch also came from the caller’s exact stream workspace. Fixed and learned CUDA decoder banks now share offsets, high-water checks, borrowing and retirement. Grouped QKV inside larger Metal decoder frames writes three independent destinations. Other decoder and audio representations and specialized Metal scopes remain open. Opaque vendor workspace retains separate accounting. |
 | Stable addresses and CUDA capture | Partial | Released T5-small captured and replayed at prefixes 1, 8, 32 and 64. Released BF16 grouped audio captured and replayed within its 36,788,736-byte arena, including cancellation before staging and successful later replay. At `ec457e03ca`, declared F32 captured and replayed with exact eager parity at widths two through four, with and without RMS mirrors. The released two-page LightOnOCR reader skipped its learning burst with declared warmup. At `e32afca66d`, 4B replayed a declared zero-byte plan at 60 rows and an observed zero-byte plan at 98 rows. At `4985997ee6`, both timed 256-page 4B runs replayed declared zero-byte plans at 98 rows with exact serial parity and zero retirement-capacity retries. A failed CUDA layout replacement preserves the previous capture and parked addresses. Paired ordinary/capture throughput and other signatures remain open. |
 | Runtime-owned state and physical policy | Partial | `decoder_storage.zig` owns Gemma 4 replay capacity and `decoder_prefill.zig` owns chunk selection, eager binding and scheduled cancellation. The shared frame owner controls media view retirement. Metal HTTP acquires and pins the existing per-layer input table before decoder state advances. CUDA checkpoint and repeat operations require their original physical provider, including at readout. Whisper uses one admitted frame for a one-token prompt and its suffix. Residual task-bound state and cache policy need provider-specific verification and migration. |
-| Resident placement | Partial | Released T5-small retired encoder activations before fused suffix execution and kept all 24 cache slots independently owned at prefixes 1, 8, 32 and 64 on CPU, Metal and CUDA. Spark recorded 393,216 device-to-device gather bytes and zero gather downloads. Imported ONNX handoff tests exercise exact output custody and host fallback on all three providers. Metal verifies a scalar token readback and a one-row fallback. At `bd0e05a4e3`, Spark passed the device gather and consumed a retained audio output view without a device copy. At `47a2e790ed` each of the three providers gathered all 24 T5 cache columns into one physical activation lease after encoder retirement. The stage runtime selects peer, upload, download or staged transport from each provider’s storage capabilities. Strided Metal host and mapped-device views can gather into receiver-owned CPU storage. Other eligible stateful and opaque producer/consumer pairs still need qualification. |
-| Task orchestration | Partial | Media tasks call shared frame and projection retirement owners. Scheduled generation routes publish independent outputs through runtime callbacks. Some hardware-specific paths still choose or own physical transitions in model and task code. |
-| Ownership and deletion | Partial | Nine execution source moves, removal of the 34-line legacy ONNX KV file and 24-line CUDA coverage wrapper, removal of direct Metal frame-view, projection-slot and vision-workspace wrappers, and deletion of the observed device-address branch for CUDA source temporary scratch at `4c91972c58`. The eight CUDA source-audio, vendor and capture checks passed on GB10 with cuDNN 9.19 at `377d39c531`. Metal now retires partially published results through their workspace owner. CUDA paged and standalone decoder attention share residual execution. Metal packed and grouped sliced projections share dispatch and have no per-operation retirement hash allocation. The remaining compatibility owners retain the deletion gates in the preceding table. |
+| Resident placement | Partial | Released T5-small retired encoder activations before fused suffix execution and kept all 24 cache slots independently owned at prefixes 1, 8, 32 and 64 on CPU, Metal and CUDA. Spark recorded 393,216 device-to-device gather bytes and zero gather downloads. Imported ONNX handoff tests exercise exact output custody and host fallback on all three providers. Metal verifies a scalar token readback and a one-row fallback. At `bd0e05a4e3`, Spark passed the device gather and consumed a retained audio output view without a device copy. At `47a2e790ed` each of the three providers gathered all 24 T5 cache columns into one physical activation lease after encoder retirement. The stage runtime selects peer, upload, download or staged transport from each provider’s storage capabilities. Strided Metal host and mapped-device views can gather into receiver-owned CPU storage. Whisper can retire a copied encoder, including between separate CUDA sessions, and Native can retain an admitted F32 download without a second host allocation. Other eligible stateful and opaque producer/consumer pairs still need qualification. |
+| Task orchestration | Partial | Media tasks call shared frame and projection retirement owners. Scheduled generation routes publish independent outputs through runtime callbacks. Positioned OCR prefill checks every input owner before KV mutation and publishes each logit row through its request allocator. Some hardware-specific paths still choose or own physical transitions in model and task code. |
+| Ownership and deletion | Partial | Nine execution source moves, removal of the 34-line legacy ONNX KV file and 24-line CUDA coverage wrapper, removal of direct Metal frame-view, projection-slot and vision-workspace wrappers, and deletion of the observed device-address branch for CUDA source temporary scratch at `4c91972c58`. The eight CUDA source-audio, vendor and capture checks passed on GB10 with cuDNN 9.19 at `377d39c531`. Metal now retires partially published results through their workspace owner. CUDA paged and standalone decoder attention share residual execution. Metal packed and grouped sliced projections share dispatch and have no per-operation retirement hash allocation. CUDA replay now requires the actual captured bank addresses. The three Metal compatibility pools share one physical allocator. The remaining compatibility owners retain the deletion gates in the preceding table. |
 | Common telemetry | Partial | Invocation reports distinguish gather transfers and ordering, CUDA audio learning and replay outcomes, and actual workspace bindings. LightOnOCR reports warmed and learned eager bursts alongside capture and replay, distinguishes declared and bound scratch, and attributes recurrent use to the shared backing. Nested and physical fixtures verify burst accounting and pinned readback. Wide receipts identify replay width, workspace origin and learned bytes. The benchmark also preserves the capacity-retry count when a run fails. The released BF16 EmbeddingGemma 2 receipt at `a1e8a50b22` counted 132 operation scratch intervals in the declared and captured 36,788,736-byte arena and verified repeated outputs. The Metal audio selector uses completed GPU timing through existing frame retirement. Decoder batch receipts now count physical leases and their backing bytes once per cohort, alongside logical columns and bytes. Cross-provider lifetime attribution and coverage of opaque and pending routes remain open. |
 
 At `f61c0c11f4`, a rename-aware source diff against merged main
@@ -4895,3 +4895,58 @@ schedule. Five synthetic CPU/Metal checks passed, followed by two physical
 M4 Max checks using a resident provider and the released Whisper Small
 checkpoint. The released test compared both single-token steps to ordinary
 logits within 0.01 and exercised the twelve-layer packed prefill.
+
+## Physical banks and stage ownership
+
+At `451456a525` and `4723100ebc`, Whisper can retire the encoder after
+a receiver-owned transfer. Native can reuse the immutable host allocation
+and its admission charge through the last alias. The copy route reports
+logical, backing and temporary host bytes separately. Eight GB10 tests
+passed, including real Whisper Small transcription with two independent
+CUDA sessions and both CPU/CUDA directions. The M4 Max held a Native
+view through decoder teardown and verified the remaining admission charge.
+
+At `67397e48eb`, the Metal executor selects the packed biased projection
+from the graph shape, slices and liveness. At `772aabc5fd`, attention,
+FFN and PLE finish the Metal scope before publishing their results.
+All 14 Native, 17 Metal and 17 GB10 release-server response fixtures
+matched recent main at that revision. The browser WASM suite passed 96
+tests. These are correctness results.
+
+The following are warmed end-to-end HTTP timings, in milliseconds. Each
+adjacent-revision comparison used four warmups, eight measured requests
+per server and 16 responses per revision in the mixed comparison.
+The AA and BB runs used the same requests. All outputs matched.
+
+| Workload | Baseline median / p95 | Candidate median / p95 |
+| --- | ---: | ---: |
+| Whisper Small, Native | 665.16 / 677.96 | 663.79 / 667.21 |
+| Whisper Small, Metal | 369.31 / 372.20 | 368.30 / 370.10 |
+| GLiNER, Metal | 9.58 / 9.85 | 9.72 / 9.95 |
+| DECIDE, Metal | 29.94 / 30.87 | 30.18 / 30.50 |
+
+Whisper compared `9e3d48245e` with `d3e59988ca`. GLiNER and DECIDE
+compared `451456a525` with `67397e48eb`. GLiNER's baseline control
+medians were 9.68 and 9.21 ms. These runs establish no projection
+speedup.
+
+At `57d606ee68`, CUDA replay requires the physical bank set recorded
+during capture. A graph that used ordinary scratch can run once. A
+missing or invalid set cannot qualify it for persistent replay. One
+phase check covers fixed and learned layouts. A borrowed captured bank
+temporarily declines replay and a disjoint live bank can coexist. All
+nine GB10 checks passed, including lifetime reuse, OOM during replacement
+and failure before an invalid graph could submit.
+
+At `ce907fc341` and `fd691a9433`, persistent, eager and chunked Metal
+outputs share allocation, resizing, release, budget checks and shape
+validation. A surviving view retains the backing through replacement.
+The compatibility allocator accepts dense F32 destinations within the
+device ABI. Retirement telemetry uses the graph value's actual dtype
+width. At `7278ceab79`, positioned prefill validates the whole cohort
+before its first KV reservation, forwards cleanup authority and gives
+each request ownership of its logits. A singleton directly receives the
+original readback. Six Mac checks passed in each of the final prefill
+and Metal destination cohorts, including allocation failure and alias
+rejection. The physical decoder event recipe and vendor compatibility
+rows above retain their individual qualification boundaries.
