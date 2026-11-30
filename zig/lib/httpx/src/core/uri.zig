@@ -100,6 +100,18 @@ pub const Uri = struct {
         return 80;
     }
 
+    /// HTTP/1 Host and HTTP/2 :authority must identify the same virtual host.
+    pub fn httpAuthority(self: Self, buffer: []u8) ![]const u8 {
+        const host = self.host orelse return error.InvalidUri;
+        const ipv6 = std.mem.indexOfScalar(u8, host, ':') != null;
+        const port = self.effectivePort();
+        if (port == (if (self.isTls()) @as(u16, 443) else @as(u16, 80))) {
+            return if (ipv6) std.fmt.bufPrint(buffer, "[{s}]", .{host}) catch error.HostNameTooLong else host;
+        }
+        if (ipv6) return std.fmt.bufPrint(buffer, "[{s}]:{d}", .{ host, port }) catch error.HostNameTooLong;
+        return std.fmt.bufPrint(buffer, "{s}:{d}", .{ host, port }) catch error.HostNameTooLong;
+    }
+
     /// Returns true if the scheme requires TLS.
     pub fn isTls(self: Self) bool {
         if (self.scheme) |s| {
@@ -233,6 +245,16 @@ test "URI authority" {
     const auth = try uri.authority(allocator);
     defer allocator.free(auth);
     try std.testing.expectEqualStrings("user@example.com:443", auth);
+}
+
+test "URI HTTP authority includes a non-default port and brackets IPv6" {
+    var buf: [264]u8 = undefined;
+    for ([_][2][]const u8{
+        .{ "https://private.test:8443/v1", "private.test:8443" },
+        .{ "https://private.test:443/v1", "private.test" },
+        .{ "https://[::1]/v1", "[::1]" },
+        .{ "https://[::1]:9443/v1", "[::1]:9443" },
+    }) |pair| try std.testing.expectEqualStrings(pair[1], try (try Uri.parse(pair[0])).httpAuthority(&buf));
 }
 
 test "URI requestPath with query" {
