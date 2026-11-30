@@ -28,11 +28,11 @@ pub const Input = struct {
     /// The source and value are borrowed only through synchronous submission.
     resident: ?struct { backend: *const ops.ComputeBackend, value: ops.CT } = null,
 
-    /// Host control/visibility metadata that determines graph structure. Its
-    /// bytes participate in specialization; ordinary activation/ID values do not.
     /// The resident decoder already owns this operand through immutable K/V.
     /// Its shape is available for tracing, but execution must eliminate its binding.
     shape_only: bool = false,
+    /// Host control/visibility metadata that determines graph structure. Its
+    /// bytes participate in specialization; ordinary activation/ID values do not.
     specialize: bool = false,
     state: bool = false,
 

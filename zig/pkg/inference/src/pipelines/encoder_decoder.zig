@@ -673,8 +673,8 @@ test "encoder decoder task shares actual resident and host route owner without c
                 var staging_controller: @import("../runtime/tier/memory.zig").AdmissionController = .{};
                 producer.run_admission = .{ .controller = &staging_controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = transfer_stage.staging_limit_bytes }, .static_workspace_bytes = 0, .check_live_memory = false };
                 const CancelAfterUpload = struct {
-                    fn check(raw: ?*anyopaque) !void {
-                        const audit: *audit_mod.Audit = @ptrCast(@alignCast(raw.?));
+                    fn check(context: ?*anyopaque) !void {
+                        const audit: *audit_mod.Audit = @ptrCast(@alignCast(context.?));
                         if (audit.upload_calls != 0) return error.Cancelled;
                     }
                 };
