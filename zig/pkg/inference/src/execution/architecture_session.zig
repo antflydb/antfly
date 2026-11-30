@@ -13219,24 +13219,31 @@ test "Metal Whisper prepared initial rows and decode match ordinary execution" {
     try session.installOwnedExecutionGate(a);
     const hidden = [_]f32{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 };
     const control = InferenceExecutionControl{ .io = std.testing.io, .native_call_policy = .in_process };
-    var decoder = (try IncrementalDecoderAdapter.fromHostPrepared(session, a, control, &hidden, 2, .{ .expected_initial_query_rows = 2 })) orelse return error.MissingWhisperDecoder;
-    defer decoder.deinit();
-    const program = if (decoder.cache.native_program) |*value| value else return error.MissingPreparedWhisperSchedule;
-    const initial = if (program.initial) |phase| phase.schedule else return error.MissingPreparedWhisperInitialSchedule;
-    try std.testing.expectEqual(@as(usize, 0), initial.selected.pool.regions.len);
-    var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
-    defer reference.deinit(&decoder.cb.backend);
-    for ([_][]const i64{ &.{ 0, 1 }, &.{2}, &.{3} }) |tokens| {
-        const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, decoder.config, tokens, &reference);
-        defer a.free(expected);
-        const actual = try decoder.step(tokens);
-        defer a.free(actual);
-        try std.testing.expectEqual(expected.len, actual.len);
-        for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
+    for ([_]?usize{ 2, null }) |declared_rows| {
+        var decoder = (try IncrementalDecoderAdapter.fromHostPrepared(session, a, control, &hidden, 2, .{ .expected_initial_query_rows = declared_rows })) orelse return error.MissingWhisperDecoder;
+        defer decoder.deinit();
+        const program = if (decoder.cache.native_program) |*value| value else return error.MissingPreparedWhisperSchedule;
+        if (declared_rows != null) {
+            const initial = if (program.initial) |phase| phase.schedule else return error.MissingPreparedWhisperInitialSchedule;
+            try std.testing.expectEqual(@as(usize, 0), initial.selected.pool.regions.len);
+        } else try std.testing.expect(program.initial == null);
+        var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
+        defer reference.deinit(&decoder.cb.backend);
+        const first: []const i64 = if (declared_rows == null) &.{1} else &.{ 0, 1 };
+        for ([_][]const i64{ first, &.{2}, &.{3} }, 0..) |tokens, index| {
+            const before = program.schedule.frame.?.stats.dispatches;
+            const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, decoder.config, tokens, &reference);
+            defer a.free(expected);
+            const actual = try decoder.step(tokens);
+            defer a.free(actual);
+            if (index != 0 or declared_rows == null) try std.testing.expect(program.schedule.frame.?.stats.dispatches > before);
+            try std.testing.expectEqual(expected.len, actual.len);
+            for (expected, actual) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.0001);
+        }
+        try std.testing.expect(program.initial == null);
+        try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
+        try std.testing.expectEqual(first.len + 2, decoder.positions());
     }
-    try std.testing.expect(program.initial == null);
-    try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
-    try std.testing.expectEqual(@as(usize, 4), decoder.positions());
 }
 
 test "foreign Metal public Whisper encoder final norm promotes before receiver admission without transport" {
@@ -22266,14 +22273,18 @@ test "Native Whisper prefill declaration beyond the loaded position table keeps 
     defer decoder.deinit();
     const program = if (decoder.cache.native_program) |*value| value else return error.MissingWhisperDecoder;
     try std.testing.expect(program.initial == null);
-    const logits = try decoder.step(&.{0});
-    defer a.free(logits);
-    try std.testing.expectEqual(@as(usize, 4), logits.len);
-    try std.testing.expectEqual(@as(usize, 0), program.schedule.cursor);
-    const suffix = try decoder.step(&.{1});
-    defer a.free(suffix);
-    try std.testing.expectEqual(@as(usize, 4), suffix.len);
-    try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
+    var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
+    defer reference.deinit(&decoder.cb.backend);
+    for ([_]i64{ 0, 1 }) |token| {
+        const before = program.schedule.frame.?.stats.dispatches;
+        const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, decoder.config, &.{token}, &reference);
+        defer a.free(expected);
+        const actual = try decoder.step(&.{token});
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(f32, expected, actual);
+        try std.testing.expect(program.schedule.frame.?.stats.dispatches > before);
+        try std.testing.expectEqual(program.schedule.steps.len, program.schedule.cursor);
+    }
 }
 
 test "Native Whisper wrong initial declaration declines before ingress while initial cancellation preserves ingress and cache positions" {

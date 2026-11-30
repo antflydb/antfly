@@ -4810,3 +4810,48 @@ matched. Comparing the saved responses showed three differences introduced
 on main at `405b8296ea`: the document adapter changed from v15 to v16,
 its run hash changed, and the response includes an empty blocks array.
 The strict results exclude Whisper latency from this table.
+
+### Assigned decoder projections, capture storage and audio recording
+
+Metal can execute a dense, grouped QKV projection inside a larger decoder
+frame. The planner follows the scheduled Q, K and V outputs back to their
+common linear operation and confirms the frozen weight bindings and all
+consumers before replacing the three slices with independent destinations.
+The M4 Max passed 18 focused checks at `5000f8a268`. These included one
+and 128 rows, a downstream consumer of Q and V, simultaneously held outputs,
+pack denial, retry and an externally consumed intermediate. The grouped
+region retains ordinary execution for unsupported layouts and unfunded packs.
+
+The CUDA paged and output-only decoder attention entrypoints now share their
+residual implementation. On GB10, five checks at `1e96fdc491` included
+declining each of three prepared slots through both entrypoints, preserving
+caller-owned inputs, and successfully retrying. The common periodic decoder
+layout now constructs both fixed and learned physical banks, checks their
+high-water mark, and owns slot borrowing and retirement. The provider still
+validates actual CUDA graph capture. On GB10 at `05a71cbd57`, 18 focused
+tests passed, including released merged T5-small and wide decoder schedules.
+The unified execution benchmark also built against the new storage owner.
+At `c6b6711578` an allocation failure during layout replacement preserves the
+previous capture and parked buffer. This was verified with injected failure
+in the 23-test local metadata cohort.
+
+Metal audio records on the second occurrence of a supported shape. Its
+selector compares completed GPU timings for ordinary and replay execution.
+The extra eager warm pass and its cached timing state were removed.
+An indexed or strided host-backed Metal F32 result can also publish into the
+receiving Native decoder's final storage. The physical handoff test read the
+values after producer retirement and measured zero temporary host bytes.
+At the merged revision `54739e2ea4`, all 14 supported Native CPU and 17
+Metal HTTP responses matched recent-main goldens. These are correctness
+checks. Whole-request latency against the original issue baseline has a
+separate qualification gate.
+
+Whisper can use the admitted single-token decode frame for position zero
+when the initial causal phase is missing or its declared row count differs.
+The first K/V row is written into the owned slabs and attention consumes a
+prefix of length one. A matching initial phase still uses its tuned causal
+program. Five CPU/Metal tests passed on M4 Max. The Native fixture compared
+the first and subsequent logits exactly against eager decoding. The Metal
+fixture checked actual assigned dispatches and matched the ordinary route
+within 0.0001 per logit. The Spark release at `05a71cbd57` also matched all
+17 recent-main HTTP goldens before this Whisper change.

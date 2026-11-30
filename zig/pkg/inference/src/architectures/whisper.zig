@@ -2068,12 +2068,16 @@ fn decodeBlockCached(
     const scope_active = frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
     defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
     var profile = StepProfile{ .enabled = frame.owns and !pipelined and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
-    if (n == 1 and start > 0 and !pipelined) if (cache.native_program) |*program| {
-        try program.beginStep(tokens[0], start);
-        profile.assigned = program.schedule;
-    };
-    if (start == 0 and !pipelined) if (cache.native_program) |*program| {
-        profile.assigned = try program.beginInitial(tokens);
+    var attend_to_cache = start != 0;
+    if (!pipelined) if (cache.native_program) |*program| {
+        if (start == 0) profile.assigned = try program.beginInitial(tokens);
+        if (profile.assigned == null and n == 1) {
+            // A prefix containing only the just-written row is also the
+            // single-token causal result. The decode frame owns both slabs.
+            try program.beginStep(tokens[0], start);
+            profile.assigned = program.schedule;
+            attend_to_cache = true;
+        }
     };
     profile.planned_scope = scope_active;
     profile.start();
@@ -2106,7 +2110,7 @@ fn decodeBlockCached(
     profile.mark(cb, .embed);
 
     for (0..config.decoder_layers) |layer| {
-        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, &profile);
+        try decoderBlockCached(cb, allocator, config, &stream, &cache.layers[layer], &weights.layers[layer], cache, n, start, attend_to_cache, &profile);
     }
 
     if (output == .none) {
@@ -2264,6 +2268,7 @@ fn decoderBlockCached(
     cache: *const DecodeCache,
     dec_seq: usize,
     start: usize,
+    attend_to_cache: bool,
     profile: *StepProfile,
 ) !void {
     const d_model = config.d_model;
@@ -2284,7 +2289,7 @@ fn decoderBlockCached(
     // no blit splits the command sequence.
     var proj: Projections = undefined;
     var in_place = false;
-    const cache_row: ?@import("../ops/kernel_backend.zig").QkvCacheRow = if (cache.preallocated() and start != 0 and dec_seq == 1 and total <= cache.capacity)
+    const cache_row: ?@import("../ops/kernel_backend.zig").QkvCacheRow = if (cache.preallocated() and attend_to_cache and dec_seq == 1 and total <= cache.capacity)
         .{ .keys = layer_cache.k_self.?, .values = layer_cache.v_self.?, .position = start, .capacity = cache.capacity }
     else
         null;
@@ -2346,7 +2351,7 @@ fn decoderBlockCached(
     profile.mark(cb, .qkv);
 
     var self_attn: CT = undefined;
-    if (start == 0) {
+    if (!attend_to_cache) {
         if (cache.preallocated()) {
             if (!in_place) {
                 // Prefill attends over the projected rows directly. Copy
