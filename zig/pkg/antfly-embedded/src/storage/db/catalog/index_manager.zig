@@ -52672,7 +52672,9 @@ test "ANN base publication serves exact source references before source consolid
     defer primary.close();
     var memory = lsm_backend_mod.MemoryStorage.init(alloc);
     defer memory.deinit();
-    var source = try source_payload_store_mod.Store.open(alloc, memory.storage(), "/source-checkpoint-admission", false);
+    var pacing_manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer pacing_manager.deinit(alloc);
+    var source = try source_payload_store_mod.Store.openManaged(alloc, &pacing_manager, memory.storage(), "/source-checkpoint-admission", false);
     defer source.deinit();
     source.positional_batch_reads = true;
     var manager = try IndexManager.init(alloc, path);
@@ -52740,9 +52742,31 @@ test "ANN base publication serves exact source references before source consolid
     try std.testing.expect(!source.consolidation_requested.load(.acquire));
     manager.clearVectorBlockGeneration();
     try manager.loadVectorBlockGenerationIfPresent(false);
-    try std.testing.expect(try source.runRequestedConsolidation());
+    var stopping = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, source.runRequestedConsolidation(&stopping));
+    stopping.store(false, .release);
+    pacing_manager.beginForegroundQuery();
+    const admitted = source.runRequestedConsolidation(&stopping);
+    pacing_manager.finishForegroundQuery();
+    try std.testing.expect(!try admitted);
+    // A stop after staging has reserved a generation must leave the old
+    // publication intact and keep the request available for another owner turn.
+    pacing_manager.foreground_query_quiet_until_ns.store(0, .release);
+    const StopAtStage = struct {
+        var stop = std.atomic.Value(bool).init(false);
+        fn hook(_: *source_payload_store_mod.Store, phase: source_payload_store_mod.Store.CheckpointPhase) !void {
+            if (phase == .stage) stop.store(true, .release);
+        }
+    };
+    StopAtStage.stop.store(false, .release);
+    source.checkpoint_test_hook = StopAtStage.hook;
+    const interrupted = source.runRequestedConsolidation(&StopAtStage.stop);
+    source.checkpoint_test_hook = null;
+    try std.testing.expectError(error.Canceled, interrupted);
+    try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
+    try std.testing.expect(try source.runRequestedConsolidation(&stopping));
     try std.testing.expect(source.opened.store.manifest.?.base_generation > source_tip);
-    try std.testing.expect(!try source.runRequestedConsolidation());
+    try std.testing.expect(!try source.runRequestedConsolidation(&stopping));
     try manager.refreshSourcePayloadGeneration();
     const refreshed = manager.acquireVectorBlockGeneration().?;
     defer refreshed.release();

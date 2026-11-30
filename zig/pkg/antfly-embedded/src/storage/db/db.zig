@@ -36047,7 +36047,7 @@ pub const DB = struct {
     fn runSourceVectorConsolidation(self: *DB) !void {
         const source = self.local_execution.source_vectors.load(.acquire) orelse return;
         if (!self.source_vector_refresh_pending)
-            self.source_vector_refresh_pending = try source.runRequestedConsolidation();
+            self.source_vector_refresh_pending = try source.runRequestedConsolidation(&self.independent_maintenance.stopping);
         if (!self.source_vector_refresh_pending) return;
         const previous = blk: {
             try self.lockApplyForPortableRuntime();

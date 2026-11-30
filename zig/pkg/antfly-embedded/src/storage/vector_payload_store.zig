@@ -213,10 +213,26 @@ pub const Store = struct {
         }
     }
 
-    fn checkpointWriterWaiting(ptr: *const anyopaque) bool {
-        const self: *const Store = @ptrCast(@alignCast(ptr));
-        return self.checkpoint_write_waiters.load(.acquire) != 0;
-    }
+    const CheckpointStage = struct {
+        source: *Store,
+        yield_to_writers: bool,
+        maintenance_stop: ?*const std.atomic.Value(bool),
+
+        fn cancelled(self: *const @This()) bool {
+            if (self.maintenance_stop) |stop| if (stop.load(.acquire)) return true;
+            return self.yield_to_writers and self.source.checkpoint_write_waiters.load(.acquire) != 0;
+        }
+
+        fn beforeWork(ptr: *const anyopaque) bool {
+            const self: *const @This() = @ptrCast(@alignCast(ptr));
+            if (self.cancelled()) return true;
+            // Staging runs outside SourceLock. Keep partial output and pace it
+            // using the same bounded foreground yield as primary compaction.
+            if (self.maintenance_stop != null) if (self.source.preparation_manager) |manager|
+                manager.yieldOptionalMaintenanceForForegroundQuery();
+            return self.cancelled();
+        }
+    };
 
     fn waitWriteAdmissionLocked(self: *Store) void {
         const suffix_limit = self.wal_admission_bytes + @max(16 * 1024, self.wal_admission_bytes / 4);
@@ -2232,7 +2248,7 @@ pub const Store = struct {
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.checkpoint_running or self.marking != null or self.collection != null) return;
         if (!self.walAtCheckpointTarget()) return;
-        try self.checkpointSnapshotLocked(null, false);
+        try self.checkpointSnapshotLocked(null, false, null);
     }
 
     /// Serving generations already own a durable source snapshot. Coalesce
@@ -2241,7 +2257,12 @@ pub const Store = struct {
         self.consolidation_requested.store(true, .release);
     }
 
-    pub fn runRequestedConsolidation(self: *Store) !bool {
+    pub fn runRequestedConsolidation(self: *Store, stopping: *const std.atomic.Value(bool)) !bool {
+        if (!self.consolidation_requested.load(.acquire)) return false;
+        if (stopping.load(.acquire)) return error.Canceled;
+        if (self.preparation_manager) |manager| {
+            if (manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return false;
+        }
         if (!self.consolidation_requested.swap(false, .acq_rel)) return false;
         errdefer self.requestConsolidation();
         self.lock();
@@ -2250,7 +2271,7 @@ pub const Store = struct {
             self.requestConsolidation();
             return false;
         }
-        if (!try self.checkpointAndConsolidateLocked(true)) return error.Canceled;
+        if (!try self.checkpointAndConsolidateLocked(true, stopping)) return error.Canceled;
         return true;
     }
 
@@ -2268,10 +2289,10 @@ pub const Store = struct {
         self.lock();
         defer self.mutex.unlock();
         if (self.collection != null or self.marking != null or self.checkpoint_running) return;
-        _ = try self.checkpointAndConsolidateLocked(online);
+        _ = try self.checkpointAndConsolidateLocked(online, null);
     }
 
-    fn checkpointAndConsolidateLocked(self: *Store, online: bool) !bool {
+    fn checkpointAndConsolidateLocked(self: *Store, online: bool, maintenance_stop: ?*const std.atomic.Value(bool)) !bool {
         try self.checkpointLocked(online);
         // Initial ingest deliberately accumulates disjoint runs. Once ANN
         // publishes a stable tip, establish the source base as well so every
@@ -2293,7 +2314,7 @@ pub const Store = struct {
         // established source belongs to collection, not every small update.
         if (!bootstrap and target_shards <= current_shards) return true;
         if (online or self.usesPublishedReads() or self.unlocked_checkpoint) {
-            self.checkpointSnapshotLocked(target_shards, online) catch |err| {
+            self.checkpointSnapshotLocked(target_shards, online, maintenance_stop) catch |err| {
                 if (!online or err != error.Canceled) return err;
                 self.requestConsolidation();
                 return false;
@@ -2334,7 +2355,7 @@ pub const Store = struct {
             _ = try self.advanceCollectionLocked(@max(1024 * 1024, collectionStepBytes()));
             if (self.collection != null) return;
         }
-        if (online or self.usesPublishedReads() or self.unlocked_checkpoint) return self.checkpointSnapshotLocked(null, false);
+        if (online or self.usesPublishedReads() or self.unlocked_checkpoint) return self.checkpointSnapshotLocked(null, false, null);
         const started = time.monotonicNs();
         defer self.stats.checkpoint_ns += time.monotonicNs() -| started;
         const prior_generation = self.opened.store.manifest.?.latest_generation;
@@ -2358,7 +2379,7 @@ pub const Store = struct {
     /// Called with SourceLock held, and returns with it held on every path.
     /// One reserved generation excludes GC/checkpoint builders, but ordinary
     /// preparations can append while encoding and file I/O run on the cut.
-    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32, yield_to_writers: bool) !void {
+    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32, yield_to_writers: bool, maintenance_stop: ?*const std.atomic.Value(bool)) !void {
         if (self.checkpoint_running) return;
         if (base_shards == null and !self.opened.store.wal_has_mutations) return;
         // Seal the cut so publication can retain later WAL extents without
@@ -2397,8 +2418,9 @@ pub const Store = struct {
         defer if (wal_build) |*build| build.deinit();
         // A primary writer can wait for bounded WAL admission while owning
         // DB.apply. Yield optional base work so the writer can make progress.
-        const cancellation: @import("antfly_cancellation").CancellationToken = if (yield_to_writers)
-            .{ .ptr = self, .is_cancelled_fn = checkpointWriterWaiting }
+        const stage: CheckpointStage = .{ .source = self, .yield_to_writers = yield_to_writers, .maintenance_stop = maintenance_stop };
+        const cancellation: @import("antfly_cancellation").CancellationToken = if (yield_to_writers or maintenance_stop != null)
+            .{ .ptr = &stage, .is_cancelled_fn = CheckpointStage.beforeWork }
         else
             .none;
         if (base_shards) |shards| {
@@ -2411,7 +2433,8 @@ pub const Store = struct {
         const staged_at = time.monotonicNs();
         self.lock();
         locked = true;
-        try cancellation.check();
+        // Never wait on a foreground reader while holding the source mutex.
+        if (stage.cancelled()) return error.Canceled;
         if (self.poisoned) return error.VectorPayloadStorePoisoned;
         if (self.opened.store.manifest.?.latest_generation != generation) return error.InvalidVectorBlockPublicationBoundary;
         // Fence the final WAL snapshot. New writers wait without holding
@@ -6639,7 +6662,7 @@ fn checkPublishedCheckpointProgress(base: bool, pause_phase: Store.CheckpointPha
         fn run(source: *Store) void {
             source.lock();
             defer source.mutex.unlock();
-            source.checkpointSnapshotLocked(if (build_base) 128 else null, yield_base) catch |err| {
+            source.checkpointSnapshotLocked(if (build_base) 128 else null, yield_base, null) catch |err| {
                 failure = err;
             };
         }
