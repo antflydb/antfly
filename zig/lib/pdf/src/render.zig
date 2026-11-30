@@ -306,6 +306,48 @@ fn resizeDecodedRgbaToMaxDimensionAlloc(
     max_dimension: u32,
     cancellation: reader.CancellationProbe,
 ) !ResizedPng {
+    return resizeAndEncodeRgba(alloc, alloc, rgba, width, height, max_dimension, std.math.maxInt(usize), cancellation);
+}
+
+/// Render once and sample every smaller candidate from the original pixels.
+/// The encoder stops at the wire limit before allocating a retained result.
+pub fn encodePageRgbaToLimit(
+    scratch: Allocator,
+    output: Allocator,
+    rgba: []const u8,
+    width: u32,
+    height: u32,
+    byte_limit: usize,
+    minimum: u32,
+    attempts: u8,
+    cancellation: reader.CancellationProbe,
+) !ResizedPng {
+    var dimension = @max(width, height);
+    var remaining = @max(@as(u8, 1), attempts);
+    while (true) {
+        return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation) catch |err| switch (err) {
+            error.ImageTooLarge => {
+                remaining -= 1;
+                if (remaining == 0 or dimension <= minimum) return error.RenderedPageOutputTooLarge;
+                // A capped encoder has no complete oversized PNG length to estimate from.
+                dimension = nextOutputDimension(dimension, 0, byte_limit, minimum);
+                continue;
+            },
+            else => return err,
+        };
+    }
+}
+
+fn resizeAndEncodeRgba(
+    alloc: Allocator,
+    output: Allocator,
+    rgba: []const u8,
+    width: u32,
+    height: u32,
+    max_dimension: u32,
+    byte_limit: usize,
+    cancellation: reader.CancellationProbe,
+) !ResizedPng {
     const pixel_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch
         return error.RenderedPageTooLarge;
     const expected_bytes = std.math.mul(usize, pixel_count, 4) catch
@@ -315,13 +357,13 @@ fn resizeDecodedRgbaToMaxDimensionAlloc(
     if (source_max == 0) return error.InvalidRenderDimension;
     if (source_max <= max_dimension) {
         return .{
-            .png = try image.png.encodeRgbaWithCancellation(
+            .png = try image.png.encodeRgbaWithOptions(
                 alloc,
-                alloc,
+                output,
                 width,
                 height,
                 rgba,
-                .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn },
+                .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } },
             ),
             .width = width,
             .height = height,
@@ -381,13 +423,13 @@ fn resizeDecodedRgbaToMaxDimensionAlloc(
     }
     try cancellation.check();
     return .{
-        .png = try image.png.encodeRgbaWithCancellation(
+        .png = try image.png.encodeRgbaWithOptions(
             alloc,
-            alloc,
+            output,
             target_width,
             target_height,
             resized,
-            .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn },
+            .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } },
         ),
         .width = target_width,
         .height = target_height,

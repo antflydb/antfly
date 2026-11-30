@@ -35,8 +35,9 @@ fn responseCapabilityStale(response: httpx.Response) bool {
 }
 
 fn readHttpStatusError(status: u16, capability_stale: bool) anyerror {
+    if (status == 429) return error.InferenceUpstreamRateLimited;
     if (status == 409 and capability_stale) return error.InferenceCapabilitiesStale;
-    return if (status == 408 or status == 409 or status == 425 or status == 429 or status >= 500)
+    return if (status == 408 or status == 409 or status == 425 or status >= 500)
         error.ReadTransientFailure
     else
         error.ReadRequestFailed;
@@ -64,16 +65,38 @@ pub fn recordAdmissionRetryAfter(response: httpx.Response, io: std.Io, retry_aft
 }
 
 fn readAntflyResponseError(alloc: Allocator, response: httpx.Response, io: std.Io, retry_after_ms: ?*?u64) anyerror {
-    const cause = readAntflyHttpError(alloc, retry_after_ms, response.status.code, responseCapabilityStale(response), response.body orelse "");
-    if (cause == error.InferenceCapacityUnavailable) {
-        recordAdmissionRetryAfter(response, io, retry_after_ms);
-        if (response.headers.get("X-Request-ID")) |request_id| {
-            if (request_id.len != 32) return cause;
-            for (request_id) |byte| if (!std.ascii.isHex(byte)) return cause;
-            std.log.info("remote reader capacity refusal request_id={s}", .{request_id});
-        }
+    var delay: ?u64 = null;
+    const cause = readAntflyHttpError(alloc, &delay, response.status.code, responseCapabilityStale(response), response.body orelse "");
+    recordAdmissionRetryAfter(response, io, &delay);
+    if (cause == error.InferenceCapacityUnavailable or cause == error.InferenceUpstreamRateLimited) {
+        if (retry_after_ms) |out| if (delay) |ms| {
+            out.* = @max(out.* orelse 0, ms);
+        };
     }
+    // Bodies, URLs and arbitrary header values may contain private input.
+    // Restrict correlation to the two ID formats used by hosted ingress.
+    std.log.info("remote reader failure status={d} cause={s} request_id={s} retry_after_ms={?d}", .{
+        response.status.code, @errorName(cause), readerRequestId(response.headers.get("X-Request-ID")), delay,
+    });
     return cause;
+}
+
+fn readerRequestId(value: ?[]const u8) []const u8 {
+    const id = value orelse return "-";
+    if (id.len != 32 and id.len != 36) return "-";
+    for (id, 0..) |byte, i| {
+        if (id.len == 36 and (i == 8 or i == 13 or i == 18 or i == 23)) {
+            if (byte != '-') return "-";
+        } else if (!std.ascii.isHex(byte)) return "-";
+    }
+    return id;
+}
+
+test "reader logs only recognized request identifiers" {
+    for ([_][]const u8{ "12345678123456789abcdef012345678", "12345678-1234-5678-9abc-def012345678" }) |id|
+        try std.testing.expectEqualStrings(id, readerRequestId(id));
+    try std.testing.expectEqualStrings("-", readerRequestId("12345678123456789abcdef01234567\n"));
+    try std.testing.expectEqualStrings("-", readerRequestId(null));
 }
 
 test "reader preserves native OCR truncation across HTTP without accepting arbitrary errors" {
@@ -90,7 +113,7 @@ test "reader preserves native OCR truncation across HTTP without accepting arbit
 }
 
 test "reader classifies retryable HTTP statuses" {
-    try std.testing.expect(readHttpStatusError(429, false) == error.ReadTransientFailure);
+    try std.testing.expect(readHttpStatusError(429, false) == error.InferenceUpstreamRateLimited);
     try std.testing.expect(readHttpStatusError(503, false) == error.ReadTransientFailure);
     try std.testing.expect(readHttpStatusError(400, false) == error.ReadRequestFailed);
     try std.testing.expect(readHttpStatusError(409, false) == error.ReadTransientFailure);
@@ -2240,4 +2263,7 @@ test "weighted HTTP admission preserves Retry-After only for the refused invocat
     delay = null;
     try std.testing.expectEqual(error.ReadTransientFailure, readAntflyResponseError(a, response, std.testing.io, &delay));
     try std.testing.expectEqual(@as(?u64, null), delay);
+    response.status.code = 429;
+    try std.testing.expectEqual(error.InferenceUpstreamRateLimited, readAntflyResponseError(a, response, std.testing.io, &delay));
+    try std.testing.expectEqual(@as(?u64, 12000), delay);
 }

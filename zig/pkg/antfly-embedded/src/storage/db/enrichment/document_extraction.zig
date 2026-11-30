@@ -1390,6 +1390,7 @@ pub const Result = struct {
     retryable_incomplete_unit_count: usize = 0,
     /// Complete aggregate; diagnostics below may be bounded to a sample.
     ocr_retryable_failed_count: usize = 0,
+    retryable_unit_error: ?[]const u8 = null,
     ocr_failed_page_numbers: []const u32 = &.{},
     /// Borrowed failure summaries used while serializing the public raw
     /// manifest. The page units remain the owning source of these strings.

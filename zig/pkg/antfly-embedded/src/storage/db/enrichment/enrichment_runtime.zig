@@ -15,6 +15,7 @@
 
 const server_test_adapter = if (builtin.is_test) @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter else struct {};
 const std = @import("std");
+const extraction_completion = @import("document_extraction_completion.zig");
 const antfly_image = @import("antfly_image");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -2992,6 +2993,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.InferenceEndpointAccessDenied,
         error.ReadRequestFailed,
         error.ReadOutputTruncated,
+        error.RenderedPageOutputTooLarge,
         error.ExtractionInvalidRequest,
         error.ExtractionUnauthorized,
         error.ExtractionForbidden,
@@ -3294,6 +3296,10 @@ fn setRetryAfterHintFor(runtime: *EnrichmentRuntime, fingerprint: u64, hint: ?u6
         return;
     }
     setRetryAfterHint(runtime, milliseconds);
+}
+
+fn readerHasRetryAfter(err: anyerror) bool {
+    return err == error.InferenceCapacityUnavailable or err == error.InferenceUpstreamRateLimited;
 }
 
 fn noteExtractionRetry(runtime: *EnrichmentRuntime, fingerprint: u64, stage: reprocess_intent.RetryStage, err: anyerror, delay_ms: ?u64) void {
@@ -4318,8 +4324,8 @@ fn extractionRetryStage(err: anyerror) reprocess_intent.RetryStage {
         error.RemoteDocumentFetchFailed => .source_fetch,
         error.PdfPreparationTimeout => .pdf_prepare,
         error.PdfInspectionTimeout => .pdf_inspect,
-        error.PdfRenderTimeout => .pdf_render,
-        error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated => .ocr,
+        error.PdfRenderTimeout, error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.RenderedPageOutputTooLarge => .pdf_render,
+        error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated, error.InferenceUpstreamRateLimited => .ocr,
         error.ArtifactPublicationPending, error.PublicationEncoderAdmissionDenied => .publication,
         else => .enrichment,
     };
@@ -13990,7 +13996,7 @@ const SharedPdfWindowScheduler = struct {
             };
             if (job.err) |err| {
                 if (isGroupAbort(err)) return err;
-                if (publish and err == error.InferenceCapacityUnavailable) if (job.text) |text|
+                if (publish and readerHasRetryAfter(err)) if (job.text) |text|
                     noteExtractionRetry(runtime, requestFailureFingerprint(job.request), .ocr, err, text.retry_after_ms);
                 if (err == error.DocumentExtractionWorkingSetTooLarge or err == error.OutOfMemory) job.consumer.enabled = false else job.consumer.err = self.captureFailure(err);
             }
@@ -19621,8 +19627,8 @@ fn processAsset(
                 // Partial embedded text must not acknowledge failed OCR pages.
                 // Publication is durable already; use the existing per-request
                 // retry budget/backoff and repair ledger for remaining work.
-                if (coverage.retryable and try scope.shouldYield(runtime, error.ReadTransientFailure))
-                    return error.ReadTransientFailure;
+                if (coverage.retryable and try scope.shouldYield(runtime, coverage.retry_error))
+                    return coverage.retry_error;
                 const cause = try documentExtractionFailureCauseAlloc(runtime.alloc, value);
                 defer if (cause) |name| runtime.alloc.free(name);
                 try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), scope.attemptNumber(runtime));
@@ -22887,6 +22893,7 @@ fn processDocumentExtractionAsset(
         .incomplete_unit_count = collect_ctx.incomplete_unit_count,
         .retryable_incomplete_unit_count = collect_ctx.retryable_incomplete_unit_count,
         .ocr_retryable_failed_count = collect_ctx.ocr_retryable_failed_count,
+        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |err| @errorName(err) else null,
         .ocr_failed_page_numbers = collect_ctx.ocr_failed_page_numbers.items,
         .ocr_failure_details = ocr_failure_details,
     };
@@ -27770,7 +27777,7 @@ fn flushRuntimeGeneratedTextBatch(
         try assetProducerBatchModeGuarded(runtime, producer, working_alloc, requests);
     if (batch_mode == .none) {
         return flushRuntimeGeneratedTextBatchSequential(runtime, alloc, working_alloc, producer, requests, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, "native_batch_unsupported") catch |err| {
-            if (kind == .ocr and err == error.InferenceCapacityUnavailable) noteExtractionRetry(runtime, retry_fingerprint, .ocr, err, retry_after_ms);
+            if (kind == .ocr and readerHasRetryAfter(err)) noteExtractionRetry(runtime, retry_fingerprint, .ocr, err, retry_after_ms);
             return err;
         };
     }
@@ -27797,7 +27804,7 @@ fn flushRuntimeGeneratedTextBatch(
         logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, unit_indices, requests.len, request_bytes, failure_execution, @errorName(err), started_ns);
         recoverRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, err) catch |failure| {
             if (kind == .ocr and !isEnrichmentControlError(failure) and isRetryableEnrichmentError(failure))
-                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (failure == error.InferenceCapacityUnavailable) retry_after_ms else null);
+                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (readerHasRetryAfter(failure)) retry_after_ms else null);
             return failure;
         };
         return;
@@ -27856,7 +27863,7 @@ fn recoverRuntimeGeneratedTextBatch(
 ) !void {
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
     // Replaying single pages immediately cannot resolve a whole-batch admission refusal.
-    if (err == error.ProviderInvocationCanceled or err == error.InferenceCapacityUnavailable) return err;
+    if (err == error.ProviderInvocationCanceled or readerHasRetryAfter(err)) return err;
     if (generatedTextBatchFailureIsAttributable(kind, err, requests.len)) {
         try markRuntimeGeneratedUnitFailuresTransactional(alloc, working_alloc, units, unit_indices, method, kind, err);
         clearRuntimeGeneratedTextBatchParts(working_alloc, parts_values);
@@ -28362,6 +28369,8 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
     };
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
         "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
+    else if (kind == .ocr and std.mem.eql(u8, error_name, "RenderedPageOutputTooLarge"))
+        "; rendered page exceeds the OCR output limit; inspect ocr.render sampling and resolution"
     else
         "";
     const warning = try std.fmt.allocPrint(alloc, "{s} failed: {s}{s}", .{ method, error_name, hint });
@@ -29028,6 +29037,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     incomplete_unit_count: usize = 0,
     retryable_incomplete_unit_count: usize = 0,
     ocr_retryable_failed_count: usize = 0,
+    retryable_unit_error: ?anyerror = null,
     ocr_failed_page_numbers: std.ArrayListUnmanaged(u32) = .empty,
     ocr_failure_summaries: std.ArrayListUnmanaged(RuntimeOcrFailureSummary) = .empty,
     pdf_coordinator: ?*RuntimePdfOcrCoordinator = null,
@@ -29201,7 +29211,12 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 std.mem.eql(u8, status, document_extraction_mod.transcription_not_configured_status))
             {
                 self.incomplete_unit_count += 1;
-                if (unit.ocr_failure_retryable orelse false) self.retryable_incomplete_unit_count += 1;
+                if (unit.ocr_failure_retryable orelse false) {
+                    self.retryable_incomplete_unit_count += 1;
+                    if (self.retryable_unit_error == null) {
+                        if (unit.extraction_warning) |warning| self.retryable_unit_error = extraction_completion.retryErrorForName(extraction_completion.unitFailureCode(warning));
+                    }
+                }
             }
         }
         if (!unit.ocr_attempted) return;
@@ -40887,10 +40902,13 @@ pub fn documentExtractionFailureCauseAlloc(alloc: Allocator, manifest_json: []co
     if (details != .array) return null;
     for (details.array.items) |detail| {
         if (detail != .object) continue;
+        if (detail.object.get("error_code")) |code| {
+            if (code == .string and extraction_completion.isUnitFailureCode(code.string)) return try alloc.dupe(u8, code.string);
+        }
         const message = detail.object.get("error_message") orelse continue;
         if (message != .string or message.string.len == 0) continue;
         // Unit warnings read "<method> failed: <ErrorName>".
-        const name = if (std.mem.lastIndexOf(u8, message.string, ": ")) |at| message.string[at + 2 ..] else message.string;
+        const name = extraction_completion.unitFailureCode(message.string);
         if (name.len > 0) return try alloc.dupe(u8, name);
     }
     return null;
@@ -40976,8 +40994,8 @@ fn finalizeEmptyDocumentExtractionCoverage(
     const outcome = try documentExtractionEmptyCoverageOutcome(runtime.alloc, manifest_json);
     if (outcome == .terminal_failed) {
         const coverage = try @import("document_extraction_completion.zig").inspect(runtime.alloc, manifest_json);
-        if (coverage.retryable and shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), error.ReadTransientFailure))
-            return error.ReadTransientFailure;
+        if (coverage.retryable and shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), coverage.retry_error))
+            return coverage.retry_error;
         // Mainline coverage transitions revalidate terminal outcomes against
         // durable repair debt. Publish that debt before queueing the guarded
         // transition so an empty OCR failure cannot look like a healthy skip.
@@ -41511,6 +41529,7 @@ fn documentExtractionManifestPayloadAlloc(
     try appendJsonFieldUsize(alloc, &out, &first, "incomplete_unit_count", extraction.incomplete_unit_count);
     try appendJsonFieldUsize(alloc, &out, &first, "retryable_incomplete_unit_count", extraction.retryable_incomplete_unit_count);
     try appendJsonFieldUsize(alloc, &out, &first, "ocr_retryable_failed_count", extraction.ocr_retryable_failed_count);
+    if (extraction.retryable_unit_error) |code| try appendJsonFieldString(alloc, &out, &first, "retryable_unit_error", code);
     try appendJsonFieldName(alloc, &out, &first, "ocr_failed_page_numbers");
     try out.append(alloc, '[');
     for (extraction.ocr_failed_page_numbers, 0..) |page, i| {
@@ -41530,6 +41549,8 @@ fn documentExtractionManifestPayloadAlloc(
         if (detail.page_number) |page| try appendJsonFieldU64(alloc, &out, &detail_first, "page_number", page);
         try appendJsonFieldString(alloc, &out, &detail_first, "unit_id", detail.unit_id);
         try appendJsonFieldString(alloc, &out, &detail_first, "retained_method", detail.retained_method);
+        const code = extraction_completion.unitFailureCode(detail.error_message);
+        if (extraction_completion.isUnitFailureCode(code)) try appendJsonFieldString(alloc, &out, &detail_first, "error_code", code);
         try appendJsonFieldString(alloc, &out, &detail_first, "error_message", detail.error_message);
         if (detail.failure_stage) |stage| try appendJsonFieldString(alloc, &out, &detail_first, "failure_stage", stage);
         try appendJsonFieldBool(alloc, &out, &detail_first, "retryable", detail.retryable);
@@ -51422,6 +51443,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"fingerprint_match\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_failure_details\":[{\"page_number\":5") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_retryable_failed_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_code\":\"ReadTransientFailure\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_message\":\"pdf_ocr failed: UnsupportedStreamFilter\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"failure_stage\":\"render\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"retryable\":false") != null);
@@ -55556,6 +55578,7 @@ test "OCR retryability counts failures beyond the diagnostic sample" {
     collector.incomplete_unit_count = 0;
     collector.retryable_incomplete_unit_count = 0;
     collector.ocr_retryable_failed_count = 0;
+    collector.retryable_unit_error = null;
     collector.ocr_failed_page_numbers = .empty;
     collector.ocr_failure_summaries = .empty;
     defer collector.ocr_failed_page_numbers.deinit(alloc);
@@ -55572,9 +55595,11 @@ test "OCR retryability counts failures beyond the diagnostic sample" {
         .ocr_attempted = true,
         .extraction_status = @constCast("failed_ocr"),
         .ocr_failure_retryable = page == 32,
+        .extraction_warning = @constCast("ocr_text failed: RenderWorkerMemoryLimitExceeded"),
     });
     try std.testing.expectEqual(@as(usize, 33), collector.ocr_failed_count);
     try std.testing.expectEqual(@as(usize, 1), collector.ocr_retryable_failed_count);
+    try std.testing.expectEqual(error.RenderWorkerMemoryLimitExceeded, collector.retryable_unit_error.?);
     try std.testing.expectEqual(@as(usize, 32), collector.ocr_failure_summaries.items.len);
     for (collector.ocr_failure_summaries.items) |detail| try std.testing.expect(!detail.retryable);
 }
