@@ -620,12 +620,6 @@ test "gemma4 video frame geometry follows presentation size for non-square pixel
     try std.testing.expect(rotated.height > rotated.width);
 }
 
-fn sumUsize(values: []const usize) usize {
-    var total: usize = 0;
-    for (values) |value| total += value;
-    return total;
-}
-
 /// Native video uses 140 soft tokens per frame and a single joint encoder input.
 pub fn encodeEmbeddingGemma2VideoResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, prepared: *const @import("../ops/cuda/video.zig").PreparedEmbedding, max_tokens: usize) !ProjectedVideo {
     if (comptime !@import("build_options").enable_cuda or @import("builtin").os.tag != .linux) return error.UnsupportedVideoBackend;
@@ -7283,10 +7277,6 @@ test "gemma4 12b real mmproj optional projector smoke" {
         try std.testing.expect(projected.tokens_per_audio[0] > 0);
         try std.testing.expectEqual(projected.tokens_per_audio[0] * projected.hidden_size, projected.embeddings.len);
     }
-}
-
-fn encoderBlock(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: Config, input: CT, geometry: Geometry, layer: usize) !CT {
-    return encoderBlockBatch(cb, allocator, store, cfg, input, geometry, layer, 1);
 }
 
 /// Diagnostic pass only: flush at phase boundaries and report synchronized

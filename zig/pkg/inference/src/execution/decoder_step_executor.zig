@@ -1180,10 +1180,6 @@ pub const Executor = struct {
         return .{ .logits = null, .greedy_tokens = first, .second_greedy_tokens = second, .max_query_seq_len = 1 };
     }
 
-    fn checkPreparedQwenContinuation(self: *const Executor) !void {
-        if (self.continuation) |control| try control.check();
-    }
-
     /// Validate every chunk against its original immutable visual prompt before
     /// reserving any peer KV or modifying any recurrent history.
     pub fn preparedQwenPrefillStart(work: *const PendingPrefillBatchWork, item: runtime.scheduler.native_generate.StepItem) !usize {

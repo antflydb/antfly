@@ -8397,10 +8397,6 @@ fn getenvBool(comptime name: [*:0]const u8) bool {
     return platform.env.getenvBool(name);
 }
 
-fn a4bHighMemoryFastPathEnabled() bool {
-    return a4b_feature_flags.highMemoryFastPathEnabled();
-}
-
 fn a4bHighMemoryFeatureEnabled(
     comptime enable_name: [*:0]const u8,
     comptime disable_name: [*:0]const u8,

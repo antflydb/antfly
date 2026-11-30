@@ -2325,11 +2325,6 @@ fn checkAdmissionLimitWithPressure(
     };
 }
 
-fn checkLiveHostMemory(incremental_bytes: usize) !void {
-    const info = currentSystemMemoryInfo() orelse return;
-    return checkLiveHostMemoryWithInfo(info, incremental_bytes);
-}
-
 fn liveHostBytes(amounts: AdmissionAmounts) !usize {
     const host = try amounts.hostTotalBytesChecked();
     if (builtin.os.tag != .macos) return host;
@@ -3569,10 +3564,6 @@ fn clampBytes(value: usize, min_value: usize, max_value: usize) usize {
 
 fn saturatingAdd(a: usize, b: usize) usize {
     return std.math.add(usize, a, b) catch std.math.maxInt(usize);
-}
-
-fn saturatingMul(a: usize, b: usize) usize {
-    return std.math.mul(usize, a, b) catch std.math.maxInt(usize);
 }
 
 fn pageAlignTokens(tokens: usize) usize {

@@ -3305,24 +3305,6 @@ fn computeCompatibilitySignatureWithControl(
     return digest;
 }
 
-fn computeCompatibilitySignature(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    model_path: []const u8,
-    man: *const manifest_mod.ModelManifest,
-) !CompatibilitySignature {
-    var dependencies = try collectCompatibilityOnnxDependencies(allocator, man);
-    defer dependencies.deinit(allocator);
-    return computeCompatibilitySignatureWithDependencies(
-        allocator,
-        io,
-        model_path,
-        man,
-        dependencies.paths.items,
-        dependencies.valid,
-    );
-}
-
 test "compatibility signature tracks implicit GLiNER classification sidecar" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -12367,29 +12349,6 @@ pub const Node = struct {
         return .{ .items = items, .execution = execution, .usage = try readers_api.measuredUsage(items) };
     }
 
-    fn runReadImageBatchDirect(
-        self: *Node,
-        allocator: std.mem.Allocator,
-        model_path: []const u8,
-        image_datas: []const []const u8,
-        prompt: ?[]const u8,
-        max_tokens: ?usize,
-        source_fingerprint: ?[]const u8,
-    ) ![]readers_api.Result {
-        return (try self.runReadImageBatchReportedDirect(
-            allocator,
-            model_path,
-            image_datas,
-            null,
-            prompt,
-            max_tokens,
-            source_fingerprint,
-            null,
-            null,
-            self.bindExecutionControl(null, .{}),
-        )).items;
-    }
-
     fn runReadRasterBatchReportedDirect(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -15267,25 +15226,6 @@ pub const Node = struct {
             body.draft_model != null,
             speculation.policy,
         );
-    }
-
-    fn estimateGenerateBatchAdmissionUnitsPreflight(self: *Node, requests: []const api.GenerateBatchRequestItem, pending: []const bool) usize {
-        var total: usize = 1;
-        var media_shape: RequestMediaAdmissionShape = .{};
-        for (requests, pending) |item, is_pending| {
-            if (!is_pending) continue;
-            const max_tokens: i32 = if (item.body.max_tokens) |value|
-                if (value >= 1 and value <= std.math.maxInt(i32)) @intCast(value) else std.math.maxInt(i32)
-            else
-                256;
-            total = std.math.add(
-                usize,
-                total,
-                estimateGenerateRequestAdmissionUnits(item.body, max_tokens),
-            ) catch std.math.maxInt(usize);
-            media_shape.merge(generateRequestMediaShape(item.body));
-        }
-        return @max(total, requestMediaAdmission(self, media_shape).units);
     }
 
     fn estimateGenerateAdmissionUnitsFromShape(text_bytes: usize, media_count: usize, max_tokens: i32) usize {
@@ -33791,17 +33731,6 @@ fn resolvedSelectedExecutorContract(node: *Node, allocator: std.mem.Allocator, s
     var manifest = try node.loadBoundManifest(allocator, selected.path, false, node.bindModelSelection(selected, control));
     defer manifest.deinit();
     return resolvedInferenceExecutorContract(node, task, &manifest);
-}
-
-fn resolvedInferenceExecutorContractFromDir(
-    node: *Node,
-    allocator: std.mem.Allocator,
-    model_path: []const u8,
-    resolved_task: []const u8,
-) !ResolvedInferenceExecutorContract {
-    var manifest = try manifest_mod.loadFromDir(allocator, model_path);
-    defer manifest.deinit();
-    return resolvedInferenceExecutorContract(node, resolved_task, &manifest);
 }
 
 fn executorMaxImages(resolved_task: []const u8) usize {

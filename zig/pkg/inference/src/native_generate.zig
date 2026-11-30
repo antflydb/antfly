@@ -5845,68 +5845,6 @@ fn writeJsonTiming(
     try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
 }
 
-fn writeLiveWholeModelJsonTiming(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    path: []const u8,
-    model_dir: []const u8,
-    backend_name: []const u8,
-    tokens: usize,
-    finish_reason: []const u8,
-    load_model_ms: u64,
-    prompt_prep_ms: u64,
-    backend_setup_ms: u64,
-    runtime_prewarm_ms: u64,
-    generate_ms: u64,
-    total_ms: u64,
-    prefill_ms: u64,
-    decode_ms: u64,
-) !void {
-    const json = try std.fmt.allocPrint(
-        allocator,
-        \\{{
-        \\"model_dir":{f},
-        \\"backend":{f},
-        \\"tokens":{d},
-        \\"finish_reason":{f},
-        \\"decode_tok_per_s":{d:.6},
-        \\"timing_ms":{{
-        \\"load_model":{d},
-        \\"prompt_prep":{d},
-        \\"scheduler":0,
-        \\"backend_setup":{d},
-        \\"runtime_prewarm":{d},
-        \\"decode_setup":0,
-        \\"generate":{d},
-        \\"total":{d},
-        \\"prefill_inner":{d},
-        \\"decode_inner":{d},
-        \\"total_inner":{d}
-        \\}}
-        \\}}
-        \\
-    ,
-        .{
-            std.json.fmt(model_dir, .{}),
-            std.json.fmt(backend_name, .{}),
-            tokens,
-            std.json.fmt(finish_reason, .{}),
-            tokensPerSecond(tokens, decode_ms),
-            load_model_ms,
-            prompt_prep_ms,
-            backend_setup_ms,
-            runtime_prewarm_ms,
-            generate_ms,
-            total_ms,
-            prefill_ms,
-            decode_ms,
-            prefill_ms + decode_ms,
-        },
-    );
-    defer allocator.free(json);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = json });
-}
-
 fn printGpuHostedTimingDetails(cb_opt: ?*const ops.ComputeBackend) void {
     if (!build_options.enable_metal) {
         return;

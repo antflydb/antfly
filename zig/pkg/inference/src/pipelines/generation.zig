@@ -3593,7 +3593,8 @@ pub const NativeGenerationPipeline = struct {
             .sampled_ring_qualified = exact_hybrid_sampled_ring_qualification_override,
         });
         debugGenerationStage("prepare compiled generation runtime begin prompt_token_count={d} token_hint={d}", .{ prompt_token_count, runtime_prepare_token_hint });
-        const runtime_prepared = try self.prepareCompiledGenerationRuntime(runtime_prepare_token_hint);
+        var prepared_decoder = self.physicalDecoder();
+        const runtime_prepared = try prepared_decoder.prepareCompiledGenerationRuntime(runtime_prepare_token_hint);
         debugGenerationStage("prepare compiled generation runtime end prepared={}", .{runtime_prepared});
         if (self.memory_trace_plan) |plan| if (self.session) |session| {
             const model_key = std.hash.Wyhash.hash(0, self.model_dir orelse "");
@@ -4050,27 +4051,7 @@ pub const NativeGenerationPipeline = struct {
                         };
                     }
                     if (mtp_first_outcome) |_| {
-                        const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                            try self.replaceGemma4MtpActivationFromPrefillHidden(
-                                &mtp_activation,
-                                hidden,
-                                prefill_last_hidden_rows,
-                                mtp_hidden_source,
-                                can_use_resident_mtp,
-                                &draft_pipeline.cb,
-                            )
-                        else
-                            false;
-                        if (!seeded_from_prefill) {
-                            try self.replaceGemma4MtpActivationFromPrompt(
-                                &mtp_activation,
-                                token_ids[0..seq_len],
-                                seq_len,
-                                mtp_hidden_source,
-                                can_use_resident_mtp,
-                                &draft_pipeline.cb,
-                            );
-                        }
+                        try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
                     } else {
                         debugGemma4Mtp("first_token_prefill host_logits_fallback", .{});
                         var seed_state = NativeDecodeState.initContiguous(allocator);
@@ -4078,36 +4059,17 @@ pub const NativeGenerationPipeline = struct {
                         seed_state.configureForGptConfig(self.gpt_config);
                         var seed_runtime = BorrowedDecodeStateRuntime.init(&seed_state);
                         const target_ctx = seed_runtime.makeDecodeContext(seq_len, seq_len);
-                        var target_prefill = try self.forwardAllLogitsAndHiddenHost(token_ids[0..seq_len], 1, seq_len, &target_ctx);
+                        var verification_decoder = self.physicalDecoder();
+                        var target_prefill = try verification_decoder.forwardAllLogitsAndHiddenHost(token_ids[0..seq_len], 1, seq_len, &target_ctx);
                         defer target_prefill.deinit();
                         prefill_last_logits = try allocator.dupe(
                             f32,
                             target_prefill.logits[(seq_len - 1) * vocab_size ..][0..vocab_size],
                         );
                         if (can_use_resident_mtp) {
-                            const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                                try self.replaceGemma4MtpActivationFromPrefillHidden(
-                                    &mtp_activation,
-                                    hidden,
-                                    prefill_last_hidden_rows,
-                                    mtp_hidden_source,
-                                    true,
-                                    &draft_pipeline.cb,
-                                )
-                            else
-                                false;
-                            if (!seeded_from_prefill) {
-                                try self.replaceGemma4MtpActivationFromPrompt(
-                                    &mtp_activation,
-                                    token_ids[0..seq_len],
-                                    seq_len,
-                                    mtp_hidden_source,
-                                    true,
-                                    &draft_pipeline.cb,
-                                );
-                            }
+                            try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, true, &draft_pipeline.cb);
                         } else {
-                            mtp_activation.replaceHost(try self.dupeMtpTargetHiddenRow(&target_prefill, seq_len - 1, mtp_hidden_source));
+                            mtp_activation.replaceHost(try verification_decoder.dupeTargetHiddenRow(&target_prefill, seq_len - 1, mtp_hidden_source));
                         }
                     }
                 } else {
@@ -4120,27 +4082,7 @@ pub const NativeGenerationPipeline = struct {
                     );
                 }
             } else if (use_gemma4_mtp and mtp_activation.host == null and mtp_activation.device == null) {
-                const seeded_from_prefill = if (prefill_last_hidden) |hidden|
-                    try self.replaceGemma4MtpActivationFromPrefillHidden(
-                        &mtp_activation,
-                        hidden,
-                        prefill_last_hidden_rows,
-                        mtp_hidden_source,
-                        can_use_resident_mtp,
-                        &draft_pipeline.cb,
-                    )
-                else
-                    false;
-                if (!seeded_from_prefill) {
-                    try self.replaceGemma4MtpActivationFromPrompt(
-                        &mtp_activation,
-                        token_ids[0..seq_len],
-                        seq_len,
-                        mtp_hidden_source,
-                        can_use_resident_mtp,
-                        &draft_pipeline.cb,
-                    );
-                }
+                try mtp_activation.seedFromPrefill(self.physicalDecoder(), token_ids[0..seq_len], prefill_last_hidden, prefill_last_hidden_rows, mtp_hidden_source, can_use_resident_mtp, &draft_pipeline.cb);
             }
 
             // Use prefill last logits for the first token
@@ -4189,7 +4131,8 @@ pub const NativeGenerationPipeline = struct {
                 first_outcome.grammar_complete,
             );
             if (use_gemma4_mtp and enter_speculative_loop) {
-                mtp_activation.cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
+                var accepted_decoder = self.physicalDecoder();
+                mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, mtp_hidden_source);
             }
 
             // Speculative decode loop
@@ -6252,49 +6195,13 @@ pub const NativeGenerationPipeline = struct {
         return .{ .backend = &self.cb, .access = if (self.execution_lock) |mutex| self.executionAccess(mutex) else null };
     }
 
-    fn prepareCompiledGenerationRuntime(
-        self: *NativeGenerationPipeline,
-        kv_tokens_hint: usize,
-    ) !bool {
-        var decoder = self.physicalDecoder();
-        return decoder.prepareCompiledGenerationRuntime(kv_tokens_hint);
-    }
-
     fn forwardAllLogits(self: *NativeGenerationPipeline, input_ids: []const i64, batch: usize, seq_len: usize, decode_context: *const gpt_arch.DecodeContext) ![]f32 {
         return decoder_step_executor.forwardAll(&self.graphExecutionContext(), self.graph_cache, input_ids, batch, seq_len, decode_context, &decoder_runtime_debug_stats.replay_last_logits_fallbacks);
     }
 
-    const ForwardAllWithHiddenHost = decoder_forward.ForwardAllWithHiddenHost;
-
     const ForwardAllWithHiddenDevice = decoder_forward.ForwardAllWithHiddenDevice;
 
-    const ForwardHiddenDevice = decoder_forward.ForwardHiddenDevice;
-
     const Gemma4MtpActivationState = speculative_activation.State;
-
-    fn replaceGemma4MtpActivationFromPrompt(
-        self: *NativeGenerationPipeline,
-        activation: *Gemma4MtpActivationState,
-        prompt_ids: []const i64,
-        seq_len: usize,
-        source: Gemma4MtpTargetHiddenSource,
-        resident: bool,
-        draft: *const ComputeBackend,
-    ) !void {
-        return activation.replaceFromPrompt(self.physicalDecoder(), prompt_ids, seq_len, source, resident, draft, "gpt.mtp_seed_prompt_hidden");
-    }
-
-    fn replaceGemma4MtpActivationFromPrefillHidden(
-        self: *NativeGenerationPipeline,
-        activation: *Gemma4MtpActivationState,
-        hidden: ops.CT,
-        rows: usize,
-        source: Gemma4MtpTargetHiddenSource,
-        resident: bool,
-        draft: *const ComputeBackend,
-    ) !bool {
-        return activation.replaceFromPrefillHidden(self.physicalDecoder(), hidden, rows, source, resident, draft);
-    }
 
     fn cachedMtpDraftTargetEmbedding(
         self: *NativeGenerationPipeline,
@@ -6317,101 +6224,6 @@ pub const NativeGenerationPipeline = struct {
             };
         };
         return activation.cachedTargetEmbedding(self.physicalDecoder(), &draft_pipeline.gpt_config, token_id);
-    }
-
-    fn forwardAllLogitsAndHiddenHost(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardAllWithHiddenHost {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardAllLogitsAndHiddenHost(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn forwardHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardHiddenDevice(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn tryMetalGemmaFinalHiddenFrame(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        retained_prefix_tokens: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !?ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.tryMetalFinalHiddenFrame(input_ids, batch, seq_len, retained_prefix_tokens, decode_context);
-    }
-
-    fn forwardFinalHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        retained_prefix_tokens: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardFinalHiddenDevice(input_ids, batch, seq_len, retained_prefix_tokens, decode_context);
-    }
-
-    fn forwardMtpTargetHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-        replay_label: []const u8,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardTargetHiddenDevice(input_ids, batch, seq_len, decode_context, hidden_source, replay_label);
-    }
-
-    fn forwardAllLogitsAndHiddenDevice(
-        self: *NativeGenerationPipeline,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) !ForwardAllWithHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.forwardAllLogitsAndHiddenDevice(input_ids, batch, seq_len, decode_context);
-    }
-
-    fn dupeMtpTargetHiddenRow(
-        self: *NativeGenerationPipeline,
-        result: *const ForwardAllWithHiddenHost,
-        row: usize,
-        source: Gemma4MtpTargetHiddenSource,
-    ) ![]f32 {
-        var decoder = self.physicalDecoder();
-        return decoder.dupeTargetHiddenRow(result, row, source);
-    }
-
-    /// Run the forward pass through the graph IR: trace once, cache the
-    /// graph, and replay it via the interpreter on subsequent calls.
-    /// Returns logits for the last position, same as the eager path.
-    fn graphForward(
-        self: *NativeGenerationPipeline,
-        cache: *graph_mod.cache.GraphCache,
-        input_ids: []const i64,
-        batch: usize,
-        seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-    ) ![]f32 {
-        var decoder = self.physicalDecoder();
-        return decoder.graphForward(cache, input_ids, batch, seq_len, decode_context);
     }
 
     fn physicalDecoder(self: *NativeGenerationPipeline) decoder_forward.Runtime {
@@ -6564,8 +6376,10 @@ pub const NativeGenerationPipeline = struct {
 
         if (correction_added or had_bonus) {
             const accepted_seq_len = seq_len.* + accepted;
-            try self.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
-            try draft_pipeline.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
+            var target_decoder = self.physicalDecoder();
+            try target_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
+            var draft_decoder = draft_pipeline.physicalDecoder();
+            try draft_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
         }
 
         seq_len.* += accepted;
@@ -6780,7 +6594,8 @@ pub const NativeGenerationPipeline = struct {
             if (cached_first_target_choice) |cached_choice| {
                 if (draft_count == 1 and target_query_len == 1) {
                     const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-                    const canonical_result = self.materializeMtpCanonicalHidden(
+                    var canonical_decoder = self.physicalDecoder();
+                    const canonical_result = canonical_decoder.materializeMtpCanonicalHidden(
                         token_ids,
                         verify_seq,
                         &target_ctx,
@@ -6795,7 +6610,7 @@ pub const NativeGenerationPipeline = struct {
                         mtp_activation.notePendingKvWritten();
 
                         const next_choice = canonical_hidden.greedy_token_id orelse
-                            try self.greedyTargetChoiceFromFinalHiddenDevice(canonical_hidden.hidden) orelse
+                            try canonical_decoder.greedyTargetChoiceFromFinalHiddenDevice(canonical_hidden.hidden) orelse
                             return error.UnsupportedBackend;
                         const combined_choices = [2]u32{ cached_choice, next_choice };
                         if (verify_len != combined_choices.len) return error.InvalidSpeculativeState;
@@ -7079,7 +6894,8 @@ pub const NativeGenerationPipeline = struct {
 
             if (!used_fused_verify) {
                 const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-                var target_result = self.forwardAllLogitsAndHiddenDevice(
+                var verification_decoder = self.physicalDecoder();
+                var target_result = verification_decoder.forwardAllLogitsAndHiddenDevice(
                     token_ids[verify_start..verify_seq],
                     1,
                     verify_seq,
@@ -7130,7 +6946,8 @@ pub const NativeGenerationPipeline = struct {
             }
         } else if (!used_cached_first_reject) {
             const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-            var target_result = self.forwardAllLogitsAndHiddenHost(
+            var verification_decoder = self.physicalDecoder();
+            var target_result = verification_decoder.forwardAllLogitsAndHiddenHost(
                 token_ids[verify_start..verify_seq],
                 1,
                 verify_seq,
@@ -7234,7 +7051,8 @@ pub const NativeGenerationPipeline = struct {
                 const hidden_only_materialize = gemma4MtpHiddenOnlyMaterializeEnabled();
                 const have_predictor_activation = draft_round.next_device != null or draft_round.next_host != null;
                 if (have_predictor_activation and !(seed_requested and use_resident_draft and !defer_materialize)) {
-                    next_cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, accepted_seq_len, decode_state, hidden_source);
+                    var accepted_decoder = self.physicalDecoder();
+                    next_cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, accepted_seq_len, decode_state, hidden_source);
                 } else {
                     next_cached_target_choice = try draft_round.materializeNext(token_ids, accepted_seq_len, decode_state, hidden_source, use_resident_draft, mtp_profile.sync_enabled);
                     next_cached_choice_matches_activation = next_cached_target_choice != null;
@@ -7812,48 +7630,6 @@ pub const NativeGenerationPipeline = struct {
         return false;
     }
 
-    fn materializeAcceptedTokenKv(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_state: *NativeDecodeState,
-    ) !void {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeAcceptedTokenKv(token_ids, total_seq_len, decode_state);
-    }
-
-    fn greedyTargetChoiceFromFinalHiddenDevice(
-        self: *NativeGenerationPipeline,
-        final_hidden: ops.CT,
-    ) !?u32 {
-        var decoder = self.physicalDecoder();
-        return decoder.greedyTargetChoiceFromFinalHiddenDevice(final_hidden);
-    }
-
-    /// Active materialization deliberately declines long split-window contexts.
-    /// Preserve the full KV view through the existing one-token hidden path.
-    fn materializeMtpCanonicalHidden(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_context: *const gpt_arch.DecodeContext,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-    ) !ForwardHiddenDevice {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeMtpCanonicalHidden(token_ids, total_seq_len, decode_context, hidden_source);
-    }
-
-    fn materializeAcceptedTokenKvForMtp(
-        self: *NativeGenerationPipeline,
-        token_ids: []const i64,
-        total_seq_len: usize,
-        decode_state: *NativeDecodeState,
-        hidden_source: Gemma4MtpTargetHiddenSource,
-    ) !?u32 {
-        var decoder = self.physicalDecoder();
-        return decoder.materializeAcceptedTokenKvForMtp(token_ids, total_seq_len, decode_state, hidden_source);
-    }
-
     /// Flush a pending unmaterialized token (defer-materialize fold) before
     /// entering any decode path that assumes decode_state.total_tokens ==
     /// seq_len — e.g. the mid-generation standardDecode fallbacks. Restores
@@ -7871,7 +7647,8 @@ pub const NativeGenerationPipeline = struct {
         if (mtp_activation.pendingCount() == 0) return;
         try mtp_activation.validateKvTokensInSync(decode_state, seq_len);
         const flush_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
-        mtp_activation.cached_target_choice = try self.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, hidden_source);
+        var accepted_decoder = self.physicalDecoder();
+        mtp_activation.cached_target_choice = try accepted_decoder.materializeAcceptedTokenKvForMtp(token_ids, seq_len, decode_state, hidden_source);
         mtp_activation.notePendingKvWritten();
         try mtp_activation.validateKvTokensInSync(decode_state, seq_len);
         if (mtp_profile.enabled) {
@@ -13271,7 +13048,8 @@ test "graph forward executes the decoder once on cache miss and hit" {
         Probe.calls = 0;
         var prepared: ?*@import("../execution/executable.zig").Executable = null;
         for (0..2) |iteration| {
-            const actual = try pipeline.graphForward(&cache, &.{ 0, 1 }, 1, 2, &context);
+            var test_decoder = pipeline.physicalDecoder();
+            const actual = try test_decoder.graphForward(&cache, &.{ 0, 1 }, 1, 2, &context);
             defer a.free(actual);
             if (wrapped) try std.testing.expectEqual(iteration + 1, Probe.calls);
             const current = cache.specializations.entries.items[0].single_device_executable.?;
@@ -13385,7 +13163,8 @@ test "MTP canonical hidden falls back when the active backend route is unavailab
     try model.putWeight(a, "model.embed_tokens.weight", &.{ 2, 4 }, &.{ 0, 0, 0, 0, 1, 2, 3, 4 });
     var pipeline = model.pipeline(a, .{ .family = .llama, .hidden_size = 4, .vocab_size = 2, .num_hidden_layers = 0, .position_encoding = .rope });
     const context = gpt_arch.DecodeContext{ .attention_mode = .full_recompute, .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 };
-    var result = try pipeline.materializeMtpCanonicalHidden(&.{1}, 1, &context, .final);
+    var test_decoder = pipeline.physicalDecoder();
+    var result = try test_decoder.materializeMtpCanonicalHidden(&.{1}, 1, &context, .final);
     defer result.deinit();
     const values = try pipeline.cb.toFloat32(result.hidden, a);
     defer a.free(values);

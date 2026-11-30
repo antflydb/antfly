@@ -830,13 +830,6 @@ pub const MetalTensor = struct {
         return ref;
     }
 
-    fn releaseDeviceBuffer(ref: *DeviceBufferRef) void {
-        releaseDeviceBufferWithBoundary(ref, null);
-    }
-
-    fn releaseDeviceBufferWithBoundary(ref: *DeviceBufferRef, boundary: ?*const @import("../execution/retirement_sink.zig").Epoch) void {
-        releaseDeviceBufferWithCleanup(ref, .{ .boundary = boundary });
-    }
     fn validateDeviceBufferCleanup(ref: *const DeviceBufferRef, cleanup: @import("../execution/cleanup_context.zig").Context) !void {
         if (ref.ref_count.load(.acquire) == 0) return; // existing stale diagnostic
         if (ref.workspace_reference and antfly_metal_workspace_validate_reference_release(ref.handle, &cleanup, &@import("metal_workspace_ownership.zig").RootOperations.canonical) != 0)
