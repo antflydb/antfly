@@ -959,6 +959,11 @@ pub fn createStorageOwnerContext(services: kernel_runtime_services.Request) !*St
     return context;
 }
 
+pub fn storageOwnerContextStopPhysicalMaintenance(context: ?*anyopaque) callconv(.c) void {
+    const owner_context = asStorageOwnerContext(context) orelse return;
+    owner_context.resources.resource_manager.physical_maintenance_stopping.store(true, .release);
+}
+
 pub fn storageOwnerContextDestroy(context: ?*anyopaque) callconv(.c) kernel_owner_abi.Status {
     const owner_context = asStorageOwnerContext(context) orelse return .ok;
     return if (owner_context.deinitIfIdle()) .ok else .busy;

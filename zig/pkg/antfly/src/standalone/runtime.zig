@@ -6332,6 +6332,7 @@ pub fn runFromIterator(
     if (standaloneNativeAuthorityInitiallyPermitted(cli)) {
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
+    data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     if (comptime !control_only_storage_sources) if (native_query_repository) |*repository| {
         repository.attachResources(&data_server.provisioned_storage.resource_manager);

@@ -5823,6 +5823,9 @@ pub const DataServer = struct {
     owner_apply_control_lease: ?backend_runtime_mod.BackendRuntime.WorkerLease = null,
     storage_kernel_context: ?StorageKernelContext = null,
     borrowed_storage_kernel_context: ?*anyopaque = null,
+    /// Set by the process owner when this server drives the whole process shutdown.
+    /// An ordinary borrower must leave other users of the shared context running.
+    stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     replica_catalog_path: ?[]const u8 = null,
@@ -9811,11 +9814,23 @@ pub const DataServer = struct {
         );
     }
 
+    fn stopPhysicalMaintenance(self: *DataServer) void {
+        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        if (comptime linked_storage) {
+            if (self.storage_kernel_context) |context| {
+                context.stopPhysicalMaintenance();
+            } else if (self.stops_borrowed_context_on_shutdown) {
+                const context: StorageKernelContext = .{ .handle = self.borrowed_storage_kernel_context };
+                context.stopPhysicalMaintenance();
+            }
+        }
+    }
+
     /// Publish every long-lived DataServer owner stop without joining it.
     /// A deployment using one borrowed deterministic scheduler calls this,
     /// drives the scheduler to quiescence, and only then calls `deinit`.
     pub fn beginTeardown(self: *DataServer) void {
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        self.stopPhysicalMaintenance();
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
@@ -9838,7 +9853,7 @@ pub const DataServer = struct {
     ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
-        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        self.stopPhysicalMaintenance();
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;
         self.background_worker_mutex.unlock();
@@ -32144,6 +32159,7 @@ pub fn runFromIterator(
             .node_config = if (loaded_config) |*cfg| cfg else null,
         },
     }, metadata_api_urls.urls);
+    data_server.stops_borrowed_context_on_shutdown = process_storage_kernel_context != null;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     if (secret_store_initialized) {
         if (secret_store.native_config) |native| {

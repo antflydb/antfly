@@ -7097,6 +7097,9 @@ pub const DB = struct {
 
     pub fn runLsmMaintenanceStepBestEffort(self: *DB) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStepBestEffort", .{self});
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        }
         // Use the same debt and due-work signals as the admitted path. Idle
         // polls must not advance the replay revision seen by hybrid readers.
         const primary = &self.core.primary_store_owner;
