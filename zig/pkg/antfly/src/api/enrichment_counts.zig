@@ -43,7 +43,10 @@ const OwnerPage = struct {
 
 pub fn parseRequest(alloc: std.mem.Allocator, body: []const u8) !std.json.Parsed(Request) {
     const trimmed = std.mem.trim(u8, body, " \t\r\n");
-    const parsed = std.json.parseFromSlice(Request, alloc, if (trimmed.len == 0) "{}" else trimmed, .{}) catch return error.InvalidArgument;
+    const parsed = std.json.parseFromSlice(Request, alloc, if (trimmed.len == 0) "{}" else trimmed, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidArgument,
+    };
     errdefer parsed.deinit();
     if (parsed.value.limit == 0 or parsed.value.limit > 100_000) return error.InvalidArgument;
     return parsed;
@@ -66,6 +69,8 @@ pub fn collectRanges(alloc: std.mem.Allocator, ranges: []const metadata.RangeRec
     var documents: u64 = 0;
     var next: ?[]const u8 = null;
     var remaining: u64 = request.limit;
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
     for (owners.items, 0..) |owner, i| {
         const end = owner.end_key orelse "";
         // Ranges entirely before the cursor.
@@ -75,21 +80,34 @@ pub fn collectRanges(alloc: std.mem.Allocator, ranges: []const metadata.RangeRec
             break;
         }
         const start = if (std.mem.order(u8, request.from, owner.start_key) == .gt) request.from else owner.start_key;
-        const plan = try std.json.Stringify.valueAlloc(a, .{ .origin_counts = .{ .from = start, .end = end, .limit = remaining } }, .{});
-        const raw = try lookup.call(a, owner.start_key, plan);
-        const page = std.json.parseFromSliceLeaky(OwnerPage, a, raw, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidResponse;
+        // A range reply can be large even when its document count is zero.
+        // Only the aggregate keys, counters and resume key outlive this owner.
+        _ = scratch.reset(.retain_capacity);
+        const tmp = scratch.allocator();
+        const plan = try std.json.Stringify.valueAlloc(tmp, .{ .origin_counts = .{ .from = start, .end = end, .limit = remaining } }, .{});
+        const raw = try lookup.call(tmp, owner.start_key, plan);
+        const page = std.json.parseFromSliceLeaky(OwnerPage, tmp, raw, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidResponse,
+        };
+        if (page.documents > remaining) return error.InvalidResponse;
         documents += page.documents;
-        remaining -|= page.documents;
+        remaining -= page.documents;
         for (page.enrichments) |count| {
+            if (@max(count.seeded, count.generated, count.external, count.pending) > page.documents) return error.InvalidResponse;
             const entry = try totals.getOrPut(a, count.name);
-            if (!entry.found_existing) entry.value_ptr.* = .{ .name = count.name, .kind = count.kind };
+            if (!entry.found_existing) {
+                const name = try a.dupe(u8, count.name);
+                entry.key_ptr.* = name;
+                entry.value_ptr.* = .{ .name = name, .kind = try a.dupe(u8, count.kind) };
+            }
             entry.value_ptr.seeded += count.seeded;
             entry.value_ptr.generated += count.generated;
             entry.value_ptr.external += count.external;
             entry.value_ptr.pending += count.pending;
         }
         if (page.next) |resume_key| {
-            next = resume_key;
+            next = try a.dupe(u8, resume_key);
             break;
         }
         if (remaining == 0 and i + 1 < owners.items.len) {
@@ -154,4 +172,23 @@ test "enrichment counts page across ranges in key order and resume with next" {
     try std.testing.expect(std.mem.indexOf(u8, first, "\"next\":\"m\"") != null);
     try std.testing.expectEqual(@as(usize, 1), calls);
     try std.testing.expectError(error.InvalidArgument, parseRequest(alloc, "{\"limit\":0}"));
+}
+
+test "enrichment counts reuse scratch across empty range owners" {
+    var key_bytes: [32][1]u8 = undefined;
+    var ranges: [32]metadata.RangeRecord = undefined;
+    for (&ranges, &key_bytes, 0..) |*range, *key, i| {
+        key.* = .{@intCast(i + 1)};
+        range.* = .{ .table_id = 7, .group_id = i + 1, .start_key = key, .end_key = if (i + 1 < ranges.len) &key_bytes[i + 1] else null };
+    }
+    const Fake = struct {
+        pub fn call(_: @This(), a: std.mem.Allocator, _: []const u8, _: []const u8) ![]const u8 {
+            _ = try a.alloc(u8, 8192);
+            return "{\"documents\":0,\"enrichments\":[{\"name\":\"labels\",\"kind\":\"asset\"}]}";
+        }
+    };
+    var bytes: [64 * 1024]u8 = undefined;
+    var bounded = std.heap.FixedBufferAllocator.init(&bytes);
+    const body = try collectRanges(bounded.allocator(), &ranges, 7, .{}, Fake{});
+    try std.testing.expect(std.mem.indexOf(u8, body, "\"name\":\"labels\"") != null);
 }
