@@ -294,6 +294,8 @@ pub const Entry = struct {
     /// process's own in-memory bookkeeping, never the real kernel lock a
     /// foreign process's own attempt still has to contend with.
     blocking_shared_count: usize = 0,
+    /// Finish yielding the old writer's kernel lock after its live grants exit.
+    writer_handoff_pending: bool = false,
     /// When `state` last transitioned, or was last confirmed still wanted
     /// by the fairness probe in `maybeReleaseAssumeLocked`. Read from the
     /// caller's own `io`'s clock at call time, not a stored one, since
@@ -1041,17 +1043,18 @@ fn releaseOn(entry: *Entry, io: Io, mode: Mode, blocks_exclusive: bool) void {
             .exclusive => {
                 std.debug.assert(entry.exclusive_count != 0);
                 entry.exclusive_count -= 1;
-                if (entry.exclusive_count == 0 and entry.shared_count != 0 and entry.state == .exclusive) {
-                    // Atomic, no release window: lets a foreign shared
-                    // reader in without the probe dance below, and
-                    // without ever leaving the fd briefly unlocked.
-                    if (entry.fd) |fd| fd.downgradeLock(io) catch {};
-                    entry.state = .shared;
-                }
             },
         }
         debugRemoveAcquire(entry, mode);
-        if (entry.shared_count == 0 and entry.exclusive_count == 0) maybeReleaseAssumeLocked(entry, io);
+        if (entry.writer_handoff_pending) {
+            finishWriterHandoffLocked(entry, io);
+        } else if (entry.exclusive_count == 0) {
+            if (entry.shared_count == 0) {
+                maybeReleaseAssumeLocked(entry, io);
+            } else if (mode == .exclusive) {
+                downgradeForReadersLocked(entry, io);
+            }
+        }
     }
     unrefAndMaybeDestroy(entry, io);
 }
@@ -1144,6 +1147,32 @@ fn cedeParkedLocked(entry: *Entry, io: Io) void {
     fd.unlock(io);
     entry.state = .none;
     entry.last_transition_ns = Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn downgradeForReadersLocked(entry: *Entry, io: Io) void {
+    if (entry.state != .exclusive) return;
+    const fd = entry.fd orelse return;
+    fd.downgradeLock(io) catch return;
+    entry.state = .shared;
+}
+
+fn finishWriterHandoffLocked(entry: *Entry, io: Io) void {
+    if (entry.exclusive_count != 0) return;
+    if (entry.shared_count != 0) {
+        downgradeForReadersLocked(entry, io);
+        return;
+    }
+    cedeParkedLocked(entry, io);
+    entry.writer_handoff_pending = false;
+}
+
+/// The next writer can need a shared data-file fence before it can return
+/// its writer lease. Never park an exclusive flock across that handoff.
+pub fn cedeForWriterHandoff(entry: *Entry, io: Io) void {
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    entry.writer_handoff_pending = true;
+    finishWriterHandoffLocked(entry, io);
 }
 
 /// `cedeParked` once the lock has been parked for a fairness quantum. The

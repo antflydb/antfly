@@ -145,6 +145,41 @@ test "lite detached writer admission fences documents and index catalogs" {
     try std.testing.expectEqual(@as(usize, 0), admission.active);
 }
 
+test "lite redo writer handoff releases the parked data lock and preserves live grants" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try testPath(a, tmp, "writer-handoff.aflite");
+    defer a.free(path);
+    var store = try Store.createWithOptions(a, path, .{ .io = io, .no_sync = true, .reclamation = .{ .enabled = false } });
+    defer store.close();
+    store.maintenance_start_suppressed = true;
+    const entry = store.file.inode_lock_ref.load(.acquire).?;
+    const peer = try std.Io.Dir.cwd().openFile(io, path, .{ .mode = .read_write });
+    defer peer.close(io);
+
+    const writer = try inode_lock.acquire(entry, io, .exclusive, false, false, "test");
+    inode_lock.cedeForWriterHandoff(entry, io);
+    try std.testing.expect(!try peer.tryLock(io, .shared));
+    writer.release(io);
+    try std.testing.expect(try peer.tryLock(io, .exclusive));
+    peer.unlock(io);
+
+    // A reader may have borrowed the previous writer's parked exclusive flock.
+    // The incoming writer must be able to read while that reader stays live.
+    const again = try inode_lock.acquire(entry, io, .exclusive, false, false, "test");
+    again.release(io);
+    const reader = try inode_lock.acquire(entry, io, .shared, false, true, "test");
+    store.prepareLeaseHandoff();
+    try std.testing.expect(try peer.tryLock(io, .shared));
+    peer.unlock(io);
+    try std.testing.expect(!try peer.tryLock(io, .exclusive));
+    reader.release(io);
+    try std.testing.expect(try peer.tryLock(io, .exclusive));
+    peer.unlock(io);
+}
+
 // lite-cross-process-commit-sealing.md §5.4: a lease handoff waits for the
 // last admitted append, never a seal: neither one a leader runs, nor one the
 // handoff's own drive would otherwise run before returning.
@@ -6386,6 +6421,12 @@ pub const Store = struct {
     /// (lite-cross-process-commit-sealing.md §5.4), so a group's seal no
     /// longer holds the lease. Otherwise the group must be durable first.
     pub fn prepareLeaseHandoff(self: *Store) void {
+        defer {
+            lockStore(self);
+            defer self.mutex.unlock();
+            if (self.file.inode_lock_ref.load(.acquire)) |entry|
+                inode_lock.cedeForWriterHandoff(entry, self.file.runtime());
+        }
         // Decided here, not by whether a group has pipelined yet: the
         // handoff may drive this store's first group.
         lockStore(self);
