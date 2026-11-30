@@ -108,7 +108,7 @@ attempt-ID cursor. The hosted maintenance sweep resumes one discovered
 attempt per authority visit and advances past retrying jobs. Recovery
 refreshes catalog revisions while requiring the pinned topology.
 An active source fence allows an ordered catalog change only when activation
-proofs match its pinned snapshot. Raft protocol version 31 gates these commands,
+proofs match its pinned snapshot. Raft protocol version 78 gates these commands,
 DAG-bearing transaction prepare, and catalog activation proofs. The source-fence
 command currently requires a root without asynchronous standby mirroring.
 Regular index admission and direct graph-index open still reject DAG. A
