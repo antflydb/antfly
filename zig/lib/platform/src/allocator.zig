@@ -176,3 +176,42 @@ pub const StableTestAllocator = struct {
         self.backing.rawFree(bytes, stableAlignment(alignment), ra);
     }
 };
+
+/// Request-local arenas and bounded allocators may be touched by a peer that
+/// owns a fused token step. Wrap the complete temporary lifetime, then return
+/// only buffers whose eventual owner frees through the original allocator.
+pub const SynchronizedAllocator = struct {
+    child: std.mem.Allocator,
+    mutex: std.atomic.Mutex = .unlocked,
+
+    pub fn allocator(self: *@This()) std.mem.Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+    fn lock(self: *@This()) void {
+        while (!self.mutex.tryLock()) std.atomic.spinLoopHint();
+    }
+    fn alloc(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, address: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.mutex.unlock();
+        return self.child.rawAlloc(len, alignment, address);
+    }
+    fn resize(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, address: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.mutex.unlock();
+        return self.child.rawResize(bytes, alignment, len, address);
+    }
+    fn remap(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, len: usize, address: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.mutex.unlock();
+        return self.child.rawRemap(bytes, alignment, len, address);
+    }
+    fn free(raw: *anyopaque, bytes: []u8, alignment: std.mem.Alignment, address: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(raw));
+        self.lock();
+        defer self.mutex.unlock();
+        self.child.rawFree(bytes, alignment, address);
+    }
+};
