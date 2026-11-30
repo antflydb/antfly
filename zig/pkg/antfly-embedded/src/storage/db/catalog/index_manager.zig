@@ -52725,8 +52725,12 @@ test "ANN base publication serves exact source references before source consolid
     test_before_vector_block_primary_snapshot_build = .{ .ctx = &probe, .call = Probe.beforeBuild };
     defer test_before_vector_block_primary_snapshot_build = previous;
     const source_tip = source.opened.store.manifest.?.latest_generation;
+    manager.resource_manager = &pacing_manager;
+    pacing_manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, manager.compactVectorBlockGenerationAtStableTip(entry, 1));
+    pacing_manager.physical_maintenance_stopping.store(false, .release);
     try std.testing.expect(try manager.compactVectorBlockGenerationAtStableTip(entry, 1));
-    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
     try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();

@@ -5157,7 +5157,7 @@ fn yieldExperimentalCheckpointForForeground(
 ) !void {
     const manager = resource_manager orelse return;
     while (true) {
-        if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        if (force_progress != null and manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
         if (!manager.shouldDeferOptionalMaintenanceForForegroundTraffic()) return;
         if (force_progress) |force| if (force.load(.acquire)) return;
         platform.time.yieldBriefly();
@@ -26944,6 +26944,16 @@ fn testPostingRebaseOwnership(alloc: Allocator) !void {
 test "posting reader rebase retains blobs tombstones and coverage without replay" {
     try testPostingRebaseOwnership(std.testing.allocator);
     try std.testing.checkAllAllocationFailures(std.testing.allocator, testPostingRebaseOwnership, .{});
+}
+
+test "shutdown cancels an optional posting checkpoint even when WAL pressure forced progress" {
+    var manager = resource_manager_mod.ResourceManager.init(.{});
+    defer manager.deinit(std.testing.allocator);
+    var forced = std.atomic.Value(bool).init(true);
+    manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, yieldExperimentalCheckpointForForeground(&manager, &forced));
+    // A synchronous publication retains the caller's own cancellation policy.
+    try yieldExperimentalCheckpointForForeground(&manager, null);
 }
 
 test "background posting checkpoint preserves concurrent same-sequence WAL tail" {
