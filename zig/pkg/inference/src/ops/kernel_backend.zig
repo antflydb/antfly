@@ -73,6 +73,18 @@ pub const DenseDecoderServices = struct {
     /// K/V are written directly into the specified row of the cache banks.
     projectionQkvCacheRow: ?*const fn (*anyopaque, *const ops.DecoderRuntimeApplyLinearQkvRequest, QkvCacheRow, ?CT) anyerror!?CT = null,
 };
+/// A receiver advertises the memory it can publish and how to initialize
+/// it before the first view escapes. Peer compatibility is context-specific.
+pub const StageStorage = struct {
+    domain: enum { host, device },
+    upload_usage: physical_storage.Usage = .ordinary,
+    gatherFromHost: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
+    peer: ?struct {
+        accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend) bool,
+        copy: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, CT, CT) anyerror!bool,
+    } = null,
+};
+
 pub const VTable = struct {
     /// Canonical full compute-table identity. Copying ordinary math callbacks
     /// does not silently inherit an equivalent native physical program.
@@ -82,6 +94,7 @@ pub const VTable = struct {
         return self.implementation_table == null;
     }
     implementation_table: ?*const anyopaque = null,
+    stage_storage: ?*const StageStorage = null,
     ownedPayloadServices: ?*const OwnedPayloadServices = null,
     decoderWorkspace: ?*const DecoderWorkspace = null,
     denseDecoder: ?*const DenseDecoderServices = null,

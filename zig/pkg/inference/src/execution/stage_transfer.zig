@@ -22,44 +22,30 @@ const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const Transfer = @import("diagnostics.zig").StagePlacement.Transfer;
 pub const Result = struct { values: union(enum) { resident: session_mod.ResidentOutputs, host: []Tensor }, transfer: Transfer };
 
-fn directSupported(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-    if (source.ptr == target.ptr) return false;
-    if (@import("../ops/native_compute.zig").isCanonicalVTable(source.vtable)) {
-        const kernels = target.vtable.kernels orelse return false;
-        return (target.kind() == .metal or target.kind() == .cuda) and kernels.accepts(target.vtable) and kernels.writePhysicalFloat32 != null;
-    }
-    if (@import("../ops/native_compute.zig").isCanonicalVTable(target.vtable)) {
-        const kernels = source.vtable.kernels orelse return false;
-        return (source.kind() == .metal or source.kind() == .cuda) and kernels.accepts(source.vtable) and kernels.readFloat32Into != null;
-    }
-    if (source.kind() != target.kind()) return false;
-    const options = @import("build_options");
-    switch (target.kind()) {
-        .cuda => if (comptime options.enable_cuda) {
-            const cuda = @import("../ops/cuda/cuda_compute.zig");
-            const dst = cuda.foreignTensorCopyTarget(target) orelse return false;
-            return dst.matches(cuda.foreignTensorCopyTarget(source) orelse return false);
-        },
-        .metal => if (comptime options.enable_metal) {
-            const metal = @import("../ops/metal_compute.zig").MetalCompute;
-            return metal.canCopyPeerStage(target, source);
-        },
-        else => {},
-    }
-    return false;
+const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
+const Route = enum { upload, download, peer, bridge };
+
+fn stageStorage(backend: *const ops.ComputeBackend) ?*const StageStorage {
+    const kernels = backend.vtable.kernels orelse return null;
+    if ((kernels.implementation_table == null and kernels.acceptsImplementation == null) or !kernels.accepts(backend.vtable)) return null;
+    return kernels.stage_storage;
 }
 
-fn canBridge(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-    if (source.ptr == target.ptr) return false;
-    if ((source.kind() != .metal and source.kind() != .cuda) or (target.kind() != .metal and target.kind() != .cuda)) return false;
-    const read = source.vtable.kernels orelse return false;
-    const write = target.vtable.kernels orelse return false;
-    return read.accepts(source.vtable) and read.readFloat32Into != null and write.accepts(target.vtable) and
-        write.writePhysicalFloat32 != null and write.physicalTensorView != null;
+fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) ?Route {
+    if (source.ptr == target.ptr) return null;
+    const producer = stageStorage(source) orelse return null;
+    const receiver = stageStorage(target) orelse return null;
+    const read = source.vtable.kernels.?.readFloat32Into != null;
+    const write = target.vtable.kernels.?.writePhysicalFloat32 != null;
+    if (target.vtable.kernels.?.physicalTensorView == null) return null;
+    if (producer.domain == .host) return if (receiver.domain == .device and write) .upload else null;
+    if (receiver.domain == .host) return if (read) .download else null;
+    if (receiver.peer) |peer| if (peer.accepts(target, source)) return .peer;
+    return if (read and write) .bridge else null;
 }
 
 pub fn supported(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-    return directSupported(source, target) or canBridge(source, target);
+    return routeFor(source, target) != null;
 }
 
 /// Publish one destination-owned encoder activation for the entire decoder
@@ -70,8 +56,9 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const storage = @import("../ops/physical_storage.zig");
     const shared = decoder.shared_compute_context orelse return null;
     const target = shared.stableBackend();
-    const bridge = !directSupported(source.backend, target);
-    if (bridge and (!canBridge(source.backend, target) or source.backend.operationToken() != null or target.operationToken() != null)) return null;
+    const route = routeFor(source.backend, target) orelse return null;
+    const bridge = route == .bridge;
+    if (bridge and (source.backend.operationToken() != null or target.operationToken() != null)) return null;
     if (control) |active| try active.check();
     const kernels = target.vtable.kernels orelse return null;
     const view = kernels.physicalTensorView orelse return null;
@@ -83,13 +70,14 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         out.* = std.math.cast(i32, dim) orelse return error.InvalidEncoderOutput;
         bytes = try std.math.mul(usize, bytes, @intCast(dim));
     }
-    const upload = source.backend.kind() == .native;
-    const usage: storage.Usage = if ((upload or bridge) and target.kind() == .metal) .host_input else .ordinary;
+    const upload = route == .upload;
+    const receiver = kernels.stage_storage.?;
+    const usage: storage.Usage = if (upload or bridge) receiver.upload_usage else .ordinary;
     const bound = storage.reservationBytes(target.*, .{ .byte_size = bytes, .usage = usage }) catch |err| switch (err) {
         error.UnsupportedPhysicalStorageUsage => return null,
         else => return err,
     };
-    const download = target.kind() == .native;
+    const download = route == .download;
     var permit = if (download) try decoder.admitRetainedMedia(bound, 0) else try decoder.admitRetainedMedia(0, bound);
     defer permit.deinit();
     try permit.prepareResidentOutputRetirement();
@@ -115,9 +103,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     }
     const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
-    const options = @import("build_options");
-    const mapped_gather = if (comptime options.enable_metal) upload and borrowed == null and
-        @import("../ops/metal_compute.zig").MetalCompute.isCanonicalVTable(target.vtable) else false;
+    const mapped_gather = upload and borrowed == null and receiver.gatherFromHost != null;
     if (bridge or (upload and borrowed == null and !mapped_gather)) {
         staging_permit = try encoder.admitRetainedMedia(bytes, 0);
         staged = try source.backend.downloadFloat32(source.outputs[0], allocator, bytes / @sizeOf(f32));
@@ -134,12 +120,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
             else => return err,
         };
         defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        const bank = (if (mapped_gather and comptime options.enable_metal)
-            try @import("../ops/metal_compute.zig").MetalCompute.createStageFromNative(allocator, target, source.backend, source.outputs[0], bytes, bound)
-        else
-            try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
+        const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
         defer bank.release();
         if ((bank.backing_byte_size orelse break :receiver) > bound) return error.PhysicalStorageExceededReservation;
+        if (mapped_gather and !try receiver.gatherFromHost.?(bank, source.backend, source.outputs[0])) break :receiver;
         if (download) {
             // Fill the sole writable owner before creating a shaped alias.
             const host = (try target.hostFloat32Write(bank.tensor)) orelse break :receiver;
@@ -161,12 +145,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         const copied = if (mapped_gather) true else if (host_source) |data| uploaded: {
             try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
             break :uploaded true;
-        } else switch (target.kind()) {
-            .native => true,
-            .cuda => if (comptime options.enable_cuda) try @import("../ops/cuda/cuda_compute.zig").copyPeerStageInto(target, source.backend, source.outputs[0], handles[0]) else false,
-            .metal => if (comptime options.enable_metal) try @import("../ops/metal_compute.zig").MetalCompute.copyPeerStageInto(target, source.backend, source.outputs[0], handles[0]) else false,
-            else => false,
-        };
+        } else if (download) true else try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0]);
         if (!copied) break :receiver;
         try from.finish();
         try to.finish();

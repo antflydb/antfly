@@ -9722,7 +9722,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(try metal_tensor.retainedView(0, byte_len, shape));
     }
 
-    pub fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
+    fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
         if (!isCanonicalVTable(to.vtable) or !isCanonicalVTable(source.vtable)) return false;
         const receiver: *MetalCompute = @ptrCast(@alignCast(to.ptr));
         const producer: *MetalCompute = @ptrCast(@alignCast(source.ptr));
@@ -9731,25 +9731,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Gather into newly allocated shared storage before publishing its first
     /// view. The mapped pointer stays inside the initialization of this bank.
-    pub fn createStageFromNative(allocator: std.mem.Allocator, target: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, bytes: usize, bound: usize) !?*ops.physical_storage.Lease {
-        if (!isCanonicalVTable(target.vtable) or !@import("native_compute.zig").isCanonicalVTable(source.vtable)) return null;
-        const bank = (try ops.physical_storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, .host_input)) orelse return null;
-        var published = false;
-        defer if (!published) bank.release();
-        if ((bank.backing_byte_size orelse return null) > bound) return error.PhysicalStorageExceededReservation;
+    fn gatherStageFromHost(bank: *ops.physical_storage.Lease, source: *const ops.ComputeBackend, value: CT) !bool {
+        if (!isCanonicalVTable(bank.backend.vtable) or bank.usage != .host_input or bank.references.load(.acquire) != 1) return false;
+        const bytes = bank.byte_size;
         const tensor = &toBuf(bank.tensor).metal_tensor.?;
         const handle = tensor.deviceHandle() orelse return error.InvalidPhysicalAllocation;
         if (tensor.dtype != .f32 or tensor.deviceByteOffset() != 0 or tensor.deviceByteLen() != bytes or
             !metal_runtime.antfly_metal_buffer_is_shared(handle)) return error.InvalidPhysicalAllocation;
         const raw = metal_runtime.termite_metal_buffer_contents(handle) orelse return error.InvalidPhysicalAllocation;
         const contents: [*]f32 = @ptrCast(@alignCast(raw));
-        if (!try source.readFloat32Into(value, contents[0 .. bytes / @sizeOf(f32)])) return null;
+        if (!try source.readFloat32Into(value, contents[0 .. bytes / @sizeOf(f32)])) return false;
         @import("../execution/transfer_audit.zig").upload(bytes);
-        published = true;
-        return bank;
+        return true;
     }
 
-    pub fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
+    fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
         if (!canCopyPeerStage(to, source)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(to.ptr));
         const other: *MetalCompute = @ptrCast(@alignCast(source.ptr));
@@ -42980,7 +42976,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return supportsAssignedDescriptor(descriptor);
     }
 
-    const kernel_backend_impl: ops.KernelBackend = .{ .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
+    const kernel_backend_impl: ops.KernelBackend = .{ .stage_storage = &.{ .domain = .device, .upload_usage = .host_input, .gatherFromHost = gatherStageFromHost, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } }, .denseDecoder = &dense_decoder_services, .ownedPayloadServices = &owned_payload_services, .retainImmutableTensor = retainImmutableTensorOp, .standaloneOutputBytes = standaloneOutputBytesOp, .pooledOutputStorage = pooledOutputStorageOp, .gatherDeviceColumns = gatherDeviceColumnsOp, .regionPolicyKey = denseRegionPolicyKey, .claimRegionExecutionProfile = claimDenseProjectionProfile, .prepareRegionRoutes = prepareDenseProjectionRegions, .regionRoutesInOrdinaryFrame = true, .hostInputRequirements = hostInputRequirementsOp, .createHostInput = createHostInputOp, .hostInputViewExclusive = hostInputViewExclusiveOp, .createMetadataAlias = createMetadataAliasOp, .materializesOutput = materializesOutputOp, .physicalReplayReshapeViews = true, .implementation_table = &vtable_impl, .acceptsImplementation = acceptsPhysicalImplementation, .storageOwnership = storageOwnershipOp, .physicalLiteralBindingSupported = physicalLiteralBindingSupportedOp, .writePhysicalFloat32 = writePhysicalFloat32Op, .physicalLiteralInitializer = physicalLiteralInitializerOp, .copyPhysicalInput = copyPhysicalInputOp, .copyPhysicalIndexInput = copyPhysicalIndexInputOp, .validatePhysicalIndexInput = validatePhysicalIndexInputOp, .readFloat32Into = readFloat32IntoOp, .physical_storage_policy = &physical_storage_policy, .physicalTensorView = physicalTensorViewOp, .assignedKernelSupported = assignedKernelSupportedOp, .runAssignedKernel = runAssignedKernelOp, .assignedKernelWorkspace = assignedKernelWorkspaceOp, .prepareKernelRoute = prepareKernelRouteOp };
 
     const vtable_impl: ops.ComputeBackend.VTable = blk: {
         var vt = native_compute_mod.vtable_impl;

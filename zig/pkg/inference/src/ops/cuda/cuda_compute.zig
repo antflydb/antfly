@@ -22963,9 +22963,13 @@ fn tensorCopySpan(tensor: *const CudaTensor) !buffer_mod.DeviceBuffer {
 /// Copy into the receiver's pre-admitted physical stage output. All device
 /// ordering, including recovery after a failed return fence, is shared with
 /// the ordinary allocating peer transfer.
-pub fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
+fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
     const target = foreignTensorCopyTarget(to) orelse return false;
-    if (!target.matches(foreignTensorCopyTarget(source) orelse return false)) return false;
+    return target.matches(foreignTensorCopyTarget(source) orelse return false);
+}
+
+fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
+    if (!canCopyPeerStage(to, source)) return false;
     const src = tensorFromCt(value);
     const dst = tensorFromCt(output);
     if (src.dtype != .f32 or dst.dtype != .f32 or src.quant_type != null or dst.quant_type != null or
@@ -39791,6 +39795,7 @@ const decoder_workspace = ops.DecoderWorkspace{
     .packedAttentionInto = tryCapturedPackedAttentionInto,
 };
 const kernel_backend_impl: ops.KernelBackend = .{
+    .stage_storage = &.{ .domain = .device, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
     .decoderWorkspace = &decoder_workspace,
     .regionRoutesInOrdinaryFrame = true,
     .gatherDeviceColumns = gatherDeviceColumnsOp,

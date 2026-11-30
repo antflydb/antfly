@@ -627,6 +627,15 @@ test "encoder decoder task shares actual resident and host route owner without c
             var handles = [_]@import("../ops/ops.zig").CT{transposed};
             const source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &handles, .backend = cpu, .allocator = a };
             const transfer_stage = @import("../execution/stage_transfer.zig");
+            const gpu = decoder.shared_compute_context.?.stableBackend();
+            try std.testing.expect(transfer_stage.supported(cpu, gpu) and transfer_stage.supported(gpu, cpu));
+            try std.testing.expect(!transfer_stage.supported(gpu, gpu));
+            var copied_table = gpu.vtable.*;
+            std.mem.doNotOptimizeAway(&copied_table);
+            var foreign = gpu.*;
+            foreign.vtable = &copied_table;
+            foreign.ptr = @ptrFromInt(16);
+            try std.testing.expect(!transfer_stage.supported(cpu, &foreign) and !transfer_stage.supported(&foreign, gpu));
             var producer = cpu_encoder;
             if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
             var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
