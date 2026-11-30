@@ -27,6 +27,53 @@ const document_extraction = @import("antfly_local_sources").storage_db_enrichmen
 const template = @import("antfly_local_sources").template;
 const fixture = @import("pdf_integration_fixture");
 
+fn verifyEmptyRuledTables(alloc: std.mem.Allocator) !void {
+    // Empty form with a footer in the image margin, faint mark, overlaid
+    // native text, extra paint, white-out, annotation, then a textless form.
+    const source = .{ .data = fixture.empty_ruled_grid_pdf, .content_type = "application/pdf" };
+    const Observer = struct {
+        alloc: std.mem.Allocator,
+        seen: usize = 0,
+        mode: document_extraction.OcrMode,
+        fn begin(_: *anyopaque, _: document_extraction.StreamInfo) !void {}
+        fn end(_: *anyopaque) !void {}
+        fn unit(ptr: *anyopaque, u: *document_extraction.Unit) !void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const empty = self.mode == .auto and (self.seen == 0 or self.seen == 6);
+            if ((u.tables_json != null) != empty or !std.mem.eql(u8, std.mem.trim(u8, u.text, &std.ascii.whitespace), if (self.seen == 6) "" else "ID") or
+                !std.mem.eql(u8, u.method, if (empty) "pdf_text" else "pdf_ocr_pending")) return error.IntegrationWrongGridRoute;
+            if (u.tables_json) |json| {
+                const fingerprints = @import("antfly_local_sources").storage_db_enrichment_document_unit_fingerprint;
+                const payload = @import("antfly_local_sources").storage_db_enrichment_document_unit_payload;
+                const fp = try fingerprints.fingerprintAlloc(self.alloc, u.*);
+                defer self.alloc.free(fp);
+                if (!fingerprints.isCurrent(fp) or !std.mem.startsWith(u8, fp, "duf7:")) return error.IntegrationWrongGridFingerprint;
+                const wire = try payload.encodeAlloc(self.alloc, "fixture", "pages", u.*, fp, "grid.pdf", "application/pdf", .{ .range_id = "r" });
+                defer self.alloc.free(wire);
+                var saved = try payload.decodeAlloc(self.alloc, wire, .{ .document = "fixture", .producer = "pages", .unit = u.unit_id, .fingerprint = fp });
+                defer saved.deinit();
+                if (!std.mem.eql(u8, saved.unit.tables_json orelse return error.IntegrationGridLost, json)) return error.IntegrationGridLost;
+                var parsed = try std.json.parseFromSlice(std.json.Value, self.alloc, json, .{});
+                defer parsed.deinit();
+                const grid = parsed.value.array.items[0].object;
+                if (grid.get("rows").?.integer != 3 or grid.get("columns").?.integer != 2 or grid.get("cells").?.array.items.len != 0) return error.IntegrationWrongGridGeometry;
+            }
+            self.seen += 1;
+        }
+    };
+    for ([_]document_extraction.OcrMode{ .auto, .always }) |mode| {
+        const config = document_extraction.Config{ .ocr_enabled = true, .ocr_mode = mode };
+        var observer = Observer{ .alloc = alloc, .mode = mode };
+        var result = try document_extraction.extractDownloadedAlloc(alloc, source, "grid.pdf", config);
+        defer result.deinit(alloc);
+        for (result.units) |*u| try Observer.unit(&observer, u);
+        if (observer.seen != 7) return error.IntegrationWrongGridPageCount;
+        observer.seen = 0;
+        try document_extraction.extractDownloadedStreaming(alloc, source, "grid.pdf", config, .{ .ptr = &observer, .on_begin = Observer.begin, .on_unit = Observer.unit, .on_end = Observer.end });
+        if (observer.seen != 7) return error.IntegrationWrongGridPageCount;
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.SafeAllocator = .init(std.heap.page_allocator, .{});
     defer std.debug.assert(gpa.deinit() == 0);
@@ -49,6 +96,7 @@ pub fn main(init: std.process.Init) !void {
         return try runRealModelQualification(alloc, &client);
     }
 
+    try verifyEmptyRuledTables(alloc);
     const LocalReaderBoundary = struct {
         read_calls: std.atomic.Value(usize) = .init(0),
         generator_calls: usize = 0,

@@ -208,6 +208,13 @@ sets the corrupted-line score threshold. Defaults work without any quality
 configuration. Images go directly to OCR when a reader is configured; they do
 not require a native text layer.
 
+With automatic OCR, Antfly also recognizes simple scanned forms whose only
+image is an empty rectangular grid. It keeps the PDF’s embedded text, such as a
+footer, and publishes the table’s row and column counts with an empty cell list.
+A mark inside a cell, overlapping text, or unsupported page artwork keeps the
+page eligible for OCR under the usual quality settings. Use `ocr.mode: "always"`
+to send even a verified empty form to the configured reader.
+
 After changing extraction settings, reprocess affected documents so stored text,
 geometry, chunks, and vectors use the new policy.
 
