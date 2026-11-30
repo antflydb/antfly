@@ -433,6 +433,7 @@ fn classifyError(err: anyerror) ErrorCode {
         error.EmptyEntityKey,
         error.InvalidArgument,
         error.SqlArraySubscriptError,
+        error.SqlInvalidTextRepresentation,
         error.RelationalExpressionOverflow,
         error.RelationalExpressionDivisionByZero,
         error.SqlInvalidPowerArgument,

@@ -53,6 +53,36 @@ pub const DerivedDocument = struct {
     /// record this document came from when a batch folds several records
     /// (0: the batch's own `sequence`). Full-text versions derive from it.
     sequence: u64 = 0,
+    /// One-based position in the originating journal record before filtering,
+    /// coalescing or splitting. Zero means the original batch is still intact.
+    // Three bytes fit alongside the action tag in existing padding. A u24
+    // field would still take four bytes and grow every replay descriptor.
+    text_position: [3]u8 = .{ 0, 0, 0 },
+
+    pub fn textPosition(self: *const DerivedDocument) u24 {
+        return std.mem.readInt(u24, &self.text_position, .little);
+    }
+
+    pub fn setTextPosition(self: *DerivedDocument, position: u24) void {
+        std.mem.writeInt(u24, &self.text_position, position, .little);
+    }
+};
+
+/// Reconstructs the journal's unique-upsert order only for materialized
+/// inputs that still lack explicit source positions.
+pub const TextSourcePositions = struct {
+    keys: std.StringArrayHashMapUnmanaged(void) = .empty,
+
+    pub fn of(self: *@This(), alloc: Allocator, doc: DerivedDocument) !u24 {
+        const position = doc.textPosition();
+        if (position != 0 or doc.action != .upsert) return position;
+        const slot = try self.keys.getOrPut(alloc, doc.key);
+        return std.math.cast(u24, slot.index + 1) orelse error.InvalidDocVersion;
+    }
+
+    pub fn deinit(self: *@This(), alloc: Allocator) void {
+        self.keys.deinit(alloc);
+    }
 };
 
 pub const DerivedGraphDocClear = struct {
@@ -200,6 +230,7 @@ pub fn cloneDerivedDocument(alloc: Allocator, doc: DerivedDocument) !DerivedDocu
         .cleaned_value = cleaned_value,
         .targets = targets,
         .sequence = doc.sequence,
+        .text_position = doc.text_position,
     };
 }
 
@@ -470,8 +501,15 @@ pub fn cloneBatch(alloc: Allocator, batch: DerivedBatch) !DerivedBatch {
         initialized_graph_deletes += 1;
     }
 
+    const deleted_sequences = try alloc.dupe(u64, batch.deleted_sequences);
+    errdefer alloc.free(deleted_sequences);
+    const delete_sequences = try alloc.dupe(u64, batch.delete_sequences);
+
     return .{
         .sequence = batch.sequence,
+        .key_sequence = batch.key_sequence,
+        .deleted_sequences = deleted_sequences,
+        .delete_sequences = delete_sequences,
         .documents = docs,
         .deleted_keys = deleted,
         .overwritten_doc_keys = overwritten,
