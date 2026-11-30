@@ -225,6 +225,15 @@ pub const DecoderReplayScratch = struct {
 };
 
 pub const BatchIngress = struct {
+    /// Successful gathered input views and their unique physical backing.
+    /// This is per cohort and excludes the sources' already retained storage.
+    pub const Storage = struct {
+        columns: usize = 0,
+        leases: usize = 0,
+        logical_bytes: usize = 0,
+        backing_bytes: usize = 0,
+    };
+    storage: Storage = .{},
     transfers: @import("transfer_audit.zig").Measurements,
     // This is an ordering decision. It does not describe later retirement.
     stream_ordered: bool,

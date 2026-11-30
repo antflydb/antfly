@@ -7909,6 +7909,7 @@ const kernel_backend_impl: ops.KernelBackend = .{
     .readFloat32Into = &readFloat32IntoOp,
     .retainImmutableTensor = &retainImmutableTensorOp,
     .standaloneOutputBytes = &standaloneOutputBytesOp,
+    .gatherDeviceColumns = &gatherDeviceColumnsOp,
     .pooledOutputStorage = &pooledOutputStorageOp,
 };
 
@@ -40910,6 +40911,37 @@ fn allocUninitF32ShapeOp(ctx: *anyopaque, shape: []const i32) anyerror!?CT {
     errdefer freeTensor(self, tensor);
     return self.withLogicalShape(tensor, logical[0..shape.len]);
 }
+/// The serving gather owns these fresh, disjoint leased destinations until
+/// all columns are ready. Ordinary copyRows2D still requires an owned tensor.
+fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.DeviceRowColumn) !bool {
+    for (columns) |column| {
+        const target = toBuf(column.output);
+        const lease = target.physical_lease orelse return error.InvalidPhysicalTransferSize;
+        if (lease.backend.ptr != ctx or !isCanonicalVTable(lease.backend.vtable) or lease.accounting_class != .activation or
+            nativeTensorReadOnly(target) or target.view_strides != null or target.view_base_offset != 0 or target.source_tensor != null) return error.InvalidPhysicalTransferSize;
+        const root = toBuf(lease.tensor);
+        const root_start = @intFromPtr(root.data.ptr);
+        const start = @intFromPtr(target.data.ptr);
+        const available = @min(std.mem.sliceAsBytes(root.data).len, lease.byte_size);
+        if (start < root_start or start - root_start > available or
+            std.mem.sliceAsBytes(target.data).len > available - (start - root_start)) return error.InvalidPhysicalTransferSize;
+        var written: usize = 0;
+        for (column.sources) |input| {
+            const buf = toBuf(input);
+            const flat = [_]i64{std.math.cast(i64, buf.data.len) orelse return error.InvalidPhysicalTransferSize};
+            const dims = tensorStoredShape(input) orelse &flat;
+            if (dims.len > 8) return error.InvalidPhysicalTransferSize;
+            const data = assignedDenseF32Input(input, @import("ml").graph.Shape.init(.f32, dims)) orelse return error.InvalidPhysicalTransferSize;
+            if (data.len > target.data.len - written or
+                kernel_geometry.byteRangesOverlap(@intFromPtr(data.ptr), std.mem.sliceAsBytes(data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
+            @memcpy(target.data[written..][0..data.len], data);
+            written += data.len;
+        }
+        if (written != target.data.len) return error.InvalidPhysicalTransferSize;
+    }
+    return true;
+}
+
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {
     _ = ctx;
     const target = toBuf(dst);
@@ -53371,7 +53403,8 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
 }
 
 fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?CT {
-    if (request.byte_offset != 0) return null;
+    if (request.storage.backend.ptr != ctx or !isCanonicalVTable(request.storage.backend.vtable)) return error.ForeignPhysicalExecutionScope;
+    if (request.byte_offset != 0 and (request.dtype != .f32 or request.layout_source != null)) return null;
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
     if (request.dtype != .f32) return typedPhysicalTensorView(self, request);
     const source = toBuf(request.storage.tensor);
@@ -53397,8 +53430,10 @@ fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) any
         count = try std.math.mul(usize, count, @intCast(dim));
         shape[i] = dim;
     }
-    if (count > source.data.len) return error.InvalidShape;
-    const view = try self.makeBuf(source.data[0..count], false);
+    const available = @min(source.data.len, request.storage.byte_size / @sizeOf(f32));
+    const start = request.byte_offset / @sizeOf(f32);
+    if (request.byte_offset % @sizeOf(f32) != 0 or start > available or count > available - start) return error.InvalidShape;
+    const view = try self.makeBuf(source.data[start..][0..count], false);
     errdefer freeTensor(self, view);
     _ = try self.withLogicalShape(view, shape[0..request.shape.len]);
     request.storage.retain();
