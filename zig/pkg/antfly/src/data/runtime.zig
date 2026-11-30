@@ -1615,6 +1615,10 @@ const RaftTableApplyStateMachine = struct {
                 }
                 return .GraphConstraintBusy;
             }
+            // Source-side prepares can encounter a local DAG binding before
+            // the coordinator has enlisted a separate authority participant.
+            if (req.transaction) |control| if (control == .prepare and err == error.GraphConstraintNotReady)
+                return .GraphConstraintNotReady;
             if (req.transaction) |control| if (control == .prepare and control.prepare.dag_domains.len != 0) {
                 inline for (@typeInfo(@import("../api/dag_errors.zig").Error).error_set.error_names.?) |field| {
                     if (err == @field(@import("../api/dag_errors.zig").Error, field)) return @field(ExpectedApplyFailure, field);
@@ -52396,6 +52400,14 @@ fn consumerTests() type {
                 1,
                 .none,
             ));
+        }
+
+        test "raft DAG source rejection aborts prepare without discarding a committed resolution" {
+            const Failure = RaftTableApplyStateMachine.ExpectedApplyFailure;
+            const prepare: antfly.db.types.BatchRequest = .{ .transaction = .{ .prepare = .{ .txn_id = @splat(1) } } };
+            try std.testing.expectEqual(@as(?Failure, .GraphConstraintNotReady), Failure.forRequest(error.GraphConstraintNotReady, prepare));
+            const resolve: antfly.db.types.BatchRequest = .{ .transaction = .{ .resolve = .{ .txn_id = @splat(1), .status = .committed, .commit_version = 1 } } };
+            try std.testing.expectEqual(@as(?Failure, null), Failure.forRequest(error.GraphConstraintNotReady, resolve));
         }
 
         test "raft DAG source fence waits for a compatible protocol without assigning document versions" {
