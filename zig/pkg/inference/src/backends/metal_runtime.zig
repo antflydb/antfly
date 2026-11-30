@@ -8616,8 +8616,9 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
     }
 
     const output_shape = [_]i32{ @intCast(request.batch * request.seq_len), @intCast(hidden) };
-    var output_device = try MetalTensor.deviceAllocate(runtime, total * @sizeOf(f32), .private, &output_shape);
-    errdefer output_device.deinit();
+    const assigned: ?MetalTensor = if (@hasField(@TypeOf(request), "output")) request.output else null;
+    var destination = (try PrimitiveDeviceOutput.bind(runtime, assigned, total, &output_shape, .pooled_f32)) orelse return null;
+    const output_device = destination.tensor;
     var mask_mut: ?MetalTensor = if (mask_tensor) |tensor| tensor else null;
     const rc = termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
         runtime,
@@ -8644,7 +8645,10 @@ pub fn decoderRuntimeDisentangledRelativeAttentionF32Device(self: anytype, reque
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
-    return finishDeviceOutput(&output_device, rc);
+    const result = destination.finish(rc);
+    // An encoder failure can follow a successful score or packing dispatch.
+    if (rc == -16 or rc == -17) return error.CommandBufferFailed;
+    return result;
 }
 
 pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytype, request: anytype) !?MetalTensor {
@@ -8671,8 +8675,9 @@ pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytyp
     const packed_rows: i32 = @intCast(3 * request.batch * request.seq_len + 2 * num_rel);
     const packed_shape = [_]i32{ packed_rows, @intCast(hidden) };
     const packed_elems = 3 * total + 2 * rel_total;
-    var packed_out = try MetalTensor.deviceAllocate(runtime, packed_elems * @sizeOf(f32), .private, &packed_shape);
-    errdefer packed_out.deinit();
+    const assigned: ?MetalTensor = if (@hasField(@TypeOf(request), "output")) request.output else null;
+    var destination = (try PrimitiveDeviceOutput.bind(runtime, assigned, packed_elems, &packed_shape, .pooled_f32)) orelse return null;
+    const packed_out = destination.tensor;
 
     const base = packed_out.deviceByteOffset();
     const f: usize = @sizeOf(f32);
@@ -8709,11 +8714,10 @@ pub fn decoderRuntimeDisentangledRelativeAttentionBackwardF32Device(self: anytyp
         packed_out.deviceHandle(),
         base + (3 * total + rel_total) * f,
     );
-    if (rc != 0) {
-        packed_out.deinit();
-        return null;
-    }
-    return packed_out;
+    const result = destination.finish(rc);
+    // An encoder failure can follow a successful score or packing dispatch.
+    if (rc == -16 or rc == -17) return error.CommandBufferFailed;
+    return result;
 }
 
 pub fn decoderRuntimeTransposeF32Device(
@@ -9230,17 +9234,13 @@ pub fn decoderRuntimeLoraLinearF32Device(
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !base.isDevice() or !lora_a.isDevice() or !lora_b.isDevice()) return null;
-    if (rows == 0 or in_dim == 0 or rank == 0 or out_dim == 0) return null;
-    if (input.elemCount() != rows * in_dim or base.elemCount() != rows * out_dim) return null;
-    if (lora_a.elemCount() != rank * in_dim or lora_b.elemCount() != out_dim * rank) return null;
-    const after_a_shape = [_]i32{ @intCast(rows), @intCast(rank) };
-    const after_b_shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
-    var after_a = try MetalTensor.deviceAllocate(runtime, rows * rank * @sizeOf(f32), .private, &after_a_shape);
-    errdefer after_a.deinit();
-    var after_b = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &after_b_shape);
-    errdefer after_b.deinit();
-    var output = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &after_b_shape);
-    errdefer output.deinit();
+    for ([_]usize{ rows, in_dim, rank, out_dim }) |extent| if (extent == 0 or extent > std.math.maxInt(i32)) return null;
+    if (input.elemCount() != try std.math.mul(usize, rows, in_dim) or base.elemCount() != try std.math.mul(usize, rows, out_dim)) return null;
+    if (lora_a.elemCount() != try std.math.mul(usize, rank, in_dim) or lora_b.elemCount() != try std.math.mul(usize, out_dim, rank)) return null;
+    var planes = try projectionPlanes(runtime, rows, [3]usize{ rank, out_dim, out_dim });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    const after_a, const after_b, const output = planes;
     const rc = termite_metal_decode_runtime_lora_linear_f32_device(
         runtime,
         input.deviceHandle(),
@@ -9263,12 +9263,9 @@ pub fn decoderRuntimeLoraLinearF32Device(
         output.deviceHandle(),
         output.deviceByteOffset(),
     );
-    if (rc != 0) {
-        after_a.deinit();
-        after_b.deinit();
-        output.deinit();
-        return null;
-    }
+    if (rc == -9) return error.AssignedDenseRegionDispatchFailed;
+    if (rc != 0) return null;
+    published = true;
     return .{
         .after_a = after_a,
         .after_b = after_b,
@@ -14139,7 +14136,7 @@ test "metal DeBERTa flash4 eligibility dispatches the flash4 pipeline" {
 
     const eligibility = std.mem.indexOf(u8, function_source, "if (flash4_attention_requested &&").?;
     const dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_set_compute_pipeline(flash_encoder, (runtime->disentangled_relative_attention_f32_flash4_pipeline))").?;
-    const fallback = std.mem.indexOf(u8, function_source, "if (gemm_attention_requested &&").?;
+    const fallback = std.mem.indexOf(u8, function_source, "if (force_tg &&").?;
     try std.testing.expect(eligibility < dispatch);
     try std.testing.expect(dispatch < fallback);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, function_source, "runtime->deberta_attention_flash_calls += 1"));
@@ -14155,7 +14152,7 @@ test "metal DeBERTa MPS attention is budgeted before the flash4 fallback" {
     const function_source = source[function_start..function_end];
 
     const mps_policy = std.mem.indexOf(u8, function_source, "termite_metal_deberta_mps_attention_scratch_max_bytes(runtime)").?;
-    const retained_capacity = std.mem.indexOf(u8, function_source, "termite_metal_deberta_attention_scratch_plan(runtime,").?;
+    const retained_capacity = std.mem.indexOf(u8, function_source, "antfly_metal_relative_attention_workspace(runtime,").?;
     const mps_dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_encode_matrix(runtime->deberta_cc_mps_mm, command_buffer, packed_q, packed_k, cc)") orelse return error.MissingMpsAttentionDispatch;
     const flash_dispatch = std.mem.indexOf(u8, function_source, "antfly_metal_set_compute_pipeline(flash_encoder, (runtime->disentangled_relative_attention_f32_flash4_pipeline))") orelse return error.MissingFlashAttentionDispatch;
     try std.testing.expect(mps_policy < retained_capacity);

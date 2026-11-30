@@ -2250,14 +2250,6 @@
    }
   },
   {
-   "name": "termite_deberta_relative_score_gemm_f32",
-   "family": "gliner",
-   "generated": true,
-   "source": {
-    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
-   }
-  },
-  {
    "name": "termite_deberta_relative_score_softmax_pv_f32",
    "family": "gliner",
    "generated": true,

@@ -2023,7 +2023,7 @@ pub const MetalPartitionExecutor = struct {
         exec_state.options.physical_frame = null;
 
         // Per-step disentangled-attention padding-mask cache (computed once,
-        // reused across all attention calls this step — see AttnMaskCache).
+        // shared by attention calls that consume the same bias node).
         var attn_mask_cache: AttnMaskCache = .{};
         defer if (attn_mask_cache.mask) |m| allocator.free(m);
         defer exec_state.freeMoeState();
@@ -3897,7 +3897,7 @@ var slot_bound_fallback_total: usize = 0;
 /// current value still materializes that allocation.
 fn opSupportsOutputHint(op: anytype) bool {
     return switch (op) {
-        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu => true,
+        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward => true,
         else => false,
     };
 }
@@ -3911,6 +3911,8 @@ fn nodeCanConsumeOutputHint(
     const node = graph.node(node_id);
     const inputs = node.getInputs();
     return switch (node.op) {
+        .fused_disentangled_attention, .fused_disentangled_attention_backward => inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and
+            (node.op == .fused_disentangled_attention or inputIsMetalResident(values, cb, inputs[3])),
         .neg,
         .sqrt,
         .rsqrt,
@@ -8781,13 +8783,10 @@ fn traceDebertaFfnForwardExecutionDecline(reason: []const u8, pattern: DebertaFf
     );
 }
 
-// Per-step cache for the disentangled-attention padding mask. The mask is
-// derived from `attn_bias < -1e8` (padding only) and is IDENTICAL across every
-// attention layer and the fwd/bwd of a step — a standard transformer property.
-// Without this, each of the ~24 attention calls/step does a full device->host
-// readback of the [B,H,S,S] bias (toFloat32) just to recover B*S padding bits,
-// forcing a frame sync each time. Cached, the readback happens once per step.
+// A bias node is immutable within one execution. Equal extents alone do not
+// imply equal padding for two independent branches of an imported graph.
 const AttnMaskCache = struct {
+    bias_node: NodeId = null_node,
     mask: ?[]i64 = null,
     batch: usize = 0,
     seq_len: usize = 0,
@@ -8798,6 +8797,7 @@ fn cachedAttentionMaskFromBias(
     cache: ?*AttnMaskCache,
     allocator: std.mem.Allocator,
     cb: *const ComputeBackend,
+    bias_node: NodeId,
     attn_bias: CT,
     batch: usize,
     seq_len: usize,
@@ -8805,12 +8805,12 @@ fn cachedAttentionMaskFromBias(
 ) ![]i64 {
     if (cache) |c| {
         if (c.mask) |m| {
-            if (c.batch == batch and c.seq_len == seq_len and c.num_heads == num_heads) return m;
+            if (c.bias_node == bias_node and c.batch == batch and c.seq_len == seq_len and c.num_heads == num_heads) return m;
             allocator.free(m);
             c.mask = null;
         }
         const m = try attentionMaskFromBias(allocator, cb, attn_bias, batch, seq_len, num_heads);
-        c.* = .{ .mask = m, .batch = batch, .seq_len = seq_len, .num_heads = num_heads };
+        c.* = .{ .bias_node = bias_node, .mask = m, .batch = batch, .seq_len = seq_len, .num_heads = num_heads };
         return m;
     }
     return attentionMaskFromBias(allocator, cb, attn_bias, batch, seq_len, num_heads);
@@ -14048,13 +14048,24 @@ fn tryExecuteMetalCommand(
         // Fused disentangled attention forward/backward: run in-frame (instead of
         // the interpreter fallback's separate command buffer) by slicing the
         // packed device inputs and dispatching the fused kernels directly.
-        .fused_disentangled_attention => |attrs| blk: {
-            const bs: i64 = @intCast(attrs.batch * attrs.seq_len);
-            const hh: i64 = @intCast(attrs.num_heads * attrs.head_dim);
-            const num_rel: i64 = @intCast(2 * attrs.seq_len - 1);
+        .fused_disentangled_attention, .fused_disentangled_attention_backward => |attrs| blk: {
+            if (attrs.seq_len == 0 or attrs.batch == 0 or attrs.num_heads == 0 or attrs.head_dim == 0) return error.InvalidAttentionShape;
+            const bs = try std.math.mul(i64, attrs.batch, attrs.seq_len);
+            const hh = try std.math.mul(i64, attrs.num_heads, attrs.head_dim);
+            if (bs > std.math.maxInt(i32) or hh > std.math.maxInt(i32)) return error.InvalidAttentionShape;
+            const num_rel = 2 * @as(i64, attrs.seq_len) - 1;
             const qkv = valueFor(values, inputs[0]) orelse break :blk null;
             const qr_kr = valueFor(values, inputs[1]) orelse break :blk null;
             const bias = valueFor(values, inputs[2]) orelse break :blk null;
+            const gradient: ?CT = if (n.op == .fused_disentangled_attention_backward)
+                valueFor(values, inputs[3]) orelse break :blk null
+            else
+                null;
+            const mask = try cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, inputs[2], bias, attrs.batch, attrs.seq_len, attrs.num_heads);
+            defer if (attn_mask_cache == null) allocator.free(mask);
+            if (comptime build_options.enable_metal) {
+                if (try metal_compute_mod.MetalCompute.packedRelativeAttention(cb, qkv, qr_kr, gradient, mask, attrs, output_hint)) |out| break :blk out;
+            }
             const qkv_shape = [_]i64{ 3 * bs, hh };
             const qr_shape = [_]i64{ 2 * num_rel, hh };
             const q = cb.primSlice(qkv, &.{ 0, 0 }, &.{ bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
@@ -14067,36 +14078,10 @@ fn tryExecuteMetalCommand(
             defer cb.free(q_r);
             const k_r = cb.primSlice(qr_kr, &.{ num_rel, 0 }, &.{ 2 * num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
             defer cb.free(k_r);
-            const mask = cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, bias, attrs.batch, attrs.seq_len, attrs.num_heads) catch break :blk null;
-            defer if (attn_mask_cache == null) allocator.free(mask);
-            break :blk cb.disentangledRelativeAttention(q, k, v, q_r, k_r, mask, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim) catch |err| switch (err) {
-                error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
-                else => return err,
-            };
-        },
-        .fused_disentangled_attention_backward => |attrs| blk: {
-            const bs: i64 = @intCast(attrs.batch * attrs.seq_len);
-            const hh: i64 = @intCast(attrs.num_heads * attrs.head_dim);
-            const num_rel: i64 = @intCast(2 * attrs.seq_len - 1);
-            const qkv = valueFor(values, inputs[0]) orelse break :blk null;
-            const qr_kr = valueFor(values, inputs[1]) orelse break :blk null;
-            const bias = valueFor(values, inputs[2]) orelse break :blk null;
-            const d_out = valueFor(values, inputs[3]) orelse break :blk null;
-            const qkv_shape = [_]i64{ 3 * bs, hh };
-            const qr_shape = [_]i64{ 2 * num_rel, hh };
-            const q = cb.primSlice(qkv, &.{ 0, 0 }, &.{ bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(q);
-            const k = cb.primSlice(qkv, &.{ bs, 0 }, &.{ 2 * bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(k);
-            const v = cb.primSlice(qkv, &.{ 2 * bs, 0 }, &.{ 3 * bs, hh }, &.{ 1, 1 }, &qkv_shape) catch break :blk null;
-            defer cb.free(v);
-            const q_r = cb.primSlice(qr_kr, &.{ 0, 0 }, &.{ num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
-            defer cb.free(q_r);
-            const k_r = cb.primSlice(qr_kr, &.{ num_rel, 0 }, &.{ 2 * num_rel, hh }, &.{ 1, 1 }, &qr_shape) catch break :blk null;
-            defer cb.free(k_r);
-            const mask = cachedAttentionMaskFromBias(attn_mask_cache, allocator, cb, bias, attrs.batch, attrs.seq_len, attrs.num_heads) catch break :blk null;
-            defer if (attn_mask_cache == null) allocator.free(mask);
-            break :blk cb.disentangledRelativeAttentionBackward(q, k, v, q_r, k_r, mask, d_out, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim) catch |err| switch (err) {
+            break :blk (if (gradient) |d_out|
+                cb.disentangledRelativeAttentionBackward(q, k, v, q_r, k_r, mask, d_out, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim)
+            else
+                cb.disentangledRelativeAttention(q, k, v, q_r, k_r, mask, attrs.batch, attrs.seq_len, attrs.num_heads, attrs.head_dim)) catch |err| switch (err) {
                 error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
                 else => return err,
             };
@@ -14111,26 +14096,8 @@ fn tryExecuteMetalCommand(
             };
         },
         .transpose => |attrs| blk: {
-            var host_input_to_free: ?CT = null;
-            defer if (host_input_to_free) |ct| cb.free(ct);
-            const input_source = valueFor(values, inputs[0]) orelse break :blk null;
-            const input_source_resident = isMetalDeviceResident(cb, input_source);
-            const preserve_host_view = !input_source_resident;
-            const input = if (preserve_host_view and input_source_resident) host_input: {
-                var host_shape_buf: [ml.graph.shape.max_rank]i32 = undefined;
-                const source_shape = graph.node(inputs[0]).output_shape;
-                if (source_shape.rank() > host_shape_buf.len) break :host_input input_source;
-                for (0..source_shape.rank()) |axis| {
-                    const dim = source_shape.dim(@intCast(axis));
-                    if (dim <= 0) break :host_input input_source;
-                    host_shape_buf[axis] = @intCast(dim);
-                }
-                const host_data = cb.toFloat32(input_source, allocator) catch break :host_input input_source;
-                defer allocator.free(host_data);
-                const host_ct = cb.fromFloat32Shape(host_data, host_shape_buf[0..source_shape.rank()]) catch break :host_input input_source;
-                host_input_to_free = host_ct;
-                break :host_input host_ct;
-            } else input_source;
+            const input = valueFor(values, inputs[0]) orelse break :blk null;
+            const input_source_resident = isMetalDeviceResident(cb, input);
             var in_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
             const in_shape = try fillShapeDims(graph.node(inputs[0]).output_shape, &in_shape_buf);
             var perm_buf: [ml.graph.shape.max_rank]u8 = undefined;
@@ -14145,7 +14112,7 @@ fn tryExecuteMetalCommand(
                 error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
                 else => return err,
             };
-            break :blk if (preserve_host_view) transposed else try promoteMetalOutputIfNeeded(cb, transposed, null);
+            break :blk if (input_source_resident) try promoteMetalOutputIfNeeded(cb, transposed, null) else transposed;
         },
         .broadcast_in_dim => |attrs| try executeRuntimeBroadcast(cb, values, inputs, graph.node(inputs[0]).output_shape, attrs, output_hint),
         .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs => try executeRuntimeUnary(cb, values, inputs, ops_mod.kernel_descriptor.unary(n.op).?, output_hint),

@@ -406,12 +406,8 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_GRAPH_PLAN_ATTENTION_SPAN_VALUE_SLOT 16
 #define TERMITE_METAL_GRAPH_PLAN_HOT_HIDDEN_SLOT_BASE 17
 #define TERMITE_METAL_GRAPH_PLAN_HOT_INTERMEDIATE_SLOT_BASE 21
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT 26
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT 27
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT 28
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT 29
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT 30
-#define TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT 31
+#define ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT 26
+#define ANTFLY_METAL_RELATIVE_GRADIENT_WORKSPACE_SLOT 27
 #define TERMITE_METAL_GRAPH_PLAN_QUANTIZED_INPUT_SLOT 32
 #define TERMITE_METAL_GRAPH_PLAN_QUANTIZED_SCALE_SLOT 33
 #define TERMITE_METAL_GRAPH_PLAN_DECODER_HIDDEN_SLOT_BASE 36
@@ -2577,10 +2573,6 @@ typedef struct termite_metal_decode_runtime {
     uint64_t graph_plan_reuses;
     // Persistent score-sized scratch for the disentangled-attention backward
     // (recompute-softmax p + dscore). Pooled to avoid a ~1.5MB per-call alloc.
-    id<MTLBuffer> attn_bwd_p_scratch;
-    size_t attn_bwd_p_scratch_capacity;
-    id<MTLBuffer> attn_bwd_dscore_scratch;
-    size_t attn_bwd_dscore_scratch_capacity;
     uint64_t mps_dense_linear_standalone_calls;
     uint64_t mps_dense_linear_active_frame_calls;
     uint64_t mps_dense_linear_standalone_wait_nanos;
@@ -7239,7 +7231,6 @@ TERMITE_METAL_ABI_DECLARE_TAGGED(sdpa_f32)
 
 TERMITE_METAL_ABI_DECLARE_TAGGED(disentangled_relative_attention_f32)
 
-TERMITE_METAL_ABI_DECLARE_TAGGED(deberta_relative_score_gemm_f32)
 
 typedef struct termite_metal_transpose_f32_params {
     uint32_t rank;
@@ -8539,7 +8530,6 @@ static NSString *termite_metal_shader_source(void) {
            TERMITE_METAL_SDPA_SEGMENTS_F32_FIELDS(TERMITE_METAL_PARAM_MSL_ASSERT, termite_metal_sdpa_segments_f32_params)
            "struct antfly_segment_training_attention_params { uint tokens; uint seq_len; uint num_heads; uint head_dim; uint window; uint backward; float scale; float dropout_probability; ulong dropout_seed; };\n"
            TERMITE_METAL_ABI_MSL(disentangled_relative_attention_f32)
-           TERMITE_METAL_ABI_MSL(deberta_relative_score_gemm_f32)
            "struct termite_metal_transpose_f32_params { uint rank; uint total; uint reserved0; uint reserved1; uint dims[8]; uint in_strides[8]; uint out_strides[8]; uint perm[8]; };\n"
            TERMITE_METAL_ABI_MSL(transpose_last2)
            TERMITE_METAL_ABI_MSL(dot_general_2d_f32)
@@ -17681,14 +17671,6 @@ static NSString *termite_metal_shader_source(void) {
            "}\n"
            // tile-codegen:end training.direct.16 family
            // tile-codegen:begin attention.direct.19 family (do not edit; run: zig build tile-kernel-codegen -- --write)
-           "kernel void termite_deberta_relative_score_gemm_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *q_r [[buffer(2)]], device const float *k_r [[buffer(3)]], device float *out [[buffer(4)]], constant termite_metal_deberta_relative_score_gemm_f32_params &p [[buffer(5)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    uint width = p.mode == 0u ? p.seq_len : p.rel_len; uint rows_per_bh = p.seq_len * width; uint bh_count = p.batch * p.num_heads; uint total = bh_count * rows_per_bh; if (gid >= total || p.head_dim == 0u || width == 0u) return;\n"
-           "    uint r = gid % width; uint tmp = gid / width; uint token = tmp % p.seq_len; uint bh = tmp / p.seq_len; uint h = bh % p.num_heads; uint b = bh / p.num_heads; uint hidden = p.num_heads * p.head_dim; uint head_off = h * p.head_dim; uint left_base = (b * p.seq_len + token) * hidden + head_off; uint right_base = 0u;\n"
-           "    const device float *left = q; const device float *right = k; if (p.mode == 0u) { right_base = (b * p.seq_len + r) * hidden + head_off; } else if (p.mode == 1u) { right = k_r; right_base = r * hidden + head_off; } else { left = k; right = q_r; right_base = r * hidden + head_off; }\n"
-           "    float acc = 0.0f; if (p.head_dim == 64u) { const device float4 *l4 = reinterpret_cast<const device float4 *>(left + left_base); const device float4 *r4 = reinterpret_cast<const device float4 *>(right + right_base); for (uint x4 = 0u; x4 < 16u; ++x4) acc += dot(l4[x4], r4[x4]); } else { for (uint d = 0u; d < p.head_dim; ++d) acc += left[left_base + d] * right[right_base + d]; } out[gid] = acc;\n"
-           "}\n"
-           // tile-codegen:end attention.direct.19 family
-           // tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_deberta_relative_score_softmax_pv_f32(device const float *cc [[buffer(0)]], device const float *c2p [[buffer(1)]], device const float *p2c [[buffer(2)]], device const float *v [[buffer(3)]], device const float *mask [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_disentangled_relative_attention_f32_params &p [[buffer(6)]], device const float *relative_index [[buffer(7)]], threadgroup float *scratch [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint3 tpg [[threads_per_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    uint qi = tg.x; uint h = tg.y; uint b = tg.z; if (p.seq_len == 0u || p.head_dim == 0u || p.num_heads == 0u || qi >= p.seq_len || h >= p.num_heads || b >= p.batch) return;\n"
            "    uint lid = uint(tid); uint width = uint(tpg.x); uint hidden = p.num_heads * p.head_dim; uint relative_count = p.reserved0; uint bh = b * p.num_heads + h; uint cc_base = (bh * p.seq_len + qi) * p.seq_len; uint c2p_base = (bh * p.seq_len + qi) * relative_count; float scale = rsqrt(float(p.head_dim) * 3.0f); threadgroup float *scores = scratch; threadgroup float *partials = scratch + p.seq_len;\n"
@@ -17711,7 +17693,7 @@ static NSString *termite_metal_shader_source(void) {
            " float denom = partials[0]; float inv_sum = denom > 0.0f ? 1.0f / denom : 0.0f; for (uint ki = lid; ki < p.seq_len; ki += width) { float s = scores[ki]; scores[ki] = s > -3.0e38f ? exp(s - best) * inv_sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup);\n"
            "    uint head_off = h * p.head_dim; for (uint d = lid; d < p.head_dim; d += width) { float accum = 0.0f; for (uint ki = 0u; ki < p.seq_len; ++ki) { uint v_base = (b * p.seq_len + ki) * hidden + head_off; accum += scores[ki] * v[v_base + d]; } output[(b * p.seq_len + qi) * hidden + head_off + d] = accum; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.20 family
+           // tile-codegen:end attention.direct.19 family
            // tile-codegen:begin tensor.layout.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_transpose_f32(device const float *input [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_transpose_f32_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.total || p.rank == 0u || p.rank > 8u) return;\n"
@@ -18452,7 +18434,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (d == idx0) { first_output[gid] = first_x0 * cos_val - first_x1 * sin_val; second_output[gid] = second_x0 * cos_val - second_x1 * sin_val; } else if (d == idx1) { first_output[gid] = first_x0 * sin_val + first_x1 * cos_val; second_output[gid] = second_x0 * sin_val + second_x1 * cos_val; } else { first_output[gid] = first_input[gid]; second_output[gid] = second_input[gid]; }\n"
            "}\n"
            // tile-codegen:end reduce.rope.1 family
-           // tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin attention.direct.20 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.batch * p.q_len * p.num_heads;\n"
            "    if (gid >= total) return;\n"
@@ -18507,8 +18489,8 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"
-           // tile-codegen:end attention.direct.21 family
-           // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.20 family
+           // tile-codegen:begin attention.direct.21 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 2u;\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
@@ -18538,8 +18520,8 @@ static NSString *termite_metal_shader_source(void) {
            "    for (uint ki = 0u; ki < p.kv_len; ++ki) { if (p.reserved0 != 0u && scores[ki] == 0.0f) continue; const uint v_base = kv_batch_base + ki * kv_stride + kv_head_off; value += scores[ki] * v[v_base + d]; }\n"
            "    output[out_base + d] = value;\n"
            "}\n"
-           // tile-codegen:end attention.direct.22 family
-           // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.21 family
+           // tile-codegen:begin attention.direct.22 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64_split_stage(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *partials [[buffer(3)]], constant termite_metal_attention_f32_params &p [[buffer(4)]], constant uint &chunk [[buffer(5)]], device const uchar *mask [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint NSG = 4u;\n"
            "    const uint h = tg.x; const uint s = tg.y; const uint b = tg.z;\n"
@@ -18580,8 +18562,8 @@ static NSString *termite_metal_shader_source(void) {
            "    if (parity == 0u) partials[part_base + 2u + d] = value + acc[d];\n"
            "    if (sgitg == 0u && lane == 0u) { partials[part_base] = shared_best; partials[part_base + 1u] = denom; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.23 family
-           // tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.22 family
+           // tile-codegen:begin attention.direct.23 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_decode_1x_hd64_split_reduce(device const float *partials [[buffer(0)]], device float *output [[buffer(1)]], constant termite_metal_attention_f32_params &p [[buffer(2)]], constant uint &splits [[buffer(3)]], uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {\n"
            "    const uint h = tg.x; const uint b = tg.y;\n"
            "    if (h >= p.num_heads || b >= p.batch || tid >= 64u || p.head_dim != 64u) return;\n"
@@ -18595,8 +18577,8 @@ static NSString *termite_metal_shader_source(void) {
            "    const uint out_base = b * p.num_heads * p.head_dim + h * p.head_dim;\n"
            "    output[out_base + tid] = denom > 0.0f ? acc / denom : 0.0f;\n"
            "}\n"
-           // tile-codegen:end attention.direct.24 family
-           // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.23 family
+           // tile-codegen:begin attention.direct.24 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_store_local(device const float *input [[buffer(0)]], device float *local [[buffer(1)]], constant termite_metal_compressed_attention_store_local_params &p [[buffer(2)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.head_dim;\n"
            "    if (gid >= total) return;\n"
@@ -18604,16 +18586,16 @@ static NSString *termite_metal_shader_source(void) {
            "    uint d = gid - row * p.head_dim;\n"
            "    local[(p.query_abs_start + row) * p.head_dim + d] = input[gid];\n"
            "}\n"
-           // tile-codegen:end attention.direct.25 family
-           // tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.24 family
+           // tile-codegen:begin attention.direct.25 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_store_component(device const float *projected_in [[buffer(0)]], device const float *gate_in [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], constant termite_metal_compressed_attention_component_params &p [[buffer(4)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint projected_total = p.query_rows * p.row_dim;\n"
            "    uint gate_total = p.query_rows * p.gate_width;\n"
            "    if (gid < projected_total) { uint r = gid / p.row_dim; uint d = gid - r * p.row_dim; projected_cache[(p.query_abs_start + r) * p.row_dim + d] = projected_in[gid]; }\n"
            "    if (gid < gate_total) { uint r = gid / p.gate_width; uint g = gid - r * p.gate_width; gate_cache[(p.query_abs_start + r) * p.gate_width + g] = gate_in[gid]; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.26 family
-           // tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.25 family
+           // tile-codegen:begin attention.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_update_component(device const float *bias [[buffer(0)]], device const float *norm [[buffer(1)]], device float *projected_cache [[buffer(2)]], device float *gate_cache [[buffer(3)]], device float *compressed [[buffer(4)]], device uint *positions [[buffer(5)]], constant termite_metal_compressed_attention_component_params &p [[buffer(6)]], uint block [[thread_position_in_grid]]) {\n"
            "    if (block >= p.row_count) return;\n"
            "    uint first_block = p.query_abs_start / p.compress_rate;\n"
@@ -18661,8 +18643,8 @@ static NSString *termite_metal_shader_source(void) {
            "        }\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.direct.27 family
-           // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.26 family
+           // tile-codegen:begin attention.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_select_compressed(device const float *index_kv [[buffer(0)]], device const uint *index_positions [[buffer(1)]], device const float *index_query [[buffer(2)]], device const float *index_head_weights [[buffer(3)]], device uint *selected_idx [[buffer(4)]], device float *selected_score [[buffer(5)]], constant termite_metal_compressed_attention_params &p [[buffer(6)]], uint qr [[thread_position_in_grid]]) {\n"
            "    if (qr >= p.query_rows) return;\n"
            "    uint limit = min(p.top_k, 512u);\n"
@@ -18686,8 +18668,8 @@ static NSString *termite_metal_shader_source(void) {
            "        selected_score[qr * p.top_k + dst] = score;\n"
            "    }\n"
            "}\n"
-           // tile-codegen:end attention.direct.28 family
-           // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.27 family
+           // tile-codegen:begin attention.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_compressed_attention_hybrid_attention(device const float *q [[buffer(0)]], device const float *local_kv [[buffer(1)]], device const float *compressed [[buffer(2)]], device const uint *positions [[buffer(3)]], device const uint *selected_idx [[buffer(4)]], device const float *sinks [[buffer(5)]], device float *output [[buffer(6)]], constant termite_metal_compressed_attention_params &p [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.query_rows * p.num_heads;\n"
            "    if (gid >= total) return;\n"
@@ -18710,8 +18692,8 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv = denom > 0.0f ? 1.0f / denom : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) { float sum = 0.0f; for (uint kr = local_start; kr < local_end; ++kr) { float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * local_kv[kr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * local_kv[kr * p.head_dim + d]; } if (p.has_indexer != 0u) { for (uint si = 0u; si < limit; ++si) { uint cr = selected_idx[qr * p.top_k + si]; if (cr == 0xffffffffu) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } else { for (uint cr = 0u; cr < p.compressed_rows; ++cr) { if (positions[cr] > query_abs) continue; float acc = 0.0f; for (uint kd = 0u; kd < p.head_dim; ++kd) acc += q[q_base + kd] * compressed[cr * p.head_dim + kd]; sum += exp(acc * p.scale - best) * inv * compressed[cr * p.head_dim + d]; } } output[qr * q_width + h * p.head_dim + d] = sum; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.29 family
-           // tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:end attention.direct.28 family
+           // tile-codegen:begin attention.direct.29 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_attention_f32_prefill_tiled(device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], device const float *v [[buffer(2)]], device float *output [[buffer(3)]], device const float *bias [[buffer(4)]], device const uchar *mask [[buffer(5)]], constant termite_metal_attention_f32_params &p [[buffer(6)]], threadgroup float *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    const uint qi = tg.x; const uint h = tg.y; if (qi >= p.q_len || h >= p.num_heads) return;\n"
            "    const uint NT = 256u; const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint kv_h = h / heads_per_group; const uint q_stride = p.num_heads * p.head_dim; const uint kv_stride = p.num_kv_heads * p.head_dim; const uint q_base = qi * q_stride + h * p.head_dim; const uint kv_head_off = kv_h * p.head_dim; const uint out_base = qi * q_stride + h * p.head_dim; const float scale = rsqrt(float(p.head_dim)); const uint query_pos = p.query_position_offset + qi; threadgroup float *scores = shmem; threadgroup float *partials = shmem + p.kv_len;\n"
@@ -18728,7 +18710,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (tid == 0u) { float sum = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) sum += exp(scores[ki] - local_best); partials[0] = sum > 0.0f ? 1.0f / sum : 0.0f; } threadgroup_barrier(mem_flags::mem_threadgroup); const float inv_sum = partials[0];\n"
            "    for (uint d = tid; d < p.head_dim; d += NT) { float value = 0.0f; for (uint ki = 0u; ki < p.kv_len; ++ki) { float e = exp(scores[ki] - local_best) * inv_sum; uint v_base = ki * kv_stride + kv_head_off; value += e * v[v_base + d]; } output[out_base + d] = value; }\n"
            "}\n"
-           // tile-codegen:end attention.direct.30 family
+           // tile-codegen:end attention.direct.29 family
            // Dense contiguous-K/V port of termite_paged_attention_kv_prefill_sg:
            // 8-query tiles x 32-key chunks with online softmax and simdgroup
            // matmuls, staging f32 K/V to f16 in threadgroup memory. Constant
@@ -18917,7 +18899,7 @@ static NSString *termite_metal_shader_source(void) {
            "    if (p.format == 1u) { uint k_base = physical_token * p.key_row_bytes; uint residual_base = k_base + p.base_key_row_bytes; float residual_acc = 0.0f; for (uint projection = 0u; projection < 32u; ++projection) { uint residual_bit = kv_h * 32u + projection; uchar residual_byte = encoded_key[residual_base + (residual_bit >> 3)]; float residual_sign = ((residual_byte >> (residual_bit & 7u)) & 1u) != 0u ? 1.0f : -1.0f; residual_acc += residual_sign * residual_projection[projection]; } acc += 0.125f * (residual_acc / 32.0f); }\n"
            "    return acc * rsqrt(float(p.head_dim));\n"
            "}\n"
-           // tile-codegen:begin attention.direct.31 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           // tile-codegen:begin attention.direct.30 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_paged_attention_kv(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uchar *v_bytes [[buffer(2)]], device const uint *block_table [[buffer(3)]], device const float *sinks [[buffer(4)]], device float *output [[buffer(5)]], constant termite_metal_paged_attention_params &p [[buffer(6)]], device const uint *key_positions [[buffer(7)]], uint gid [[thread_position_in_grid]]) {\n"
            "    uint total = p.q_len * p.num_heads; if (gid >= total || p.page_size == 0u || p.num_kv_heads == 0u) return;\n"
            "    uint qi = gid / p.num_heads; uint h = gid - qi * p.num_heads; uint heads_per_group = p.num_heads / p.num_kv_heads; uint kv_h = h / heads_per_group; uint q_stride = p.num_heads * p.head_dim; uint q_base = qi * q_stride + h * p.head_dim; uint out_base = qi * q_stride + h * p.head_dim; uint query_pos = p.query_position_offset + qi;\n"
@@ -18931,7 +18913,7 @@ static NSString *termite_metal_shader_source(void) {
            "    float inv_sum = sum > 0.0f ? 1.0f / sum : 0.0f;\n"
            "    for (uint d = 0u; d < p.head_dim; ++d) output[out_base + d] *= inv_sum;\n"
            "}\n"
-           // tile-codegen:end attention.direct.31 family
+           // tile-codegen:end attention.direct.30 family
            "struct termite_selection_score_params { termite_metal_paged_attention_params p; float score_scale; };\n"
            // tile-codegen:begin selection.direct.3 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_selection_score_norm(device const float *q [[buffer(0)]], device const uchar *encoded_key [[buffer(1)]], device const uint *query_positions [[buffer(2)]], device const uint *key_positions [[buffer(3)]], device float2 *norm [[buffer(4)]], constant termite_selection_score_params &s [[buffer(5)]], uint gid [[thread_position_in_grid]]) { uint total=s.p.q_len*s.p.num_heads; if(gid>=total)return; uint qi=gid/s.p.num_heads; uint h=gid-qi*s.p.num_heads; uint kvh=h/(s.p.num_heads/s.p.num_kv_heads); uint qb=gid*s.p.head_dim; thread float rp[32]; for(uint x=0;x<32;x++){float a=0.0f;if(s.p.format==1u)for(uint d=0;d<s.p.head_dim;d++){ulong z=(ulong(kvh+1u)*0x9e3779b97f4a7c15UL)^(ulong(x+1u)*0xbf58476d1ce4e5b9UL)^(ulong(d+1u)*0x94d049bb133111ebUL);z^=z>>30;z*=0xbf58476d1ce4e5b9UL;z^=z>>27;z*=0x94d049bb133111ebUL;z^=z>>31;a+=((z&1UL)==0UL?1.0f:-1.0f)*q[qb+d];}rp[x]=a;} bool invalid=false; float best=-3.402823466e+38f; for(uint k=0;k<s.p.kv_tokens;k++){if(key_positions[k]>query_positions[qi])continue;float v=termite_paged_attention_score(q,encoded_key,s.p,qb,k,kvh,rp)*(s.score_scale*sqrt(float(s.p.head_dim)));if(s.p.softcap>0.0f)v=tanh(v/s.p.softcap)*s.p.softcap;if(!isfinite(v))invalid=true;else if(v>best)best=v;} float sum=0.0f;for(uint k=0;k<s.p.kv_tokens;k++){if(key_positions[k]>query_positions[qi])continue;float v=termite_paged_attention_score(q,encoded_key,s.p,qb,k,kvh,rp)*(s.score_scale*sqrt(float(s.p.head_dim)));if(s.p.softcap>0.0f)v=tanh(v/s.p.softcap)*s.p.softcap;if(!isfinite(v))invalid=true;else sum+=exp(v-best);}norm[gid]=float2(best,invalid ? -1.0f : sum);}\n"
@@ -34929,10 +34911,6 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
         runtime->graph_plan_capacities[slot] = 0;
         runtime->graph_plan_requested_bytes[slot] = 0;
     }
-    runtime->attn_bwd_p_scratch = nil;
-    runtime->attn_bwd_p_scratch_capacity = 0;
-    runtime->attn_bwd_dscore_scratch = nil;
-    runtime->attn_bwd_dscore_scratch_capacity = 0;
     runtime->graph_plan_active = 0;
     runtime->graph_plan_count = 0;
     runtime->graph_plan_allocations = 0;
@@ -57036,53 +57014,32 @@ int termite_metal_decode_runtime_segment_training_attention_flash_v1(
     }
 }
 
-// Pick capacities for these five visible planes before creating any
-// buffers. The MPS implementation's internal storage is not part of this plan.
-enum { TERMITE_DEBERTA_MPS_SCRATCH_PLANES = 5 };
+// All five F32 ranges are live at the first two MPS products. The relative
+// score and packed relative-key ranges are reused for the reverse product.
+enum { relative_cc, relative_scores, relative_q, relative_k, relative_keys, relative_plane_count };
 
-static bool termite_metal_deberta_attention_scratch_plan(
-    const termite_metal_decode_runtime *runtime, const size_t *slots, const size_t *bytes,
-    size_t budget, size_t *capacities
+static bool antfly_metal_relative_attention_workspace(
+    termite_metal_decode_runtime *runtime, const size_t sizes[relative_plane_count],
+    size_t budget, size_t offsets[relative_plane_count]
 ) {
-    size_t exact_peak = 0;
-    size_t growth_peak = 0;
-    bool growth_fits = true;
-    for (size_t i = 0; i < TERMITE_DEBERTA_MPS_SCRATCH_PLANES; ++i) {
-        const size_t slot = slots[i];
-        const size_t current = runtime->graph_plan_buffers[slot] == nil ? 0 : runtime->graph_plan_capacities[slot];
-        const bool reuse = current >= bytes[i];
-        const size_t exact = reuse ? current : bytes[i];
-        const size_t growth = termite_metal_graph_plan_slot_capacity(runtime, slot, bytes[i]);
-        const size_t overlap = reuse ? 0 : current;
-        if (!termite_metal_size_add(exact_peak, overlap, &exact_peak) ||
-            !termite_metal_size_add(exact_peak, exact, &exact_peak) || exact_peak > budget) return false;
-        growth_fits = growth_fits &&
-            termite_metal_size_add(growth_peak, overlap, &growth_peak) &&
-            termite_metal_size_add(growth_peak, growth, &growth_peak) && growth_peak <= budget;
-        capacities[i] = growth;
+    size_t bytes = 0;
+    for (size_t i = 0; i < relative_plane_count; ++i) {
+        offsets[i] = termite_metal_align_forward_size(bytes, 256);
+        if (!termite_metal_size_add(offsets[i], sizes[i], &bytes)) return false;
     }
-    if (!growth_fits) {
-        for (size_t i = 0; i < TERMITE_DEBERTA_MPS_SCRATCH_PLANES; ++i) {
-            const size_t slot = slots[i];
-            const size_t current = runtime->graph_plan_buffers[slot] == nil ? 0 : runtime->graph_plan_capacities[slot];
-            capacities[i] = MAX(current, bytes[i]);
-        }
-    }
-    return true;
-}
-
-static bool termite_metal_deberta_attention_reserve_scratch(
-    termite_metal_decode_runtime *runtime, const size_t *slots, const size_t *capacities
-) {
-    size_t grown = 0;
-    size_t reused = 0;
-    if (!termite_metal_graph_plan_publish_capacities(runtime, slots, capacities, TERMITE_DEBERTA_MPS_SCRATCH_PLANES, &grown, &reused))
-        return false;
-    if (grown != 0) {
-        runtime->graph_plan_allocations += grown;
-        runtime->graph_plan_reuses += reused;
-        runtime->graph_plan_count += 1;
-    }
+    const size_t slot = ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT;
+    const size_t current = runtime->graph_plan_capacities[slot];
+    if (current > budget) return false;
+    if (current >= bytes) return true;
+    // Growth retains the old bank until its last command completes.
+    const size_t available = MIN(budget - current, runtime->device.maxBufferLength);
+    if (bytes > available) return false;
+    size_t capacity = termite_metal_graph_plan_slot_capacity(runtime, slot, bytes);
+    if (capacity > available) capacity = bytes;
+    size_t grown = 0, reused = 0;
+    if (!termite_metal_graph_plan_publish_capacities(runtime, &slot, &capacity, 1, &grown, &reused)) return false;
+    runtime->graph_plan_allocations += grown;
+    runtime->graph_plan_count += grown;
     return true;
 }
 
@@ -57227,31 +57184,16 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                 termite_metal_size_mul(relative_score_count, sizeof(float), &relative_score_bytes);
             if (mps_shape_bytes_valid)
             {
-                const size_t mps_slots[TERMITE_DEBERTA_MPS_SCRATCH_PLANES] = {
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT,
+                const size_t sizes[relative_plane_count] = {
+                    [relative_cc] = cc_score_bytes, [relative_scores] = relative_score_bytes,
+                    [relative_q] = packed_token_bytes, [relative_k] = packed_token_bytes,
+                    [relative_keys] = packed_relative_bytes,
                 };
-                const size_t mps_bytes[TERMITE_DEBERTA_MPS_SCRATCH_PLANES] = {
-                    cc_score_bytes,
-                    relative_score_bytes,
-                    packed_token_bytes,
-                    packed_token_bytes,
-                    packed_relative_bytes,
-                };
-                size_t capacities[TERMITE_DEBERTA_MPS_SCRATCH_PLANES];
-                if (termite_metal_deberta_attention_scratch_plan(runtime, mps_slots, mps_bytes, mps_attention_scratch_max_bytes, capacities) &&
-                    termite_metal_decode_runtime_cached_deberta_mps_mm(runtime, seq_len, relative_count, head_dim) &&
-                    termite_metal_deberta_attention_reserve_scratch(runtime, mps_slots, capacities))
+                size_t offsets[relative_plane_count];
+                if (termite_metal_decode_runtime_cached_deberta_mps_mm(runtime, seq_len, relative_count, head_dim) &&
+                    antfly_metal_relative_attention_workspace(runtime, sizes, mps_attention_scratch_max_bytes, offsets))
                 {
-                    id<MTLBuffer> cc_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT];
-                    id<MTLBuffer> c2p_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT];
-                    id<MTLBuffer> p2c_buffer = c2p_buffer;
-                    id<MTLBuffer> packed_q_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_Q_SLOT];
-                    id<MTLBuffer> packed_k_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_K_SLOT];
-                    id<MTLBuffer> packed_relative_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_PACKED_REL_SLOT];
+                    id<MTLBuffer> workspace = runtime->graph_plan_buffers[ANTFLY_METAL_RELATIVE_ATTENTION_WORKSPACE_SLOT];
 
                     termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
                     BOOL pack_encoder_owned = YES;
@@ -57261,9 +57203,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     [pack_encoder setBuffer:q_buffer offset:q_offset atIndex:0];
                     [pack_encoder setBuffer:k_buffer offset:k_offset atIndex:1];
                     [pack_encoder setBuffer:k_r_buffer offset:k_r_offset atIndex:2];
-                    [pack_encoder setBuffer:packed_q_buffer offset:0 atIndex:3];
-                    [pack_encoder setBuffer:packed_k_buffer offset:0 atIndex:4];
-                    [pack_encoder setBuffer:packed_relative_buffer offset:0 atIndex:5];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_q] atIndex:3];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_k] atIndex:4];
+                    [pack_encoder setBuffer:workspace offset:offsets[relative_keys] atIndex:5];
                     [pack_encoder setBytes:&params length:sizeof(params) atIndex:6];
                     const size_t pack_count = total > packed_relative_count ? total : packed_relative_count;
                     antfly_metal_dispatch_threads(pack_encoder, MTLSizeMake(pack_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_attention_pack_f32_pipeline, pack_count), 1, 1));
@@ -57293,12 +57235,12 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                                                                                                     rowBytes:relative_count * sizeof(float)
                                                                                                  matrixBytes:seq_len * relative_count * sizeof(float)
                                                                                                     dataType:MPSDataTypeFloat32];
-                    MPSMatrix *packed_q = [[MPSMatrix alloc] initWithBuffer:packed_q_buffer offset:0 descriptor:token_desc];
-                    MPSMatrix *packed_k = [[MPSMatrix alloc] initWithBuffer:packed_k_buffer offset:0 descriptor:token_desc];
-                    MPSMatrix *packed_relative = [[MPSMatrix alloc] initWithBuffer:packed_relative_buffer offset:0 descriptor:relative_desc];
-                    MPSMatrix *cc = [[MPSMatrix alloc] initWithBuffer:cc_buffer offset:0 descriptor:cc_desc];
-                    MPSMatrix *c2p = [[MPSMatrix alloc] initWithBuffer:c2p_buffer offset:0 descriptor:relative_score_desc];
-                    MPSMatrix *p2c = [[MPSMatrix alloc] initWithBuffer:p2c_buffer offset:0 descriptor:relative_score_desc];
+                    MPSMatrix *packed_q = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_q] descriptor:token_desc];
+                    MPSMatrix *packed_k = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_k] descriptor:token_desc];
+                    MPSMatrix *packed_relative = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_keys] descriptor:relative_desc];
+                    MPSMatrix *cc = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_cc] descriptor:cc_desc];
+                    MPSMatrix *c2p = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_scores] descriptor:relative_score_desc];
+                    MPSMatrix *p2c = [[MPSMatrix alloc] initWithBuffer:workspace offset:offsets[relative_scores] descriptor:relative_score_desc];
                     if (packed_q == nil || packed_k == nil || packed_relative == nil || cc == nil || c2p == nil || p2c == nil) return -16;
                     runtime->deberta_cc_mps_mm.batchStart = 0;
                     runtime->deberta_cc_mps_mm.batchSize = batch_heads;
@@ -57311,8 +57253,8 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     id<MTLComputeCommandEncoder> accumulate_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &accumulate_encoder_owned);
                     if (accumulate_encoder == nil) return -16;
                     antfly_metal_set_compute_pipeline(accumulate_encoder, (runtime->deberta_relative_score_accumulate_f32_pipeline));
-                    [accumulate_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [accumulate_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
+                    [accumulate_encoder setBuffer:workspace offset:offsets[relative_cc] atIndex:0];
+                    [accumulate_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:1];
                     [accumulate_encoder setBuffer:relative_index_buffer offset:relative_index_offset atIndex:2];
                     [accumulate_encoder setBytes:&params length:sizeof(params) atIndex:3];
                     antfly_metal_dispatch_threads(accumulate_encoder, MTLSizeMake(cc_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_accumulate_f32_pipeline, cc_score_count), 1, 1));
@@ -57326,9 +57268,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     [relative_pack_encoder setBuffer:q_buffer offset:q_offset atIndex:0];
                     [relative_pack_encoder setBuffer:k_buffer offset:k_offset atIndex:1];
                     [relative_pack_encoder setBuffer:q_r_buffer offset:q_r_offset atIndex:2];
-                    [relative_pack_encoder setBuffer:packed_q_buffer offset:0 atIndex:3];
-                    [relative_pack_encoder setBuffer:packed_k_buffer offset:0 atIndex:4];
-                    [relative_pack_encoder setBuffer:packed_relative_buffer offset:0 atIndex:5];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_q] atIndex:3];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_k] atIndex:4];
+                    [relative_pack_encoder setBuffer:workspace offset:offsets[relative_keys] atIndex:5];
                     [relative_pack_encoder setBytes:&params length:sizeof(params) atIndex:6];
                     antfly_metal_dispatch_threads(relative_pack_encoder, MTLSizeMake(packed_relative_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_attention_pack_f32_pipeline, packed_relative_count), 1, 1));
                     termite_metal_end_scoped_compute_encoder(relative_pack_encoder, relative_pack_encoder_owned);
@@ -57338,9 +57280,9 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
                     id<MTLComputeCommandEncoder> softmax_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &softmax_encoder_owned);
                     if (softmax_encoder == nil) return -16;
                     antfly_metal_set_compute_pipeline(softmax_encoder, (runtime->deberta_relative_score_softmax_pv_f32_pipeline));
-                    [softmax_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [softmax_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
-                    [softmax_encoder setBuffer:p2c_buffer offset:0 atIndex:2];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_cc] atIndex:0];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:1];
+                    [softmax_encoder setBuffer:workspace offset:offsets[relative_scores] atIndex:2];
                     [softmax_encoder setBuffer:v_buffer offset:v_offset atIndex:3];
                     [softmax_encoder setBuffer:mask_buffer offset:mask_offset atIndex:4];
                     [softmax_encoder setBuffer:output_buffer offset:output_offset atIndex:5];
@@ -57356,7 +57298,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             }
         }
         if (mps_attention_requested) runtime->deberta_attention_gemm_fallbacks += 1;
-        const BOOL gemm_attention_requested = false;
         const BOOL flash4_attention_requested = !force_scalar && !force_tg &&
             getenv("TERMITE_METAL_DISABLE_DEBERTA_FLASH_ATTENTION") == NULL &&
             seq_len <= 512 && head_dim <= 256;
@@ -57384,70 +57325,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_f32_device(
             runtime->deberta_attention_flash_calls += 1;
             termite_metal_end_scoped_compute_encoder(flash_encoder, flash_encoder_owned);
             return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -17);
-        }
-        if (gemm_attention_requested &&
-            runtime->deberta_relative_score_gemm_f32_pipeline != nil &&
-            runtime->deberta_relative_score_softmax_pv_f32_pipeline != nil &&
-            seq_len <= 1024 &&
-            head_dim <= 1024)
-        {
-            const size_t rel_score_count = batch * num_heads * seq_len * rel_len;
-            const size_t cc_score_count = batch * num_heads * seq_len * seq_len;
-            if (rel_score_count <= SIZE_MAX / sizeof(float) && cc_score_count <= SIZE_MAX / sizeof(float) &&
-                cc_score_count <= UINT32_MAX && rel_score_count <= UINT32_MAX) {
-                const size_t cc_score_bytes = cc_score_count * sizeof(float);
-                const size_t rel_score_bytes = rel_score_count * sizeof(float);
-                const size_t gemm_slots[3] = {
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT,
-                    TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT,
-                };
-                const size_t gemm_bytes[3] = { cc_score_bytes, rel_score_bytes, rel_score_bytes };
-                if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, gemm_slots, gemm_bytes, 3) == 0) {
-                    id<MTLBuffer> cc_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_CC_SCORE_SLOT];
-                    id<MTLBuffer> c2p_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_C2P_SCORE_SLOT];
-                    id<MTLBuffer> p2c_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DEBERTA_P2C_SCORE_SLOT];
-                    BOOL gemm_encoder_owned = YES;
-                    id<MTLComputeCommandEncoder> gemm_encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &gemm_encoder_owned);
-                    if (gemm_encoder == nil) return -16;
-                    termite_metal_deberta_relative_score_gemm_f32_params score_params = {
-                        .batch = (uint32_t)batch,
-                        .seq_len = (uint32_t)seq_len,
-                        .rel_len = (uint32_t)rel_len,
-                        .num_heads = (uint32_t)num_heads,
-                        .head_dim = (uint32_t)head_dim,
-                        .mode = 0,
-                        .reserved0 = 0,
-                        .reserved1 = 0,
-                    };
-                    antfly_metal_set_compute_pipeline(gemm_encoder, (runtime->deberta_relative_score_gemm_f32_pipeline));
-                    termite_metal_bind_five_buffers(gemm_encoder, q_buffer, q_offset, k_buffer, k_offset, q_r_buffer, q_r_offset, k_r_buffer, k_r_offset, cc_buffer, 0, &score_params, sizeof(score_params));
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(cc_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, cc_score_count), 1, 1));
-                    score_params.mode = 1;
-                    [gemm_encoder setBuffer:c2p_buffer offset:0 atIndex:4];
-                    [gemm_encoder setBytes:&score_params length:sizeof(score_params) atIndex:5];
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(rel_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, rel_score_count), 1, 1));
-                    score_params.mode = 2;
-                    [gemm_encoder setBuffer:p2c_buffer offset:0 atIndex:4];
-                    [gemm_encoder setBytes:&score_params length:sizeof(score_params) atIndex:5];
-                    antfly_metal_dispatch_threads(gemm_encoder, MTLSizeMake(rel_score_count, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->deberta_relative_score_gemm_f32_pipeline, rel_score_count), 1, 1));
-                    antfly_metal_set_compute_pipeline(gemm_encoder, (runtime->deberta_relative_score_softmax_pv_f32_pipeline));
-                    [gemm_encoder setBuffer:cc_buffer offset:0 atIndex:0];
-                    [gemm_encoder setBuffer:c2p_buffer offset:0 atIndex:1];
-                    [gemm_encoder setBuffer:p2c_buffer offset:0 atIndex:2];
-                    [gemm_encoder setBuffer:v_buffer offset:v_offset atIndex:3];
-                    [gemm_encoder setBuffer:mask_buffer offset:mask_offset atIndex:4];
-                    [gemm_encoder setBuffer:output_buffer offset:output_offset atIndex:5];
-                    [gemm_encoder setBytes:&params length:sizeof(params) atIndex:6];
-                    const NSUInteger softmax_width = 64u;
-                    [gemm_encoder setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((seq_len + softmax_width) * sizeof(float)) atIndex:0];
-                    antfly_metal_dispatch_threadgroups(gemm_encoder, MTLSizeMake(seq_len, num_heads, batch), MTLSizeMake(softmax_width, 1, 1));
-                    runtime->deberta_attention_gemm_calls += 1;
-                    termite_metal_end_scoped_compute_encoder(gemm_encoder, gemm_encoder_owned);
-                    return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -17);
-                }
-            }
-            runtime->deberta_attention_gemm_fallbacks += 1;
         }
         if (force_tg &&
             runtime->disentangled_relative_attention_f32_tg_pipeline != nil &&
@@ -58089,21 +57966,17 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         id<MTLBuffer> dk_r_buffer = (__bridge id<MTLBuffer>)dk_r_handle;
         id<MTLBuffer> mask_buffer = mask_handle == NULL ? nil : (__bridge id<MTLBuffer>)mask_handle;
         if (mask_buffer == nil) {
-            mask_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithLength:sizeof(float) options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
-            if (mask_buffer == nil) return -18;
+            if (has_mask || runtime->optional_dummy_buffer == nil) return -18;
+            mask_buffer = runtime->optional_dummy_buffer;
+            mask_offset = 0;
         }
-        const size_t scratch_bytes_needed = score_count * sizeof(float);
-        if (runtime->attn_bwd_p_scratch == nil || runtime->attn_bwd_p_scratch_capacity < scratch_bytes_needed) {
-            runtime->attn_bwd_p_scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes_needed options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            runtime->attn_bwd_p_scratch_capacity = runtime->attn_bwd_p_scratch == nil ? 0 : scratch_bytes_needed;
-        }
-        if (runtime->attn_bwd_dscore_scratch == nil || runtime->attn_bwd_dscore_scratch_capacity < scratch_bytes_needed) {
-            runtime->attn_bwd_dscore_scratch = antfly_observe_metal_buffer([runtime->device newBufferWithLength:scratch_bytes_needed options:MTLResourceStorageModePrivate], ANTFLY_BUFFER_OWNED);
-            runtime->attn_bwd_dscore_scratch_capacity = runtime->attn_bwd_dscore_scratch == nil ? 0 : scratch_bytes_needed;
-        }
-        id<MTLBuffer> p_scratch = runtime->attn_bwd_p_scratch;
-        id<MTLBuffer> dscore_scratch = runtime->attn_bwd_dscore_scratch;
-        if (p_scratch == nil || dscore_scratch == nil) return -18;
+        const size_t score_bytes = score_count * sizeof(float);
+        const size_t gradient_offset = termite_metal_align_forward_size(score_bytes, 256);
+        size_t workspace_bytes;
+        const size_t slot = ANTFLY_METAL_RELATIVE_GRADIENT_WORKSPACE_SLOT;
+        if (!termite_metal_size_add(gradient_offset, score_bytes, &workspace_bytes) ||
+            !termite_metal_reserve_exact_slots(runtime, &slot, &workspace_bytes, 1)) return -18;
+        id<MTLBuffer> workspace = runtime->graph_plan_buffers[slot];
 
         termite_metal_disentangled_relative_attention_f32_params params = {
             .batch = (uint32_t)batch, .seq_len = (uint32_t)seq_len, .num_heads = (uint32_t)num_heads,
@@ -58112,8 +57985,6 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         const size_t bytes = total * sizeof(float);
         const size_t rel_bytes = rel_total * sizeof(float);
         const size_t mask_bytes = has_mask != 0u ? batch * seq_len * sizeof(float) : sizeof(float);
-        const size_t score_bytes = score_count * sizeof(float);
-
         bool frame_owned = true;
         id<MTLCommandBuffer> command_buffer = termite_metal_decode_runtime_command_buffer(runtime, __func__, &frame_owned);
         if (command_buffer == nil) return -15;
@@ -58128,8 +57999,8 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
                 termite_metal_planned_range_make(k_r_buffer, k_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[4], -16) != 0 ||
                 termite_metal_planned_range_make(mask_buffer, mask_offset, mask_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[5], -16) != 0 ||
                 termite_metal_planned_range_make(d_out_buffer, d_out_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[6], -16) != 0 ||
-                termite_metal_planned_range_make(p_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[7], -16) != 0 ||
-                termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[8], -16) != 0 ||
+                termite_metal_planned_range_make(workspace, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[7], -16) != 0 ||
+                termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[8], -16) != 0 ||
                 termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, a, 9, -16) != 0) return -16;
             BOOL owned = YES;
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
@@ -58137,7 +58008,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_scores_f32_pipeline));
             [enc setBuffer:q_buffer offset:q_offset atIndex:0]; [enc setBuffer:k_buffer offset:k_offset atIndex:1]; [enc setBuffer:v_buffer offset:v_offset atIndex:2];
             [enc setBuffer:q_r_buffer offset:q_r_offset atIndex:3]; [enc setBuffer:k_r_buffer offset:k_r_offset atIndex:4]; [enc setBuffer:mask_buffer offset:mask_offset atIndex:5];
-            [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:6]; [enc setBuffer:p_scratch offset:0 atIndex:7]; [enc setBuffer:dscore_scratch offset:0 atIndex:8];
+            [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:6]; [enc setBuffer:workspace offset:0 atIndex:7]; [enc setBuffer:workspace offset:gradient_offset atIndex:8];
             [enc setBytes:&params length:sizeof(params) atIndex:9];
             const NSUInteger width = 64u;
             [enc setThreadgroupMemoryLength:termite_metal_threadgroup_memory_16((2u * seq_len + width) * sizeof(float)) atIndex:0];
@@ -58149,7 +58020,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         // K2: dV[b,j,h,d] = sum_i p[b,h,i,j] dO[b,i,h,d].
         {
             termite_metal_planned_encoder_range a[3];
-            if (termite_metal_planned_range_make(p_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(d_out_buffer, d_out_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(dv_buffer, dv_offset, bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[2], -16) != 0 ||
                 termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, a, 3, -16) != 0) return -16;
@@ -58157,7 +58028,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dv_f32_pipeline));
-            [enc setBuffer:p_scratch offset:0 atIndex:0]; [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:1]; [enc setBuffer:dv_buffer offset:dv_offset atIndex:2];
+            [enc setBuffer:workspace offset:0 atIndex:0]; [enc setBuffer:d_out_buffer offset:d_out_offset atIndex:1]; [enc setBuffer:dv_buffer offset:dv_offset atIndex:2];
             [enc setBytes:&params length:sizeof(params) atIndex:3];
             antfly_metal_dispatch_threads(enc, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dv_f32_pipeline, total), 1, 1));
             termite_metal_end_scoped_compute_encoder(enc, owned);
@@ -58168,7 +58039,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             size_t out_offset = mode == 0u ? dq_offset : dk_offset;
             termite_metal_disentangled_relative_attention_f32_params mp = params; mp.reserved0 = mode;
             termite_metal_planned_encoder_range a[6];
-            if (termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(q_buffer, q_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(k_buffer, k_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[2], -16) != 0 ||
                 termite_metal_planned_range_make(q_r_buffer, q_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[3], -16) != 0 ||
@@ -58179,7 +58050,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline));
-            [enc setBuffer:dscore_scratch offset:0 atIndex:0]; [enc setBuffer:q_buffer offset:q_offset atIndex:1]; [enc setBuffer:k_buffer offset:k_offset atIndex:2];
+            [enc setBuffer:workspace offset:gradient_offset atIndex:0]; [enc setBuffer:q_buffer offset:q_offset atIndex:1]; [enc setBuffer:k_buffer offset:k_offset atIndex:2];
             [enc setBuffer:q_r_buffer offset:q_r_offset atIndex:3]; [enc setBuffer:k_r_buffer offset:k_r_offset atIndex:4]; [enc setBuffer:out_buffer offset:out_offset atIndex:5];
             [enc setBytes:&mp length:sizeof(mp) atIndex:6];
             antfly_metal_dispatch_threads(enc, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dq_dk_f32_pipeline, total), 1, 1));
@@ -58188,7 +58059,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
         // K4: dQ_r / dK_r (gather over batch + Toeplitz diagonal).
         {
             termite_metal_planned_encoder_range a[5];
-            if (termite_metal_planned_range_make(dscore_scratch, 0, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
+            if (termite_metal_planned_range_make(workspace, gradient_offset, score_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[0], -16) != 0 ||
                 termite_metal_planned_range_make(q_buffer, q_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[1], -16) != 0 ||
                 termite_metal_planned_range_make(k_buffer, k_offset, bytes, TERMITE_METAL_PLANNED_RANGE_READ, &a[2], -16) != 0 ||
                 termite_metal_planned_range_make(dq_r_buffer, dq_r_offset, rel_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &a[3], -16) != 0 ||
@@ -58198,7 +58069,7 @@ int termite_metal_decode_runtime_disentangled_relative_attention_backward_f32_de
             id<MTLComputeCommandEncoder> enc = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &owned);
             if (enc == nil) return -16;
             antfly_metal_set_compute_pipeline(enc, (runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline));
-            termite_metal_bind_five_buffers(enc, dscore_scratch, 0, q_buffer, q_offset, k_buffer, k_offset, dq_r_buffer, dq_r_offset, dk_r_buffer, dk_r_offset, &params, sizeof(params));
+            termite_metal_bind_five_buffers(enc, workspace, gradient_offset, q_buffer, q_offset, k_buffer, k_offset, dq_r_buffer, dq_r_offset, dk_r_buffer, dk_r_offset, &params, sizeof(params));
             antfly_metal_dispatch_threads(enc, MTLSizeMake(rel_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->disentangled_relative_attention_bwd_dqr_dkr_f32_pipeline, rel_total), 1, 1));
             termite_metal_end_scoped_compute_encoder(enc, owned);
         }
