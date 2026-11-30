@@ -5664,6 +5664,7 @@ pub const NativeGenerationPipeline = struct {
         return .{
             .observation = @import("../execution/pending_observation.zig").Source.fromSession(self.session, if (self.scheduler_lease) |lease| lease.request_id else null),
             .allocator = self.allocator,
+            .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null,
             .backend = &self.cb,
             .model = &self.gpt_config,
             .state = state,
@@ -5696,7 +5697,6 @@ pub const NativeGenerationPipeline = struct {
         pending.drainPrefetch();
         // A driver error may follow a committed submission. Cleanup owns the
         // lane until cancel/drain complete; only explicit false can decline.
-        errdefer pending.abort();
         if (!try pending.arm(token_ids[seq_len.* - 1], seq_len.*)) return false;
         while (tokens_generated.* < max_tokens) {
             if (self.execution_control) |control| try control.update(.executing, @intCast(tokens_generated.*), @intCast(max_tokens));
@@ -5717,16 +5717,14 @@ pub const NativeGenerationPipeline = struct {
             if (next_token < 0) return error.InvalidModelOutput;
             const token: usize = @intCast(next_token);
             if (self.shouldStopOnEos(config, token, work_trace)) {
-                if (stepped) {
-                    pending.cancelPending();
-                }
+                try pending.retire();
                 finish_reason.* = "stop";
                 return true;
             }
             if (stepped) {
                 const submit_ok = try pending.submit();
                 if (!submit_ok) {
-                    pending.cancelPending();
+                    try pending.cancelPending();
                     stepped = false;
                 }
             }
@@ -5744,7 +5742,7 @@ pub const NativeGenerationPipeline = struct {
                     on_token_ctx.?,
                 );
                 if (!keep_streaming) {
-                    _ = pending.awaitToken() catch {};
+                    try pending.retire();
                     finish_reason.* = "stop";
                     return true;
                 }
@@ -6049,7 +6047,7 @@ pub const NativeGenerationPipeline = struct {
                 on_token_ctx,
                 emitted_text,
             )) {
-                pending.discardLookahead();
+                try pending.discardLookahead();
                 candidate_token.clear();
                 finish_reason = "stop";
                 break;
@@ -7721,12 +7719,10 @@ pub const NativeGenerationPipeline = struct {
             return @min(self.max_tokens - self.generated, self.token_ids.len - self.seq_len.*);
         }
 
-        fn acceptToken(self: *@This(), token: u32) !void {
-            return self.acceptTokens(&.{token}, 0);
-        }
-
-        fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize) !void {
+        fn acceptTokens(self: *@This(), tokens: []const u32, reserved: usize, current: @import("../execution/cleanup_context.zig").Context) !void {
             var accepted = try pending_step.AcceptedTokens.init(self.work.decode_state, tokens.len, reserved);
+            accepted.current = current;
+            errdefer accepted.discardUnpublished() catch platform.inference_process_supervisor.restartWorker();
             // Publish every accepted output while the work is still borrowed;
             // enqueue exactly once, after the last accepted output. Enqueue
             // may transfer this stack continuation to an idle canceller.
@@ -7737,16 +7733,18 @@ pub const NativeGenerationPipeline = struct {
                 debugNativeWorkSelected(self.trace_enabled, self.trace_pipeline, token, stop);
                 if (stop) {
                     self.finish_reason = "stop";
+                    try accepted.discardUnpublished();
                     self.work.ready.store(true, .release);
                     return;
                 }
                 if (self.seq_len.* >= self.token_ids.len) return error.InvalidBatchDecodeState;
+                try accepted.commitNext();
                 self.token_ids[self.seq_len.*] = @intCast(token);
                 self.seq_len.* += 1;
                 self.generated += 1;
-                try accepted.commitNext();
                 self.scheduler.noteDecodeProgress(self.lease, self.generated);
                 if (self.generated >= self.max_tokens) {
+                    try accepted.discardUnpublished();
                     self.work.ready.store(true, .release);
                     return;
                 }
@@ -7772,10 +7770,10 @@ pub const NativeGenerationPipeline = struct {
         return false;
     }
 
-    fn publishGreedyToken(work: *PendingDecodeBatchWork, token: u32) void {
+    fn publishGreedyToken(work: *PendingDecodeBatchWork, token: u32, current: @import("../execution/cleanup_context.zig").Context) void {
         if (cancelledDecodeWork(work)) return;
         if (pendingSequence(work)) |sequence| {
-            sequence.acceptToken(token) catch |err| {
+            sequence.acceptTokens(&.{token}, 0, current) catch |err| {
                 work.failure = err;
                 work.ready.store(true, .release);
             };
@@ -8008,6 +8006,7 @@ pub const NativeGenerationPipeline = struct {
     }
 
     const SuccessfulStepPublisher = struct {
+        current: @import("../execution/cleanup_context.zig").Context = .{},
         vocab_size: usize,
         greedy_tokens: ?[]const u32 = null,
         packed_greedy_tokens: ?[]const u32 = null,
@@ -8048,11 +8047,11 @@ pub const NativeGenerationPipeline = struct {
                         var choices: [max_gpu_token_burst_width]u32 = undefined;
                         choices[0] = token;
                         for (1..count) |step| choices[step] = second[(step - 1) * claimed.len + row];
-                        sequence.acceptTokens(choices[0..count], count - 1) catch |err| {
+                        sequence.acceptTokens(choices[0..count], count - 1, self.current) catch |err| {
                             work.failure = err;
                             work.ready.store(true, .release);
                         };
-                    } else publishGreedyToken(work, token);
+                    } else publishGreedyToken(work, token, self.current);
                 }
                 return;
             }
@@ -8070,13 +8069,14 @@ pub const NativeGenerationPipeline = struct {
             return .{ .ptr = self, .publish_fn = publish };
         }
 
-        fn publish(raw: *anyopaque, claimed: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!StepForwardResult) void {
+        fn publish(raw: *anyopaque, claimed: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!StepForwardResult, current: @import("../execution/cleanup_context.zig").Context) void {
             const self: *StepPublication = @ptrCast(@alignCast(raw));
             const result = outcome catch |err| {
                 completeClaimedStepBeforePublish(self.scheduler, self.lease, claimed, FailedStepPublisher{ .err = err });
                 return;
             };
             completeClaimedStepBeforePublish(self.scheduler, self.lease, claimed, SuccessfulStepPublisher{
+                .current = current,
                 .vocab_size = self.vocab_size,
                 .logits = result.logits,
                 .greedy_tokens = result.greedy_tokens,
@@ -13848,7 +13848,8 @@ test "LightOnOCR3 GPU token burst publishes widths two through eight with EOS le
             const accepted: usize = if (scenario == 0 or scenario == 4) 0 else if (scenario == 1 or scenario == 7) width - 1 else if (scenario == 5) 1 else if (scenario == 6) width / 2 else width;
             try std.testing.expectEqual(@as(usize, 6) + accepted, len);
             try std.testing.expectEqual(@as(usize, 1) + accepted, sequence.generated);
-            try std.testing.expectEqual(@as(usize, 6 + width - 1 + @intFromBool(accepted == width)), state.total_tokens);
+            try std.testing.expectEqual(@as(usize, 6 + accepted), state.total_tokens);
+            try std.testing.expectEqual(state.total_tokens, manager.tokenCount(state.sequence_id.?).?);
             for (0..accepted) |i| try std.testing.expectEqual(@as(i64, @intCast(11 + i)), tokens[6 + i]);
             try std.testing.expectEqual(@as(i64, -1), tokens[len]);
             if (scenario == 3) {

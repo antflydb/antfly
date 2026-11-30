@@ -15,7 +15,7 @@
 
 const std = @import("std");
 
-pub const Options = struct { reading_pair: bool = false, decoder_masks: bool = false, encoder_mask: bool = false };
+pub const Options = struct { reading_pair: bool = false, decoder_masks: bool = false, encoder_mask: bool = false, dynamic_hidden_output: bool = false };
 
 pub fn write(allocator: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, encoder: bool) !void {
     return writeConfigured(allocator, dir, name, encoder, .{});
@@ -35,6 +35,20 @@ pub fn writeConfigured(allocator: std.mem.Allocator, dir: std.Io.Dir, name: []co
     try graph.markOutput(if (encoder) try builder.relu(hidden) else try builder.neg(hidden));
     const bytes = try onnx.exportGraph(allocator, &graph, .{});
     defer allocator.free(bytes);
+    if (encoder and options.dynamic_hidden_output) {
+        var model = try onnx.parse(allocator, bytes);
+        defer model.deinit();
+        var declared = model.onnx;
+        var graph_info = declared.graph.?;
+        var outputs = [_]onnx.proto.ValueInfoProto{graph_info.outputs[0]};
+        var dims = [_]onnx.proto.TensorShapeProto.Dimension{ .{ .dim_value = 1 }, .{ .dim_param = "rows" }, .{ .dim_param = "width" } };
+        outputs[0].type_proto.?.tensor_type.?.shape = .{ .dims = &dims };
+        graph_info.outputs = &outputs;
+        declared.graph = graph_info;
+        const encoded = try onnx.serializeModel(allocator, &declared);
+        defer allocator.free(encoded);
+        return dir.writeFile(std.testing.io, .{ .sub_path = name, .data = encoded });
+    }
     if (encoder) return dir.writeFile(std.testing.io, .{ .sub_path = name, .data = bytes });
     // An independent control input remains part of the public ABI even when
     // this toy decoder's mathematics does not depend on the token identities.

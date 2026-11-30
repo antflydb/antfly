@@ -437,8 +437,11 @@ pub const Descriptor = struct {
             storage.attention_page_tables = .{ .offset = storage.metadata_bytes, .bytes = bytes };
             storage.metadata_bytes = try storage.layerWorkspaceOffset();
         }
-        if (self.head_storage == .shared_layer_packets) {
-            const elements = try std.math.mul(usize, @min(self.rows, packet_rows), self.vocab);
+        // Narrow heads keep the original full-row GEMM. Its destination can
+        // reuse the layer workspace once final norm has written the input plane.
+        if (self.head_storage == .shared_layer_packets or (storage.head_bytes == 0 and self.head_storage != .fused_top1)) {
+            const head_rows = if (self.head_storage == .shared_layer_packets) @min(self.rows, packet_rows) else self.rows;
+            const elements = try std.math.mul(usize, head_rows, self.vocab);
             const bytes = try std.math.mul(usize, elements, @sizeOf(f32));
             storage.shared_head_workspace = try storage.declareLayerWorkspace(bytes);
             storage.head_bytes = 0;
@@ -882,9 +885,8 @@ pub const Module = struct {
     rows: usize = 0,
     hidden: usize = 0,
     vocab: usize = 0,
-    // Both graph steps reuse this independently admitted logits bank after
-    // argmax when the plan assigns a separate head buffer. Arena-backed
-    // packets instead allocate their logits through the stream workspace.
+    // Wide heads may use a separate bank. Narrow heads publish into the
+    // layer workspace after final normalization for both token steps.
     head: buffer.DeviceBuffer = .{},
     attention_scratch: ?DecodeScratch = null,
     attention_layers: usize = 0,
@@ -1304,7 +1306,7 @@ pub const Module = struct {
         if (rows != self.rows or width != self.hidden or scratch_bytes != span.bytes) return error.InvalidExecutionPlan;
         const bytes = try std.math.mul(usize, try std.math.mul(usize, rows, width), @sizeOf(f32));
         const result = GateUpStorage{ .scratch = try self.bindLayerWorkspace(layout, span, scratch_bytes), .output = try self.bindLayerWorkspace(layout, output, bytes) };
-        const overlaps = @import("../kernel_descriptor.zig").kernel_geometry.byteRangesOverlap;
+        const overlaps = @import("../kernel_geometry.zig").byteRangesOverlap;
         if (overlaps(result.scratch.ptr, result.scratch.len, result.output.ptr, result.output.len)) return error.InvalidAssignedAlias;
         for (inputs) |operand| {
             if (overlaps(result.scratch.ptr, result.scratch.len, operand.ptr, operand.len) or
@@ -1353,7 +1355,7 @@ pub const Module = struct {
         return self.bindLayerWorkspace(layout, span, span.bytes);
     }
 
-    pub const AttentionProjection = @import("../kernel_backend.zig").DecoderWorkspace.AttentionProjection;
+    pub const AttentionProjection = @import("../kernel_geometry.zig").DecoderWorkspace.AttentionProjection;
 
     pub fn bindAttentionProjection(self: *const Module, kind: AttentionProjection, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1367,7 +1369,7 @@ pub const Module = struct {
         return try self.bindLayerWorkspace(layout, span, bytes);
     }
 
-    pub const RecurrentProjection = @import("../kernel_backend.zig").DecoderWorkspace.RecurrentProjection;
+    pub const RecurrentProjection = @import("../kernel_geometry.zig").DecoderWorkspace.RecurrentProjection;
 
     pub fn bindRecurrentProjection(self: *const Module, kind: RecurrentProjection, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1423,7 +1425,7 @@ pub const Module = struct {
         return .{ .output = try self.bindLayerWorkspace(layout, output, bytes), .mirror = mirror };
     }
 
-    pub const NormWeight = @import("../kernel_backend.zig").DecoderWorkspace.NormWeight;
+    pub const NormWeight = @import("../kernel_geometry.zig").DecoderWorkspace.NormWeight;
 
     pub fn bindNormWeight(self: *const Module, kind: NormWeight, bytes: usize) !?buffer.DeviceBuffer {
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
@@ -1803,6 +1805,11 @@ test "captured graph head packets fund the exact smaller bank and invalidate a f
     shared.positions = positions[0..6];
     const narrow = try shared.layout();
     try std.testing.expectEqual(@as(usize, 2 * 248320 * 4), narrow.shared_head_workspace.?.bytes);
+    shared.head_storage = .full_bank;
+    const narrow_default = try shared.layout();
+    try std.testing.expectEqualDeep(narrow.shared_head_workspace, narrow_default.shared_head_workspace);
+    try std.testing.expectEqual(@as(usize, 2), narrow_default.headPacketRows(shared.rows, shared.vocab));
+
     try std.testing.expectEqual(@as(usize, 2), narrow.headPacketRows(2, shared.vocab));
     try std.testing.expect(!phase.matchesOwner(&owner));
 

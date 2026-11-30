@@ -46,9 +46,10 @@ pub const QkvCacheRow = struct {
 /// Assigned decoder operations. The implementation proves the active layout,
 /// backing identity and stream lifetime before accepting an operand.
 pub const DecoderWorkspace = struct {
-    pub const AttentionProjection = enum { query, key, value };
-    pub const RecurrentProjection = enum { mixed, gate, beta, decay };
-    pub const NormWeight = enum { hidden, query, key };
+    const geometry = @import("kernel_geometry.zig").DecoderWorkspace;
+    pub const AttentionProjection = geometry.AttentionProjection;
+    pub const RecurrentProjection = geometry.RecurrentProjection;
+    pub const NormWeight = geometry.NormWeight;
     pub const InputProjection = union(enum) { attention: AttentionProjection, recurrent: RecurrentProjection };
     pub const Residual = enum { attention, layer_output };
 

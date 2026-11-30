@@ -4930,12 +4930,7 @@ pub fn decoderRuntimeApplyAddLayerNormSum(self: anytype, request: anytype, stats
     if (@as(usize, @intCast(request.b.dim(0))) != rows) return null;
     if (@as(usize, @intCast(request.b.dim(1))) != request.hidden_size) return null;
     stats.decoder_runtime_apply_layer_norm_calls += 1;
-    const shape = [_]i32{ @intCast(rows), @intCast(request.hidden_size) };
-    const bytes = rows * request.hidden_size * @sizeOf(f32);
-    var sum = try MetalTensor.deviceAllocate(runtime, bytes, .private, &shape);
-    errdefer sum.deinit();
-    var normed = try MetalTensor.deviceAllocate(runtime, bytes, .private, &shape);
-    errdefer normed.deinit();
+    var sum, var normed = try projectionPlanes(runtime, rows, @as([2]usize, @splat(request.hidden_size)));
     const device_rc = termite_metal_decode_runtime_apply_add_layer_norm_sum_device(
         runtime,
         request.slot,
@@ -5334,13 +5329,7 @@ pub fn decoderRuntimeApplyRmsNormTripleWeightDevice(
         @as(usize, @intCast(second_weight.dim(0))) != hidden_size or
         @as(usize, @intCast(third_weight.dim(0))) != hidden_size) return null;
 
-    const output_bytes = rows * hidden_size * @sizeOf(f32);
-    var first = try MetalTensor.deviceAllocate(runtime, output_bytes, .private, input.shape());
-    errdefer first.deinit();
-    var second = try MetalTensor.deviceAllocate(runtime, output_bytes, .private, input.shape());
-    errdefer second.deinit();
-    var third = try MetalTensor.deviceAllocate(runtime, output_bytes, .private, input.shape());
-    errdefer third.deinit();
+    var first, var second, var third = try projectionPlanes(runtime, rows, @as([3]usize, @splat(hidden_size)));
     const rc = termite_metal_decode_runtime_apply_rms_norm_triple_weight_device(
         runtime,
         input.deviceHandle(),
@@ -6573,8 +6562,9 @@ pub fn decoderRuntimeApplyGeluBackward(self: anytype, request: anytype, stats: a
     if (request.dim == 0) return null;
     if (!request.input.isDevice() or !request.upstream_grad.isDevice()) return null;
     if (request.input.elemCount() != request.dim or request.upstream_grad.elemCount() != request.dim) return null;
-    var output_device = try MetalTensor.deviceAllocate(runtime, request.dim * @sizeOf(f32), .private, request.input.shape());
-    errdefer output_device.deinit();
+    const assigned: ?MetalTensor = if (@hasField(@TypeOf(request), "output")) request.output else null;
+    var destination = (try PrimitiveDeviceOutput.bind(runtime, assigned, request.dim, request.input.shape(), .pooled_f32)) orelse return null;
+    const output_device = destination.tensor;
     stats.decoder_runtime_apply_activation_calls += 1;
     const device_rc = termite_metal_decode_runtime_apply_gelu_backward_device(
         runtime,
@@ -6587,9 +6577,9 @@ pub fn decoderRuntimeApplyGeluBackward(self: anytype, request: anytype, stats: a
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
-    if (device_rc == 0) return output_device;
-    output_device.deinit();
-    return null;
+    const result = destination.finish(device_rc);
+    if (device_rc <= -8) return error.CommandBufferFailed;
+    return result;
 }
 
 pub const DecoderRuntimeFfnGeluBackwardChainResult = struct {
@@ -6628,19 +6618,10 @@ pub fn decoderRuntimeFfnGeluBackwardChainF32Device(
     if (request.gelu_input.elemCount() != request.rows * request.intermediate_size) return null;
     if (request.output_rhs.elemCount() != request.hidden_size * request.intermediate_size) return null;
 
-    const intermediate_shape = [_]i32{ @intCast(request.rows), @intCast(request.intermediate_size) };
-    const output_shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden_size) };
-    var first = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer first.deinit();
-    var second_branch = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer second_branch.deinit();
-    var upstream = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer upstream.deinit();
-    var gelu = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer gelu.deinit();
-    var output = try MetalTensor.deviceAllocate(runtime, request.rows * request.hidden_size * @sizeOf(f32), .private, &output_shape);
-    errdefer output.deinit();
-
+    var planes = try projectionPlanes(runtime, request.rows, [5]usize{ request.intermediate_size, request.intermediate_size, request.intermediate_size, request.intermediate_size, request.hidden_size });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    const first, const second_branch, const upstream, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
     const rc = termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
         runtime,
@@ -6676,14 +6657,9 @@ pub fn decoderRuntimeFfnGeluBackwardChainF32Device(
         output.deviceHandle(),
         output.deviceByteOffset(),
     );
-    if (rc != 0) {
-        first.deinit();
-        second_branch.deinit();
-        upstream.deinit();
-        gelu.deinit();
-        output.deinit();
-        return null;
-    }
+    if (rc <= -10) return error.AssignedDenseRegionDispatchFailed;
+    if (rc != 0) return null;
+    published = true;
     return .{
         .first = first,
         .second_branch = second_branch,
@@ -6723,15 +6699,10 @@ pub fn decoderRuntimeFfnGeluBackwardOutputF32Device(
     if (request.gelu_input.elemCount() != request.rows * request.intermediate_size) return null;
     if (request.output_rhs.elemCount() != request.hidden_size * request.intermediate_size) return null;
 
-    const intermediate_shape = [_]i32{ @intCast(request.rows), @intCast(request.intermediate_size) };
-    const output_shape = [_]i32{ @intCast(request.rows), @intCast(request.hidden_size) };
-    var first = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer first.deinit();
-    var gelu = try MetalTensor.deviceAllocate(runtime, request.rows * request.intermediate_size * @sizeOf(f32), .private, &intermediate_shape);
-    errdefer gelu.deinit();
-    var output = try MetalTensor.deviceAllocate(runtime, request.rows * request.hidden_size * @sizeOf(f32), .private, &output_shape);
-    errdefer output.deinit();
-
+    var planes = try projectionPlanes(runtime, request.rows, [3]usize{ request.intermediate_size, request.intermediate_size, request.hidden_size });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    const first, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
     const rc = termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
         runtime,
@@ -6761,12 +6732,9 @@ pub fn decoderRuntimeFfnGeluBackwardOutputF32Device(
         output.deviceHandle(),
         output.deviceByteOffset(),
     );
-    if (rc != 0) {
-        first.deinit();
-        gelu.deinit();
-        output.deinit();
-        return null;
-    }
+    if (rc <= -16) return error.AssignedDenseRegionDispatchFailed;
+    if (rc != 0) return null;
+    published = true;
     return .{ .first = first, .gelu = gelu, .output = output };
 }
 
@@ -7856,6 +7824,7 @@ fn decoderRuntimeGatherTypedDeviceImpl(self: anytype, input: MetalTensor, indice
     if (assigned != null) return if (rc == 0) output else null;
     return finishDeviceOutput(&output, rc);
 }
+pub extern fn antfly_metal_gelu_backward_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 pub extern fn antfly_metal_typed_gather_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
 extern fn termite_metal_decode_runtime_gather_typed_device(runtime: ?*anyopaque, input: ?*anyopaque, input_offset: usize, input_bytes: usize, indices: ?*anyopaque, indices_offset: usize, indices_bytes: usize, output: ?*anyopaque, output_offset: usize, output_bytes: usize, params: *const [6]u32) c_int;
 
@@ -9302,15 +9271,10 @@ pub fn decoderRuntimeLoraLinearBackwardF32Device(
     if (rows == 0 or in_dim == 0 or rank == 0 or out_dim == 0) return null;
     if (input.elemCount() != rows * in_dim or after_a.elemCount() != rows * rank) return null;
     if (lora_b.elemCount() != out_dim * rank or output_grad.elemCount() != rows * out_dim) return null;
-    const grad_a_shape = [_]i32{ @intCast(rank), @intCast(in_dim) };
-    const grad_b_shape = [_]i32{ @intCast(out_dim), @intCast(rank) };
-    const grad_after_a_shape = [_]i32{ @intCast(rows), @intCast(rank) };
-    var grad_after_a = try MetalTensor.deviceAllocate(runtime, rows * rank * @sizeOf(f32), .private, &grad_after_a_shape);
-    errdefer grad_after_a.deinit();
-    var grad_a = try MetalTensor.deviceAllocate(runtime, rank * in_dim * @sizeOf(f32), .private, &grad_a_shape);
-    errdefer grad_a.deinit();
-    var grad_b = try MetalTensor.deviceAllocate(runtime, out_dim * rank * @sizeOf(f32), .private, &grad_b_shape);
-    errdefer grad_b.deinit();
+    var planes = try matrixOutputPlanes(runtime, 3, .{ .{ rows, rank }, .{ rank, in_dim }, .{ out_dim, rank } });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    const grad_after_a, const grad_a, const grad_b = planes;
     const rc = if (rank == 1 and !getenvBool("TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"))
         termite_metal_decode_runtime_lora_backward_rank1_f32_device(
             runtime,
@@ -9356,12 +9320,9 @@ pub fn decoderRuntimeLoraLinearBackwardF32Device(
             grad_b.deviceHandle(),
             grad_b.deviceByteOffset(),
         );
-    if (rc != 0) {
-        grad_after_a.deinit();
-        grad_a.deinit();
-        grad_b.deinit();
-        return null;
-    }
+    if (rc <= -9) return error.AssignedDenseRegionDispatchFailed;
+    if (rc != 0) return null;
+    published = true;
     return .{
         .grad_after_a = grad_after_a,
         .grad_a = grad_a,
@@ -9385,12 +9346,10 @@ pub fn decoderRuntimeLoraLinearBackwardBF32Device(
     if (rows == 0 or rank == 0 or out_dim == 0) return null;
     if (after_a.elemCount() != rows * rank) return null;
     if (lora_b.elemCount() != out_dim * rank or output_grad.elemCount() != rows * out_dim) return null;
-    const grad_after_a_shape = [_]i32{ @intCast(rows), @intCast(rank) };
-    const grad_b_transposed_shape = [_]i32{ @intCast(rank), @intCast(out_dim) };
-    var grad_after_a = try MetalTensor.deviceAllocate(runtime, rows * rank * @sizeOf(f32), .private, &grad_after_a_shape);
-    errdefer grad_after_a.deinit();
-    var grad_b_transposed = try MetalTensor.deviceAllocate(runtime, rank * out_dim * @sizeOf(f32), .private, &grad_b_transposed_shape);
-    errdefer grad_b_transposed.deinit();
+    var planes = try matrixOutputPlanes(runtime, 2, .{ .{ rows, rank }, .{ rank, out_dim } });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    const grad_after_a, const grad_b_transposed = planes;
     const rc = termite_metal_decode_runtime_lora_backward_b_f32_device(
         runtime,
         after_a.deviceHandle(),
@@ -9408,11 +9367,9 @@ pub fn decoderRuntimeLoraLinearBackwardBF32Device(
         grad_b_transposed.deviceHandle(),
         grad_b_transposed.deviceByteOffset(),
     );
-    if (rc != 0) {
-        grad_after_a.deinit();
-        grad_b_transposed.deinit();
-        return null;
-    }
+    if (rc <= -9) return error.AssignedDenseRegionDispatchFailed;
+    if (rc != 0) return null;
+    published = true;
     return .{
         .grad_after_a = grad_after_a,
         .grad_b_transposed = grad_b_transposed,
@@ -10735,10 +10692,24 @@ pub fn decoderRuntimeLayerNormBackwardF32(
     hidden_size: usize,
     eps: f32,
 ) !bool {
+    return layerNormGradientInto(self, input, gamma, dy, output, rows, hidden_size, eps, null);
+}
+
+pub fn layerNormGradientInto(
+    self: anytype,
+    input: MetalTensor,
+    gamma: MetalTensor,
+    dy: MetalTensor,
+    output: MetalTensor,
+    rows: usize,
+    hidden_size: usize,
+    eps: f32,
+    workspace: ?MetalTensor,
+) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
     if (!input.isDevice() or !gamma.isDevice() or !dy.isDevice() or !output.isDevice()) return false;
-    if (rows == 0 or hidden_size == 0) return false;
+    if (antfly_metal_norm_gradient_workspace_bytes(runtime, rows, hidden_size) == 0) return false;
     if (input.elemCount() < rows * hidden_size or dy.elemCount() < rows * hidden_size) return false;
     if (gamma.elemCount() < hidden_size) return false;
     if (output.elemCount() < (rows + 2) * hidden_size) return false;
@@ -10752,12 +10723,15 @@ pub fn decoderRuntimeLayerNormBackwardF32(
         dy.deviceByteOffset(),
         output.deviceHandle(),
         output.deviceByteOffset(),
+        if (workspace) |scratch| scratch.deviceHandle() else null,
+        if (workspace) |scratch| scratch.deviceByteOffset() else 0,
+        if (workspace) |scratch| scratch.deviceByteLen() else 0,
         rows,
         hidden_size,
         eps,
     );
-    if (rc != 0) return error.MetalLayerNormBackwardFailed;
-    return true;
+    if (rc == -10) return error.MetalLayerNormBackwardFailed;
+    return rc == 0;
 }
 
 pub fn decoderRuntimeTrainingSumSquaresManyF32(
@@ -23741,6 +23715,7 @@ pub extern fn termite_metal_decode_runtime_training_sumsq_many_f32(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_norm_gradient_workspace_bytes(runtime: ?*RawMetalDecodeRuntime, rows: usize, hidden_size: usize) usize;
 pub extern fn termite_metal_decode_runtime_layer_norm_backward_f32(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
@@ -23751,6 +23726,9 @@ pub extern fn termite_metal_decode_runtime_layer_norm_backward_f32(
     dy_offset: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
+    workspace_handle: ?*anyopaque,
+    workspace_offset: usize,
+    assigned_bytes: usize,
     rows: usize,
     hidden_size: usize,
     eps: f32,
@@ -26967,11 +26945,7 @@ pub fn decoderRuntimeApplyPackedMoeLinearPair(
     }
     const rows = expert_ids.len;
     if (@as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
-    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
-    var first = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
-    errdefer first.deinit();
-    var second = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
-    errdefer second.deinit();
+    var first, var second = try projectionPlanes(runtime, rows, [2]usize{ out_dim, out_dim });
     const rc = termite_metal_decode_runtime_apply_quantized_linear_pair_id_slots_device(
         runtime,
         @backingInt(first_descriptor.format),
@@ -28319,6 +28293,7 @@ pub fn tryApplyDenseRuntimeFfnLayerNorm(
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
+    if (rc <= -12) return error.CommandBufferFailed;
     return finishDeviceOutput(&output_device, rc);
 }
 
@@ -28549,38 +28524,44 @@ pub fn tryApplyQuantizedRuntimeFfnLayerNorm(
         output_device.deviceHandle(),
         output_device.deviceByteOffset(),
     );
+    if (rc <= -10) return error.CommandBufferFailed;
     return finishDeviceOutput(&output_device, rc);
 }
 
 /// The published planes share an owned buffer. The packed matmul workspace
 /// retires independently, so retaining one result never pins the scratch.
 pub fn projectionPlanes(runtime: *RawMetalDecodeRuntime, rows: usize, widths: anytype) ![widths.len]MetalTensor {
-    var offsets: [widths.len]usize = undefined;
+    var shapes: [widths.len][2]usize = undefined;
+    for (&shapes, widths) |*shape, width| shape.* = .{ rows, width };
+    return matrixOutputPlanes(runtime, widths.len, shapes);
+}
+
+fn matrixOutputPlanes(runtime: *RawMetalDecodeRuntime, comptime count: usize, shapes: [count][2]usize) ![count]MetalTensor {
+    var offsets: [count]usize = undefined;
     var bytes: usize = 0;
-    for (widths, &offsets) |width, *offset| {
-        if (width == 0) {
-            offset.* = bytes;
-            continue;
-        }
-        // Retain the base alignment needed by vector loads for unequal widths.
+    for (shapes, &offsets) |shape, *offset| {
+        offset.* = bytes;
+        if (shape[1] == 0) continue;
+        if (shape[0] == 0 or shape[0] > std.math.maxInt(i32) or shape[1] > std.math.maxInt(i32)) return error.InvalidTensorShape;
         offset.* = (try std.math.add(usize, bytes, 255)) & ~@as(usize, 255);
-        const elements = try std.math.mul(usize, rows, width);
+        const elements = try std.math.mul(usize, shape[0], shape[1]);
         bytes = try std.math.add(usize, offset.*, try std.math.mul(usize, elements, @sizeOf(f32)));
     }
-    var planes: [widths.len]MetalTensor = @splat(MetalTensor.empty);
+    var planes: [count]MetalTensor = @splat(MetalTensor.empty);
     errdefer for (&planes) |*plane| plane.deinit();
+    if (bytes == 0) return planes;
     if (bytes / @sizeOf(f32) > std.math.maxInt(i32)) {
-        for (&planes, widths) |*plane, width| {
-            if (width == 0) continue;
-            plane.* = try MetalTensor.deviceAllocate(runtime, rows * width * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(width) });
+        for (&planes, shapes) |*plane, shape| {
+            if (shape[1] == 0) continue;
+            plane.* = try MetalTensor.deviceAllocate(runtime, shape[0] * shape[1] * @sizeOf(f32), .private, &.{ @intCast(shape[0]), @intCast(shape[1]) });
         }
         return planes;
     }
     var bank = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{@intCast(bytes / @sizeOf(f32))});
     defer bank.deinit();
-    for (&planes, widths, offsets) |*plane, width, offset| {
-        if (width == 0) continue;
-        plane.* = try bank.retainedTypedView(offset, &.{ @intCast(rows), @intCast(width) }, .f32);
+    for (&planes, shapes, offsets) |*plane, shape, offset| {
+        if (shape[1] == 0) continue;
+        plane.* = try bank.retainedTypedView(offset, &.{ @intCast(shape[0]), @intCast(shape[1]) }, .f32);
     }
     return planes;
 }

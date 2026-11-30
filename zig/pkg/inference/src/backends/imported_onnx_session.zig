@@ -1214,7 +1214,15 @@ pub fn cachedEncoderShapeOnly(session: Session) bool {
     return self.cached_encoder_shape_only;
 }
 
-/// Resident CUDA execution uses the stable shared compute context's stream,
+/// A resident stage may retain this exact provider through its output holder.
+pub fn residentStageContext(session: Session) ?*SharedBackendContext {
+    if (!acceptsPreparedInvocation(session)) return null;
+    const owner: *ImportedOnnxSession = @ptrCast(@alignCast(session.ptr));
+    if (session.model_lifetime != &owner.model_lifetime or session.shared_compute_context != owner.shared_backend_ctx) return null;
+    return owner.shared_backend_ctx;
+}
+
+/// Resident CUDA execution uses the stable shared compute context stream,
 /// including prepared graph replay and stream-ordered host reads.
 pub fn acceptsStreamOrderedStageInputs(session: Session) bool {
     return acceptsPreparedInvocation(session) and session.backend() == .cuda;

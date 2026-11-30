@@ -3897,7 +3897,7 @@ var slot_bound_fallback_total: usize = 0;
 /// current value still materializes that allocation.
 fn opSupportsOutputHint(op: anytype) bool {
     return switch (op) {
-        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward => true,
+        .mul, .fused_elem_multiply, .add, .fused_elem_add, .transpose, .dot_general, .reduce_sum, .reduce_max, .reduce_mean, .broadcast_in_dim, .neg, .sqrt, .rsqrt, .exp, .log, .sin, .cos, .tanh, .erf, .abs, .sub, .div, .fused_gelu, .fused_gelu_exact, .fused_relu, .fused_silu, .fused_quick_gelu, .fused_disentangled_attention, .fused_disentangled_attention_backward, .fused_layer_norm_backward, .fused_gelu_backward, .fused_gelu_exact_backward => true,
         else => false,
     };
 }
@@ -3911,6 +3911,8 @@ fn nodeCanConsumeOutputHint(
     const node = graph.node(node_id);
     const inputs = node.getInputs();
     return switch (node.op) {
+        .fused_gelu_backward, .fused_gelu_exact_backward => inputs.len == 2 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]),
+        .fused_layer_norm_backward => inputs.len == 4 and inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and inputIsMetalResident(values, cb, inputs[3]),
         .fused_disentangled_attention, .fused_disentangled_attention_backward => inputIsMetalResident(values, cb, inputs[0]) and inputIsMetalResident(values, cb, inputs[1]) and
             (node.op == .fused_disentangled_attention or inputIsMetalResident(values, cb, inputs[3])),
         .neg,
@@ -8227,6 +8229,11 @@ fn executeLoraLinearPattern(
     pattern: LoraLinearPattern,
 ) !bool {
     const base = valueFor(values, pattern.base_linear_id) orelse return false;
+    const lora_a = valueFor(values, pattern.lora_a_id) orelse return false;
+    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    const scale = valueFor(values, pattern.scale_id) orelse return false;
+    const scale_value = scalarConstantF32(graph, pattern.scale_id);
+
     const lora_input = if (pattern.dropout_mul_id) |dropout_mul_id| blk: {
         const input = valueFor(values, pattern.input_id) orelse return false;
         const mask = valueFor(values, pattern.dropout_mask_id orelse return false) orelse return false;
@@ -8238,11 +8245,6 @@ fn executeLoraLinearPattern(
         value_device[@intCast(dropout_mul_id)] = device_id;
         break :blk masked;
     } else valueFor(values, pattern.lora_input_id) orelse return false;
-    const lora_a = valueFor(values, pattern.lora_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
-    const scale = valueFor(values, pattern.scale_id) orelse return false;
-    const scale_value = scalarConstantF32(graph, pattern.scale_id);
-
     if (scale_value) |scale_f32| {
         if (try cb.loraLinearBranch(&.{
             .input = lora_input,
@@ -8259,18 +8261,12 @@ fn executeLoraLinearPattern(
             value_device[@intCast(pattern.after_a_id)] = device_id;
             values[@intCast(pattern.after_b_id)] = fused.after_b;
             value_device[@intCast(pattern.after_b_id)] = device_id;
-            if (pattern.populate_scaled) {
-                const scaled = cb.multiply(fused.after_b, scale) catch |err| switch (err) {
-                    error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => null,
-                    else => return err,
-                };
-                if (scaled) |scaled_tensor| {
-                    values[@intCast(pattern.scaled_id)] = scaled_tensor;
-                    value_device[@intCast(pattern.scaled_id)] = device_id;
-                }
-            }
             values[@intCast(pattern.add_id)] = fused.output;
             value_device[@intCast(pattern.add_id)] = device_id;
+            if (pattern.populate_scaled) {
+                values[@intCast(pattern.scaled_id)] = try cb.multiply(fused.after_b, scale);
+                value_device[@intCast(pattern.scaled_id)] = device_id;
+            }
 
             if (stats) |s| {
                 recordMetalGraphRegion(s, .ffn, 4);
@@ -8290,16 +8286,13 @@ fn executeLoraLinearPattern(
     }
 
     const after_a = cb.linearNoBias(lora_input, lora_a, pattern.rows, pattern.in_dim, pattern.rank) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
+        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => if (pattern.dropout_mul_id == null) return false else return err,
         else => return err,
     };
     values[@intCast(pattern.after_a_id)] = after_a;
     value_device[@intCast(pattern.after_a_id)] = device_id;
 
-    const after_b = cb.linearNoBias(after_a, lora_b, pattern.rows, pattern.rank, pattern.out_dim) catch |err| switch (err) {
-        error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-        else => return err,
-    };
+    const after_b = try cb.linearNoBias(after_a, lora_b, pattern.rows, pattern.rank, pattern.out_dim);
     values[@intCast(pattern.after_b_id)] = after_b;
     value_device[@intCast(pattern.after_b_id)] = device_id;
 
@@ -8312,10 +8305,8 @@ fn executeLoraLinearPattern(
             .output_scale = 1.0,
         })) |out| {
             if (pattern.populate_scaled) {
-                const scaled = cb.multiply(after_b, scale) catch |err| switch (err) {
-                    error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => break :scaled_add out,
-                    else => return err,
-                };
+                errdefer cb.free(out);
+                const scaled = try cb.multiply(after_b, scale);
                 values[@intCast(pattern.scaled_id)] = scaled;
                 value_device[@intCast(pattern.scaled_id)] = device_id;
             }
@@ -8323,17 +8314,11 @@ fn executeLoraLinearPattern(
         }
         break :scaled_add null;
     } orelse fallback: {
-        const scaled = cb.multiply(after_b, scale) catch |err| switch (err) {
-            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-            else => return err,
-        };
+        const scaled = try cb.multiply(after_b, scale);
         values[@intCast(pattern.scaled_id)] = scaled;
         value_device[@intCast(pattern.scaled_id)] = device_id;
 
-        const out = cb.add(base, scaled) catch |err| switch (err) {
-            error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return false,
-            else => return err,
-        };
+        const out = try cb.add(base, scaled);
         break :fallback out;
     };
     values[@intCast(pattern.add_id)] = output;
@@ -8366,8 +8351,8 @@ fn executeLoraLinearQkvPattern(
     skipped_nodes: []bool,
 ) !bool {
     if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.q)) return false;
-    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.k)) return false;
-    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.v)) return false;
+    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.k)) return error.PreparedRegionDispatchFailed;
+    if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, stats, pattern.v)) return error.PreparedRegionDispatchFailed;
     markLoraLinearQkvSkipped(skipped_nodes, pattern);
     if (stats) |s| {
         s.metal_lora_qkv_regions += 1;
@@ -8527,9 +8512,8 @@ fn executeDebertaFfnForwardPattern(
         .dim = pattern.intermediate_size,
     })) orelse {
         traceDebertaFfnForwardExecutionDecline("activation", pattern);
-        return false;
+        return error.PreparedRegionDispatchFailed;
     };
-    errdefer cb.free(gelu);
 
     values[@intCast(pattern.gelu_id)] = gelu;
     value_device[@intCast(pattern.gelu_id)] = device_id;
@@ -8552,7 +8536,7 @@ fn executeDebertaFfnForwardPattern(
         pattern.output_size,
     )) orelse {
         traceDebertaFfnForwardExecutionDecline("second_linear", pattern);
-        return false;
+        return error.PreparedRegionDispatchFailed;
     };
     markDebertaFfnForwardSkipped(skipped_nodes, pattern);
 
@@ -8587,6 +8571,9 @@ fn executeDebertaEncoderLoraLayerPattern(
     prepared: PreparedDebertaFfnForwardRegion,
     skipped_nodes: []bool,
 ) !bool {
+    if (pattern.layer_norm_id != null_node and
+        (valueFor(values, pattern.ffn.input_id) == null or valueFor(values, pattern.layer_norm_weight_id) == null or
+            valueFor(values, pattern.layer_norm_bias_id) == null)) return false;
     if (!try executeDebertaFfnForwardPattern(
         graph,
         cb,
@@ -8613,23 +8600,10 @@ fn executeDebertaEncoderLoraLayerPattern(
         return true;
     }
 
-    const ffn_output = valueFor(values, pattern.ffn.output_add_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const residual_input = valueFor(values, pattern.ffn.input_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const ln_weight = valueFor(values, pattern.layer_norm_weight_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-    const ln_bias = valueFor(values, pattern.layer_norm_bias_id) orelse {
-        if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-        return false;
-    };
-
+    const ffn_output = valueFor(values, pattern.ffn.output_add_id) orelse return error.PreparedRegionDispatchFailed;
+    const residual_input = valueFor(values, pattern.ffn.input_id).?;
+    const ln_weight = valueFor(values, pattern.layer_norm_weight_id).?;
+    const ln_bias = valueFor(values, pattern.layer_norm_bias_id).?;
     const normed = fused: {
         if (pattern.residual_layer_norm_internal_only) {
             if (try cb.addLayerNorm(ffn_output, residual_input, ln_weight, ln_bias, pattern.ffn.hidden_size, pattern.norm_eps)) |fused_normed| {
@@ -8640,7 +8614,7 @@ fn executeDebertaEncoderLoraLayerPattern(
         const residual = cb.add(ffn_output, residual_input) catch |err| switch (err) {
             error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => {
                 if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-                return false;
+                return err;
             },
             else => return err,
         };
@@ -8656,7 +8630,7 @@ fn executeDebertaEncoderLoraLayerPattern(
         ) catch |err| switch (err) {
             error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => {
                 if (stats) |s| s.metal_deberta_encoder_lora_layer_fallbacks += 1;
-                return false;
+                return err;
             },
             else => return err,
         };
@@ -8720,13 +8694,12 @@ fn executeDebertaFfnForwardLinear(
         traceDebertaFfnForwardLinearDecline("linear_runtime_miss", input_id, weight_id, bias_id, base_add_id, rows, in_dim, out_dim, null);
         return null;
     };
-    errdefer cb.free(base);
     values[@intCast(base_add_id)] = base;
     value_device[@intCast(base_add_id)] = device_id;
 
     if (lora) |lora_pattern| {
-        if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, null, lora_pattern)) return null;
-        return valueFor(values, output_id);
+        if (!try executeLoraLinearPattern(graph, cb, values, value_device, device_id, null, lora_pattern)) return error.PreparedRegionDispatchFailed;
+        return valueFor(values, output_id) orelse error.PreparedRegionDispatchFailed;
     }
 
     return base;
@@ -8829,11 +8802,15 @@ fn attentionMaskFromBias(
     seq_len: usize,
     num_heads: usize,
 ) ![]i64 {
+    const keys = try std.math.mul(usize, batch, seq_len);
+    const head_rows = try std.math.mul(usize, keys, num_heads);
+    const count = try std.math.mul(usize, head_rows, seq_len);
+    if (count == 0) return error.InvalidAttentionShape;
     const bias = try cb.toFloat32(attn_bias, allocator);
     defer allocator.free(bias);
-    if (bias.len < batch * num_heads * seq_len * seq_len) return error.InvalidAttentionShape;
+    if (bias.len < count) return error.InvalidAttentionShape;
 
-    const mask = try allocator.alloc(i64, batch * seq_len);
+    const mask = try allocator.alloc(i64, keys);
     errdefer allocator.free(mask);
     for (0..batch) |b| {
         for (0..seq_len) |k| {
@@ -9081,56 +9058,28 @@ fn executeFfnGeluBackwardPattern(
     const second_branch_node = graph.node(pattern.second_branch_dot_id);
     const second_branch_attrs = switch (second_branch_node.op) {
         .dot_general => |attrs| attrs,
-        else => return false,
+        else => return error.PreparedRegionDispatchFailed,
     };
-    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id), null)) orelse {
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(first);
-        return false;
-    };
+    const second_branch = (try executeRuntimeDotGeneral(graph, cb, values, second_branch_node.getInputs(), second_branch_attrs, operatorPlanForRegionNode(partition_plan, pattern.second_branch_dot_id), null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.second_branch_dot_id)] = second_branch;
     value_device[@intCast(pattern.second_branch_dot_id)] = device_id;
 
     const add_node = graph.node(pattern.upstream_add_id);
-    const upstream = (try executeRuntimeAdd(graph, cb, values, add_node.getInputs(), add_node.output_shape, null)) orelse {
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const upstream = (try executeRuntimeAdd(graph, cb, values, add_node.getInputs(), add_node.output_shape, null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.upstream_add_id)] = upstream;
     value_device[@intCast(pattern.upstream_add_id)] = device_id;
 
     const gelu_node = graph.node(pattern.gelu_backward_id);
-    const gelu = (try executeRuntimeGeluBackward(cb, values, gelu_node.getInputs(), gelu_node.output_shape, pattern.exact)) orelse {
-        values[@intCast(pattern.upstream_add_id)] = null;
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(upstream);
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const gelu = (try executeRuntimeGeluBackward(cb, values, gelu_node.getInputs(), gelu_node.output_shape, pattern.exact, null)) orelse return error.PreparedRegionDispatchFailed;
     values[@intCast(pattern.gelu_backward_id)] = gelu;
     value_device[@intCast(pattern.gelu_backward_id)] = device_id;
 
     const output_dot_node = graph.node(pattern.output_dot_id);
     const output_attrs = switch (output_dot_node.op) {
         .dot_general => |attrs| attrs,
-        else => return false,
+        else => return error.PreparedRegionDispatchFailed,
     };
-    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id), null)) orelse {
-        values[@intCast(pattern.gelu_backward_id)] = null;
-        values[@intCast(pattern.upstream_add_id)] = null;
-        values[@intCast(pattern.second_branch_dot_id)] = null;
-        values[@intCast(pattern.first_dot_id)] = null;
-        cb.free(gelu);
-        cb.free(upstream);
-        cb.free(second_branch);
-        cb.free(first);
-        return false;
-    };
+    const output = (try executeRuntimeDotGeneral(graph, cb, values, output_dot_node.getInputs(), output_attrs, operatorPlanForRegionNode(partition_plan, pattern.output_dot_id), null)) orelse return error.PreparedRegionDispatchFailed;
 
     values[@intCast(pattern.output_dot_id)] = output;
     value_device[@intCast(pattern.output_dot_id)] = device_id;
@@ -14128,8 +14077,8 @@ fn tryExecuteMetalCommand(
         .convert_dtype => |attrs| try executeRuntimeConvertDType(graph, cb, values, inputs, attrs),
         .fused_gelu => try executeRuntimeActivation(cb, values, inputs, .gelu, n.output_shape, output_hint),
         .fused_gelu_exact => try executeRuntimeActivation(cb, values, inputs, .gelu_exact, n.output_shape, output_hint),
-        .fused_gelu_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, false),
-        .fused_gelu_exact_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, true),
+        .fused_gelu_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, false, output_hint),
+        .fused_gelu_exact_backward => try executeRuntimeGeluBackward(cb, values, inputs, n.output_shape, true, output_hint),
         .fused_relu => try executeRuntimeActivation(cb, values, inputs, .relu, n.output_shape, output_hint),
         .fused_silu => try executeRuntimeActivation(cb, values, inputs, .silu, n.output_shape, output_hint),
         .fused_quick_gelu => try executeRuntimeActivation(cb, values, inputs, .quick_gelu, n.output_shape, output_hint),
@@ -14220,6 +14169,7 @@ fn tryExecuteMetalCommand(
             const gamma = valueFor(values, inputs[1]) orelse break :blk null;
             const beta = valueFor(values, inputs[2]) orelse break :blk null;
             const dy = valueFor(values, inputs[3]) orelse break :blk null;
+            if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.layerNormBackwardInto(cb, input, gamma, dy, hint, attrs.dim, attrs.eps)) |out| break :blk out;
             break :blk cb.layerNormBackward(input, gamma, beta, dy, attrs.dim, attrs.eps) catch |err| switch (err) {
                 error.UnsupportedOperation, error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch, error.UnsupportedTensorType => null,
                 else => return err,
@@ -15528,10 +15478,12 @@ fn executeRuntimeGeluBackward(
     inputs: []const NodeId,
     output_shape: ml.graph.Shape,
     exact: bool,
+    output_hint: ?CT,
 ) !?CT {
     const input = valueFor(values, inputs[0]) orelse return null;
     const upstream_grad = valueFor(values, inputs[1]) orelse return null;
     const dim = tensorElementCount(output_shape) orelse return null;
+    if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.geluBackwardInto(cb, input, upstream_grad, hint, dim, exact)) |out| return out;
     return cb.decoderRuntimeApplyGeluBackward(&.{
         .input = input,
         .upstream_grad = upstream_grad,

@@ -6221,8 +6221,8 @@ pub fn pipelinedAwaitToken(cb: *const ops.ComputeBackend) !?i64 {
     return decoderRuntimePipelinedControl(cb, .await_only);
 }
 
-pub fn pipelinedCancelPending(cb: *const ops.ComputeBackend) void {
-    _ = decoderRuntimePipelinedControl(cb, .cancel_pending) catch {};
+pub fn pipelinedCancelPending(cb: *const ops.ComputeBackend) !void {
+    _ = (try decoderRuntimePipelinedControl(cb, .cancel_pending)) orelse return error.PendingDecodeCancelDeclined;
 }
 
 /// Canonical backend-owned singleton, without the unused normalized-hidden

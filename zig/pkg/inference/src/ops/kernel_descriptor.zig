@@ -422,7 +422,7 @@ pub const DenseAttentionRows = struct {
     }
 };
 
-pub const Operation = union(enum) { transpose: Layout, broadcast: Layout, unary: Unary, binary: Binary, add_mul_scalar: ml.graph.node.ScalarResidualAttrs, linear: Linear, norm: Norm, softmax: Softmax, rope: Rope, reduction: Reduction, dot: Dot, concat: kernel_geometry.ConcatAxis, slice: Slice, gather: Gather, paged_attention: PagedAttention, dense_attention_prefix: DenseAttentionPrefix, dense_attention_rows: DenseAttentionRows };
+pub const Operation = union(enum) { transpose: Layout, broadcast: Layout, unary: Unary, binary: Binary, gelu_backward: struct { exact: bool }, add_mul_scalar: ml.graph.node.ScalarResidualAttrs, linear: Linear, norm: Norm, softmax: Softmax, rope: Rope, reduction: Reduction, dot: Dot, concat: kernel_geometry.ConcatAxis, slice: Slice, gather: Gather, paged_attention: PagedAttention, dense_attention_prefix: DenseAttentionPrefix, dense_attention_rows: DenseAttentionRows };
 
 pub const HeadMajorAttention = struct {
     query_rows: u32,
@@ -928,6 +928,11 @@ pub const Descriptor = struct {
     input_count: u8,
     /// Minimum alignment; target vector/tile schedules may require more.
     alignment: u32 = @alignOf(f32),
+    pub fn hasMatchingGradientOperands(self: *const Descriptor) bool {
+        return self.input_count == 2 and self.output_shape.dtype == .f32 and
+            self.input_shapes[0].eq(self.output_shape) and self.input_shapes[1].eq(self.output_shape);
+    }
+
     pub fn hasFlatBinaryOperands(self: *const Descriptor) bool {
         if (self.input_count != 2) return false;
         for (self.input_shapes[0..2]) |input| {
@@ -1126,6 +1131,7 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
             if ((geometry.count(@intCast(index_count)) catch return null) != count) return null;
             break :blk .{ .gather = gather };
         },
+        .fused_gelu_backward, .fused_gelu_exact_backward => .{ .gelu_backward = .{ .exact = node.op == .fused_gelu_exact_backward } },
         .add, .fused_elem_add => .{ .binary = .add },
         .sub => .{ .binary = .subtract },
         .mul, .fused_elem_multiply => .{ .binary = .multiply },
@@ -1188,7 +1194,7 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
     const inputs: u8 = switch (operation) {
         .paged_attention, .dense_attention_prefix, .dense_attention_rows, .add_mul_scalar => 3,
         .unary => 1,
-        .binary, .dot, .concat, .gather => 2,
+        .binary, .gelu_backward, .dot, .concat, .gather => 2,
         .softmax, .rope, .reduction, .transpose, .broadcast, .slice => 1,
         .norm => |norm| if (norm.kind == .layer) 3 else 2,
         .linear => |linear| if (linear.bias) 3 else 2,
@@ -1209,6 +1215,7 @@ pub fn lower(graph: *const ml.graph.Graph, id: ml.graph.NodeId) ?Descriptor {
         if ((input_shape.dtype != .f32 and !reduced_weight and !reduced_cross_kv and !integer_indices and !integer_layout_input) or input_count <= 0 or input_count > std.math.maxInt(i32)) return null;
         if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != 1 and !std.mem.eql(i64, input_shape.dims[0..input_shape.rank()], shape.dims[0..shape.rank()])) return null;
         if ((operation == .unary or operation == .softmax or operation == .rope) and input_count != count) return null;
+        if (operation == .gelu_backward and !input_shape.eq(shape)) return null;
         result.input_shapes[index] = input_shape;
     }
     if (operation == .binary and !result.hasFlatBinaryOperands() and result.columnBiasOperand() == null) return null;

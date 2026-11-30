@@ -194,10 +194,10 @@ pub const Executor = struct {
     /// as the completed forward. Publication may requeue borrowed work.
     pub const Publication = struct {
         ptr: *anyopaque,
-        publish_fn: *const fn (*anyopaque, []const runtime.scheduler.native_generate.StepItem, anyerror!Result) void,
+        publish_fn: *const fn (*anyopaque, []const runtime.scheduler.native_generate.StepItem, anyerror!Result, @import("cleanup_context.zig").Context) void,
 
-        fn publish(self: Publication, claimed: []const runtime.scheduler.native_generate.StepItem, result: anyerror!Result) void {
-            self.publish_fn(self.ptr, claimed, result);
+        fn publish(self: Publication, claimed: []const runtime.scheduler.native_generate.StepItem, result: anyerror!Result, current: @import("cleanup_context.zig").Context) void {
+            self.publish_fn(self.ptr, claimed, result, current);
         }
     };
 
@@ -210,27 +210,27 @@ pub const Executor = struct {
         if (shared_batch) {
             var owners: [2]*runtime.tier.memory.RunBudget = undefined;
             if (claimed.len > owners.len or self.access.mutex == null) {
-                publication.publish(claimed, error.InvalidBatchDecodeState);
+                publication.publish(claimed, error.InvalidBatchDecodeState, .{});
                 return;
             }
             for (claimed, 0..) |item, row| {
                 if (item.phase != .decode or item.query_sequence_len != 1) {
-                    publication.publish(claimed, error.InvalidBatchDecodeState);
+                    publication.publish(claimed, error.InvalidBatchDecodeState, .{});
                     return;
                 }
                 const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
                 const backend = work.decode_state.execution_backend orelse {
-                    publication.publish(claimed, error.InvalidBatchDecodeState);
+                    publication.publish(claimed, error.InvalidBatchDecodeState, .{});
                     return;
                 };
                 if (backend.ptr != cohort_backend.?.ptr or backend.vtable != cohort_backend.?.vtable or backend.execution_owner == 0 or backend.execution_budget == null) {
-                    publication.publish(claimed, error.InvalidBatchDecodeState);
+                    publication.publish(claimed, error.InvalidBatchDecodeState, .{});
                     return;
                 }
                 owners[row] = backend.execution_budget.?;
             }
             batch_budget = @import("../ops/execution_batch.zig").Budget.init(owners[0..claimed.len]) catch |err| {
-                publication.publish(claimed, err);
+                publication.publish(claimed, err, .{});
                 return;
             };
         }
@@ -243,7 +243,7 @@ pub const Executor = struct {
         defer self.access = original_access;
         var execution_scope = self.access.acquireScope() catch |err| {
             @import("shared_batch_observation.zig").acquisitionFailure(self.batchBinding(), .scheduled_step, claimed, describeParticipant, err);
-            publication.publish(claimed, err);
+            publication.publish(claimed, err, .{});
             return;
         };
         defer if (execution_scope) |*scope| scope.deinit();
@@ -253,7 +253,7 @@ pub const Executor = struct {
         // Direct Reader adapters supply the same concrete receiving header.
         if (execution_scope) |*scope| if (scope.backend == null) {
             scope.bind(self.context.cb.*) catch |err| {
-                publication.publish(claimed, err);
+                publication.publish(claimed, err, .{});
                 return;
             };
         };
@@ -295,10 +295,11 @@ pub const Executor = struct {
         const started = if (profile) platform.time.monotonicNs() else 0;
         var result = @import("shared_batch_observation.zig").call(self.batchBinding(), self.context.cb.*, .scheduled_step, claimed, describeParticipant, @This().forwardOwnedCohort, .{ self, claimed }) catch |err| {
             if (self.claimed_execution_scope) |scope| scope.drainBatch();
-            publication.publish(claimed, err);
+            publication.publish(claimed, err, .{});
             return;
         };
-        defer result.deinitWithCleanup(self.context.allocator, .{ .boundary = self.context.cleanupEpoch(), .operation = self.context.cb.operationToken() }) catch platform.inference_process_supervisor.restartWorker();
+        const current = @import("cleanup_context.zig").Context{ .boundary = self.context.cleanupEpoch(), .operation = self.context.cb.operationToken() };
+        defer result.deinitWithCleanup(self.context.allocator, current) catch platform.inference_process_supervisor.restartWorker();
         if (self.claimed_execution_scope) |scope| scope.drainBatch();
         if (profile) {
             const elapsed = platform.time.monotonicNs() -| started;
@@ -308,7 +309,7 @@ pub const Executor = struct {
                 self.lighton_cuda_execution_id, prefill_items, claimed.len - prefill_items, result.second_greedy_tokens != null, elapsed,
             });
         }
-        publication.publish(claimed, result);
+        publication.publish(claimed, result, current);
     }
 
     fn batchBinding(self: *const Executor) ?@import("invocation_observation.zig").Binding {
@@ -1943,7 +1944,7 @@ test "physical decoder step cancellation publishes once before borrowing backend
             return error.Cancelled;
         }
 
-        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!Result) void {
+        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!Result, _: @import("cleanup_context.zig").Context) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             _ = outcome catch |err| {
@@ -2011,7 +2012,7 @@ fn checkSharedNativeCohort(actual: ComputeBackend, reference: ComputeBackend) !v
                 for (self.expected, last) |want, got| try std.testing.expectApproxEqAbs(want, got, 0.01);
             }
         }
-        fn publish(raw: *anyopaque, peers: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!Result) void {
+        fn publish(raw: *anyopaque, peers: []const runtime.scheduler.native_generate.StepItem, outcome: anyerror!Result, _: @import("cleanup_context.zig").Context) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.calls += 1;
             self.validate(peers, outcome) catch |err| {

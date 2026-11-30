@@ -195,6 +195,10 @@ pub const StagePlacement = struct {
         receiver_backing_bytes: ?usize,
         /// Unknown when an external host dispatcher does not expose staging.
         temporary_host_bytes: ?usize,
+        /// Measured receiver-lease custody for this ordered provider pair in
+        /// this process. SDK resources can outlive the final wrapper. Samples
+        /// include overlapping observed requests, and exclude opaque storage.
+        observed_process_pair_banks: ?@import("storage_accounting.zig").Usage = null,
         /// Buffer-wrapper calls within this handoff, including both providers.
         observed_transfers: ?@import("transfer_audit.zig").Measurements = null,
     };
@@ -227,10 +231,19 @@ pub const StagePlacement = struct {
 /// Request-owned state selection after construction, separate from numerical
 /// dispatch and independently sampled memory/kernel counters.
 pub const DecoderRoute = struct {
+    pub const HostInput = struct {
+        logical_bytes: usize,
+        receiver_backing_bytes: ?usize,
+        alignment_staging_bytes: usize = 0,
+        observed_transfers: @import("transfer_audit.zig").Measurements,
+    };
     pub const Selection = enum { native_incremental, compiled_incremental, merged_incremental, full_prefix, failed };
     selected: Selection,
     backend: @import("../backends/backends.zig").BackendType,
     encoder_storage: enum { host, resident },
+    /// Binding of an already-published host activation to this decoder. The
+    /// producing SDK may have used any backend to publish those bytes.
+    host_input: ?HostInput = null,
     /// A provider-owned state may itself use host storage. This field names
     /// the owner independently of encoder placement.
     cache_custody: enum { unavailable, none, merged_resident, native_runtime, compiled_runtime },
@@ -293,12 +306,21 @@ pub const Snapshot = struct {
     /// Owned error text from the last program snapshot. The corresponding
     /// borrowed ExecutionStats.physical_replay_error is cleared on publication.
     program_error: ?Text = null,
+    fn sampleStageBanks(self: *Snapshot) void {
+        const stage = if (self.stage_placement) |*value| value else return;
+        const transfer = if (stage.transfer) |*value| value else return;
+        if (transfer.observed_process_pair_banks == null) return;
+        transfer.observed_process_pair_banks = @import("stage_transfer.zig").bankLedger(stage.source_backend, stage.destination_backend).snapshot().activation;
+        if (self.report) |*report| report.stage_placement = stage.*;
+    }
+
     pub fn owned(self: Snapshot) Snapshot {
         var result = self;
         if (result.execution) |*program| if (program.physical_replay_error) |message| {
             result.program_error = Text.init(message);
             program.physical_replay_error = null;
         };
+        result.sampleStageBanks();
         result.report = @import("invocation_report.zig").Report.init(result);
         return result;
     }
@@ -423,8 +445,10 @@ pub const Diagnostics = struct {
     }
     pub fn snapshot(self: *Diagnostics) ?Snapshot {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
-        defer self.mutex.unlock();
-        return self.last;
+        var latest = self.last;
+        self.mutex.unlock();
+        if (latest) |*value| value.sampleStageBanks();
+        return latest;
     }
     pub fn publish(self: *Diagnostics, value: Snapshot) void {
         const owned = value.owned();

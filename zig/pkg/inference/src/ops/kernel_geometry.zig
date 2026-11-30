@@ -15,6 +15,14 @@
 
 const std = @import("std");
 
+/// Semantic slots within a decoder's physical layer workspace. Providers
+/// and callers use the same roles when reserving and binding each plane.
+pub const DecoderWorkspace = struct {
+    pub const AttentionProjection = enum { query, key, value };
+    pub const RecurrentProjection = enum { mixed, gate, beta, decay };
+    pub const NormWeight = enum { hidden, query, key };
+};
+
 /// Row capacity of the CUDA paged decoder packet ABI. Task partitioning,
 /// packet scratch and descriptor arrays must agree on this limit.
 pub const cuda_paged_decode_packet_rows = 64;

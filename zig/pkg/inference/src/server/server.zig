@@ -48953,9 +48953,8 @@ test "LightOnOCR3 real checkpoint transcribes the invoice fixture" {
             try std.testing.expectEqual(report.rows, report.head_packet_rows);
             try std.testing.expectEqual(@as(usize, 0), report.head_bytes);
             const fused_head = platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_FUSED_HEAD");
-            const shared_head = !fused_head and platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_SHARE_HEAD_ARENA");
-            try std.testing.expectEqual(!fused_head and !shared_head, report.head_in_stream_arena);
-            try std.testing.expectEqual(shared_head, report.shared_head_scratch_bytes != 0);
+            try std.testing.expect(!report.head_in_stream_arena);
+            try std.testing.expectEqual(!fused_head, report.shared_head_scratch_bytes != 0);
             try std.testing.expectEqual(fused_head, report.fused_head_scratch_bytes != 0);
             // At two rows the position plane starts on the first 16-byte boundary.
             try std.testing.expectEqual(@as(usize, 44), report.readback_bytes);

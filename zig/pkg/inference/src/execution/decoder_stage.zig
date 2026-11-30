@@ -42,14 +42,32 @@ pub const Row = struct {
         self.* = undefined;
     }
 
-    fn selectHostRow(self: *Row, output: backends.Tensor, full_prefix_rows: ?usize) !void {
+    fn selectHostRow(self: *Row, session: backends.Session, output: backends.Tensor, full_prefix_rows: ?usize) !void {
         if (output.dtype != .f32 or output.shape.len < 3 or output.shape[2] <= 0) return error.InvalidLogitsShape;
-        const logits = output.asFloat32();
+        const count = output.denseElementCount() catch return error.InvalidLogitsShape;
         const vocab = std.math.cast(usize, output.shape[2]) orelse return error.InvalidLogitsShape;
-        const end = if (full_prefix_rows) |rows| std.math.mul(usize, rows, vocab) catch return error.InvalidLogitsShape else logits.len;
-        if (end < vocab or end > logits.len) return error.InvalidLogitsShape;
+        const end = if (full_prefix_rows) |rows| std.math.mul(usize, rows, vocab) catch return error.InvalidLogitsShape else count;
+        if (end < vocab or end > count) return error.InvalidLogitsShape;
         self.vocab_size = vocab;
-        self.logits = logits[end - vocab .. end];
+        if (output.asFloat32IfAligned()) |logits| {
+            self.logits = logits[end - vocab .. end];
+            return;
+        }
+        // An external provider may publish an unaligned mapped byte window.
+        // Only the selected row needs aligned storage after dispatch returns.
+        const row_bytes = vocab * @sizeOf(f32);
+        var permit = try session.admitRetainedMedia(try std.math.add(usize, row_bytes, @sizeOf(i64)), 0);
+        defer permit.deinit();
+        const aligned = try self.allocator.alloc(f32, vocab);
+        var result = [_]backends.Tensor{backends.Tensor.initFloat32Owned(self.allocator, "logits", &.{@intCast(vocab)}, aligned) catch |err| {
+            self.allocator.free(aligned);
+            return err;
+        }};
+        errdefer result[0].deinit();
+        @memcpy(std.mem.sliceAsBytes(aligned), output.data[end * @sizeOf(f32) - row_bytes .. end * @sizeOf(f32)]);
+        _ = try permit.attachHostOutputs(&result, self.allocator);
+        self.host_logits = result[0];
+        self.logits = aligned;
     }
 };
 
@@ -131,7 +149,7 @@ pub const Decoder = struct {
                 break :selected .{ .native_incremental = try Native.fromResidentPrepared(session, allocator, control, try resident.retained(), .{ .expected_initial_query_rows = options.expected_initial_query_rows }) };
             }
             if (options.allow_native) if (host) |hidden| {
-                if (try Native.fromHostPrepared(session, allocator, control, hidden.asFloat32(), encoder_length, .{ .expected_initial_query_rows = options.expected_initial_query_rows })) |value|
+                if (try Native.fromHostTensorPrepared(session, allocator, control, hidden, encoder_length, .{ .expected_initial_query_rows = options.expected_initial_query_rows })) |value|
                     break :selected .{ .native_incremental = value };
                 if (try @import("resident_decoder.zig").Decoder.initEncoderDecoder(allocator, session, encoder_length, options.compiled_cache, control)) |value|
                     break :selected .{ .compiled_incremental = value };
@@ -144,7 +162,7 @@ pub const Decoder = struct {
         };
         observeRoute(session, encoder, options, switch (route) {
             inline else => |_, tag| @field(@import("diagnostics.zig").DecoderRoute.Selection, @tagName(tag)),
-        }, if (route == .native_incremental) route.native_incremental.stage_placement else null, null);
+        }, if (route == .native_incremental) &route.native_incremental else null, null);
         return .{
             .allocator = allocator,
             .session = session,
@@ -157,11 +175,12 @@ pub const Decoder = struct {
         };
     }
 
-    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, placement: ?@import("diagnostics.zig").StagePlacement, failure: ?anyerror) void {
+    fn observeRoute(session: backends.Session, encoder: *const stages.EncoderOutputs, options: Options, selected: @import("diagnostics.zig").DecoderRoute.Selection, native: ?*const Native.State, failure: ?anyerror) void {
         const binding = session.invocation_diagnostics orelse return;
         if (!binding.diagnostics.isEnabled()) return;
         publishRoute(binding.diagnostics, .{
             .selected = selected,
+            .host_input = if (native) |value| value.host_input else null,
             .backend = session.backend(),
             .encoder_storage = switch (encoder.*) {
                 .host => .host,
@@ -179,7 +198,7 @@ pub const Decoder = struct {
             .compiled_cache_requested = options.compiled_cache,
             .expected_initial_query_rows = options.expected_initial_query_rows,
             .requested_rows = if (options.output_rows == .full_prefix) .full_prefix else .final_available,
-        }, placement, failure);
+        }, if (native) |value| value.stage_placement else null, failure);
     }
     noinline fn publishRoute(publisher: *@import("diagnostics.zig").Diagnostics, route: @import("diagnostics.zig").DecoderRoute, placement: ?@import("diagnostics.zig").StagePlacement, failure: ?anyerror) void {
         publisher.publish(.{
@@ -307,7 +326,7 @@ pub const Decoder = struct {
                 const host_inputs = try inputs.hostInputs();
                 row.host_outputs = try @import("tensor_dispatch.zig").run(self.allocator, self.session, null, null, host_inputs, self.control, dispatch);
                 if (row.host_outputs.len == 0) return error.NoDecoderOutput;
-                try row.selectHostRow(row.host_outputs[0], if (self.output_rows == .full_prefix) prefix.len else null);
+                try row.selectHostRow(self.session, row.host_outputs[0], if (self.output_rows == .full_prefix) prefix.len else null);
             },
         }
         return row;
@@ -331,6 +350,19 @@ test "decoder route retains actual host output rows without copies and cancels b
     defer if (session_open) session.close();
     var hidden = try backends.Tensor.initFloat32(a, "encoder_hidden_states", &.{ 1, 2, 4 }, &.{ -2, 1, 2, -1, 3, -1, 1, 0 });
     defer hidden.deinit();
+    {
+        var mapped = hidden.borrowedView("logits");
+        var bytes: [33]u8 align(@alignOf(f32)) = undefined;
+        @memcpy(bytes[1..], mapped.data);
+        mapped.data = bytes[1..];
+        var selected = Row{ .allocator = a };
+        defer selected.deinit();
+        try selected.selectHostRow(session, mapped, 1);
+        try std.testing.expectEqualSlices(f32, &.{ -2, 1, 2, -1 }, selected.logits);
+        try std.testing.expectEqual(@as(usize, 4 * @sizeOf(f32)), selected.host_logits.?.data.len);
+        mapped.data = bytes[1..32];
+        try std.testing.expectError(error.InvalidLogitsShape, selected.selectHostRow(session, mapped, null));
+    }
     var tensors = [_]backends.Tensor{hidden};
     var encoder = stages.EncoderOutputs{ .host = &tensors };
     var decoder = try Decoder.init(a, session, &encoder, 2, &.{ 1, 1 }, 4, null);

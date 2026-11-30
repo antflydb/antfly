@@ -53585,6 +53585,7 @@ fn assignedKernelGeometrySupported(descriptor: *const ops.kernel_descriptor.Desc
         // Reduced DOT weights remain on the existing converting compatibility
         // path until their source staging has an exact assigned-workspace route.
         .dot => descriptor.input_shapes[0].dtype == .f32 and descriptor.input_shapes[1].dtype == .f32,
+        .gelu_backward => descriptor.hasMatchingGradientOperands(),
         .binary => descriptor.hasFlatBinaryOperands(),
         .transpose, .broadcast => false,
         .add_mul_scalar => descriptor.input_count == 3 and
@@ -53908,6 +53909,7 @@ fn runAssignedKernelImpl(comptime authored: bool, ctx: *anyopaque, request: ops.
             },
             inline else => |tag| primitiveUnaryInto(tag, dense_inputs[0], output),
         },
+        .gelu_backward => |gradient| activations_mod.geluBackwardInto(output, dense_inputs[0], dense_inputs[1], gradient.exact),
         .binary => |op| {
             const a = dense_inputs[0];
             const b = dense_inputs[1];

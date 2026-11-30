@@ -3906,7 +3906,7 @@ pub const ComputeBackend = struct {
         /// to 1 if any output is not finite. On error no output is returned.
         trainingAdamWIntoManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingAdamWBatchInput, shapes: []const []const i32, opts: TrainingAdamWBatchOptions, outputs: []TrainingAdamWOutputs, flag: CT) anyerror!void = null,
         trainingSumSquaresManyF32: ?*const fn (ctx: *anyopaque, inputs: []const TrainingSumSquaresInput) anyerror!f32 = null,
-        trainingSynchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
+        synchronize: ?*const fn (ctx: *anyopaque) anyerror!void = null,
 
         /// Return the argmax token id from the last row of a [rows, dim] tensor.
         /// Backends may return null when they do not provide a specialized path.
@@ -6399,8 +6399,8 @@ pub const ComputeBackend = struct {
         return op(self.ptr, inputs);
     }
 
-    pub fn trainingSynchronize(self: *const ComputeBackend) !void {
-        const op = self.vtable.trainingSynchronize orelse return;
+    pub fn synchronize(self: *const ComputeBackend) !void {
+        const op = self.vtable.synchronize orelse return;
         return op(self.ptr);
     }
 

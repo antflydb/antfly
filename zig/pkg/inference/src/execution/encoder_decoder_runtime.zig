@@ -260,18 +260,14 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
             !compatibleResidentEncoderShape(shape, encoder.outputInfo()[0].shape)) return error.InvalidEncoderOutput;
         try validateDecoderHiddenShape(decoder, shape);
         const dims: [3]i64 = shape[0..3].*;
-        const elements = try std.math.mul(usize, @intCast(dims[1]), @intCast(dims[2]));
-        if (outputs[0].data.len != try std.math.mul(usize, elements, @sizeOf(f32))) return error.InvalidEncoderOutput;
-        if (outputs[0].asFloat32IfAligned()) |data| {
-            switch (try @import("stage_transfer.zig").copy(allocator, .{ .host = data }, &dims, encoder, decoder, control)) {
-                .transferred => |published| {
-                    host.deinit(allocator);
-                    observePlacement(encoder, decoder, reason, published.transfer);
-                    return .{ .resident = .{ .values = published.values, .shape = dims } };
-                },
-                .declined => |declined| reason = declined,
-            }
-        } else reason = .stage_representation;
+        switch (try @import("stage_transfer.zig").copy(allocator, .{ .host = &outputs[0] }, &dims, encoder, decoder, control)) {
+            .transferred => |published| {
+                host.deinit(allocator);
+                observePlacement(encoder, decoder, reason, published.transfer);
+                return .{ .resident = .{ .values = published.values, .shape = dims } };
+            },
+            .declined => |declined| reason = declined,
+        }
     }
     if (@import("stage_transfer.zig").observer(encoder, decoder) != null)
         observePlacement(encoder, decoder, reason, hostPublication(outputs));
@@ -632,6 +628,9 @@ test "encoder decoder resident stages retain hidden state and materialize only t
     var temp = std.testing.tmpDir(.{});
     defer temp.cleanup();
     try @import("testing/encoder_decoder.zig").write(a, temp.dir, "encoder.onnx", true);
+    try @import("testing/encoder_decoder.zig").writeConfigured(a, temp.dir, "dynamic.onnx", true, .{ .dynamic_hidden_output = true });
+    const dynamic_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "dynamic.onnx" });
+    defer a.free(dynamic_path);
     try @import("testing/encoder_decoder.zig").write(a, temp.dir, "decoder.onnx", false);
     const encoder_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "encoder.onnx" });
     defer a.free(encoder_path);
@@ -646,7 +645,12 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         }
         if (kind == .cuda and comptime !build.enable_cuda) continue;
         var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
-        defer std.debug.assert(std.meta.eql(controller.snapshot(), @import("../runtime/tier/memory.zig").AdmissionAmounts{}));
+        // A rejected activation can retire while its imported Metal frame still
+        // owns the backing. This fixture owns a raw controller through model close.
+        defer {
+            _ = @import("resource_retirement.zig").pollRawController(&controller);
+            std.debug.assert(std.meta.eql(controller.snapshot(), @import("../runtime/tier/memory.zig").AdmissionAmounts{}));
+        }
         var encoder = imported.createSessionWithOptions(a, encoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred }) catch |err| switch (err) {
             error.CudaUnavailable, error.NoCudaDevices => continue,
             else => return err,
@@ -691,8 +695,11 @@ test "encoder decoder resident stages retain hidden state and materialize only t
             receiver.invocation_diagnostics = .{ .diagnostics = &observed };
             receiver.run_admission = encoder.run_admission;
             try std.testing.expectEqual(PlacementReason.host_encoder_upload, residentPairPlacement(host_encoder, receiver, false));
+            const banks = @import("stage_transfer.zig").bankLedger(kind, kind);
+            const before = banks.snapshot().activation;
             var imported_hidden = try encode(a, host_encoder, receiver, &.{input}, null, null);
-            defer imported_hidden.deinit(a);
+            var hidden_owned = true;
+            defer if (hidden_owned) imported_hidden.deinit(a);
             try std.testing.expect(imported_hidden == .resident);
             const receipt = observed.snapshot().?.report.?.stage_placement.?;
             try std.testing.expectEqual(PlacementReason.host_encoder_upload, receipt.reason);
@@ -705,6 +712,18 @@ test "encoder decoder resident stages retain hidden state and materialize only t
                 a.free(host);
             }
             try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 0, 3, 0, 1, 0 }, host[0].asFloat32());
+            const during = receipt.transfer.?.observed_process_pair_banks.?;
+            try std.testing.expectEqual(before.leases_created + 1, during.leases_created);
+            try std.testing.expectEqual(before.backing_live_bytes.? + receipt.transfer.?.receiver_backing_bytes.?, during.backing_live_bytes.?);
+            const retained = try imported_hidden.resident.values.retainResources(a);
+            imported_hidden.deinit(a);
+            hidden_owned = false;
+            const still_live = banks.snapshot().activation;
+            retained.release();
+            const after = observed.snapshot().?.report.?.stage_placement.?.transfer.?.observed_process_pair_banks.?;
+            try std.testing.expectEqual(during.leases_released, still_live.leases_released);
+            try std.testing.expectEqual(before.leases_released + 1, after.leases_released);
+            try std.testing.expectEqual(before.backing_live_bytes, after.backing_live_bytes);
             receiver.run_admission.?.limits.backend_limit_bytes = 1;
             var refused = try encode(a, host_encoder, receiver, &.{input}, null, null);
             defer refused.deinit(a);
@@ -716,9 +735,6 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         const Mismatched = struct {
             fn outputInfo(_: *anyopaque) []const backends.TensorInfo {
                 return &.{.{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 2, -1, 4 } }};
-            }
-            fn dynamicOutputInfo(_: *anyopaque) []const backends.TensorInfo {
-                return &.{.{ .name = "encoder_hidden_states", .dtype = .f32, .shape = &.{ 1, -1, -1 } }};
             }
             fn inputInfo(_: *anyopaque) []const backends.TensorInfo {
                 return &.{
@@ -737,9 +753,13 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         bad_encoder_table.outputInfo = Mismatched.outputInfo;
         bad_encoder.vtable = &bad_encoder_table;
         try std.testing.expectEqual(PlacementReason.unsupported_encoder_signature, residentPairPlacement(bad_encoder, decoder, true));
-        bad_encoder_table.outputInfo = Mismatched.dynamicOutputInfo;
-        try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(bad_encoder, bad_decoder, true));
-        try std.testing.expectError(error.InvalidEncoderOutput, encode(a, bad_encoder, bad_decoder, &.{input}, null, control));
+        {
+            var dynamic_encoder = try imported.createSessionWithOptions(a, dynamic_path, kind, .{ .graph_runtime_strategy = .compiled_preferred, .shared_backend_ctx = encoder.shared_compute_context });
+            defer dynamic_encoder.close();
+            dynamic_encoder.run_admission = encoder.run_admission;
+            try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(dynamic_encoder, bad_decoder, true));
+            try std.testing.expectError(error.InvalidEncoderOutput, encode(a, dynamic_encoder, bad_decoder, &.{input}, null, control));
+        }
         const Broker = struct {
             calls: usize = 0,
             encoder_calls: usize = 0,

@@ -975,7 +975,7 @@ pub const TranscriptionPipeline = struct {
             try self.output_token_budget.consume();
             if (token == self.config.eos_token_id) {
                 // The encoded lookahead, if any, predicted past the end.
-                if (lookahead) stage.discardLookahead();
+                if (lookahead) try decoder.discard();
                 return .eos;
             }
             dec_ids[dec_len.*] = token;

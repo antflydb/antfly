@@ -48,9 +48,20 @@ pub fn acceptsHostPublication(target: *const ops.ComputeBackend) bool {
     return policy.domain == .device and kernels.physicalTensorView != null and kernels.writePhysicalFloat32 != null;
 }
 
+// Only enabled transfers enter these process-lifetime ledgers. The permanent
+// root lets a receiver view retire after either session or diagnostic owner.
+const accounting = @import("storage_accounting.zig");
+const BackendType = @import("../backends/backends.zig").BackendType;
+const backend_count = @typeInfo(BackendType).@"enum".field_names.len;
+var bank_ledgers: [backend_count][backend_count]accounting.Ledger = @splat(@splat(.{ .allocator = std.heap.page_allocator }));
+
+pub fn bankLedger(source: BackendType, destination: BackendType) *accounting.Ledger {
+    return &bank_ledgers[@backingInt(source)][@backingInt(destination)];
+}
+
 pub const Source = union(enum) {
     resident: *const session_mod.ResidentOutputs,
-    host: []const f32,
+    host: *const @import("../backends/tensor.zig").Tensor,
 };
 
 pub fn observer(encoder: session_mod.Session, decoder: session_mod.Session) ?*@import("diagnostics.zig").Diagnostics {
@@ -117,6 +128,10 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
         out.* = std.math.cast(i32, dim) orelse return error.InvalidEncoderOutput;
         bytes = try std.math.mul(usize, bytes, @intCast(dim));
     }
+    if (source == .host) {
+        const tensor = source.host;
+        if (tensor.dtype != .f32 or tensor.data.len != bytes or !std.mem.eql(i64, tensor.shape, shape)) return error.InvalidEncoderOutput;
+    }
     const upload = route == .upload;
     const usage: storage.Usage = if (upload or bridge) receiver.upload_usage else .ordinary;
     const bound = storage.reservationBytes(target.*, .{ .byte_size = bytes, .usage = usage }) catch |err| switch (err) {
@@ -165,8 +180,20 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
     const observe = observer(encoder, decoder) != null;
     if (observe) try transfer_audit.begin(&audit);
     defer if (observe) transfer_audit.end();
-    const borrowed = switch (source) {
-        .host => |data| data,
+    var aligned_host: ?[]f32 = null;
+    defer if (aligned_host) |aligned| allocator.free(aligned);
+    const borrowed: ?[]const f32 = switch (source) {
+        .host => |tensor| host: {
+            if (tensor.asFloat32IfAligned()) |data| break :host data;
+            staging_permit = encoder.admitRetainedMedia(bytes, 0) catch |err| switch (err) {
+                error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return .{ .declined = .stage_storage },
+                else => return err,
+            };
+            const aligned = try allocator.alloc(f32, bytes / @sizeOf(f32));
+            aligned_host = aligned;
+            @memcpy(std.mem.sliceAsBytes(aligned), tensor.data);
+            break :host aligned;
+        },
         .resident => |values| if (upload) try values.backend.hostFloat32Read(values.outputs[0]) else null,
     };
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
@@ -178,7 +205,8 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
         else => return err,
     };
     defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse return .{ .declined = .stage_storage };
+    const ledger = if (observe) bankLedger(encoder.backend(), decoder.backend()) else null;
+    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, ledger, .activation, null, usage)) orelse return .{ .declined = .stage_storage };
     retained_bank = bank;
     if ((bank.backing_byte_size orelse return .{ .declined = .stage_storage }) > bound) return error.PhysicalStorageExceededReservation;
     if (download) {
@@ -194,7 +222,7 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
         if (staging_bytes != 0) staging_permit = try encoder.admitRetainedMedia(staging_bytes, 0);
         if (!try policy.fill(bank, source.resident.backend, source.resident.outputs[0], staging_bytes, control)) return .{ .declined = .stage_representation };
         break :transfer staging_bytes;
-    } else 0;
+    } else if (aligned_host != null) bytes else 0;
     handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = dimensions[0..shape.len] })) orelse {
         if (download or gather) return error.InvalidPhysicalStorageReservation;
         return .{ .declined = .stage_storage };
@@ -213,5 +241,5 @@ pub fn copy(allocator: std.mem.Allocator, source: Source, shape: []const i64, en
     result.retirement_shell = permit.output_retirement_shell;
     permit.output_retirement_shell = null;
     published = true;
-    return .{ .transferred = .{ .values = result, .transfer = .{ .transport = if (temporary_bytes != 0 or bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes, .observed_transfers = if (observe) audit.measurements() else null } } };
+    return .{ .transferred = .{ .values = result, .transfer = .{ .transport = if ((gather and temporary_bytes != 0) or bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes, .observed_process_pair_banks = if (ledger) |banks| banks.snapshot().activation else null, .observed_transfers = if (observe) audit.measurements() else null } } };
 }

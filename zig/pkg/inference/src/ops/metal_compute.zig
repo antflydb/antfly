@@ -78,6 +78,7 @@ pub fn supportsAssignedDescriptor(descriptor: *const ops.kernel_descriptor.Descr
                     descriptor.input_shapes[2].rank() != 1 or descriptor.input_shapes[2].numElements().? != norm.dim) return false,
             }
         },
+        .gelu_backward => if (!descriptor.hasMatchingGradientOperands()) return false,
         .add_mul_scalar => if (descriptor.elements() == 0 or descriptor.elements() > std.math.maxInt(u32) or
             !descriptor.input_shapes[0].eq(descriptor.output_shape) or !descriptor.input_shapes[1].eq(descriptor.output_shape) or
             descriptor.input_shapes[2].numElements() != 1) return false,
@@ -12209,6 +12210,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return switch (descriptor.operation) {
             // Slot-prepared linears need a separate provider contract.
             .linear => false,
+            .gelu_backward => metal_runtime.antfly_metal_gelu_backward_ready(self.provider_impl.raw_decode_runtime) != 0,
             .gather => (descriptor.input_shapes[1].dtype == .i32 or descriptor.input_shapes[1].dtype == .i64) and
                 metal_runtime.antfly_metal_typed_gather_ready(self.provider_impl.raw_decode_runtime) != 0,
             .dot => |dot| (dot.m < 8 or dot.n < 128 or dot.k < 128) and
@@ -12883,21 +12885,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const a = first.descriptor.operation.linear;
             if (self.packed_request) |expected| {
                 const scratch = try self.tensor(invocation.workspace orelse return error.PreparedRegionWorkspaceMismatch);
-                const scratch_lease = scratch.physicalLease() orelse return error.InvalidPhysicalStorageAuthority;
-                const scratch_slot = scratch_lease.slot_authority orelse return error.InvalidPhysicalStorageAuthority;
-                if (scratch.isReadOnlyPhysical() or scratch_lease.backend.ptr != @as(*anyopaque, @ptrCast(self.compute)) or
-                    !acceptsPhysicalImplementation(scratch_lease.backend.vtable) or scratch_slot.byte_size < self.scratch_bytes or scratch.deviceByteLen() < self.scratch_bytes)
-                    return error.InvalidPhysicalStorageAuthority;
-                const scratch_base = toBuf(scratch_lease.tensor).metal_tensor orelse return error.InvalidPhysicalStorageAuthority;
-                if (scratch.deviceHandle() != scratch_base.deviceHandle() or scratch.deviceByteOffset() < scratch_base.deviceByteOffset() or
-                    scratch.deviceByteOffset() - scratch_base.deviceByteOffset() > scratch_lease.byte_size or
-                    self.scratch_bytes > scratch_lease.byte_size - (scratch.deviceByteOffset() - scratch_base.deviceByteOffset())) return error.InvalidPhysicalStorageAuthority;
-                for (outputs[0..self.count]) |output| {
-                    const lease = output.physicalLease() orelse return error.InvalidPhysicalStorageAuthority;
-                    const slot = lease.slot_authority orelse return error.InvalidPhysicalStorageAuthority;
-                    if (slot.epoch != scratch_slot.epoch or slot.allocation == scratch_slot.allocation) return error.InvalidPhysicalStorageAuthority;
-                    if (scratch.deviceHandle() == output.deviceHandle() and kernel_geometry.byteRangesOverlap(@intCast(scratch.deviceByteOffset()), self.scratch_bytes, @intCast(output.deviceByteOffset()), output.deviceByteLen())) return error.InvalidAssignedAlias;
-                }
+                try self.compute.validateRegionWorkspace(scratch, self.scratch_bytes, outputs[0..self.count]);
                 for (invocation.inputs) |source| {
                     if (toBuf(source).metal_tensor == null) continue;
                     const value = try self.tensor(source);
@@ -13183,7 +13171,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         literal_nodes: [2]NodeId = undefined,
         literal_count: usize = 0,
         gather: ?ops.kernel_descriptor.GatherAddBias = null,
-        gather_inputs: [3]struct { shape: ml.graph.Shape, bytes: usize } = undefined,
+        norm_gradient: ?struct { rows: usize, dim: usize, eps: f32, workspace_bytes: usize } = null,
+        input_metadata: [4]struct { shape: ml.graph.Shape, bytes: usize } = undefined,
 
         fn accepts(self: *const @This(), binding: route.Binding, implementation: route.Implementation) bool {
             const output = self.outputs[0];
@@ -13195,13 +13184,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const need = owned.requirements;
             if (@as(*anyopaque, @ptrCast(self.compute)) != ctx or owned.policy_key != 1 or
                 owned.entry_node != self.nodes[0] or owned.covered_nodes.ptr != &self.nodes or
-                owned.covered_nodes.len != (if (self.rhs_scale != null) @as(usize, 3) else if (self.scale != null) 2 else self.operand_count - 1) or
+                owned.covered_nodes.len != (if (self.norm_gradient != null) @as(usize, 1) else if (self.rhs_scale != null) @as(usize, 3) else if (self.scale != null) 2 else self.operand_count - 1) or
                 owned.literal_nodes.len != self.literal_count or
                 (self.literal_count != 0 and owned.literal_nodes.ptr != &self.literal_nodes) or owned.input_nodes.ptr != &self.inputs or
                 owned.input_nodes.len != self.input_count or need.outputs.ptr != &self.outputs or need.outputs.len != 1 or
-                need.dispatch_workspace.byte_size != 0 or need.dispatch_workspace.host_byte_size != 0 or
+                need.dispatch_workspace.byte_size != (if (self.norm_gradient) |gradient| gradient.workspace_bytes else 0) or need.dispatch_workspace.host_byte_size != 0 or
                 need.preparation_workspace.byte_size != 0 or need.preparation_workspace.host_byte_size != 0 or
                 need.requires_execution_profile) return false;
+            if (self.norm_gradient) |gradient| return gradient.workspace_bytes != 0 and
+                metal_runtime.antfly_metal_norm_gradient_workspace_bytes(self.compute.provider_impl.raw_decode_runtime, gradient.rows, gradient.dim) == gradient.workspace_bytes;
             return if (self.gather != null)
                 metal_runtime.assignedGatherAddBiasAvailable(self.compute.provider_impl)
             else if (self.scale != null)
@@ -13214,8 +13205,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const self: *const @This() = @ptrCast(@alignCast(raw));
             if (request.policy_key != 1 or request.inputs.len != self.input_count) return false;
             for (request.inputs, 0..) |input, index| {
-                if (self.gather != null) {
-                    const metadata = self.gather_inputs[index];
+                if (self.gather != null or self.norm_gradient != null) {
+                    const metadata = self.input_metadata[index];
                     if (!acceptsDenseRegionInput(self.compute, input, request.implementation, metadata.shape, metadata.bytes)) return false;
                 } else if (!self.accepts(input, request.implementation)) return false;
             }
@@ -13234,6 +13225,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             _ = denseDeviceF32(request.outputs[0].tensor) orelse return error.PreparedRegionOutputMismatch;
             const output = &destination.metal_tensor.?;
             try self.compute.validateProjectionOutput(output.*, request.outputs[0].authority orelse return error.InvalidPhysicalStorageAuthority);
+            if (self.norm_gradient) |gradient| {
+                const scratch = denseDeviceF32(request.workspace orelse return error.PreparedRegionWorkspaceMismatch) orelse return error.PreparedRegionWorkspaceMismatch;
+                try self.compute.validateRegionWorkspace(scratch, gradient.workspace_bytes, &.{output.*});
+                for (inputs[0..self.operand_count]) |source| {
+                    if (source.device.?.ref.runtime != output.device.?.ref.runtime or projectionRangesOverlap(source, output.*) or projectionRangesOverlap(source, scratch)) return error.InvalidAssignedAlias;
+                }
+                if (!try metal_runtime.layerNormGradientInto(self.compute.provider_impl, inputs[0], inputs[1], inputs[3], output.*, gradient.rows, gradient.dim, gradient.eps, scratch)) return .declined_before_submission;
+                output.noteDeviceWrite();
+                return .completed;
+            }
             if (self.gather) |gather| {
                 if (!try metal_runtime.gatherAddBiasDeviceInto(self.compute.provider_impl, inputs[0..3].*, gather.rows, gather.cols, gather.index_count, output))
                     return .declined_before_submission;
@@ -13279,6 +13280,65 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
         const isPartitionMember = @import("../execution/region_schedule.zig").isPartitionMember;
 
+        fn appendNormGradient(compute: *MetalCompute, request: region.Prepare, id: NodeId, result: *std.ArrayList(region.Owned)) !void {
+            const graph = request.graph;
+            const node = graph.node(id);
+            const attrs = node.op.fused_layer_norm_backward;
+            if (node.num_inputs != 4 or attrs.dim == 0 or node.output_shape.dtype != .f32 or node.output_shape.rank() != 2) return;
+            const dim = attrs.dim;
+            const input = graph.node(node.inputs[0]).output_shape;
+            if (input.dtype != .f32 or input.rank() == 0 or input.dim(input.rank() - 1) != dim or
+                !input.eq(graph.node(node.inputs[3]).output_shape)) return;
+            const count = std.math.cast(usize, input.numElements() orelse return) orelse return;
+            if (count == 0 or count % dim != 0) return;
+            const rows = count / dim;
+            const bytes = metal_runtime.antfly_metal_norm_gradient_workspace_bytes(compute.provider_impl.raw_decode_runtime, rows, dim);
+            if (bytes == 0 or node.output_shape.dim(0) != rows + 2 or node.output_shape.dim(1) != dim) return;
+            const size = try std.math.mul(usize, (rows + 2) * dim, @sizeOf(f32));
+            var draft: @This() = .{
+                .allocator = request.allocator,
+                .compute = compute,
+                .outputs = .{.{ .node = id, .logical = node.output_shape, .bytes = size }},
+                .nodes = .{ id, ml.graph.null_node, ml.graph.null_node },
+                .operand_count = 4,
+                .elements = count,
+                .norm_gradient = .{ .rows = rows, .dim = dim, .eps = attrs.eps, .workspace_bytes = bytes },
+            };
+            for (node.getInputs(), 0..) |operand, n| {
+                if (operand >= request.node_facts.len) return;
+                const shape = graph.node(operand).output_shape;
+                if ((n == 1 or n == 2) and (shape.dtype != .f32 or shape.rank() != 1 or shape.dim(0) != dim)) return;
+                const payload = std.math.mul(usize, if (n == 1 or n == 2) dim else count, @sizeOf(f32)) catch return;
+                if (!acceptsDenseRegionInput(compute, request.node_facts[operand], request.implementation, shape, payload)) return;
+                const known = std.mem.indexOfScalar(NodeId, draft.inputs[0..draft.input_count], operand);
+                draft.operand_indices[n] = known orelse draft.input_count;
+                if (known == null) {
+                    draft.inputs[draft.input_count] = operand;
+                    draft.input_metadata[draft.input_count] = .{ .shape = shape, .bytes = payload };
+                    draft.input_count += 1;
+                }
+            }
+            const owner = try request.allocator.create(@This());
+            errdefer request.allocator.destroy(owner);
+            owner.* = draft;
+            try result.append(request.allocator, .{
+                .context = owner,
+                .implementation = request.implementation,
+                .key = id,
+                .policy_key = request.policy_key,
+                .covered_nodes = owner.nodes[0..1],
+                .input_nodes = owner.inputs[0..owner.input_count],
+                .entry_node = id,
+                .requirements = .{
+                    .outputs = &owner.outputs,
+                    .dispatch_workspace = .{ .byte_size = bytes, .alignment = @alignOf(f32) },
+                    .requires_execution_profile = false,
+                    .uncovered = .{},
+                },
+                .vtable = &table,
+            });
+        }
+
         fn appendGather(compute: *MetalCompute, request: region.Prepare, positions: []const u32, uses: []const u8, entry: NodeId, gather: ops.kernel_descriptor.GatherAddBias, result: *std.ArrayList(region.Owned)) !void {
             const graph = request.graph;
             if (!metal_runtime.assignedGatherAddBiasAvailable(compute.provider_impl) or
@@ -13304,7 +13364,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 draft.operand_indices[operand] = known orelse draft.input_count;
                 if (known == null) {
                     draft.inputs[draft.input_count] = input;
-                    draft.gather_inputs[draft.input_count] = .{ .shape = shape, .bytes = bytes };
+                    draft.input_metadata[draft.input_count] = .{ .shape = shape, .bytes = bytes };
                     draft.input_count += 1;
                 }
             }
@@ -13329,6 +13389,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const descriptor = ops.kernel_descriptor;
             const graph = request.graph;
             const allocator = request.allocator;
+            for (request.partition_nodes) |id| if (graph.node(id).op == .fused_layer_norm_backward) {
+                try appendNormGradient(compute, request, id, result);
+            };
             for (request.partition_nodes) |id| {
                 const node = graph.node(id);
                 if (node.op == .gather and descriptor.GatherAddBias.match(graph, id) != null) break;
@@ -14596,6 +14659,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 inline .gelu, .gelu_exact, .relu, .silu => |activation| (try metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, input, @backingInt(@field(ops.DecoderRuntimeActivationKind, @tagName(activation))), 1, descriptor.elements(), out_tensor)) != null,
                 inline else => |tag| (try metal_runtime.decoderRuntimeApplyPrimitiveUnaryInto(self.provider_impl, input, primitiveUnaryActivationKind(@field(HostUnaryOp, @tagName(tag))), out_tensor)) != null,
             },
+            .gelu_backward => |gradient| (try metal_runtime.decoderRuntimeApplyGeluBackward(self.provider_impl, .{
+                .input = input,
+                .upstream_grad = toBuf(request.inputs[1]).metal_tensor.?,
+                .dim = descriptor.elements(),
+                .exact = gradient.exact,
+                .output = out_tensor,
+            }, &self.timing_stats)) != null,
             .binary => |binary| blk: {
                 const rhs = toBuf(request.inputs[1]).metal_tensor.?;
                 break :blk switch (binary) {
@@ -20158,6 +20228,29 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.exportCtFromHostNative(&native_ctx, n_output, &out_shape);
     }
 
+    pub fn layerNormBackwardInto(cb: *const ops.ComputeBackend, input: CT, gamma: CT, dy: CT, output: CT, dim: usize, eps: f32) !?CT {
+        if (cb.kind() != .metal or dim == 0) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const x = denseDeviceF32(input) orelse return null;
+        const scale = denseDeviceF32(gamma) orelse return null;
+        const grad = denseDeviceF32(dy) orelse return null;
+        const target = denseDeviceF32(output) orelse return null;
+        if (target.isReadOnlyPhysical() or !std.mem.eql(i32, x.shape(), grad.shape()) or
+            x.elemCount() % dim != 0 or scale.elemCount() != dim) return null;
+        const rows = x.elemCount() / dim;
+        if (rows == 0 or target.ndim() != 2 or rows + 2 != @as(usize, @intCast(target.dim(0))) or
+            dim != @as(usize, @intCast(target.dim(1)))) return null;
+        if (target.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        for ([_]MetalTensor{ x, scale, grad }) |operand| {
+            if (operand.device.?.ref.runtime != target.device.?.ref.runtime) return null;
+            if (operand.deviceHandle() == target.deviceHandle() and kernel_geometry.byteRangesOverlap(operand.deviceByteOffset(), operand.deviceByteLen(), target.deviceByteOffset(), target.deviceByteLen())) return error.InvalidAssignedAlias;
+        }
+        if (!try metal_runtime.decoderRuntimeLayerNormBackwardF32(self.provider_impl, x, scale, grad, target, rows, dim, eps)) return null;
+        target.noteDeviceWrite();
+        return output;
+    }
+
     fn layerNormBackwardOp(ctx: *anyopaque, input: CT, gamma: CT, beta: CT, dy: CT, dim: usize, eps: f32) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         if (dim == 0) return error.InvalidTensorShape;
@@ -20179,9 +20272,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const runtime = self.provider_impl.raw_decode_runtime orelse break :device_path;
             const out_shape = [_]i32{ @intCast(rows + 2), @intCast(dim) };
             var out_mt = MetalTensor.deviceAllocate(@ptrCast(runtime), (rows + 2) * dim * @sizeOf(f32), .private, &out_shape) catch break :device_path;
-            const ok = metal_runtime.decoderRuntimeLayerNormBackwardF32(self.provider_impl, in_mt, gamma_mt, dy_mt, out_mt, rows, dim, eps) catch {
+            const ok = metal_runtime.decoderRuntimeLayerNormBackwardF32(self.provider_impl, in_mt, gamma_mt, dy_mt, out_mt, rows, dim, eps) catch |err| {
                 out_mt.deinit();
-                break :device_path;
+                return err;
             };
             if (ok) return self.takeTensor(out_mt);
             out_mt.deinit();
@@ -42359,6 +42452,24 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (output.deviceHandle() != base.deviceHandle() or output.deviceByteOffset() != offset or output.deviceByteLen() != assigned.slot.writable_bytes) return error.InvalidPhysicalStorageAuthority;
     }
 
+    fn validateRegionWorkspace(self: *MetalCompute, scratch: MetalTensor, bytes: usize, outputs: []const MetalTensor) !void {
+        const scratch_lease = scratch.physicalLease() orelse return error.InvalidPhysicalStorageAuthority;
+        const scratch_slot = scratch_lease.slot_authority orelse return error.InvalidPhysicalStorageAuthority;
+        if (scratch.isReadOnlyPhysical() or scratch_lease.backend.ptr != @as(*anyopaque, @ptrCast(self)) or
+            !acceptsPhysicalImplementation(scratch_lease.backend.vtable) or scratch_slot.byte_size < bytes or scratch.deviceByteLen() < bytes)
+            return error.InvalidPhysicalStorageAuthority;
+        const scratch_base = toBuf(scratch_lease.tensor).metal_tensor orelse return error.InvalidPhysicalStorageAuthority;
+        if (scratch.deviceHandle() != scratch_base.deviceHandle() or scratch.deviceByteOffset() < scratch_base.deviceByteOffset() or
+            scratch.deviceByteOffset() - scratch_base.deviceByteOffset() > scratch_lease.byte_size or
+            bytes > scratch_lease.byte_size - (scratch.deviceByteOffset() - scratch_base.deviceByteOffset())) return error.InvalidPhysicalStorageAuthority;
+        for (outputs) |output| {
+            const lease = output.physicalLease() orelse return error.InvalidPhysicalStorageAuthority;
+            const slot = lease.slot_authority orelse return error.InvalidPhysicalStorageAuthority;
+            if (slot.epoch != scratch_slot.epoch or slot.allocation == scratch_slot.allocation) return error.InvalidPhysicalStorageAuthority;
+            if (scratch.deviceHandle() == output.deviceHandle() and kernel_geometry.byteRangesOverlap(@intCast(scratch.deviceByteOffset()), bytes, @intCast(output.deviceByteOffset()), output.deviceByteLen())) return error.InvalidAssignedAlias;
+        }
+    }
+
     fn projectionRangesOverlap(left: MetalTensor, right: MetalTensor) bool {
         return left.deviceHandle() == right.deviceHandle() and
             kernel_geometry.byteRangesOverlap(@intCast(left.deviceByteOffset()), left.deviceByteLen(), @intCast(right.deviceByteOffset()), right.deviceByteLen());
@@ -42627,6 +42738,20 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }, &self.timing_stats)) orelse return null;
         errdefer self.retireTemporaryWorkspaceValue(&tensor);
         return self.ctFromOwnedMetalTensor(tensor);
+    }
+
+    pub fn geluBackwardInto(cb: *const ops.ComputeBackend, input: CT, dy: CT, output: CT, count: usize, exact: bool) !?CT {
+        if (cb.kind() != .metal) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        if (!self.assignedDecoderOutputLegal(output, &.{ input, dy }, count)) return null;
+        _ = (try metal_runtime.decoderRuntimeApplyGeluBackward(self.provider_impl, .{
+            .input = toBuf(input).metal_tensor.?,
+            .upstream_grad = toBuf(dy).metal_tensor.?,
+            .dim = count,
+            .exact = exact,
+            .output = toBuf(output).metal_tensor.?,
+        }, &self.timing_stats)) orelse return null;
+        return output;
     }
 
     fn decoderRuntimeApplyGeluBackwardOp(ctx: *anyopaque, request: *const ops.DecoderRuntimeApplyGeluBackwardRequest) anyerror!?CT {
@@ -49017,7 +49142,7 @@ test "metal_compute: disentangled relative attention backward matches native at 
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
 
     const allocator = std.testing.allocator;
-    const batch: usize = 1;
+    const batch: usize = 2;
     const seq_len = multi_simdgroup_seq_len;
     const num_heads = multi_simdgroup_num_heads;
     const head_dim = multi_simdgroup_head_dim;
@@ -49048,6 +49173,7 @@ test "metal_compute: disentangled relative attention backward matches native at 
     defer allocator.free(mask);
     @memset(mask, 1);
     mask[seq_len - 1] = 0;
+    mask[seq_len] = 0;
 
     const token_shape = [_]i32{ @intCast(batch * seq_len), @intCast(hidden) };
     const rel_shape = [_]i32{ @intCast(rel_rows), @intCast(hidden) };
@@ -50794,6 +50920,16 @@ test "metal_compute: LoRA backward returns device gradients" {
     try std.testing.expect(MetalCompute.debugHasDeviceTensor(&metal_cb, grads.grad_after_a));
     try std.testing.expect(MetalCompute.debugHasDeviceTensor(&metal_cb, grads.grad_a));
     try std.testing.expect(MetalCompute.debugHasDeviceTensor(&metal_cb, grads.grad_b));
+    const planes = [_]MetalTensor{
+        MetalCompute.toBuf(grads.grad_after_a).metal_tensor.?,
+        MetalCompute.toBuf(grads.grad_a).metal_tensor.?,
+        MetalCompute.toBuf(grads.grad_b).metal_tensor.?,
+    };
+    for (planes, 0..) |plane, index| {
+        try std.testing.expectEqual(planes[0].deviceHandle(), plane.deviceHandle());
+        try std.testing.expectEqual(@as(usize, 0), plane.deviceByteOffset() % 256);
+        for (planes[0..index]) |other| try std.testing.expect(!kernel_geometry.byteRangesOverlap(plane.deviceByteOffset(), plane.deviceByteLen(), other.deviceByteOffset(), other.deviceByteLen()));
+    }
     const grad_after_a = try metal_cb.toFloat32(grads.grad_after_a, allocator);
     defer allocator.free(grad_after_a);
     const grad_a = try metal_cb.toFloat32(grads.grad_a, allocator);
@@ -61272,20 +61408,23 @@ test "Metal authored layer norm backward scratch intervals include stats and par
     var output = try MetalTensor.deviceAllocate(@ptrCast(runtime), (rows + 2) * dim * @sizeOf(f32), .private, &out_shape);
     defer output.deinit();
     try cb.decoderRuntimeSubmitAndWaitFrame(); // checked upload completion, no readback
-    const before = @import("../backends/metal_telemetry.zig").memorySnapshot(true);
     var interval: @import("../backends/metal_telemetry.zig").BufferInterval = .{};
     interval.begin(true);
     defer _ = interval.finish(true);
     const purpose_before = interval.snapshot(true).?.purpose_live_bytes;
     try std.testing.expect(try metal_runtime_mod.decoderRuntimeLayerNormBackwardF32(compute.provider_impl, input, scale, gradient, output, rows, dim, 1e-6));
-    const owned = interval.finish(true).?;
-    try std.testing.expectEqual(@as(u64, 2), owned.owned_allocations);
-    try std.testing.expectEqual(@as(u64, 2), owned.owned_frees);
-    try std.testing.expectEqual(before[0], owned.live_bytes[0]);
-    try std.testing.expect(owned.interval_peak_bytes[1] > before[2]);
+    const cold = interval.finish(true).?;
     const command = @backingInt(@import("../execution/storage_accounting.zig").OwnedPurpose.command_workspace);
-    try std.testing.expectEqual(purpose_before[command], owned.purpose_live_bytes[command]);
-    try std.testing.expect(owned.purpose_interval_peak_bytes[command] > purpose_before[command]);
+    const stats_bytes = std.mem.alignForward(usize, rows * 2 * @sizeOf(f32), 256);
+    const chunks = std.math.divCeil(usize, rows, 64) catch unreachable;
+    try std.testing.expectEqual(@as(u64, 1), cold.owned_allocations);
+    try std.testing.expectEqual(@as(u64, 0), cold.owned_frees);
+    try std.testing.expect(cold.purpose_live_bytes[command] >= purpose_before[command] + stats_bytes + chunks * 2 * dim * @sizeOf(f32));
+    interval.begin(true);
+    try std.testing.expect(try metal_runtime_mod.decoderRuntimeLayerNormBackwardF32(compute.provider_impl, input, scale, gradient, output, rows, dim, 1e-6));
+    const warm = interval.finish(true).?;
+    try std.testing.expectEqual(@as(u64, 0), warm.owned_allocations);
+    try std.testing.expectEqual(cold.purpose_live_bytes[command], warm.purpose_live_bytes[command]);
     const actual = try output.toHostSlice();
     try std.testing.expectEqual(expected.len, actual.len);
     try std.testing.expect(auditMaxAbsDelta(expected, actual) <= 2e-4);

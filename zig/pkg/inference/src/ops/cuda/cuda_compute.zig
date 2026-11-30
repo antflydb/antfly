@@ -3378,7 +3378,7 @@ pub const CudaCompute = struct {
         if (!lightOnBf16VisionEnabled(cb)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         const compact = @import("encoder_block_bf16.zig");
-        _ = try compact.Layout.init(rows, hidden, intermediate, 0);
+        const layout = try compact.Layout.init(rows, hidden, intermediate, 0);
         if (!compact.validRowGeometry(rows, batch) or positions.len != try checkedMul(rows, 2)) return error.InvalidShape;
         if (!std.math.isFinite(eps) or eps <= 0 or !std.math.isFinite(theta) or theta <= 0) return error.InvalidShape;
         const input = tensorFromCt(input_ct);
@@ -3387,7 +3387,7 @@ pub const CudaCompute = struct {
         try ensureCount(input, count);
         if (input.buffer.ptr == 0 or input.buffer.len < try checkedMul(count, input.dtype.byteSize())) return error.InvalidShape;
         var w: [12]buffer_mod.DeviceBuffer = undefined;
-        var needs_bias_pack = false;
+        var bias_bytes: usize = 0;
         const weight_counts = [_]usize{ hidden, hidden, 3 * hidden * hidden, 3 * hidden, hidden * hidden, hidden, hidden, hidden, hidden * intermediate, intermediate, intermediate * hidden, hidden };
         for (weights, 0..) |weight, index| {
             const tensor = tensorFromCt(weight);
@@ -3405,7 +3405,8 @@ pub const CudaCompute = struct {
                 // loader. This profile explicitly rounds any F32 bias once.
                 if (index != 3 and index != 5 and index != 9 and index != 11) return error.UnsupportedTensorType;
                 try ensureF32(tensor);
-                needs_bias_pack = true;
+                if (tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(weight_counts[index], 4)) return error.InvalidShape;
+                bias_bytes = try std.math.add(usize, bias_bytes, try checkedMul(weight_counts[index], 2));
                 w[index] = tensor.buffer;
             }
         }
@@ -3423,26 +3424,18 @@ pub const CudaCompute = struct {
             if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return error.MemoryBudgetExceeded;
         }
         const vendor_workspace = try self.embedding_gemma2_cudnn_attention_scratch.acquire(&self.ctx, workspace_bytes);
-        const layout = try compact.Layout.init(rows, hidden, intermediate, 0);
-        var arena = try allocDeviceBuffer(self, layout.bytes);
-        defer releaseDeviceBuffer(self, &arena);
-        // Bias conversion is part of this block's checked working set. It
-        // creates no model-lifetime cache or unowned retained reservation.
-        const bias_counts = [_]usize{ hidden * 3, hidden, intermediate, hidden };
-        const bias_indices = [_]usize{ 3, 5, 9, 11 };
-        var bias_bytes: usize = 0;
-        for (bias_counts) |bias_count| bias_bytes = try std.math.add(usize, bias_bytes, try checkedMul(bias_count, 2));
-        var bias_pack = if (needs_bias_pack) try allocDeviceBuffer(self, bias_bytes) else buffer_mod.DeviceBuffer{};
-        defer releaseDeviceBuffer(self, &bias_pack);
-        var converted = buffer_mod.DeviceBuffer{};
-        defer releaseDeviceBuffer(self, &converted);
-        const source = if (input.dtype == .bf16) input.buffer else compact_input: {
-            converted = try allocDeviceBuffer(self, try checkedMul(count, 2));
-            break :compact_input converted;
-        };
         const cached = try cachedLightOnMropePositions(self, positions);
-        var position_buffer = cached orelse try allocDeviceBuffer(self, try checkedMul(positions.len, 4));
-        defer if (cached == null) releaseDeviceBuffer(self, &position_buffer);
+        const scratch_layout = try buffer_mod.WorkspaceLayout(4).init(.{
+            layout.bytes,
+            bias_bytes,
+            if (input.dtype == .f32) try checkedMul(count, 2) else 0,
+            if (cached == null) try checkedMul(positions.len, 4) else 0,
+        });
+        var backing = try allocOperationScratch(self, scratch_layout.bytes);
+        defer releaseDeviceBuffer(self, &backing);
+        const arena, const bias_pack, const converted, const local_positions = try scratch_layout.bind(backing);
+        const source = if (input.dtype == .bf16) input.buffer else converted;
+        const position_buffer = cached orelse local_positions;
         const shape = try allocShape2(self.allocator, rows, hidden);
         errdefer self.allocator.free(shape);
         var output = try allocDeviceBuffer(self, try checkedMul(count, 2));
@@ -3451,16 +3444,14 @@ pub const CudaCompute = struct {
         // on failure. A failed reduced-precision block cannot fall back.
         errdefer self.ctx.synchronize() catch {};
         var bias_offset: usize = 0;
-        for (bias_indices, bias_counts) |index, bias_count| {
+        for ([_]usize{ 3, 5, 9, 11 }) |index| {
             const tensor = tensorFromCt(weights[index]);
-            if (tensor.dtype == .f32) {
-                try ensureCount(tensor, bias_count);
-                if (tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(bias_count, 4)) return error.InvalidShape;
-                const destination = buffer_mod.DeviceBuffer{ .ptr = bias_pack.ptr + bias_offset, .len = bias_count * 2, .borrowed = true };
-                try self.kernels.launchF32ToBf16(&self.ctx, destination, tensor.buffer, bias_count);
-                w[index] = destination;
-            }
-            bias_offset += bias_count * 2;
+            if (tensor.dtype != .f32) continue;
+            const bias_count = weight_counts[index];
+            const destination = try bias_pack.borrowRange(bias_offset, bias_count * 2);
+            try self.kernels.launchF32ToBf16(&self.ctx, destination, tensor.buffer, bias_count);
+            w[index] = destination;
+            bias_offset += destination.len;
         }
         if (input.dtype == .f32) try self.kernels.launchF32ToBf16(&self.ctx, converted, input.buffer, count);
         if (cached == null) try copyFromHostTracked(self, position_buffer, std.mem.sliceAsBytes(positions));
@@ -3960,10 +3951,7 @@ pub const CudaCompute = struct {
         fn projectHead(self: *@This(), cb: *const ops.ComputeBackend, input_ct: CT, weight: CT, rows: usize) !CT {
             const owner = &self.compute.bounded_decode_graph;
             std.debug.assert(cb.ptr == @as(*anyopaque, @ptrCast(self.compute)));
-            // Without a separate bank, the stream workspace owns the
-            // projection's allocation and release in both execution modes.
-            const bank = self.head_destination orelse
-                return cb.linearNoBias(input_ct, weight, rows, owner.hidden, owner.vocab);
+            const bank = self.head_destination orelse return error.InvalidExecutionPlan;
             const bytes = try lightOnLinearOutputBytes(self.compute, tensorFromCt(weight), rows, owner.vocab);
             const destination = try bank.borrowRange(0, bytes);
             return cb.observeBackendEntry(.linear_no_bias, &linearNoBiasWithDestination, .{ self.compute, input_ct, weight, rows, owner.hidden, owner.vocab, false, @as(?buffer_mod.DeviceBuffer, destination) });
@@ -6246,7 +6234,7 @@ pub const CudaCompute = struct {
             try ensureCount(weight, hidden * width);
             if (weight.buffer.ptr == 0 or weight.buffer.len < hidden * width * 2) return error.InvalidShape;
         }
-        var staged = try allocDeviceBuffer(self, rows * hidden * 2);
+        var staged = try allocDecoderOperationScratch(self, rows, try checkedMul(try checkedMul(rows, hidden), 2));
         defer releaseDeviceBuffer(self, &staged);
         var result: [4]CT = undefined;
         var initialized: usize = 0;
@@ -6364,7 +6352,7 @@ pub const CudaCompute = struct {
             var arena = if (reuse_mixed)
                 try tensorFromCt(request.mixed).buffer.borrowRange(0, layout.total)
             else
-                try allocDeviceBuffer(self, layout.total);
+                try allocOperationScratch(self, layout.total);
             defer if (!reuse_mixed) releaseDeviceBuffer(self, &arena);
             var regions: [5]buffer_mod.DeviceBuffer = undefined;
             for (&regions, layout.offsets, layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
@@ -8272,8 +8260,6 @@ pub const CudaCompute = struct {
     fn appendAudioConstant(builder: *CacheFunding.Builder, key: []const u8, elements: usize) !void {
         try builder.add(try CacheFunding.Request.constantSpan(key, try checkedMul(elements, @sizeOf(f32))));
     }
-    /// Rebuilt under the actual Stage owner after every yield. Only an already
-    /// learned event layout can contribute an audio arena request.
     /// A single operation's mandatory scratch and its live output establish
     /// a lower bound for the encoder. Decline only when that bound cannot fit.
     fn audioWorkspaceLowerBoundFits(recipe: CacheFunding.AudioRecipe, segments: []const usize, rows: usize, base: AudioCacheBase) !bool {
@@ -17230,7 +17216,7 @@ fn tryFusedGateUpBf16(
         if (!q4_0CublasPrefillEligible(self, gate_weight, rows, in_dim, ffn) or
             !q4_0CublasPrefillEligible(self, up_weight, rows, in_dim, ffn)) return null;
         const half_bytes = boundedQ4PairHalfBytes(in_dim, ffn, gate_weight.elem_count, up_weight.elem_count) orelse return null;
-        temporary_weight = try allocDeviceBuffer(self, half_bytes * 2);
+        temporary_weight = try allocOperationScratch(self, half_bytes * 2);
         const gate_dense = buffer_mod.DeviceBuffer{ .ptr = temporary_weight.ptr, .len = half_bytes };
         const up_dense = buffer_mod.DeviceBuffer{ .ptr = temporary_weight.ptr + half_bytes, .len = half_bytes };
         try self.kernels.launchDequantQ4_0Bf16(&self.ctx, gate_dense, gate_weight.buffer, gate_weight.elem_count / 32);
@@ -17243,24 +17229,21 @@ fn tryFusedGateUpBf16(
     const workspace = cublasLtWorkspace(self);
     const two_ffn = try checkedMul(ffn, 2);
     const combined_count = try checkedMul(rows, two_ffn);
-    var combined_out = try allocDeviceBuffer(self, try checkedMul(combined_count, @sizeOf(f32)));
+    var combined_out = try allocOperationScratch(self, try checkedMul(combined_count, @sizeOf(f32)));
     // The activation kernel below consumes this buffer asynchronously.
     defer releaseDeviceBuffer(self, &combined_out);
     if (!try runCublasLtBf16Matmul(self, combined_out, input_bf16, combined, workspace, rows, in_dim, two_ffn)) return null;
     self.stats.bf16_cublaslt_linear_calls += 1;
 
-    const out_count = try checkedMul(rows, ffn);
-    const shape = try allocShape2(self.allocator, rows, ffn);
-    errdefer self.allocator.free(shape);
-    var dst = try allocDeviceBuffer(self, try checkedMul(out_count, @sizeOf(f32)));
-    errdefer discardUnpublishedDeviceBuffer(self, &dst);
-    try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, dst, combined_out, rows, ffn, @backingInt(activation));
+    var product = try OwnedF32Output.allocFfnIntermediate(self, rows, ffn);
+    defer product.deinit();
+    try self.kernels.launchActivationMultiplyFusedGateUpF32(&self.ctx, product.buffer, combined_out, rows, ffn, @backingInt(activation));
     self.stats.launch_elementwise += 1;
     if (self.stats.fused_gate_up_bf16_hits == 0) {
         std.log.info("cuda_fused_gate_up_bf16: status=active rows={d} in_dim={d} ffn={d}", .{ rows, in_dim, ffn });
     }
     self.stats.fused_gate_up_bf16_hits += 1;
-    return createTensor(self, dst, shape, out_count);
+    return product.intoTensor();
 }
 
 fn tryCublasLtF16LinearPair(
@@ -18620,7 +18603,7 @@ fn allocDeviceBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     return allocDeviceBufferOrdinary(self, len);
 }
 
-const ScopedBufferRole = enum { tensor, operation_scratch };
+const ScopedBufferRole = enum { tensor, operation_scratch, scalar_decode_scratch };
 
 fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
@@ -18628,11 +18611,19 @@ fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffe
     return allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
 }
 
+/// A one-row decode command can claim stable scratch from its first eager
+/// dispatch. Prefill keeps its larger transient storage outside the request's
+/// scalar command banks. Tensor results continue to carry their own leases.
+fn allocDecoderOperationScratch(self: *CudaCompute, rows: usize, bytes: usize) !buffer_mod.DeviceBuffer {
+    if (rows != 1 or self.execution_scope != null or bytes == 0) return allocOperationScratch(self, bytes);
+    return allocDeviceBufferWithRole(self, bytes, .required, .scalar_decode_scratch);
+}
+
 fn allocScopedDeviceBuffer(self: *CudaCompute, scope: *@import("../../execution/stream_workspace.zig").Scope, len: usize, comptime role: ScopedBufferRole) !buffer_mod.DeviceBuffer {
     if (scope.isBound()) return .{
         .ptr = switch (role) {
             .tensor => try scope.allocate(len),
-            .operation_scratch => try scope.allocateScratch(len),
+            .operation_scratch, .scalar_decode_scratch => try scope.allocateScratch(len),
         },
         .len = len,
         .borrowed = true,
@@ -18663,8 +18654,22 @@ fn allocDeviceBufferWithRole(self: *CudaCompute, len: usize, policy: TempAllocPo
     defer self.temp_buffer_mutex.unlock();
     if (self.temp_scan_profile.enabled) self.temp_scan_profile.sections[2].operations += 1;
     if (lock_sample) |sample| self.temp_scan_profile.end(2, sample, 0);
-    if (role == .operation_scratch and self.temp_arena_planner.observing) {
-        if (try borrowDecoderReplayScratchLocked(self, .operation, len, len)) |span| return span;
+    if (role != .tensor and self.temp_slot_config.configured_period == 0) {
+        if (role == .scalar_decode_scratch or self.temp_arena_planner.observing) {
+            // One scalar bank covers both ordinary and shared-layer FFN
+            // widths from the installed plan, including their F32 activations.
+            const reserve = if (role == .scalar_decode_scratch and self.gemma4_native_plan != null)
+                @max(len, try checkedMul(self.gemma4_native_plan.?.geometry.projection_input_width, @sizeOf(f32)))
+            else
+                len;
+            if (try borrowDecoderReplayScratchLocked(self, .operation, len, reserve)) |span| return span;
+        }
+        // No graph may retain an unfunded transient address. Ordinary
+        // execution can use the temporary cache without shifting the tensor
+        // result trace or requiring a learned ordinal for this command.
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)
+            return error.CudaGraphCaptureUnsafeTempAlloc;
+        return allocUnpinnedDeviceBufferUnlocked(self, len, self.temp_trace_seq, true, .scoped);
     }
     const seq = self.temp_trace_seq;
     const capture_requires_pinned = self.debug_cuda_graph_capture_active and cudaEffectiveTempSlotPeriod(self) != 0;
@@ -22054,16 +22059,28 @@ fn groupedAudioWorkspaceBytes(ctx: *anyopaque, physical: @import("../../executio
         },
         .f32_plan => |recipe| {
             if (self.ctx.info.compute_major < 8) return null;
-            // A new pack changes the generation used by Stage admission.
-            // Let the existing prepared route publish it before declaring.
+            if (recipe.packed_layers == 0) return 0;
+            if (!self.embedding_gemma2_policy.packed_projections) return null;
             const widths = [3]usize{ recipe.hidden, recipe.hidden, recipe.hidden };
+            const elements = try checkedMul(recipe.hidden, recipe.hidden);
+            const dims = [2]i64{ @intCast(recipe.hidden), @intCast(recipe.hidden) };
             for (0..recipe.blocks) |layer| {
                 if (recipe.packed_layers & (@as(u16, 1) << @intCast(layer)) == 0) continue;
                 var storage: [3][128]u8 = undefined;
                 const names = try audioPackedQkvNames(&storage, layer);
                 const request = try CudaCompute.packedNamedCacheRequest(&names, &widths, recipe.hidden);
-                const pack = self.embedding_gemma2_execution.findPacked(request.packed_weight.name.slice()) orelse return null;
-                if (pack.ptr == 0 or pack.len != request.packed_weight.bytes) return null;
+                if (self.embedding_gemma2_execution.findPacked(request.packed_weight.name.slice())) |pack| {
+                    if (pack.ptr == 0 or pack.len != request.packed_weight.bytes) return null;
+                    continue;
+                }
+                // The first ordinary run prepares this exact pack under Stage
+                // funding. It publishes the post-pack key before arena admission.
+                for (names) |name| {
+                    const weight = self.resident_weights.getPtr(name) orelse return null;
+                    if ((weight.dtype != .bf16 and weight.dtype != .f32) or weight.quant_type != null or weight.tc_quant != null or
+                        weight.elem_count != elements or !std.mem.eql(i64, weight.shape, &dims) or weight.buffer.ptr == 0 or
+                        weight.buffer.len < try checkedMul(elements, weight.dtype.byteSize())) return null;
+                }
             }
             return 0;
         },
@@ -22120,8 +22137,8 @@ fn groupedAudioWorkspaceBytes(ctx: *anyopaque, physical: @import("../../executio
     }
 }
 
-/// One actual warm invocation initializes caches; the next learns lifetimes.
-/// Capture uses only bounded arena addresses and validates every allocation/free.
+/// F32 warms the vendor plans before binding its declared arena. Dynamic
+/// callbacks may observe their first stable execution to obtain a plan.
 fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *anyopaque, run: *const fn (*anyopaque, []const CT) anyerror!CT, dispatch: ops.ComputeBackend.AudioDispatch) anyerror!?CT {
     const cleanup = dispatch.cleanup;
     const observation = @import("../../execution/runtime_observation.zig");
@@ -23090,13 +23107,23 @@ const OwnedF32Output = struct {
         return fromOwnedShapeDestination(compute, shape, count, bytes, null);
     }
     inline fn fromOwnedShapeDestination(compute: *CudaCompute, shape: []i64, count: usize, bytes: usize, destination: ?buffer_mod.DeviceBuffer) !@This() {
+        return allocate(compute, shape, count, bytes, destination, null);
+    }
+    /// Only the enclosing FFN consumes this activation. Its tensor header
+    /// carries the scratch lease until the down projection has been queued.
+    inline fn allocFfnIntermediate(compute: *CudaCompute, rows: usize, width: usize) !@This() {
+        const count = try checkedMul(rows, width);
+        const bytes = try checkedMul(count, @sizeOf(f32));
+        return allocate(compute, try allocShape2(compute.allocator, rows, width), count, bytes, null, rows);
+    }
+    inline fn allocate(compute: *CudaCompute, shape: []i64, count: usize, bytes: usize, destination: ?buffer_mod.DeviceBuffer, command_rows: ?usize) !@This() {
         errdefer compute.allocator.free(shape);
         const header = try compute.allocator.create(CudaTensor);
         errdefer compute.allocator.destroy(header);
         const buffer: buffer_mod.DeviceBuffer = if (destination) |assigned| blk: {
             if (assigned.ptr == 0 or assigned.len != bytes) return error.InvalidExecutionPlan;
             break :blk .{ .ptr = assigned.ptr, .len = assigned.len, .borrowed = true };
-        } else try allocDeviceBuffer(compute, bytes);
+        } else if (command_rows) |rows| try allocDecoderOperationScratch(compute, rows, bytes) else try allocDeviceBuffer(compute, bytes);
         return .{ .compute = compute, .shape = shape, .buffer = buffer, .count = count, .header = header, .owns_buffer = destination == null };
     }
     inline fn deinit(output: *@This()) void {
@@ -23470,7 +23497,7 @@ const SourceLinearTemporary = struct {
 
     fn acquireCachedOrDeclared(self: *CudaCompute, bytes: usize, capture: bool) !@This() {
         if (self.execution_scope == null and !self.source_linear_scratch.active and !capture)
-            return .{ .bank = try allocDeviceBuffer(self, bytes), .kind = .cached };
+            return .{ .bank = try allocOperationScratch(self, bytes), .kind = .cached };
         return acquireDeclared(self, bytes, bytes, capture);
     }
 
@@ -24233,7 +24260,7 @@ fn trainingSumSquaresManyF32Op(ctx: *anyopaque, inputs: []const ops.TrainingSumS
     return if (host.len == 1) host[0] else error.InvalidShape;
 }
 
-fn trainingSynchronizeOp(ctx: *anyopaque) anyerror!void {
+fn synchronizeOp(ctx: *anyopaque) anyerror!void {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     try synchronizeAndDrainDeferredDeviceFrees(self);
 }
@@ -26580,7 +26607,7 @@ fn q4_0CublasPrefillEligible(self: *const CudaCompute, weight: *const CudaTensor
 fn tryQ4VendorPrefill(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *const CudaTensor, weight: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
     if (!q4_0CublasPrefillEligible(self, weight, rows, in_dim, out_dim)) return false;
     const bytes = q4VendorPrefillBytes(self, weight, rows, in_dim, out_dim).?;
-    var dense = try allocDeviceBuffer(self, bytes);
+    var dense = try allocOperationScratch(self, bytes);
     defer releaseDeviceBuffer(self, &dense);
     try self.kernels.launchDequantQ4_0Bf16(&self.ctx, dense, weight.buffer, weight.elem_count / 32);
     if (!try tryCublasLtBf16Linear(self, dst, input, dense, rows, in_dim, out_dim)) return false;
@@ -26591,7 +26618,7 @@ fn tryQ4VendorPrefill(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, input: *
 fn tryQ4VendorPair(self: *CudaCompute, first: buffer_mod.DeviceBuffer, second: buffer_mod.DeviceBuffer, input: *const CudaTensor, a: *const CudaTensor, b: *const CudaTensor, rows: usize, in_dim: usize, out_dim: usize) !bool {
     if (!q4_0CublasPrefillEligible(self, a, rows, in_dim, out_dim) or !q4_0CublasPrefillEligible(self, b, rows, in_dim, out_dim)) return false;
     const half_bytes = boundedQ4PairHalfBytes(in_dim, out_dim, a.elem_count, b.elem_count) orelse return false;
-    var dense = try allocDeviceBuffer(self, half_bytes * 2);
+    var dense = try allocOperationScratch(self, half_bytes * 2);
     defer releaseDeviceBuffer(self, &dense);
     const lo = buffer_mod.DeviceBuffer{ .ptr = dense.ptr, .len = half_bytes };
     const hi = buffer_mod.DeviceBuffer{ .ptr = dense.ptr + half_bytes, .len = half_bytes };
@@ -27018,7 +27045,7 @@ fn linearBiasInto(self: *CudaCompute, device: buffer_mod.DeviceBuffer, input_ten
                 // Keep BF16 input values when falling back to the SIMT
                 // contraction; its activation operand has F32 storage.
                 const input_bytes = try checkedMul(try checkedMul(rows, in_dim), 4);
-                var rounded = try allocDeviceBuffer(self, input_bytes);
+                var rounded = try allocDecoderOperationScratch(self, rows, input_bytes);
                 defer releaseDeviceBuffer(self, &rounded);
                 try rounded.copyFromDevice(&self.ctx, input_tensor.buffer, input_bytes);
                 try self.gliner_bf16_full.round(&self.ctx, rounded, rows * in_dim);
@@ -30343,8 +30370,7 @@ fn linearNoBiasPairActivationQ4_0(
     if (weight_gate_tensor.elem_count != weight_expected or weight_up_tensor.elem_count != weight_expected) return error.InvalidShape;
     if (in_dim % 32 != 0) return error.InvalidShape;
 
-    const out_count = try checkedMul(rows, out_dim);
-    var output = try OwnedF32Output.alloc2(self, rows, out_dim, out_count);
+    var output = try OwnedF32Output.allocFfnIntermediate(self, rows, out_dim);
     defer output.deinit();
     const device = output.buffer;
 
@@ -36404,12 +36430,10 @@ fn tryFlorenceChannelTensorCore(self: *CudaCompute, qkv: *const CudaTensor, batc
     if (packed_bytes > 512 * 1024 * 1024) return null;
     const channels: usize = 32;
     const score_count = try checkedMul(try checkedMul(batch, groups), channels * channels);
-    var packed_qkv = try allocDeviceBuffer(self, packed_bytes);
-    defer releaseDeviceBuffer(self, &packed_qkv);
-    var scores = try allocDeviceBuffer(self, try checkedMul(score_count, 4));
-    defer releaseDeviceBuffer(self, &scores);
-    var probabilities = try allocDeviceBuffer(self, try checkedMul(score_count, 2));
-    defer releaseDeviceBuffer(self, &probabilities);
+    const layout = try buffer_mod.WorkspaceLayout(3).init(.{ packed_bytes, try checkedMul(score_count, 4), try checkedMul(score_count, 2) });
+    var scratch = try allocOperationScratch(self, layout.bytes);
+    defer releaseDeviceBuffer(self, &scratch);
+    const packed_qkv, const scores, const probabilities = try layout.bind(scratch);
     const shape = try allocShape2(self.allocator, rows, dim);
     errdefer self.allocator.free(shape);
     var output = try allocDeviceBuffer(self, try checkedMul(count, 4));
@@ -36492,7 +36516,7 @@ fn channelSelfAttention(
     }
 
     const score_count = try checkedMul(try checkedMul(batch, groups), try checkedMul(channels_per_group, channels_per_group));
-    var score_device = try allocDeviceBuffer(self, score_count * @sizeOf(f32));
+    var score_device = try allocOperationScratch(self, try checkedMul(score_count, @sizeOf(f32)));
     defer releaseDeviceBuffer(self, &score_device);
     op_start = monotonicNowNs();
     try self.kernels.launchChannelScoresSoftmaxF32(&self.ctx, score_device, qkv_tensor.buffer, batch, seq_len, dim, groups);
@@ -37767,6 +37791,14 @@ fn generatedE2BDownGgmlQ8_1KernelId(intermediate_size: usize) []const u8 {
     };
 }
 
+fn quantizedFfnScratchLayout(rows: usize, hidden: usize, intermediate: usize) !buffer_mod.WorkspaceLayout(2) {
+    if (rows == 0 or hidden == 0 or intermediate == 0 or hidden % 32 != 0 or intermediate % 32 != 0) return error.InvalidShape;
+    return buffer_mod.WorkspaceLayout(2).init(.{
+        try checkedMul(try checkedMul(rows, hidden / 32), 36),
+        try checkedMul(try checkedMul(rows, intermediate / 32), 36),
+    });
+}
+
 fn tryRunQ4_0Sm89GgmlQ8_1E2BFfn(
     ctx: *anyopaque,
     request: *const ops.RunGatedFfnResidualRequest,
@@ -37816,8 +37848,7 @@ fn tryRunQ4_0Sm89GgmlQ8_1E2BFfn(
     try ensureF32(input_tensor);
     if (input_tensor.elem_count != rows * request.hidden_size) return error.InvalidShape;
 
-    const hidden_q8_bytes = try checkedMul(try checkedMul(rows, request.hidden_size / 32), 36);
-    const activated_q8_bytes = try checkedMul(try checkedMul(rows, request.intermediate_size / 32), 36);
+    const layout = try quantizedFfnScratchLayout(rows, request.hidden_size, request.intermediate_size);
     const output_count = try checkedMul(rows, request.hidden_size);
     const shape = try allocShape2(self.allocator, rows, request.hidden_size);
     var shape_transferred = false;
@@ -37828,16 +37859,12 @@ fn tryRunQ4_0Sm89GgmlQ8_1E2BFfn(
     };
     var projected_transferred = false;
     defer if (!projected_transferred) releaseDeviceBuffer(self, &projected);
-    var hidden_storage = allocDeviceBuffer(self, hidden_q8_bytes) catch |err| switch (err) {
+    var scratch = allocDecoderOperationScratch(self, rows, layout.bytes) catch |err| switch (err) {
         error.CudaGraphCaptureUnsafeTempAlloc => return null,
         else => return err,
     };
-    defer releaseDeviceBuffer(self, &hidden_storage);
-    var activated_storage = allocDeviceBuffer(self, activated_q8_bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => return null,
-        else => return err,
-    };
-    defer releaseDeviceBuffer(self, &activated_storage);
+    defer releaseDeviceBuffer(self, &scratch);
+    const hidden_storage, const activated_storage = try layout.bind(scratch);
     const hidden_q8 = kernels_mod.GgmlQ8_1Buffer.init(hidden_storage);
     const activated_q8 = kernels_mod.GgmlQ8_1Buffer.init(activated_storage);
 
@@ -37983,14 +38010,14 @@ fn tryRunQ4_0GeneratedExactE2BFfn(
     const output_count = try checkedMul(rows, request.hidden_size);
     const shape = try allocShape2(self.allocator, rows, request.hidden_size);
     var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
+    defer if (!shape_owned) self.allocator.free(shape);
     var projected_device = allocDeviceBuffer(self, output_count * @sizeOf(f32)) catch |err| switch (err) {
         error.CudaGraphCaptureUnsafeTempAlloc => return null,
         else => return err,
     };
     var projected_owned = false;
-    errdefer if (!projected_owned) releaseDeviceBuffer(self, &projected_device);
-    var activated_device = allocDeviceBuffer(self, activated_count * @sizeOf(f32)) catch |err| switch (err) {
+    defer if (!projected_owned) releaseDeviceBuffer(self, &projected_device);
+    var activated_device = allocDecoderOperationScratch(self, rows, try checkedMul(activated_count, @sizeOf(f32))) catch |err| switch (err) {
         error.CudaGraphCaptureUnsafeTempAlloc => return null,
         else => return err,
     };
@@ -38159,49 +38186,24 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         weightBf16MirrorForRows(self, &up_slot.weight, rows) != null and
         weightBf16MirrorForRows(self, &down_slot.weight, rows) != null) return null;
 
-    const hidden_q8_blocks = request.hidden_size / 32;
-    const hidden_q8_bytes = try checkedMul(try checkedMul(rows, hidden_q8_blocks), 36);
-    const activated_q8_blocks = request.intermediate_size / 32;
-    const activated_q8_bytes = try checkedMul(try checkedMul(rows, activated_q8_blocks), 36);
+    const layout = try quantizedFfnScratchLayout(rows, request.hidden_size, request.intermediate_size);
     const out_count = try checkedMul(rows, request.hidden_size);
     const shape = try allocShape2(self.allocator, rows, request.hidden_size);
     var shape_owned = false;
-    errdefer if (!shape_owned) self.allocator.free(shape);
+    defer if (!shape_owned) self.allocator.free(shape);
     var projected_device = try allocDeviceBuffer(self, out_count * @sizeOf(f32));
     var projected_owned = false;
-    errdefer if (!projected_owned) discardUnpublishedDeviceBuffer(self, &projected_device);
+    defer if (!projected_owned) discardUnpublishedDeviceBuffer(self, &projected_device);
 
-    var q8_hidden = allocDeviceBuffer(self, hidden_q8_bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => {
-            releaseDeviceBuffer(self, &projected_device);
-            projected_owned = true;
-            self.allocator.free(shape);
-            shape_owned = true;
-            return null;
-        },
+    var scratch = allocDecoderOperationScratch(self, rows, layout.bytes) catch |err| switch (err) {
+        error.CudaGraphCaptureUnsafeTempAlloc => return null,
         else => return err,
     };
-    defer releaseDeviceBuffer(self, &q8_hidden);
-
-    var q8_activated = allocDeviceBuffer(self, activated_q8_bytes) catch |err| switch (err) {
-        error.CudaGraphCaptureUnsafeTempAlloc => {
-            releaseDeviceBuffer(self, &projected_device);
-            projected_owned = true;
-            self.allocator.free(shape);
-            shape_owned = true;
-            return null;
-        },
-        else => return err,
-    };
-    defer releaseDeviceBuffer(self, &q8_activated);
-
+    defer releaseDeviceBuffer(self, &scratch);
+    const q8_hidden, const q8_activated = try layout.bind(scratch);
     {
         self.kernels.launchQuantizeF32Q8_1Rows(&self.ctx, q8_hidden, input_tensor.buffer, rows, request.hidden_size) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
-                discardUnpublishedDeviceBuffer(self, &projected_device);
-                projected_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
                 return null;
             },
             else => return err,
@@ -38225,10 +38227,6 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
                 error.CudaKernelUnavailable, error.InvalidCudaState => {
                     if (pair_profile_scope) |*scope| scope.end();
                     self.stats.q4_0_generated_e2b_pair_only_fallbacks += 1;
-                    discardUnpublishedDeviceBuffer(self, &projected_device);
-                    projected_owned = true;
-                    self.allocator.free(shape);
-                    shape_owned = true;
                     return null;
                 },
                 else => {
@@ -38342,10 +38340,6 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         ) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 if (pair_profile_scope) |*scope| scope.end();
-                discardUnpublishedDeviceBuffer(self, &projected_device);
-                projected_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
                 return null;
             },
             else => {
@@ -38450,10 +38444,6 @@ fn tryRunQ4_0GateUpActivationQ8_1Precompute(
         self.kernels.launchLinearQ4_0Q8_1Tile4W8F32(&self.ctx, projected_device, q8_activated, down_slot.weight.buffer, rows, request.intermediate_size, request.hidden_size) catch |err| switch (err) {
             error.CudaKernelUnavailable, error.InvalidCudaState => {
                 if (down_profile_scope) |*scope| scope.end();
-                discardUnpublishedDeviceBuffer(self, &projected_device);
-                projected_owned = true;
-                self.allocator.free(shape);
-                shape_owned = true;
                 return null;
             },
             else => {
@@ -39643,7 +39633,7 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         maximum = @max(maximum, layout.total);
         row = end;
     }
-    var arena = try allocDeviceBuffer(self, maximum);
+    var arena = try allocOperationScratch(self, maximum);
     defer releaseDeviceBuffer(self, &arena);
     row = 0;
     while (row < a.queries) {
@@ -40094,7 +40084,7 @@ const vtable: ops.ComputeBackend.VTable = .{
     .trainingAccumulateF32 = &trainingAccumulateF32Op,
     .trainingAdamWManyF32 = &resident_structured.trainingAdamWManyF32,
     .trainingSumSquaresManyF32 = &trainingSumSquaresManyF32Op,
-    .trainingSynchronize = &trainingSynchronizeOp,
+    .synchronize = &synchronizeOp,
     .subtract = &primSubtractOp,
     .divide = &primDivideOp,
     .negate = &primNegateOp,
@@ -42614,6 +42604,7 @@ fn physicalReplayKernelSupportedOp(ctx: *anyopaque, descriptor: *const ops.kerne
         // A capture cannot freeze that check without an immutable proof.
         .gather => false,
         .add_mul_scalar => |attrs| !attrs.scale_before_add or platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_ADD_MUL_SCALAR_FUSION", true),
+        .gelu_backward => descriptor.hasMatchingGradientOperands(),
         .binary => descriptor.hasFlatBinaryOperands(),
         .transpose, .broadcast, .unary, .norm, .softmax, .rope, .reduction, .concat, .slice => true,
     };
@@ -43991,6 +43982,11 @@ fn runAssignedKernelOp(ctx: *anyopaque, request: ops.kernel_descriptor.Invocatio
         },
         .unary => |op| switch (op) {
             inline else => |tag| try self.kernels.launchElementwiseF32(&self.ctx, output.buffer, a.buffer, .{}, output.elem_count, @field(kernels_mod.ElementwiseOp, @tagName(tag))),
+        },
+        .gelu_backward => |gradient| {
+            if (!descriptor.hasMatchingGradientOperands()) return error.InvalidShape;
+            try self.kernels.launchElementwiseF32(&self.ctx, output.buffer, a.buffer, tensorFromCt(request.inputs[1]).buffer, output.elem_count, if (gradient.exact) .gelu_exact_backward else .gelu_backward);
+            if (gradient.exact) self.stats.exact_gelu_backward_calls += 1;
         },
         .binary => |op| {
             const b = tensorFromCt(request.inputs[1]);
@@ -45643,6 +45639,32 @@ test "CUDA Q8 projection input replays on one bank without allocation ordinals" 
     try std.testing.expectEqual(seq, compute.temp_trace_seq);
     try beginRequest(&compute);
     try std.testing.expectEqual(@as(usize, 0), observeDecoderReplayScratch(&compute).?.quantized_input_bytes);
+}
+
+test "CUDA scalar FFN scratch binds the first decode command before ordinal observation" {
+    var compute = metadataOnlyTestCompute();
+    compute.temp_slot_config.configured_period = 0;
+    compute.gemma4_request_replay_capacity = 128;
+    try std.testing.expect(!compute.temp_arena_planner.observing);
+    const layout = try quantizedFfnScratchLayout(1, 1536, 6144);
+    try std.testing.expectError(error.InvalidShape, quantizedFfnScratchLayout(1, 1535, 6144));
+    const resident = buffer_mod.DeviceBuffer{ .ptr = 0x10000, .len = layout.bytes };
+    compute.decoder_replay_scratch.banks[0].buffer = resident;
+    const trace = compute.temp_trace_seq;
+    var eager = try allocDecoderOperationScratch(&compute, 1, layout.bytes);
+    const input, const activation = try layout.bind(eager);
+    try std.testing.expectEqual(@as(usize, 48 * 36), input.len);
+    try std.testing.expectEqual(@as(usize, 192 * 36), activation.len);
+    try std.testing.expect(input.ptr + input.len <= activation.ptr);
+    try std.testing.expect(!compute.independentlyOwnedStagePlane(eager, eager.len));
+    releaseDeviceBuffer(&compute, &eager);
+    compute.debug_cuda_graph_capture_active = true;
+    var captured = try allocDecoderOperationScratch(&compute, 1, layout.bytes);
+    try std.testing.expectEqual(resident.ptr, captured.ptr);
+    try std.testing.expect(compute.capturing_command_banks.isSet(0));
+    try std.testing.expectError(error.CudaGraphCaptureUnsafeTempAlloc, allocDecoderOperationScratch(&compute, 1, layout.bytes));
+    releaseDeviceBuffer(&compute, &captured);
+    try std.testing.expectEqual(trace, compute.temp_trace_seq);
 }
 
 test "CUDA decoder operation scratch survives actual capture and nested loans retire independently" {
@@ -49707,25 +49729,12 @@ test "LightOnOCR3 CUDA graph warm input and wide head write their assigned buffe
     const plan = try a.create(workspace.Plan);
     defer a.destroy(plan);
     plan.* = .{};
-    {
-        var scope = workspace.Scope.observe(plan);
-        compute.execution_scope = &scope;
-        defer compute.execution_scope = null;
-        try claim.projectGreedyHead(&cb, &burst, packet_input, weight, 1);
-    }
-    try std.testing.expect(plan.finishNoOutput());
-    try std.testing.expect((try plan.layout(0)).bytes > 0);
-    const shared_embeddings = try burst.embedding(1);
-    defer cb.free(shared_embeddings);
-    const shared_actual = try cb.toFloat32(shared_embeddings, a);
-    defer a.free(shared_actual);
-    try std.testing.expectEqualSlices(f32, packet_actual, shared_actual);
+    try std.testing.expectError(error.InvalidExecutionPlan, claim.projectGreedyHead(&cb, &burst, packet_input, weight, 1));
 
     owner.storage_layout.?.metadata_bytes = metadata.len;
     owner.storage_layout.?.shared_head_workspace = .{ .offset = head_offset, .bytes = packet_bytes };
     claim.head_destination = try owner.bindExecutionStorage();
     try std.testing.expectEqual(metadata.ptr + head_offset, claim.head_destination.?.ptr);
-    plan.* = .{};
     try plan.declare(&.{}, null);
     var assigned = try workspace.Scope.bind(plan, try plan.layout(0), 0, 0);
     {
@@ -62571,6 +62580,33 @@ test "CUDA audio learning cache state uses actual warm no-plan eligibility and o
     compute.audio_plans.entries[0].owner = null;
     compute.audio_plans.entries[0].disabled = true;
     try std.testing.expect(!(try compute.cacheRequestState(request)).miss);
+}
+
+test "CUDA cold F32 audio declaration validates each source of the prospective packed projection" {
+    const a = std.testing.allocator;
+    var compute = metadataOnlyTestCompute();
+    compute.ctx.info.compute_major = 12;
+    compute.embedding_gemma2_policy.packed_projections = true;
+    defer compute.resident_weights.deinit(a);
+    var recipe = std.mem.zeroes(CudaCompute.CacheFunding.AudioRecipe);
+    recipe.hidden = 4;
+    recipe.blocks = 1;
+    recipe.packed_layers = 1;
+    var names: [3][128]u8 = undefined;
+    const weights = try audioPackedQkvNames(&names, 0);
+    var dims = [_]i64{ 4, 4 };
+    for (weights, 0..) |name, i| {
+        try std.testing.expect((try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe })) == null);
+        try compute.resident_weights.put(a, name, .{
+            .buffer = .{ .ptr = 0x1000 + 0x100 * i, .len = 64 },
+            .dtype = if (i == 0) .f32 else .bf16,
+            .shape = &dims,
+            .elem_count = 16,
+        });
+    }
+    try std.testing.expectEqual(@as(?usize, 0), try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe }));
+    compute.resident_weights.getPtr(weights[0]).?.buffer.len = 63;
+    try std.testing.expect((try groupedAudioWorkspaceBytes(&compute, .{ .f32_plan = recipe })) == null);
 }
 
 test "CUDA rejected audio declaration selects observed admission for its exact generation" {
