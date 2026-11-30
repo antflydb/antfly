@@ -758,8 +758,8 @@ same total invocation budget as streams that keep producing output.
 
 A database operator can keep the logical provider URL in existing recipes and
 configure a different HTTPS ingress for future inference. Set the following
-environment variable on each database worker that executes the affected work
-and restart those workers:
+environment variable on the API nodes that admit declarations and the workers
+that execute them, then restart those processes:
 
 ```sh
 ANTFLY_PROVIDER_EQUIVALENT_ROUTE="https://public.example/ai/v1 https://private.example/ai/v1"
@@ -793,7 +793,9 @@ installed across restarts. Admission logs a successful match as
 For example, an existing OCR reader with `provider: antfly`, a model pinned to
 a commit digest, and `url: https://public.example/ai/v1` can be submitted with
 the URL omitted when the instance default is `https://private.example/ai/v1`.
-Changing the prompt, auth reference, revision or another producer setting uses
+Embedding declarations can also pin the computation with the adapter’s 64-character
+lowercase hexadecimal `model_identity` digest. Changing the prompt, auth
+reference, revision or another producer setting uses
 ordinary catalog admission. A mutable model alias or a different deployment
 cannot establish equivalence through its model name. Use the existing logical
 recipe when an adapter cannot prove that a change is confined to transport.

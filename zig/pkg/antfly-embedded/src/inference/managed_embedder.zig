@@ -4025,16 +4025,6 @@ pub fn normalizeEmbeddingsIndexDimensionJsonForCatalogWithOptions(
     catalog_root: std.json.Value,
     options: InitOptions,
 ) !?[]u8 {
-    if (catalog_root == .object and value == .object and value.object.contains("embedder")) {
-        if (catalog_root.object.get(index_name)) |installed| {
-            if (try @import("../common/provider_transport_route.zig").managedDefault(options.inference_api_url, options.antfly_provider != null)) |route| {
-                if (try @import("../common/provider_recipe_migration.zig").sameEmbeddingOwner(alloc, installed, value, .{ .logical = route.logical, .transport = route.transport })) {
-                    std.log.info("provider index admission name={s} reuse=attested_ingress", .{index_name});
-                    return try std.json.Stringify.valueAlloc(alloc, installed, .{});
-                }
-            }
-        }
-    }
     return try normalizeEmbeddingsIndexDimensionJsonForCatalogInternal(
         alloc,
         index_name,
@@ -5578,7 +5568,9 @@ fn buildManagedEmbeddingEntry(
     else
         @constCast("");
     errdefer if (location.len > 0) alloc.free(location);
-    const base_url = if (semantic_binding) |binding|
+    const base_url = if (provider == .antfly and antfly_provider == null)
+        try remoteAntflyExecutionBaseUrl(alloc, embedder_cfg, options, semantic_binding, try @import("../common/provider_transport_route.zig").configured())
+    else if (semantic_binding) |binding|
         try alloc.dupe(u8, if (binding.embedded) "" else binding.endpoint)
     else switch (provider) {
         .cloudflare => try embeddings_types.cloudflare.baseUrl(alloc, embedder_cfg.account_id, if (embedder_cfg.url.len > 0) embedder_cfg.url else null),
@@ -5589,19 +5581,7 @@ fn buildManagedEmbeddingEntry(
         .cohere => try resolveCohereBaseUrl(alloc, embedder_cfg),
         .gemini => try resolveGeminiBaseUrl(alloc, embedder_cfg),
         .vertex => try resolveVertexBaseUrl(alloc, embedder_cfg, provider_region),
-        .antfly => if (antfly_provider != null)
-            try alloc.dupe(u8, "")
-        else blk: {
-            const bound = try @import("../common/provider_transport_route.zig").configured();
-            const logical = try resolveAntflyInferenceBaseUrl(alloc, embedder_cfg, options);
-            if (bound) |route| if (std.mem.eql(u8, logical, route.logical) and
-                sameAntflyInferenceEndpoint(route.transport, options.inference_api_url))
-            {
-                defer alloc.free(logical);
-                break :blk try alloc.dupe(u8, route.transport);
-            };
-            break :blk logical;
-        },
+        .antfly => try alloc.dupe(u8, ""),
     };
     errdefer alloc.free(base_url);
     const gateway_id = if (embedder_cfg.gateway_id) |id| try alloc.dupe(u8, id) else null;
@@ -7655,6 +7635,57 @@ fn resolveVertexLocation(alloc: std.mem.Allocator, embedder: embeddings_types.Co
 
 fn resolveVertexBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config, location: []const u8) ![]u8 {
     return try provider_defaults.vertexRegionalV1BaseAlloc(alloc, embedder.url, location);
+}
+
+fn remoteAntflyExecutionBaseUrl(
+    alloc: std.mem.Allocator,
+    embedder: embeddings_types.Config,
+    options: InitOptions,
+    stored: ?CatalogSemanticExecutionBinding,
+    route: ?httpx.EquivalentRoute,
+) ![]u8 {
+    // A catalog pin takes precedence over the worker's defaults. Choose the
+    // execution URL before deriving the credential, quota and capability keys.
+    const logical = if (stored) |binding| binding.endpoint else try resolveAntflyInferenceBaseUrl(alloc, embedder, options);
+    if (route) |r| {
+        if (std.mem.eql(u8, logical, r.logical) and sameAntflyInferenceEndpoint(r.transport, options.inference_api_url)) {
+            defer if (stored == null) alloc.free(logical);
+            return alloc.dupe(u8, r.transport);
+        }
+    }
+    return if (stored != null) alloc.dupe(u8, logical) else logical;
+}
+
+test "managed embedder selects an attested catalog endpoint before credential lookup" {
+    const a = std.testing.allocator;
+    const route = try httpx.EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1");
+    const stored = CatalogSemanticExecutionBinding{ .endpoint = @constCast(route.logical), .embedded = false, .region = "", .project_id = "" };
+    const cfg = embeddings_types.Config{ .provider = .antfly, .url = @constCast(route.logical) };
+    for ([_]?CatalogSemanticExecutionBinding{ stored, null }) |pin| {
+        const url = try remoteAntflyExecutionBaseUrl(a, cfg, .{ .inference_api_url = route.transport }, pin, route);
+        defer a.free(url);
+        try std.testing.expectEqualStrings(route.transport, url);
+        const unrelated = try remoteAntflyExecutionBaseUrl(a, cfg, .{ .inference_api_url = "https://other.test/ai/v1" }, pin, route);
+        defer a.free(unrelated);
+        try std.testing.expectEqualStrings(route.logical, unrelated);
+    }
+}
+
+test "managed embedder reopens an attested catalog endpoint with the rotated credential" {
+    // Exercise actual process configuration in an isolated test invocation.
+    const route = (try @import("../common/provider_transport_route.zig").configured()) orelse return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const model = "embed@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const identity = try std.json.Stringify.valueAlloc(a, .{ .version = 2, .provider = "antfly", .model = model, .endpoint = route.logical, .region = "", .request_format = "", .sparse = false, .input_type = "", .truncate = "" }, .{});
+    defer a.free(identity);
+    const catalog = try std.json.Stringify.valueAlloc(a, .{ .vectors = .{ .type = "embeddings", .field = "text", .dimension = 3, .embedder = .{ .provider = "antfly", .model = model }, .semantic_producer = identity } }, .{});
+    defer a.free(catalog);
+    var reopened = try ManagedEmbedder.initFromIndexesJsonWithOptions(a, catalog, .{ .inference_api_url = route.transport, .inference_api_key = "rotated-fixture" });
+    defer reopened.deinit();
+    try std.testing.expectEqualStrings(route.transport, reopened.entries[0].base_url);
+    const key = (try reopened.entries[0].api_key.?.resolveOwned(a, null)).?;
+    defer a.free(key);
+    try std.testing.expectEqualStrings("rotated-fixture", key);
 }
 
 fn resolveAntflyInferenceBaseUrl(alloc: std.mem.Allocator, embedder: embeddings_types.Config, options: InitOptions) ![]u8 {

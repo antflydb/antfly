@@ -34,10 +34,17 @@ fn stringField(v: Value, key: []const u8) ?[]const u8 {
     return if (val == .string) val.string else null;
 }
 
-fn modelIsPinned(model: []const u8) bool {
+fn modelIsPinned(adapter: Value, embedding: bool) bool {
+    const model = stringField(adapter, "model") orelse return false;
     // A leading @ names a connection. It is a separate credential and routing
     // scope, even when that connection serves the same revision.
     if (model.len == 0 or model[0] == '@' or std.mem.startsWith(u8, model, "connections/")) return false;
+    // The embedding adapter also enforces an independently pinned model digest.
+    if (embedding) if (stringField(adapter, "model_identity")) |digest| {
+        if (digest.len != 64) return false;
+        for (digest) |c| if (!std.ascii.isDigit(c) and !(c >= 'a' and c <= 'f')) return false;
+        return true;
+    };
     const pos = std.mem.lastIndexOfScalar(u8, model, '@') orelse return false;
     const revision = model[pos + 1 ..];
     if (pos == 0 or (revision.len != 40 and revision.len != 64)) return false;
@@ -51,9 +58,9 @@ fn endpointField(value: Value) []const u8 {
     return if (value == .object and value.object.contains("url")) "url" else "api_url";
 }
 
-fn compareProvider(prior: *Value, next: Value, binding: Binding, url_key: []const u8) bool {
+fn compareProvider(prior: *Value, next: Value, binding: Binding, url_key: []const u8, embedding: bool) bool {
     if (!eq(u8, stringField(prior.*, "provider") orelse return false, "antfly") or
-        !modelIsPinned(stringField(prior.*, "model") orelse return false) or
+        !modelIsPinned(prior.*, embedding) or
         !eq(u8, stringField(prior.*, url_key) orelse return false, binding.logical) or next != .object) return false;
     // Removing the leading URL cannot expose a different fallback URL or a
     // named connection. Each adapter uses different precedence for aliases.
@@ -70,8 +77,8 @@ fn compareProvider(prior: *Value, next: Value, binding: Binding, url_key: []cons
 }
 
 fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
-    if (eq(u8, kind, "embedding")) return compareProvider(prior, next, binding, if (prior.* == .object and prior.object.contains("endpoint")) "endpoint" else endpointField(prior.*));
-    if (eq(u8, kind, "chunk")) return compareProvider(prior, next, binding, "api_url");
+    if (eq(u8, kind, "embedding")) return compareProvider(prior, next, binding, if (prior.* == .object and prior.object.contains("endpoint")) "endpoint" else endpointField(prior.*), true);
+    if (eq(u8, kind, "chunk")) return compareProvider(prior, next, binding, "api_url", false);
     if (!eq(u8, kind, "asset") or prior.* != .object or next != .object) return false;
     const producer_type = stringField(prior.*, "type") orelse return false;
     const before = prior.object.getPtr("config") orelse return false;
@@ -85,46 +92,55 @@ fn adjust(prior: *Value, next: Value, kind: []const u8, binding: Binding) bool {
             if (previous.* != .object or updated != .object) continue;
             const old_provider = previous.object.getPtr(path[1]) orelse continue;
             const new_provider = updated.object.get(path[1]) orelse continue;
-            changed = compareProvider(old_provider, new_provider, binding, endpointField(old_provider.*)) or changed;
+            changed = compareProvider(old_provider, new_provider, binding, endpointField(old_provider.*), false) or changed;
         }
         return changed;
     }
     if (eq(u8, producer_type, "generator") and before.* == .object and after == .object) {
         if (before.object.getPtr("generator")) |generator| {
-            return compareProvider(generator, after.object.get("generator") orelse return false, binding, "url");
+            return compareProvider(generator, after.object.get("generator") orelse return false, binding, endpointField(generator.*), false);
         }
     }
     for ([_][]const u8{ "reader", "generator", "extractor", "transcriber" }) |tag| {
-        if (eq(u8, tag, producer_type)) return compareProvider(before, after, binding, endpointField(before.*));
+        if (eq(u8, tag, producer_type)) return compareProvider(before, after, binding, endpointField(before.*), false);
     }
     return false;
 }
 
-/// Work on a private parse of the installed index, then return the original
+/// Compare against a private view of the installed index and reuse its original
 /// declaration if every user-controlled setting matches. A changed dimension,
 /// source or index option must still go through ordinary DDL admission.
-pub fn sameEmbeddingOwner(alloc: std.mem.Allocator, installed: Value, requested: Value, binding: Binding) !bool {
+pub fn sameEmbeddingOwner(alloc: std.mem.Allocator, index_name: []const u8, installed: Value, requested: Value, binding: Binding) !bool {
     if (installed != .object or requested != .object) return false;
     if (!eq(u8, stringField(installed, "type") orelse return false, "embeddings")) return false;
     const current = requested.object.get("embedder") orelse return false;
     const prior = installed.object.get("embedder") orelse return false;
     if (prior != .object or prior.object.get(endpointField(prior)) == null) return false;
-    const copy = try std.json.Stringify.valueAlloc(alloc, installed, .{});
-    defer alloc.free(copy);
-    var parsed = try std.json.parseFromSlice(Value, alloc, copy, .{});
-    defer parsed.deinit();
-    if (!compareProvider(parsed.value.object.getPtr("embedder").?, current, binding, endpointField(prior))) return false;
+    // Only the index and adapter field maps are edited. All nested values
+    // remain borrowed from the request and catalog throughout the comparison.
+    var index = try installed.object.clone(alloc);
+    defer index.deinit(alloc);
+    var adapter = Value{ .object = try prior.object.clone(alloc) };
+    defer adapter.object.deinit(alloc);
+    if (!compareProvider(&adapter, current, binding, endpointField(prior), true)) return false;
+    index.getPtr("embedder").?.* = adapter;
     // These are assigned by catalog admission. Public callers cannot supply
     // them, and the original installed object retains them after comparison.
     for ([_][]const u8{ "semantic_producer", coverage_policy.incarnation_field, coverage_policy.legacy_coverage_incarnation_field }) |key| {
         if (requested.object.contains(key)) return false;
-        _ = parsed.value.object.orderedRemove(key);
+        _ = index.orderedRemove(key);
     }
+    // Older catalogs can carry the name solely in the enclosing map. The
+    // public index endpoint also inserts that same name in the declaration.
+    if (!index.contains("name")) if (requested.object.get("name")) |name| {
+        if (name != .string or !eq(u8, name.string, index_name)) return false;
+        try index.put(alloc, "name", name);
+    };
     // Admission can materialize a dimension omitted from the public request.
     // With an unchanged pinned computation and no new dimension declaration,
     // its previously measured value remains authoritative.
-    if (!requested.object.contains("dimension")) _ = parsed.value.object.orderedRemove("dimension");
-    return jsonEqual(parsed.value, requested);
+    if (!requested.object.contains("dimension")) _ = index.orderedRemove("dimension");
+    return jsonEqual(.{ .object = index }, requested);
 }
 
 pub fn equivalent(alloc: std.mem.Allocator, kind: []const u8, old: []const u8, new: []const u8, binding: Binding) !bool {
@@ -176,18 +192,37 @@ test "equivalent embedding owner preserves catalog identity only for an unchange
     var next = try std.json.parseFromSlice(Value, a, new, .{});
     defer next.deinit();
     const route = Binding{ .logical = "https://public.test/ai/v1", .transport = "https://private.test/ai/v1" };
-    try std.testing.expect(try sameEmbeddingOwner(a, old.value, next.value, route));
+    try std.testing.expect(try sameEmbeddingOwner(a, "vectors", old.value, next.value, route));
     const alias_raw = try std.mem.replaceOwned(u8, a, raw, "\"url\"", "\"api_url\"");
     defer a.free(alias_raw);
     var alias = try std.json.parseFromSlice(Value, a, alias_raw, .{});
     defer alias.deinit();
-    try std.testing.expect(try sameEmbeddingOwner(a, alias.value, next.value, route));
+    try std.testing.expect(try sameEmbeddingOwner(a, "vectors", alias.value, next.value, route));
     const shadowed = try std.mem.replaceOwned(u8, a, raw, "\"url\"", "\"api_url\":\"https://other.test/ai/v1\",\"url\"");
     defer a.free(shadowed);
     var ambiguous = try std.json.parseFromSlice(Value, a, shadowed, .{});
     defer ambiguous.deinit();
-    try std.testing.expect(!try sameEmbeddingOwner(a, ambiguous.value, next.value, route));
+    try std.testing.expect(!try sameEmbeddingOwner(a, "vectors", ambiguous.value, next.value, route));
 
+    try next.value.object.put(next.arena.allocator(), "name", .{ .string = "vectors" });
+    try std.testing.expect(try sameEmbeddingOwner(a, "vectors", old.value, next.value, route));
+    try std.testing.expect(!try sameEmbeddingOwner(a, "other", old.value, next.value, route));
     next.value.object.getPtr("dimension").?.* = .{ .integer = 4 };
-    try std.testing.expect(!try sameEmbeddingOwner(a, old.value, next.value, route));
+    try std.testing.expect(!try sameEmbeddingOwner(a, "vectors", old.value, next.value, route));
+}
+
+test "embedding digest and nested generator endpoint alias preserve pinned recipes" {
+    const a = std.testing.allocator;
+    const route = Binding{ .logical = "https://public.test/ai/v1", .transport = "https://private.test/ai/v1" };
+    const digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const pin = "\"model_identity\":\"" ++ digest ++ "\"";
+    const adapter = "\"provider\":\"antfly\",\"model\":\"latest\"," ++ pin;
+    const old = "{" ++ adapter ++ ",\"url\":\"https://public.test/ai/v1\"}";
+    const new = "{" ++ adapter ++ "}";
+    try std.testing.expect(try equivalent(a, "embedding", old, new, route));
+    const changed = try std.mem.replaceOwned(u8, a, new, digest, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    defer a.free(changed);
+    try std.testing.expect(!try equivalent(a, "embedding", old, changed, route));
+    const generator = "{\"type\":\"generator\",\"config\":{\"generator\":{\"provider\":\"antfly\",\"model\":\"m@" ++ "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" ++ "\"";
+    try std.testing.expect(try equivalent(a, "asset", generator ++ ",\"api_url\":\"https://public.test/ai/v1\"}}}", generator ++ "}}}", route));
 }

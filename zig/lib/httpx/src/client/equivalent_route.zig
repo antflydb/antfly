@@ -12,6 +12,8 @@ pub const EquivalentRoute = struct {
     pub fn init(logical: []const u8, transport: []const u8) !EquivalentRoute {
         try validateBase(logical);
         try validateBase(transport);
+        if (!std.mem.eql(u8, logical, transport) and (within(logical, transport) or within(transport, logical)))
+            return error.InvalidEquivalentRoute;
         return .{ .logical = logical, .transport = transport };
     }
 
@@ -29,7 +31,11 @@ pub const EquivalentRoute = struct {
             if (n == 0) return error.InvalidEquivalentRoute;
         }
         if (host.len == 0 or host.len > 253 or base[base.len - 1] == '/') return error.InvalidEquivalentRoute;
-        for (host) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '-') return error.InvalidEquivalentRoute;
+        var labels = std.mem.splitScalar(u8, if (host[host.len - 1] == '.') host[0 .. host.len - 1] else host, '.');
+        while (labels.next()) |label| {
+            if (label.len == 0 or label.len > 63 or label[0] == '-' or label[label.len - 1] == '-') return error.InvalidEquivalentRoute;
+            for (label) |c| if (!std.ascii.isAlphanumeric(c) and c != '-') return error.InvalidEquivalentRoute;
+        }
         try validatePath(base[path..]);
     }
 
@@ -42,18 +48,34 @@ pub const EquivalentRoute = struct {
         if (std.mem.indexOf(u8, path, "//") != null) return error.InvalidEquivalentRoute;
     }
 
-    pub fn matches(self: EquivalentRoute, url: []const u8) bool {
-        if (!std.mem.startsWith(u8, url, self.logical)) return false;
-        const suffix = url[self.logical.len..];
-        return suffix.len == 0 or suffix[0] == '/' or suffix[0] == '?';
+    fn within(base: []const u8, url: []const u8) bool {
+        if (!std.mem.startsWith(u8, url, base)) return false;
+        const suffix = url[base.len..];
+        return suffix.len == 0 or suffix[0] == '/' or suffix[0] == '?' or suffix[0] == '#';
     }
 
-    pub fn resolve(self: EquivalentRoute, alloc: std.mem.Allocator, url: []const u8) !?[]u8 {
-        if (!self.matches(url)) return null;
-        const suffix = url[self.logical.len..];
+    pub fn covers(self: EquivalentRoute, url: []const u8) bool {
+        return within(self.logical, url) or within(self.transport, url);
+    }
+
+    pub const Target = struct {
+        url: []const u8,
+        owned: ?[]u8 = null,
+    };
+
+    /// Adapters may already have selected the transport for credential lookup.
+    /// Both entry points require the same per-request transport policy.
+    pub fn resolve(self: EquivalentRoute, alloc: std.mem.Allocator, url: []const u8) !?Target {
+        const logical = within(self.logical, url);
+        if (!logical and !within(self.transport, url)) return null;
+        const suffix = url[if (logical) self.logical.len else self.transport.len..];
         if (std.mem.indexOfScalar(u8, suffix, '#') != null) return error.InvalidEquivalentRoute;
-        try validatePath(suffix[0 .. std.mem.indexOfScalar(u8, suffix, '?') orelse suffix.len]);
-        return try std.mem.concat(alloc, u8, &.{ self.transport, suffix });
+        const query = std.mem.indexOfScalar(u8, suffix, '?') orelse suffix.len;
+        try validatePath(suffix[0..query]);
+        for (suffix[query..]) |c| if (c <= ' ' or c == 0x7f) return error.InvalidEquivalentRoute;
+        if (!logical) return .{ .url = url };
+        const mapped = try std.mem.concat(alloc, u8, &.{ self.transport, suffix });
+        return .{ .url = mapped, .owned = mapped };
     }
 };
 
@@ -62,13 +84,13 @@ test "equivalent ingress preserves operations and queries within the logical API
     const route = try EquivalentRoute.init("https://public.example/ai/v1", "https://private.example/ai/v1");
     inline for (.{ "/read", "/embed", "/generate", "/extract", "/models?model=x%2Fy" }) |suffix| {
         const physical = (try route.resolve(a, "https://public.example/ai/v1" ++ suffix)).?;
-        defer a.free(physical);
-        try std.testing.expectEqualStrings("https://private.example/ai/v1" ++ suffix, physical);
+        defer a.free(physical.owned.?);
+        try std.testing.expectEqualStrings("https://private.example/ai/v1" ++ suffix, physical.url);
     }
     inline for (.{ "https://public.example/ai/v10/embed", "https://other.example/ai/v1/read" }) |url|
         try std.testing.expect((try route.resolve(a, url)) == null);
-    inline for (.{ "/../admin", "/%2e%2e/admin", "//admin", "/read#fragment" }) |suffix|
+    inline for (.{ "/../admin", "/%2e%2e/admin", "//admin", "/read#fragment", "#fragment" }) |suffix|
         try std.testing.expectError(error.InvalidEquivalentRoute, route.resolve(a, "https://public.example/ai/v1" ++ suffix));
-    inline for (.{ "http://b/api", "https://a@b/api", "https://a/api?secret=x", "https://a/" }) |base|
+    inline for (.{ "http://b/api", "https://a@b/api", "https://a/api?secret=x", "https://a/", "https://a..b/api", "https://-a/api" }) |base|
         try std.testing.expectError(error.InvalidEquivalentRoute, EquivalentRoute.init(base, route.transport));
 }

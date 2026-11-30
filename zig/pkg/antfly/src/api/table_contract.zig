@@ -2697,3 +2697,31 @@ test "PDF embedding input public contract rejects sparse consumers" {
     defer a.free(text);
     try indexes_api.validateArtifactEnrichmentsForTableIndexesJson(a, text);
 }
+
+test "artifact replacement preserves the dense and sparse index owner on public readmission" {
+    const a = std.testing.allocator;
+    const route = (try @import("antfly_local_sources").common_config.provider_transport_route.configured()) orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, route.transport, "https://new.review.test/ai/v1")) return error.SkipZigTest;
+    const model = "embed@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    for ([_]bool{ false, true }) |sparse| {
+        const proposal = try std.json.Stringify.valueAlloc(a, .{ .type = "embeddings", .field = "body", .sparse = sparse, .embedder = .{ .provider = "antfly", .model = model } }, .{});
+        defer a.free(proposal);
+        const request = try parseCreateIndexRequest(a, "vectors", proposal);
+        defer a.free(request);
+        var installed = try std.json.parseFromSlice(std.json.Value, a, proposal, .{});
+        defer installed.deinit();
+        const arena = installed.arena.allocator();
+        try installed.value.object.getPtr("embedder").?.object.put(arena, "url", .{ .string = route.logical });
+        if (!sparse) try installed.value.object.put(arena, "dimension", .{ .integer = 3 });
+        const identity = try @import("antfly_local_sources").inference_managed_embedder.embeddingSemanticProducerJsonAlloc(arena, installed.value);
+        try installed.value.object.put(arena, "semantic_producer", .{ .string = identity });
+        try installed.value.object.put(arena, "_index_incarnation", .{ .integer = 981 });
+        const catalog = try std.json.Stringify.valueAlloc(a, .{ .vectors = installed.value }, .{});
+        defer a.free(catalog);
+        const normalized = try table_index_config.normalizeManagedEmbeddingIndexDimensionForCatalogJsonWithOptions(a, "vectors", request, catalog, .{ .inference_api_url = route.transport });
+        defer a.free(normalized);
+        const original = try std.json.Stringify.valueAlloc(a, installed.value, .{});
+        defer a.free(original);
+        try std.testing.expectEqualStrings(original, normalized);
+    }
+}

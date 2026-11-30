@@ -1321,10 +1321,17 @@ pub const Client = struct {
         return self.requestToWriter(.GET, url, reqOpts, writer, progress_cb, progress_ctx);
     }
 
-    fn effectiveRouteAlloc(self: *Self, full_url: []const u8, depth: u32) !?[]u8 {
+    fn bindRequestAuthority(req: *Request) !void {
+        var buffer: [264]u8 = undefined;
+        const authority = try req.uri.httpAuthority(&buffer);
+        if (!std.ascii.eqlIgnoreCase(req.headers.get(HeaderName.HOST) orelse "", authority))
+            try req.headers.set(HeaderName.HOST, authority);
+    }
+
+    fn effectiveRouteAlloc(self: *Self, full_url: []const u8, depth: u32) !?EquivalentRoute.Target {
         const route = self.config.equivalent_route orelse return null;
         const physical = (try route.resolve(self.allocator, full_url)) orelse return null;
-        errdefer self.allocator.free(physical);
+        errdefer if (physical.owned) |owned| self.allocator.free(owned);
         if (depth != 0 or !self.config.verify_ssl) return error.InvalidEquivalentRoute;
         return physical;
     }
@@ -1339,8 +1346,8 @@ pub const Client = struct {
         const full_url = owned_url orelse url;
 
         const routed = try self.effectiveRouteAlloc(full_url, depth);
-        defer if (routed) |physical| self.allocator.free(physical);
-        var req = try Request.init(self.allocator, method, routed orelse full_url);
+        defer if (routed) |target| if (target.owned) |owned| self.allocator.free(owned);
+        var req = try Request.init(self.allocator, method, if (routed) |target| target.url else full_url);
         defer req.deinit();
         req.max_response_size = reqOpts.max_response_size;
         req.max_retries = reqOpts.max_retries;
@@ -1363,6 +1370,7 @@ pub const Client = struct {
             }
         }
 
+        if (routed != null) try bindRequestAuthority(&req);
         if (shouldSendConnectionClose(self.config) and !req.headers.contains(HeaderName.CONNECTION)) {
             try req.headers.set(HeaderName.CONNECTION, "close");
         }
@@ -1471,8 +1479,8 @@ pub const Client = struct {
         const full_url = owned_url orelse url;
 
         const routed = try self.effectiveRouteAlloc(full_url, depth);
-        defer if (routed) |physical| self.allocator.free(physical);
-        var req = try Request.init(self.allocator, method, routed orelse full_url);
+        defer if (routed) |target| if (target.owned) |owned| self.allocator.free(owned);
+        var req = try Request.init(self.allocator, method, if (routed) |target| target.url else full_url);
         defer req.deinit();
         req.max_response_size = reqOpts.max_response_size;
         req.max_retries = reqOpts.max_retries;
@@ -1495,6 +1503,7 @@ pub const Client = struct {
             }
         }
 
+        if (routed != null) try bindRequestAuthority(&req);
         if (shouldSendConnectionClose(self.config) and !req.headers.contains(HeaderName.CONNECTION)) {
             try req.headers.set(HeaderName.CONNECTION, "close");
         }
@@ -2890,7 +2899,8 @@ pub const Client = struct {
         else
             req.method.toString();
         const scheme = req.uri.scheme orelse "http";
-        const authority = req.uri.host orelse return error.InvalidUri;
+        var authority_buffer: [264]u8 = undefined;
+        const authority = try req.uri.httpAuthority(&authority_buffer);
         var path_buf = std.ArrayListUnmanaged(u8).empty;
         defer path_buf.deinit(self.allocator);
         const alw = arrayListWriter(&path_buf, self.allocator);
@@ -3229,7 +3239,7 @@ pub const Client = struct {
     /// body reader. The caller reads DATA frames as they arrive without
     /// waiting for END_STREAM. Requires multiplexed mode (recv_running=true).
     pub fn requestStream(self: *Self, req: *Request) !H2StreamResponse {
-        if (self.config.equivalent_route) |route| if (route.matches(req.uri.raw)) return error.ScopedRequestRequiresWriter;
+        if (self.config.equivalent_route) |route| if (route.covers(req.uri.raw)) return error.ScopedRequestRequiresWriter;
         if (req.body_stream != null) return error.StreamingRequestRequiresWriter;
         const host = req.uri.host orelse return error.InvalidUri;
         const is_tls = req.uri.isTls();
@@ -7848,11 +7858,15 @@ test "provider route binds buffered and streaming requests to the alternate TLS 
     });
     defer client.deinit();
     try client.addInterceptor(.{ .request_fn = Probe.observe });
-    const opts: RequestOptions = .{ .headers = &.{.{ "Authorization", "Bearer fixture" }} };
+    const opts: RequestOptions = .{ .headers = &.{ .{ "Authorization", "Bearer fixture" }, .{ "Host", "model.example" } } };
     var bytes: std.ArrayList(u8) = .empty;
     defer bytes.deinit(a);
     try std.testing.expectError(error.ObservedProviderRequest, client.get(logical ++ "/read", opts));
     try std.testing.expectError(error.ObservedProviderRequest, client.getToWriter(logical ++ "/read", opts, arrayListWriter(&bytes, a), null, null));
+    const selected = "https://private.example:8443/ai/v1/read";
+    try std.testing.expectError(error.ObservedProviderRequest, client.get(selected, opts));
+    try std.testing.expectError(error.InvalidEquivalentRoute, client.effectiveRouteAlloc(selected, 1));
     client.config.verify_ssl = false;
     try std.testing.expectError(error.InvalidEquivalentRoute, client.get(logical ++ "/read", opts));
+    try std.testing.expectError(error.InvalidEquivalentRoute, client.getToWriter(selected, opts, arrayListWriter(&bytes, a), null, null));
 }

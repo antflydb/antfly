@@ -96,17 +96,9 @@ pub const Request = struct {
         const uri = try Uri.parse(url);
         var headers = Headers.init(allocator);
 
-        if (uri.host) |host| {
-            const port = uri.effectivePort();
-            const is_default_port = (uri.isTls() and port == 443) or (!uri.isTls() and port == 80);
-            if (is_default_port) {
-                try headers.set(HeaderName.HOST, host);
-            } else {
-                var host_buf: [264]u8 = undefined;
-                const host_with_port = std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ host, port }) catch
-                    return error.HostNameTooLong;
-                try headers.set(HeaderName.HOST, host_with_port);
-            }
+        if (uri.host != null) {
+            var buffer: [264]u8 = undefined;
+            try headers.set(HeaderName.HOST, try uri.httpAuthority(&buffer));
         }
 
         return .{

@@ -907,6 +907,7 @@ const ModelsJob = struct {
         const io = job.io orelse fallback_io_impl.?.io();
         var client = httpx.Client.initWithConfig(alloc, io, .{
             .keep_alive = false,
+            .equivalent_route = try common_config.provider_transport_route.configured(),
             .retry_policy = .{ .max_retries = 0 },
             .request_cancellation = if (job.request_context != null) httpx.CancellationToken.fromCallback(job, cancelled) else null,
         });
