@@ -181,7 +181,7 @@ pub const Capture = struct {
             return;
         }
         const artifact = publication.guardedArtifactKey(key);
-        if (!artifact and !keys.isStoredSourceRowKey(key) and !keys.isTtlKey(key)) return;
+        if (!artifact and !keys.isStoredSourceRowKey(key) and !keys.isTtlKey(key) and !@import("db/artifact_seed_chunks.zig").isProducerInputKey(key)) return;
         if (self.staged) return error.RetainedEffectsMixedControl;
         if (!self.checked) {
             self.selected = try publication.authority(txn);
@@ -640,6 +640,35 @@ test "ordered artifact inventory input capture requires same transaction authori
         }
         try replacement.stage(&txn, false);
         try std.testing.expectError(error.NotFound, txn.get(&keys.primary_source_revision_key));
+
+        // Seed-only replacement and removal leave the primary row unchanged.
+        // An ordered producer which captured the preceding revision must lose
+        // its fence for both transitions.
+        const seeds = @import("db/artifact_seed_chunks.zig");
+        const seed_key = try seeds.keyAlloc(alloc, "doc", "chunks");
+        defer alloc.free(seed_key);
+        const origin_key = try seeds.assetKeyAlloc(alloc, "doc", "asset");
+        defer alloc.free(origin_key);
+        var previous = (try publication.inputRevision(&txn, namespace, "doc")).?;
+        for ([_]?[]const u8{ "accepted", null }, 15..) |value, index| {
+            var seed_capture: Capture = .{};
+            defer seed_capture.deinit(alloc);
+            try seed_capture.touch(alloc, &txn, origin_key, "origin");
+            try std.testing.expectEqual(@as(usize, 0), seed_capture.documents.count());
+            try seed_capture.touch(alloc, &txn, seed_key, value);
+            if (value) |bytes| try txn.put(seed_key, bytes) else try txn.delete(seed_key);
+            if (kind == .raft) {
+                var marker: [16]u8 = undefined;
+                std.mem.writeInt(u64, marker[0..8], 2, .little);
+                std.mem.writeInt(u64, marker[8..16], @intCast(index), .little);
+                try seed_capture.touch(alloc, &txn, &keys.ordered_document_applied_entry_key, &marker);
+            }
+            try seed_capture.stage(&txn, false);
+            const next = (try publication.inputRevision(&txn, namespace, "doc")).?;
+            try std.testing.expect(!std.meta.eql(previous, next));
+            try std.testing.expectEqualStrings("replacement", try txn.get(document));
+            previous = next;
+        }
     }
 }
 

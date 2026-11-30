@@ -36,6 +36,28 @@ const artifact_seeds = @import("artifact_seeds.zig");
 const magic = "antfly-seeded-chunks-v1\x00";
 const record_name_prefix = "\x00seeded-chunks\x00";
 
+/// These records are inputs consumed by producers independently of the primary
+/// document. Output-only provenance markers must not invalidate their own work.
+pub fn isProducerInputKey(key: []const u8) bool {
+    if (key.len == 0 or key[0] != internal_keys.user_namespace) return false;
+    const kind = (internal_keys.findComponentTerminator(key, 1) orelse return false) + 2;
+    if (kind >= key.len or key[kind] != internal_keys.asset_state_kind) return false;
+    const name = key[kind + 1 ..];
+    if (!std.mem.startsWith(u8, name, "\x00\xff")) return false;
+    inline for (.{ record_name_prefix, unit_record_name_prefix, vectors_record_name_prefix, partial_record_name_prefix, extraction_record_name_prefix }) |prefix| {
+        const encoded = comptime blk: {
+            var bytes: [internal_keys.encodedBodyLen(prefix)]u8 = undefined;
+            _ = internal_keys.encodeBody(&bytes, prefix);
+            break :blk bytes;
+        };
+        if (std.mem.startsWith(u8, name, &encoded)) {
+            const end = internal_keys.findComponentTerminator(name, encoded.len) orelse return false;
+            return end > encoded.len and end + 2 == name.len;
+        }
+    }
+    return false;
+}
+
 pub fn keyAlloc(alloc: Allocator, doc_key: []const u8, chunk_name: []const u8) ![]u8 {
     var list = std.ArrayListUnmanaged(u8).empty;
     defer list.deinit(alloc);
