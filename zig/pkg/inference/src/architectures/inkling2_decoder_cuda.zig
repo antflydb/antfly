@@ -780,6 +780,10 @@ pub const Request = struct {
     /// Run a token through all visits. The logit buffer is owned by the request.
     pub fn step(self: *Request, token: u32) ![]const f32 {
         try self.run(.{ .tokens = &.{token} }, 1, .logits);
+        return self.hostLogits();
+    }
+
+    fn hostLogits(self: *const Request) []const f32 {
         const bytes: []align(@alignOf(f32)) const u8 = @alignCast(self.logits.constBytes());
         return std.mem.bytesAsSlice(f32, bytes);
     }
@@ -863,18 +867,22 @@ pub const Request = struct {
     /// The shortlist certifies which rows may tie or beat an exact capped
     /// score. The returned index always comes from the original BF16 dot.
     pub fn stepGreedy(self: *Request, token: u32) !u32 {
-        if (self.shortlist_workspace.ptr == 0 or self.use_reference_head or !self.use_packed_weights) {
-            const logits = try self.step(token);
-            var best: usize = 0;
-            for (logits, 0..) |logit, index| {
-                if (!std.math.isFinite(logit)) return error.NonFiniteInkling2Logit;
-                if (logit > logits[best]) best = index;
-            }
-            return @intCast(best);
-        }
         var result: u32 = undefined;
-        try self.run(.{ .tokens = &.{token} }, 1, .{ .greedy = &result });
+        try self.run(.{ .tokens = &.{token} }, 1, .{ .greedy = .{
+            .result = &result,
+            .shortlist = self.shortlist_workspace.ptr != 0 and !self.use_reference_head and self.use_packed_weights,
+        } });
         return result;
+    }
+
+    fn bestHostToken(self: *const Request) !u32 {
+        const logits = self.hostLogits();
+        var best: usize = 0;
+        for (logits, 0..) |logit, index| {
+            if (!std.math.isFinite(logit)) return error.NonFiniteInkling2Logit;
+            if (logit > logits[best]) best = index;
+        }
+        return @intCast(best);
     }
 
     fn greedyToken(self: *const Request) !u32 {
@@ -921,7 +929,7 @@ pub const Request = struct {
     }
 
     const Input = union(enum) { tokens: []const u32, embedding: DeviceBuffer };
-    const Output = union(enum) { none, logits, greedy: *u32, verify: *Verification };
+    const Output = union(enum) { none, logits, greedy: struct { result: *u32, shortlist: bool }, verify: *Verification };
 
     pub const Verification = struct {
         ids: [dspark.block_rows]u32,
@@ -1089,8 +1097,9 @@ pub const Request = struct {
         var committed = rows;
         switch (output) {
             .none => {},
-            .greedy => try self.submitGreedy(),
-            .logits => {
+            .greedy, .logits => if (output == .greedy and output.greedy.shortlist) {
+                try self.submitGreedy();
+            } else {
                 const logits = self.get(.logits);
                 try self.projectLogits(logits, normalized);
                 try m.mix.softcap(ctx, logits, text.unpadded_vocab_size, text.final_logit_softcapping);
@@ -1112,9 +1121,9 @@ pub const Request = struct {
             try self.kv.requireFullAppend(committed);
             const done = try cache.Cache.Completion.wait(ctx);
             errdefer done.abort(&self.kv);
-            const selected = try self.greedyToken();
+            const selected = if (output.greedy.shortlist) try self.greedyToken() else try self.bestHostToken();
             done.commitFull(&self.kv);
-            output.greedy.* = selected;
+            output.greedy.result.* = selected;
         } else try self.kv.commitPrefix(committed);
         self.advanceCommittedState(committed);
     }
