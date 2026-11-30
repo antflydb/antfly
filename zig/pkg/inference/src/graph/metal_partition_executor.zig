@@ -22426,11 +22426,18 @@ test "Metal frame boundary promotes a partition export and preserves a foreign o
     const foreign = try host.fromFloat32Shape(&.{ 2, 3 }, &.{2});
     defer host.free(foreign);
     const source = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ -2, -3 }, &.{2}));
+    defer cb.free(source);
     var values: [2]?CT = .{ foreign, source };
+    // Independent buffers survive frame retirement without a copy.
+    try std.testing.expectEqual(@as(usize, 0), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
+    try std.testing.expectEqual(source, values[exported].?);
+    // The same data in a recyclable pool has a different custody contract.
+    const view = try metal_compute_mod.MetalCompute.ctFromPoolCtView(&cb, source, &.{2});
+    values[exported] = view;
     defer cb.free(values[exported].?);
     try std.testing.expectEqual(@as(usize, 1), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
     try std.testing.expectEqual(foreign, values[input].?);
-    try std.testing.expect(values[exported].? != source);
+    try std.testing.expect(values[exported].? != view);
     const result = try cb.toFloat32(values[exported].?, a);
     defer a.free(result);
     try std.testing.expectEqualSlices(f32, &.{ -2, -3 }, result);

@@ -150,6 +150,12 @@ pub fn maskedMean(comptime width: comptime_int, x: []const f32, mask: ?[]const b
     maskedMeanTyped(width, bool, x, mask, out, rows, dim);
 }
 pub fn maskedMeanTyped(comptime width: comptime_int, comptime Mask: type, x: []const f32, mask: ?[]const Mask, out: []f32, rows: usize, dim: usize) void {
+    _ = maskedMeanPrefix(width, Mask, x, mask, out, rows, dim, dim);
+}
+
+/// The output prefix may be narrower than the physical row. The return value
+/// lets callers that require at least one token distinguish an empty selection.
+pub fn maskedMeanPrefix(comptime width: comptime_int, comptime Mask: type, x: []const f32, mask: ?[]const Mask, out: []f32, rows: usize, stride: usize, dim: usize) bool {
     const Vec = @Vector(width, f32);
     @memset(out[0..dim], 0);
     // Preserve the production F32 count/divide contract.
@@ -163,13 +169,14 @@ pub fn maskedMeanTyped(comptime width: comptime_int, comptime Mask: type, x: []c
             }
         }
         count += 1;
-        const src = x[r * dim ..][0..dim];
+        const src = x[r * stride ..][0..dim];
         var c: usize = 0;
         while (c + width <= dim) : (c += width) out[c..][0..width].* = @as(Vec, out[c..][0..width].*) + @as(Vec, src[c..][0..width].*);
         while (c < dim) : (c += 1) out[c] += src[c];
     }
-    if (count == 0) return;
+    if (count == 0) return false;
     for (out[0..dim]) |*value| value.* /= count;
+    return true;
 }
 
 pub const MaskedMean = struct { name: []const u8, threads: u32 = 256 };

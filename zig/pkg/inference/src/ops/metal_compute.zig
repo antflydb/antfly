@@ -5018,7 +5018,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
         const view_byte_len = std.math.mul(usize, elem_count, @sizeOf(f32)) catch return error.OutOfMemory;
         if (view_byte_len > mt.deviceByteLen()) return error.InvalidTensorShape;
-        return self.takeTensor(try MetalTensor.deviceBorrowedChecked(runtime, handle, 0, view_byte_len, dims));
+        return self.takeTensor(try MetalTensor.deviceBorrowedChecked(runtime, handle, mt.deviceByteOffset(), view_byte_len, dims));
     }
 
     /// Elementwise `a*b` written IN PLACE into `out_ct` (a pooled view).

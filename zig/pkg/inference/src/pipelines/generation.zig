@@ -3340,7 +3340,8 @@ pub const NativeGenerationPipeline = struct {
                         const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
                         break :track try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
                     } else null;
-                    const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio) |track| &.{track} else audio_clips;
+                    const soundtrack_clip = [1]gemma4_projector.AudioInput{video_audio orelse undefined};
+                    const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio != null) &soundtrack_clip else audio_clips;
                     const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, video_audio != null) else null;
                     defer if (video_prompt) |text| allocator.free(text);
                     if (native_images) |*projected| try projected.prepareHost();

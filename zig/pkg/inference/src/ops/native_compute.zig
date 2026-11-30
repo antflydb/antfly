@@ -7953,6 +7953,7 @@ pub const vtable_impl: ComputeBackend.VTable = .{
     .drainPrefetchBudget = &drainPrefetchBudget,
     .embeddingLookup = &embeddingLookup,
     .takeRows = &takeRowsOp,
+    .maskedMeanBatch = &maskedMeanBatchOp,
     .linear = &linearOp,
     .linearPlanned = &linearPlannedOp,
     .linearNoBias = &linearNoBiasOp,
@@ -40881,6 +40882,16 @@ test "native splitLastDim3 preserves zero row and zero width outputs" {
             try std.testing.expectEqual(@as(usize, 0), getData(part).len);
         }
     }
+}
+
+fn maskedMeanBatchOp(ctx: *anyopaque, input: CT, mask: ?[]const i64, batch: usize, sequence: usize, width: usize, dimensions: usize, normalize: bool) anyerror!?CT {
+    const self: *NativeCompute = @ptrCast(@alignCast(ctx));
+    const view = try denseTensorView(self, input);
+    defer view.deinit(self.allocator);
+    const data = try @import("../execution/sequence_pool.zig").hostMaskedMeanBatch(self.allocator, view.data, mask, batch, sequence, width, dimensions, normalize);
+    const result = try self.makeOwnedBuf(data);
+    errdefer freeTensor(self, result);
+    return try self.withLogicalShape(result, &.{ @intCast(batch), @intCast(dimensions) });
 }
 
 fn takeRowsOp(ctx: *anyopaque, request: *const ops.TakeRowsRequest) anyerror!?CT {
