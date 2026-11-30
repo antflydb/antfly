@@ -28152,6 +28152,7 @@ fn runtimeGeneratedUnitCacheEntryBytes(entry: RuntimeGeneratedUnitCacheEntry) us
 
 fn runtimeDocumentExtractionUnitOwnedBytes(unit: document_extraction_mod.Unit) usize {
     var total = unit.unit_id.len;
+    if (unit.tables_json) |v| total = addUsizeSaturating(total, v.len);
     total = addUsizeSaturating(total, unit.unit_type.len);
     total = addUsizeSaturating(total, unit.text.len);
     total = addUsizeSaturating(total, unit.method.len);
@@ -28208,7 +28209,10 @@ fn cloneDocumentExtractionUnit(alloc: Allocator, unit: document_extraction_mod.U
     var transcript_spans: []document_extraction_mod.TranscriptSpan = if (unit.transcript_spans.len > 0) try alloc.dupe(document_extraction_mod.TranscriptSpan, unit.transcript_spans) else &.{};
     errdefer if (transcript_spans.len > 0) alloc.free(transcript_spans);
 
+    const tables_json = try cloneOptionalBytes(alloc, unit.tables_json);
+    errdefer if (tables_json) |v| alloc.free(v);
     const cloned = document_extraction_mod.Unit{
+        .tables_json = tables_json,
         .unit_id = unit_id.?,
         .unit_type = unit_type.?,
         .text = text.?,
