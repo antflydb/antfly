@@ -6369,12 +6369,12 @@ pub const CudaCompute = struct {
             // the ordinary immutable-input contract and separately owned arena.
             const reuse_mixed = consume_mixed and layout.total <= counts[0] * 4;
             var arena = if (reuse_mixed)
-                debertaWorkspaceRegion(tensorFromCt(request.mixed).buffer, 0, layout.total)
+                try tensorFromCt(request.mixed).buffer.borrowRange(0, layout.total)
             else
                 try allocDeviceBuffer(self, layout.total);
             defer if (!reuse_mixed) releaseDeviceBuffer(self, &arena);
             var regions: [5]buffer_mod.DeviceBuffer = undefined;
-            for (&regions, layout.offsets, layout.sizes) |*region, offset, size| region.* = debertaWorkspaceRegion(arena, offset, size);
+            for (&regions, layout.offsets, layout.sizes) |*region, offset, size| region.* = try arena.borrowRange(offset, size);
             try self.lighton_recurrent.prepareGlide(&self.ctx, pointers, n, vh);
             try self.glide_delta.run(&self.ctx, .{
                 .conv = pointers[4],
@@ -16024,7 +16024,7 @@ const AttentionWorkspace = struct {
     }
 };
 
-const deberta_materialized_workspace_alignment: usize = 256;
+const device_workspace_alignment: usize = 256;
 const default_deberta_materialized_workspace_limit_bytes: usize = 512 * 1024 * 1024;
 
 const DebertaMaterializedWorkspaceLayout = struct {
@@ -16041,12 +16041,12 @@ const DebertaMaterializedWorkspaceLayout = struct {
     total_bytes: usize,
 };
 
-fn alignDebertaWorkspaceOffset(value: usize) !usize {
-    return buffer_mod.ByteSpan.alignedEnd(value, deberta_materialized_workspace_alignment) catch error.InvalidShape;
+fn alignedWorkspaceSize(value: usize) !usize {
+    return buffer_mod.ByteSpan.alignedEnd(value, device_workspace_alignment) catch error.InvalidShape;
 }
 
-fn appendDebertaWorkspaceRegion(cursor: *usize, bytes: usize) !usize {
-    const span = buffer_mod.ByteSpan.append(cursor, bytes, deberta_materialized_workspace_alignment) catch return error.InvalidShape;
+fn appendWorkspaceRegion(cursor: *usize, bytes: usize) !usize {
+    const span = buffer_mod.ByteSpan.append(cursor, bytes, device_workspace_alignment) catch return error.InvalidShape;
     return span.offset;
 }
 
@@ -16059,16 +16059,16 @@ fn debertaMaterializedWorkspaceLayout(
     output_bytes: usize,
 ) !DebertaMaterializedWorkspaceLayout {
     var cursor: usize = 0;
-    const q_f16 = try appendDebertaWorkspaceRegion(&cursor, f16_count_bytes);
-    const k_f16 = try appendDebertaWorkspaceRegion(&cursor, f16_count_bytes);
-    const v_f16 = try appendDebertaWorkspaceRegion(&cursor, f16_count_bytes);
-    const q_r_f16 = try appendDebertaWorkspaceRegion(&cursor, f16_rel_bytes);
-    const k_r_f16 = try appendDebertaWorkspaceRegion(&cursor, f16_rel_bytes);
-    const content_scores = try appendDebertaWorkspaceRegion(&cursor, score_bytes);
-    const c2p_scores = try appendDebertaWorkspaceRegion(&cursor, rel_score_bytes);
-    const p2c_scores = try appendDebertaWorkspaceRegion(&cursor, rel_score_bytes);
-    const probabilities_f16 = try appendDebertaWorkspaceRegion(&cursor, probability_bytes);
-    const output_packed = try appendDebertaWorkspaceRegion(&cursor, output_bytes);
+    const q_f16 = try appendWorkspaceRegion(&cursor, f16_count_bytes);
+    const k_f16 = try appendWorkspaceRegion(&cursor, f16_count_bytes);
+    const v_f16 = try appendWorkspaceRegion(&cursor, f16_count_bytes);
+    const q_r_f16 = try appendWorkspaceRegion(&cursor, f16_rel_bytes);
+    const k_r_f16 = try appendWorkspaceRegion(&cursor, f16_rel_bytes);
+    const content_scores = try appendWorkspaceRegion(&cursor, score_bytes);
+    const c2p_scores = try appendWorkspaceRegion(&cursor, rel_score_bytes);
+    const p2c_scores = try appendWorkspaceRegion(&cursor, rel_score_bytes);
+    const probabilities_f16 = try appendWorkspaceRegion(&cursor, probability_bytes);
+    const output_packed = try appendWorkspaceRegion(&cursor, output_bytes);
     return .{
         .q_f16 = q_f16,
         .k_f16 = k_f16,
@@ -16080,7 +16080,7 @@ fn debertaMaterializedWorkspaceLayout(
         .p2c_scores = p2c_scores,
         .probabilities_f16 = probabilities_f16,
         .output_packed = output_packed,
-        .total_bytes = try alignDebertaWorkspaceOffset(cursor),
+        .total_bytes = try alignedWorkspaceSize(cursor),
     };
 }
 
@@ -16102,21 +16102,11 @@ fn debertaMaterializedWorkspaceLayoutForShape(batch: usize, seq_len: usize, num_
     );
 }
 
-fn debertaWorkspaceRegion(arena: buffer_mod.DeviceBuffer, offset: usize, bytes: usize) buffer_mod.DeviceBuffer {
-    std.debug.assert(offset <= arena.len and bytes <= arena.len - offset);
-    return .{ .ptr = arena.ptr + @as(u64, @intCast(offset)), .len = bytes };
-}
-
-fn cudaDebertaMaterializedWorkspaceLimitBytes(self: *const CudaCompute) usize {
-    const configured = if (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DEBERTA_MATERIALIZED_WORKSPACE_MB")) |mb|
+fn cudaDebertaMaterializedWorkspaceLimitBytes() usize {
+    return if (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_DEBERTA_MATERIALIZED_WORKSPACE_MB")) |mb|
         std.math.mul(usize, mb, 1024 * 1024) catch 0
     else
         default_deberta_materialized_workspace_limit_bytes;
-    const budget = self.run_budget orelse return configured;
-    const scratch_limit = budget.limits.scratch_limit_bytes;
-    if (scratch_limit == 0) return configured;
-    const remaining = scratch_limit -| budget.scratchTotalBytes();
-    return @min(configured, remaining);
 }
 
 fn debertaMaterializedAutoTarget(compute_major: i32, compute_minor: i32) bool {
@@ -16171,27 +16161,30 @@ fn tryDebertaMaterializedAttentionF16(
         probability_bytes,
         output_bytes,
     ) catch return false;
-    if (layout.total_bytes > cudaDebertaMaterializedWorkspaceLimitBytes(self)) {
+    if (layout.total_bytes > cudaDebertaMaterializedWorkspaceLimitBytes()) {
         self.stats.deberta_materialized_workspace_rejections += 1;
         return false;
     }
-    var command = (try AttentionWorkspace.optional(self, layout.total_bytes)) orelse return false;
+    var command = (try AttentionWorkspace.optional(self, layout.total_bytes)) orelse {
+        self.stats.deberta_materialized_workspace_rejections += 1;
+        return false;
+    };
     defer command.deinit(self);
     const arena = command.buffer;
     self.stats.deberta_materialized_workspace_peak_bytes = @max(
         self.stats.deberta_materialized_workspace_peak_bytes,
         layout.total_bytes,
     );
-    const q_f16 = debertaWorkspaceRegion(arena, layout.q_f16, f16_count_bytes);
-    const k_f16 = debertaWorkspaceRegion(arena, layout.k_f16, f16_count_bytes);
-    const v_f16 = debertaWorkspaceRegion(arena, layout.v_f16, f16_count_bytes);
-    const q_r_f16 = debertaWorkspaceRegion(arena, layout.q_r_f16, f16_rel_bytes);
-    const k_r_f16 = debertaWorkspaceRegion(arena, layout.k_r_f16, f16_rel_bytes);
-    const content_scores = debertaWorkspaceRegion(arena, layout.content_scores, score_bytes);
-    const c2p_scores = debertaWorkspaceRegion(arena, layout.c2p_scores, rel_score_bytes);
-    const p2c_scores = debertaWorkspaceRegion(arena, layout.p2c_scores, rel_score_bytes);
-    const probabilities_f16 = debertaWorkspaceRegion(arena, layout.probabilities_f16, probability_bytes);
-    const output_packed = debertaWorkspaceRegion(arena, layout.output_packed, output_bytes);
+    const q_f16 = try arena.borrowRange(layout.q_f16, f16_count_bytes);
+    const k_f16 = try arena.borrowRange(layout.k_f16, f16_count_bytes);
+    const v_f16 = try arena.borrowRange(layout.v_f16, f16_count_bytes);
+    const q_r_f16 = try arena.borrowRange(layout.q_r_f16, f16_rel_bytes);
+    const k_r_f16 = try arena.borrowRange(layout.k_r_f16, f16_rel_bytes);
+    const content_scores = try arena.borrowRange(layout.content_scores, score_bytes);
+    const c2p_scores = try arena.borrowRange(layout.c2p_scores, rel_score_bytes);
+    const p2c_scores = try arena.borrowRange(layout.p2c_scores, rel_score_bytes);
+    const probabilities_f16 = try arena.borrowRange(layout.probabilities_f16, probability_bytes);
+    const output_packed = try arena.borrowRange(layout.output_packed, output_bytes);
 
     const blas = &(self.cublaslt orelse return false);
     const workspace = cublasLtWorkspace(self);
@@ -16771,8 +16764,8 @@ fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasReq
     var first: usize = 0;
     while (first < rows) : (first += tile) {
         const count = @min(tile, rows - first);
-        const source = debertaWorkspaceRegion(input.buffer, first * hidden * 4, count * hidden * 4);
-        const target = debertaWorkspaceRegion(output.buffer, first * hidden * 4, count * hidden * 4);
+        const source = try input.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
+        const target = try output.buffer.borrowRange(first * hidden * 4, count * hidden * 4);
         try self.kernels.launchF32ToF16(&self.ctx, staged, source, count * hidden);
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, gate_values, staged, gate.buffer, workspace, count, hidden, intermediate);
         try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, up_values, staged, up.buffer, workspace, count, hidden, intermediate);
@@ -22936,13 +22929,13 @@ fn tensorCopySpan(tensor: *const CudaTensor) !buffer_mod.DeviceBuffer {
 /// Copy into the receiver's pre-admitted physical stage output. All device
 /// ordering, including recovery after a failed return fence, is shared with
 /// the ordinary allocating peer transfer.
-fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
+fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, _: ?CT) bool {
     const target = foreignTensorCopyTarget(to) orelse return false;
     return target.matches(foreignTensorCopyTarget(source) orelse return false);
 }
 
 fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
-    if (!canCopyPeerStage(to, source)) return false;
+    if (!canCopyPeerStage(to, source, value)) return false;
     const src = tensorFromCt(value);
     const dst = tensorFromCt(output);
     if (src.dtype != .f32 or dst.dtype != .f32 or src.quant_type != null or dst.quant_type != null or
@@ -32557,12 +32550,12 @@ fn tryReducedVisionCudnnInput(
     const count = try checkedMul(batch, try checkedMul(seq_len, try checkedMul(num_heads, head_dim)));
     const activation_bytes = try checkedMul(count, @sizeOf(u16));
     var cursor: usize = 0;
-    const q_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const k_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const v_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const o_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const workspace_offset = try appendDebertaWorkspaceRegion(&cursor, workspace_bytes);
-    const arena_bytes = try alignDebertaWorkspaceOffset(cursor);
+    const q_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const k_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const v_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const o_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const workspace_offset = try appendWorkspaceRegion(&cursor, workspace_bytes);
+    const arena_bytes = try alignedWorkspaceSize(cursor);
     if (self.run_budget) |budget| {
         const limit = budget.limits.scratch_limit_bytes;
         const growth = arena_bytes -| self.embedding_gemma2_cudnn_attention_scratch.buffer.len;
@@ -32572,11 +32565,11 @@ fn tryReducedVisionCudnnInput(
         if (reduced_seq2seq) return err;
         return null;
     };
-    const q_bf16 = debertaWorkspaceRegion(arena, q_offset, activation_bytes);
-    const k_bf16 = debertaWorkspaceRegion(arena, k_offset, activation_bytes);
-    const v_bf16 = debertaWorkspaceRegion(arena, v_offset, activation_bytes);
-    const o_bf16 = debertaWorkspaceRegion(arena, o_offset, activation_bytes);
-    const workspace = debertaWorkspaceRegion(arena, workspace_offset, workspace_bytes);
+    const q_bf16 = try arena.borrowRange(q_offset, activation_bytes);
+    const k_bf16 = try arena.borrowRange(k_offset, activation_bytes);
+    const v_bf16 = try arena.borrowRange(v_offset, activation_bytes);
+    const o_bf16 = try arena.borrowRange(o_offset, activation_bytes);
+    const workspace = try arena.borrowRange(workspace_offset, workspace_bytes);
 
     const shape = if (packed_qkv != null or rotary_qkv != null) try allocShape2(self.allocator, batch * seq_len, num_heads * head_dim) else try dupeShape(self.allocator, q_tensor.shape);
     errdefer self.allocator.free(shape);
@@ -32824,18 +32817,18 @@ fn sourceSpatialPool(self: *CudaCompute, input: *const CudaTensor, bias: buffer_
     defer output.deinit();
     var temporary = try SourceLinearTemporary.acquireDeclared(self, plan.bytes, plan.bytes, capture);
     defer temporary.deinit(self);
-    const weights = debertaWorkspaceRegion(temporary.bank, plan.weights.offset, plan.weights.bytes);
-    const values = debertaWorkspaceRegion(temporary.bank, plan.input.offset, plan.input.bytes);
-    const pooled = debertaWorkspaceRegion(temporary.bank, plan.result.offset, plan.result.bytes);
-    const workspace = debertaWorkspaceRegion(temporary.bank, plan.workspace.offset, plan.workspace.bytes);
+    const weights = try temporary.bank.borrowRange(plan.weights.offset, plan.weights.bytes);
+    const values = try temporary.bank.borrowRange(plan.input.offset, plan.input.bytes);
+    const pooled = try temporary.bank.borrowRange(plan.result.offset, plan.result.bytes);
+    const workspace = try temporary.bank.borrowRange(plan.workspace.offset, plan.workspace.bytes);
     var queued = false;
     errdefer if (queued) synchronizeAndDrainDeferredDeviceFrees(self) catch {};
     queued = true;
     try module.launchSpatialPoolGemmPhase(&self.ctx, weights, .{}, .{}, .{}, plan, .weights);
     const selected_bytes = try checkedMul(params.rows() / params.batch, try checkedMul(params.dim, 4));
     for (0..params.batch) |image| {
-        const source = debertaWorkspaceRegion(input.buffer, try checkedMul(image, plan.input.bytes), plan.input.bytes);
-        const result = debertaWorkspaceRegion(output.buffer, try checkedMul(image, selected_bytes), selected_bytes);
+        const source = try input.buffer.borrowRange(try checkedMul(image, plan.input.bytes), plan.input.bytes);
+        const result = try output.buffer.borrowRange(try checkedMul(image, selected_bytes), selected_bytes);
         try module.launchSpatialPoolGemmPhase(&self.ctx, values, source, .{}, .{}, plan, .input);
         // Preserve the actual source single-SGEMM N/T ABI and token-major
         // weight storage, not merely an equivalent M/N/K product.
@@ -33224,24 +33217,20 @@ fn sdpaEmbeddingGemma2Vision(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, batc
     const score_bytes = try checkedMul(score_elements, @sizeOf(f32));
     const probability_bytes = try checkedMul(score_elements, @sizeOf(u16));
     var cursor: usize = 0;
-    const q_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const k_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const v_offset = try appendDebertaWorkspaceRegion(&cursor, activation_bytes);
-    const scores_offset = try appendDebertaWorkspaceRegion(&cursor, score_bytes);
-    const probs_offset = try appendDebertaWorkspaceRegion(&cursor, probability_bytes);
-    const arena_bytes = try alignDebertaWorkspaceOffset(cursor);
-    if (self.run_budget) |budget| {
-        const limit = budget.limits.scratch_limit_bytes;
-        if (limit != 0 and arena_bytes > limit -| budget.scratchTotalBytes()) return null;
-    }
+    const q_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const k_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const v_offset = try appendWorkspaceRegion(&cursor, activation_bytes);
+    const scores_offset = try appendWorkspaceRegion(&cursor, score_bytes);
+    const probs_offset = try appendWorkspaceRegion(&cursor, probability_bytes);
+    const arena_bytes = try alignedWorkspaceSize(cursor);
     var command = (try AttentionWorkspace.optional(self, arena_bytes)) orelse return null;
     defer command.deinit(self);
     const arena = command.buffer;
-    const q_bf16 = debertaWorkspaceRegion(arena, q_offset, activation_bytes);
-    const k_bf16 = debertaWorkspaceRegion(arena, k_offset, activation_bytes);
-    const v_bf16 = debertaWorkspaceRegion(arena, v_offset, activation_bytes);
-    const scores = debertaWorkspaceRegion(arena, scores_offset, score_bytes);
-    const probs = debertaWorkspaceRegion(arena, probs_offset, probability_bytes);
+    const q_bf16 = try arena.borrowRange(q_offset, activation_bytes);
+    const k_bf16 = try arena.borrowRange(k_offset, activation_bytes);
+    const v_bf16 = try arena.borrowRange(v_offset, activation_bytes);
+    const scores = try arena.borrowRange(scores_offset, score_bytes);
+    const probs = try arena.borrowRange(probs_offset, probability_bytes);
     // Once the first conversion may have entered the stream, failures are
     // fail-closed errors rather than nullable declines. This prevents the
     // generic fallback from racing work that still references this arena.
@@ -36659,23 +36648,23 @@ fn tryFlorenceCudnnConv(self: *CudaCompute, output: buffer_mod.DeviceBuffer, inp
     const bias_bytes = try checkedMul(bias.elem_count, 2);
     const output_bytes = try checkedMul(out_count, 2);
     var cursor: usize = 0;
-    const input_offset = try appendDebertaWorkspaceRegion(&cursor, input_bytes);
-    const weight_offset = try appendDebertaWorkspaceRegion(&cursor, weight_bytes);
-    const bias_offset = try appendDebertaWorkspaceRegion(&cursor, bias_bytes);
-    const output_offset = try appendDebertaWorkspaceRegion(&cursor, output_bytes);
-    const workspace_offset = try appendDebertaWorkspaceRegion(&cursor, plan.workspace_bytes);
-    const bytes = try alignDebertaWorkspaceOffset(cursor);
+    const input_offset = try appendWorkspaceRegion(&cursor, input_bytes);
+    const weight_offset = try appendWorkspaceRegion(&cursor, weight_bytes);
+    const bias_offset = try appendWorkspaceRegion(&cursor, bias_bytes);
+    const output_offset = try appendWorkspaceRegion(&cursor, output_bytes);
+    const workspace_offset = try appendWorkspaceRegion(&cursor, plan.workspace_bytes);
+    const bytes = try alignedWorkspaceSize(cursor);
     if (self.run_budget) |budget| {
         const limit = budget.limits.scratch_limit_bytes;
         const growth = bytes -| self.embedding_gemma2_cudnn_attention_scratch.buffer.len;
         if (limit != 0 and growth > limit -| budget.scratchTotalBytes()) return false;
     }
     const arena = self.embedding_gemma2_cudnn_attention_scratch.acquire(&self.ctx, bytes) catch return false;
-    const x = debertaWorkspaceRegion(arena, input_offset, input_bytes);
-    const w = debertaWorkspaceRegion(arena, weight_offset, weight_bytes);
-    const b = debertaWorkspaceRegion(arena, bias_offset, bias_bytes);
-    const y = debertaWorkspaceRegion(arena, output_offset, output_bytes);
-    const workspace = debertaWorkspaceRegion(arena, workspace_offset, plan.workspace_bytes);
+    const x = try arena.borrowRange(input_offset, input_bytes);
+    const w = try arena.borrowRange(weight_offset, weight_bytes);
+    const b = try arena.borrowRange(bias_offset, bias_bytes);
+    const y = try arena.borrowRange(output_offset, output_bytes);
+    const workspace = try arena.borrowRange(workspace_offset, plan.workspace_bytes);
     // After the first cast, failure is fatal to this forward. Drain before
     // the caller can release its output; never replay a partially queued op.
     errdefer self.ctx.synchronize() catch {};
@@ -39599,7 +39588,7 @@ fn glideEncoderSegmentAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *
         const readout: usize = @intCast(r.query_positions[first]);
         if (pruned) {
             try self.kernels.launchFillF32(&self.ctx, tensorFromCt(row_query).buffer, length * width, 0);
-            const target = debertaWorkspaceRegion(tensorFromCt(row_query).buffer, readout * width * 4, width * 4);
+            const target = try tensorFromCt(row_query).buffer.borrowRange(readout * width * 4, width * 4);
             try copyFromDeviceTracked(self, target, tensorFromCt(q_view).buffer, width * 4);
         }
         const mask = try self.allocator.alloc(i64, length);
@@ -39608,8 +39597,8 @@ fn glideEncoderSegmentAttention(ctx: *anyopaque, q: CT, k: CT, v: CT, request: *
         const result = try encoderLocalAttention(self, row_query, k_view, v_view, mask, 1, length, r.num_heads, 64, @min(r.window, length));
         defer freeTensor(self, result);
         const bytes = (end - first) * width * 4;
-        const target = debertaWorkspaceRegion(tensorFromCt(output).buffer, first * width * 4, bytes);
-        const source = debertaWorkspaceRegion(tensorFromCt(result).buffer, if (pruned) readout * width * 4 else 0, bytes);
+        const target = try tensorFromCt(output).buffer.borrowRange(first * width * 4, bytes);
+        const source = try tensorFromCt(result).buffer.borrowRange(if (pruned) readout * width * 4 else 0, bytes);
         try copyFromDeviceTracked(self, target, source, bytes);
         first = end;
     }
@@ -39675,7 +39664,7 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
         const keys = ranges[1] - ranges[0];
         const layout = (try glideDenseLayout(a.num_heads, request.num_kv_heads, keys, end - row, request.workspace_limit_bytes)).?;
         var buffers: [6]buffer_mod.DeviceBuffer = undefined;
-        for (&buffers, layout.offsets, layout.sizes) |*buf, offset, size| buf.* = debertaWorkspaceRegion(arena, offset, size);
+        for (&buffers, layout.offsets, layout.sizes) |*buf, offset, size| buf.* = try arena.borrowRange(offset, size);
         var p = @import("glide_attention.zig").DenseParams{
             .q = tensorFromCt(q).buffer.ptr,
             .k = tensorFromCt(k).buffer.ptr,
@@ -39714,16 +39703,16 @@ fn glideDenseAttention(self: *CudaCompute, q: CT, k: CT, v: CT, output: CT, requ
             const probability_bytes = score_bytes / 2;
             const output_bytes = q_bytes * 2;
             for (0..request.num_kv_heads) |head| {
-                const query = debertaWorkspaceRegion(buffers[0], head * q_bytes, q_bytes);
-                const key = debertaWorkspaceRegion(buffers[1], head * kv_bytes, kv_bytes);
-                const scores = debertaWorkspaceRegion(buffers[3], head * score_bytes, score_bytes);
+                const query = try buffers[0].borrowRange(head * q_bytes, q_bytes);
+                const key = try buffers[1].borrowRange(head * kv_bytes, kv_bytes);
+                const scores = try buffers[3].borrowRange(head * score_bytes, score_bytes);
                 try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, scores, query, key, cublasLtWorkspace(self), group_rows, 256, layout.padded_keys);
             }
             try self.glide_attention.dense(&self.ctx, 2, p);
             for (0..request.num_kv_heads) |head| {
-                const probabilities = debertaWorkspaceRegion(buffers[4], head * probability_bytes, probability_bytes);
-                const value = debertaWorkspaceRegion(buffers[2], head * kv_bytes, kv_bytes);
-                const destination = debertaWorkspaceRegion(buffers[5], head * output_bytes, output_bytes);
+                const probabilities = try buffers[4].borrowRange(head * probability_bytes, probability_bytes);
+                const value = try buffers[2].borrowRange(head * kv_bytes, kv_bytes);
+                const destination = try buffers[5].borrowRange(head * output_bytes, output_bytes);
                 try self.cublaslt.?.matmulF16WeightF32Out(&self.ctx, destination, probabilities, value, cublasLtWorkspace(self), group_rows, layout.padded_keys, 256);
             }
             try self.glide_attention.dense(&self.ctx, 3, p);
@@ -40447,7 +40436,7 @@ test "deberta materialized workspace is aligned bounded and scales linearly with
         b8.probabilities_f16,
         b8.output_packed,
         b8.total_bytes,
-    }) |offset| try std.testing.expectEqual(@as(usize, 0), offset % deberta_materialized_workspace_alignment);
+    }) |offset| try std.testing.expectEqual(@as(usize, 0), offset % device_workspace_alignment);
     try std.testing.expect(b8.total_bytes < default_deberta_materialized_workspace_limit_bytes);
     try std.testing.expect(b32.total_bytes > default_deberta_materialized_workspace_limit_bytes);
     try std.testing.expect(b32.total_bytes >= b8.total_bytes * 4);

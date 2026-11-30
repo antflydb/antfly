@@ -26,6 +26,7 @@
 //   - preprocessor_config.json (mel spectrogram params)
 
 const stage_runtime = @import("../execution/encoder_decoder_runtime.zig");
+const RootInput = @import("../execution/owned_incremental_input.zig");
 const decoder_stage = @import("../execution/decoder_stage.zig");
 const pending_step = @import("../execution/decoder_pending_step.zig");
 const std = @import("std");
@@ -456,7 +457,6 @@ pub const TranscriptionPipeline = struct {
         mel_owned = false;
         var tensor_owned = true;
         defer if (tensor_owned) mel_tensor.deinit();
-        const RootInput = @import("../execution/owned_incremental_input.zig");
         var input_cleanup: RootInput.Cleanup = if (self.incremental_cleanup_contract == .no_enclosing_lanes)
             try RootInput.Cleanup.beginForPairWithoutEnclosingLanes(self.encoder, self.decoder, self.execution_control)
         else

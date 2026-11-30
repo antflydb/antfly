@@ -9724,10 +9724,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.takeTensor(try metal_tensor.retainedView(0, byte_len, shape));
     }
 
-    fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
+    fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: ?CT) bool {
         if (!isCanonicalVTable(to.vtable) or !isCanonicalVTable(source.vtable)) return false;
         const receiver: *MetalCompute = @ptrCast(@alignCast(to.ptr));
         const producer: *MetalCompute = @ptrCast(@alignCast(source.ptr));
+        if (value) |ct| {
+            const tensor = denseDeviceF32(ct) orelse return false;
+            if (tensor.device.?.ref.runtime != @as(?*anyopaque, @ptrCast(producer.provider_impl.raw_decode_runtime))) return false;
+        }
         return metal_runtime.antfly_metal_runtimes_share_device(receiver.provider_impl.raw_decode_runtime, producer.provider_impl.raw_decode_runtime);
     }
 
@@ -9748,7 +9752,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
-        if (!canCopyPeerStage(to, source)) return false;
+        if (!canCopyPeerStage(to, source, value)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(to.ptr));
         const other: *MetalCompute = @ptrCast(@alignCast(source.ptr));
         const src = denseDeviceF32(value) orelse return false;

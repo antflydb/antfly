@@ -25,7 +25,7 @@ pub const Result = struct { values: union(enum) { resident: session_mod.Resident
 const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
 const Route = enum { upload, download, peer, mapped_bridge, bridge };
 
-fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) ?Route {
+fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend, value: ?ops.CT) ?Route {
     if (source.ptr == target.ptr) return null;
     const producer = StageStorage.forBackend(source) orelse return null;
     const receiver = StageStorage.forBackend(target) orelse return null;
@@ -34,13 +34,13 @@ fn routeFor(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend
     if (target.vtable.kernels.?.physicalTensorView == null) return null;
     if (producer.domain == .host) return if (receiver.domain == .device and write) .upload else null;
     if (receiver.domain == .host) return if (read) .download else null;
-    if (receiver.peer) |peer| if (peer.accepts(target, source)) return .peer;
+    if (receiver.peer) |peer| if (peer.accepts(target, source, value)) return .peer;
     if (read and receiver.gatherIntoMappedStorage != null) return .mapped_bridge;
     return if (read and write) .bridge else null;
 }
 
 pub fn supported(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-    return routeFor(source, target) != null;
+    return routeFor(source, target, null) != null;
 }
 
 /// Publish one destination-owned encoder activation for the entire decoder
@@ -51,7 +51,8 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const storage = @import("../ops/physical_storage.zig");
     const shared = decoder.shared_compute_context orelse return null;
     const target = shared.stableBackend();
-    const route = routeFor(source.backend, target) orelse return null;
+    if (source.outputs.len != 1) return error.InvalidStageShape;
+    const route = routeFor(source.backend, target, source.outputs[0]) orelse return null;
     const bridge = route == .bridge;
     if (bridge and target.operationToken() != null) return null;
     if ((bridge or route == .mapped_bridge) and
@@ -61,7 +62,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const kernels = target.vtable.kernels orelse return null;
     const view = kernels.physicalTensorView orelse return null;
     var dimensions: [@import("ml").graph.shape.max_rank]i32 = undefined;
-    if (source.outputs.len != 1 or shape.len == 0 or shape.len > dimensions.len) return error.InvalidStageShape;
+    if (shape.len == 0 or shape.len > dimensions.len) return error.InvalidStageShape;
     var bytes: usize = @sizeOf(f32);
     for (shape, dimensions[0..shape.len]) |dim, *out| {
         if (dim <= 0) return error.InvalidStageShape;
@@ -120,6 +121,14 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
         defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
         defer bank.release();
+        var view_created = false;
+        defer if (view_created and !published) target.free(handles[0]);
+        // Even an error while gathering directly into the lease can follow
+        // submission. Drain both operations before dropping either owner.
+        errdefer {
+            to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+            from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        }
         if ((bank.backing_byte_size orelse break :receiver) > bound) return error.PhysicalStorageExceededReservation;
         if (mapped_gather and !try receiver.gatherIntoMappedStorage.?(bank, source.backend, source.outputs[0])) break :receiver;
         if (download) {
@@ -133,13 +142,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
             if (download) return error.InvalidPhysicalStorageReservation;
             break :receiver;
         };
-        defer if (!published) target.free(handles[0]);
-        // A submission error can follow an accepted copy. Drain the operations
-        // before either tensor's error cleanup can return its backing.
-        errdefer {
-            to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        }
+        view_created = true;
         const copied = if (mapped_gather) true else if (host_source) |data| uploaded: {
             try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
             break :uploaded true;

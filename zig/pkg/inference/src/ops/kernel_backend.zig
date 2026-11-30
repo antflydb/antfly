@@ -84,7 +84,9 @@ pub const StageStorage = struct {
     /// Gather logical F32 rows directly into the fresh CPU-writable receiver lease.
     gatherIntoMappedStorage: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
     peer: ?struct {
-        accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend) bool,
+        /// A null value checks the provider pair before encoder execution.
+        /// The published value permits a metadata-only layout check.
+        accepts: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, ?CT) bool,
         copy: *const fn (*const ops.ComputeBackend, *const ops.ComputeBackend, CT, CT) anyerror!bool,
     } = null,
 
