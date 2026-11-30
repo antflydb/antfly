@@ -1070,6 +1070,8 @@ pub const Runtime = struct {
         if (self.context.routes.graph_runtime or
             self.context.routes.compiled_partition or self.context.routes.draft or self.context.routes.prompt_cache)
             return error.UnsupportedCompactionQueryRoute;
+        const receiver = if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) else null;
+        if (options.repeat_mode != .reference and receiver == null) return error.UnsupportedCompactionQueryRoute;
         // Graph and pinned-temporary state belongs to the live request. Never
         // reset it or accidentally capture pointers to short-lived shadow KV.
         const replay = platform.env.getenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY") orelse "off";
@@ -1078,8 +1080,6 @@ pub const Runtime = struct {
             (platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_TEMP_SLOT_PERIOD") orelse 0) != 0 or
             platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_TEMP_ARENA_AUTOPLAN"))
             return error.UnsupportedCompactionQueryReplay;
-        const receiver = if (comptime build_options.enable_cuda) cuda_compute.CudaCompute.attentionMatchReceiver(self.context.backend) else null;
-        if (options.repeat_mode != .reference and receiver == null) return error.UnsupportedCompactionQueryRoute;
         const dtype = self.context.kv_dtype orelse return error.UnsupportedCompactionQueryDType;
         if (dtype != .f16 and dtype != .f32) return error.UnsupportedCompactionQueryDType;
         if (options.repeat_mode != .reference and dtype != .f16) return error.UnsupportedCompactionQueryDType;

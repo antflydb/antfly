@@ -7945,8 +7945,7 @@ fn archRunLayaDecisions(ptr: *anyopaque, inputs: []const Tensor, allocator: std.
     var cb = try makeComputeBackend(self, allocator, null);
     cb.execution_control = control;
     defer cb.deinit();
-    const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-    return try @import("../ops/laya_metal.zig").run(compute, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
+    return try @import("../ops/laya_metal.zig").run(&cb, allocator, self.arch_config.modern_bert, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, true);
 }
 
 /// Snapshot only while holding the session lifetime and exclusive execution access.
@@ -8153,18 +8152,14 @@ fn runGlideReadout(
     const input_ids = ids_tensor.asInt64();
     const attention_mask = mask_tensor.asInt64();
     const readout_index = index_tensor.asInt64();
-    try validateGlinerRightPaddedAttentionMask(attention_mask, batch, seq_len);
+    const real_tokens = try countRightPaddedTokens(attention_mask, batch, seq_len);
     for (readout_index, 0..) |index, row| {
         if (index < 0 or index >= @as(i64, @intCast(seq_len))) return error.InvalidGlideReadoutIndex;
         if (attention_mask[row * seq_len + @as(usize, @intCast(index))] != 1) return error.InvalidGlideReadoutIndex;
     }
 
-    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda) {
-        var real_tokens: usize = 0;
-        for (attention_mask) |value| real_tokens += @intFromBool(value == 1);
-        const compute: *cuda_compute_mod.CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        try compute.prepareGlideRequest(.{ batch, seq_len, real_tokens });
-    };
+    if (comptime build_options.enable_cuda) if (cb.kind() == .cuda)
+        try cuda_compute_mod.CudaCompute.prepareReadoutBatch(cb, .{ batch, seq_len, real_tokens });
 
     const hidden_rows = switch (self.arch_config) {
         .modern_bert => |cfg| try glide_encoder.readoutHidden(cb, allocator, cfg, input_ids, attention_mask, batch, seq_len, readout_index),
@@ -8173,20 +8168,20 @@ fn runGlideReadout(
     };
     defer allocator.free(hidden_rows);
     glide_mod.trace.mark("backbone forward");
+    const result = try allocator.alloc(Tensor, 1);
+    errdefer allocator.free(result);
     const logits = try allocator.alloc(f32, batch * glide_mod.max_options);
-    defer allocator.free(logits);
+    errdefer allocator.free(logits);
     try head.apply(hidden_rows, batch, logits);
     glide_mod.trace.mark("readout head");
-    var output = try Tensor.initFloat32(allocator, "logits", &.{ @intCast(batch), @intCast(glide_mod.max_options) }, logits);
-    errdefer output.deinit();
-    const result = try allocator.alloc(Tensor, 1);
-    result[0] = output;
+    result[0] = try Tensor.initFloat32Owned(allocator, "logits", &.{ @intCast(batch), @intCast(glide_mod.max_options) }, logits);
     return result;
 }
 
-fn validateGlinerRightPaddedAttentionMask(mask: []const i64, batch: usize, seq_len: usize) !void {
+fn countRightPaddedTokens(mask: []const i64, batch: usize, seq_len: usize) !usize {
     const total = std.math.mul(usize, batch, seq_len) catch return error.InvalidInputShape;
     if (batch == 0 or seq_len == 0 or mask.len != total) return error.InvalidInputShape;
+    var count: usize = 0;
     for (0..batch) |row| {
         var seen_padding = false;
         var real_tokens: usize = 0;
@@ -8199,14 +8194,16 @@ fn validateGlinerRightPaddedAttentionMask(mask: []const i64, batch: usize, seq_l
             else => return error.InvalidGlinerAttentionMask,
         };
         if (real_tokens == 0) return error.InvalidGlinerAttentionMask;
+        count += real_tokens;
     }
+    return count;
 }
 
 test "GLiNER ModernBERT attention masks must be nonempty and right padded" {
-    try validateGlinerRightPaddedAttentionMask(&.{ 1, 1, 0, 1, 0, 0 }, 2, 3);
-    try std.testing.expectError(error.InvalidGlinerAttentionMask, validateGlinerRightPaddedAttentionMask(&.{ 1, 0, 1 }, 1, 3));
-    try std.testing.expectError(error.InvalidGlinerAttentionMask, validateGlinerRightPaddedAttentionMask(&.{ 0, 0 }, 1, 2));
-    try std.testing.expectError(error.InvalidGlinerAttentionMask, validateGlinerRightPaddedAttentionMask(&.{ 1, 2 }, 1, 2));
+    try std.testing.expectEqual(@as(usize, 3), try countRightPaddedTokens(&.{ 1, 1, 0, 1, 0, 0 }, 2, 3));
+    try std.testing.expectError(error.InvalidGlinerAttentionMask, countRightPaddedTokens(&.{ 1, 0, 1 }, 1, 3));
+    try std.testing.expectError(error.InvalidGlinerAttentionMask, countRightPaddedTokens(&.{ 0, 0 }, 1, 2));
+    try std.testing.expectError(error.InvalidGlinerAttentionMask, countRightPaddedTokens(&.{ 1, 2 }, 1, 2));
 }
 
 fn runModernBertGlinerDecision(
@@ -8265,7 +8262,7 @@ fn runModernBertGlinerDecision(
     const attention_mask = mask_tensor.asInt64();
     const marker_positions = marker_positions_tensor.asInt64();
     const marker_mask = markers_valid_tensor.asInt64();
-    try validateGlinerRightPaddedAttentionMask(attention_mask, batch, seq_len);
+    _ = try countRightPaddedTokens(attention_mask, batch, seq_len);
     for (marker_positions, marker_mask, 0..) |position, valid, index| {
         if (valid != 0 and valid != 1) return error.InvalidGlinerDecisionMarkerMask;
         if (valid == 1) {
@@ -8604,7 +8601,7 @@ fn createProgramFrame(ptr: *anyopaque, allocator: std.mem.Allocator) anyerror!op
     return makeComputeBackend(self, allocator, null);
 }
 fn importProgramInput(_: *anyopaque, cb: *const ops.ComputeBackend, input: *const Tensor, _: std.mem.Allocator) anyerror!ops.CT {
-    if (cb.kind() != .native) return error.UnsupportedProgramTransport;
+    if (!native_mod.isCanonicalVTable(cb.vtable)) return error.UnsupportedProgramTransport;
     const native: *native_mod.NativeCompute = @ptrCast(@alignCast(cb.ptr));
     // The capture invocation and the synchronous PJRT upload both retire
     // before the caller can release its immutable prepared input.
@@ -8864,8 +8861,7 @@ fn archRunImplWithContext(ptr: *anyopaque, inputs: []const Tensor, allocator: st
                 if (markers.shape[0] != bi.batch) return error.InvalidLayaInputs;
                 if (comptime build_options.enable_metal) {
                     if (self.backend_type == .metal and @import("../ops/laya_metal.zig").enabledFor(cfg.laya.?)) {
-                        const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-                        return @import("../ops/laya_metal.zig").run(compute, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
+                        return @import("../ops/laya_metal.zig").run(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, kinds.values, markers.values, bi.batch, bi.seq_len, markers.shape[1], control, false);
                     }
                 }
                 const hidden = try modern_bert_arch.forwardCT(&cb, allocator, cfg, bi.input_ids, bi.attention_mask, bi.batch, bi.seq_len);
@@ -22902,6 +22898,9 @@ test "PJRT program import borrows immutable aligned f32 input" {
     const backend = receiver.computeBackend();
     var input = try Tensor.initFloat32(a, "pixels", &.{ 1, 2 }, &.{ 0.25, 0.75 });
     defer input.deinit();
+    var table = backend.vtable.*;
+    const foreign = ops.ComputeBackend{ .ptr = &table, .vtable = &table };
+    try std.testing.expectError(error.UnsupportedProgramTransport, importProgramInput(&receiver, &foreign, &input, a));
     const imported = try importProgramInput(&receiver, &backend, &input, a);
     defer backend.free(imported);
     const data = (try backend.hostFloat32Read(imported)).?;

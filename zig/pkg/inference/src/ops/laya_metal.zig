@@ -20,6 +20,7 @@ const platform = @import("antfly_platform");
 const ops = @import("ops.zig");
 const device = @import("gliner_boundary_device_ops.zig");
 const runtime = @import("../backends/metal_runtime.zig");
+const MetalCompute = @import("metal_compute.zig").MetalCompute;
 const MT = @import("../backends/metal_tensor.zig").MetalTensor;
 const Provider = @import("../backends/metal_native_provider.zig").MetalNativeProvider;
 const Config = @import("../architectures/modern_bert.zig").Config;
@@ -28,6 +29,11 @@ const Control = @import("../execution_control.zig").InferenceExecutionControl;
 
 extern fn termite_metal_decode_runtime_release_linear_views(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) c_int;
 extern fn termite_metal_decode_runtime_linear_view_bytes(rt: ?*runtime.RawMetalDecodeRuntime, count: usize) u64;
+
+fn receiver(backend: *const ops.ComputeBackend) !*MetalCompute {
+    if (!MetalCompute.isCanonicalVTable(backend.vtable)) return error.UnsupportedLayaResidentConfiguration;
+    return @ptrCast(@alignCast(backend.ptr));
+}
 
 pub fn enabled() bool {
     return platform.env.getenvBool("ANTFLY_LAYA_METAL_RESIDENT") and !platform.env.getenvBool("TERMITE_METAL_DISABLE_LAYA_RESIDENT");
@@ -230,14 +236,20 @@ pub const Owner = struct {
         try self.linears.putNoClobber(self.allocator, key, .{ .slot = slot, .input = input, .output = output });
     }
 
-    pub fn prepare(compute: anytype, cfg: Config, control: ?Control) !*Owner {
+    pub fn prepare(backend: *const ops.ComputeBackend, cfg: Config, control: ?Control) !*Owner {
+        const compute = try receiver(backend);
+        return prepareOn(compute, cfg, control);
+    }
+
+    fn prepareOn(compute: *MetalCompute, cfg: Config, control: ?Control) !*Owner {
+        const rt = compute.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
         if (compute.data.laya_resident) |owner| {
-            if (owner.provider != compute.provider_impl or owner.runtime_identity != compute.provider_impl.raw_decode_runtime.? or !owner.stats.prepared) return error.StaleLayaResidentState;
+            if (owner.provider != compute.provider_impl or owner.runtime_identity != rt or !owner.stats.prepared) return error.StaleLayaResidentState;
             return owner;
         }
         const a = compute.data.allocator;
         const owner = try a.create(Owner);
-        owner.* = .{ .allocator = a, .provider = compute.provider_impl, .runtime_identity = compute.provider_impl.raw_decode_runtime.? };
+        owner.* = .{ .allocator = a, .provider = compute.provider_impl, .runtime_identity = rt };
         errdefer owner.destroy();
         const h: usize = cfg.hidden_size;
         const f: usize = cfg.intermediate_size;
@@ -420,7 +432,8 @@ fn upload(a: std.mem.Allocator, owner: *Owner, bytes: []const u8, elements: usiz
     return t;
 }
 
-pub fn run(compute: anytype, a: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, kinds: []const i64, markers: []const i64, batch: usize, seq: usize, count: usize, control: ?Control, decisions: bool) ![]Tensor {
+pub fn run(backend: *const ops.ComputeBackend, a: std.mem.Allocator, cfg: Config, ids: []const i64, mask: []const i64, kinds: []const i64, markers: []const i64, batch: usize, seq: usize, count: usize, control: ?Control, decisions: bool) ![]Tensor {
+    const compute = try receiver(backend);
     const laya = cfg.laya orelse return error.InvalidLayaConfig;
     const workspace = try workspaceBound(cfg, batch, seq, count);
     if (cfg.checkpoint_layout != .huggingface_fused_qkv_no_bias or cfg.rope_interleaved or cfg.global_attn_every_n_layers == 0 or cfg.hidden_size == 0 or cfg.num_attention_heads == 0 or cfg.hidden_size % cfg.num_attention_heads != 0) return error.UnsupportedLayaResidentConfiguration;
@@ -439,7 +452,7 @@ pub fn run(compute: anytype, a: std.mem.Allocator, cfg: Config, ids: []const i64
         if (valid < 2) return error.InvalidLayaInputs;
     }
     if (control) |c| try c.check();
-    const owner = try Owner.prepare(compute, cfg, control);
+    const owner = try Owner.prepareOn(compute, cfg, control);
     owner.stats.request_workspace_bound_bytes = @max(owner.stats.request_workspace_bound_bytes, workspace);
     if (compute.data.tier_cache) |cache| if (cache.hard_budget) |budget| {
         if (budget.backend_limit_bytes != 0 and try std.math.add(usize, owner.stats.model_bytes, workspace) > budget.backend_limit_bytes) return error.ResourceLimitExceeded;
@@ -576,6 +589,14 @@ pub fn run(compute: anytype, a: std.mem.Allocator, cfg: Config, ids: []const i64
     errdefer out[0].deinit();
     out[1] = try Tensor.initFloat32(a, "action_logits", &.{ @intCast(batch), @intCast(laya.n_act) }, actions);
     return out;
+}
+
+test "laya resident preparation and dispatch reject foreign receivers before reading state" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    var table = @import("native_compute.zig").vtable_impl;
+    const foreign = ops.ComputeBackend{ .ptr = &table, .vtable = &table };
+    try std.testing.expectError(error.UnsupportedLayaResidentConfiguration, Owner.prepare(&foreign, .{}, null));
+    try std.testing.expectError(error.UnsupportedLayaResidentConfiguration, run(&foreign, std.testing.allocator, .{}, &.{}, &.{}, &.{}, &.{}, 0, 0, 0, null, false));
 }
 
 test "laya resident workspace admission validates geometry before allocation" {

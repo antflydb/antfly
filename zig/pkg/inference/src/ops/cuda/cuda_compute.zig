@@ -8436,10 +8436,11 @@ pub const CudaCompute = struct {
         return self.audio_plans.availableFor(base.key);
     }
 
-    /// GLiDE has no cross-request KV state. Keep warm buffers for the current
-    /// geometry without accumulating the working sets of every past length.
-    /// Only idle owned storage is retired; weights and live tensors stay put.
-    pub fn prepareGlideRequest(self: *CudaCompute, shape: [3]usize) !void {
+    /// Readout requests have no cross-request KV state. Keep idle buffers only
+    /// for the current (batch, padded length, real tokens) geometry.
+    pub fn prepareReadoutBatch(cb: *const ops.ComputeBackend, shape: [3]usize) !void {
+        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReadoutBackend;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.glide_cuda or platform.env.getenvBool("ANTFLY_GLIDE_CUDA_RETAIN_SHAPES") or
             self.resident_training_cache or self.execution_scope != null or
             self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
@@ -66614,17 +66615,22 @@ test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors"
     var compute = try CudaCompute.init(std.testing.allocator);
     defer compute.deinit();
     compute.glide_cuda = true;
-    try compute.prepareGlideRequest(.{ 1, 17, 17 });
+    const backend = compute.computeBackend();
+    var foreign = backend;
+    var table = backend.vtable.*;
+    foreign.vtable = &table;
+    try std.testing.expectError(error.UnsupportedReadoutBackend, CudaCompute.prepareReadoutBatch(&foreign, .{ 1, 17, 17 }));
+    try CudaCompute.prepareReadoutBatch(&backend, .{ 1, 17, 17 });
     var active = try allocDeviceBufferOrdinary(&compute, 128);
     defer releaseDeviceBuffer(&compute, &active);
     try compute.kernels.launchFillF32(&compute.ctx, active, 32, 1.25);
     var idle = try allocDeviceBufferOrdinary(&compute, 4096);
     releaseDeviceBuffer(&compute, &idle);
     const frees = compute.stats.device_free_calls;
-    try compute.prepareGlideRequest(.{ 1, 17, 17 });
+    try CudaCompute.prepareReadoutBatch(&backend, .{ 1, 17, 17 });
     try std.testing.expectEqual(frees, compute.stats.device_free_calls);
     try std.testing.expectEqual(@as(usize, 1), compute.temp_buffers.buffers.items.len);
-    try compute.prepareGlideRequest(.{ 1, 33, 33 });
+    try CudaCompute.prepareReadoutBatch(&backend, .{ 1, 33, 33 });
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.buffers.items.len);
     try std.testing.expectEqual(frees + 1, compute.stats.device_free_calls);
     var values: [32]f32 = undefined;
@@ -66632,7 +66638,7 @@ test "GLiDE CUDA geometry changes retire idle buffers and preserve live tensors"
     for (values) |value| try std.testing.expectEqual(@as(f32, 1.25), value);
     // Other model families never adopt GLiDE's geometry policy.
     compute.glide_cuda = false;
-    try compute.prepareGlideRequest(.{ 2, 64, 128 });
+    try CudaCompute.prepareReadoutBatch(&backend, .{ 2, 64, 128 });
     try std.testing.expectEqual([3]usize{ 1, 33, 33 }, compute.glide_request_shape.?);
 }
 
