@@ -894,6 +894,7 @@ pub const Module = struct {
     expected_ragged_packets: usize = 0,
     bound_recurrent_scratch_bytes: usize = 0,
     bound_recurrent_joined_projection_bytes: usize = 0,
+    gate_up_bindings: usize = 0,
     attention_gates_in_place: usize = 0,
     next_ffn_output: u1 = 0,
     storage_layout: ?StorageLayout = null,
@@ -969,6 +970,7 @@ pub const Module = struct {
         self.vendor_workspace = .{};
         self.bound_recurrent_scratch_bytes = 0;
         self.bound_recurrent_joined_projection_bytes = 0;
+        self.gate_up_bindings = 0;
         self.attention_gates_in_place = 0;
         self.rows = 0;
         self.hidden = 0;
@@ -1294,7 +1296,7 @@ pub const Module = struct {
 
     pub const GateUpStorage = struct { scratch: buffer.DeviceBuffer, output: buffer.DeviceBuffer };
 
-    pub fn bindGateUp(self: *const Module, rows: usize, width: usize, scratch_bytes: usize, inputs: []const buffer.DeviceBuffer) !?GateUpStorage {
+    pub fn bindGateUp(self: *Module, rows: usize, width: usize, scratch_bytes: usize, inputs: []const buffer.DeviceBuffer) !?GateUpStorage {
         if (!self.active) return null;
         const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
         const span = layout.gate_up_workspace orelse return null;
@@ -1308,6 +1310,7 @@ pub const Module = struct {
             if (overlaps(result.scratch.ptr, result.scratch.len, operand.ptr, operand.len) or
                 overlaps(result.output.ptr, result.output.len, operand.ptr, operand.len)) return error.InvalidAssignedAlias;
         }
+        self.gate_up_bindings += 1;
         return result;
     }
 

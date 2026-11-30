@@ -49086,6 +49086,8 @@ test "LightOnOCR3 real checkpoint transcribes the invoice fixture" {
             try std.testing.expect(report.bound_recurrent_joined_projection_bytes <= report.declared_recurrent_joined_projection_bytes);
             if (platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_FUSED_PROJECTIONS"))
                 try std.testing.expectEqual(recurrent_projection_bytes, report.bound_recurrent_joined_projection_bytes);
+            if (platform.env.getenv("ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BLOCK") != null and !platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_FFN_BLOCK"))
+                try std.testing.expect(report.declared_gate_up_scratch_bytes != 0 and report.gate_up_bindings != 0);
             const gate_up_bytes = if (report.declared_gate_up_scratch_bytes != 0) gate_up: {
                 var intermediate: usize = 0;
                 for (0..geometry.num_hidden_layers) |layer| intermediate = @max(intermediate, geometry.intermediateSize(layer));
@@ -49141,7 +49143,7 @@ test "LightOnOCR3 real checkpoint transcribes the invoice fixture" {
             }
             const shared_bytes = @max(through_head_bytes, mirror_offset + mirror_bytes);
             try std.testing.expectEqual(shared_bytes, report.shared_layer_workspace_bytes);
-            std.debug.print("LIGHTONOCR3 observed_cuda_workspace rows={d} readback_bytes={d} backing={s} route={s} attention_scratch_bytes={d} recurrent_scratch_bytes={d} shared_layer_workspace_bytes={d} attention_output_bytes={d} recurrent_output_bytes={d} recurrent_joined_bytes={d} attention_gates_in_place={d} learned_events={d} learned_bytes={d}\n", .{ report.rows, report.readback_bytes, @tagName(report.readback_backing), @tagName(report.route), report.attention_scratch_bytes, report.recurrent_scratch_bytes, report.shared_layer_workspace_bytes, report.declared_attention_output_bytes, report.declared_recurrent_output_bytes, report.bound_recurrent_joined_projection_bytes, report.attention_gates_in_place, report.planned_events, report.planned_scratch_bytes });
+            std.debug.print("LIGHTONOCR3 observed_cuda_workspace rows={d} readback_bytes={d} backing={s} route={s} attention_scratch_bytes={d} recurrent_scratch_bytes={d} shared_layer_workspace_bytes={d} attention_output_bytes={d} recurrent_output_bytes={d} recurrent_joined_bytes={d} gate_up_bindings={d} gate_up_scratch_bytes={d} gate_up_output_bytes={d} attention_gates_in_place={d} learned_events={d} learned_bytes={d}\n", .{ report.rows, report.readback_bytes, @tagName(report.readback_backing), @tagName(report.route), report.attention_scratch_bytes, report.recurrent_scratch_bytes, report.shared_layer_workspace_bytes, report.declared_attention_output_bytes, report.declared_recurrent_output_bytes, report.bound_recurrent_joined_projection_bytes, report.gate_up_bindings, report.declared_gate_up_scratch_bytes, report.declared_gate_up_output_bytes, report.attention_gates_in_place, report.planned_events, report.planned_scratch_bytes });
         }
         std.debug.print("LIGHTONOCR3 http_batch_pages=2 parity=true\n", .{});
     }

@@ -3660,8 +3660,8 @@ pub const CudaCompute = struct {
         if (!self.lighton_attention_enabled) return .attention_disabled;
         if (!self.lighton_batched_kv_write_enabled) return .kv_write_disabled;
         if (!self.lighton_recurrent_batch_enabled) return .recurrent_batch_disabled;
-        if (!self.lighton_ffn_block_enabled) return .ffn_block_disabled;
-        if (!self.lighton_ffn_bf16_inputs) return .ffn_inputs_disabled;
+        if (!self.lighton_ffn_block_enabled and self.decoderGateUpMode() == null) return .ffn_block_disabled;
+        if (self.lighton_ffn_block_enabled and !self.lighton_ffn_bf16_inputs) return .ffn_inputs_disabled;
         if (!self.lighton_state_pool_enabled) return .state_pool_disabled;
         if (self.cublaslt == null or self.cublaslt.?.allocator == null) return .cublaslt_unavailable;
         if (self.cublaslt.?.plan_cache_capacity < 64) return .plan_cache_too_small;
@@ -4063,6 +4063,7 @@ pub const CudaCompute = struct {
             if (scope) |*active_scope| compute.execution_scope = active_scope;
             owner.bound_recurrent_scratch_bytes = 0;
             owner.bound_recurrent_joined_projection_bytes = 0;
+            owner.gate_up_bindings = 0;
             owner.attention_gates_in_place = 0;
             owner.next_ffn_output = 0;
             owner.active = true;
@@ -4199,6 +4200,7 @@ pub const CudaCompute = struct {
                     .declared_recurrent_output_bytes = if (layout.recurrent_output) |span| span.bytes else 0,
                     .declared_ffn_scratch_bytes = if (layout.ffn_workspace) |span| span.bytes else 0,
                     .declared_ffn_output_bank_bytes = if (layout.ffn_outputs) |span| span.bytes else 0,
+                    .gate_up_bindings = owner.gate_up_bindings,
                     .declared_gate_up_scratch_bytes = if (layout.gate_up_workspace) |span| span.bytes else 0,
                     .declared_gate_up_output_bytes = if (layout.gate_up_output) |span| span.bytes else 0,
                     .declared_projection_staging_bytes = if (layout.projection_staging) |span| span.bytes else 0,
@@ -4437,6 +4439,13 @@ pub const CudaCompute = struct {
         return @import("bounded_decode_graph.zig").supportsRows(rows, platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128"));
     }
 
+    fn decoderGateUpMode(self: *const CudaCompute) ?@import("dense_ffn_workspace.zig").GateUp {
+        if ((!self.lighton_fused_ffn and !self.lighton_ffn_bf16_inputs) or self.lazy_host_store != null or
+            !lightOnDevice(self).portableKernels() or !cudaCublasLtEnabled() or self.cublaslt == null) return null;
+        if (!self.lighton_fused_ffn) return .separate_bf16;
+        return if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32;
+    }
+
     pub fn inspectCapturedGraphPhase(cb: *const ops.ComputeBackend, phase: *@import("bounded_decode_graph.zig").GraphPhase, current: CacheCleanup) !GraphPhaseDecision {
         if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedReaderEpochBackend;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
@@ -4447,14 +4456,12 @@ pub const CudaCompute = struct {
             descriptor.future_tokens == 0 or descriptor.future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or
             (descriptor.hidden != 1024 and descriptor.hidden != 2560) or (descriptor.rows > @import("gated_delta.zig").max_packet_rows and !self.lighton_ragged_recurrent_enabled)) return .unsupported;
         if (self.execution_scope != null) return .unsupported;
+        const gate_up = if (gateUpGeometry(descriptor.hidden, descriptor.ffn_intermediate)) self.decoderGateUpMode() else null;
+        if (!self.lighton_ffn_block_enabled and gate_up == null) return .unsupported;
         phase.prepareWorkspace(.{
             .attention_chunk128 = self.lighton_attention_chunk128,
             .recurrent_scratch = !self.lighton_fused_gdn_decode_enabled or self.ctx.info.compute_major < 8,
-            .gate_up = if ((self.lighton_fused_ffn or self.lighton_ffn_bf16_inputs) and self.lazy_host_store == null and
-                gateUpGeometry(descriptor.hidden, descriptor.ffn_intermediate) and lightOnDevice(self).portableKernels() and cudaCublasLtEnabled() and self.cublaslt != null)
-                if (!self.lighton_fused_ffn) .separate_bf16 else if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32
-            else
-                null,
+            .gate_up = gate_up,
             .compact_ffn = if (lightOnFfnBlockEnabled(cb) and lightOnDevice(self).portableKernels() and !self.lighton_bf16_decode_outputs) self.lighton_bf16_projection_outputs else null,
             .projection_staging = cudaCublasLtEnabled() and self.cublaslt != null and self.ctx.info.compute_major >= 8,
             .layer_norm = true,
@@ -4692,18 +4699,22 @@ pub const CudaCompute = struct {
         return .{ self.lighton_cuda_burst_calls, 0, self.lighton_cuda_burst_extra_steps, self.lighton_cuda_burst_extra_rows, self.lighton_cuda_burst_max_width };
     }
 
-    pub fn lightOnFfnBlockEnabled(cb: *const ops.ComputeBackend) bool {
-        if (comptime !cuda_enabled) return false;
-        if (cb.kind() != .cuda) return false;
+    fn denseDecoderCompute(cb: *const ops.ComputeBackend) ?*CudaCompute {
+        if (comptime !cuda_enabled) return null;
+        if (!acceptsPhysicalImplementation(cb.vtable)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        return self.lighton_ffn_block_enabled and self.capability_profile == .lightonocr3 and
-            !self.resident_training_cache and self.lazy_host_store == null and
-            ((!self.debug_cuda_graph_capture_active and !self.ctx.debug_graph_capture_active) or lightOnOwnedDecodeCapture(self));
+        if (self.capability_profile != .lightonocr3 or self.resident_training_cache or self.lazy_host_store != null) return null;
+        if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self)) return null;
+        return self;
+    }
+
+    pub fn lightOnFfnBlockEnabled(cb: *const ops.ComputeBackend) bool {
+        const self = denseDecoderCompute(cb) orelse return false;
+        return self.lighton_ffn_block_enabled;
     }
 
     pub fn lightOnProjectionResidualEnabled(cb: *const ops.ComputeBackend) bool {
-        if (!lightOnFfnBlockEnabled(cb)) return false;
-        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        const self = denseDecoderCompute(cb) orelse return false;
         return self.cublaslt != null and cudaCublasLtEnabled() and
             !self.lighton_bf16_decode_outputs and !self.lighton_bf16_projection_outputs and
             lightOnDevice(self).portableKernels();
@@ -16752,7 +16763,7 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         self.lazy_host_store != null or // Paired source addresses must remain immutable.
         !lightOnDevice(self).portableKernels() or
         request.rows == 0 or request.rows > 8192 or request.activation != .silu or
-        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+        ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !lightOnOwnedDecodeCapture(self))) return null;
     if (self.derived_weights_retiring) return null;
     const rows = request.rows;
     const hidden = request.hidden_size;
