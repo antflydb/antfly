@@ -83,6 +83,7 @@ pub fn add(
                         "compiled startup catch-up retains exact retries",
                         "compiled owner coordinated ttl admission",
                         "source owner deadlines normalize executor clock epochs",
+                        "query joins cold owner recovery",
                         "distributed txn native lookup read-index rejects leader loss before storage execution",
                     }
                 else if (index == 0)

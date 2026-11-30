@@ -534,7 +534,7 @@ fn resumeAdmission(backend: anytype, lane: usize, score: u64) !bool {
     // maintenance callers cannot replace or reclaim the active job.
     retire = true;
     if (pending.validation) |*validation| pending.selected.?.plan.run_indices = validation.takeIndices();
-    try compactPlanAt(@TypeOf(backend.*), backend, pending.selected.?.plan);
+    try compactPlanAtOptionalMaintenance(@TypeOf(backend.*), backend, pending.selected.?.plan);
     return true;
 }
 
@@ -2291,7 +2291,7 @@ pub fn compactTombstonesScheduled(comptime BackendType: type, backend: *BackendT
         return false;
     };
     defer grant.complete();
-    try compactPlanAt(BackendType, backend, selected.plan);
+    try compactPlanAtOptionalMaintenance(BackendType, backend, selected.plan);
     if (comptime @hasField(BackendType, "tombstone_gc_retry_after_ns")) backend.tombstone_gc_retry_after_ns = 0;
     return true;
 }
@@ -2767,7 +2767,7 @@ fn compactDomainPlan(comptime BackendType: type, backend: *BackendType, l0_limit
             return false;
         };
         defer grant.complete();
-        try compactPlanAt(BackendType, backend, selected.plan);
+        try compactPlanAtOptionalMaintenance(BackendType, backend, selected.plan);
     } else {
         if (!policy.admits(selected.plan, compactionInputBytes(&backend.runs, selected.plan))) return false;
         try compactPlanAt(BackendType, backend, selected.plan);
@@ -6613,7 +6613,10 @@ fn persistedMergeIdReservation(entries: u64, inputs: usize) !u64 {
     return std.math.mul(u64, @max(@as(u64, 1), entries), passes) catch error.CompactionRunIdReservationExhausted;
 }
 
-fn checkPersistedMergeActive(backend: anytype) !void {
+fn checkPersistedMergeActive(backend: anytype, optional: bool) !void {
+    if (optional) if (backend.options.resource_manager) |manager| {
+        if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+    };
     if (comptime @hasField(@TypeOf(backend.options), "bulk_cancellation"))
         try backend.options.bulk_cancellation.check();
 }
@@ -6649,7 +6652,7 @@ fn persistedMergePass(comptime BackendType: type, backend: *BackendType, inputs:
     errdefer releasePersistedMergeGroups(BackendType, backend, &groups);
     var first: usize = 0;
     while (first < inputs.len) {
-        try checkPersistedMergeActive(backend);
+        try checkPersistedMergeActive(backend, yield_for_queries);
         const end = @min(first + persisted_merge_fan_in, inputs.len);
         try groups.ensureUnusedCapacity(backend.allocator, 1);
         // Tombstones must survive every intermediate: older groups may still
@@ -6699,6 +6702,7 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
     if (comptime @hasField(BackendType, "merge_inputs_observed"))
         backend.merge_inputs_observed = @max(backend.merge_inputs_observed, window_runs.len);
     const allocator = backend.allocator;
+    try checkPersistedMergeActive(backend, yield_for_foreground_queries);
     const expected_entries = countRunPtrEntries(window_runs);
 
     var cursors = try allocator.alloc(PersistedRunCursor, window_runs.len);
@@ -6735,12 +6739,14 @@ fn makePersistedRunsFromSelectedRunsWithForegroundPolicy(
     var heap = try PersistedRunMergeHeap.init(allocator, cursors[0..initialized_cursors]);
     defer heap.deinit();
 
+    var next_check: usize = 0;
     while (heap.peekSource()) |winner_source| {
-        if (consumed_entries % 256 == 0) try checkPersistedMergeActive(backend);
-        if (yield_for_foreground_queries and consumed_entries % 256 == 0) {
-            if (backend.options.resource_manager) |manager| {
+        // Duplicate keys can advance several input cursors at once.
+        if (consumed_entries >= next_check) {
+            try checkPersistedMergeActive(backend, yield_for_foreground_queries);
+            if (yield_for_foreground_queries) if (backend.options.resource_manager) |manager|
                 manager.yieldOptionalMaintenanceForForegroundQuery();
-            }
+            next_check = consumed_entries +| 256;
         }
         const winner = (try cursors[winner_source].currentEntry()) orelse return error.InvalidTableFile;
         if (drop_tombstones and winner.tombstone) {
@@ -8591,6 +8597,16 @@ test "persisted merge bounds fan-in across split streams and retains tombstone p
             if (self.calls >= 5) return error.Cancelled;
         }
     };
+    const StopDuringMerge = struct {
+        manager: *resource_manager_mod.ResourceManager,
+        calls: usize = 0,
+
+        fn check(raw: *const anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(@constCast(raw)));
+            self.calls += 1;
+            if (self.calls == 8) self.manager.physical_maintenance_stopping.store(true, .release);
+        }
+    };
     for ([_]bool{ false, true }) |drop_tombstones| {
         var memory = @import("storage_io.zig").MemoryStorage.init(a);
         defer memory.deinit();
@@ -8648,6 +8664,16 @@ test "persisted merge bounds fan-in across split streams and retains tombstone p
         try std.testing.expectEqual(@as(usize, if (drop_tombstones) 0 else 1), deleted);
         try std.testing.expectEqual(count * 2 + 1 + @as(usize, @intFromBool(!drop_tombstones)), rows);
         const before_files = memory.files.count();
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(a);
+        var stop: StopDuringMerge = .{ .manager = &manager };
+        backend.options.resource_manager = &manager;
+        backend.options.bulk_cancellation = .{ .ptr = &stop, .check_fn = StopDuringMerge.check };
+        try std.testing.expectError(error.Canceled, makePersistedRunsFromSelectedRunsWithForegroundPolicy(PersistedBoundsTestBackend, &backend, pointers, 1, drop_tombstones, true));
+        try std.testing.expect(stop.calls >= 8);
+        try std.testing.expectEqual(before_files, memory.files.count());
+        // Foreground and durability-required merges still honor their own token.
+        try checkPersistedMergeActive(&backend, false);
         var cancel: Cancel = .{};
         backend.options.bulk_cancellation = .{ .ptr = &cancel, .check_fn = Cancel.check };
         try std.testing.expectError(error.Cancelled, makePersistedRunsFromSelectedRunsWithGc(PersistedBoundsTestBackend, &backend, pointers, 1, drop_tombstones));

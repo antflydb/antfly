@@ -12108,6 +12108,7 @@ pub const DataServer = struct {
     /// A deployment using one borrowed deterministic scheduler calls this,
     /// drives the scheduler to quiescence, and only then calls `deinit`.
     pub fn beginTeardown(self: *DataServer) void {
+        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
@@ -12159,6 +12160,7 @@ pub const DataServer = struct {
     ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
+        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
         self.drainSqlConnectionsWithDeadline(deadline);
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;

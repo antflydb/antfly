@@ -5263,9 +5263,10 @@ pub const IndexManager = struct {
         var opened = try current.opened.clone(build_alloc);
         defer opened.deinit();
         if (builtin.is_test) if (test_before_vector_block_primary_snapshot_build) |hook| try hook.call(hook.ctx);
-        var build = (try opened.stageDeltasToBaseWithShardCount(
+        var build = (try opened.stageDeltasToBaseCancellable(
             (vector_block_store_mod.BaseBuildOptions{}).shard_count,
             (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
+            if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
         )) orelse return false;
         defer build.deinit();
 
@@ -36919,9 +36920,22 @@ pub const IndexManager = struct {
         ordinals: []const doc_identity.DocOrdinal,
     ) ![]u64 {
         const prefer_primary_mapping = if (self.denseIndex(index_name)) |entry| !entry.memberBacked() and entry.embedding_names.len == 0 else false;
+        var sorted_copy: ?[]doc_identity.DocOrdinal = null;
+        defer if (sorted_copy) |owned| alloc.free(owned);
+        var primary_ordinals = ordinals;
         if (prefer_primary_mapping) {
+            // Filter bitmaps already emit strictly increasing ordinals. Only
+            // unsorted or duplicate-bearing callers need a private sorted copy.
+            for (ordinals, 0..) |ordinal, i| {
+                if (i == 0 or ordinals[i - 1] < ordinal) continue;
+                const copy = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
+                sorted_copy = copy;
+                ordinal_core.sort(doc_identity.DocOrdinal, copy);
+                primary_ordinals = copy[0..uniqueSortedDocOrdinals(copy)];
+                break;
+            }
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, ordinals)) |cached| {
+            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, primary_ordinals)) |cached| {
                 return cached;
             }
         }
@@ -36934,7 +36948,7 @@ pub const IndexManager = struct {
 
         if (prefer_primary_mapping) {
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, ordinals);
+            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals);
         }
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -37004,14 +37018,9 @@ pub const IndexManager = struct {
         _ = self;
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
-        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, unique_ordinals.len);
+        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
         errdefer out.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             const vector_id = entry.ordinal_vector_ids.get(ordinal) orelse {
                 out.deinit(alloc);
                 return null;
@@ -37031,16 +37040,11 @@ pub const IndexManager = struct {
     ) ![]u64 {
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
         var cached_out = std.ArrayListUnmanaged(u64).empty;
         errdefer cached_out.deinit(alloc);
         var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
         defer missing.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             if (entry.ordinal_vector_ids.get(ordinal)) |vector_id| {
                 try cached_out.append(alloc, vector_id);
             } else {
@@ -37050,23 +37054,24 @@ pub const IndexManager = struct {
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
 
         const lookup_ordinals = missing.items;
+        // Every current-format probe has one encoded prefix and a fixed-width,
+        // big-endian ordinal. Keep all borrowed key slices in one allocation.
         const keys = try alloc.alloc([]const u8, lookup_ordinals.len);
         defer alloc.free(keys);
+        var prefix = try denseMetadataPrefixAlloc(alloc, index_name, "ordinal");
+        defer prefix.deinit(alloc);
+        const stride = try std.math.add(usize, prefix.items.len, @sizeOf(doc_identity.DocOrdinal));
+        const key_bytes = try alloc.alloc(u8, try std.math.mul(usize, stride, lookup_ordinals.len));
+        defer alloc.free(key_bytes);
+        for (keys, lookup_ordinals, 0..) |*key, ordinal, i| {
+            const bytes = key_bytes[i * stride ..][0..stride];
+            @memcpy(bytes[0..prefix.items.len], prefix.items);
+            std.mem.writeInt(doc_identity.DocOrdinal, bytes[prefix.items.len..][0..@sizeOf(doc_identity.DocOrdinal)], ordinal, .big);
+            key.* = bytes;
+        }
         const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
         defer alloc.free(values);
-        var key_count: usize = 0;
-        errdefer {
-            for (keys[0..key_count]) |key| self.alloc.free(@constCast(key));
-        }
-        for (lookup_ordinals, 0..) |ordinal, i| {
-            keys[i] = try denseOrdinalMappingKey(self.alloc, index_name, ordinal);
-            key_count += 1;
-            values[i] = null;
-        }
-        key_count = 0;
-        defer {
-            for (keys) |key| self.alloc.free(@constCast(key));
-        }
+        @memset(values, null);
 
         var mutable_txn = txn;
         try mutable_txn.getManySorted(keys, values);
@@ -47481,6 +47486,14 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:a")), entry.ordinal_vector_ids.get(1));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:b")), entry.ordinal_vector_ids.get(2));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:c")), entry.ordinal_vector_ids.get(3));
+
+    // Exercise both cache and persisted probes with unordered duplicate input.
+    for ([_]bool{ false, true }) |cold| {
+        if (cold) entry.ordinal_vector_ids.clearRetainingCapacity();
+        const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{ 3, 1, 1, 2 });
+        defer alloc.free(ids);
+        try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
+    }
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {
@@ -55304,7 +55317,9 @@ test "ANN base publication serves exact source references before source consolid
     defer primary.close();
     var memory = lsm_backend_mod.MemoryStorage.init(alloc);
     defer memory.deinit();
-    var source = try source_payload_store_mod.Store.open(alloc, memory.storage(), "/source-checkpoint-admission", false);
+    var pacing_manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer pacing_manager.deinit(alloc);
+    var source = try source_payload_store_mod.Store.openManaged(alloc, &pacing_manager, memory.storage(), "/source-checkpoint-admission", false);
     defer source.deinit();
     source.positional_batch_reads = true;
     var manager = try IndexManager.init(alloc, path);
@@ -55354,8 +55369,12 @@ test "ANN base publication serves exact source references before source consolid
     test_before_vector_block_primary_snapshot_build = .{ .ctx = &probe, .call = Probe.beforeBuild };
     defer test_before_vector_block_primary_snapshot_build = previous;
     const source_tip = source.opened.store.manifest.?.latest_generation;
+    manager.resource_manager = &pacing_manager;
+    pacing_manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, manager.compactVectorBlockGenerationAtStableTip(entry, 1));
+    pacing_manager.physical_maintenance_stopping.store(false, .release);
     try std.testing.expect(try manager.compactVectorBlockGenerationAtStableTip(entry, 1));
-    try std.testing.expectEqual(@as(usize, 1), probe.calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
     try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
     const published = manager.acquireVectorBlockGeneration().?;
     defer published.release();
@@ -55372,9 +55391,34 @@ test "ANN base publication serves exact source references before source consolid
     try std.testing.expect(!source.consolidation_requested.load(.acquire));
     manager.clearVectorBlockGeneration();
     try manager.loadVectorBlockGenerationIfPresent(false);
-    try std.testing.expect(try source.runRequestedConsolidation());
+    var stopping = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, source.runRequestedConsolidation(&stopping));
+    stopping.store(false, .release);
+    pacing_manager.beginForegroundQuery();
+    const admitted = source.runRequestedConsolidation(&stopping);
+    pacing_manager.finishForegroundQuery();
+    try std.testing.expect(!try admitted);
+    // A stop after staging has reserved a generation must leave the old
+    // publication intact and keep the request available for another owner turn.
+    pacing_manager.foreground_query_quiet_until_ns.store(0, .release);
+    const StopAtStage = struct {
+        var stop = std.atomic.Value(bool).init(false);
+        fn hook(_: *source_payload_store_mod.Store, phase: source_payload_store_mod.Store.CheckpointPhase) !void {
+            if (phase == .stage) stop.store(true, .release);
+        }
+    };
+    const prior_base = source.opened.store.manifest.?.base_generation;
+    StopAtStage.stop.store(false, .release);
+    source.checkpoint_test_hook = StopAtStage.hook;
+    const interrupted = source.runRequestedConsolidation(&StopAtStage.stop);
+    source.checkpoint_test_hook = null;
+    try std.testing.expectError(error.Canceled, interrupted);
+    // The preceding WAL checkpoint is independently durable. Only the new
+    // consolidated base is fenced by the maintenance cancellation.
+    try std.testing.expectEqual(prior_base, source.opened.store.manifest.?.base_generation);
+    try std.testing.expect(try source.runRequestedConsolidation(&stopping));
     try std.testing.expect(source.opened.store.manifest.?.base_generation > source_tip);
-    try std.testing.expect(!try source.runRequestedConsolidation());
+    try std.testing.expect(!try source.runRequestedConsolidation(&stopping));
     try manager.refreshSourcePayloadGeneration();
     const refreshed = manager.acquireVectorBlockGeneration().?;
     defer refreshed.release();
