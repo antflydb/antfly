@@ -932,6 +932,46 @@ fn unitIdField(field: std.json.Value, prior: ?[]const u8) ![]const u8 {
     return field.string;
 }
 
+// Dense unit vectors and sparse vectors share the (unit, chunk) identity.
+// Plain sparse vectors use the empty unit, which cannot name an extraction unit.
+fn vectorUnit(entry: anytype) []const u8 {
+    const id: ?[]const u8 = entry.parent_unit_id;
+    return id orelse "";
+}
+
+fn sortUniqueChunkVectors(comptime T: type, entries: []T) !void {
+    std.mem.sort(T, entries, {}, struct {
+        fn less(_: void, lhs: T, rhs: T) bool {
+            return switch (std.mem.order(u8, vectorUnit(lhs), vectorUnit(rhs))) {
+                .lt => true,
+                .eq => lhs.chunk_id < rhs.chunk_id,
+                .gt => false,
+            };
+        }
+    }.less);
+    if (entries.len == 0) return;
+    for (entries[1..], entries[0 .. entries.len - 1]) |entry, previous| {
+        if (entry.chunk_id == previous.chunk_id and std.mem.eql(u8, vectorUnit(entry), vectorUnit(previous))) return error.InvalidArtifactSeed;
+    }
+}
+
+pub fn vectorsOfUnit(comptime T: type, entries: []const T, unit: []const u8) []const T {
+    const range = std.sort.equalRange(T, entries, unit, struct {
+        fn compare(id: []const u8, entry: T) std.math.Order {
+            return std.mem.order(u8, id, vectorUnit(entry));
+        }
+    }.compare);
+    return entries[range[0]..range[1]];
+}
+
+pub fn vectorIndexForChunk(comptime T: type, entries: []const T, id: u32) ?usize {
+    return std.sort.binarySearch(T, entries, id, struct {
+        fn compare(chunk_id: u32, entry: T) std.math.Order {
+            return std.math.order(chunk_id, entry.chunk_id);
+        }
+    }.compare);
+}
+
 /// `[{parent_unit_id, chunk_id, vector}]`, each (unit, chunk) at most once.
 /// Unit ids borrow from `value`.
 pub fn decodeUnitChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, expected_dims: u32) ![]UnitChunkVector {
@@ -969,11 +1009,7 @@ pub fn decodeUnitChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, expe
             .vector = vector,
         });
     }
-    for (out.items, 0..) |entry, i| {
-        for (out.items[i + 1 ..]) |other| {
-            if (entry.chunk_id == other.chunk_id and std.mem.eql(u8, entry.parent_unit_id, other.parent_unit_id)) return error.InvalidArtifactSeed;
-        }
-    }
+    try sortUniqueChunkVectors(UnitChunkVector, out.items);
     return try out.toOwnedSlice(alloc);
 }
 
@@ -1062,12 +1098,7 @@ pub fn decodeSparseChunkVectorsAlloc(alloc: Allocator, value: std.json.Value, sc
         errdefer sparse.deinit(alloc);
         try out.append(alloc, .{ .parent_unit_id = unit_id, .chunk_id = chunk_id orelse return error.InvalidArtifactSeed, .sparse = sparse });
     }
-    for (out.items, 0..) |entry, i| {
-        for (out.items[i + 1 ..]) |other| {
-            if (entry.chunk_id != other.chunk_id) continue;
-            if (entry.parent_unit_id == null or std.mem.eql(u8, entry.parent_unit_id.?, other.parent_unit_id.?)) return error.InvalidArtifactSeed;
-        }
-    }
+    try sortUniqueChunkVectors(SparseChunkVector, out.items);
     return try out.toOwnedSlice(alloc);
 }
 

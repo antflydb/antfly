@@ -8190,9 +8190,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer source_indexes.deinit(alloc);
             for (sources.items, 0..) |source, source_index| {
                 const identity = seededChunkIdentity(source.key) orelse return error.InvalidArtifactSeed;
-                const seed_index = for (seeds, 0..) |seed, index| {
-                    if (seed.chunk_id == identity.chunk_id) break index;
-                } else null;
+                const seed_index = artifact_seeds.vectorIndexForChunk(artifact_seeds.SparseChunkVector, seeds, identity.chunk_id);
                 if (seed_index == null or identity.window != 0) {
                     // A windowed chunk has no sparse seed shape; it, and any
                     // unseeded chunk, is embedded.
@@ -8261,35 +8259,35 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer chunk_texts.deinit(alloc);
             var source_indexes = std.ArrayListUnmanaged(usize).empty;
             defer source_indexes.deinit(alloc);
-            for (sources.items, 0..) |source, source_index| {
+            var window_counts = std.AutoHashMapUnmanaged(u32, usize).empty;
+            defer window_counts.deinit(alloc);
+            for (sources.items) |source| {
                 const identity = seededChunkIdentity(source.key) orelse return error.InvalidArtifactSeed;
-                var window_count: usize = 0;
-                for (sources.items) |other| {
-                    const other_identity = seededChunkIdentity(other.key) orelse continue;
-                    if (other_identity.chunk_id == identity.chunk_id) window_count += 1;
-                }
-                var seeded_vector: ?[]const f32 = null;
-                var group_len: usize = 0;
-                var unsplit = false;
-                for (seeds, 0..) |seed, seed_index| {
-                    if (seed.chunk_id != identity.chunk_id) continue;
-                    group_len += 1;
-                    if (seed.window_index == null) unsplit = true;
-                    if ((seed.window_index orelse 0) == identity.window) {
-                        seeded_vector = seed.vector;
-                        used[seed_index] = true;
+                const count = try window_counts.getOrPut(alloc, identity.chunk_id);
+                if (!count.found_existing) count.value_ptr.* = 0;
+                count.value_ptr.* += 1;
+            }
+            for (sources.items, 0..) |source, source_index| {
+                const identity = seededChunkIdentity(source.key).?;
+                const range = std.sort.equalRange(artifact_seeds.ChunkVector, seeds, identity.chunk_id, struct {
+                    fn compare(id: u32, seed: artifact_seeds.ChunkVector) std.math.Order {
+                        return std.math.order(id, seed.chunk_id);
                     }
-                }
-                if (group_len == 0) {
+                }.compare);
+                const group = seeds[range[0]..range[1]];
+                if (group.len == 0) {
                     try chunk_texts.append(alloc, source.text);
                     try source_indexes.append(alloc, source_index);
                     continue;
                 }
                 // An unsplit seed is the chunk's only vector (window 0); a
                 // windowed seed must supply every window the chunk has.
+                const unsplit = group[0].window_index == null;
                 if (unsplit and identity.window != 0) continue;
-                if (!unsplit and group_len != window_count) return error.InvalidArtifactSeed;
-                const vector = seeded_vector orelse return error.InvalidArtifactSeed;
+                if (!unsplit and group.len != window_counts.get(identity.chunk_id).?) return error.InvalidArtifactSeed;
+                if (identity.window >= group.len) return error.InvalidArtifactSeed;
+                const vector = group[identity.window].vector;
+                used[range[0] + identity.window] = true;
                 const source_hash = if (!source.has_metadata)
                     enrichment_runtime_mod.retainedTextEmbeddingHashAtRevision(request, source.text, generation.revision)
                 else
@@ -8600,19 +8598,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         fn requireUnitChunkVectorsBound(alloc: Allocator, entry: DocumentExtractionChunkView, units: []const document_extraction_mod.Unit, vectors: anytype) !void {
             var bound: usize = 0;
             for (units) |unit| {
-                var named = false;
-                for (vectors) |vector| {
-                    if (std.mem.eql(u8, vector.parent_unit_id.?, unit.unit_id)) named = true;
-                }
-                if (!named) continue;
+                const T = std.meta.Elem(@TypeOf(vectors));
+                const group = artifact_seeds.vectorsOfUnit(T, vectors, unit.unit_id);
+                if (group.len == 0) continue;
                 const chunks = try documentUnitChunksAlloc(alloc, entry, unit);
                 defer chunker_mod.freeChunks(alloc, chunks);
-                for (vectors) |vector| {
-                    if (!std.mem.eql(u8, vector.parent_unit_id.?, unit.unit_id)) continue;
-                    for (chunks) |chunk| {
-                        if (chunk.chunk_id == vector.chunk_id and chunk.isText()) break;
-                    } else return error.InvalidArtifactSeed;
-                    bound += 1;
+                for (chunks) |chunk| {
+                    if (chunk.isText() and artifact_seeds.vectorIndexForChunk(T, group, chunk.chunk_id) != null) bound += 1;
                 }
             }
             if (bound != vectors.len) return error.InvalidArtifactSeed;
@@ -8648,9 +8640,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !bool {
             const sparse = found: for (vector_seeds) |seed_set| {
                 if (!std.mem.eql(u8, seed_set.name, pending.embedding_name)) continue;
-                for (seed_set.sparse_vectors) |entry| {
-                    if (entry.chunk_id == chunk_id and std.mem.eql(u8, entry.parent_unit_id.?, unit_id)) break :found entry.sparse;
-                }
+                const T = artifact_seeds.SparseChunkVector;
+                const group = artifact_seeds.vectorsOfUnit(T, seed_set.sparse_vectors, unit_id);
+                if (artifact_seeds.vectorIndexForChunk(T, group, chunk_id)) |index| break :found group[index].sparse;
             } else return false;
             const rt = runtime orelse return error.ArtifactSeedNotAccepted;
             const revision = pending.revision orelse return error.ArtifactSeedNotAccepted;
@@ -8682,9 +8674,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         ) !bool {
             const vector = found: for (vector_seeds) |seed_set| {
                 if (!std.mem.eql(u8, seed_set.name, pending.embedding_name)) continue;
-                for (seed_set.vectors) |entry| {
-                    if (entry.chunk_id == chunk_id and std.mem.eql(u8, entry.parent_unit_id, unit_id)) break :found entry.vector;
-                }
+                const T = artifact_seeds.UnitChunkVector;
+                const group = artifact_seeds.vectorsOfUnit(T, seed_set.vectors, unit_id);
+                if (artifact_seeds.vectorIndexForChunk(T, group, chunk_id)) |index| break :found group[index].vector;
             } else return false;
             // The identity names the provider generation: without the
             // embedder there is nothing to bind the seed to.
@@ -9216,11 +9208,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             const vectors = try artifact_seeds.decodeUnitChunkVectorsAlloc(alloc, envelope.value, embedding.expected_dims);
                             var vectors_owned = true;
                             defer if (vectors_owned) artifact_seeds.freeUnitChunkVectors(alloc, vectors);
-                            const Named = struct { parent_unit_id: ?[]const u8, chunk_id: u32 };
-                            const named = try alloc.alloc(Named, vectors.len);
-                            defer alloc.free(named);
-                            for (vectors, named) |vector, *slot| slot.* = .{ .parent_unit_id = vector.parent_unit_id, .chunk_id = vector.chunk_id };
-                            try requireUnitChunkVectorsBound(alloc, entry, extraction.units, named);
+                            try requireUnitChunkVectorsBound(alloc, entry, extraction.units, vectors);
                             try unit_vector_seeds.append(alloc, .{ .name = embedding.name, .vectors = vectors });
                             vectors_owned = false;
                         },
