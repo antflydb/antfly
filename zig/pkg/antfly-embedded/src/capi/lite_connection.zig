@@ -1029,12 +1029,25 @@ const PathGate = struct {
     /// two mutexes.
     /// Takes another owner's idle parked lease on this path. Caller holds
     /// `self.mutex`, as for `pinLocalWriterLeaseForRead`.
-    fn takePeerParkedLease(self: *PathGate, requester: *const Owner) ?WriterLane.PeerRelease {
+    fn takePeerParkedLease(self: *PathGate, requester: ?*const Owner) ?WriterLane.PeerRelease {
         for (self.owners.items) |owner| {
             if (owner == requester or !h.liteOpenModeCanWrite(owner.options.open_mode)) continue;
             if (owner.writer_lane.takeParkedForLocalPeer()) |release| return release;
         }
         return null;
+    }
+
+    /// A file replacement has no lane of its own. Like a local writer, it
+    /// can take an idle lease once the outgoing store has drained. Draining
+    /// may reenter maintenance admission, so release the gate around it.
+    fn releasePeerParkedLeases(self: *PathGate, requester: ?*const Owner) void {
+        const io = h.handleLockIo();
+        while (self.takePeerParkedLease(requester)) |taken| {
+            var release = taken;
+            self.mutex.unlock(io);
+            WriterLane.finishLocalPeerRelease(&release);
+            self.mutex.lockUncancelable(io);
+        }
     }
 
     fn pinLocalWriterLeaseForRead(self: *PathGate) ?*WriterLane {
@@ -1073,6 +1086,7 @@ pub fn acquirePathReplacement(path: []const u8) !PathReplacementGuard {
     defer alloc.free(canonical);
     const gate = try retainGate(canonical);
     gate.mutex.lockUncancelable(io);
+    gate.releasePeerParkedLeases(null);
     // Replacement takes the kernel lease itself; a lease kept for this
     // thread would otherwise block it.
     gate.mutex.dropRetained();
@@ -5600,19 +5614,6 @@ pub const Connection = struct {
         return true;
     }
 
-    /// Releases other owners' idle parked leases on this path before this
-    /// owner takes its own. The release runs with the path gate unlocked;
-    /// see `WriterLane.finishLocalPeerRelease`.
-    fn releasePeerParkedLeases(self: *Connection) void {
-        const io = h.handleLockIo();
-        while (self.gate.takePeerParkedLease(self.owner)) |taken| {
-            var release = taken;
-            self.gate.mutex.unlock(io);
-            WriterLane.finishLocalPeerRelease(&release);
-            self.gate.mutex.lockUncancelable(io);
-        }
-    }
-
     fn acquirePathLeaseAssumeLocked(self: *Connection, skip_lane_wait: bool) !native.PathWriterLock {
         const io = h.handleLockIo();
         const deadline = self.admissionDeadline();
@@ -5620,7 +5621,7 @@ pub const Connection = struct {
         // permits an immediate acquisition when nobody is queued.
         if (h.liteOpenModeCanWrite(self.options.open_mode)) {
             const stats = &self.owner.publication_stats.foreground_lease;
-            self.releasePeerParkedLeases();
+            self.gate.releasePeerParkedLeases(self.owner);
             // lite-writer-authority.md W2: borrow the lane's lease. Skipped
             // only for `checkout`'s own cold path (`acquireForOwnCheckout`),
             // which already holds the lane and keeps the lease itself.
@@ -10797,6 +10798,22 @@ test "capi native fresh readonly connection takes a stable snapshot after vacuum
     var snapshot_out: h.capi.Buffer = .{};
     defer api.antfly_buffer_free_zero(&snapshot_out);
     try std.testing.expectEqual(h.capi.ErrorCode.ok, api.antfly_lite_copy_stable_snapshot_json(reader_id, snapshot_path, false, &snapshot_out));
+}
+
+test "capi path replacement acquires the kernel lease from a parked local writer" {
+    if (h.builtin.single_threaded or h.builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var fixture = try AdmissionFollowupFixture.init("replacement-parked-writer", 0, .batch);
+    defer fixture.deinit();
+    const connection = fixture.connection;
+    const lane = &connection.owner.writer_lane;
+    const root = try lane.checkout(connection, .mutation);
+    lane.checkin(connection, root.owned_lite_backend.?.native_docstore.?);
+    try std.testing.expect(lane.parked != null);
+
+    const replacement = try acquirePathReplacement(fixture.path);
+    defer replacement.release();
+    var lease = try native.lockWriterPathWithIo(alloc, h.handleLockIo(), fixture.path);
+    defer lease.close();
 }
 
 // Regression (lite_cgo_test.go "snapshot with open transaction", flaky
