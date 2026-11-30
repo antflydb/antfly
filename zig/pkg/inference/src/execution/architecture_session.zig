@@ -5871,10 +5871,14 @@ const WhisperReadback = struct {
     }
 };
 
+const stage_audit = @import("transfer_audit.zig");
+const PreparedWhisperPeer = if (build_options.enable_cuda) cuda_compute_mod.PreparedForeignTensorCopy else void;
+
 const WhisperHostInput = struct {
     values: []const f32,
     readback: ?*WhisperReadback = null,
     copied_bytes: ?*?usize = null,
+    audit: ?*stage_audit.Audit = null,
 
     fn bind(self: @This(), cb: *const ops.ComputeBackend, rows: usize, width: usize) !ops.CT {
         if (self.readback) |owned| return owned.storage.bind(cb, &.{ 1, @intCast(rows), @intCast(width) });
@@ -5885,12 +5889,25 @@ const WhisperHostInput = struct {
 };
 const ColdWhisperEncoder = union(enum) {
     host: WhisperHostInput,
-    logical: struct { backend: *const ops.ComputeBackend, value: ops.CT, temporary_bytes: *usize },
+    logical: struct { backend: *const ops.ComputeBackend, value: ops.CT, temporary_bytes: *usize, audit: ?*stage_audit.Audit = null },
+    peer: struct { prepared: *const PreparedWhisperPeer, audit: ?*stage_audit.Audit },
     resident: ops.CT,
     shared_provider: struct { value: ops.CT, backend: *const ops.ComputeBackend },
 
     fn upload(self: @This(), allocator: std.mem.Allocator, target: *const ops.ComputeBackend, rows: usize, width: usize, control: ?InferenceExecutionControl, current: @import("cleanup_context.zig").Context) !?ops.CT {
+        const audit = switch (self) {
+            .host => |host| host.audit,
+            .logical => |source| source.audit,
+            .peer => |peer| peer.audit,
+            .resident, .shared_provider => return null,
+        };
+        if (audit) |active| try stage_audit.begin(active);
+        defer if (audit != null) stage_audit.end();
         switch (self) {
+            .peer => |peer| {
+                if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
+                return try cuda_compute_mod.importPreparedForeignTensorCopy(target, peer.prepared);
+            },
             .host => |host| return try host.bind(target, rows, width),
             .logical => |source| {
                 if (control) |active| try active.check();
@@ -6023,7 +6040,7 @@ fn buildColdNativeWhisper(self: *ColdNativeWhisper, session: Session, allocator:
     } else self.encoder = switch (encoder) {
         .resident => |value| value,
         .shared_provider => |source| source.value,
-        .host, .logical => unreachable,
+        .host, .logical, .peer => unreachable,
     };
     self.weights = try whisper_arch.PreparedDecoderWeights.initWithSource(cb, metadata.allocator(), config, true, .{ .expected_data = data, .domain = domain });
     if (cb.kind() == .native) try NativeCompute.stampHeldF32WeightSources(cb, data, self.weights.?.fetcher.handles.items);
@@ -6384,6 +6401,8 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     if (source.receiver.same_model_owner != same_owner) return error.InvalidIncrementalReceiver;
     if (source.shape[0] != 1 or source.shape[1] <= 0 or source.shape[2] != config.d_model) return error.InvalidInputShape;
     const rows = std.math.cast(usize, source.shape[1]) orelse return error.ResourceLimitExceeded;
+    var movements = stage_audit.Audit{};
+    const audit: ?*stage_audit.Audit = if (session.invocation_diagnostics) |binding| if (binding.diagnostics.isEnabled()) &movements else null else null;
     if (native_download) {
         const count = try std.math.mul(usize, rows, config.d_model);
         var retained = false;
@@ -6391,13 +6410,17 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         defer if (!retained) {
             if (admission) |*held| held.deinit();
         };
-        const hidden = try downloadWhisperEncoder(source, allocator, count, control);
+        const hidden = download: {
+            if (audit) |active| try stage_audit.begin(active);
+            defer if (audit != null) stage_audit.end();
+            break :download try downloadWhisperEncoder(source, allocator, count, control);
+        };
         defer if (!retained) allocator.free(hidden);
         source.resources.release();
         transferred = true;
         if (control) |active| try active.check();
         var copied_bytes: ?usize = null;
-        var input = WhisperHostInput{ .values = hidden, .copied_bytes = if (session.invocation_diagnostics) |binding| if (binding.diagnostics.isEnabled()) &copied_bytes else null else null };
+        var input = WhisperHostInput{ .values = hidden, .copied_bytes = if (audit != null) &copied_bytes else null };
         if (nativeWeightPreparationModelData(session) != null) {
             const owner = try allocator.create(WhisperReadback);
             errdefer allocator.destroy(owner);
@@ -6414,7 +6437,7 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         var decoder = (try createHostIncrementalDecoderObserved(session, allocator, control, input, rows, construction_observation, options)) orelse return error.InvalidIncrementalReceiver;
         const bytes = std.mem.sliceAsBytes(hidden).len;
         if (input.readback) |owner| owner.storage.release(.{ .boundary = decoder.receiver_cleanup.?.boundary() });
-        decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = .native, .reason = .resident_incremental, .transfer = .{ .transport = .download, .logical_bytes = bytes, .receiver_backing_bytes = if (input.readback != null) bytes else copied_bytes, .temporary_host_bytes = if (input.readback != null) 0 else bytes } };
+        decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = .native, .reason = .resident_incremental, .transfer = .{ .transport = .download, .logical_bytes = bytes, .receiver_backing_bytes = if (input.readback != null) bytes else copied_bytes, .temporary_host_bytes = if (input.readback != null) 0 else bytes, .observed_transfers = if (audit) |record| record.measurements() else null } };
         return decoder;
     }
     destination_model = if (session.model_lifetime) |model| model.retain() else null;
@@ -6431,9 +6454,9 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     if (source_host) |data| if (data.len != try std.math.mul(usize, rows, config.d_model)) return error.InvalidInputShape;
     var temporary_host_bytes: usize = 0;
     const encoder: ColdWhisperEncoder = if (source_host) |data|
-        .{ .host = .{ .values = data } }
+        .{ .host = .{ .values = data, .audit = audit } }
     else if (native_upload)
-        .{ .logical = .{ .backend = source.backend, .value = source.value, .temporary_bytes = &temporary_host_bytes } }
+        .{ .logical = .{ .backend = source.backend, .value = source.value, .temporary_bytes = &temporary_host_bytes, .audit = audit } }
     else if (same_owner and (expected_backend == .metal or expected_backend == .cuda))
         .{ .shared_provider = .{ .value = source.value, .backend = source.backend } }
     else
@@ -6457,8 +6480,7 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         const bytes = std.math.mul(usize, geometry.encoder_rows, std.math.mul(usize, geometry.width, 4) catch return error.ResourceLimitExceeded) catch return error.ResourceLimitExceeded;
         funding = try @import("payload_charge.zig").ReceiverFunding.prepare(source.payloadCharge(), source.value, lease, domain, bytes);
     }
-    const ForeignCopy = if (build_options.enable_cuda) cuda_compute_mod.PreparedForeignTensorCopy else void;
-    var foreign_copy: ?ForeignCopy = null;
+    var foreign_copy: ?PreparedWhisperPeer = null;
     defer if (comptime build_options.enable_cuda) if (foreign_copy) |*copy| copy.deinitWithBoundary(if (cleanup) |*owner| owner.boundary() else null);
     if (foreign_cuda) {
         if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
@@ -6494,19 +6516,20 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     const binding = construction_observation.binding(session);
     construction_observation.numerical_observation_entered = true;
     var copied_bytes: ?usize = null;
-    const measure_copy: ?*?usize = if ((native_upload or foreign_cuda) and session.invocation_diagnostics != null and
-        session.invocation_diagnostics.?.diagnostics.isEnabled()) &copied_bytes else null;
+    const measure_copy: ?*?usize = if ((native_upload or foreign_cuda) and audit != null) &copied_bytes else null;
+    const receiver_input: ColdWhisperEncoder = if (foreign_copy) |*copy| .{ .peer = .{ .prepared = copy, .audit = audit } } else encoder;
     var decoder = if (cold) |prepared| result: {
         const value = try incremental_observation.callOperation(binding, .decoder_init, finishColdNativeWhisper, .{ session, allocator, control, prepared, config, rows, base, gate, destination_model, @as(?Session.ModelLifetime.ResourcePin, source.resources), &cleanup.?, measure_copy });
         cold = null;
         break :result value;
-    } else try incremental_observation.callOperation(binding, .decoder_init, finishResidentIncrementalDecoder, .{ session, allocator, control, source, config, rows, geometry, base, gate, destination_model, encoder, if (foreign_copy) |*copy| copy else null, if (cleanup) |*owner| owner else null, measure_copy });
+    } else try incremental_observation.callOperation(binding, .decoder_init, finishResidentIncrementalDecoder, .{ session, allocator, control, source, config, rows, geometry, base, gate, destination_model, receiver_input, if (cleanup) |*owner| owner else null, measure_copy });
     const logical = geometry.cross_tensor_bytes;
     decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = self.backend_type, .reason = .resident_incremental, .transfer = .{
         .transport = if (native_upload) .upload else if (foreign_cuda) .device_copy else .retained,
         .logical_bytes = logical,
         .receiver_backing_bytes = if (native_upload or foreign_cuda) copied_bytes else 0,
         .temporary_host_bytes = temporary_host_bytes,
+        .observed_transfers = if (audit) |record| record.measurements() else null,
     } };
     decoder.diagnostics_binding = binding;
     transferred = true;
@@ -6563,7 +6586,7 @@ fn acquireResidentIncrementalCompute(session: Session, allocator: std.mem.Alloca
     return cb;
 }
 
-fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, config: whisper_mod.Config, rows: usize, geometry: whisper_arch.CacheGeometry, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, input: ColdWhisperEncoder, foreign_copy: ?*const (if (build_options.enable_cuda) cuda_compute_mod.PreparedForeignTensorCopy else void), cleanup: ?*const ReceiverCleanup, copied_bytes: ?*?usize) !WhisperNativeDecoder {
+fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, config: whisper_mod.Config, rows: usize, geometry: whisper_arch.CacheGeometry, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, input: ColdWhisperEncoder, cleanup: ?*const ReceiverCleanup, copied_bytes: ?*?usize) !WhisperNativeDecoder {
     var cb = try acquireResidentIncrementalCompute(session, allocator, control, source.backend, source.receiver.same_model_owner, .{ .boundary = if (cleanup) |owner| owner.boundary() else null }, null);
     errdefer if (cleanup) |owner| cb.deinitWithCleanup(.{ .boundary = owner.boundary() }) else cb.deinit();
     // B is a resource/source cleanup fence, not invented numerical authority.
@@ -6575,18 +6598,9 @@ fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
     }
     var cache_permit = try incrementalCachePermit(session, &base, geometry, &cb.backend);
     errdefer if (cache_permit) |*permit| permit.deinit();
-    var owns_encoder = false;
-    const encoder_ct = if (try input.upload(allocator, &cb.backend, rows, config.d_model, control, .{ .boundary = if (cleanup) |owner| owner.boundary() else null })) |copied| blk: {
-        owns_encoder = true;
-        break :blk copied;
-    } else if (source.receiver.backend == .cuda and !source.receiver.same_model_owner) blk: {
-        if (comptime !build_options.enable_cuda) return error.CudaNotEnabled;
-        const ready = foreign_copy orelse return error.InvalidIncrementalReceiverStorage;
-        const copied = try cuda_compute_mod.importPreparedForeignTensorCopy(&cb.backend, ready);
-        owns_encoder = true;
-        break :blk copied;
-    } else source.value;
-    defer if (owns_encoder) cb.backend.freeWithBoundary(encoder_ct, if (cleanup) |owner| owner.boundary() else null);
+    const owned = try input.upload(allocator, &cb.backend, rows, config.d_model, control, .{ .boundary = if (cleanup) |owner| owner.boundary() else null });
+    defer if (owned) |tensor| cb.backend.freeWithBoundary(tensor, if (cleanup) |owner| owner.boundary() else null);
+    const encoder_ct = owned orelse source.value;
     const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, config, encoder_ct, rows);
     if (copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.backend, encoder_ct) catch null;
     return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics };
@@ -11921,6 +11935,12 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
     try std.testing.expectEqual(if (destination.backend() == .native) @as(@TypeOf(transfer.transport), .download) else .upload, transfer.transport);
     try std.testing.expectEqual(@as(?usize, 0), transfer.temporary_host_bytes);
     try std.testing.expect(transfer.receiver_backing_bytes.? >= transfer.logical_bytes);
+    const movements = transfer.observed_transfers orelse return error.MissingStageTransferObservation;
+    if (destination.backend() == .native) {
+        try std.testing.expectEqual(0, movements.upload_bytes);
+    } else {
+        try std.testing.expectEqual(0, movements.download_bytes);
+    }
     try std.testing.expect(decoder.route.native_incremental.source_resources == null);
     if (destination.backend() == .native) {
         const state = &decoder.route.native_incremental;
