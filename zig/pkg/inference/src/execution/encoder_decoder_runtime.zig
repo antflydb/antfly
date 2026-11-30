@@ -649,9 +649,30 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         if (kind != .native) {
             // Expose only the host publication ABI of the real encoder. The
             // independent decoder must own its copy before that result retires.
-            var host_encoder = encoder;
-            host_encoder.shared_compute_context = null;
-            host_encoder.invocation_diagnostics = null;
+            const HostEncoder = struct {
+                inner: backends.Session,
+                calls: usize = 0,
+                fn self(raw: *anyopaque) *@This() {
+                    return @ptrCast(@alignCast(raw));
+                }
+                fn backend(raw: *anyopaque) backends.BackendType {
+                    return self(raw).inner.backend();
+                }
+                fn inputs(raw: *anyopaque) []const backends.TensorInfo {
+                    return self(raw).inner.inputInfo();
+                }
+                fn outputs(raw: *anyopaque) []const backends.TensorInfo {
+                    return self(raw).inner.outputInfo();
+                }
+                fn run(raw: *anyopaque, values: []const backends.Tensor, work: std.mem.Allocator) ![]backends.Tensor {
+                    self(raw).calls += 1;
+                    return self(raw).inner.run(values, work);
+                }
+                fn close(_: *anyopaque) void {}
+                const table = backends.Session.VTable{ .backend = backend, .inputInfo = inputs, .outputInfo = outputs, .run = run, .close = close };
+            };
+            var external = HostEncoder{ .inner = encoder };
+            const host_encoder = backends.Session{ .ptr = &external, .vtable = &HostEncoder.table };
             var observed = @import("diagnostics.zig").Diagnostics{};
             observed.configure(true);
             var receiver = decoder;
@@ -675,6 +696,7 @@ test "encoder decoder resident stages retain hidden state and materialize only t
             receiver.run_admission.?.limits.backend_limit_bytes = 1;
             var refused = try encode(a, host_encoder, receiver, &.{input}, null, null);
             defer refused.deinit(a);
+            try std.testing.expectEqual(@as(usize, 2), external.calls);
             try std.testing.expect(refused == .host);
             try std.testing.expectEqualSlices(f32, host[0].asFloat32(), refused.host[0].asFloat32());
             try std.testing.expectEqual(PlacementReason.stage_storage, observed.snapshot().?.report.?.stage_placement.?.reason);
