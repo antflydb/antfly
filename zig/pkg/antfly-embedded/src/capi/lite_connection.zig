@@ -7155,17 +7155,17 @@ test "capi native optional allocator proof admits append-only on a moving tip" {
                 self.owner.verification_cancel.request();
                 return;
             }
-            self.publish() catch |err| {
+            self.publish("foreign-first") catch |err| {
                 self.failure = err;
             };
         }
-        fn publish(self: *@This()) !void {
+        fn publish(self: *@This(), key: []const u8) !void {
             var lease = try native.lockWriterPathWithIo(alloc, h.handleLockIo(), self.owner.path);
             defer lease.close();
             var file = try native.NativeFile.openWithIo(alloc, h.handleLockIo(), self.owner.path, .{ .externally_locked = true, .no_sync = true });
             defer file.close();
             file.defer_allocator_verification = true;
-            try file.putCatalogRecord("foreign", "move the tip while the proof is detached");
+            try file.putCatalogRecord(key, "move the tip while the proof is detached");
         }
     };
     var probe: Probe = .{ .owner = owner };
@@ -7209,10 +7209,10 @@ test "capi native optional allocator proof admits append-only on a moving tip" {
     // The clock alone cannot make a moving file a good proof candidate.
     // A new peer commit after the old deadline restarts the quiet interval.
     connection.detach();
-    lease.?.close();
+    owner.writer_lane.releaseBorrowed(owner, &lease.?);
     lease = null;
     owner.reuse_proof_lost_ns = std.Io.Clock.awake.now(io).nanoseconds - Connection.reuse_proof_backoff_ns;
-    try probe.publish();
+    try probe.publish("foreign-next");
     lease = try connection.acquirePathLeaseAssumeLocked(false);
     const moving = try connection.refresh(&lease, .mutation, false);
     try std.testing.expect(owner.reuseProofBackoffActive(moving));
