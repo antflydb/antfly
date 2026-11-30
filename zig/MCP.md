@@ -88,14 +88,40 @@ so an identical retry replays the first receipt. Grants are unchanged.
     namespaces) and return tasks to task-capable clients. `retrieval` runs synchronously otherwise;
     `research` requires tasks and points other clients at the REST job API.
   - `restore` returns a task over the replicated restore job for task-capable clients.
-  - Task ids are `<kind>:<job>`, or `<kind>:n<node>:<job>` when a session router is configured. A
-    `tasks/*` request naming another node is forwarded there with the caller's credentials and the peer
-    hop header, so it cannot loop.
-  - Every `tasks/get` is an authenticated request from the owner. It starts the next bounded pass in the
-    backend runtime's job lane under a snapshot of that request's identity (research: up to 10 checkpointed
-    phases; retrieval: one pass), so jobs progress between polls without storing credentials. Without a
-    threaded lane the pass runs inline, bounded to one phase. A failed pass backs off for 5 seconds.
-    Passes stop when the server closes.
+  - Task ids are `<kind>:<job>`. Every node resolves them; see "Durable agent jobs" below.
+
+## Durable Agent Jobs
+
+Research and retrieval jobs run without a live request when Antfly can rebuild the owner's authority.
+
+- **Delegation.** A job admitted with a database user (`basic:<user>`) or an API key (`api-key:<id>`)
+  stores a `Delegation`: the credential's name, the user incarnation, the authenticated metadata and
+  the tables the request named. No secret is stored. With auth disabled the delegation names the
+  auth-disabled service principal.
+- **Live identity.** Every background pass rebuilds the identity from the user manager
+  (`delegatedAgentIdentity`): live permissions, row filters and roles, with the same incarnation and
+  credential checks restore jobs use. A deleted, expired or revoked key, or a user deleted and recreated
+  under the same name, ends the job as `failed` with `last_error: "authorization_revoked"`. The agent
+  query runner rejects any table outside the admitted list, so a later grant cannot widen the job.
+- **Driver.** `scheduleAgentJobsOnce` runs on the session-maintenance tick and submits due delegated jobs
+  to the backend runtime lane, with at most `max_background_agent_passes_per_tenant` (2) passes per tenant
+  (attributed tenant, else owner) and 8 per node. Research passes run up to 10 checkpointed phases;
+  retrieval runs once. A transient failure backs off exponentially from 5 seconds to 10 minutes and fails
+  the job after 24 attempts. Passes stop when the server closes.
+- **Request-driven jobs.** Jobs admitted with an upstream trusted-principal token have no delegation,
+  because Antfly cannot rebuild or revoke that identity. They advance while their owner polls
+  (`tasks/get`) or advances them over REST, under a snapshot of that request's identity. Polls also
+  start delegated jobs early. REST-created research jobs stay client-driven.
+- **Replication and leadership.** In a cluster both stores are replicated through metadata Raft job state
+  under `documents/agents:research:` and `documents/agents:retrieval:`, sharing the document runs'
+  per-owner quota (16 active jobs), due-time index and expiry, with no new Raft command. Document
+  scheduling skips these rows. The driver runs only on the metadata leader, after both stores are
+  prepared for the current leadership term; every write is a compare-and-swap fenced by that term, so a
+  deposed leader cannot publish a late pass, and a lease granted in an older term is void. Followers
+  answer job and task reads with the retryable metadata-not-leader response. Results above one metadata
+  value are stored as up to 16 base64 chunks of 256 KiB, verified by digest. Expired rows are replaced by
+  small tombstones while the leader sweeps the due index; job state has no delete.
+- **Standalone.** A standalone node keeps both stores locally and always drives.
 - Antfly MCP elicitation
   - `drop_table`, `drop_index` and `restore` ask form-eliciting clients to type the target name. The
     sealed `requestState` (10-minute expiry) binds the confirmation to principal, tool and arguments; a
@@ -313,11 +339,11 @@ The standalone protocol tests also cover parse errors, invalid params, unknown M
   stdio server mode.
 - Stateless (`2026-07-28`) responses are always `application/json`; per-request SSE streams and
   `subscriptions/listen` / `notifications/tasks` are not implemented, so task clients poll.
-- An agent job only progresses while its owner polls (or advances it over REST). A job whose client stops
-  polling waits at its last checkpoint until the next poll or until it expires; running it with no
-  request at all would require storing a delegated credential.
-- Research and retrieval jobs are node-local; polls are forwarded to the owning node, which must be
-  reachable. Restore jobs are replicated through metadata Raft.
+- Jobs admitted with an upstream trusted-principal token (Antfly Cloud) still advance only while polled.
+  Running them unattended needs the issuer to provide a refreshable, revocable delegation.
+- Agent jobs created on a node-local store before an upgrade to replicated stores are not migrated.
+- Leadership handoff is covered by store-level fencing tests over a term-fenced test backend, not by the
+  metadata VOPR harness.
 - The Antfly adapters now live in `protocol_adapters.zig`. MCP-specific adapter code can move to a dedicated module if
   the surface grows.
 - Protocol structs are intentionally minimal. Dynamic `std.json.Value` remains the extension path for evolving MCP

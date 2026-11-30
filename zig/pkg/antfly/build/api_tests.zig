@@ -552,7 +552,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
 
     // The real MCP transport/database security regression does not need the
     // monolithic library discovery root or its full-suite memory reservation.
-    const mcp_auth_filters = &.{ "api http server serves document lookup through mcp tool", "trusted principal table operations", "api http server serves stateless mcp discovery skills tasks and confirmations", "api agent task ids carry kind" };
+    const mcp_auth_filters = &.{ "api http server serves document lookup through mcp tool", "trusted principal table operations", "api http server serves stateless mcp discovery skills tasks and confirmations", "api agent task ids carry kind and job id", "api agent jobs delegate only rebuildable credentials", "api agent job driver runs only where it owns" };
     const mcp_auth_tests = b.addTest(.{
         .name = "api-mcp-auth-tests",
         .root_module = options.api_http_runtime_test_mod,

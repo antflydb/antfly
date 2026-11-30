@@ -4393,7 +4393,7 @@ pub const ApiHttpServer = struct {
     /// allocated on first use and closed before the stores are freed.
     agent_job_owner_id: std.atomic.Value(u64) = .init(0),
     agent_job_mutex: std.atomic.Mutex = .unlocked,
-    scheduled_agent_jobs: [max_scheduled_agent_jobs]?[]const u8 = @splat(null),
+    scheduled_agent_jobs: [max_scheduled_agent_jobs]?ScheduledAgentJob = @splat(null),
     agent_jobs_closing: std.atomic.Value(bool) = .init(false),
     research_state_key: [32]u8 = undefined,
     research_state_key_ready: std.atomic.Value(bool) = .init(false),
@@ -5614,7 +5614,11 @@ pub const ApiHttpServer = struct {
 
     pub fn attachReplicatedRestoreJobStore(self: *ApiHttpServer, persistence: restore_jobs.ReplicatedPersistence) !void {
         try self.restore_job_store.attachReplicated(persistence);
-        if (persistence.job_state.valid()) try self.document_job_store.attachReplicated(persistence.job_state);
+        if (persistence.job_state.valid()) {
+            try self.document_job_store.attachReplicated(persistence.job_state);
+            try self.research_job_store.attachReplicated(persistence.job_state);
+            try self.retrieval_job_store.attachReplicated(persistence.job_state);
+        }
     }
 
     /// Rotates worker ownership and rebuilds the runnable queue from replicated
@@ -5665,6 +5669,11 @@ pub const ApiHttpServer = struct {
         };
         self.document_cursor = 0;
         if (document_ready) self.document_job_owner_id.store(try runtime.allocOwnerId(), .release);
+        // Agent passes from the previous term cannot publish (every write is
+        // term-fenced) and abandon their leases; the new leader's driver
+        // reclaims those jobs immediately.
+        try self.research_job_store.prepareReplicatedLeadership(leadership_term);
+        try self.retrieval_job_store.prepareReplicatedLeadership(leadership_term);
         self.restore_job_owner_id.store(try runtime.allocOwnerId(), .release);
         self.restore_leadership_term.store(leadership_term, .release);
         self.restore_dispatch_paused.store(false, .release);
@@ -6632,6 +6641,11 @@ pub const ApiHttpServer = struct {
         self.artifact_reprocess_job_store.cleanupExpiredJobs();
         self.research_job_store.cleanupExpiredJobs();
         self.retrieval_job_store.cleanupExpiredJobs();
+        self.scheduleAgentJobsOnce() catch |err| switch (err) {
+            // A follower or a node between terms simply does not drive.
+            error.NotLeader => {},
+            else => std.log.warn("agent job scheduling failed err={s}", .{@errorName(err)}),
+        };
         try self.scheduleDocumentsOnce();
         self.repair_job_store.cleanupExpiredJobs();
         if (self.cfg.backend_runtime) |runtime| {
@@ -10919,14 +10933,24 @@ pub const ApiHttpServer = struct {
     // --- Durable agent jobs (research, retrieval) --------------------------
     //
     // MCP tasks and REST share one job store per agent. A job advances in
-    // bounded passes. A pass is started by an authenticated request from the
-    // job's owner (creation, an MCP `tasks/get` poll, or REST advance) and
-    // then runs in the background lane under a snapshot of that request's
-    // identity, so the server keeps working between polls without ever
-    // storing a credential. Grants are re-checked on every query; revocation
-    // stops the job at the next query. Passes are read-only agent work on
-    // behalf of the owner, not cluster reconciliation, so they are not
-    // gated on Raft leadership; they stop when the server closes.
+    // bounded passes, each claimed with a lease and checkpointed.
+    //
+    // Jobs admitted with a locally managed credential (a database user or an
+    // API key) carry a delegation: the credential's name, the user
+    // incarnation, the admitted metadata and the tables the request named.
+    // The server-owned driver runs such jobs with no live request. Every
+    // pass rebuilds the identity from the live user manager and intersects
+    // it with the admitted tables, so deletion, expiry or revocation of the
+    // key, or recreation of the user, fails the job, and a later grant
+    // cannot widen it. No secret is ever stored.
+    //
+    // Jobs admitted with an upstream trusted-principal token have no
+    // delegation: Antfly cannot rebuild or revoke that identity, so those
+    // jobs advance only while their owner polls, under the poll's identity.
+    //
+    // In a cluster the stores are replicated through metadata Raft and the
+    // driver runs only on the metadata leader. Every write is fenced by the
+    // leadership term, so a deposed leader cannot publish a late pass.
 
     pub const AgentJobKind = enum { research, retrieval };
 
@@ -10961,9 +10985,80 @@ pub const ApiHttpServer = struct {
         return key;
     }
 
+    pub fn retryableNotLeaderResponse(self: *ApiHttpServer) !contextual_operations.OwnedResponse {
+        return contextualRetryableJsonErrorResponse(self.alloc, 503, "metadata leader unavailable");
+    }
+
     fn authorizeAgentJobTable(identity: ?AuthenticatedIdentity, table: []const u8) !void {
         const value = identity orelse return;
         if (!permissionsAllow(value.permissions, .table, table, .read)) return error.Forbidden;
+    }
+
+    /// The delegation a job needs to run without its owner, or null when the
+    /// admitting credential cannot be rebuilt later (upstream tokens,
+    /// internal services) and the job must stay request-driven.
+    fn agentJobDelegation(self: *ApiHttpServer, arena: std.mem.Allocator, identity: ?AuthenticatedIdentity, tables: []const []const u8) !?research_jobs.Delegation {
+        const value = identity orelse {
+            if (self.cfg.auth_enabled) return null;
+            return .{ .principal = stored_destination_authorization.auth_disabled_principal, .tables = tables };
+        };
+        if (value.is_internal_service) return null;
+        const principal = value.credential_principal;
+        if (!std.mem.startsWith(u8, principal, "basic:") and !std.mem.startsWith(u8, principal, "api-key:")) return null;
+        const instance = (sqlPrincipalInstance(self, identity) catch return null) orelse return null;
+        return .{
+            .principal = try arena.dupe(u8, principal),
+            .username = try arena.dupe(u8, value.username),
+            .instance = try arena.dupe(u8, &std.fmt.bytesToHex(instance, .lower)),
+            .metadata_json = try arena.dupe(u8, value.metadata_json),
+            .tables = tables,
+        };
+    }
+
+    /// Rebuild the owner's identity for a background pass from the live user
+    /// manager. The result is owned by `self.alloc`; null means auth is
+    /// disabled. Any change that would have rejected the original request
+    /// fails with `error.StoredDestinationAuthorizationRevoked`.
+    pub fn delegatedAgentIdentity(self: *ApiHttpServer, delegation: research_jobs.Delegation) !?AuthenticatedIdentity {
+        const revoked = error.StoredDestinationAuthorizationRevoked;
+        if (std.mem.eql(u8, delegation.principal, stored_destination_authorization.auth_disabled_principal)) {
+            if (!self.cfg.auth_enabled) return null;
+            return revoked;
+        }
+        const manager = self.cfg.user_manager orelse return revoked;
+        if (delegation.instance.len != 32) return revoked;
+        var instance: [16]u8 = undefined;
+        _ = std.fmt.hexToBytes(&instance, delegation.instance) catch return revoked;
+        const current = manager.currentUserInstance(delegation.username) catch return revoked;
+        if (!std.mem.eql(u8, &current, &instance)) return revoked;
+        if (!(manager.sqlCredentialPermits(delegation.username, instance, delegation.principal, "", 0) catch return revoked)) return revoked;
+        const permissions = if (std.mem.startsWith(u8, delegation.principal, "basic:"))
+            manager.getPermissionsForUser(delegation.principal["basic:".len..]) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return revoked,
+            }
+        else if (std.mem.startsWith(u8, delegation.principal, "api-key:"))
+            manager.effectiveApiKeyPermissions(delegation.principal["api-key:".len..]) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return revoked,
+            }
+        else
+            return revoked;
+        defer freePermissions(manager.alloc, permissions);
+        const row_filters = manager.durableCredentialRowFilters(delegation.principal) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return revoked,
+        };
+        defer freeRowFilters(manager.alloc, row_filters);
+        const roles = manager.getRolesForUser(delegation.username) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return revoked,
+        };
+        defer freeOwnedStrings(manager.alloc, roles);
+        var identity = try cloneAuthenticatedIdentity(self.alloc, delegation.username, delegation.principal, permissions, row_filters, delegation.metadata_json, roles);
+        identity.live_user_manager = manager;
+        identity.user_instance_id = instance;
+        return identity;
     }
 
     /// Validate, authorize and durably create a job. The job exists before
@@ -10978,14 +11073,17 @@ pub const ApiHttpServer = struct {
         if (self.table_reads == null) return error.TableNotFound;
         try research_jobs.validateRequest(arena, request);
         var query_text: []const u8 = "";
+        var tables: std.ArrayListUnmanaged([]const u8) = .empty;
         const request_json = switch (kind) {
             .research => blk: {
                 const normalized = try research_jobs.normalizeRequest(arena, request);
                 const parsed = try research_agent.parseRequest(arena, normalized);
                 _ = try research_agent.Budget.fromRequest(parsed.request.budget);
-                research_agent.verifyRequestState(arena, parsed, try self.researchStateKey(self.inferenceIo())) catch |err| return err;
+                try research_agent.verifyRequestState(arena, parsed, try self.researchStateKey(self.inferenceIo()));
                 for (parsed.request.queries) |query| {
-                    try authorizeAgentJobTable(identity, query.table orelse return error.InvalidResearchAgentRequest);
+                    const table = query.table orelse return error.InvalidResearchAgentRequest;
+                    try authorizeAgentJobTable(identity, table);
+                    try tables.append(arena, table);
                 }
                 query_text = parsed.request.query;
                 break :blk normalized;
@@ -11000,6 +11098,7 @@ pub const ApiHttpServer = struct {
                     const table = query.object.get("table") orelse return error.InvalidRetrievalAgentRequest;
                     if (table != .string or table.string.len == 0) return error.InvalidRetrievalAgentRequest;
                     try authorizeAgentJobTable(identity, table.string);
+                    try tables.append(arena, table.string);
                 }
                 if (object.get("query")) |query| if (query == .string) {
                     query_text = query.string;
@@ -11014,8 +11113,9 @@ pub const ApiHttpServer = struct {
         const job_id = research_jobs.formatJobId(id_buf, entropy);
         const owner = agentJobOwner(identity);
         const attribution = try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity));
+        const delegation = try self.agentJobDelegation(arena, identity, tables.items);
         const store = self.agentJobStore(kind);
-        const created = try store.createWithAttribution(self.alloc, job_id, owner, query_text, request_json, attribution);
+        const created = try store.createDelegated(self.alloc, job_id, owner, query_text, request_json, attribution, delegation);
         self.alloc.free(created);
         return (try store.load(arena, job_id, owner)) orelse error.NotFound;
     }
@@ -11030,54 +11130,78 @@ pub const ApiHttpServer = struct {
         return self.agentJobStore(kind).requestCancel(arena, job_id, agentJobOwner(identity));
     }
 
-    /// Minimum wait after a failed pass before a poll may start another, so
-    /// a client polling every second cannot hammer a failing upstream.
-    const agent_job_retry_backoff_ms: u64 = 5_000;
+    /// Whether this node may run background agent passes now. A standalone
+    /// node owns its local stores. A cluster node must hold metadata
+    /// leadership and have its replicated stores prepared for that term.
+    pub fn agentJobDriverPermitted(self: *const ApiHttpServer) bool {
+        if (self.agent_jobs_closing.load(.acquire)) return false;
+        return switch (self.cfg.deployment_mode) {
+            .standalone => !self.research_job_store.agentReplicated() or self.agentStoresLeading(),
+            .distributed => self.agentStoresLeading(),
+            else => false,
+        };
+    }
+
+    fn agentStoresLeading(self: *const ApiHttpServer) bool {
+        const term = self.restore_leadership_term.load(.acquire);
+        if (term == 0) return false;
+        inline for (.{ &self.research_job_store, &self.retrieval_job_store }) |store| {
+            if (!store.agentReplicated() or store.replicated_term.load(.acquire) != term) return false;
+        }
+        return true;
+    }
 
     pub const AgentJobKick = enum { scheduled, ran_inline, not_needed, busy };
 
     /// Start the next pass of a job in the background lane, unless the job
     /// is terminal, leased by a live pass, backing off, or already queued.
-    /// Without a threaded lane the pass runs on the caller's stack, bounded
-    /// to one research phase so a poll stays short.
+    /// Delegated passes rebuild the owner's identity; request-driven passes
+    /// use a snapshot of `identity`, the poll that caused them. Without a
+    /// threaded lane the pass runs on the caller's stack, bounded to one
+    /// research phase so a poll stays short.
     pub fn kickAgentJob(self: *ApiHttpServer, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !AgentJobKick {
         if (self.agent_jobs_closing.load(.acquire)) return .not_needed;
         if (record.terminal()) return .not_needed;
         const now = research_jobs.nowMillis();
-        if (record.state == .running and now < record.lease_until_ms) return .busy;
-        if (record.last_error != null and now < record.updated_at_ms +| agent_job_retry_backoff_ms) return .busy;
-
+        if (record.state == .running and now < record.lease_until_ms and record.lease_term == self.agentJobStore(kind).replicated_term.load(.acquire)) return .busy;
+        if (record.not_before_ms > now) return .busy;
         const runtime = self.cfg.backend_runtime orelse {
-            try self.runAgentJobPass(kind, record.job_id, record.owner, identity, 1);
+            try self.runAgentJobPass(kind, record.job_id, identity, 1);
             return .ran_inline;
         };
         if (runtime.threaded_jobs == null) {
-            try self.runAgentJobPass(kind, record.job_id, record.owner, identity, 1);
+            try self.runAgentJobPass(kind, record.job_id, identity, 1);
             return .ran_inline;
         }
+        return if (try self.submitAgentJobPass(runtime, kind, record, if (record.delegation == null) identity else null)) .scheduled else .busy;
+    }
 
+    fn submitAgentJobPass(self: *ApiHttpServer, runtime: *db_mod.background_runtime.BackendRuntime, kind: AgentJobKind, record: research_jobs.Record, identity: ?AuthenticatedIdentity) !bool {
+        const tenant = agentJobTenant(record);
         platform_sync.lockYielding(&self.agent_job_mutex);
         defer self.agent_job_mutex.unlock();
-        for (self.scheduled_agent_jobs) |entry| if (entry) |id| {
-            if (std.mem.eql(u8, id, record.job_id)) return .busy;
+        var tenant_passes: usize = 0;
+        for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
+            if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
+            if (std.mem.eql(u8, scheduled.tenant, tenant)) tenant_passes += 1;
         };
+        if (tenant_passes >= request_admission_policy.max_background_agent_passes_per_tenant) return false;
         const slot = for (self.scheduled_agent_jobs, 0..) |entry, index| {
             if (entry == null) break index;
-        } else return .busy;
+        } else return false;
         if (self.agent_job_owner_id.load(.acquire) == 0) {
             self.agent_job_owner_id.store(try runtime.allocOwnerId(), .release);
         }
-
         const work = try self.alloc.create(AgentJobWork);
         errdefer self.alloc.destroy(work);
         const job_id = try self.alloc.dupe(u8, record.job_id);
         errdefer self.alloc.free(job_id);
-        const owner = try self.alloc.dupe(u8, record.owner);
-        errdefer self.alloc.free(owner);
+        const owned_tenant = try self.alloc.dupe(u8, tenant);
+        errdefer self.alloc.free(owned_tenant);
         var cloned = try cloneCatalogIdentity(self.alloc, identity);
         errdefer if (cloned) |*value| value.deinit(self.alloc);
-        work.* = .{ .server = self, .kind = kind, .job_id = job_id, .owner = owner, .identity = cloned, .slot = slot };
-        self.scheduled_agent_jobs[slot] = job_id;
+        work.* = .{ .server = self, .kind = kind, .job_id = job_id, .tenant = owned_tenant, .identity = cloned, .slot = slot };
+        self.scheduled_agent_jobs[slot] = .{ .job_id = job_id, .tenant = owned_tenant };
         runtime.durable_jobs.submit(.{
             .owner_id = self.agent_job_owner_id.load(.acquire),
             .class = .maintenance,
@@ -11088,20 +11212,31 @@ pub const ApiHttpServer = struct {
             self.scheduled_agent_jobs[slot] = null;
             return err;
         };
-        return .scheduled;
+        return true;
     }
+
+    /// Concurrency is bounded per tenant: the attributed tenant when the
+    /// credential carries one, else the owner.
+    fn agentJobTenant(record: research_jobs.Record) []const u8 {
+        if (record.attribution) |attribution| if (attribution.tenant) |tenant| return tenant;
+        return record.owner;
+    }
+
+    pub const ScheduledAgentJob = struct { job_id: []const u8, tenant: []const u8 };
 
     const AgentJobWork = struct {
         server: *ApiHttpServer,
         kind: AgentJobKind,
         job_id: []u8,
-        owner: []u8,
+        tenant: []u8,
+        /// Snapshot of the poll that caused a request-driven pass; null for
+        /// delegated passes, which rebuild the owner's identity themselves.
         identity: ?AuthenticatedIdentity,
         slot: usize,
 
         fn run(raw: *anyopaque) anyerror!void {
             const self: *AgentJobWork = @ptrCast(@alignCast(raw));
-            self.server.runAgentJobPass(self.kind, self.job_id, self.owner, self.identity, 10) catch |err| {
+            self.server.runAgentJobPass(self.kind, self.job_id, self.identity, 10) catch |err| {
                 std.log.warn("agent job pass failed kind={s} job={s} err={s}", .{ @tagName(self.kind), self.job_id, @errorName(err) });
             };
         }
@@ -11114,21 +11249,53 @@ pub const ApiHttpServer = struct {
             server.agent_job_mutex.unlock();
             if (self.identity) |*identity| identity.deinit(server.alloc);
             server.alloc.free(self.job_id);
-            server.alloc.free(self.owner);
+            server.alloc.free(self.tenant);
             server.alloc.destroy(self);
         }
     };
 
+    /// Driver tick: submit due delegated jobs from both agent stores. On a
+    /// cluster leader the replicated schedule index supplies due work and
+    /// expired rows are tombstoned while sweeping it.
+    pub fn scheduleAgentJobsOnce(self: *ApiHttpServer) !void {
+        if (!self.agentJobDriverPermitted()) return;
+        const runtime = self.cfg.backend_runtime orelse return;
+        if (runtime.threaded_jobs == null) return;
+        var arena_impl = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena_impl.deinit();
+        const arena = arena_impl.allocator();
+        const now = research_jobs.nowMillis();
+        inline for (.{ AgentJobKind.research, AgentJobKind.retrieval }) |kind| {
+            const store = self.agentJobStore(kind);
+            if (store.agentReplicated()) {
+                for (0..max_scheduled_agent_jobs) |_| {
+                    const record = (try store.nextDue(arena)) orelse break;
+                    if (record.delegation == null or record.not_before_ms > now) continue;
+                    if (record.state == .running and now < record.lease_until_ms and record.lease_term == store.replicated_term.load(.acquire)) continue;
+                    _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
+                        std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                    };
+                }
+            } else {
+                for (try store.runnableLocal(arena, now, max_scheduled_agent_jobs)) |record| {
+                    _ = self.submitAgentJobPass(runtime, kind, record, null) catch |err| {
+                        std.log.warn("agent job submit failed job={s} err={s}", .{ record.job_id, @errorName(err) });
+                    };
+                }
+            }
+        }
+    }
+
     /// Claim and run one pass. Research runs up to `max_phases` phases and
-    /// checkpoints after each; retrieval runs to completion. A pass that
-    /// cannot start (busy, terminal, capacity) is a no-op: the next poll
-    /// tries again.
+    /// checkpoints after each; retrieval runs to completion. A delegated job
+    /// runs as its rebuilt owner, limited to its admitted tables; a
+    /// request-driven job runs as `poll_identity`, which must be its owner.
+    /// A pass that cannot start (busy, terminal, capacity) is a no-op.
     pub fn runAgentJobPass(
         self: *ApiHttpServer,
         kind: AgentJobKind,
         job_id: []const u8,
-        owner: []const u8,
-        identity: ?AuthenticatedIdentity,
+        poll_identity: ?AuthenticatedIdentity,
         max_phases: usize,
     ) !void {
         if (self.agent_jobs_closing.load(.acquire)) return;
@@ -11137,8 +11304,27 @@ pub const ApiHttpServer = struct {
         defer arena_impl.deinit();
         const arena = arena_impl.allocator();
         const store = self.agentJobStore(kind);
-        const stored = (try store.load(arena, job_id, owner)) orelse return;
+        const stored = (try store.loadForDriver(arena, job_id)) orelse return;
         if (stored.terminal()) return;
+
+        var delegated: ?AuthenticatedIdentity = null;
+        defer if (delegated) |*value| value.deinit(self.alloc);
+        var scope_tables: ?[]const []const u8 = null;
+        const identity: ?AuthenticatedIdentity = if (stored.delegation) |delegation| blk: {
+            delegated = self.delegatedAgentIdentity(delegation) catch |err| switch (err) {
+                error.StoredDestinationAuthorizationRevoked => {
+                    try self.failAgentJob(store, arena, stored, "authorization_revoked");
+                    return;
+                },
+                else => return err,
+            };
+            scope_tables = delegation.tables;
+            break :blk delegated;
+        } else blk: {
+            // Request-driven: only the owner's own poll may advance it.
+            if (!std.mem.eql(u8, agentJobOwner(poll_identity), stored.owner)) return;
+            break :blk poll_identity;
+        };
         const scope = queryEmbeddingSecurityScope(identity);
         if (stored.attribution) |expected| {
             const current = (try agentJobAttribution(arena, scope)) orelse return;
@@ -11148,7 +11334,7 @@ pub const ApiHttpServer = struct {
         defer self.releaseQuery();
 
         const lease_ms = research_agent.max_deadline_ms + 60_000;
-        const claim = (try store.begin(arena, job_id, owner, lease_ms)) orelse return;
+        const claim = (try store.begin(arena, job_id, stored.owner, lease_ms)) orelse return;
         const claimed = switch (claim) {
             .started => |record| record,
             .terminal, .busy => return,
@@ -11172,6 +11358,7 @@ pub const ApiHttpServer = struct {
             .source = source,
             .query_embedding_security_scope = scope,
             .authenticated_identity = identity,
+            .scope_tables = scope_tables,
         };
         var diagnostic_context: query_request_diagnostics.Context = .{};
         const diagnostic_scope = query_request_diagnostics.Scope.init(&diagnostic_context);
@@ -11183,59 +11370,46 @@ pub const ApiHttpServer = struct {
         };
     }
 
+    /// End a job whose stored delegation no longer authorizes it.
+    fn failAgentJob(self: *ApiHttpServer, store: *research_jobs.Store, arena: std.mem.Allocator, stored: research_jobs.Record, reason: []const u8) !void {
+        _ = self;
+        const claim = (try store.begin(arena, stored.job_id, stored.owner, 60_000)) orelse return;
+        const claimed = switch (claim) {
+            .started => |record| record,
+            .terminal, .busy => return,
+        };
+        _ = try store.finish(arena, claimed, .{
+            .state = .failed,
+            .phase = claimed.phase,
+            .request = claimed.request,
+            .result = claimed.result orelse "{}",
+            .last_error = reason,
+        });
+    }
+
     // --- MCP task ids ------------------------------------------------------
     //
-    // `<kind>:<job id>` on a single node. In a cluster the creating node is
-    // part of the id (`<kind>:n<node>:<job id>`) because research and
-    // retrieval jobs live on the node that created them; a poll that lands
-    // elsewhere is forwarded to that node. Restore jobs are replicated
-    // through metadata Raft and need no owner.
+    // `<kind>:<job id>`. Agent and restore jobs are replicated in a cluster,
+    // so any node can resolve an id; followers answer with the retryable
+    // metadata-not-leader response.
 
     pub const AgentTaskKind = enum { research, retrieval, restore };
 
     pub const ParsedAgentTask = struct {
         kind: AgentTaskKind,
-        node: ?u64 = null,
         job_id: []const u8,
     };
 
-    pub fn agentTaskIdAlloc(self: *ApiHttpServer, arena: std.mem.Allocator, kind: AgentTaskKind, job_id: []const u8) ![]const u8 {
-        if (kind != .restore) {
-            if (self.cfg.session_router) |router| {
-                return std.fmt.allocPrint(arena, "{s}:n{d}:{s}", .{ @tagName(kind), router.localNodeId(), job_id });
-            }
-        }
+    pub fn agentTaskIdAlloc(_: *ApiHttpServer, arena: std.mem.Allocator, kind: AgentTaskKind, job_id: []const u8) ![]const u8 {
         return std.fmt.allocPrint(arena, "{s}:{s}", .{ @tagName(kind), job_id });
     }
 
     pub fn parseAgentTaskId(task_id: []const u8) ?ParsedAgentTask {
         const colon = std.mem.indexOfScalar(u8, task_id, ':') orelse return null;
         const kind = std.meta.stringToEnum(AgentTaskKind, task_id[0..colon]) orelse return null;
-        var rest = task_id[colon + 1 ..];
-        var node: ?u64 = null;
-        if (rest.len > 1 and rest[0] == 'n') {
-            if (std.mem.indexOfScalar(u8, rest, ':')) |next| {
-                node = std.fmt.parseUnsigned(u64, rest[1..next], 10) catch return null;
-                rest = rest[next + 1 ..];
-            }
-        }
-        if (rest.len == 0) return null;
-        return .{ .kind = kind, .node = node, .job_id = rest };
-    }
-
-    /// The node that owns a task, when it is not this one.
-    pub fn remoteAgentTaskNode(self: *const ApiHttpServer, parsed: ParsedAgentTask) ?u64 {
-        const node = parsed.node orelse return null;
-        const router = self.cfg.session_router orelse return null;
-        if (node == 0 or node == router.localNodeId()) return null;
-        return node;
-    }
-
-    /// Forward a public request to the node that owns a task. The peer hop
-    /// header stops a second forward, so a stale id cannot loop.
-    pub fn forwardAgentTaskRequest(self: *ApiHttpServer, node: u64, request: http_common.HttpRequest) !?contextual_operations.OwnedResponse {
-        var forwarded = false;
-        return self.forwardSQLResourceToOwner(node, request, &forwarded, null);
+        const rest = task_id[colon + 1 ..];
+        if (rest.len == 0 or std.mem.indexOfScalar(u8, rest, ':') != null) return null;
+        return .{ .kind = kind, .job_id = rest };
     }
 
     /// Query runner for native agents executed by the server itself (A2A and
@@ -11246,6 +11420,15 @@ pub const ApiHttpServer = struct {
         source: table_reads.TableReadSource,
         query_embedding_security_scope: QueryEmbeddingSecurityScope,
         authenticated_identity: ?AuthenticatedIdentity,
+        /// Delegated background passes may read only the tables named when the
+        /// job was admitted, whatever the credential can read today.
+        scope_tables: ?[]const []const u8 = null,
+
+        fn scopeAllows(runner: *const @This(), table_name: []const u8) bool {
+            const tables = runner.scope_tables orelse return true;
+            for (tables) |table| if (std.mem.eql(u8, table, table_name)) return true;
+            return false;
+        }
 
         pub fn iface(runner: *@This()) retrieval_agent.QueryRunner {
             return .{
@@ -11281,6 +11464,7 @@ pub const ApiHttpServer = struct {
             discovers_tree_roots: bool,
         ) !void {
             const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(table_name)) return error.Forbidden;
             const identity = runner.authenticated_identity orelse return;
             if (!permissionsAllow(identity.permissions, .table, table_name, .read))
                 return error.Forbidden;
@@ -11292,6 +11476,7 @@ pub const ApiHttpServer = struct {
 
         fn buildQuery(ptr: *anyopaque, a: std.mem.Allocator, request: metadata_openapi.QueryBuilderRequest, generator: query_builder_agent.GenerationRunner) !metadata_openapi.QueryBuilderResult {
             const runner: *@This() = @ptrCast(@alignCast(ptr));
+            if (request.table) |table| if (!runner.scopeAllows(table)) return error.Forbidden;
             return runner.server.buildRetrievalQuery(a, request, runner.authenticated_identity, .{ .io = runner.server.inferenceIo(), .deadline_ns = runner.deadline_ns }, generator);
         }
 
@@ -11302,6 +11487,7 @@ pub const ApiHttpServer = struct {
             query_json: []const u8,
         ) !query_api.QueryResponse {
             const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
             return runner.server.executeCatalogRetrievalQuery(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, query_json, runner.authenticated_identity);
         }
 
@@ -11315,6 +11501,7 @@ pub const ApiHttpServer = struct {
             exclusion_query_json: ?[]const u8,
         ) !retrieval_agent.QueryRunner.KeyPage {
             const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
             var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
             defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
             const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
@@ -11343,6 +11530,7 @@ pub const ApiHttpServer = struct {
             keys: []const []const u8,
         ) ![]bool {
             const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
+            if (!runner.scopeAllows(logical_name)) return error.Forbidden;
             var catalog_identity = try cloneCatalogIdentity(runner.server.alloc, runner.authenticated_identity);
             defer if (catalog_identity) |*owned| owned.deinit(runner.server.alloc);
             const table_name = try runner.server.resolveCatalogNameAlloc(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, &catalog_identity);
@@ -69055,21 +69243,17 @@ test "api http query binding generation races return retryable unavailable" {
     }
 }
 
-test "api agent task ids carry kind, optional owner node and job id" {
+test "api agent task ids carry kind and job id" {
     const plain = ApiHttpServer.parseAgentTaskId("research:rsj_0123456789abcdef0123456789abcdef").?;
     try std.testing.expectEqual(ApiHttpServer.AgentTaskKind.research, plain.kind);
-    try std.testing.expectEqual(@as(?u64, null), plain.node);
     try std.testing.expectEqualStrings("rsj_0123456789abcdef0123456789abcdef", plain.job_id);
-    const clustered = ApiHttpServer.parseAgentTaskId("retrieval:n42:rsj_0123456789abcdef0123456789abcdef").?;
-    try std.testing.expectEqual(ApiHttpServer.AgentTaskKind.retrieval, clustered.kind);
-    try std.testing.expectEqual(@as(?u64, 42), clustered.node);
-    try std.testing.expectEqualStrings("rsj_0123456789abcdef0123456789abcdef", clustered.job_id);
     const restore = ApiHttpServer.parseAgentTaskId("restore:17").?;
     try std.testing.expectEqual(ApiHttpServer.AgentTaskKind.restore, restore.kind);
     try std.testing.expectEqualStrings("17", restore.job_id);
     try std.testing.expect(ApiHttpServer.parseAgentTaskId("unknown:1") == null);
     try std.testing.expect(ApiHttpServer.parseAgentTaskId("research:") == null);
-    try std.testing.expect(ApiHttpServer.parseAgentTaskId("research:nx:1") == null);
+    // Ids no longer name an owner node; a node-qualified id is invalid.
+    try std.testing.expect(ApiHttpServer.parseAgentTaskId("retrieval:n42:rsj_0123456789abcdef0123456789abcdef") == null);
 }
 
 fn statelessMcpBody(alloc: std.mem.Allocator, method: []const u8, params_tail: []const u8, capabilities: []const u8) ![]u8 {
@@ -69238,4 +69422,138 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     var cancelled = try Call.post(&server, &stateless_headers, cancel_body);
     defer cancelled.deinit(alloc);
     try mcp.testing.expectResultSubset(alloc, cancelled.body, "{\"resultType\":\"complete\"}");
+}
+
+test "api agent jobs delegate only rebuildable credentials and stop when they are revoked" {
+    const a = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("antfly-api-agent-delegation");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path();
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+    var db = try db_mod.DB.open(a, path, .{});
+    defer {
+        db.close();
+        std.Io.Dir.cwd().deleteTree(io_impl.io(), path) catch {};
+    }
+    var table_source = table_reads.BoundTableReadSource.init("docs", 77, &db, raft_mod.read_gate.alreadyReadSafeBarrier());
+    var table_write_source = table_writes.BoundTableWriteSource.init("docs", &db);
+    const FakeSource = struct {
+        fn iface(_: *@This()) StatusSource {
+            return .{ .ptr = undefined, .vtable = &.{ .status = status, .admin_snapshot = adminSnapshot, .free_admin_snapshot = freeAdminSnapshot } };
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+            return error.NotFound;
+        }
+        fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
+    };
+    var source = FakeSource{};
+
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var read_docs = try usermgr.Permission.initOwned(a, .table, "docs", .read);
+    defer read_docs.deinit(a);
+    var user = try auth.manager.createUser("alice", "password", &.{read_docs});
+    defer user.deinit(a);
+    var key = try auth.manager.createApiKey("alice", "agent", &.{read_docs}, &.{}, null);
+    defer key.deinit(a);
+
+    var server = ApiHttpServer.init(a, .{ .auth_enabled = true, .user_manager = &auth.manager }, source.iface(), table_source.source(), table_write_source.source());
+    defer server.deinit();
+    var arena_impl = std.heap.ArenaAllocator.init(a);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    const key_principal = try std.fmt.allocPrint(arena, "api-key:{s}", .{key.key.key_id});
+    var permissions = [_]usermgr.Permission{read_docs};
+    const api_key_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = key_principal, .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const body = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"query\":\"hello\",\"queries\":[{\"table\":\"docs\",\"full_text_search\":{\"query\":\"hello\"}}]}", .{});
+
+    // A database credential is delegated by name, limited to the named tables.
+    const job = try server.createAgentJob(.retrieval, arena, body, api_key_identity);
+    const delegation = job.delegation.?;
+    try std.testing.expectEqualStrings(key_principal, delegation.principal);
+    try std.testing.expectEqual(@as(usize, 1), delegation.tables.len);
+    try std.testing.expectEqualStrings("docs", delegation.tables[0]);
+    var rebuilt = (try server.delegatedAgentIdentity(delegation)).?;
+    try std.testing.expect(permissionsAllow(rebuilt.permissions, .table, "docs", .read));
+    rebuilt.deinit(a);
+
+    // The background runner cannot leave the admitted tables.
+    const runner: ApiHttpServer.ServerAgentQueryRunner = .{ .server = &server, .deadline_ns = 0, .source = table_source.source(), .query_embedding_security_scope = queryEmbeddingSecurityScopeForTest(), .authenticated_identity = null, .scope_tables = delegation.tables };
+    try std.testing.expect(runner.scopeAllows("docs"));
+    try std.testing.expect(!runner.scopeAllows("payroll"));
+
+    // An upstream token cannot be rebuilt: its jobs stay request-driven.
+    const token_identity: ?AuthenticatedIdentity = .{ .username = @constCast("bob"), .credential_principal = @constCast("trusted:bob"), .permissions = &permissions };
+    try std.testing.expect((try server.createAgentJob(.retrieval, arena, body, token_identity)).delegation == null);
+
+    // Deleting the key fails the job at its next pass instead of retrying.
+    try auth.manager.deleteApiKey("alice", key.key.key_id);
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, server.delegatedAgentIdentity(delegation));
+    try server.runAgentJobPass(.retrieval, job.job_id, null, 1);
+    const failed = (try server.retrieval_job_store.loadForDriver(arena, job.job_id)).?;
+    try std.testing.expectEqual(research_jobs.JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("authorization_revoked", failed.last_error.?);
+
+    // A user deleted and recreated under the same name is a new incarnation.
+    const basic_identity: ?AuthenticatedIdentity = .{ .username = @constCast("alice"), .credential_principal = @constCast("basic:alice"), .permissions = &permissions, .live_user_manager = &auth.manager, .user_instance_id = user.instance_id };
+    const basic_job = try server.createAgentJob(.retrieval, arena, body, basic_identity);
+    try auth.manager.deleteUser("alice");
+    var recreated = try auth.manager.createUser("alice", "password", &.{read_docs});
+    defer recreated.deinit(a);
+    try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, server.delegatedAgentIdentity(basic_job.delegation.?));
+}
+
+fn queryEmbeddingSecurityScopeForTest() ApiHttpServer.QueryEmbeddingSecurityScope {
+    return ApiHttpServer.queryEmbeddingSecurityScope(null);
+}
+
+test "api agent job driver runs only where it owns the job stores" {
+    const a = std.testing.allocator;
+    const FakeSource = struct {
+        fn iface(_: *@This()) StatusSource {
+            return .{ .ptr = undefined, .vtable = &.{ .status = status } };
+        }
+        fn status(_: *anyopaque) !metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
+        }
+    };
+    var source = FakeSource{};
+    var standalone = ApiHttpServer.init(a, .{ .deployment_mode = .standalone }, source.iface(), null, null);
+    defer standalone.deinit();
+    try std.testing.expect(standalone.agentJobDriverPermitted());
+    standalone.agent_jobs_closing.store(true, .release);
+    try std.testing.expect(!standalone.agentJobDriverPermitted());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-driver", .{tmp.sub_path});
+    defer a.free(path);
+    var backend_owner = try research_jobs.OpenedStore.open(a, path);
+    defer backend_owner.deinit();
+    var backend = @import("document_run_storage.zig").SharedJobStateTestBackend{ .store = backend_owner.docstore };
+    var clustered = ApiHttpServer.init(a, .{ .deployment_mode = .distributed }, source.iface(), null, null);
+    defer clustered.deinit();
+    // A cluster node without replicated stores never drives.
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    try clustered.research_job_store.attachReplicated(backend.capability());
+    try clustered.retrieval_job_store.attachReplicated(backend.capability());
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    // Leading requires both stores prepared for the current metadata term.
+    try clustered.research_job_store.prepareReplicatedLeadership(3);
+    clustered.restore_leadership_term.store(3, .release);
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
+    try clustered.retrieval_job_store.prepareReplicatedLeadership(3);
+    try std.testing.expect(clustered.agentJobDriverPermitted());
+    // Losing leadership (or moving to a new term) stops the driver.
+    clustered.restore_leadership_term.store(4, .release);
+    try std.testing.expect(!clustered.agentJobDriverPermitted());
 }

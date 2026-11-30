@@ -104,6 +104,17 @@ pub const Record = struct {
     created_at_ms: u64,
     updated_at_ms: u64,
     expires_at_ms: u64,
+    /// Present when the server may run this job with no live request: a
+    /// stored credential reference, never a secret. Null keeps the job
+    /// request-driven (it advances only while its owner polls or advances).
+    delegation: ?Delegation = null,
+    /// Metadata leadership term that granted the current lease. After a
+    /// handoff the old holder cannot publish, so its lease is void.
+    lease_term: u64 = 0,
+    /// Replicated stores keep results in separate chunk rows.
+    result_parts: u32 = 0,
+    result_digest: []const u8 = "",
+    tombstone: bool = false,
 
     pub fn terminal(self: Record) bool {
         return switch (self.state) {
@@ -112,6 +123,50 @@ pub const Record = struct {
         };
     }
 };
+
+/// What the server needs to act for a job's owner in the background. The
+/// credential is named, never stored: every pass rebuilds the identity from
+/// the live user manager, so deletion, expiry or revocation of the key, or
+/// recreation of the user, stops the job.
+pub const Delegation = struct {
+    /// `basic:<user>`, `api-key:<id>`, or the auth-disabled service principal.
+    principal: []const u8,
+    username: []const u8 = "",
+    /// Hex user incarnation bound at admission.
+    instance: []const u8 = "",
+    /// Authenticated metadata at admission; drives inference attribution.
+    metadata_json: []const u8 = "",
+    /// Tables named by the request. Background passes read nothing else, so
+    /// a grant added later cannot widen the job.
+    tables: []const []const u8 = &.{},
+};
+
+/// Background passes retry transient failures with exponential backoff and
+/// give up after this many attempts.
+pub const max_attempts: u64 = 24;
+
+pub fn retryBackoffMs(attempt: u64) u64 {
+    const shift: u6 = @intCast(@min(attempt, 7));
+    return @min(@as(u64, 5_000) << shift, 10 * std.time.ms_per_min);
+}
+
+const ResultChunk = struct {
+    owner: []const u8,
+    state: []const u8 = "succeeded",
+    expires_at_ms: u64 = 0,
+    data: []const u8,
+};
+
+/// Replicated agent results larger than one metadata value are split.
+const result_chunk_bytes: usize = 256 * 1024;
+pub const max_result_bytes: usize = 16 * result_chunk_bytes;
+pub const agent_research_prefix = "documents/agents:research:";
+pub const agent_retrieval_prefix = "documents/agents:retrieval:";
+pub fn isAgentStateKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, "documents/agents:");
+}
+/// Metadata job rows need a non-empty owner.
+const auth_disabled_owner = "service:auth-disabled";
 
 pub const Begin = union(enum) {
     /// The caller owns this attempt and must call finish with the record.
@@ -284,7 +339,7 @@ pub const Store = struct {
             while (self.replicated_page_cursor < page.rows.len) {
                 const row = page.rows[self.replicated_page_cursor];
                 self.replicated_page_cursor += 1;
-                if (!std.mem.startsWith(u8, row.key, "documents/")) continue;
+                if (!std.mem.startsWith(u8, row.key, "documents/") or isAgentStateKey(row.key)) continue;
                 const encoded = (try source.get(a, row.key)) orelse continue;
                 return try std.json.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always });
             }
@@ -322,7 +377,7 @@ pub const Store = struct {
     }
 
     pub fn attachReplicated(self: *Store, persistence: @import("../metadata/job_state.zig").Persistence) !void {
-        if (self.cfg.namespace != .documents or !persistence.valid() or self.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.DocumentStorageNotConfigured;
+        if (!persistence.valid() or self.cfg.max_active_per_owner != @import("../metadata/job_state.zig").max_active_per_owner) return error.DocumentStorageNotConfigured;
         lock(&self.mutex);
         defer self.mutex.unlock();
         self.replicated = persistence;
@@ -332,6 +387,17 @@ pub const Store = struct {
         defer self.mutex.unlock();
         const source = self.replicated orelse return;
         self.replicated_term.store(0, .release);
+        if (self.cfg.namespace != .documents) {
+            // Agent jobs need no mirror: reads go to the authority, quotas and
+            // scheduling come from its due index. Restart the sweep.
+            if (self.replicated_page) |*page| page.deinit();
+            self.replicated_page = null;
+            self.replicated_page_cursor = 0;
+            if (self.replicated_after) |after| self.alloc.free(after);
+            self.replicated_after = null;
+            self.replicated_term.store(term, .release);
+            return;
+        }
         // Migrate only on the first authority attachment. Never import a stale
         // mirror again after a handoff; tombstones are permanent at the source.
         if (!self.replicated_migrated) {
@@ -429,24 +495,38 @@ pub const Store = struct {
     /// Create a queued job. Returns error.TooManyActiveJobs when the owner
     /// already has the configured number of non-terminal jobs.
     pub fn create(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8) ![]u8 {
-        return self.createWithAttribution(alloc, job_id, owner, query, request, null);
+        return self.createDelegated(alloc, job_id, owner, query, request, null, null);
     }
 
     pub fn createWithAttribution(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8, attribution: ?Attribution) ![]u8 {
+        return self.createDelegated(alloc, job_id, owner, query, request, attribution, null);
+    }
+
+    /// Create a job the server may run in the background under `delegation`.
+    /// A null delegation keeps the job request-driven.
+    pub fn createDelegated(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8, attribution: ?Attribution, delegation: ?Delegation) ![]u8 {
         const now = nowMillis();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        var active: usize = 0;
-        var it = self.meta.valueIterator();
-        while (it.next()) |meta| {
-            if (meta.active and std.mem.eql(u8, meta.owner, owner)) active += 1;
+        if (!self.agentReplicated()) {
+            // Replicated stores enforce the per-owner quota at the metadata
+            // linearization point, across every node.
+            var active: usize = 0;
+            var it = self.meta.valueIterator();
+            while (it.next()) |meta| {
+                if (meta.active and std.mem.eql(u8, meta.owner, owner)) active += 1;
+            }
+            if (active >= self.cfg.max_active_per_owner) return error.TooManyActiveJobs;
         }
-        if (active >= self.cfg.max_active_per_owner) return error.TooManyActiveJobs;
-        if (self.jobs.contains(job_id)) return error.JobExists;
+        if ((try self.readLocked(a, job_id)) != null) return error.JobExists;
         const record = Record{
             .job_id = job_id,
             .owner = owner,
             .attribution = attribution,
+            .delegation = delegation,
             .state = .queued,
             .query = agent_tools.truncateUtf8(query, 4096),
             .request = request,
@@ -454,7 +534,7 @@ pub const Store = struct {
             .updated_at_ms = now,
             .expires_at_ms = now + self.retentionMillis(),
         };
-        try self.putLocked(record);
+        if (!try self.publishLocked(a, record, null, try self.currentTerm())) return error.JobExists;
         return std.json.Stringify.valueAlloc(alloc, record, .{});
     }
 
@@ -462,51 +542,73 @@ pub const Store = struct {
     pub fn load(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8) !?Record {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        if (self.cfg.namespace == .documents and self.replicated == null and self.document_write_failed) return error.DocumentRunStoreNeedsRecovery;
-        var key_buf: [160]u8 = undefined;
-        const encoded = if (self.replicated) |source| (try source.get(arena, try std.fmt.bufPrint(&key_buf, "documents/{s}", .{job_id}))) orelse return null else self.jobs.get(job_id) orelse return null;
-        const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (!std.mem.eql(u8, record.owner, owner)) return null;
-        return record;
+        if (self.cfg.namespace == .documents) {
+            if (self.replicated == null and self.document_write_failed) return error.DocumentRunStoreNeedsRecovery;
+            var key_buf: [160]u8 = undefined;
+            const encoded = if (self.replicated) |source| (try source.get(arena, try std.fmt.bufPrint(&key_buf, "documents/{s}", .{job_id}))) orelse return null else self.jobs.get(job_id) orelse return null;
+            const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            if (!std.mem.eql(u8, record.owner, owner)) return null;
+            return record;
+        }
+        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+        if (!std.mem.eql(u8, snapshot.record.owner, owner)) return null;
+        return snapshot.record;
+    }
+
+    /// Load a job for the server itself (background driver). No owner check:
+    /// the caller must authorize with the record's stored delegation.
+    pub fn loadForDriver(self: *Store, arena: std.mem.Allocator, job_id: []const u8) !?Record {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+        return snapshot.record;
     }
 
     /// Claim the next attempt. `lease_ms` bounds how long the attempt may run
-    /// before another advance may supersede it.
+    /// before another advance may supersede it. A lease granted under an
+    /// older metadata term is void: its holder can no longer publish.
     pub fn begin(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8, lease_ms: u64) !?Begin {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const encoded = self.jobs.get(job_id) orelse return null;
-        var record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        const term = try self.currentTerm();
+        const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+        var record = snapshot.record;
         if (!std.mem.eql(u8, record.owner, owner)) return null;
         if (record.terminal()) return .{ .terminal = record };
-        if (record.state == .running and now < record.lease_until_ms) return .{ .busy = record };
+        if (record.state == .running and now < record.lease_until_ms and record.lease_term == term) return .{ .busy = record };
         if (record.cancel_requested) {
             record.state = .cancelled;
             record.last_error = "cancel_requested";
             record.updated_at_ms = now;
-            try self.putLocked(record);
+            if (!try self.publishLocked(arena, record, snapshot.prior, term)) return .{ .busy = record };
             return .{ .terminal = record };
         }
         record.state = .running;
         record.attempt += 1;
         record.lease_until_ms = now +| lease_ms;
+        record.lease_term = term;
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
-        try self.putLocked(record);
+        if (!try self.publishLocked(arena, record, snapshot.prior, term)) {
+            const current = (try self.readLocked(arena, job_id)) orelse return null;
+            return .{ .busy = current.record };
+        }
         return .{ .started = record };
     }
 
     /// Record the outcome of an attempt. A superseded attempt (another advance
-    /// claimed the job after this lease expired) is discarded. Cancellation
-    /// requested during the pass wins over a non-terminal outcome.
+    /// claimed the job after this lease expired, or leadership moved) is
+    /// discarded. Cancellation requested during the pass wins over a
+    /// non-terminal outcome. A transient failure backs off before the next
+    /// background pass and fails the job after `max_attempts`.
     pub fn finish(self: *Store, arena: std.mem.Allocator, claimed: Record, outcome: Outcome) !Record {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const encoded = self.jobs.get(claimed.job_id) orelse return error.NotFound;
-        var record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (record.attempt != claimed.attempt or record.state != .running) return record;
+        const snapshot = (try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound;
+        var record = snapshot.record;
+        if (record.attempt != claimed.attempt or record.state != .running or record.lease_term != claimed.lease_term) return record;
         // A cancellation acknowledged during the attempt always wins, even
         // over a terminal outcome; the latest result stays inspectable.
         record.state = if (record.cancel_requested) .cancelled else outcome.state;
@@ -514,11 +616,20 @@ pub const Store = struct {
         record.request = outcome.request;
         record.result = outcome.result;
         record.last_error = if (record.state == .cancelled) "cancel_requested" else outcome.last_error;
+        record.not_before_ms = 0;
+        if (record.state == .queued and outcome.last_error != null) {
+            if (record.attempt >= max_attempts) {
+                record.state = .failed;
+                record.last_error = "retry_limit_exceeded";
+            } else record.not_before_ms = now +| retryBackoffMs(record.attempt);
+        }
         record.advances += 1;
         record.lease_until_ms = 0;
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
-        try self.putLocked(record);
+        if (!try self.publishLocked(arena, record, snapshot.prior, claimed.lease_term)) {
+            return ((try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound).record;
+        }
         return record;
     }
 
@@ -530,9 +641,9 @@ pub const Store = struct {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const encoded = self.jobs.get(claimed.job_id) orelse return error.NotFound;
-        var record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (record.attempt != claimed.attempt or record.state != .running or record.cancel_requested) return null;
+        const snapshot = (try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound;
+        var record = snapshot.record;
+        if (record.attempt != claimed.attempt or record.state != .running or record.cancel_requested or record.lease_term != claimed.lease_term) return null;
         record.phase = outcome.phase;
         record.request = outcome.request;
         record.result = outcome.result;
@@ -540,34 +651,110 @@ pub const Store = struct {
         record.lease_until_ms = now +| lease_ms;
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
-        try self.putLocked(record);
+        if (!try self.publishLocked(arena, record, snapshot.prior, claimed.lease_term)) return null;
         return record;
     }
 
     pub fn requestCancel(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8) !?Record {
-        const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        const encoded = self.jobs.get(job_id) orelse return null;
-        var record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
-        if (!std.mem.eql(u8, record.owner, owner)) return null;
-        if (record.terminal()) return record;
-        record.cancel_requested = true;
-        // A running pass observes the flag when it checkpoints.
-        if (record.state != .running or now >= record.lease_until_ms) {
-            record.state = .cancelled;
-            record.last_error = "cancel_requested";
+        // A replicated write can lose a race with a pass checkpoint; retry on
+        // the fresh revision.
+        for (0..4) |_| {
+            const now = nowMillis();
+            const term = try self.currentTerm();
+            const snapshot = (try self.readLocked(arena, job_id)) orelse return null;
+            var record = snapshot.record;
+            if (!std.mem.eql(u8, record.owner, owner)) return null;
+            if (record.terminal()) return record;
+            record.cancel_requested = true;
+            // A running pass observes the flag when it checkpoints.
+            if (record.state != .running or now >= record.lease_until_ms or record.lease_term != term) {
+                record.state = .cancelled;
+                record.last_error = "cancel_requested";
+            }
+            record.updated_at_ms = now;
+            if (try self.publishLocked(arena, record, snapshot.prior, term)) return record;
         }
-        record.updated_at_ms = now;
-        try self.putLocked(record);
-        return record;
+        return error.JobStateContention;
+    }
+
+    /// Local jobs the server may run now: delegated, queued (or holding a
+    /// lapsed lease) and past their backoff. Replicated stores use `nextDue`.
+    pub fn runnableLocal(self: *Store, arena: std.mem.Allocator, now: u64, limit: usize) ![]Record {
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        var out: std.ArrayListUnmanaged(Record) = .empty;
+        var it = self.jobs.valueIterator();
+        while (it.next()) |encoded| {
+            if (out.items.len >= limit) break;
+            const record = std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded.*), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
+            if (record.delegation == null or record.terminal() or record.not_before_ms > now) continue;
+            if (record.state == .running and now < record.lease_until_ms) continue;
+            try out.append(arena, record);
+        }
+        return out.toOwnedSlice(arena);
+    }
+
+    /// Next due row of this agent namespace from the replicated schedule
+    /// index: runnable work (queued past `not_before_ms`, or a lapsed lease)
+    /// or an expired record to tombstone. Expired rows are tombstoned here
+    /// and skipped. Returns null after a full sweep of the current page.
+    pub fn nextDue(self: *Store, arena: std.mem.Allocator) !?Record {
+        const contract = @import("../metadata/job_state.zig");
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        const source = self.agentSource() orelse return null;
+        const term = try self.currentTerm();
+        for (0..2) |_| {
+            if (self.replicated_page == null or self.replicated_page_cursor >= self.replicated_page.?.value.rows.len) {
+                if (self.replicated_page) |*page| page.deinit();
+                self.replicated_page = null;
+                const encoded = try source.scan(self.alloc, self.replicated_after);
+                defer self.alloc.free(encoded);
+                var parsed = try std.json.parseFromSlice(contract.Page, self.alloc, encoded, .{ .allocate = .alloc_always });
+                errdefer parsed.deinit();
+                if (parsed.value.rows.len > contract.max_page_rows) return error.InvalidDocumentCheckpoint;
+                if (self.replicated_after) |old| self.alloc.free(old);
+                self.replicated_after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
+                self.replicated_page = parsed;
+                self.replicated_page_cursor = 0;
+            }
+            const page = &self.replicated_page.?.value;
+            while (self.replicated_page_cursor < page.rows.len) {
+                const row = page.rows[self.replicated_page_cursor];
+                self.replicated_page_cursor += 1;
+                if (!std.mem.startsWith(u8, row.key, self.agentPrefix())) continue;
+                const bytes = (try source.get(arena, row.key)) orelse continue;
+                const state = contract.ownerState(arena, bytes) catch continue;
+                const now = nowMillis();
+                if (!contract.active(state) and state.expires_at_ms != 0 and state.expires_at_ms <= now) {
+                    // Retention ended: replace the row with an inert tombstone
+                    // that leaves the schedule index and owner quota.
+                    const tombstone = try std.json.Stringify.valueAlloc(arena, .{ .owner = state.owner, .state = "cancelled", .tombstone = true }, .{});
+                    const digest = contract.digest(bytes);
+                    _ = source.compareExchange(row.key, &digest, tombstone, term) catch |err| switch (err) {
+                        error.OutOfMemory, error.NotLeader => return err,
+                        else => {},
+                    };
+                    continue;
+                }
+                if (std.mem.indexOf(u8, row.key[self.agentPrefix().len..], ":") != null) continue; // result chunk
+                if (!contract.active(state)) continue;
+                const record = try self.decodeReplicated(arena, source, bytes);
+                return record;
+            }
+            if (self.replicated_after == null) return null;
+        }
+        return null;
     }
 
     pub fn cleanupExpiredJobs(self: *Store) void {
         // Document roots must first be tombstoned and their artifact namespaces
         // swept. Generic job cleanup would lose reachability and late-upload
-        // fencing evidence, leaving permanent orphans.
-        if (self.cfg.namespace == .documents) return;
+        // fencing evidence, leaving permanent orphans. Replicated agent rows
+        // are tombstoned by the leader's driver through `nextDue`.
+        if (self.cfg.namespace == .documents or self.agentReplicated()) return;
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
@@ -597,6 +784,149 @@ pub const Store = struct {
                 self.alloc.free(removed.key);
             }
         }
+    }
+
+    // --- Storage primitives shared by local and replicated agent stores ----
+
+    const Snapshot = struct {
+        record: Record,
+        /// Exact authoritative bytes, for the compare-and-swap fence.
+        prior: ?[]const u8,
+    };
+
+    pub fn agentReplicated(self: *const Store) bool {
+        return self.cfg.namespace != .documents and self.replicated != null;
+    }
+
+    fn agentSource(self: *const Store) ?@import("../metadata/job_state.zig").Persistence {
+        if (!self.agentReplicated()) return null;
+        return self.replicated;
+    }
+
+    /// Agent rows live inside the metadata `documents/` job family so they
+    /// share its replicated quota, due-time index and expiry, without a new
+    /// Raft command or key family. Document scheduling skips this prefix.
+    fn agentPrefix(self: *const Store) []const u8 {
+        return switch (self.cfg.namespace) {
+            .research => agent_research_prefix,
+            .retrieval => agent_retrieval_prefix,
+            .documents => unreachable,
+        };
+    }
+
+    fn agentKey(self: *const Store, buf: []u8, job_id: []const u8) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{s}{s}", .{ self.agentPrefix(), job_id });
+    }
+
+    fn chunkKey(self: *const Store, buf: []u8, job_id: []const u8, index: usize) ![]const u8 {
+        return std.fmt.bufPrint(buf, "{s}{s}:r{d}", .{ self.agentPrefix(), job_id, index });
+    }
+
+    /// Zero outside replicated mode. In replicated mode a store that has not
+    /// been prepared for the current leadership term cannot publish.
+    fn currentTerm(self: *const Store) !u64 {
+        if (!self.agentReplicated()) return 0;
+        const term = self.replicated_term.load(.acquire);
+        if (term == 0) return error.NotLeader;
+        return term;
+    }
+
+    fn readLocked(self: *Store, arena: std.mem.Allocator, job_id: []const u8) !?Snapshot {
+        if (self.agentSource()) |source| {
+            var key_buf: [160]u8 = undefined;
+            const bytes = (try source.get(arena, try self.agentKey(&key_buf, job_id))) orelse return null;
+            const record = (try self.decodeReplicated(arena, source, bytes)) orelse return null;
+            return .{ .record = record, .prior = bytes };
+        }
+        const encoded = self.jobs.get(job_id) orelse return null;
+        const record = try std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded), .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        return .{ .record = record, .prior = null };
+    }
+
+    /// Decode a replicated row and hydrate its result chunks. Tombstones and
+    /// rows whose chunks no longer match the recorded digest read as absent
+    /// result (the record itself stays readable).
+    fn decodeReplicated(self: *Store, arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, bytes: []const u8) !?Record {
+        var record = std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
+        if (record.tombstone) return null;
+        if (std.mem.eql(u8, record.owner, auth_disabled_owner)) record.owner = "";
+        if (record.result_parts == 0) return record;
+        var joined: std.ArrayListUnmanaged(u8) = .empty;
+        for (0..record.result_parts) |index| {
+            var key_buf: [192]u8 = undefined;
+            const chunk_bytes = (try source.get(arena, try self.chunkKey(&key_buf, record.job_id, index))) orelse {
+                record.result = null;
+                return record;
+            };
+            const chunk = std.json.parseFromSliceLeaky(ResultChunk, arena, chunk_bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+                record.result = null;
+                return record;
+            };
+            const decoded_len = std.base64.standard.Decoder.calcSizeForSlice(chunk.data) catch {
+                record.result = null;
+                return record;
+            };
+            const start = joined.items.len;
+            try joined.resize(arena, start + decoded_len);
+            std.base64.standard.Decoder.decode(joined.items[start..], chunk.data) catch {
+                record.result = null;
+                return record;
+            };
+        }
+        var digest: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(joined.items, &digest, .{});
+        const hex = std.fmt.bytesToHex(digest, .lower);
+        record.result = if (std.mem.eql(u8, &hex, record.result_digest)) joined.items else null;
+        return record;
+    }
+
+    /// Publish a new revision. Local stores always succeed (or fail with an
+    /// IO error). Replicated stores write result chunks first, then the
+    /// record with a compare-and-swap on `prior`, fenced by `term`; false
+    /// means another writer published first.
+    fn publishLocked(self: *Store, arena: std.mem.Allocator, record: Record, prior: ?[]const u8, term: u64) !bool {
+        const source = self.agentSource() orelse {
+            try self.putLocked(record);
+            return true;
+        };
+        const contract = @import("../metadata/job_state.zig");
+        if (term == 0 or term != self.replicated_term.load(.acquire)) return error.NotLeader;
+        var stored = record;
+        if (stored.owner.len == 0) stored.owner = auth_disabled_owner;
+        stored.result_parts = 0;
+        stored.result_digest = "";
+        if (record.result) |result| if (result.len > 2) {
+            if (result.len > max_result_bytes) return error.AgentJobResultTooLarge;
+            var digest: [32]u8 = undefined;
+            std.crypto.hash.sha2.Sha256.hash(result, &digest, .{});
+            stored.result_digest = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+            var index: usize = 0;
+            var offset: usize = 0;
+            while (offset < result.len) : (index += 1) {
+                const end = @min(result.len, offset + result_chunk_bytes);
+                const encoded_len = std.base64.standard.Encoder.calcSize(end - offset);
+                const data = try arena.alloc(u8, encoded_len);
+                _ = std.base64.standard.Encoder.encode(data, result[offset..end]);
+                const chunk = try std.json.Stringify.valueAlloc(arena, ResultChunk{
+                    .owner = stored.owner,
+                    .expires_at_ms = stored.expires_at_ms,
+                    .data = data,
+                }, .{});
+                var key_buf: [192]u8 = undefined;
+                const key = try self.chunkKey(&key_buf, record.job_id, index);
+                const existing = try source.get(arena, key);
+                const existing_digest: ?[32]u8 = if (existing) |bytes| contract.digest(bytes) else null;
+                if (!try source.compareExchange(key, if (existing_digest) |*value| value else null, chunk, term)) return false;
+                offset = end;
+            }
+            stored.result_parts = @intCast(index);
+            stored.result = null;
+        };
+        const encoded = try std.json.Stringify.valueAlloc(arena, stored, .{});
+        if (encoded.len > contract.max_value_bytes) return error.AgentJobStateTooLarge;
+        var key_buf: [160]u8 = undefined;
+        const prior_digest: ?[32]u8 = if (prior) |bytes| contract.digest(bytes) else null;
+        return source.compareExchange(try self.agentKey(&key_buf, record.job_id), if (prior_digest) |*value| value else null, encoded, term);
     }
 
     const Publication = union(enum) { local, compare: struct { expected: ?[]const u8, term: u64 } };
@@ -1068,4 +1398,119 @@ test "research job retrieval namespace never recovers research records from a sh
     alloc.free(try retrieval.create(alloc, "rsj_retrieval", "alice", "q", "{\"query\":\"q\",\"queries\":[{\"table\":\"docs\"}]}"));
     try std.testing.expectEqual(JobState.queued, (try retrieval.load(arena, "rsj_retrieval", "alice")).?.state);
     try std.testing.expect((try retrieval.load(arena, "rsj_retrieval", "mallory")) == null);
+}
+
+test "research job replicated store fences a superseded leader, chunks results and tombstones expired rows" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-replicated", .{tmp.sub_path});
+    defer a.free(path);
+    var backend_owner = try OpenedStore.open(a, path);
+    defer backend_owner.deinit();
+    const Backend = @import("document_run_storage.zig").SharedJobStateTestBackend;
+    var backend = Backend{ .store = backend_owner.docstore };
+    var arena_impl = std.heap.ArenaAllocator.init(a);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+
+    var old_leader = Store.init(a, .{});
+    defer old_leader.deinit();
+    try old_leader.attachReplicated(backend.capability());
+    // Unprepared replicated stores cannot publish.
+    try std.testing.expectError(error.NotLeader, old_leader.create(a, "rsj_unprepared", "alice", "q", "{}"));
+    try old_leader.prepareReplicatedLeadership(1);
+
+    const delegation: Delegation = .{ .principal = "api-key:k1", .username = "alice", .instance = "00", .tables = &.{"docs"} };
+    a.free(try old_leader.createDelegated(a, "rsj_handoff", "alice", "q", "{\"query\":\"q\"}", null, delegation));
+    try std.testing.expectError(error.JobExists, old_leader.create(a, "rsj_handoff", "alice", "q", "{}"));
+    const claimed = (try old_leader.begin(arena, "rsj_handoff", "alice", 60_000)).?.started;
+    try std.testing.expectEqual(@as(u64, 1), claimed.lease_term);
+
+    // Leadership moves. The old leader's late outcome is rejected by the
+    // authority, and its live lease is void for the new term.
+    backend.term = 2;
+    var new_leader = Store.init(a, .{});
+    defer new_leader.deinit();
+    try new_leader.attachReplicated(backend.capability());
+    try new_leader.prepareReplicatedLeadership(2);
+    try std.testing.expectError(error.NotLeader, old_leader.finish(arena, claimed, .{ .state = .succeeded, .phase = "done", .request = claimed.request, .result = "{\"stale\":true}" }));
+    const due = (try new_leader.nextDue(arena)).?;
+    try std.testing.expectEqualStrings("rsj_handoff", due.job_id);
+    try std.testing.expectEqualStrings("api-key:k1", due.delegation.?.principal);
+    const reclaimed = (try new_leader.begin(arena, "rsj_handoff", "alice", 60_000)).?.started;
+    try std.testing.expectEqual(@as(u64, 2), reclaimed.attempt);
+
+    // A transient failure backs off instead of spinning.
+    const backed_off = try new_leader.finish(arena, reclaimed, .{ .state = .queued, .phase = "plan", .request = reclaimed.request, .result = "{}", .last_error = "RateLimit" });
+    try std.testing.expect(backed_off.not_before_ms > nowMillis());
+
+    // A result larger than one metadata value round-trips through chunks.
+    const third = (try new_leader.begin(arena, "rsj_handoff", "alice", 60_000)).?.started;
+    const large = try arena.alloc(u8, result_chunk_bytes * 2 + 17);
+    @memset(large, 'x');
+    large[0] = '"';
+    large[large.len - 1] = '"';
+    _ = try new_leader.finish(arena, third, .{ .state = .succeeded, .phase = "done", .request = third.request, .result = large });
+    const loaded = (try new_leader.load(arena, "rsj_handoff", "alice")).?;
+    try std.testing.expectEqual(JobState.succeeded, loaded.state);
+    try std.testing.expectEqual(@as(u32, 3), loaded.result_parts);
+    try std.testing.expectEqualSlices(u8, large, loaded.result.?);
+    try std.testing.expect((try new_leader.load(arena, "rsj_handoff", "mallory")) == null);
+
+    // An auth-disabled owner is stored under a service owner and read back.
+    a.free(try new_leader.create(a, "rsj_anonymous", "", "q", "{}"));
+    try std.testing.expectEqualStrings("", (try new_leader.load(arena, "rsj_anonymous", "")).?.owner);
+}
+
+test "research job replicated rows expire into tombstones" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}/agent-expiry", .{tmp.sub_path});
+    defer a.free(path);
+    var backend_owner = try OpenedStore.open(a, path);
+    defer backend_owner.deinit();
+    var backend = @import("document_run_storage.zig").SharedJobStateTestBackend{ .store = backend_owner.docstore };
+    var arena_impl = std.heap.ArenaAllocator.init(a);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var store = Store.init(a, .{ .namespace = .retrieval, .retention_ms = 1 });
+    defer store.deinit();
+    try store.attachReplicated(backend.capability());
+    try store.prepareReplicatedLeadership(1);
+    a.free(try store.create(a, "rsj_expiring", "alice", "q", "{}"));
+    _ = (try store.requestCancel(arena, "rsj_expiring", "alice")).?;
+    const deadline = nowMillis() + 50;
+    while (nowMillis() <= deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_expiring")).?.expires_at_ms + 1) {}
+    try std.testing.expect((try store.nextDue(arena)) == null);
+    try std.testing.expect((try store.load(arena, "rsj_expiring", "alice")) == null);
+    // Retrieval rows never surface through the research namespace.
+    var research = Store.init(a, .{});
+    defer research.deinit();
+    try research.attachReplicated(backend.capability());
+    try research.prepareReplicatedLeadership(1);
+    a.free(try store.create(a, "rsj_live", "alice", "q", "{}"));
+    try std.testing.expect((try research.load(arena, "rsj_live", "alice")) == null);
+    try std.testing.expectEqualStrings("rsj_live", (try store.nextDue(arena)).?.job_id);
+}
+
+test "research job local driver selects only delegated jobs past their backoff" {
+    const a = std.testing.allocator;
+    var arena_impl = std.heap.ArenaAllocator.init(a);
+    defer arena_impl.deinit();
+    const arena = arena_impl.allocator();
+    var store = Store.init(a, .{});
+    defer store.deinit();
+    const delegation: Delegation = .{ .principal = "basic:alice", .username = "alice", .tables = &.{"docs"} };
+    a.free(try store.createDelegated(a, "rsj_driven", "alice", "q", "{}", null, delegation));
+    a.free(try store.create(a, "rsj_polled", "alice", "q", "{}"));
+    a.free(try store.createDelegated(a, "rsj_waiting", "alice", "q", "{}", null, delegation));
+    const claimed = (try store.begin(arena, "rsj_waiting", "alice", 60_000)).?.started;
+    _ = try store.finish(arena, claimed, .{ .state = .queued, .phase = "plan", .request = "{}", .result = "{}", .last_error = "RateLimit" });
+    const runnable = try store.runnableLocal(arena, nowMillis(), 8);
+    try std.testing.expectEqual(@as(usize, 1), runnable.len);
+    try std.testing.expectEqualStrings("rsj_driven", runnable[0].job_id);
+    try std.testing.expectEqual(@as(u64, 5_000), retryBackoffMs(0));
+    try std.testing.expectEqual(@as(u64, 10 * std.time.ms_per_min), retryBackoffMs(30));
 }

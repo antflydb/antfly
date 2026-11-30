@@ -114,10 +114,6 @@ const mcp_server_instructions =
     \\Destructive tools ask the user to confirm when the client supports form elicitation.
 ;
 
-/// Matches `trusted_principal_header` in http_server.zig; forwarded task
-/// polls must carry the same upstream identity proof.
-const trusted_principal_header_name = "X-Antfly-Trusted-Principal";
-
 const query_request_description_json =
     \\{
     \\  "openapi_schema": "specs/openapi/antfly/metadata.yaml#/components/schemas/QueryRequest",
@@ -156,7 +152,7 @@ const query_request_description_json =
 ;
 
 const mcp_capabilities_description_json =
-    \\{"protocol":"mcp","protocol_version":"2025-06-18","protocol_versions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"stateless_protocol_version":"2026-07-28","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false,"stateless_requests_ignore_sessions":true},"extensions":{"io.modelcontextprotocol/skills":{"skills":"built-in antfly-* skills and visible extension skills, served as skill:// resources"},"io.modelcontextprotocol/tasks":{"tools":["retrieval","research","restore"],"poll":"each tasks/get poll lets the server run the next bounded pass under the caller's current grants"}},"elicitation":{"form":["drop_table","drop_index","restore"]},"agents":{"retrieval":"durable retrieval job; task when supported, otherwise synchronous","research":"durable research job; requires the tasks extension"},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
+    \\{"protocol":"mcp","protocol_version":"2025-06-18","protocol_versions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"stateless_protocol_version":"2026-07-28","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false,"stateless_requests_ignore_sessions":true},"extensions":{"io.modelcontextprotocol/skills":{"skills":"built-in antfly-* skills and visible extension skills, served as skill:// resources"},"io.modelcontextprotocol/tasks":{"tools":["retrieval","research","restore"],"driver":"jobs admitted with a database user or API key run in the background on the metadata leader under that credential's live grants, limited to the admitted tables; jobs admitted with an upstream token advance while polled"}},"elicitation":{"form":["drop_table","drop_index","restore"]},"agents":{"retrieval":"durable retrieval job; task when supported, otherwise synchronous","research":"durable research job; requires the tasks extension"},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
 ;
 
 const mcp_tool_specs = [_]McpToolSpec{
@@ -397,9 +393,6 @@ pub fn executeExtensionMcpRequest(server_ptr: anytype, request: McpRequest, auth
 
 fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authenticated_identity: anytype, extension_name_filter: ?[]const u8) !contextual_operations.OwnedResponse {
     const Server = @TypeOf(server_ptr);
-    if (extension_name_filter == null) {
-        if (try forwardRemoteMcpTaskRequest(server_ptr, request)) |forwarded| return forwarded;
-    }
     const ToolContext = struct {
         server: Server,
         authenticated_identity: @TypeOf(authenticated_identity),
@@ -926,6 +919,9 @@ fn executeMcpTransport(server_ptr: anytype, protocol_server: *mcp.Server, reques
             .{ .session_id = request.session_id, .protocol_version = request.protocol_version, .method = request.mcp_method },
         ) catch |err| switch (err) {
             error.McpSessionCapacityExceeded => return try contextual_operations.textAlloc(server_ptr.alloc, 429, "MCP session capacity exceeded"),
+            // Agent and restore jobs are replicated: followers send callers
+            // to the metadata leader with the standard retryable response.
+            error.NotLeader => return try server_ptr.retryableNotLeaderResponse(),
             else => return err,
         },
         .delete => try protocol_server.handleStreamableHttpDelete(server_ptr.alloc, request.session_id),
@@ -1109,7 +1105,7 @@ fn runAgentJobTool(
     const body = (try agentJobBody(alloc, args, kind == .research)) orelse
         return .{ .complete = try mcpError(alloc, "invalid arguments: query is required, with queries or tableName") };
     const created = server_ptr.createAgentJob(kind, alloc, body, authenticated_identity) catch |err| switch (err) {
-        error.OutOfMemory => return err,
+        error.OutOfMemory, error.NotLeader => return err,
         else => return .{ .complete = try mcpError(alloc, agentJobErrorText(err)) },
     };
     if (context.canCreateTasks()) {
@@ -1120,7 +1116,7 @@ fn runAgentJobTool(
         return .{ .task = try agentJobTask(server_ptr, alloc, kind, current) };
     }
     // Clients without tasks get the same durable job, run to completion now.
-    try server_ptr.runAgentJobPass(kind, created.job_id, created.owner, authenticated_identity, 10);
+    try server_ptr.runAgentJobPass(kind, created.job_id, authenticated_identity, 10);
     const finished = (try server_ptr.loadAgentJob(kind, alloc, created.job_id, authenticated_identity)) orelse created;
     if (!finished.terminal()) return .{ .complete = try mcpError(alloc, "the agent is busy; retry shortly") };
     return .{ .complete = try agentJobToolResult(alloc, finished) };
@@ -1273,48 +1269,6 @@ fn AgentTaskProvider(comptime Server: type, comptime Identity: type) type {
             if (agentKind(parsed.kind)) |kind| return (try self.server.cancelAgentJob(kind, alloc, parsed.job_id, self.identity)) != null;
             return (try self.restoreTask(alloc, parsed.job_id, true)) != null;
         }
-    };
-}
-
-/// In a cluster, research and retrieval jobs live on the node that created
-/// them. Forward a task poll that names another node to that node, with the
-/// caller's credentials, so any node can answer for any task.
-fn forwardRemoteMcpTaskRequest(server_ptr: anytype, request: McpRequest) !?contextual_operations.OwnedResponse {
-    if (request.method != .post) return null;
-    if (server_ptr.cfg.session_router == null) return null;
-    const ServerType = std.meta.Child(@TypeOf(server_ptr));
-    var arena_impl = std.heap.ArenaAllocator.init(server_ptr.alloc);
-    defer arena_impl.deinit();
-    const arena = arena_impl.allocator();
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, request.body, .{}) catch return null;
-    if (parsed != .object) return null;
-    const method = jsonStringObjectField(parsed.object, "method") orelse return null;
-    if (!std.mem.startsWith(u8, method, "tasks/")) return null;
-    const params = parsed.object.get("params") orelse return null;
-    const task_id = jsonStringArg(params, "taskId") orelse return null;
-    const task = ServerType.parseAgentTaskId(task_id) orelse return null;
-    const node = server_ptr.remoteAgentTaskNode(task) orelse return null;
-
-    var headers: std.ArrayListUnmanaged(http_common.RequestHeader) = .empty;
-    try headers.append(arena, .{ .name = "content-type", .value = "application/json" });
-    try headers.append(arena, .{ .name = "accept", .value = "application/json, text/event-stream" });
-    if (request.authorization) |value| try headers.append(arena, .{ .name = "authorization", .value = value });
-    if (request.trusted_principal) |value| try headers.append(arena, .{ .name = trusted_principal_header_name, .value = value });
-    if (request.protocol_version) |value| try headers.append(arena, .{ .name = mcp.protocol_version_header, .value = value });
-    if (request.mcp_method) |value| try headers.append(arena, .{ .name = mcp.method_header, .value = value });
-    try headers.append(arena, .{ .name = mcp.name_header, .value = task_id });
-    return server_ptr.forwardAgentTaskRequest(node, .{
-        .method = .POST,
-        .uri = request.endpoint_path,
-        .headers = headers.items,
-        .authorization = request.authorization,
-        .content_type = "application/json",
-        .body = request.body,
-    }) catch |err| switch (err) {
-        error.SqlPeerUnavailable, error.HttpExecutorUnavailable => try contextual_operations.textAlloc(server_ptr.alloc, 503, "MCP task owner node is unavailable; retry shortly"),
-        // Already forwarded once: answer locally, which reports an unknown task.
-        error.SqlConnectionWrongOwner => null,
-        else => return err,
     };
 }
 
