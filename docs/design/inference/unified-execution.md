@@ -5010,3 +5010,31 @@ or transfer of a pipelined frame. A provider failure while opening an encoder
 aborts the owned frame. The M4 Max cohort passed all 36 checks, including
 released Whisper Small prefill, initial and cached decoder parity, and
 Florence cross-cache reuse.
+
+At `fa13a8b93a`, all 17 Metal HTTP responses matched recent main. With
+four warmups per process and 16 observations per revision in mixed order,
+the M4 Max median/p95 timings were:
+
+| Workload | Before median / p95, ms | After median / p95, ms |
+| --- | ---: | ---: |
+| Whisper Small | 386.10 / 389.94 | 384.67 / 388.10 |
+| Gemma 4 E4B audio | 284.37 / 288.80 | 284.31 / 287.20 |
+| LightOnOCR | 370.36 / 390.07 | 365.54 / 377.22 |
+
+On Spark CUDA, E2B audio was replayed against the frozen `9e4af7f847`
+and `28869ba800` servers in ABBA order. Six samples per revision and
+prompt reproduced the article difference on the capped description
+(“over a lazy” versus “over the lazy”). Allowing generation to reach
+EOS preserved the same difference. Asking for an exact transcription
+returned “The quick brown fox jumps over the lazy dog.” on both servers
+for all 12 samples, matching the reference for this clip. The original
+description therefore still differs byte for byte.
+
+Whisper now releases its encoder activation once construction has projected
+all cross-attention keys and values. Host and resident publications can retire
+after prefill. A receiver with independent compute can release its source pin
+through the cleanup boundary after projection. A shared provider or outstanding
+submission still holds the authority it needs. The foreign Metal fixture
+retires the producer, executes both initial and cached decoding, and reenters
+both providers after their gates reopen. On M4 Max the pipelined Whisper
+fixture also passed; the broader 36-test run skipped the optional PJRT fixture.

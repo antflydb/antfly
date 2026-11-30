@@ -400,7 +400,7 @@ test "Whisper Small Metal checkpoint runs assigned packed prefill" {
         defer decoder.deinit();
         const program = decoder.cache.native_program orelse return error.MissingPreparedWhisperSchedule;
         try std.testing.expect(program.initial == null);
-        var reference = try whisper.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 8);
+        var reference = try @import("execution/testing/incremental_encoder_decoder.zig").referenceCache(&decoder.cb.backend, a, cfg, hidden, 8);
         defer reference.deinit(&decoder.cb.backend);
         for (tokens[0..2]) |token| {
             const expected_row = try whisper.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, &.{token}, &reference);
@@ -461,6 +461,8 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
         var decoder = (try session_factory.whisperNativeDecoder(model.session, a, .{ .io = std.testing.io, .native_call_policy = .in_process }, hidden, 2)) orelse return error.TestUnexpectedResult;
         defer decoder.deinit();
         var backend = decoder.cb.backend;
+        const oracle_input = try @import("execution/testing/incremental_encoder_decoder.zig").encoderOperand(&backend, hidden, 2, cfg.d_model);
+        defer backend.free(oracle_input);
         var prepared = try whisper.PreparedDecoderWeights.init(&backend, a, cfg, true);
         defer prepared.deinit();
         const CancelBetweenLayers = struct {
@@ -472,10 +474,10 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
         };
         var count: usize = 0;
         backend.execution_control = .{ .ptr = &count, .check_fn = CancelBetweenLayers.check, .native_call_policy = .in_process };
-        try std.testing.expectError(error.Cancelled, whisper.DecodeCache.initPrepared(&backend, a, cfg, decoder.encoder_hidden, 2, &prepared, null));
+        try std.testing.expectError(error.Cancelled, whisper.DecodeCache.initPrepared(&backend, a, cfg, oracle_input, 2, &prepared, null));
         try std.testing.expectEqual(cfg.decoder_layers, prepared.weights.layers.len);
         backend.execution_control = null;
-        var retry = try whisper.DecodeCache.initPrepared(&backend, a, cfg, decoder.encoder_hidden, 2, &prepared, null);
+        var retry = try whisper.DecodeCache.initPrepared(&backend, a, cfg, oracle_input, 2, &prepared, null);
         defer retry.deinit(&backend);
         try std.testing.expectEqual(cfg.decoder_layers, retry.layers.len);
     }

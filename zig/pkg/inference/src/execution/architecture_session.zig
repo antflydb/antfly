@@ -5311,11 +5311,8 @@ pub const WhisperNativeDecoder = struct {
     allocator: std.mem.Allocator,
     cb: ManagedComputeBackend,
     config: whisper_mod.Config,
-    encoder_hidden: ops.CT,
     cache: whisper_arch.DecodeCache,
     gate: ?*std.atomic.Mutex,
-    encoder_owned: bool = true,
-    downloaded_input: ?*WhisperReadback = null,
     stage_placement: ?@import("diagnostics.zig").StagePlacement = null,
     source_resources: ?Session.ModelLifetime.ResourcePin = null,
     receiver_cleanup: ?ReceiverCleanup = null,
@@ -5340,9 +5337,6 @@ pub const WhisperNativeDecoder = struct {
                 amounts = try amounts.merge(lease.amounts);
             };
         }
-        if (self.downloaded_input) |input| if (input.admission) |held| {
-            amounts = try amounts.merge(held.lease.amounts);
-        };
         return amounts;
     }
 
@@ -5507,7 +5501,6 @@ pub const WhisperNativeDecoder = struct {
         defer scope.deinit();
         self.drain();
         self.cache.deinitWithCleanup(&self.cb.backend, .{ .boundary = boundary });
-        if (self.encoder_owned) self.cb.backend.freeWithBoundary(self.encoder_hidden, boundary);
         if (cleanup != null) self.cb.deinitWithCleanup(.{ .boundary = boundary }) else self.cb.deinit();
         self.pending_observation.deinit();
         // Source SDK destruction remains protected while destination owns its
@@ -5518,14 +5511,12 @@ pub const WhisperNativeDecoder = struct {
         var cache_permit = self.cache_permit;
         var base_permit = self.base_permit;
         var program_permit = self.program_permit;
-        const downloaded = self.downloaded_input;
         const cold_metadata = self.cold_metadata;
         self.cache_permit = null;
         self.base_permit = null;
         scope.deinit();
         self.* = undefined;
         // Producers see all concrete SDK/provider/model and close scopes ended.
-        if (downloaded) |input| input.storage.release(.{ .boundary = boundary });
         if (program_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
         if (cache_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
         if (base_permit) |*permit| permit.deinitWithCleanup(.{ .boundary = boundary });
@@ -5883,10 +5874,13 @@ const WhisperReadback = struct {
 const WhisperHostInput = struct {
     values: []const f32,
     readback: ?*WhisperReadback = null,
+    copied_bytes: ?*?usize = null,
 
     fn bind(self: @This(), cb: *const ops.ComputeBackend, rows: usize, width: usize) !ops.CT {
         if (self.readback) |owned| return owned.storage.bind(cb, &.{ 1, @intCast(rows), @intCast(width) });
-        return uploadWhisperEncoder(cb, self.values, rows, width);
+        const value = try uploadWhisperEncoder(cb, self.values, rows, width);
+        if (self.copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.*, value) catch null;
+        return value;
     }
 };
 const ColdWhisperEncoder = union(enum) { host: WhisperHostInput, resident: ops.CT, shared_provider: struct { value: ops.CT, backend: *const ops.ComputeBackend } };
@@ -6223,7 +6217,7 @@ fn optionalColdNativeWhisper(session: Session, allocator: std.mem.Allocator, con
     return cold;
 }
 
-fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, cold: *ColdNativeWhisper, config: whisper_mod.Config, rows: usize, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, source_resources: ?Session.ModelLifetime.ResourcePin, cleanup: *const ReceiverCleanup) !WhisperNativeDecoder {
+fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, cold: *ColdNativeWhisper, config: whisper_mod.Config, rows: usize, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, source_resources: ?Session.ModelLifetime.ResourcePin, cleanup: *const ReceiverCleanup, copied_bytes: ?*?usize) !WhisperNativeDecoder {
     if (control) |active| try active.check();
     const data = denseWhisperPreparationModelData(session) orelse return error.ForeignNativeWeightModel;
     if (cold.program.?.source_data != data) return error.ForeignNativeWeightModel;
@@ -6248,17 +6242,17 @@ fn finishColdNativeWhisper(session: Session, allocator: std.mem.Allocator, contr
     cold.weights = null;
     const cb = cold.cb.?;
     cold.cb = null;
-    const encoder = cold.encoder.?;
-    cold.encoder = null;
-    const owns_encoder = cold.encoder_owned;
-    cold.encoder_owned = false;
+    if (cold.encoder_owned) {
+        if (copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.backend, cold.encoder.?) catch null;
+        cb.backend.freeWithBoundary(cold.encoder.?, cleanup.boundary());
+    }
     const cache_permit = cold.cache_permit;
     cold.cache_permit = null;
     const bank_permit = cold.bank_permit;
     cold.bank_permit = null;
     const metadata = cold.metadata;
     metadata.allocator().destroy(cold);
-    return .{ .allocator = allocator, .cb = cb, .config = config, .encoder_hidden = encoder, .cache = cache, .gate = gate, .encoder_owned = owns_encoder, .source_resources = source_resources, .receiver_cleanup = cleanup.*, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .program_permit = bank_permit, .cold_metadata = metadata, .diagnostics_binding = session.invocation_diagnostics };
+    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source_resources, .receiver_cleanup = cleanup.*, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .program_permit = bank_permit, .cold_metadata = metadata, .diagnostics_binding = session.invocation_diagnostics };
 }
 
 fn whisperSelectionWorkspace(config: whisper_mod.Config, backend: BackendType) !usize {
@@ -6308,23 +6302,19 @@ fn createResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
         observation.failure(session, err);
         return err;
     };
-    // The constructor has finished retiring its preparation and funding
-    // witnesses. A completed upload or independently owned CUDA clone no
-    // longer borrows the producer's full model, request or activation.
+    // Prepared and eager cross projections both publish independent K/V.
+    // A borrowed provider or unfinished Metal submission can still need the pin.
     const transport = decoder.stage_placement.?.transfer.?.transport;
-    if (decoder.encoder_owned and (transport == .upload or transport == .device_copy)) if (decoder.source_resources) |pin| {
+    const projected = transport == .retained and !source.receiver.same_model_owner and
+        decoder.cb.owns_backend and
+        !decoder.cb.backend.decoderRuntimeHasActiveFrame() and !decoder.cb.backend.decoderRuntimeHasSubmittedFrame();
+    if (projected or transport == .upload or transport == .device_copy) if (decoder.source_resources) |pin| {
         if (decoder.encoderRetirementContext()) |current| {
             if (current.outside_execution or pin.release_with_boundary_fn != null) {
                 decoder.source_resources = null;
                 pin.releaseWithBoundary(current.boundary);
             }
         }
-    };
-    if (decoder.stage_placement) |*placement| if (placement.transfer) |*transfer| {
-        if (transfer.receiver_backing_bytes == null) if (session.invocation_diagnostics) |binding| {
-            if (binding.diagnostics.isEnabled())
-                transfer.receiver_backing_bytes = ops.physical_storage.backingBytes(decoder.cb.backend, decoder.encoder_hidden) catch null;
-        };
     };
     return decoder;
 }
@@ -6379,7 +6369,8 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         source.resources.release();
         transferred = true;
         if (control) |active| try active.check();
-        var input = WhisperHostInput{ .values = hidden };
+        var copied_bytes: ?usize = null;
+        var input = WhisperHostInput{ .values = hidden, .copied_bytes = if (session.invocation_diagnostics) |binding| if (binding.diagnostics.isEnabled()) &copied_bytes else null else null };
         if (nativeWeightPreparationModelData(session) != null) {
             const owner = try allocator.create(WhisperReadback);
             errdefer allocator.destroy(owner);
@@ -6394,9 +6385,9 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
         }
         errdefer if (input.readback) |owner| owner.storage.release(.{ .outside_execution = true });
         var decoder = (try createHostIncrementalDecoderObserved(session, allocator, control, input, rows, construction_observation, options)) orelse return error.InvalidIncrementalReceiver;
-        decoder.downloaded_input = input.readback;
         const bytes = std.mem.sliceAsBytes(hidden).len;
-        decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = .native, .reason = .resident_incremental, .transfer = .{ .transport = .download, .logical_bytes = bytes, .receiver_backing_bytes = if (input.readback != null) bytes else null, .temporary_host_bytes = if (input.readback != null) 0 else bytes } };
+        if (input.readback) |owner| owner.storage.release(.{ .boundary = decoder.receiver_cleanup.?.boundary() });
+        decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = .native, .reason = .resident_incremental, .transfer = .{ .transport = .download, .logical_bytes = bytes, .receiver_backing_bytes = if (input.readback != null) bytes else copied_bytes, .temporary_host_bytes = if (input.readback != null) 0 else bytes } };
         return decoder;
     }
     destination_model = if (session.model_lifetime) |model| model.retain() else null;
@@ -6475,16 +6466,19 @@ fn createResidentIncrementalDecoderObserved(session: Session, allocator: std.mem
     errdefer if (gate) |mutex| mutex.unlock();
     const binding = construction_observation.binding(session);
     construction_observation.numerical_observation_entered = true;
+    var copied_bytes: ?usize = null;
+    const measure_copy: ?*?usize = if ((native_upload or foreign_cuda) and session.invocation_diagnostics != null and
+        session.invocation_diagnostics.?.diagnostics.isEnabled()) &copied_bytes else null;
     var decoder = if (cold) |prepared| result: {
-        const value = try incremental_observation.callOperation(binding, .decoder_init, finishColdNativeWhisper, .{ session, allocator, control, prepared, config, rows, base, gate, destination_model, @as(?Session.ModelLifetime.ResourcePin, source.resources), &cleanup.? });
+        const value = try incremental_observation.callOperation(binding, .decoder_init, finishColdNativeWhisper, .{ session, allocator, control, prepared, config, rows, base, gate, destination_model, @as(?Session.ModelLifetime.ResourcePin, source.resources), &cleanup.?, measure_copy });
         cold = null;
         break :result value;
-    } else try incremental_observation.callOperation(binding, .decoder_init, finishResidentIncrementalDecoder, .{ session, allocator, control, source, config, rows, geometry, base, gate, destination_model, upload, if (foreign_copy) |*copy| copy else null, if (cleanup) |*owner| owner else null });
+    } else try incremental_observation.callOperation(binding, .decoder_init, finishResidentIncrementalDecoder, .{ session, allocator, control, source, config, rows, geometry, base, gate, destination_model, upload, if (foreign_copy) |*copy| copy else null, if (cleanup) |*owner| owner else null, measure_copy });
     const logical = geometry.cross_tensor_bytes;
     decoder.stage_placement = .{ .source_backend = source.receiver.backend, .destination_backend = self.backend_type, .reason = .resident_incremental, .transfer = .{
         .transport = if (native_upload) .upload else if (foreign_cuda) .device_copy else .retained,
         .logical_bytes = logical,
-        .receiver_backing_bytes = if (native_upload or foreign_cuda) null else 0,
+        .receiver_backing_bytes = if (native_upload or foreign_cuda) copied_bytes else 0,
         .temporary_host_bytes = if (materialized != null) logical else 0,
     } };
     decoder.diagnostics_binding = binding;
@@ -6542,7 +6536,7 @@ fn acquireResidentIncrementalCompute(session: Session, allocator: std.mem.Alloca
     return cb;
 }
 
-fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, config: whisper_mod.Config, rows: usize, geometry: whisper_arch.CacheGeometry, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, upload: ?[]const f32, foreign_copy: ?*const (if (build_options.enable_cuda) cuda_compute_mod.PreparedForeignTensorCopy else void), cleanup: ?*const ReceiverCleanup) !WhisperNativeDecoder {
+fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocator, control: ?InferenceExecutionControl, source: RetainedEncoderSource, config: whisper_mod.Config, rows: usize, geometry: whisper_arch.CacheGeometry, base: @import("../backends/session.zig").RunPermit, gate: ?*std.atomic.Mutex, destination_model: ?*Session.ModelLifetime, upload: ?[]const f32, foreign_copy: ?*const (if (build_options.enable_cuda) cuda_compute_mod.PreparedForeignTensorCopy else void), cleanup: ?*const ReceiverCleanup, copied_bytes: ?*?usize) !WhisperNativeDecoder {
     var cb = try acquireResidentIncrementalCompute(session, allocator, control, source.backend, source.receiver.same_model_owner, .{ .boundary = if (cleanup) |owner| owner.boundary() else null }, null);
     errdefer if (cleanup) |owner| cb.deinitWithCleanup(.{ .boundary = owner.boundary() }) else cb.deinit();
     // B is a resource/source cleanup fence, not invented numerical authority.
@@ -6566,9 +6560,10 @@ fn finishResidentIncrementalDecoder(session: Session, allocator: std.mem.Allocat
         owns_encoder = true;
         break :blk copied;
     } else source.value;
-    errdefer if (owns_encoder) cb.backend.freeWithBoundary(encoder_ct, if (cleanup) |owner| owner.boundary() else null);
+    defer if (owns_encoder) cb.backend.freeWithBoundary(encoder_ct, if (cleanup) |owner| owner.boundary() else null);
     const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, config, encoder_ct, rows);
-    return .{ .allocator = allocator, .cb = cb, .config = config, .encoder_hidden = encoder_ct, .cache = cache, .gate = gate, .encoder_owned = owns_encoder, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics };
+    if (copied_bytes) |out| out.* = ops.physical_storage.backingBytes(cb.backend, encoder_ct) catch null;
+    return .{ .allocator = allocator, .cb = cb, .config = config, .cache = cache, .gate = gate, .source_resources = source.resources, .receiver_cleanup = if (cleanup) |owner| owner.* else null, .destination_model = destination_model, .base_permit = base, .cache_permit = cache_permit, .diagnostics_binding = session.invocation_diagnostics };
 }
 
 /// Open an incremental decoder over `encoder_hidden` (host f32,
@@ -6637,7 +6632,7 @@ fn createHostIncrementalDecoderObserved(
     const binding = construction_observation.binding(session);
     construction_observation.numerical_observation_entered = true;
     var result = if (cold) |prepared| ready: {
-        const value = try incremental_observation.callOperation(binding, .decoder_init, finishColdNativeWhisper, .{ session, allocator, control, prepared, cfg, enc_seq, base_permit, gate, destination_model, @as(?Session.ModelLifetime.ResourcePin, null), &cleanup });
+        const value = try incremental_observation.callOperation(binding, .decoder_init, finishColdNativeWhisper, .{ session, allocator, control, prepared, cfg, enc_seq, base_permit, gate, destination_model, @as(?Session.ModelLifetime.ResourcePin, null), &cleanup, @as(?*?usize, null) });
         cold = null;
         break :ready value;
     } else try incremental_observation.callOperation(binding, .decoder_init, finishHostIncrementalDecoder, .{ session, allocator, control, encoder_hidden, enc_seq, cfg, geometry, base_permit, gate, destination_model, &cleanup });
@@ -6675,7 +6670,7 @@ fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, 
     errdefer cb.deinitWithCleanup(.{ .boundary = cleanup.boundary() });
     try bindOwnedDecoderCleanup(&cb.backend, cleanup.boundary());
     const encoder_ct = try encoder_hidden.bind(&cb.backend, enc_seq, cfg.d_model);
-    errdefer cb.backend.free(encoder_ct);
+    defer cb.backend.freeWithBoundary(encoder_ct, cleanup.boundary());
     var cache_permit = try incrementalCachePermit(session, &base_permit, geometry, &cb.backend);
     errdefer if (cache_permit) |*permit| permit.deinit();
     const cache = try whisper_arch.DecodeCache.init(&cb.backend, allocator, cfg, encoder_ct, enc_seq);
@@ -6683,7 +6678,6 @@ fn finishHostIncrementalDecoder(session: Session, allocator: std.mem.Allocator, 
         .allocator = allocator,
         .cb = cb,
         .config = cfg,
-        .encoder_hidden = encoder_ct,
         .cache = cache,
         .gate = gate,
         .destination_model = destination_model,
@@ -11595,6 +11589,8 @@ test "device weight preparation and final session ownership unwind every allocat
     try platform.allocator.checkAllAllocationFailures(a, Case.run, .{path});
 }
 
+const whisper_fixture = @import("testing/incremental_encoder_decoder.zig");
+
 const IncrementalFixture = struct {
     fn session(a: std.mem.Allocator) !Session {
         var store = NativeData{ .allocator = a, .resident_weights = .empty, .lazy_weights = .empty };
@@ -11657,6 +11653,9 @@ test "native incremental resident source matches actual host encoder and KV step
     var decoder = try IncrementalDecoderAdapter.fromResidentPrepared(destination, a, null, try IncrementalFixture.source(&outputs, a, receiver), .{ .expected_initial_query_rows = 2 });
     defer decoder.deinit();
     try std.testing.expect(decoder.cache.native_program.?.initial != null);
+    try std.testing.expect(decoder.source_resources == null);
+    try std.testing.expect(decoder.cache.layers[0].k_cross != outputs.outputs[0]);
+    try std.testing.expect(decoder.cache.layers[0].v_cross != outputs.outputs[0]);
     outputs.deinit();
     outputs_open = false;
     encoder.close();
@@ -11670,7 +11669,6 @@ test "native incremental resident source matches actual host encoder and KV step
     try std.testing.expectEqualSlices(f32, first, actual_first);
     try std.testing.expectEqualSlices(f32, second, actual_second);
     try std.testing.expectEqual(@as(usize, 3), decoder.positions());
-    try std.testing.expect(decoder.cache.layers[0].k_cross != decoder.encoder_hidden);
 }
 
 test "native incremental same-session receiver owns private compute and keeps zero-copy source alive" {
@@ -11691,8 +11689,8 @@ test "native incremental same-session receiver owns private compute and keeps ze
     try std.testing.expect(original_backend.ptr != decoder.cb.backend.ptr);
     try std.testing.expectEqual(original_backend.kind(), decoder.cb.backend.kind());
     try std.testing.expect(decoder.cb.owns_backend);
-    try std.testing.expectEqual(outputs.outputs[0], decoder.encoder_hidden);
-    try std.testing.expect(!decoder.encoder_owned);
+    try std.testing.expectEqual(.retained, decoder.stage_placement.?.transfer.?.transport);
+    try std.testing.expect(decoder.source_resources != null);
     outputs.deinit();
     outputs_open = false;
     session.close();
@@ -11840,6 +11838,8 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
         defer reference.deinit();
         var first = try reference.step(&.{ 0, 1 }, 0, null, null);
         defer first.deinit();
+        reference.retireEncoderAfterPrefill(&reference_values);
+        try std.testing.expect(reference_values == .host and reference_values.host.len == 0);
         var next = try reference.step(&.{ 0, 1, 2 }, 2, null, null);
         defer next.deinit();
         expected = try a.dupe(f32, next.logits);
@@ -11849,11 +11849,8 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
     var published = true;
     defer if (published) encoded.deinit(a);
     try std.testing.expect(encoded == .resident and encoded.resident.incremental_receiver != null);
-    var observer = if (destination.backend() == .native) try getComputeBackendWithControl(destination, a, null) else null;
-    defer if (observer) |*owner| owner.deinit();
     var decoder = try decoder_stage.Decoder.initForEncoder(a, destination, &encoded, 2, &.{ 1, 1 }, 4, control, options);
-    var live = true;
-    defer if (live) decoder.deinit();
+    defer decoder.deinit();
     const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
     try std.testing.expectEqual(if (destination.backend() == .native) @as(@TypeOf(transfer.transport), .download) else .upload, transfer.transport);
     try std.testing.expectEqual(@as(?usize, 0), transfer.temporary_host_bytes);
@@ -11861,11 +11858,7 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
     try std.testing.expect(decoder.native.?.source_resources == null);
     if (destination.backend() == .native) {
         const state = &decoder.native.?;
-        const input = state.downloaded_input orelse return error.MissingRetainedHostActivation;
-        try std.testing.expectEqual(@as(?usize, input.data.len * @sizeOf(f32)), transfer.receiver_backing_bytes);
-        const actual = (try state.cb.backend.hostFloat32Read(state.encoder_hidden)) orelse return error.MissingRetainedHostActivation;
-        try std.testing.expectEqual(input.data.ptr, actual.ptr);
-        try std.testing.expectEqual(input.data.len * @sizeOf(f32), input.admission.?.lease.amounts.host_scratch_bytes);
+        try std.testing.expectEqual(@as(?usize, transfer.logical_bytes), transfer.receiver_backing_bytes);
         try std.testing.expectEqual(@as(usize, 0), state.base_permit.?.request.?.input_bytes);
     }
     {
@@ -11878,21 +11871,29 @@ fn compareWhisperHandoff(a: std.mem.Allocator, encoder: Session, destination_ses
         defer next.deinit();
         try std.testing.expectEqualSlices(f32, expected, next.logits);
     }
-    if (observer) |*owner| {
-        const state = &decoder.native.?;
-        const input = state.downloaded_input.?;
-        const alias = (try state.cb.backend.retainImmutableTensor(state.encoder_hidden, a)) orelse return error.MissingRetainedHostActivation;
-        defer owner.backend.free(alias);
-        const data = input.data;
-        const first_value = data[0];
-        decoder.deinit();
-        live = false;
-        const actual = (try owner.backend.hostFloat32Read(alias)) orelse return error.MissingRetainedHostActivation;
-        try std.testing.expectEqual(data.ptr, actual.ptr);
-        try std.testing.expectEqual(first_value, actual[0]);
-        try std.testing.expect((try owner.backend.hostFloat32Write(alias)) == null);
-        try std.testing.expectEqual(data.len * @sizeOf(f32), destination.run_admission.?.controller.snapshot().host_scratch_bytes);
-    }
+}
+
+test "Native Whisper cache retires the projected host input before the first decoder step" {
+    const a = std.testing.allocator;
+    var destination = try IncrementalFixture.session(a);
+    defer destination.close();
+    try destination.installOwnedExecutionGate(a);
+    const hidden = try a.dupe(f32, &.{ 0.2, 0.4, -0.1, 0.7, 0.5, 0.6, -0.2, 0.3 });
+    const owner = try a.create(WhisperReadback);
+    owner.* = .{ .storage = undefined, .allocator = a, .data = hidden, .admission = null };
+    try owner.storage.init(a, hidden, &.{ 1, 2, 4 }, WhisperReadback.destroy);
+    var held = true;
+    defer if (held) owner.storage.release(.{ .outside_execution = true });
+    var observation = WhisperConstructionObservation{};
+    var decoder = (try createHostIncrementalDecoderObserved(destination, a, null, .{ .values = hidden, .readback = owner }, 2, &observation, .{})).?;
+    defer decoder.deinit();
+    // Only the producer's reference remains after the cross-K/V writes.
+    try std.testing.expectEqual(@as(usize, 1), owner.storage.header.tensor_refs.load(.acquire));
+    owner.storage.release(decoder.encoderRetirementContext().?);
+    held = false;
+    const logits = try decoder.step(&.{0});
+    defer a.free(logits);
+    try std.testing.expectEqual(@as(usize, decoder.config.vocab_size), logits.len);
 }
 
 test "native incremental stage receiver qualifies explicitly and keeps real source through task encoder retirement" {
@@ -12051,7 +12052,7 @@ test "native incremental borrowed provider retires pending command callbacks bef
     var source_open = true;
     defer if (source_open) source.release();
     const cache = try whisper_arch.DecodeCache.init(&cb, a, config, encoded, 2);
-    var decoder = WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = cb, .guard = .{}, .owns_backend = false }, .config = config, .encoder_hidden = encoded, .cache = cache, .gate = null, .encoder_owned = false, .source_resources = source, .receiver_cleanup = cleanup };
+    var decoder = WhisperNativeDecoder{ .allocator = a, .cb = .{ .backend = cb, .guard = .{}, .owns_backend = false }, .config = config, .cache = cache, .gate = null, .source_resources = source, .receiver_cleanup = cleanup };
     cleanup_moved = true;
     source_open = false;
     var decoder_open = true;
@@ -12189,7 +12190,7 @@ test "native incremental actual Metal owned provider preserves source lease and 
         try std.testing.expectEqual(source_compute.provider_impl, compute.provider_impl);
         try std.testing.expect(compute.shared_provider_lease_io == null);
         try std.testing.expect(source_compute.shared_provider_lease_io != null);
-        try std.testing.expect(decoder.cb.owns_backend and !decoder.encoder_owned);
+        try std.testing.expect(decoder.cb.owns_backend and decoder.source_resources != null);
         if (decoder.cache.native_program == null) {
             std.debug.print("resident Whisper preparation declined: {any}\n", .{observation.program});
             return error.ExpectedPreparedResidentWhisper;
@@ -12203,7 +12204,7 @@ test "native incremental actual Metal owned provider preserves source lease and 
         var decoder_epoch = (try decoder_token.retainCleanupEpoch()) orelse return error.ExpectedMetalDecoderEpoch;
         defer decoder_epoch.release();
         try std.testing.expect(source_epoch.record == decoder_epoch.record and source_epoch.nonce == decoder_epoch.nonce);
-        try std.testing.expectEqual(source.value, decoder.encoder_hidden);
+        try std.testing.expectEqual(.retained, decoder.stage_placement.?.transfer.?.transport);
         try before.expectUnchanged(source_cb);
         const actual_first = if (initial_rows == 1) first_output: {
             const initial_logits = try decoder.step(&.{0});
@@ -12632,7 +12633,7 @@ test "Whisper pending owner observes submit await cancel failures and disabled p
         table.regions.commands.cancelFrame = F.Probe.cancel;
         table.regions.token_selection.readLogitsStats = F.Probe.stats;
         const backend = ops.ComputeBackend{ .ptr = &probe, .vtable = &table };
-        var decoder = WhisperNativeDecoder{ .allocator = std.testing.allocator, .cb = .{ .backend = backend, .guard = undefined, .owns_backend = false }, .config = undefined, .encoder_hidden = undefined, .cache = undefined, .gate = null, .destination_model = &lifetime, .diagnostics_binding = .{ .diagnostics = &diagnostics } };
+        var decoder = WhisperNativeDecoder{ .allocator = std.testing.allocator, .cb = .{ .backend = backend, .guard = undefined, .owns_backend = false }, .config = undefined, .cache = undefined, .gate = null, .destination_model = &lifetime, .diagnostics_binding = .{ .diagnostics = &diagnostics } };
         // This phase fixture has no numerical cache/encoder allocation. Its
         // exact backend and publication owner remain live until every callback.
         defer decoder.pending_observation.deinit();
@@ -12998,22 +12999,15 @@ test "decoder owned current B retires real foreign Metal source before two provi
     var outputs_open = true;
     defer if (outputs_open) outputs.deinit();
     const receiver = IncrementalDecoderAdapter.qualify(encoder, destination) orelse return error.MissingIncrementalReceiver;
-    const retained_source = try IncrementalFixture.source(&outputs, a, receiver);
+    var retained_source = try IncrementalFixture.source(&outputs, a, receiver);
     source_gate.unlock();
     source_locked = false;
-    var decoder = try IncrementalDecoderAdapter.fromResident(destination, a, .{ .native_call_policy = .in_process }, retained_source);
-    var decoder_open = true;
-    defer if (decoder_open) decoder.deinit();
-    outputs.deinit();
-    outputs_open = false;
-    var expected = try decoder.receiver_cleanup.?.epoch.retain();
-    defer expected.release();
     const Pin = Session.ModelLifetime.ResourcePin;
     const Probe = struct {
         source: Session,
         destination: Session,
         original: ?Pin,
-        expected: *const @import("retirement_sink.zig").Epoch,
+        observed: ?@import("retirement_sink.zig").Epoch = null,
         node: @import("resource_retirement.zig").Node = undefined,
         queued: usize = 0,
         calls: usize = 0,
@@ -13024,7 +13018,8 @@ test "decoder owned current B retires real foreign Metal source before two provi
         fn releaseWithBoundary(raw: *anyopaque, boundary: ?*const @import("retirement_sink.zig").Epoch) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             const current = boundary orelse @panic("decoder omitted current B");
-            std.debug.assert(current.record == self.expected.record and current.nonce == self.expected.nonce);
+            std.debug.assert(self.observed == null);
+            self.observed = current.retain() catch @panic("invalid decoder epoch");
             self.node = .{ .context = self, .release_fn = retire };
             const deferred = current.boundary() catch @panic("invalid decoder B");
             deferred.register(deferred.context, deferred.nonce, &self.node) catch @panic("decoder B registration failed");
@@ -13070,8 +13065,24 @@ test "decoder owned current B retires real foreign Metal source before two provi
             }
         }
     };
-    var probe = Probe{ .source = encoder, .destination = destination, .original = decoder.source_resources, .expected = &expected };
-    decoder.source_resources = .{ .ptr = &probe, .release_fn = Probe.rawRelease, .release_with_boundary_fn = Probe.releaseWithBoundary };
+    var probe = Probe{ .source = encoder, .destination = destination, .original = retained_source.resources };
+    defer if (probe.observed) |*epoch| epoch.release();
+    retained_source.resources = .{ .ptr = &probe, .release_fn = Probe.rawRelease, .release_with_boundary_fn = Probe.releaseWithBoundary };
+    var decoder = try IncrementalDecoderAdapter.fromResidentPrepared(destination, a, .{ .native_call_policy = .in_process }, retained_source, .{ .expected_initial_query_rows = 2 });
+    var decoder_open = true;
+    defer if (decoder_open) decoder.deinit();
+    outputs.deinit();
+    outputs_open = false;
+    var expected = try decoder.receiver_cleanup.?.epoch.retain();
+    defer expected.release();
+    try std.testing.expect(decoder.source_resources == null);
+    try std.testing.expectEqual(@as(usize, 1), probe.queued);
+    try std.testing.expectEqual(@as(usize, 0), probe.calls);
+    try std.testing.expect(probe.observed.?.record == expected.record and probe.observed.?.nonce == expected.nonce);
+    const initial = try decoder.step(&.{ 0, 1 });
+    defer a.free(initial);
+    const suffix = try decoder.step(&.{2});
+    defer a.free(suffix);
     decoder.deinit();
     decoder_open = false;
     try std.testing.expectEqual(@as(usize, 1), probe.queued);
@@ -13363,7 +13374,7 @@ test "Metal Whisper prepared initial rows and decode match ordinary execution" {
             const initial = if (program.initial) |phase| phase.schedule else return error.MissingPreparedWhisperInitialSchedule;
             try std.testing.expectEqual(@as(usize, 0), initial.selected.pool.regions.len);
         } else try std.testing.expect(program.initial == null);
-        var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
+        var reference = try whisper_fixture.referenceCache(&decoder.cb.backend, a, decoder.config, &hidden, 2);
         defer reference.deinit(&decoder.cb.backend);
         const first: []const i64 = if (declared_rows == 2) &.{ 0, 1 } else &.{1};
         for ([_][]const i64{ first, &.{2}, &.{3} }, 0..) |tokens, index| {
@@ -21181,7 +21192,7 @@ fn nativeWhisperAssignedSourceCase(a: std.mem.Allocator, admitted: bool) !void {
     const cfg = decoder.config;
     // This maintained direct API deliberately owns an ordinary eager cache:
     // its entire numerical body is the original semantic implementation.
-    var original = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 2);
+    var original = try whisper_fixture.referenceCache(&decoder.cb.backend, a, cfg, &hidden, 2);
     var original_open = true;
     defer if (original_open) original.deinit(&decoder.cb.backend);
     try std.testing.expect(original.native_program == null);
@@ -21335,6 +21346,8 @@ test "Native Whisper cross-cache construction cancels between layers without ado
     var decoder = (try whisperNativeDecoder(session, a, null, &hidden, 2)).?;
     defer decoder.deinit();
     var backend = decoder.cb.backend;
+    const oracle_input = try whisper_fixture.encoderOperand(&backend, &hidden, 2, decoder.config.d_model);
+    defer backend.free(oracle_input);
     var weights = try whisper_arch.PreparedDecoderWeights.init(&backend, a, decoder.config, true);
     defer weights.deinit();
     const Probe = struct {
@@ -21346,10 +21359,10 @@ test "Native Whisper cross-cache construction cancels between layers without ado
     };
     var checks: usize = 0;
     backend.execution_control = .{ .ptr = &checks, .check_fn = Probe.check, .native_call_policy = .in_process };
-    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, decoder.encoder_hidden, 2, &weights, null));
+    try std.testing.expectError(error.Cancelled, whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights, null));
     try std.testing.expectEqual(decoder.config.decoder_layers, weights.weights.layers.len);
     backend.execution_control = null;
-    var retried = try whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, decoder.encoder_hidden, 2, &weights, null);
+    var retried = try whisper_arch.DecodeCache.initPrepared(&backend, a, decoder.config, oracle_input, 2, &weights, null);
     defer retried.deinit(&backend);
     try std.testing.expectEqual(decoder.config.decoder_layers, retried.layers.len);
 }
@@ -22246,7 +22259,7 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
         try std.testing.expectEqual(@as(usize, 0), report.metadata.?.initial_definition_host_scratch_bytes.?);
         try std.testing.expectEqual(report.metadata.?.decode_definition_host_scratch_bytes, report.metadata.?.shared_definition_host_scratch_bytes);
         try std.testing.expectEqual(@as(u64, 0), arch.dense_decoder_initial_definitions.stats.builds);
-        var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 2);
+        var reference = try whisper_fixture.referenceCache(&decoder.cb.backend, a, cfg, &hidden, 2);
         defer reference.deinit(&decoder.cb.backend);
         for ([_]i64{ 0, 1 }) |token| {
             const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, &.{token}, &reference);
@@ -22290,7 +22303,7 @@ fn nativeWhisperDeclaredInitialCase(a: std.mem.Allocator) !void {
         try std.testing.expectEqualDeep(exact, domain.controller.snapshot());
         // Original ordinary semantic implementation on the exact same immutable
         // sources, including real nonzero self/cross/FFN projections.
-        var original = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, cfg, decoder.encoder_hidden, 2);
+        var original = try whisper_fixture.referenceCache(&decoder.cb.backend, a, cfg, &hidden, 2);
         defer original.deinit(&decoder.cb.backend);
         const tokens = [_]i64{ 0, 1, 2 };
         const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, cfg, tokens[0..rows], &original);
@@ -22432,7 +22445,7 @@ test "Native Whisper prefill declaration beyond the loaded position table keeps 
     defer decoder.deinit();
     const program = if (decoder.cache.native_program) |*value| value else return error.MissingWhisperDecoder;
     try std.testing.expect(program.initial == null);
-    var reference = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
+    var reference = try whisper_fixture.referenceCache(&decoder.cb.backend, a, decoder.config, &hidden, 2);
     defer reference.deinit(&decoder.cb.backend);
     for ([_]i64{ 0, 1 }) |token| {
         const before = program.schedule.frame.?.stats.dispatches;
@@ -22458,7 +22471,7 @@ test "Native Whisper wrong initial declaration declines before ingress while ini
         defer decode_only.deinit();
         const program = &decode_only.cache.native_program.?;
         try std.testing.expect(program.initial == null);
-        var reference = try whisper_arch.DecodeCache.init(&decode_only.cb.backend, a, decode_only.config, decode_only.encoder_hidden, 2);
+        var reference = try whisper_fixture.referenceCache(&decode_only.cb.backend, a, decode_only.config, &hidden, 2);
         defer reference.deinit(&decode_only.cb.backend);
         for ([_][]const i64{ &.{ 0, 1 }, &.{2} }) |tokens| {
             const expected = try whisper_arch.decoderStepCachedLogits(&decode_only.cb.backend, a, decode_only.config, tokens, &reference);
@@ -22489,7 +22502,7 @@ test "Native Whisper wrong initial declaration declines before ingress while ini
     try std.testing.expectEqual(generation, initial.frame.?.host_input_generation);
     try std.testing.expectEqual(before, initial.frame.?.stats.dispatches);
     probe.cancelled = false;
-    var original = try whisper_arch.DecodeCache.init(&decoder.cb.backend, a, decoder.config, decoder.encoder_hidden, 2);
+    var original = try whisper_fixture.referenceCache(&decoder.cb.backend, a, decoder.config, &hidden, 2);
     defer original.deinit(&decoder.cb.backend);
     const expected = try whisper_arch.decoderStepCachedLogits(&decoder.cb.backend, a, decoder.config, &.{ 0, 1 }, &original);
     defer a.free(expected);

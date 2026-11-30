@@ -188,7 +188,6 @@ pub const Decoder = struct {
     pub fn retireEncoderAfterPrefill(self: *Decoder, encoder: *stages.EncoderOutputs) void {
         if (self.encoder != encoder) return;
         if (self.native) |*state| {
-            if (encoder.* != .resident or state.stage_placement == null) return;
             const current = state.encoderRetirementContext() orelse return;
             encoder.deinitWithCleanup(self.allocator, current);
         } else if (self.incremental) |*state| {
