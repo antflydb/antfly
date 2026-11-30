@@ -150,6 +150,10 @@ jobs:
         if: steps.scopes.outputs.sdk == 'true' || steps.scopes.outputs.format_python == 'true'
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
 
+      - name: Check Python formatting
+        if: steps.scopes.outputs.format_python == 'true'
+        run: scripts/ci/check.sh format python
+
       - name: Set up Node.js
         if: steps.scopes.outputs.sdk == 'true' || steps.scopes.outputs.typescript == 'true' || steps.scopes.outputs.format_typescript == 'true' || steps.scopes.outputs.release == 'true'
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -247,8 +251,8 @@ jobs:
           version: ${{ steps.toolchain.outputs.zig_version }}
           use-cache: false
 
-      - name: Install Python tooling
-        if: steps.scopes.outputs.sdk == 'true' || steps.scopes.outputs.format_python == 'true'
+      - name: Install Python SDK test matrix
+        if: steps.scopes.outputs.sdk == 'true'
         run: |
           uv python install ${{ steps.toolchain.outputs.python_supported }}
           uv sync \
@@ -268,10 +272,6 @@ jobs:
       - name: Check Go formatting
         if: steps.scopes.outputs.format_go == 'true'
         run: scripts/ci/check.sh format go
-
-      - name: Check Python formatting
-        if: steps.scopes.outputs.format_python == 'true'
-        run: scripts/ci/check.sh format python
 
       - name: Check TypeScript formatting
         if: steps.scopes.outputs.format_typescript == 'true'

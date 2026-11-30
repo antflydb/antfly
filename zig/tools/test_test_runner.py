@@ -123,7 +123,11 @@ class TestRunnerSelection(unittest.TestCase):
             self.assertIn(diagnostic, result.stderr)
             self.assertIn("selection.zig", result.stderr)
         # Without the option a leak still fails, naming how to get its trace.
-        untraced = {k: v for k, v in os.environ.items() if k not in ("ANTFLY_TEST_ALLOC_TRACES", "ANTFLY_TEST_DEEP_ALLOC_TRACES")}
+        untraced = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("ANTFLY_TEST_ALLOC_TRACES", "ANTFLY_TEST_DEEP_ALLOC_TRACES")
+        }
         result = subprocess.run(
             [str(self.binary), "--test-filter", "diagnostic memory leak"],
             text=True,
