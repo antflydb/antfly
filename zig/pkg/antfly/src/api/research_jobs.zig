@@ -114,7 +114,6 @@ pub const Record = struct {
     /// Replicated stores keep results in separate chunk rows.
     result_parts: u32 = 0,
     result_digest: []const u8 = "",
-    tombstone: bool = false,
 
     pub fn terminal(self: Record) bool {
         return switch (self.state) {
@@ -374,6 +373,48 @@ pub const Store = struct {
         record.maintenance_not_before_ms = next_ms;
         const hash = @import("../metadata/job_state.zig").digest(bytes);
         _ = try self.writeLocked(record, if (self.replicated != null) .{ .compare = .{ .expected = &hash, .term = term } } else .local);
+    }
+
+    /// Delete a retired document run once its artifacts are collected and the
+    /// late-upload quarantine has passed. Returns false when the row changed
+    /// or is not retired. Replicated stores fail with
+    /// `error.TableTopologyProtocolUpgradeRequired` until every metadata
+    /// voter decodes deletions; the caller then defers collection.
+    pub fn removeRetiredDocument(self: *Store, id: []const u8, owner: []const u8, term: u64) !bool {
+        if (self.cfg.namespace != .documents) return error.DocumentStorageNotConfigured;
+        lock(&self.mutex);
+        defer self.mutex.unlock();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const a = scratch.allocator();
+        var key_buf: [160]u8 = undefined;
+        const key = try std.fmt.bufPrint(&key_buf, "documents/{s}", .{id});
+        if (self.replicated) |source| {
+            const bytes = (try source.get(a, key)) orelse return true;
+            const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            if (!std.mem.eql(u8, record.owner, owner) or !std.mem.eql(u8, record.phase, "document-retired")) return false;
+            const digest = @import("../metadata/job_state.zig").digest(bytes);
+            return source.remove(key, &digest, term);
+        }
+        const bytes = self.jobs.get(id) orelse return true;
+        const record = try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        if (!std.mem.eql(u8, record.owner, owner) or !std.mem.eql(u8, record.phase, "document-retired")) return false;
+        const durable_key = try std.fmt.allocPrint(a, "{s}{s}", .{ self.keyPrefix(), id });
+        if (self.opened_store) |opened| try opened.docstore.putBatch(&.{}, &.{durable_key});
+        if (self.runtime) |runtime| try deleteRuntime(runtime, durable_key);
+        const stable_key = self.jobs.getKey(id).?;
+        for (self.document_keys.items, 0..) |entry, index| {
+            if (entry.ptr == stable_key.ptr) {
+                _ = self.document_keys.swapRemove(index);
+                break;
+            }
+        }
+        if (self.meta.fetchRemove(id)) |removed| self.alloc.free(removed.value.owner);
+        if (self.jobs.fetchRemove(id)) |removed| {
+            self.alloc.free(removed.value);
+            self.alloc.free(removed.key);
+        }
+        return true;
     }
 
     pub fn attachReplicated(self: *Store, persistence: @import("../metadata/job_state.zig").Persistence) !void {
@@ -698,7 +739,7 @@ pub const Store = struct {
 
     /// Next due row of this agent namespace from the replicated schedule
     /// index: runnable work (queued past `not_before_ms`, or a lapsed lease)
-    /// or an expired record to tombstone. Expired rows are tombstoned here
+    /// or an expired record to delete. Expired rows are deleted here
     /// and skipped. Returns null after a full sweep of the current page.
     pub fn nextDue(self: *Store, arena: std.mem.Allocator) !?Record {
         const contract = @import("../metadata/job_state.zig");
@@ -729,14 +770,10 @@ pub const Store = struct {
                 const state = contract.ownerState(arena, bytes) catch continue;
                 const now = nowMillis();
                 if (!contract.active(state) and state.expires_at_ms != 0 and state.expires_at_ms <= now) {
-                    // Retention ended: replace the row with an inert tombstone
-                    // that leaves the schedule index and owner quota.
-                    const tombstone = try std.json.Stringify.valueAlloc(arena, .{ .owner = state.owner, .state = "cancelled", .tombstone = true }, .{});
-                    const digest = contract.digest(bytes);
-                    _ = source.compareExchange(row.key, &digest, tombstone, term) catch |err| switch (err) {
-                        error.OutOfMemory, error.NotLeader => return err,
-                        else => {},
-                    };
+                    // Retention ended. Agent job ids are random and never
+                    // reused, so nothing needs the row as a fence: delete it
+                    // (main rows and result chunks expire independently).
+                    try expireReplicatedRow(arena, source, row.key, bytes, term, now);
                     continue;
                 }
                 if (std.mem.indexOf(u8, row.key[self.agentPrefix().len..], ":") != null) continue; // result chunk
@@ -753,7 +790,7 @@ pub const Store = struct {
         // Document roots must first be tombstoned and their artifact namespaces
         // swept. Generic job cleanup would lose reachability and late-upload
         // fencing evidence, leaving permanent orphans. Replicated agent rows
-        // are tombstoned by the leader's driver through `nextDue`.
+        // are deleted by the leader's driver through `nextDue`.
         if (self.cfg.namespace == .documents or self.agentReplicated()) return;
         const now = nowMillis();
         lock(&self.mutex);
@@ -848,7 +885,6 @@ pub const Store = struct {
     /// result (the record itself stays readable).
     fn decodeReplicated(self: *Store, arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, bytes: []const u8) !?Record {
         var record = std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
-        if (record.tombstone) return null;
         if (std.mem.eql(u8, record.owner, auth_disabled_owner)) record.owner = "";
         if (record.result_parts == 0) return record;
         var joined: std.ArrayListUnmanaged(u8) = .empty;
@@ -987,6 +1023,32 @@ pub const Store = struct {
         return true;
     }
 };
+
+/// How long an expired agent row waits before deletion is retried while the
+/// cluster cannot yet decode job-state deletion.
+pub const deletion_retry_ms: u64 = std.time.ms_per_hour;
+
+/// Delete an expired agent row. While some metadata voter cannot decode
+/// deletion, push the row's next maintenance check out instead, so the
+/// sweep does not revisit it every tick and no tombstone is written.
+fn expireReplicatedRow(arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, key: []const u8, bytes: []const u8, term: u64, now: u64) !void {
+    const contract = @import("../metadata/job_state.zig");
+    const digest = contract.digest(bytes);
+    _ = source.remove(key, &digest, term) catch |err| switch (err) {
+        error.TableTopologyProtocolUpgradeRequired => {
+            var value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{ .allocate = .alloc_always }) catch return;
+            if (value != .object) return;
+            try value.object.put(arena, "maintenance_not_before_ms", .{ .integer = @intCast(@min(now +| deletion_retry_ms, std.math.maxInt(i64))) });
+            const deferred = try std.json.Stringify.valueAlloc(arena, value, .{});
+            _ = source.compareExchange(key, &digest, deferred, term) catch |cas_err| switch (cas_err) {
+                error.OutOfMemory, error.NotLeader => return cas_err,
+                else => {},
+            };
+        },
+        error.OutOfMemory, error.NotLeader => return err,
+        else => {},
+    };
+}
 
 fn deleteRuntime(runtime: *backend_erased.Store, key: []const u8) !void {
     var txn = try runtime.beginWrite();
@@ -1400,7 +1462,7 @@ test "research job retrieval namespace never recovers research records from a sh
     try std.testing.expect((try retrieval.load(arena, "rsj_retrieval", "mallory")) == null);
 }
 
-test "research job replicated store fences a superseded leader, chunks results and tombstones expired rows" {
+test "research job replicated store fences a superseded leader, chunks results and tracks owners" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1463,7 +1525,7 @@ test "research job replicated store fences a superseded leader, chunks results a
     try std.testing.expectEqualStrings("", (try new_leader.load(arena, "rsj_anonymous", "")).?.owner);
 }
 
-test "research job replicated rows expire into tombstones" {
+test "research job replicated rows are deleted at expiry, or deferred while deletion is unsupported" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -1485,6 +1547,24 @@ test "research job replicated rows expire into tombstones" {
     while (nowMillis() <= deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_expiring")).?.expires_at_ms + 1) {}
     try std.testing.expect((try store.nextDue(arena)) == null);
     try std.testing.expect((try store.load(arena, "rsj_expiring", "alice")) == null);
+    // The row is gone from the authority, not replaced by a marker.
+    try std.testing.expect((try backend.capability().get(arena, agent_retrieval_prefix ++ "rsj_expiring")) == null);
+
+    // While some voter cannot decode deletion, the row is kept and its next
+    // maintenance check is pushed out instead of being revisited every tick.
+    backend.deletions_unsupported = true;
+    a.free(try store.create(a, "rsj_deferred", "alice", "q", "{}"));
+    _ = (try store.requestCancel(arena, "rsj_deferred", "alice")).?;
+    const deferred_deadline = nowMillis() + 50;
+    while (nowMillis() <= deferred_deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_deferred")).?.expires_at_ms + 1) {}
+    const before = nowMillis();
+    try std.testing.expect((try store.nextDue(arena)) == null);
+    const kept = (try store.loadForDriver(arena, "rsj_deferred")).?;
+    try std.testing.expect(kept.maintenance_not_before_ms >= before + deletion_retry_ms);
+    backend.deletions_unsupported = false;
+    try std.testing.expect((try store.nextDue(arena)) == null);
+    try std.testing.expect((try store.loadForDriver(arena, "rsj_deferred")) == null);
+
     // Retrieval rows never surface through the research namespace.
     var research = Store.init(a, .{});
     defer research.deinit();

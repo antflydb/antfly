@@ -1591,6 +1591,12 @@ const LocalStandaloneMetadata = struct {
         var locked = try self.lockMutation();
         defer locked.deinit();
         try self.requireRestoreJobTermLocked(term);
+        if (antfly.metadata.job_state.isDeletion(key, value)) {
+            try self.applyJobCommandLocked(.{ .remove_job_state_if_matches = .{ .key = key, .expected_hash = expected orelse return false } });
+            const remaining = try self.lifecycle_store.?.getJobState(self.alloc, group_ids.main_metadata_group_id, key);
+            defer if (remaining) |bytes| self.alloc.free(bytes);
+            return remaining == null;
+        }
         if (expected == null and std.mem.startsWith(u8, key, "documents/")) {
             var parsed = try std.json.parseFromSlice(struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled } }, self.alloc, value, .{ .ignore_unknown_fields = true });
             defer parsed.deinit();

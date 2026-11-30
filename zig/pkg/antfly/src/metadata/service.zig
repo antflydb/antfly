@@ -4033,6 +4033,7 @@ fn transitionBaseDecoderVersion(a: std.mem.Allocator, command: metadata_storage.
     }
 
     if (command == .compare_and_set_job_state) return if (std.mem.startsWith(u8, command.compare_and_set_job_state.key, "privacy/")) metadata_topology_protocol.privacy_version else metadata_topology_protocol.job_state_version;
+    if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     const paired = switch (command) {
         .apply_system_catalog, .apply_sql_policy_publication => |bytes| @import("schema_reader_wire.zig").requiresCoupledSchemaPolicy(bytes),
         else => false,
@@ -4215,6 +4216,11 @@ test "relational topology admission rejects lifecycle proposals before encoding 
     const protocol = metadata_topology_protocol;
     const job: metadata_storage.TransitionCommand = .{ .compare_and_set_job_state = .{ .key = "documents/decoder", .expected_hash = "", .value = "{}" } };
     try std.testing.expectEqual(protocol.job_state_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, job)));
+    // Deleting job rows waits until every voter decodes the command.
+    const hash: [32]u8 = @splat(1);
+    const removal: metadata_storage.TransitionCommand = .{ .remove_job_state_if_matches = .{ .key = "documents/decoder", .expected_hash = &hash } };
+    try std.testing.expectEqual(protocol.job_state_delete_version, (try transitionRequiredCoordinatedDecoderVersion(std.heap.page_allocator, removal)));
+    try std.testing.expect(protocol.job_state_delete_version > protocol.job_state_version);
     // Main's new resolver records must not be admitted by earlier SQL-only
     // profiles that reused main's resolver numbers for unrelated catalog work.
     try std.testing.expect(protocol.resolver_namespaces_version > protocol.sql_column_transform_version);
@@ -4390,6 +4396,7 @@ fn baseRequiredCoordinatedDecoderVersion(a: std.mem.Allocator, command: metadata
     };
     if (population) return metadata_topology_protocol.sql_population_version;
     if (command == .compare_and_set_job_state) return metadata_topology_protocol.job_state_version;
+    if (command == .remove_job_state_if_matches) return metadata_topology_protocol.job_state_delete_version;
     if (command == .apply_resolver_authority or command == .advance_resolver_namespace) return metadata_topology_protocol.resolver_records_version;
     if (command == .apply_system_catalog and @import("schema_reader_wire.zig").requiresResourceComments(command.apply_system_catalog)) return metadata_topology_protocol.sql_resource_comments_version;
     if (command == .apply_fk_generation_publication and @import("schema_reader_wire.zig").requiresHistoricalReferences(command.apply_fk_generation_publication)) return metadata_topology_protocol.fk_historical_references_version;

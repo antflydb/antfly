@@ -119,8 +119,16 @@ Research and retrieval jobs run without a live request when Antfly can rebuild t
   prepared for the current leadership term; every write is a compare-and-swap fenced by that term, so a
   deposed leader cannot publish a late pass, and a lease granted in an older term is void. Followers
   answer job and task reads with the retryable metadata-not-leader response. Results above one metadata
-  value are stored as up to 16 base64 chunks of 256 KiB, verified by digest. Expired rows are replaced by
-  small tombstones while the leader sweeps the due index; job state has no delete.
+  value are stored as up to 16 base64 chunks of 256 KiB, verified by digest.
+- **Expiry.** Expired agent rows (records and result chunks) are deleted while the leader sweeps the due
+  index, with the `remove_job_state_if_matches` metadata command. It removes only inactive `documents/`
+  rows whose hash still matches, so owner quotas never change, and it is admitted only once every metadata
+  voter advertises `job_state_delete_version` (263). Until then the leader pushes the row's next
+  maintenance check out by an hour instead of writing anything else. Retired document runs use the same
+  command: after retention ends their artifacts are swept every minute, and once
+  `late_upload_quarantine_ms` (2 hours, longer than the 30-minute lease and invocation bounds on a late
+  upload) has passed, a sweep that finds nothing deletes the run's metadata row. Run and job ids are
+  random and never reused, so no marker is needed afterwards.
 - **Standalone.** A standalone node keeps both stores locally and always drives.
 - Antfly MCP elicitation
   - `drop_table`, `drop_index` and `restore` ask form-eliciting clients to type the target name. The

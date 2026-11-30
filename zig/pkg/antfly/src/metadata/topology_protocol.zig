@@ -400,7 +400,10 @@ pub const source_restore_guard_version: u16 = 261;
 /// The prepared transaction identity can retain an independently routed
 /// history completion plan before data enlistment.
 pub const sql_external_completion_version: u16 = 262;
-pub const current_version: u16 = sql_external_completion_version;
+/// Inactive `documents/` job rows (expired agent jobs, collected document
+/// runs) can be deleted instead of kept as tombstones.
+pub const job_state_delete_version: u16 = 263;
+pub const current_version: u16 = job_state_delete_version;
 pub const pg_publication_version: u16 = @import("pg_publication.zig").protocol_version;
 pub const changefeed_control_version: u16 = @import("changefeed_control.zig").protocol_version;
 pub const source_control_version: u16 = @import("source_control.zig").protocol_version;
