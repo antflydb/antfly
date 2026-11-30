@@ -18262,6 +18262,8 @@ fn clearDecoderLifetimes(self: *CudaCompute) void {
 }
 
 fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
+    var layout: periodic_workspace.PhysicalLayout = .{};
+    defer layout.deinit(self.allocator);
     const proposal = proposal: {
         while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
         defer self.temp_buffer_mutex.unlock();
@@ -18269,16 +18271,24 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
         const count = planner.candidate_lengths.items.len;
         if (!planner.active or !planner.installation_pending or count == 0 or count > max_temp_pinned_slots)
             return error.InvalidCudaState;
-        const banks = periodic_workspace.Banks.fromLifetimes(self.allocator, planner.candidate_lengths.items, self.observed_temp_ends.items) catch periodic_workspace.Banks{};
-        clearDecoderLifetimes(self);
+        defer clearDecoderLifetimes(self);
+        errdefer planner.abandonInstallation();
+        if (self.periodic_layout.in_use != 0) return error.InvalidCudaState;
+        const banks = periodic_workspace.Banks.fromLifetimes(self.allocator, planner.candidate_lengths.items, self.observed_temp_ends.items) catch |err| switch (err) {
+            error.InvalidExecutionPlan => periodic_workspace.Banks{},
+            error.OutOfMemory => return err,
+        };
+        defer banks.deinit(self.allocator);
+        const admission = planner.admitCandidate(banks, cudaTempArenaAdmissionBudgetBytes(self));
+        // A metadata failure can retry against the parked backing. Retire
+        // captured addresses only after their replacement is ready to bind.
+        if (admission.admitted) layout = try periodic_workspace.PhysicalLayout.init(self.allocator, planner.candidate_lengths.items, banks, admission.physical_high_water_bytes);
         break :proposal .{
-            .banks = banks,
-            .admission = planner.admitCandidate(banks, cudaTempArenaAdmissionBudgetBytes(self)),
+            .admission = admission,
             .count = count,
             .sequence = planner.allocation_seq_base,
         };
     };
-    defer proposal.banks.deinit(self.allocator);
     const admission = proposal.admission;
     if (!admission.admitted) {
         // Admission is evaluated before installing or allocating a single new
@@ -18306,12 +18316,12 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
     const planner = &self.temp_arena_planner;
     const lengths = planner.candidate_lengths.items;
     if (!planner.installation_pending or planner.allocation_seq_base != proposal.sequence or lengths.len != proposal.count) return false;
-    if (planner.disabled or planner.pinned_validation_failed) {
+    if (planner.disabled or planner.pinned_validation_failed or !layout.matches(lengths, admission.physical_high_water_bytes)) {
         planner.abandonInstallation();
         return false;
     }
     errdefer planner.abandonInstallation();
-    try bindPeriodicWorkspaceUnlocked(self, lengths, proposal.banks, admission.physical_high_water_bytes);
+    try installPeriodicLayoutUnlocked(self, &layout, admission.physical_high_water_bytes);
     planner.publishInstallation();
     return true;
 }
@@ -18319,14 +18329,19 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
 fn bindPeriodicWorkspaceUnlocked(self: *CudaCompute, lengths: []const usize, banks: periodic_workspace.Banks, bytes: usize) !void {
     if (lengths.len > max_temp_pinned_slots) return error.InvalidExecutionPlan;
     var layout = try periodic_workspace.PhysicalLayout.init(self.allocator, lengths, banks, bytes);
-    errdefer layout.deinit(self.allocator);
+    defer layout.deinit(self.allocator);
+    try installPeriodicLayoutUnlocked(self, &layout, bytes);
+}
+
+fn installPeriodicLayoutUnlocked(self: *CudaCompute, layout: *periodic_workspace.PhysicalLayout, bytes: usize) !void {
     try recycleTempPinnedSlotsUnlocked(self, .{ .install_bytes = bytes });
     if (self.periodic_workspace_buffer.ptr == 0) {
         self.periodic_workspace_buffer = try allocFreshTempBufferUnlocked(self, bytes, .required);
         self.noteDeviceBytes(bytes);
         self.stats.device_alloc_calls += 1;
     }
-    self.periodic_layout = layout;
+    self.periodic_layout = layout.*;
+    layout.* = .{};
 }
 
 fn discardLearnedTempArenaSlots(self: *CudaCompute) !void {
@@ -20289,6 +20304,9 @@ test "CUDA learned decoder metadata OOM preserves a parked workspace without pub
     var failing = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
     compute.allocator = failing.allocator();
     compute.periodic_workspace_buffer = .{ .ptr = 0x1000, .len = 384, .allocation_bytes = 384 };
+    compute.debug_cuda_graph_slots[0].captured_temp_allocation_count = 1;
+    compute.debug_cuda_graph_slots[0].valid = true;
+    compute.debug_cuda_graph_prepared_slot = 0;
     const planner = &compute.temp_arena_planner;
     try planner.candidate_lengths.appendSlice(a, &.{ 64, 128 });
     planner.active = true;
@@ -20296,6 +20314,8 @@ test "CUDA learned decoder metadata OOM preserves a parked workspace without pub
     try std.testing.expectError(error.OutOfMemory, installLearnedTempArenaPlan(&compute));
     try std.testing.expectEqual(@as(u64, 0x1000), compute.periodic_workspace_buffer.ptr);
     try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
+    try std.testing.expect(compute.debug_cuda_graph_slots[0].valid);
+    try std.testing.expectEqual(@as(?usize, 0), compute.debug_cuda_graph_prepared_slot);
     try std.testing.expect(!planner.active and !planner.ready_for_capture);
 }
 
