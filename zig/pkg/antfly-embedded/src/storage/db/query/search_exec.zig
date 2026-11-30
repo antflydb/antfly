@@ -20344,18 +20344,12 @@ test "one percent native filter routes through integrated dense search exactly" 
     const path_z = try alloc.dupeSentinel(u8, path, 0);
     defer alloc.free(path_z);
 
-    const index = try alloc.create(hbc_mod.HBCIndex);
-    errdefer alloc.destroy(index);
-    index.* = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
+    var index = try hbc_mod.HBCIndex.open(alloc, path_z.ptr, .{
         .dims = dims,
         .leaf_size = 128,
         .branching_factor = 16,
     });
-    var index_owned = true;
-    defer if (index_owned) {
-        index.close();
-        alloc.destroy(index);
-    };
+    defer index.close();
 
     const vectors = try alloc.alloc(f32, active_count * dims);
     defer alloc.free(vectors);
@@ -20383,13 +20377,8 @@ test "one percent native filter routes through integrated dense search exactly" 
         .external = false,
         .chunk_name = null,
         .embedding_name = null,
-        .index = index,
+        .index = &index,
     };
-    index_owned = false;
-    defer {
-        entry.index.close();
-        alloc.destroy(entry.index);
-    }
 
     const Harness = struct {
         entry: *index_manager_mod.IndexManager.DenseIndex,
@@ -20475,6 +20464,10 @@ test "one percent native filter routes through integrated dense search exactly" 
     harness.include_ids = filter_ids;
     harness.exclude_ids = filter_ids[filter_ids.len - 3 .. filter_ids.len - 2];
     var predicate: types.NativeKeyPredicate = .{ .ptr = &harness, .allows = Harness.unexpectedAllows, .select_dense = Harness.selectDense };
+    // These single-threaded cases exercise exact predicate semantics. Give
+    // each case the same cold planner state; the measured route selection
+    // tests exercise the feedback from previous requests independently.
+    index.dense_route_cost = .{};
     var native = try searchDenseProfiled(alloc, .{
         .index_name = "dense",
         .limit = result_count,
@@ -20501,6 +20494,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     var paging_executor = executor;
     paging_executor.exact_dense_search = Harness.exact;
     paging_executor.filter_candidate_presence = true;
+    index.dense_route_cost = .{};
     var page = try searchDenseProfiled(alloc, .{
         .index_name = "dense",
         .limit = result_count,
@@ -20526,6 +20520,7 @@ test "one percent native filter routes through integrated dense search exactly" 
     for (0..rounds) |_| {
         for ([_]bool{ false, true }, &elapsed) |accept, *time| {
             broad = accept;
+            index.dense_route_cost = .{};
             const start = platform_time.monotonicNs();
             var mixed = try searchDenseProfiled(alloc, .{
                 .index_name = "dense",
