@@ -2857,6 +2857,16 @@ pub const Owner = struct {
             // a sibling connection on their own: every fast path here must
             // also agree on this logical watermark before reusing `current`.
             const sequence_unchanged = probe.committedSequence() == file.committedSequence();
+            if (same_inode and !sequence_unchanged) {
+                // Start the quiet interval when a peer invalidates our proof.
+                // Further peer commits extend it, including commits made while
+                // a slow writer was waiting to resume its indexed write.
+                const proof_invalidated = file.free_pages_verified and !std.meta.eql(
+                    native.NativeFile.allocatorProofIdentity(file.header),
+                    native.NativeFile.allocatorProofIdentity(probe.header),
+                );
+                if (proof_invalidated or self.reuse_proof_lost_ns != null) self.noteReuseProofLost();
+            }
             // Something other than this refresh adopted newer state into the
             // root's file, so the comparisons below would see a match the
             // root's runtime does not have. Only a reopen reconciles it.
@@ -7196,10 +7206,22 @@ test "capi native optional allocator proof admits append-only on a moving tip" {
     try std.testing.expectEqual(@as(u64, 0), owner.publication_stats.allocator_proof_failures - proof_failures_before);
     try std.testing.expect(owner.publication_stats.allocator_proof_ns >= owner.publication_stats.allocator_proof_max_ns);
     try std.testing.expect(!owner.verification_cancel.requested.load(.acquire));
-    // After the backoff, a stable request can verify pages for reuse.
+    // The clock alone cannot make a moving file a good proof candidate.
+    // A new peer commit after the old deadline restarts the quiet interval.
+    connection.detach();
+    lease.?.close();
+    lease = null;
+    owner.reuse_proof_lost_ns = std.Io.Clock.awake.now(io).nanoseconds - Connection.reuse_proof_backoff_ns;
+    try probe.publish();
+    lease = try connection.acquirePathLeaseAssumeLocked(false);
+    const moving = try connection.refresh(&lease, .mutation, false);
+    try std.testing.expect(owner.reuseProofBackoffActive(moving));
+    try std.testing.expectEqual(@as(usize, 1), probe.captures);
+
+    // After a quiet interval, a stable request can verify pages for reuse.
     connection.detach();
     owner.test_after_allocator_capture = null;
-    owner.reuse_proof_lost_ns = null;
+    owner.reuse_proof_lost_ns = std.Io.Clock.awake.now(io).nanoseconds - Connection.reuse_proof_backoff_ns;
     const root = try connection.refresh(&lease, .mutation, false);
     try std.testing.expect(root.owned_lite_backend.?.native_docstore.?.file.free_pages_verified);
 }
