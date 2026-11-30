@@ -25462,7 +25462,16 @@ test "partitioned posting WAL recovery preserves patch order and fails atomicall
     var records: [128]vectorindex_posting_wal.Record = undefined;
     for (0..32) |i| {
         for ([_]vectorindex_posting_wal.RecordKind{ .base, .mutation, .tombstone, .base }, 0..) |kind, step| {
-            records[step * 32 + i] = .{
+            // Posting zero reads its first patch base from the immutable checkpoint.
+            // Leave one third with owned patch bytes and one third tombstoned.
+            const skip = (step == 0 and i == 0) or (step == 2 and i % 3 == 0) or (step == 3 and i % 3 != 2);
+            records[step * 32 + i] = if (skip) .{
+                .kind = .coverage,
+                .batch_id = 1,
+                .posting_id = 0,
+                .source_sequence = step,
+                .payload = &.{},
+            } else .{
                 .kind = kind,
                 .batch_id = 1,
                 .posting_id = i,
@@ -25489,8 +25498,12 @@ test "partitioned posting WAL recovery preserves patch order and fails atomicall
     patch[28] ^= 1;
     try state.materializePartitionedWal(&records);
     for (0..32) |i| {
-        try std.testing.expectEqualSlices(u8, &changed, (try state.value(i, .base)).?);
-        try std.testing.expectError(error.NotFound, state.value(i, .posting_state));
+        if (i % 3 == 1) {
+            try std.testing.expectError(error.NotFound, state.value(i, .base));
+        } else {
+            try std.testing.expectEqualSlices(u8, &changed, (try state.value(i, .base)).?);
+        }
+        if (i % 3 != 0) try std.testing.expectError(error.NotFound, state.value(i, .posting_state));
     }
 }
 
