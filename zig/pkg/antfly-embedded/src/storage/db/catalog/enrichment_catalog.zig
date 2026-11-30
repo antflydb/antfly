@@ -107,6 +107,38 @@ pub const EnrichmentConfig = struct {
     }
 };
 
+/// Owned definitions used by seed preparation outside the catalog lock.
+pub const SeedCatalog = struct {
+    by_kind: [@typeInfo(EnrichmentType).@"enum".field_names.len]std.StringArrayHashMapUnmanaged(EnrichmentConfig) = @splat(.empty),
+    external_assets: std.ArrayListUnmanaged(EnrichmentConfig) = .empty,
+
+    pub fn init(alloc: Allocator, configs: []const EnrichmentConfig) !SeedCatalog {
+        var result = SeedCatalog{};
+        errdefer result.deinit(alloc);
+        for (configs) |cfg| {
+            const table = &result.by_kind[@backingInt(cfg.kind)];
+            try table.ensureUnusedCapacity(alloc, 1);
+            if (externallyMaintained(cfg)) try result.external_assets.ensureUnusedCapacity(alloc, 1);
+            const owned = try EnrichmentConfig.clone(alloc, cfg);
+            table.putAssumeCapacityNoClobber(owned.name, owned);
+            if (externallyMaintained(cfg)) result.external_assets.appendAssumeCapacity(owned);
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *SeedCatalog, alloc: Allocator) void {
+        self.external_assets.deinit(alloc);
+        for (&self.by_kind) |*table| {
+            for (table.values()) |*cfg| cfg.deinit(alloc);
+            table.deinit(alloc);
+        }
+    }
+
+    pub fn getEnrichment(self: *const SeedCatalog, kind: EnrichmentType, name: []const u8) ?*const EnrichmentConfig {
+        return self.by_kind[@backingInt(kind)].getPtr(name);
+    }
+};
+
 pub fn serializeCatalog(alloc: Allocator, enrichments: []const EnrichmentConfig) ![]u8 {
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();

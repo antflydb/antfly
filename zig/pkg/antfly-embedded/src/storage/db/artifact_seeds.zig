@@ -671,7 +671,7 @@ pub fn requireSeedOnlyTransformBindings(alloc: Allocator, req: anytype, catalog:
         for (transform.operations) |operation| {
             const reserved = (try transform_mod.reservedProjectionPath(operation.path)) orelse break;
             switch (reserved.field) {
-                .artifacts => if (!isExternal(catalog, reserved.name)) {
+                .artifacts => if (!try isExternal(catalog, reserved.name)) {
                     needs_binding = true;
                 },
                 .chunks => needs_binding = true,

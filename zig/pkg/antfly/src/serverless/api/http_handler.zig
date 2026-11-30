@@ -6098,7 +6098,7 @@ pub const HttpHandler = struct {
         return catalog_mod.named_enrichments.parseAlloc(self.alloc, table.indexes_json);
     }
 
-    fn externallyMaintainedSeed(declarations: catalog_mod.named_enrichments.Declarations, name: []const u8) bool {
+    fn externallyMaintainedSeed(declarations: catalog_mod.named_enrichments.Declarations, name: []const u8) !bool {
         const cfg = declarations.find(name) orelse return false;
         return catalog_mod.named_enrichments.externallyMaintained(cfg.*);
     }
