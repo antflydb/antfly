@@ -144,7 +144,17 @@ pub fn acceptAlloc(
         const input = try inputDigestHexAlloc(a, cfg, document, out_artifacts, out_chunks);
         const prior_map = if (chunk_kind) prior_chunks else prior_artifacts;
         const prior_value: ?std.json.Value = if (prior_map) |map| map.get(cfg.name) else null;
-        const prior_marker: ?std.json.ObjectMap = if (prior_markers) |map| if (map.get(cfg.name)) |marker| if (marker == .object) marker.object else null else null else null;
+        var prior_marker: ?std.json.ObjectMap = if (prior_markers) |map| if (map.get(cfg.name)) |marker| if (marker == .object) marker.object else null else null else null;
+        if (prior_marker) |*marker| if (prior) |previous| {
+            if (cfg.template.len != 0 and cfg.source_artifact_name.len == 0 and input != null and !markerInputMatches(marker.*, input)) {
+                // The persisted key covers the template document. Rebind it
+                // after an unrelated edit only if the old key still proves this
+                // declaration and both documents render the same producer text.
+                const old_input = try inputDigestHexAlloc(a, cfg, previous, .empty, .empty);
+                if (markerInputMatches(marker.*, old_input) and try sameTemplateText(a, cfg, previous, document))
+                    try marker.put(a, "input", .{ .string = input.? });
+            }
+        };
         const prior_origin: ?artifact_seeds.Origin = if (prior_marker) |marker| originOf(marker) else null;
         const prior_valid = prior_value != null and (external or (prior_marker != null and prior_origin != null and markerInputMatches(prior_marker.?, input)));
 
@@ -647,6 +657,18 @@ fn sameSeedOutput(a: Allocator, cfg: EnrichmentConfig, prior: std.json.Value, se
     return std.mem.eql(u8, try canonical(a, previous), try canonical(a, seed.object.get("value").?));
 }
 
+fn sameTemplateText(a: Allocator, cfg: EnrichmentConfig, previous: std.json.Value, current: std.json.Value) !bool {
+    const before = (sourceTextAlloc(a, cfg, previous, .empty) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    }) orelse return false;
+    const after = (sourceTextAlloc(a, cfg, current, .empty) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return false,
+    }) orelse return false;
+    return std.mem.eql(u8, before, after);
+}
+
 fn templateSource(a: Allocator, document: std.json.Value) !std.json.Value {
     var record = std.json.ObjectMap.empty;
     var it = document.object.iterator();
@@ -805,6 +827,16 @@ test "serverless named seed declarations generate template values from source fi
     defer if (generated.body) |body| a.free(body);
     try std.testing.expectEqual(@as(usize, 1), generated.generated);
     try std.testing.expect(std.mem.indexOf(u8, generated.body.?, "Title: one") != null);
+
+    var retained = try acceptAlloc(a, declarations, "a", generated.body, "{\"title\":\"one\",\"other\":true}", .keep);
+    defer retained.deinit(a);
+    try std.testing.expect(!try needsGeneration(a, declarations, retained.body));
+    var counts = [_]Tally{.{}};
+    try tally(a, declarations, retained.body, &counts);
+    try std.testing.expectEqual(@as(u64, 1), counts[0].generated);
+    var invalidated = try acceptAlloc(a, declarations, "a", retained.body, "{\"title\":\"two\",\"other\":true}", .keep);
+    defer invalidated.deinit(a);
+    try std.testing.expect(try needsGeneration(a, declarations, invalidated.body));
 }
 
 test "serverless named outputs generate chains in dependency order and leave unavailable producers pending" {
