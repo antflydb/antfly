@@ -1245,6 +1245,7 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
 pub const Unit = struct {
+    tables_json: ?[]u8 = null,
     unit_id: []u8,
     unit_type: []u8,
     text: []u8,
@@ -1285,6 +1286,7 @@ pub const Unit = struct {
     char_end: ?u32 = null,
 
     pub fn deinit(self: *Unit, alloc: Allocator) void {
+        if (self.tables_json) |bytes| alloc.free(bytes);
         alloc.free(self.unit_id);
         alloc.free(self.unit_type);
         alloc.free(self.text);
@@ -3374,6 +3376,28 @@ const NativeTextAssessment = struct {
     }
 };
 
+// Retain the native text and publish sparse table geometry only when every
+// non-text mark has been accounted for. A forced read and damaged or
+// unpositioned text still go through the configured reader.
+fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: usize, mode: OcrMode, quality: TextQuality, diagnostics: NativeTextDiagnostics, regions: []const TextRegion) !?[]u8 {
+    if (comptime !@hasDecl(pdf.reader.Reader, "emptyRuledGrid")) return null;
+    if (mode != .auto or !quality.too_short or quality.garbled or quality.font_corrupted or quality.replacement_corrupted or
+        !diagnostics.extraction_complete or diagnostics.outline_fallback or diagnostics.has_unrendered_annotations or !diagnostics.has_nontext_visual or
+        diagnostics.actual_text_incomplete or diagnostics.source_run_count != diagnostics.emitted_run_count or diagnostics.unaligned_runs != 0 or
+        diagnostics.outside_page_runs != 0 or diagnostics.invisible_runs != 0 or diagnostics.unsupported_ordering_runs != 0 or
+        (quality.non_whitespace_chars != 0 and regions.len == 0) or (quality.non_whitespace_chars == 0 and diagnostics.source_run_count != 0)) return null;
+    const grid = (parsed.emptyRuledGrid(page_num) catch |err| return parsed.cancellationProbe().classifyError(err)) orelse return null;
+    if (quality.non_whitespace_chars != grid.text_chars) return null;
+    const plate = grid.shape.placedBounds(grid.image_box);
+    for (regions) |region| {
+        const b = region.bbox;
+        if (!(b[0] < b[2] and b[1] < b[3]) or !(b[2] <= plate.min_x or b[0] >= plate.max_x or b[3] <= plate.min_y or b[1] >= plate.max_y)) return null;
+    }
+    // The release line does not link the document model into storage. Emit the
+    // canonical native Table wire shape used by main, including default fields.
+    return try std.json.Stringify.valueAlloc(alloc, .{.{ .id = @as(usize, 0), .projection = false, .rows = grid.shape.rows, .columns = grid.shape.columns, .cells = [_]struct {}{}, .origin = "native" }}, .{});
+}
+
 fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, decode_limits: pdf.reader.DecodeLimits) !Result {
     var parsed = try pdf.reader.Reader.initWithDecodeLimits(alloc, bytes, decode_limits);
     defer parsed.deinit();
@@ -3420,7 +3444,9 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
         errdefer if (unit_type) |value| alloc.free(value);
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        const native_tables = try nativeEmptyGridTables(alloc, &parsed, page_num, ocr_mode, quality, native_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var method: ?[]u8 = try alloc.dupe(u8, if (scanned_page) "pdf_ocr_pending" else "pdf_text");
         errdefer if (method) |value| alloc.free(value);
         var extraction_status: ?[]u8 = if (scanned_page) try alloc.dupe(u8, "pending_ocr") else null;
@@ -3434,6 +3460,7 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = native_diagnostics,
             .extraction_status = extraction_status,
@@ -3614,7 +3641,9 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         const assessment = NativeTextAssessment.init(text, native_text, ocr_mode);
         const native_quality = assessment.quality;
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        var native_tables = try nativeEmptyGridTables(alloc, parsed, page_num, ocr_mode, quality, page.native_text_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var unit_id: ?[]u8 = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page_num});
         errdefer if (unit_id) |value| alloc.free(value);
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
@@ -3632,6 +3661,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = page.native_text_diagnostics,
             .extraction_status = extraction_status,
@@ -3648,6 +3678,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .char_start = char_start,
             .char_end = char_end,
         };
+        native_tables = null;
         unit_id = null;
         unit_type = null;
         method = null;

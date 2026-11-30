@@ -128,6 +128,13 @@ pub fn decodeAlloc(alloc: Allocator, raw: []const u8, expected: Identity) !Owned
     if (version == .v5 and (object.contains("ocr_render_policy") or provenance.contains("ocr_render_policy"))) return error.InvalidDocumentExtractionManifest;
     var unit: extraction.Unit = .{ .unit_id = undefined, .unit_type = undefined, .text = undefined, .method = undefined };
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types, @typeInfo(extraction.Unit).@"struct".field_attrs) |reflected_name, field_type, field_attrs| {
+        if (comptime std.mem.eql(u8, reflected_name, "tables_json")) {
+            if (object.get("tables")) |tables| if (tables != .null) {
+                if (tables != .array or version != .v7) return error.InvalidDocumentExtractionManifest;
+                unit.tables_json = try std.json.Stringify.valueAlloc(owned, tables, .{});
+            };
+            continue;
+        }
         const root = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or std.mem.eql(u8, reflected_name, "text");
         if (root and provenance.contains(reflected_name)) return error.InvalidDocumentExtractionManifest;
         const selected = (if (root) object else provenance).get(reflected_name);
@@ -170,12 +177,12 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
         if (!matches(?f64, confidence, mirror.get("confidence") orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
     }
     inline for (@typeInfo(extraction.Unit).@"struct".field_names, @typeInfo(extraction.Unit).@"struct".field_types) |reflected_name, field_type| {
-        const excluded = comptime std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or
+        const excluded = comptime std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "unit_id") or std.mem.eql(u8, reflected_name, "unit_type") or
             std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
             if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
-                if (version == .v6 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
+                if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
         }
     }
@@ -211,7 +218,7 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
     try route.validate();
     const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
     const confidence = unit.ocr_confidence orelse unit.transcript_confidence;
-    return std.json.Stringify.valueAlloc(alloc, .{
+    const payload = .{
         ._parent_doc_key = doc_key,
         ._artifact_name = artifact_name,
         ._artifact_range_id = route.range_id,
@@ -324,7 +331,29 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .text_blocks = unit.text_blocks,
             },
         },
-    }, .{});
+    };
+    if (unit.tables_json) |raw| {
+        const table_bytes = std.mem.trim(u8, raw, " \t\r\n");
+        if (table_bytes.len == 0 or table_bytes[0] != '[' or !try std.json.validate(alloc, table_bytes)) return error.InvalidDocumentExtractionManifest;
+        const WithTables = struct {
+            body: @TypeOf(payload),
+            tables: []const u8,
+            pub fn jsonStringify(self: @This(), jw: *std.json.Stringify) !void {
+                try jw.beginObject();
+                inline for (@typeInfo(@TypeOf(self.body)).@"struct".field_names) |field| {
+                    try jw.objectField(field);
+                    try jw.write(@field(self.body, field));
+                }
+                try jw.objectField("tables");
+                try jw.beginWriteRaw();
+                try jw.writer.writeAll(self.tables);
+                jw.endWriteRaw();
+                try jw.endObject();
+            }
+        };
+        return std.json.Stringify.valueAlloc(alloc, WithTables{ .body = payload, .tables = table_bytes }, .{});
+    }
+    return std.json.Stringify.valueAlloc(alloc, payload, .{});
 }
 
 test "ordered artifact inventory typed unit payload owns fields and authenticates identity metadata and fingerprint" {

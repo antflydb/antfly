@@ -1393,11 +1393,7 @@ pub const DocumentExtractionPreviousState = struct {
     }
 };
 
-pub const DocumentExtractionRangeRoute = struct {
-    range_id: []const u8,
-    route_status: []const u8 = "local_committed",
-    owner_group_id: u64 = 0,
-};
+pub const DocumentExtractionRangeRoute = @import("enrichment/document_unit_payload.zig").Route;
 
 pub fn freeDocumentExtractionUnitDescriptors(alloc: Allocator, descriptors: []DocumentExtractionUnitDescriptor) void {
     for (descriptors) |descriptor| {
