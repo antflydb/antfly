@@ -2138,6 +2138,8 @@ pub extern fn antfly_storage_context_create(
 /// Returns `busy` while any owner still borrows the context. Null destruction
 /// is idempotent and succeeds.
 pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) Status;
+/// Interrupt optional physical maintenance before the context owner joins its workers.
+pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed
 /// enrichment workers. Attachment is allowed only before table owners open.
