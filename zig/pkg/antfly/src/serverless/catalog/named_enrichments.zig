@@ -60,7 +60,10 @@ pub const Declarations = struct {
 /// declarations.
 pub fn parseAlloc(alloc: Allocator, indexes_json: []const u8) !Declarations {
     if (indexes_json.len == 0) return .{};
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{}) catch return error.InvalidEnrichmentConfig;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, indexes_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidEnrichmentConfig,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidEnrichmentConfig;
     const declared = parsed.value.object.get(reserved_key) orelse return .{};
@@ -92,6 +95,8 @@ fn requireServerlessSupported(cfg: EnrichmentConfig) !void {
 
 test "serverless named enrichments parse the reserved array only" {
     const alloc = std.testing.allocator;
+    var denied = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, parseAlloc(denied.allocator(), "{}"));
     var none = try parseAlloc(alloc, "{\"body\":{\"type\":\"full_text\"}}");
     defer none.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), none.configs.len);

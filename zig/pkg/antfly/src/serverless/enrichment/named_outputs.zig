@@ -189,7 +189,7 @@ pub fn acceptAlloc(
         const name = cfg.name;
         if (seed) |found| switch (found) {
             .delete => {
-                if (prior_value != null) try appendOutcome(alloc, &outcomes, doc_key, name, .{ .outcome = .deleted, .existing_origin = prior_origin }, via);
+                try appendOutcome(alloc, &outcomes, doc_key, name, .{ .outcome = .deleted, .existing_origin = prior_origin }, via);
             },
             .pending => {
                 var marker = std.json.ObjectMap.empty;
@@ -808,6 +808,10 @@ test "serverless named outputs accept seeds and keep them while their input stan
         \\{"_artifacts":{"notes":{"value":"n","source":{"source_hash":"xxh64:1"}}}}
     , .keep));
     try std.testing.expectError(error.InvalidArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_chunks\":null}", .keep));
+
+    var deleted = try acceptAlloc(alloc, declarations, "doc:b", null, "{\"_artifacts\":{\"notes\":null}}", .keep);
+    defer deleted.deinit(alloc);
+    try expectOutcome(deleted, "notes", .deleted);
 
     // Clients cannot assert acceptance records, and undeclared names fail.
     try std.testing.expectError(error.UnknownArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_artifacts\":{\"missing\":{\"value\":1}}}", .keep));
