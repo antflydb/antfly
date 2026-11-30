@@ -1270,7 +1270,7 @@ pub const protected_redo_format_version: u32 = 12;
 pub const segmented_redo_format_version: u32 = 13;
 /// Part of the version word so binaries predating the fence reject the file
 /// before reading its checkpoint or catalog. The lower bits encode the layout.
-const versioned_text_format_bit: u32 = 1 << 31;
+pub const versioned_text_format_bit: u32 = 1 << 31;
 pub const sealed_redo_format_bit: u32 = 1 << 30;
 /// Writers may pipeline seals (lite-cross-process-commit-sealing.md): a
 /// lease holder's appended tail can await a seal from another process. An
