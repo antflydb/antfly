@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -102,6 +103,13 @@ pub const Visit = struct {
     pass: u8,
     group: Group,
     slot: u16,
+
+    pub const PreludeAction = enum { none, save, restore };
+
+    pub fn preludeAction(self: Visit, core_start: usize) PreludeAction {
+        if (self.weight_layer != core_start) return .none;
+        return if (self.pass == 0) .save else .restore;
+    }
 };
 
 pub const DraftConfig = struct {
@@ -146,35 +154,39 @@ pub const Config = struct {
     }
 
     pub fn visits(self: Config) ![visit_count]Visit {
-        try self.text_config.validate();
-        const loop = self.text_config.loop_config;
-        var local: [layer_count]bool = @splat(false);
-        for (self.text_config.local_layer_ids) |layer| {
-            if (layer >= layer_count or local[layer]) return error.InvalidInkling2Config;
-            local[layer] = true;
-        }
-        var visits_out: [visit_count]Visit = undefined;
-        var n: usize = 0;
-        var full: u16 = 0;
-        var sliding: u16 = 0;
-        for (0..layer_count) |layer| {
-            if (layer == loop.core_start) {
-                for (0..loop.num_passes) |pass| {
-                    for (loop.core_start..loop.core_end) |core_layer| {
-                        visits_out[n] = makeVisit(&local, core_layer, pass, &full, &sliding);
-                        n += 1;
-                    }
-                }
-            }
-            if (layer >= loop.core_start and layer < loop.core_end) continue;
-            visits_out[n] = makeVisit(&local, layer, 0, &full, &sliding);
-            n += 1;
-        }
-        if (n != visits_out.len or full != full_slot_count or sliding != sliding_slot_count)
-            return error.InvalidInkling2Config;
-        return visits_out;
+        return compileVisits(self.text_config);
     }
 };
+
+pub fn compileVisits(text: TextConfig) ![visit_count]Visit {
+    try text.validate();
+    const loop = text.loop_config;
+    var local: [layer_count]bool = @splat(false);
+    for (text.local_layer_ids) |layer| {
+        if (layer >= layer_count or local[layer]) return error.InvalidInkling2Config;
+        local[layer] = true;
+    }
+    var visits_out: [visit_count]Visit = undefined;
+    var n: usize = 0;
+    var full: u16 = 0;
+    var sliding: u16 = 0;
+    for (0..layer_count) |layer| {
+        if (layer == loop.core_start) {
+            for (0..loop.num_passes) |pass| {
+                for (loop.core_start..loop.core_end) |core_layer| {
+                    visits_out[n] = makeVisit(&local, core_layer, pass, &full, &sliding);
+                    n += 1;
+                }
+            }
+        }
+        if (layer >= loop.core_start and layer < loop.core_end) continue;
+        visits_out[n] = makeVisit(&local, layer, 0, &full, &sliding);
+        n += 1;
+    }
+    if (n != visits_out.len or full != full_slot_count or sliding != sliding_slot_count)
+        return error.InvalidInkling2Config;
+    return visits_out;
+}
 
 fn makeVisit(local: *const [layer_count]bool, layer: usize, pass: usize, full: *u16, sliding: *u16) Visit {
     const group: Group = if (local[layer]) .sliding else .full;
@@ -185,13 +197,35 @@ fn makeVisit(local: *const [layer_count]bool, layer: usize, pass: usize, full: *
 }
 
 pub const Projection = enum { w13, w2 };
-pub const ExpertFormat = enum { nvfp4, mxfp8 };
+pub const ExpertFormat = @import("antfly_tile").native_projection.BlockScaledFormat;
 pub const ExpertWeights = struct {
     format: ExpertFormat,
     weights: []const u8,
     block_scales: []const u8,
     outer_amax: ?[]const u8 = null,
     outer_denominator: ?[]const u8 = null,
+};
+
+pub const ResidualWeight = enum {
+    q_norm,
+    k_norm,
+    v_norm,
+    mlp_norm,
+    attn_taps,
+    mlp_taps,
+    attn_query,
+    mlp_query,
+
+    pub fn isF32(self: ResidualWeight) bool {
+        return self == .attn_query or self == .mlp_query;
+    }
+};
+
+pub const ControllerStream = enum { attn, k, v, mlp };
+pub const ControllerWeights = struct {
+    down: []const u8,
+    gain: []const u8,
+    forget: []const u8,
 };
 
 pub const RouterWeights = struct {
@@ -293,13 +327,15 @@ pub fn validateDecoder(header: *const safetensors.Header, config: TextConfig) !v
 }
 
 fn validateExpertProjection(header: *const safetensors.Header, config: TextConfig, layer: usize, projection: Projection) !void {
-    const nvfp4 = layer < nvfp4_layers;
-    const k: i64 = if (projection == .w13) config.hidden_size else config.intermediate_size;
+    const format: ExpertFormat = if (layer < nvfp4_layers) .nvfp4 else .mxfp8;
+    const k = if (projection == .w13) config.hidden_size else config.intermediate_size;
+    const row = format.row(k) catch return error.InvalidInkling2Config;
+    const nvfp4 = format == .nvfp4;
     const n: i64 = if (projection == .w13) @as(i64, config.intermediate_size) * 2 else config.hidden_size;
     const experts: i64 = config.n_routed_experts;
     var buf: [128]u8 = undefined;
-    try require(header, try expertName(&buf, layer, projection, ""), .u8, if (nvfp4) .dense else .e4m3fn, &.{ experts, n, if (nvfp4) @divExact(k, 2) else k });
-    try require(header, try expertName(&buf, layer, projection, "_scale"), .u8, if (nvfp4) .e4m3fn else .dense, &.{ experts, n, @divExact(k, if (nvfp4) @as(i64, 16) else 32) });
+    try require(header, try expertName(&buf, layer, projection, ""), .u8, if (nvfp4) .dense else .e4m3fn, &.{ experts, n, @intCast(row.values_bytes) });
+    try require(header, try expertName(&buf, layer, projection, "_scale"), .u8, if (nvfp4) .e4m3fn else .dense, &.{ experts, n, @intCast(row.scales_bytes) });
     if (nvfp4) {
         try require(header, try expertName(&buf, layer, projection, "_amax"), .f32, .dense, &.{experts});
         try require(header, try expertName(&buf, layer, projection, "_outer_scale_denominator"), .f32, .dense, &.{1});
@@ -357,6 +393,38 @@ pub const Checkpoint = struct {
         return .{
             .weight = try self.reader.rawTensorBytes(try layerName(&buf, layer, "mlp.gate.weight")),
             .bias = try self.reader.rawTensorBytes(try layerName(&buf, layer, "mlp.gate.bias")),
+        };
+    }
+
+    pub fn residualWeight(self: *const Checkpoint, layer: usize, local: bool, weight: ResidualWeight) !?[]const u8 {
+        if (layer >= layer_count) return error.InvalidInkling2Layer;
+        return switch (weight) {
+            .q_norm => try self.layerTensor(layer, if (local) "attn_norm.weight" else "q_input_norm.weight"),
+            .k_norm => if (local) null else try self.layerTensor(layer, "k_input_norm.weight"),
+            .v_norm => if (local) null else try self.layerTensor(layer, "v_input_norm.weight"),
+            .mlp_norm => try self.layerTensor(layer, "mlp_norm.weight"),
+            .attn_taps => try self.layerTensor(layer, "attn_sconv.weight"),
+            .mlp_taps => try self.layerTensor(layer, "mlp_sconv.weight"),
+            .attn_query, .mlp_query => blk: {
+                if (weight == .attn_query and layer == 0) break :blk null;
+                var path: [128]u8 = undefined;
+                const name = if (weight == .attn_query)
+                    try std.fmt.bufPrint(&path, "model.llm.attn_res.attn_queries.{d}", .{layer - 1})
+                else
+                    try std.fmt.bufPrint(&path, "model.llm.attn_res.mlp_queries.{d}", .{layer});
+                break :blk try self.reader.rawTensorBytes(name);
+            },
+        };
+    }
+
+    pub fn controller(self: *const Checkpoint, layer: usize, stream: ControllerStream) !ControllerWeights {
+        const loop = self.config.value.text_config.loop_config;
+        if (layer < loop.core_start or layer >= loop.core_end) return error.InvalidInkling2Layer;
+        var name: [128]u8 = undefined;
+        return .{
+            .down = try self.layerTensor(layer, try std.fmt.bufPrint(&name, "controllers.{s}.down_weight", .{@tagName(stream)})),
+            .gain = try self.layerTensor(layer, try std.fmt.bufPrint(&name, "controllers.{s}.gain_weight", .{@tagName(stream)})),
+            .forget = try self.layerTensor(layer, try std.fmt.bufPrint(&name, "controllers.{s}.forget_weight", .{@tagName(stream)})),
         };
     }
 

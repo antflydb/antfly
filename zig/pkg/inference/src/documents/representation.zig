@@ -80,7 +80,25 @@ const StructureBudget = struct {
     }
 };
 
+pub fn validateBlocks(page: c.Page, limit: usize) !void {
+    if (page.blocks.len > limit) return error.DocumentRegionLimitExceeded;
+    var previous_end: usize = 0;
+    for (page.blocks) |block| {
+        if (block.start < previous_end or block.start >= block.end or block.end > page.text.len) return error.InvalidDocumentModelResult;
+        for ([_]usize{ block.start, block.end }) |offset|
+            if (offset < page.text.len and page.text[offset] & 0xc0 == 0x80) return error.InvalidDocumentModelResult;
+        previous_end = block.end;
+        if (block.table_id) |id| {
+            if (block.kind != .table) return error.InvalidDocumentModelResult;
+            for (page.tables) |table| {
+                if (table.id == id) break;
+            } else return error.InvalidDocumentModelResult;
+        }
+    }
+}
+
 pub fn validatePage(page: c.Page, limit: usize) !void {
+    try validateBlocks(page, limit);
     if (page.audio) |audio| {
         if (page.kind != .audio or page.coordinate_space != .none) return error.InvalidDocumentModelResult;
         if (audio.segments) |segments| for (segments) |segment| {
@@ -103,7 +121,11 @@ fn cloneTablesUnchecked(a: A, tables: []const c.Table) ![]c.Table {
     const out = try a.dupe(c.Table, tables);
     for (out) |*table| {
         const copied = try a.dupe(c.Cell, table.cells);
-        for (copied) |*cell| cell.text = try a.dupe(u8, cell.text);
+        for (copied) |*cell| {
+            cell.text = try a.dupe(u8, cell.text);
+            if (cell.formula) |f| cell.formula = try a.dupe(u8, f);
+            cell.value = try cloneValue(a, cell.value);
+        }
         table.cells = copied;
     }
     return out;

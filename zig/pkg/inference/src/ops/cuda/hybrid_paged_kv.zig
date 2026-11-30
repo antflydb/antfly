@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -25,38 +26,8 @@ const DeviceBuffer = buffer.DeviceBuffer;
 pub const Group = metadata.Group;
 pub const Layout = metadata.Layout;
 
-pub const Config = struct {
-    layout: Layout,
-    full_slots: u16,
-    sliding_slots: u16,
-    kv_heads: u32,
-    head_dim: u32,
-
-    fn slots(self: Config, group: Group) u16 {
-        return switch (group) {
-            .full => self.full_slots,
-            .sliding => self.sliding_slots,
-        };
-    }
-
-    fn rowBytes(self: Config) !usize {
-        if (self.kv_heads == 0 or self.head_dim == 0) return error.InvalidKvShape;
-        return std.math.mul(usize, try std.math.mul(usize, self.kv_heads, self.head_dim), @sizeOf(u16));
-    }
-
-    pub fn deviceBytes(self: Config, group: Group) !usize {
-        const slot_count = self.slots(group);
-        if (slot_count == 0) return error.InvalidKvShape;
-        const rows = try std.math.mul(usize, try self.layout.pageCapacity(group), self.layout.page_tokens);
-        const plane = try std.math.mul(usize, rows, try self.rowBytes());
-        return std.math.mul(usize, plane, @as(usize, slot_count) * 2);
-    }
-};
-
-pub const Visit = struct {
-    group: Group,
-    slot: u16,
-};
+pub const Config = metadata.BankConfig;
+pub const Visit = metadata.Visit;
 
 pub const Planes = struct {
     key: DeviceBuffer,
@@ -65,12 +36,7 @@ pub const Planes = struct {
 
 pub const StagedView = struct {
     planes: Planes,
-    first_page: usize,
-    page_count: usize,
-    physical_pages: usize,
-    page_tokens: u16,
-    visible_start: usize,
-    visible_end: usize,
+    range: metadata.StagedRange,
 };
 
 fn view(parent: DeviceBuffer, offset: usize, len: usize) DeviceBuffer {
@@ -234,7 +200,10 @@ pub const Cache = struct {
     /// Scatter the entire staged suffix using this group's published page IDs.
     pub fn queueWriteWithPages(self: *Cache, visit: Visit, source: Planes, device_page_ids: DeviceBuffer, program: anytype) !StagedView {
         const write = try self.prepareWrite(visit, source);
-        const destination = try self.viewForVisit(visit, write.bank, write.end);
+        const destination: StagedView = .{
+            .planes = write.bank.planes(visit.slot),
+            .range = try write.pending.append.stagedRange(visit.group),
+        };
         write.pending.submitted = true;
         errdefer write.pending.failed = true;
         try program.appendStaged(self.ctx, destination, device_page_ids, source, write.start, self.row_bytes);
@@ -264,18 +233,7 @@ pub const Cache = struct {
     pub fn stagedPageIds(self: *Cache, group: Group, page_ids: []u32) !usize {
         const pending = if (self.pending) |*value| value else return error.KvAppendMissing;
         if (pending.failed) return error.KvAppendFailed;
-        const range = self.stagedPageRange(group, pending.append.next_tokens);
-        if (page_ids.len < range.count) return error.KvCapacityTooSmall;
-        for (page_ids[0..range.count], range.first..) |*id, logical|
-            id.* = pending.append.pageId(group, logical) orelse return error.InvalidKvRange;
-        return range.count;
-    }
-
-    fn stagedPageRange(self: *const Cache, group: Group, end: usize) struct { start: usize, first: usize, count: usize } {
-        const start = if (group == .sliding) self.committedTokens() -| self.sequence.layout.window_tokens else 0;
-        const page_tokens = self.sequence.layout.page_tokens;
-        const first = start / page_tokens;
-        return .{ .start = start, .first = first, .count = (end - 1) / page_tokens + 1 - first };
+        return pending.append.stagedPageIds(group, page_ids);
     }
 
     /// Borrow a visit's staged planes. The caller uses the page table for the
@@ -286,19 +244,9 @@ pub const Cache = struct {
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
         if (pending.failed) return error.KvAppendFailed;
         if (!selected.written[visit.slot]) return error.KvVisitNotWritten;
-        return self.viewForVisit(visit, selected, pending.append.next_tokens);
-    }
-
-    fn viewForVisit(self: *Cache, visit: Visit, selected: *const Bank, end: usize) !StagedView {
-        const range = self.stagedPageRange(visit.group, end);
         return .{
             .planes = selected.planes(visit.slot),
-            .first_page = range.first,
-            .page_count = range.count,
-            .physical_pages = try self.sequence.layout.pageCapacity(visit.group),
-            .page_tokens = self.sequence.layout.page_tokens,
-            .visible_start = range.start,
-            .visible_end = end,
+            .range = try pending.append.stagedRange(visit.group),
         };
     }
 
@@ -316,12 +264,14 @@ pub const Cache = struct {
         const first_page = start / layout.page_tokens;
         return .{
             .planes = selected.planes(visit.slot),
-            .first_page = first_page,
-            .page_count = last / layout.page_tokens + 1 - first_page,
-            .physical_pages = try layout.pageCapacity(visit.group),
-            .page_tokens = layout.page_tokens,
-            .visible_start = start,
-            .visible_end = layout.max_tokens,
+            .range = .{
+                .first_page = first_page,
+                .page_count = last / layout.page_tokens + 1 - first_page,
+                .physical_pages = try layout.pageCapacity(visit.group),
+                .page_tokens = layout.page_tokens,
+                .visible_start = start,
+                .visible_end = layout.max_tokens,
+            },
         };
     }
 
@@ -356,17 +306,11 @@ pub const Cache = struct {
     }
 
     fn copyRows(self: *Cache, bank_planes: Planes, linear: Planes, group: Group, start: usize, end: usize, append: ?*metadata.Append, direction: CopyDirection) !void {
-        const page_tokens = self.sequence.layout.page_tokens;
-        var position = start;
-        while (position < end) {
-            const logical_page = position / page_tokens;
-            const within_page = position % page_tokens;
-            const physical_page = (if (append) |staged| staged.pageId(group, logical_page) else self.sequence.pageId(group, logical_page)) orelse
-                return error.InvalidKvRange;
-            const rows = @min(end - position, page_tokens - within_page);
-            const bytes = rows * self.row_bytes;
-            const offset = (@as(usize, physical_page) * page_tokens + within_page) * self.row_bytes;
-            const linear_offset = (position - start) * self.row_bytes;
+        var spans = try metadata.RowSpans.init(&self.sequence, append, group, start, end);
+        while (try spans.next()) |span| {
+            const bytes = span.rows * self.row_bytes;
+            const offset = span.physical_row * self.row_bytes;
+            const linear_offset = span.linear_row * self.row_bytes;
             const keys = view(bank_planes.key, offset, bytes);
             const values = view(bank_planes.value, offset, bytes);
             const linear_keys = view(linear.key, linear_offset, bytes);
@@ -378,7 +322,6 @@ pub const Cache = struct {
                 try linear_keys.copyFromDevice(self.ctx, keys, bytes);
                 try linear_values.copyFromDevice(self.ctx, values, bytes);
             }
-            position += rows;
         }
     }
 

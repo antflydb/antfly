@@ -58,6 +58,9 @@ pub const Request = struct {
     /// The caller guarantees server-side replay safety (for example a generation precondition).
     replay_safe: bool = false,
     attempt_observer: ?@import("attempt_observer.zig").AttemptObserver = null,
+    attempt_result_observer: ?@import("attempt_observer.zig").AttemptResultObserver = null,
+    attempt_report_request: ?u128 = null,
+    attempt_report_number: u32 = 0,
     remaining_timeout_header: ?[]const u8 = null,
     /// Borrowed through synchronous execution, including retries and redirects.
     /// Called before request bytes can reach the peer, never during setup.
@@ -96,17 +99,9 @@ pub const Request = struct {
         const uri = try Uri.parse(url);
         var headers = Headers.init(allocator);
 
-        if (uri.host) |host| {
-            const port = uri.effectivePort();
-            const is_default_port = (uri.isTls() and port == 443) or (!uri.isTls() and port == 80);
-            if (is_default_port) {
-                try headers.set(HeaderName.HOST, host);
-            } else {
-                var host_buf: [264]u8 = undefined;
-                const host_with_port = std.fmt.bufPrint(&host_buf, "{s}:{d}", .{ host, port }) catch
-                    return error.HostNameTooLong;
-                try headers.set(HeaderName.HOST, host_with_port);
-            }
+        if (uri.host != null) {
+            var buffer: [264]u8 = undefined;
+            try headers.set(HeaderName.HOST, try uri.httpAuthority(&buffer));
         }
 
         return .{

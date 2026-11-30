@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -37,15 +38,7 @@ const shared_query_min_position = 8192;
 const page_rows_min_queries = 16;
 const page_rows_min_position = 1024;
 
-pub const Query = struct {
-    rows: u32,
-    start: u32,
-    q_heads: u32,
-    kv_heads: u32,
-    window: u32 = 0,
-    relative_extent: u32,
-    score_scale: f32,
-};
+pub const Query = @import("../paged_relative_attention.zig").Query;
 
 pub const relative_width = 16;
 pub const wide_query_rows = 128;
@@ -78,15 +71,9 @@ const Plan = struct {
 };
 
 fn plan(query: Query, visible_start: usize, visible_end: usize) !Plan {
-    if (query.rows == 0 or query.q_heads == 0 or query.q_heads > 64 or query.kv_heads == 0 or
-        query.q_heads % query.kv_heads != 0 or !std.math.isFinite(query.score_scale) or query.score_scale <= 0)
-        return error.InvalidAttentionGeometry;
-    const end = try std.math.add(u32, query.start, query.rows);
-    const row_heads = try std.math.mul(u32, query.rows, query.q_heads);
-    if (visible_start > query.start or end > visible_end or visible_end > (1 << 24) or row_heads > 65535)
-        return error.InvalidAttentionGeometry;
-    const keys: u32 = end - @as(u32, @intCast(visible_start));
-    const live = if (query.window == 0) keys else @min(keys, query.window);
+    const coverage = try query.coverage(visible_start, visible_end);
+    const row_heads = coverage.row_heads;
+    const live = coverage.live_keys;
     const splits = @min(if (query.rows >= 8) @as(u32, 16) else 64, (live - 1) / keys_per_split + 1);
     const records = try std.math.mul(usize, row_heads, splits);
     return .{
@@ -146,45 +133,46 @@ pub const Module = struct {
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {
         const bytes = @as(usize, kv_heads) * head_dim * 2;
-        if (bytes == 0 or binding.page_tokens == 0 or binding.page_count == 0 or
-            (window == 0 and binding.first_page != 0)) return error.InvalidAttentionGeometry;
-        const plane_bytes = try std.math.mul(usize, bytes, binding.physical_pages * binding.page_tokens);
+        if (bytes == 0 or binding.range.page_tokens == 0 or binding.range.page_count == 0 or
+            (window == 0 and binding.range.first_page != 0)) return error.InvalidAttentionGeometry;
+        const plane_bytes = try std.math.mul(usize, bytes, try binding.range.physicalRows());
         try buffer.validateRegions(6, .{ source.key, source.value, ids, positions, binding.planes.key, binding.planes.value }, .{
-            bytes, bytes, binding.page_count * 4, 4, plane_bytes, plane_bytes,
+            bytes, bytes, binding.range.page_count * 4, 4, plane_bytes, plane_bytes,
         }, @splat(4), 4);
         try self.program.init(ctx);
         var pointers = [_]u64{ binding.planes.key.ptr, binding.planes.value.ptr, source.key.ptr, source.value.ptr, ids.ptr, positions.ptr };
-        var tokens: u32 = binding.page_tokens;
+        var tokens: u32 = binding.range.page_tokens;
         var pairs: u32 = @intCast(bytes / 4);
-        var pages: u32 = @intCast(binding.physical_pages);
-        var page_count: u32 = @intCast(binding.page_count);
+        var pages: u32 = @intCast(binding.range.physical_pages);
+        var page_count: u32 = @intCast(binding.range.page_count);
         var window_tokens = window;
         var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &pointers[3], &pointers[4], &pointers[5], &tokens, &pairs, &pages, &page_count, &window_tokens };
         try self.program.launch(ctx, .append, (pairs - 1) / 128 + 1, 1, 128, &args);
     }
 
     pub fn appendStaged(self: *Module, ctx: *Context, destination: cache.StagedView, ids: DeviceBuffer, source: cache.Planes, start: usize, row_bytes: usize) !void {
-        if (destination.page_tokens == 0 or destination.visible_start > start or start >= destination.visible_end or
-            destination.visible_end > std.math.maxInt(u32) or destination.physical_pages == 0 or destination.physical_pages > std.math.maxInt(u32) or
+        const range = destination.range;
+        if (range.page_tokens == 0 or range.visible_start > start or start >= range.visible_end or
+            range.visible_end > std.math.maxInt(u32) or range.physical_pages == 0 or range.physical_pages > std.math.maxInt(u32) or
             row_bytes == 0 or row_bytes % 16 != 0 or row_bytes / 16 > std.math.maxInt(u32))
             return error.InvalidAttentionGeometry;
-        const rows = destination.visible_end - start;
-        if (destination.first_page != destination.visible_start / destination.page_tokens or
-            destination.page_count != (destination.visible_end - 1) / destination.page_tokens + 1 - destination.first_page)
+        const rows = range.visible_end - start;
+        if (range.first_page != range.visible_start / range.page_tokens or
+            range.page_count != (range.visible_end - 1) / range.page_tokens + 1 - range.first_page)
             return error.InvalidAttentionGeometry;
-        const plane_rows = try std.math.mul(usize, destination.physical_pages, destination.page_tokens);
+        const plane_rows = try range.physicalRows();
         const plane_bytes = try std.math.mul(usize, plane_rows, row_bytes);
         const input_bytes = try std.math.mul(usize, rows, row_bytes);
         try buffer.validateRegions(5, .{ source.key, source.value, ids, destination.planes.key, destination.planes.value }, .{
-            input_bytes, input_bytes, destination.page_count * 4, plane_bytes, plane_bytes,
+            input_bytes, input_bytes, range.page_count * 4, plane_bytes, plane_bytes,
         }, .{ 16, 16, 4, 16, 16 }, 3);
         try self.program.init(ctx);
         var ptrs = [_]u64{ destination.planes.key.ptr, destination.planes.value.ptr, source.key.ptr, source.value.ptr, ids.ptr };
         var token: u32 = @intCast(start);
-        var page_tokens = destination.page_tokens;
-        var first_page: u32 = @intCast(destination.first_page);
-        var page_count: u32 = @intCast(destination.page_count);
-        var physical_pages: u32 = @intCast(destination.physical_pages);
+        var page_tokens = range.page_tokens;
+        var first_page: u32 = @intCast(range.first_page);
+        var page_count: u32 = @intCast(range.page_count);
+        var physical_pages: u32 = @intCast(range.physical_pages);
         var vectors: u32 = @intCast(row_bytes / 16);
         var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &token, &page_tokens, &first_page, &page_count, &physical_pages, &vectors };
         try self.program.launch(ctx, .append_rows, @intCast(rows), 1, 128, &args);
@@ -209,13 +197,10 @@ pub const Module = struct {
     /// Queue attention on the same stream as the staged K/V and page upload.
     pub fn run(self: *Module, ctx: *Context, r: Request) !void {
         const q = r.geometry;
-        const g = try plan(q, r.kv.visible_start, r.kv.visible_end);
-        const page_tokens = r.kv.page_tokens;
-        if (page_tokens == 0 or r.kv.physical_pages == 0 or r.kv.physical_pages > std.math.maxInt(u32) or
-            r.kv.first_page != r.kv.visible_start / page_tokens or
-            r.kv.page_count != (r.kv.visible_end - 1) / page_tokens + 1 - r.kv.first_page)
-            return error.InvalidAttentionGeometry;
-        const physical_rows = try std.math.mul(usize, r.kv.physical_pages, page_tokens);
+        const range = r.kv.range;
+        const g = try plan(q, range.visible_start, range.visible_end);
+        const page_tokens = range.page_tokens;
+        const physical_rows = try range.physicalRows();
         const kv_bytes = try std.math.mul(usize, physical_rows, q.kv_heads * head_dim * 2);
         const q_bytes = @as(usize, g.rows_by_heads) * head_dim * 2;
         const projection = r.relative_projection orelse RelativeProjection{ .query = .{}, .basis = .{} };
@@ -229,8 +214,8 @@ pub const Module = struct {
             r.query,           r.kv.planes.key,   r.kv.planes.value, r.relative, projection.query, projection.basis, r.sinks, r.gate,
             r.device_page_ids, r.replay_position, r.scratch,         r.output,
         }, .{
-            q_bytes,             kv_bytes,     kv_bytes,        relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
-            r.kv.page_count * 4, replay_bytes, g.scratch_bytes, q_bytes,
+            q_bytes,              kv_bytes,     kv_bytes,        relative_bytes, relative_query_bytes, relative_basis_bytes, @as(usize, g.rows_by_heads) * 2, q_bytes,
+            range.page_count * 4, replay_bytes, g.scratch_bytes, q_bytes,
         }, .{ 2, 2, 2, 2, 4, 4, 2, 2, 4, 4, 4, 2 }, 10);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         try self.program.init(ctx);
@@ -246,11 +231,11 @@ pub const Module = struct {
             .output = r.output.ptr,
             .replay_position = r.replay_position.ptr,
             .query_start = q.start,
-            .visible_start = @intCast(r.kv.visible_start),
+            .visible_start = @intCast(range.visible_start),
             .page_size = page_tokens,
-            .first_page = @intCast(r.kv.first_page),
-            .page_count = @intCast(r.kv.page_count),
-            .physical_pages = @intCast(r.kv.physical_pages),
+            .first_page = @intCast(range.first_page),
+            .page_count = @intCast(range.page_count),
+            .physical_pages = @intCast(range.physical_pages),
             .q_heads = q.q_heads,
             .kv_heads = q.kv_heads,
             .window = q.window,
@@ -266,7 +251,7 @@ pub const Module = struct {
         const shared_decode = tuned and ctx.info.compute_minor == 1 and q.rows == 1 and
             q.start >= (if (replay_bytes == 0) @as(u32, shared_decode_min_position) else shared_decode_replay_min_position) and
             page_tokens == 16 and q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
-        if (replay_bytes != 0 and !shared_decode and r.kv.visible_start != 0) return error.InvalidAttentionGeometry;
+        if (replay_bytes != 0 and !shared_decode and range.visible_start != 0) return error.InvalidAttentionGeometry;
         const page_rows = eager_sm121 and self.use_page_rows and page_tokens == 16 and q.rows >= page_rows_min_queries and q.start >= page_rows_min_position and
             q.rows % shared_query_rows == 0;
         const share_rows = eager_sm121 and q.window == 0 and q.start >= shared_query_min_position and q.rows % shared_query_rows == 0;

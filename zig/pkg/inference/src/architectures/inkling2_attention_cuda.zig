@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -28,25 +29,12 @@ const conv = @import("../ops/cuda/causal_depthwise4_bf16.zig");
 const relative = @import("../ops/cuda/paged_relative_attention.zig");
 const DeviceBuffer = buffer.DeviceBuffer;
 
-const Weight = enum { q, k, v, r, sink, gate, out, q_scale, r_scale, k_taps, v_taps, k_dynamic, v_dynamic, relative_basis };
-const query_weights = [_]Weight{ .q, .r, .gate, .sink };
-const projection_weights = query_weights ++ [_]Weight{ .k, .v };
-
-fn projectionWidth(text: model.TextConfig, weight: Weight) u32 {
-    return switch (weight) {
-        .q, .gate => @as(u32, text.num_attention_heads) * text.head_dim,
-        .r => @as(u32, text.num_attention_heads) * text.d_rel,
-        .sink => text.num_attention_heads,
-        .k, .v => @as(u32, text.num_key_value_heads) * text.head_dim,
-        else => unreachable,
-    };
-}
-
-fn projectionSize(text: model.TextConfig, weights: []const Weight) u32 {
-    var width: u32 = 0;
-    for (weights) |weight| width += projectionWidth(text, weight);
-    return width;
-}
+const checkpoint_weights = @import("inkling2_attention_weights.zig");
+const Weight = checkpoint_weights.Weight;
+const query_weights = checkpoint_weights.query_weights;
+const projection_weights = checkpoint_weights.projection_weights;
+const projectionWidth = checkpoint_weights.projectionWidth;
+const projectionSize = checkpoint_weights.projectionSize;
 
 fn view(parent: DeviceBuffer, offset: usize, bytes: usize) DeviceBuffer {
     return .{ .ptr = parent.ptr + offset, .len = bytes, .borrowed = true };
@@ -66,46 +54,30 @@ pub const Layer = struct {
     }
 
     pub fn load(allocator: std.mem.Allocator, ctx: *Context, source: *const model.Checkpoint, staging: *Arena, layer: usize) !Layer {
-        if (layer >= model.layer_count) return error.InvalidInkling2Layer;
         const text = source.config.value.text_config;
-        const local = std.mem.indexOfScalar(u8, &text.local_layer_ids, @intCast(layer)) != null;
+        const local = try checkpoint_weights.isLocal(text, layer);
         var result: Layer = .{ .local = local };
         errdefer result.deinit(ctx);
-        const names = [_][]const u8{ "attn.wq_du.weight", "attn.wr_du.weight", "attn.gate_attn.weight", "attn.attn_sink_proj.weight", "attn.wk_dv.weight", "attn.wv_dv.weight" };
         const packed_bytes = @as(usize, text.hidden_size) * projectionSize(text, &projection_weights) * 2;
         result.packed_projection = try DeviceBuffer.allocWithPurpose(ctx, packed_bytes, .model_cache);
         errdefer ctx.synchronize() catch {};
         var offset: usize = 0;
-        for (projection_weights, names) |key, name| {
+        for (projection_weights) |key| {
             const bytes = @as(usize, text.hidden_size) * projectionWidth(text, key) * 2;
             const destination = view(result.packed_projection, offset, bytes);
-            const tensor = try source.layerTensor(layer, name);
+            const tensor = try source.layerTensor(layer, checkpoint_weights.tensorName(key, local));
             try staging.copyWeight(ctx, destination, tensor);
             result.weights[@backingInt(key)] = destination;
             offset += bytes;
         }
-        const entries = [_]struct { Weight, []const u8 }{
-            .{ .out, "attn.wo_ud.weight" },
-            .{ .q_scale, "attn.q_l2_clip.scale" },
-            .{ .r_scale, "attn.rel_l2_clip.scale" },
-            .{ .k_taps, if (local) "attn.k_sconv.weight" else "attn.k_sconv.static_w" },
-            .{ .v_taps, if (local) "attn.v_sconv.weight" else "attn.v_sconv.static_w" },
+        for ([_]Weight{ .out, .q_scale, .r_scale, .k_taps, .v_taps }) |key|
+            result.weights[@backingInt(key)] = try staging.uploadWeight(ctx, try source.layerTensor(layer, checkpoint_weights.tensorName(key, local)));
+        if (!local) for ([_]Weight{ .k_dynamic, .v_dynamic }) |key| {
+            result.weights[@backingInt(key)] = try staging.uploadWeight(ctx, try source.layerTensor(layer, checkpoint_weights.tensorName(key, local)));
         };
-        for (entries) |entry| result.weights[@backingInt(entry[0])] = try staging.uploadWeight(ctx, try source.layerTensor(layer, entry[1]));
-        if (!local) {
-            result.weights[@backingInt(Weight.k_dynamic)] = try staging.uploadWeight(ctx, try source.layerTensor(layer, "attn.k_sconv.weight_proj"));
-            result.weights[@backingInt(Weight.v_dynamic)] = try staging.uploadWeight(ctx, try source.layerTensor(layer, "attn.v_sconv.weight_proj"));
-        }
-        const basis = try source.layerTensor(layer, "attn.rel_logits_proj.proj");
-        // Checkpoint stores [relative_dim, extent]. The retained BF16 linear
-        // consumes weights in [output, input] layout.
-        const transposed = try allocator.alloc(u8, basis.len);
+        const basis = try source.layerTensor(layer, checkpoint_weights.tensorName(.relative_basis, local));
+        const transposed = try checkpoint_weights.transposeRelative(allocator, basis, text.d_rel, text.rel_extent);
         defer allocator.free(transposed);
-        for (0..text.d_rel) |d| for (0..text.rel_extent) |relative_index| {
-            const from = (d * text.rel_extent + relative_index) * 2;
-            const to = (relative_index * text.d_rel + d) * 2;
-            @memcpy(transposed[to..][0..2], basis[from..][0..2]);
-        };
         result.weights[@backingInt(Weight.relative_basis)] = try staging.uploadWeight(ctx, transposed);
         try ctx.synchronize();
         return result;
@@ -133,13 +105,14 @@ pub const Workspace = struct {
     slices: TempArray,
     rows: u32,
 
-    const Layout = struct {
+    pub const Layout = struct {
         offsets: [@typeInfo(Temp).@"enum".field_names.len]usize,
         lengths: [@typeInfo(Temp).@"enum".field_names.len]usize,
-        total: usize,
+        bytes: usize,
+        rows: u32,
     };
 
-    fn layout(text: model.TextConfig, rows: u32) !Layout {
+    pub fn layout(text: model.TextConfig, rows: u32) !Layout {
         if (rows == 0 or rows > max_relative_rows) return error.InvalidShape;
         const q = @as(usize, text.num_attention_heads) * text.head_dim;
         const kv = @as(usize, text.num_key_value_heads) * text.head_dim;
@@ -160,26 +133,25 @@ pub const Workspace = struct {
             @as(usize, text.num_attention_heads) * text.rel_extent,
             q,
         };
-        var result: Layout = .{ .offsets = undefined, .lengths = undefined, .total = 0 };
+        var result: Layout = .{ .offsets = undefined, .lengths = undefined, .bytes = 0, .rows = rows };
         for (widths, &result.offsets, &result.lengths) |width, *offset, *length| {
-            offset.* = std.mem.alignForward(usize, result.total, 256);
+            offset.* = std.mem.alignForward(usize, result.bytes, 256);
             length.* = try std.math.mul(usize, rows, 2 * width);
-            result.total = try std.math.add(usize, offset.*, length.*);
+            result.bytes = try std.math.add(usize, offset.*, length.*);
         }
         return result;
     }
 
-    pub fn allocationBytes(text: model.TextConfig, rows: u32) !usize {
-        return (try layout(text, rows)).total;
+    pub fn init(ctx: *Context, text: model.TextConfig, rows: u32) !Workspace {
+        return allocate(ctx, try layout(text, rows));
     }
 
-    pub fn init(ctx: *Context, text: model.TextConfig, rows: u32) !Workspace {
-        const plan = try layout(text, rows);
-        const backing = try DeviceBuffer.allocWithPurpose(ctx, plan.total, .command_workspace);
+    pub fn allocate(ctx: *Context, plan: Layout) !Workspace {
+        const backing = try DeviceBuffer.allocWithPurpose(ctx, plan.bytes, .command_workspace);
         var slices: TempArray = undefined;
         for (&slices, plan.lengths, plan.offsets) |*slice, length, offset|
             slice.* = .{ .ptr = backing.ptr + offset, .len = length, .borrowed = true };
-        return .{ .backing = backing, .slices = slices, .rows = rows };
+        return .{ .backing = backing, .slices = slices, .rows = plan.rows };
     }
 
     pub fn deinit(self: *Workspace, ctx: *Context) void {
@@ -261,7 +233,7 @@ pub const Forward = struct {
     pub fn run(self: *Forward, ctx: *Context, blas: *Blas, text: model.TextConfig, layer: *const Layer, r: Request) !void {
         if ((r.visit.group == .sliding) != layer.local) return error.InvalidInkling2Layer;
         const replay = if (r.replay_position.ptr != 0) try r.cache_owner.replayBinding(r.visit) else null;
-        const position: u32 = if (replay) |binding| @intCast(binding.visible_end - 1) else @intCast(r.cache_owner.committedTokens());
+        const position: u32 = if (replay) |binding| @intCast(binding.range.visible_end - 1) else @intCast(r.cache_owner.committedTokens());
         const rows = r.workspace.rows;
         const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
         const kv_width = @as(u32, text.num_key_value_heads) * text.head_dim;

@@ -64,6 +64,10 @@ pub const Context = struct {
         self.handle = handle orelse return error.StorageKernelFailure;
     }
 
+    pub fn stopPhysicalMaintenance(self: Context) void {
+        abi.antfly_storage_context_stop_physical_maintenance(self.handle);
+    }
+
     pub fn deinit(self: *Context) void {
         const status = abi.antfly_storage_context_destroy(self.handle);
         std.debug.assert(status == .ok);
@@ -91,6 +95,13 @@ pub const Context = struct {
             .fromSlice(api_url orelse ""),
             .fromSlice(api_key orelse ""),
         ));
+    }
+
+    /// Borrow the immutable node registry until this storage context and
+    /// all of its owners close.
+    pub fn configureInferenceConnections(self: *Context, connections: ?*const common_config.Config.ConnectionsConfig) !void {
+        try self.ensure();
+        try statusToError(abi.antfly_storage_context_configure_inference_connections(self.handle, connections));
     }
 
     pub fn configureNativeQueries(self: *Context, setup: []const u8) !void {

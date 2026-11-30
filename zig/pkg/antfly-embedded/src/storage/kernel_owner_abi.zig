@@ -76,7 +76,11 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 130 decodes native PostgreSQL bootstrap certification in metadata apply.
 // Version 131 exposes the private retained native snapshot page read.
 // Version 132 combines CDC and SQL native-owner request and projection layouts.
-pub const abi_version: u32 = 132;
+// Version 133 adds an optional lifetime receipt for artifact dispatch.
+// Version 134 carries accepted Raft positions in artifact dispatch receipts.
+// Version 135 certifies superseded suffixes using the applied Raft term.
+// Version 140 exposes resolver publication admission in replay status.
+pub const abi_version: u32 = 140;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1060,11 +1064,79 @@ pub const CoordinatedTtlRequest = extern struct {
 /// The receiver must clone all borrowed bytes before returning acceptance.
 pub const CoordinatedTtlEnqueueFn = *const fn (?*anyopaque, *const CoordinatedTtlRequest) callconv(.c) u8;
 
+/// Receives one response of a context call; bytes are borrowed for the
+/// duration of the callback only.
+pub const ContextConsumeFn = *const fn (?*anyopaque, BorrowedBytes) callconv(.c) Status;
+/// One context-dependency host operation (see storage/db/context_host_json.zig
+/// for `op` and the JSON request/response shapes) for the owner of
+/// `group_id`/`table_name`. Must not reenter the owner synchronously except
+/// for `propose`, which returns once the command applied on this replica.
+pub const ContextCallFn = *const fn (
+    ctx: ?*anyopaque,
+    op: u32,
+    group_id: u64,
+    table_name: BorrowedBytes,
+    request: BorrowedBytes,
+    consume_ctx: ?*anyopaque,
+    consume: ContextConsumeFn,
+) callconv(.c) Status;
+
+pub const ContextHooksConfig = extern struct {
+    callback_ctx: ?*anyopaque = null,
+    call_fn: ?ContextCallFn = null,
+};
+
+pub const ArtifactDispatchReceipt = extern struct {
+    pub const State = enum(u8) { active, abandoned, ordered, upload, _ };
+    pub const Applied = extern struct {
+        index: u64 = 0,
+        term: u64 = 0,
+    };
+    pub const Observation = extern struct {
+        index: u64 = 0,
+        term: u64 = 0,
+        state: State = .active,
+
+        pub fn resolvedBy(self: Observation, applied: Applied) bool {
+            // Advancing through the index settles the attempt regardless of
+            // which entry won. An applied higher-term prefix also rules out
+            // an older suffix even when it ends before the old index.
+            return self.index != 0 and applied.index != 0 and (applied.index >= self.index or
+                (self.term != 0 and applied.term > self.term));
+        }
+    };
+
+    ctx: ?*anyopaque = null,
+    observe_fn: ?*const fn (?*anyopaque, *Observation) callconv(.c) void = null,
+    release_fn: ?*const fn (?*anyopaque) callconv(.c) void = null,
+
+    pub fn observe(self: ArtifactDispatchReceipt) ?Observation {
+        const callback = self.observe_fn orelse return null;
+        var observation: Observation = .{};
+        callback(self.ctx, &observation);
+        return observation;
+    }
+
+    pub fn abandoned(self: ArtifactDispatchReceipt) bool {
+        const observed = self.observe() orelse return false;
+        return observed.state == .abandoned;
+    }
+
+    pub fn release(self: ArtifactDispatchReceipt) void {
+        if (self.release_fn) |callback| callback(self.ctx);
+    }
+};
+
 pub const RuntimeHooksConfig = extern struct {
     artifact_publication_ctx: ?*anyopaque = null,
     /// Zero means queue admission only. Native producers must observe their
     /// durable receipt before reporting output or coverage as complete.
     artifact_publication_enqueue_fn: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes) callconv(.c) Status = null,
+    /// Returns an owned handle to this exact queue attempt. It does not
+    /// certify ordered apply. A null handle leaves the result unknown.
+    artifact_publication_enqueue_tracked_fn: ?*const fn (?*anyopaque, u64, *const [24]u8, BorrowedBytes, *ArtifactDispatchReceipt) callconv(.c) Status = null,
+    /// Nonblocking local Raft apply watermark for the dispatcher's group.
+    artifact_publication_applied_fn: ?*const fn (?*anyopaque, u64, *ArtifactDispatchReceipt.Applied) callconv(.c) void = null,
     native_authority_ctx: ?*const anyopaque = null,
     native_authority_fn: ?NativeAuthorityFn = null,
     resolution_candidates: ResolutionCandidateConfig = .{},
@@ -1073,6 +1145,8 @@ pub const RuntimeHooksConfig = extern struct {
     promotion_owner_fn: ?PromotionOwnerFn = null,
     coordinated_ttl_ctx: ?*anyopaque = null,
     coordinated_ttl_enqueue_fn: ?CoordinatedTtlEnqueueFn = null,
+    /// Context-source dependencies across groups and tables (Raft owners).
+    context: ContextHooksConfig = .{},
 };
 
 /// Unspecified legacy callers retain the persisted table policy. Explicit
@@ -2064,6 +2138,8 @@ pub extern fn antfly_storage_context_create(
 /// Returns `busy` while any owner still borrows the context. Null destruction
 /// is idempotent and succeeds.
 pub extern fn antfly_storage_context_destroy(context: ?*anyopaque) callconv(.c) Status;
+/// Interrupt optional physical maintenance before the context owner joins its workers.
+pub extern fn antfly_storage_context_stop_physical_maintenance(context: ?*anyopaque) callconv(.c) void;
 
 /// Attaches the process inference runtime borrowed by storage-owned managed
 /// enrichment workers. Attachment is allowed only before table owners open.
@@ -2083,6 +2159,7 @@ pub extern fn antfly_storage_context_configure_native_queries(context: ?*anyopaq
 /// the configured secret facade per request. Configure before opening any
 /// table owner; empty values clear the defaults.
 pub extern fn antfly_storage_context_configure_inference_defaults(context: ?*anyopaque, api_url: BorrowedBytes, api_key: BorrowedBytes) callconv(.c) Status;
+pub extern fn antfly_storage_context_configure_inference_connections(context: ?*anyopaque, connections: ?*const anyopaque) callconv(.c) Status;
 
 /// Replaces the context-owned remote-content security snapshot before any
 /// table owner opens. The payload is a ContentSecurityConfig JSON object.

@@ -150,6 +150,8 @@ pub const GeneratedEnrichmentRequest = struct {
     chunk_size: u32 = 0,
     chunk_overlap: u32 = 0,
     chunker_json: []const u8 = "",
+    /// Set by the replay plan for a materialized model-aware chunk route.
+    model_aware_chunking: bool = false,
     full_text_index: bool = false,
     /// Persist generated chunk records even when no text index consumes them.
     /// Materialized embedding and graph consumers both require durable chunks.
@@ -163,6 +165,10 @@ pub const GeneratedEnrichmentRequest = struct {
     /// non-empty, the runtime samples the document's same-shard graph
     /// adjacency into the rendered producer input before dispatch.
     neighbor_context_json: []const u8 = "",
+    /// Canonical context-source declaration (`context_sources.zig` stored
+    /// form). When non-empty, the runtime binds, registers, and renders named
+    /// cross-document context into the producer input before dispatch.
+    context_sources_json: []const u8 = "",
     group_source_json: []const u8 = "",
     group_artifact_name: []const u8 = "",
     group_configuration: [32]u8 = @splat(0),
@@ -247,6 +253,7 @@ pub fn freeGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReques
     if (request.group_artifact_name.len > 0) alloc.free(request.group_artifact_name);
     if (request.prior_context_json.len > 0) alloc.free(request.prior_context_json);
     if (request.neighbor_context_json.len > 0) alloc.free(request.neighbor_context_json);
+    if (request.context_sources_json.len > 0) alloc.free(request.context_sources_json);
     if (request.execution_json.len > 0) alloc.free(request.execution_json);
     if (request.upstream_artifact_name.len > 0) alloc.free(request.upstream_artifact_name);
     for (request.consumer_indexes) |name| alloc.free(name);
@@ -280,6 +287,8 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
     errdefer if (prior_context_json.len > 0) alloc.free(prior_context_json);
     const neighbor_context_json = if (request.neighbor_context_json.len > 0) try alloc.dupe(u8, request.neighbor_context_json) else "";
     errdefer if (neighbor_context_json.len > 0) alloc.free(neighbor_context_json);
+    const context_sources_json = if (request.context_sources_json.len > 0) try alloc.dupe(u8, request.context_sources_json) else "";
+    errdefer if (context_sources_json.len > 0) alloc.free(context_sources_json);
     const execution_json = if (request.execution_json.len > 0) try alloc.dupe(u8, request.execution_json) else "";
     errdefer if (execution_json.len > 0) alloc.free(execution_json);
     const upstream_artifact_name = if (request.upstream_artifact_name.len > 0) try alloc.dupe(u8, request.upstream_artifact_name) else "";
@@ -308,6 +317,7 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
         .chunk_size = request.chunk_size,
         .chunk_overlap = request.chunk_overlap,
         .chunker_json = chunker_json,
+        .model_aware_chunking = request.model_aware_chunking,
         .full_text_index = request.full_text_index,
         .persist_artifact = request.persist_artifact,
         .independently_required = request.independently_required,
@@ -319,6 +329,7 @@ pub fn cloneGeneratedRequest(alloc: Allocator, request: GeneratedEnrichmentReque
         .group_configuration = request.group_configuration,
         .prior_context_json = prior_context_json,
         .neighbor_context_json = neighbor_context_json,
+        .context_sources_json = context_sources_json,
         .execution_json = execution_json,
         .upstream_artifact_name = upstream_artifact_name,
         .consumer_indexes = consumer_indexes,

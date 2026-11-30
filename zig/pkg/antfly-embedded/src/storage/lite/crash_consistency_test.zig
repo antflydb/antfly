@@ -311,6 +311,7 @@ pub fn runCrashSweep(allocator: Allocator, scenario: Scenario, opts: SweepOption
         for (combos) |combo| {
             report.runs += 1;
             const maybe_failure = runOneCrash(allocator, scenario, std.testing.io, combo.barrier_seq, combo.when, combo.power_loss) catch |err| blk: {
+                dumpHarnessErrorTrace(scenario, combo.barrier_seq, err, @errorReturnTrace());
                 const placeholder = Barrier{ .sequence = combo.barrier_seq, .kind = .file_sync, .path = "" };
                 break :blk try makeFailure(allocator, placeholder, combo.when, combo.power_loss, "scenario={s} harness error: {s}", .{ scenario.name, @errorName(err) });
             };
@@ -461,10 +462,19 @@ const ReplayTask = struct {
 
         self.result.failure = runOneCrash(self.allocator, self.scenario, threaded.io(), self.combo.barrier_seq, self.combo.when, self.combo.power_loss) catch |err| {
             self.result.harness_err = err;
+            dumpHarnessErrorTrace(self.scenario, self.combo.barrier_seq, err, @errorReturnTrace());
             return;
         };
     }
 };
+
+/// A harness error is not a crash outcome, so the report names only the
+/// error; print where it came from, since that thread's trace is gone once
+/// the sweep moves on.
+fn dumpHarnessErrorTrace(scenario: Scenario, barrier_seq: u64, err: anyerror, trace: ?*std.builtin.StackTrace) void {
+    std.debug.print("crash sweep harness error: scenario={s} barrier={d} err={s}\n", .{ scenario.name, barrier_seq, @errorName(err) });
+    if (trace) |t| std.debug.dumpErrorReturnTrace(t);
+}
 
 fn updatePeak(peak: *std.atomic.Value(usize), candidate: usize) void {
     var current = peak.load(.monotonic);
@@ -1111,13 +1121,26 @@ fn openDbWithIo(allocator: Allocator, path: []const u8, io: std.Io, create: bool
 /// everything requested). `is_owner = true` matches this harness's own
 /// single-writer, no-Raft setup, where the caller asserting ownership is
 /// exactly the Lite path-lease holder driving the scenario.
+///
+/// A chunk that finds the store's writer slot taken by its own background
+/// work (a merge or idle redo fold) refuses with `FileBusy`. The owner's
+/// maintenance turn retries such a chunk on a later turn; so does this.
 fn runRetirementTurn(allocator: Allocator, handle: *DbHandle) !void {
     _ = allocator;
     const store = handle.backend.native_docstore orelse return error.CrashConsistencyMissingDocstore;
     const up_to = store.lastReplaySequence(0);
     store.requestRetirement(up_to);
+    const platform_time = @import("antfly_platform").time;
+    const deadline_ns = platform_time.monotonicNs() +| (30 * std.time.ns_per_s);
     while (true) {
-        const stats = try store.serviceRetirement(true, .{});
+        const stats = store.serviceRetirement(true, .{}) catch |err| switch (err) {
+            error.FileBusy => {
+                if (platform_time.monotonicNs() >= deadline_ns) return err;
+                try std.testing.io.sleep(.fromMilliseconds(1), .awake);
+                continue;
+            },
+            else => return err,
+        };
         if (stats.done) break;
     }
 }
@@ -2301,17 +2324,15 @@ test "WS4-for-dense: a synchronous dense vector write lands in one native commit
     }
 }
 
-test "WS4-for-dense round 2: an update or a delete falls back and still lands correctly" {
-    // `prepareInlineDensePublication`'s own batch-level gate in
-    // `mutation_commit.zig` (`overwritten_doc_keys.len == 0`/
-    // `deleted_keys.len == 0`) excludes a document replacement or a
-    // delete from the inline fast path -- both must fall back to the
-    // existing `applyDenseEmbeddingWritesByNameWithOptions` path, which
-    // this proves still produces the correct final state (the replaced
-    // vector is gone, the new one is findable; a deleted vector is gone
-    // too) and costs strictly more than the single-commit insert case
-    // above, confirming the fallback -- not the inline path -- actually
-    // ran.
+test "WS4-for-dense round 2: an update stays inline, a delete falls back, and both land correctly" {
+    // `prepareInlineDensePublication`'s batch-level gate in
+    // `mutation_commit.zig` admits a document replacing only its own
+    // vector (`inlineVectorWriteOnlyTouchesItself`) and excludes deletes
+    // (`deleted_keys.len == 0`), which fall back to
+    // `applyDenseEmbeddingWritesByNameWithOptions`. Both must produce the
+    // correct final state (the replaced vector is gone, the new one is
+    // findable; a deleted vector is gone too), and the delete must cost
+    // more than one commit, confirming the fallback actually ran.
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2333,15 +2354,11 @@ test "WS4-for-dense round 2: an update or a delete falls back and still lands co
         .{ .key = "dv-doc", .value = "{\"marker\":\"dv-doc-marker-v1\",\"_embeddings\":{\"dv_idx\":[1.0,0.0]}}" },
     }, .sync_level = .full_index });
 
-    // Update: a second write to the SAME key with a different vector.
-    // `overwritten_doc_keys` is non-empty for this write, so it must NOT
-    // take the one-commit inline path.
-    const before_update_sequence = store.file.activeCheckpoint().commit_sequence;
+    // Update: a second write to the SAME key with a different vector. It
+    // overwrites only its own document, so it may publish inline.
     try handle.db.batch(.{ .writes = &.{
         .{ .key = "dv-doc", .value = "{\"marker\":\"dv-doc-marker-v2\",\"_embeddings\":{\"dv_idx\":[0.0,1.0]}}" },
     }, .sync_level = .full_index });
-    const after_update_sequence = store.file.activeCheckpoint().commit_sequence;
-    try std.testing.expect(after_update_sequence - before_update_sequence > 1);
 
     // An exhaustive search (`search_effort: 1.0`) must prove the fallback's
     // functional result too (old vector gone, new one findable): HBC's
@@ -2364,8 +2381,10 @@ test "WS4-for-dense round 2: an update or a delete falls back and still lands co
     }
 
     // Delete: the dense-vector mapping and HBC posting entry must both be
-    // gone.
+    // gone. Deletes never take the inline path.
+    const before_delete_sequence = store.file.activeCheckpoint().commit_sequence;
     try handle.db.batch(.{ .deletes = &.{"dv-doc"}, .sync_level = .full_index });
+    try std.testing.expect(store.file.activeCheckpoint().commit_sequence - before_delete_sequence > 1);
     {
         var result = try handle.db.search(allocator, .{
             .index_name = "dv_idx",
@@ -2378,7 +2397,7 @@ test "WS4-for-dense round 2: an update or a delete falls back and still lands co
 
     // A fresh insert after the delete must still take the (now
     // unobstructed) inline fast path and cost exactly one commit, proving
-    // the update/delete fallback above left the index in a state the
+    // the inline update and delete fallback above left the index in a state the
     // inline path can resume from cleanly.
     try handle.db.runUntilIdle();
     // Deterministic settle: see "WS4-for-graph"'s identical note above.

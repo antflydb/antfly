@@ -17,6 +17,7 @@
 //! Receivers borrow local resources; lifetime and scheduling remain with DB.
 
 const CollectSparseFieldWritesProfile = @import("replay_vector_collectors.zig").CollectSparseFieldWritesProfile;
+const write_stage_profile = @import("../write_stage_profile.zig");
 const GraphTtlSha256 = @import("antfly_hash").Sha256;
 pub const IndexTargetVisibility = @import("query_visibility.zig").IndexTargetVisibility;
 const OwnedDenseEmbeddingWrites = @import("replay_vector_collectors.zig").OwnedDenseEmbeddingWrites;
@@ -94,6 +95,7 @@ const template_remote = if (builtin.os.tag == .freestanding or builtin.os.tag ==
     @import("template_remote_stub.zig")
 else
     @import("../../template_remote.zig");
+const TextReplayVersions = @import("derived/text_replay_versions.zig").TextReplayVersions;
 const text_merge_runtime_mod = @import("maintenance/text_merge_runtime.zig");
 const transactions_mod = @import("../transactions.zig");
 const transform_mod = @import("transform.zig");
@@ -3390,11 +3392,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             index_locked: bool = true,
             segments: [max_segments]persistent_mod.PersistentIndex.InlineSegmentPublication = undefined,
             segment_count: usize = 0,
+            merge_permit: ?text_merge_runtime_mod.TextMergeRuntime.ProducerPermit = null,
             seal: ?persistent_mod.PersistentIndex.SealPublication = null,
             /// This write's copies and deletes, decided at the commit's tip
             /// in the group apply, last writer wins by version.
             resolution: persistent_mod.PersistentIndex.VersionResolution,
             progress: apply_state.Progress,
+            /// The group leader installed this publication once its commit
+            /// was durable (`complete`), with this outcome: the writer only
+            /// finishes it, needing nothing from its runtime after the wait.
+            completed: bool = false,
+            install_error: ?anyerror = null,
 
             fn mutationsAlloc(self: *InlineTextPublication, alloc: Allocator) ![]native_catalog_backend.Mutation {
                 var out = std.ArrayListUnmanaged(native_catalog_backend.Mutation).empty;
@@ -3415,8 +3423,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer self.alloc.free(mutations);
                 if (mutations.len != 0) try view.putIndexCatalog(scope, mutations);
                 _ = try apply_state.contributeProgressTxn(view, self.progress);
-                // Nothing staged depends on another writer of this index:
-                // other writes may prepare and join the same group commit.
+                // The writer released the index guard once prepared
+                // (`releaseIndexGuard`); the leader staging this must not
+                // touch it.
+            }
+
+            /// Called once prepared. Nothing staged depends on another writer
+            /// of this index (copies and deletes are decided at the tip,
+            /// level-0 ids come from versions), so others may prepare and
+            /// join the group. Held any longer, a writer blocked staging
+            /// behind the group leader kept the guard that leader's
+            /// `complete` needs.
+            pub fn releaseIndexGuard(self: *InlineTextPublication) void {
                 self.releaseGuard();
             }
 
@@ -3428,7 +3446,43 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             /// successfully (e.g. after `Ticket.wait()`), never from
             /// inside `stage` itself.
             pub fn participant(self: *InlineTextPublication) commit_participant.Participant {
-                return .{ .ptr = self, .reset = reset, .observe = observe, .stage = stage };
+                return .{
+                    .ptr = self,
+                    .reset = reset,
+                    .observe = observe,
+                    .stage = stage,
+                    .queued = .{ .ptr = self, .validate = validate, .reject = reject, .complete = complete },
+                };
+            }
+
+            // A text publication carries no state from an earlier queued
+            // member: its copies and deletes are decided at the tip.
+            fn validate(_: *anyopaque) anyerror!void {}
+            fn reject(_: *anyopaque) void {}
+
+            /// The group leader, once this member's commit is durable.
+            fn complete(ptr: *anyopaque, outcome: anyerror!u64) void {
+                const self: *InlineTextPublication = @ptrCast(@alignCast(ptr));
+                _ = outcome catch return;
+                // The writer's own `index_locked` is not touched here: it is
+                // false once prepared, and only the writer's thread sets it.
+                // Never wait for the guard: this leader may hold it itself,
+                // further up its stack (its own replay apply of this index),
+                // or wait on a holder that waits on this group. Busy, the
+                // writer installs after its wait instead.
+                if (!self.apply_guard.tryRelockIndex()) return;
+                defer self.apply_guard.unlockIndex();
+                if (self.resolution.needsVersionColumns() catch true) return;
+                self.installBody() catch |err| {
+                    self.install_error = err;
+                    self.index_manager.index_publication_reopen_required.store(true, .release);
+                };
+                // The installed snapshot now owns this debt. A delayed
+                // ticket waiter should not keep it reserved a second time.
+                if (self.install_error == null) {
+                    if (self.merge_permit) |*permit| permit.release();
+                }
+                self.completed = true;
             }
 
             /// Runs only after this publication is durable: syncs the
@@ -3439,20 +3493,41 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             /// for just this, not across the commit.
             pub fn install(self: *InlineTextPublication) !void {
                 defer self.finish();
+                if (self.completed) {
+                    if (self.install_error) |err| return err;
+                    return;
+                }
                 errdefer self.index_manager.index_publication_reopen_required.store(true, .release);
                 if (!self.index_locked) {
                     self.apply_guard.relockIndex();
                     self.index_locked = true;
                 }
+                // Keep the catalog pin while decoding. The routing index
+                // validates each segment against the current snapshot before
+                // attaching it; a concurrent merge may have retired it.
+                if (try self.resolution.needsVersionColumns()) {
+                    self.releaseGuard();
+                    try self.resolution.prepareVersionColumns();
+                    self.apply_guard.relockIndex();
+                    self.index_locked = true;
+                }
+                try self.installBody();
+            }
 
+            fn installBody(self: *InlineTextPublication) !void {
+                const mirror_span = write_stage_profile.begin(.text_install_mirror);
                 const mutations = try self.mutationsAlloc(self.alloc);
                 defer self.alloc.free(mutations);
-                try self.entry.persistent.applyExternallyCommittedMutationsIfNativeCatalog(mutations);
-                try self.entry.persistent.reconcileInlineCommittedMutations(self.resolution.decidedMutations());
+                // The decisions themselves, not a read of the file: keys a
+                // later committed decision set since keep its value.
+                try self.resolution.applyToMirror(mutations);
+                mirror_span.end();
+                const segment_span = write_stage_profile.begin(.text_install_segment);
+                defer segment_span.end();
                 // Consume every segment, including after a failed install.
                 var install_error: ?anyerror = null;
                 for (self.segments[0..self.segment_count]) |*seg| {
-                    self.entry.persistent.installInlineSegmentPublication(seg) catch |err| {
+                    self.entry.persistent.installInlineSegmentPublication(seg, &self.resolution) catch |err| {
                         if (install_error == null) install_error = err;
                     };
                 }
@@ -3478,13 +3553,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
             fn finish(self: *InlineTextPublication) void {
                 _ = self.entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
+                self.index_manager.noteInlineTextPublicationFinished(self.entry);
                 // Segments neither installed nor aborted (an install that
                 // could not retake the guard) are released here.
                 for (self.segments[0..self.segment_count]) |*seg| seg.abort(self.alloc);
                 self.segment_count = 0;
                 self.releaseGuard();
+                if (self.resolution.routing_queued) self.entry.persistent.settleVersionLocations();
                 self.apply_guard.unlockCatalog();
                 self.resolution.deinit();
+                if (self.merge_permit) |*permit| permit.release();
                 self.alloc.destroy(self);
             }
         };
@@ -3527,7 +3605,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             store: *docstore_mod.DocStore,
             index_manager: *index_manager_mod.IndexManager,
             batch: derived_types.DerivedBatch,
+            journal_keys: []const []const u8,
             index_ref: index_manager_mod.ManagedIndexRef,
+            merge_runtime: ?*text_merge_runtime_mod.TextMergeRuntime,
         ) !*InlineTextPublication {
             if (index_ref.kind != .full_text) return error.InlineTextPublicationUnsupported;
 
@@ -3542,6 +3622,18 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer index_manager.catalog_mutex.unlockShared();
                 const precheck_entry = index_manager.textIndexEntry(index_ref.name) orelse return error.InlineTextPublicationUnsupported;
                 if (precheck_entry.persistent.main_backend != .native_catalog) return error.InlineTextPublicationUnsupported;
+                if (merge_runtime) |runtime| {
+                    const cap = runtime.config.max_pending_segments;
+                    if (runtime.config.enabled and cap != 0) {
+                        const snap = precheck_entry.persistent.acquireSnapshot();
+                        defer snap.release();
+                        write_stage_profile.count(.inline_segments_seen, snap.segments.len);
+                        if (snap.segments.len >= cap) {
+                            write_stage_profile.count(.inline_refused_cap, 1);
+                            return error.InlineTextPublicationUnsupported;
+                        }
+                    }
+                }
             }
 
             var publication_context = try index_manager.acquireTextPublicationContext(alloc, index_ref.name);
@@ -3559,8 +3651,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             );
             defer collected.deinit();
             if (collected.missing_required != 0 or collected.docs.items.len == 0) return error.InlineTextPublicationUnsupported;
-            // Each copy's version: this write's sequence, then its position.
-            for (collected.docs.items, 0..) |*doc, position| doc.doc_version = try persistent_mod.DocVersion.of(batch.sequence, position);
+            var versions = try TextReplayVersions.init(alloc, batch, collected.docs.items, journal_keys);
+            defer versions.deinit();
+            // Multiple writes for one key need its final committed row. Let
+            // journal replay collect that row once, after the primary commit.
+            if (versions.indexed.count() != collected.docs.items.len) return error.InlineTextPublicationUnsupported;
 
             var publication_plan = try index_manager.planTextMapperDocsPublication(
                 index_ref.name,
@@ -3584,6 +3679,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             defer prepared_publication.deinit();
             if (prepared_publication.observed_field_analyzers.len != 0) return error.InlineTextPublicationUnsupported;
             if (prepared_publication.segments.len > InlineTextPublication.max_segments) return error.InlineTextPublicationUnsupported;
+
+            const estimate = prepared_publication.estimate();
+            var merge_permit = if (merge_runtime) |runtime|
+                runtime.acquireProducerPermitAssumeApply(index_ref.name, estimate.segment_count, estimate.byte_count) catch |err| {
+                    write_stage_profile.count(.inline_refused_permit, 1);
+                    return err;
+                }
+            else
+                null;
+            errdefer if (merge_permit) |*permit| permit.release();
 
             var apply_guard = try index_manager.lockManagedIndexApply(index_ref);
             errdefer apply_guard.unlock();
@@ -3616,20 +3721,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const seal_value = try buildInlineProjectionSeal(index_manager, store, entry, batch.sequence);
             const prepared_seal = if (seal_value) |seal| try entry.persistent.prepareInlineProjectionSealMutation(seal) else null;
 
-            // A key this write indexes again needs no delete: its new copy
-            // supersedes the old one. The rest are deleted at versions after
-            // every copy's.
-            var indexed = std.StringHashMapUnmanaged(void).empty;
-            defer indexed.deinit(alloc);
-            for (collected.docs.items) |doc| try indexed.put(alloc, doc.key, {});
             var resolution = persistent_mod.PersistentIndex.VersionResolution.init(&entry.persistent);
             errdefer resolution.deinit();
             for (prepared_segments[0..prepared_segment_count]) |*seg| try resolution.addCopies(seg.copies);
-            var delete_position = collected.docs.items.len;
             for (delete_keys) |key| {
-                if (indexed.contains(key)) continue;
-                try resolution.addDelete(key, try persistent_mod.DocVersion.of(batch.sequence, delete_position));
-                delete_position += 1;
+                if (!versions.indexed.contains(key)) try resolution.addDelete(key, try persistent_mod.DocVersion.of(batch.sequence, 0));
             }
 
             const result = try alloc.create(InlineTextPublication);
@@ -3643,6 +3739,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .apply_guard = apply_guard,
                 .segments = prepared_segments,
                 .segment_count = prepared_segment_count,
+                .merge_permit = merge_permit,
                 .seal = prepared_seal,
                 .resolution = resolution,
                 .progress = .{
@@ -4641,8 +4738,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 );
                 defer collected.deinit();
                 if (collected.missing_required != 0) return error.ReplayDocumentNotVisible;
-                var replay_versions = try TextReplayVersions.init(ctx.alloc, batch, collected.docs.items);
+                var replay_versions = try TextReplayVersions.init(ctx.alloc, batch, collected.docs.items, null);
                 defer replay_versions.deinit();
+                // Copies some process already published, or that a newer
+                // write superseded, would only be born dead, and a second
+                // copy of a published version can let a merge revive it.
+                // Replay holds the writer lease, so the tip cannot move to an older
+                // version before this commit. A skipped key stays in
+                // `replay_versions.indexed`: whoever published its newer
+                // version already superseded its older copies.
+                try dropReplayCopiesCoveredAtTip(ctx, index_ref.name, &collected);
 
                 const reservation_limit = if (ctx.text_merge_runtime) |runtime| runtime.producerSegmentReservationLimit() else std.math.maxInt(usize);
                 var write_start: usize = 0;
@@ -7006,76 +7111,33 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// journal records: each copy and each delete takes its own record's
         /// sequence (`DerivedDocument.sequence`, `DerivedBatch.delete_sequences`),
         /// with positions counted per sequence.
-        pub const TextReplayVersions = struct {
-            alloc: Allocator,
-            batch: derived_types.DerivedBatch,
-            next_position: std.AutoHashMapUnmanaged(u64, u64) = .empty,
-            indexed: std.StringHashMapUnmanaged(void) = .empty,
-
-            pub const Deletes = struct {
-                keys: []const []const u8,
-                versions: []const u64 = &.{},
-
-                pub fn deinit(self: *Deletes, alloc: Allocator) void {
-                    if (self.keys.len != 0) alloc.free(self.keys);
-                    if (self.versions.len != 0) alloc.free(self.versions);
+        fn dropReplayCopiesCoveredAtTip(ctx: *const AsyncContext, index_name: []const u8, collected: anytype) !void {
+            ctx.index_manager.catalog_mutex.lockShared();
+            defer ctx.index_manager.catalog_mutex.unlockShared();
+            const entry = ctx.index_manager.textIndexEntry(index_name) orelse return;
+            if (!entry.persistent.versioned) return;
+            var kept: usize = 0;
+            var keys: [256][]const u8 = undefined;
+            var tip_versions: [keys.len]?u64 = undefined;
+            var start: usize = 0;
+            while (start < collected.docs.items.len) {
+                const end = @min(start + keys.len, collected.docs.items.len);
+                const chunk = collected.docs.items[start..end];
+                for (chunk, keys[0..chunk.len]) |doc, *key| key.* = doc.key;
+                try entry.persistent.loadVersionsAtTip(ctx.alloc, keys[0..chunk.len], tip_versions[0..chunk.len]);
+                for (chunk, tip_versions[0..chunk.len]) |doc, tip| {
+                    if (tip) |latest| if (doc.doc_version) |version| {
+                        // A live copy from this very record is authoritative even
+                        // on indexes whose older writer numbered a filtered batch.
+                        if (persistent_mod.DocVersion.coversReplayCopy(latest, version)) continue;
+                    };
+                    collected.docs.items[kept] = doc;
+                    kept += 1;
                 }
-            };
-
-            /// Stamps `docs` with their versions.
-            pub fn init(alloc: Allocator, batch: derived_types.DerivedBatch, docs: []mapper.MapperDoc) !TextReplayVersions {
-                var self: TextReplayVersions = .{ .alloc = alloc, .batch = batch };
-                errdefer self.deinit();
-                var sequences = std.StringHashMapUnmanaged(u64).empty;
-                defer sequences.deinit(alloc);
-                for (batch.documents) |doc| try sequences.put(alloc, doc.key, if (doc.sequence != 0) doc.sequence else self.keySequence());
-                for (docs) |*doc| {
-                    doc.doc_version = try self.next(sequences.get(doc.key) orelse self.keySequence());
-                    try self.indexed.put(alloc, doc.key, {});
-                }
-                return self;
+                start = end;
             }
-
-            pub fn deinit(self: *TextReplayVersions) void {
-                self.next_position.deinit(self.alloc);
-                self.indexed.deinit(self.alloc);
-            }
-
-            fn keySequence(self: *const TextReplayVersions) u64 {
-                return if (self.batch.key_sequence != 0) self.batch.key_sequence else self.batch.sequence;
-            }
-
-            fn next(self: *TextReplayVersions, sequence: u64) !u64 {
-                const slot = try self.next_position.getOrPut(self.alloc, sequence);
-                if (!slot.found_existing) slot.value_ptr.* = 0;
-                defer slot.value_ptr.* += 1;
-                return try persistent_mod.DocVersion.of(sequence, slot.value_ptr.*);
-            }
-
-            /// The keys this batch deletes without indexing a new copy, at
-            /// their records' versions. A key indexed again needs no delete:
-            /// its new copy supersedes the old one.
-            pub fn deletesAlloc(self: *TextReplayVersions, delete_keys: []const []const u8) !Deletes {
-                var sequences = std.StringHashMapUnmanaged(u64).empty;
-                defer sequences.deinit(self.alloc);
-                if (self.batch.delete_sequences.len == self.batch.overwritten_doc_keys.len) {
-                    for (self.batch.overwritten_doc_keys, self.batch.delete_sequences) |key, sequence| if (sequence != 0) try sequences.put(self.alloc, key, sequence);
-                }
-                if (self.batch.deleted_sequences.len == self.batch.deleted_keys.len) {
-                    for (self.batch.deleted_keys, self.batch.deleted_sequences) |key, sequence| if (sequence != 0) try sequences.put(self.alloc, key, sequence);
-                }
-                var keys = std.ArrayListUnmanaged([]const u8).empty;
-                errdefer keys.deinit(self.alloc);
-                var versions = std.ArrayListUnmanaged(u64).empty;
-                errdefer versions.deinit(self.alloc);
-                for (delete_keys) |key| {
-                    if (self.indexed.contains(key)) continue;
-                    try versions.append(self.alloc, try self.next(sequences.get(key) orelse self.keySequence()));
-                    try keys.append(self.alloc, key);
-                }
-                return .{ .keys = try keys.toOwnedSlice(self.alloc), .versions = try versions.toOwnedSlice(self.alloc) };
-            }
-        };
+            collected.docs.shrinkRetainingCapacity(kept);
+        }
 
         pub fn collectTextReplayDeleteKeys(
             alloc: Allocator,
@@ -8013,7 +8075,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // failures. Use the mutation allocator for the small manifest
                 // after the extraction allocator has exhausted its budget.
                 const exact_error_name = if (err != raw_err) @errorName(err) else boundaryFailureErrorName(&extraction_failure, err);
-                const decode_failure = document_extraction_mod.failureStageFromErrorName(exact_error_name, "").len != 0;
+                const decode_failure = document_extraction_mod.deterministicPdfFailureStage(exact_error_name, "").len != 0;
                 if (err == error.OutOfMemory or err == error.ResourceTemporarilyUnavailable or err == error.Canceled or err == error.Cancelled or err == error.DeadlineExceeded or err == error.Timeout or (!decode_failure and enrichment_runtime_mod.isRetryableEnrichmentError(err))) return err;
                 try appendDocumentExtractionFailureManifest(alloc, db, view, request.doc_key, artifact_name, source_url, manifest_key, existing_state, previous_child_ranges, from_generation, to_generation, exact_error_name, "document extraction failed", document_extraction_mod.failureStageFromErrorName(exact_error_name, "document_extraction"), request.execution_json, artifact_writes);
                 return;
@@ -9647,121 +9709,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             content_type: []const u8,
             route: DocumentExtractionRangeRoute,
         ) ![]u8 {
-            const owner_group_id = std.math.cast(i64, route.owner_group_id) orelse return error.InvalidDocumentExtractionManifest;
-            return try std.json.Stringify.valueAlloc(alloc, .{
-                ._parent_doc_key = doc_key,
-                ._artifact_name = artifact_name,
-                ._artifact_range_id = route.range_id,
-                ._artifact_range_kind = "unit",
-                ._artifact_route_status = route.route_status,
-                ._artifact_owner_group_id = owner_group_id,
-                ._artifact_unit_fingerprint = unit_fingerprint,
-                .unit_id = unit.unit_id,
-                .unit_type = unit.unit_type,
-                .text = unit.text,
-                .content_type = "text/plain",
-                .language = "",
-                .source_path = unit.source_path,
-                .extraction_status = unit.extraction_status,
-                .source_sha256 = unit.source_sha256,
-                .byte_length = unit.byte_length,
-                .confidence = documentUnitConfidence(unit),
-                .native_text_quality = unit.native_text_quality,
-                .native_text_diagnostics = unit.native_text_diagnostics,
-                .ocr_attempted = unit.ocr_attempted,
-                .ocr_render_dpi = unit.ocr_render_dpi,
-                .ocr_render_policy = unit.ocr_render_policy,
-                .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-                .ocr_rendered_width = unit.ocr_rendered_width,
-                .ocr_rendered_height = unit.ocr_rendered_height,
-                .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-                .ocr_failure_stage = unit.ocr_failure_stage,
-                .ocr_failure_retryable = unit.ocr_failure_retryable,
-                .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-                .ocr_embedded_quality = unit.ocr_embedded_quality,
-                .ocr_output_quality = unit.ocr_output_quality,
-                .ocr_confidence = unit.ocr_confidence,
-                .ocr_bbox = unit.ocr_bbox,
-                .transcript_confidence = unit.transcript_confidence,
-                .extraction_warning = unit.extraction_warning,
-                .text_blocks = unit.text_blocks,
-                .provenance = .{
-                    .source_url = source_url,
-                    .source_path = unit.source_path,
-                    .method = unit.method,
-                    .extraction_status = unit.extraction_status,
-                    .source_sha256 = unit.source_sha256,
-                    .byte_length = unit.byte_length,
-                    .confidence = documentUnitConfidence(unit),
-                    .native_text_quality = unit.native_text_quality,
-                    .native_text_diagnostics = unit.native_text_diagnostics,
-                    .ocr_used = unit.ocr_used,
-                    .ocr_attempted = unit.ocr_attempted,
-                    .ocr_render_dpi = unit.ocr_render_dpi,
-                    .ocr_render_policy = unit.ocr_render_policy,
-                    .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-                    .ocr_rendered_width = unit.ocr_rendered_width,
-                    .ocr_rendered_height = unit.ocr_rendered_height,
-                    .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-                    .ocr_failure_stage = unit.ocr_failure_stage,
-                    .ocr_failure_retryable = unit.ocr_failure_retryable,
-                    .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-                    .ocr_embedded_quality = unit.ocr_embedded_quality,
-                    .ocr_output_quality = unit.ocr_output_quality,
-                    .ocr_confidence = unit.ocr_confidence,
-                    .ocr_bbox = unit.ocr_bbox,
-                    .transcript_used = unit.transcript_used,
-                    .transcript_confidence = unit.transcript_confidence,
-                    .transcript_spans = if (unit.transcript_spans.len > 0) unit.transcript_spans else null,
-                    .extraction_warning = unit.extraction_warning,
-                    .page_number = unit.page_number,
-                    .page_label = unit.page_label,
-                    .page_bbox = unit.page_bbox,
-                    .page_rotation = unit.page_rotation,
-                    .text_regions = unit.text_regions,
-                    .text_blocks = unit.text_blocks,
-                    .char_start = unit.char_start,
-                    .char_end = unit.char_end,
-                    .source_content_type = content_type,
-                    .format_provenance = .{
-                        .schema = "antfly.document_format_provenance.v1",
-                        .source_content_type = content_type,
-                        .source_path = unit.source_path,
-                        .coordinate_system = "source_page_points",
-                        .extraction_method = unit.method,
-                        .extraction_status = unit.extraction_status,
-                        .source_sha256 = unit.source_sha256,
-                        .byte_length = unit.byte_length,
-                        .confidence = documentUnitConfidence(unit),
-                        .native_text_quality = unit.native_text_quality,
-                        .native_text_diagnostics = unit.native_text_diagnostics,
-                        .ocr_used = unit.ocr_used,
-                        .ocr_attempted = unit.ocr_attempted,
-                        .ocr_render_dpi = unit.ocr_render_dpi,
-                        .ocr_render_policy = unit.ocr_render_policy,
-                        .ocr_effective_render_dpi = unit.ocr_effective_render_dpi,
-                        .ocr_rendered_width = unit.ocr_rendered_width,
-                        .ocr_rendered_height = unit.ocr_rendered_height,
-                        .ocr_rendered_bytes = unit.ocr_rendered_bytes,
-                        .ocr_failure_stage = unit.ocr_failure_stage,
-                        .ocr_failure_retryable = unit.ocr_failure_retryable,
-                        .ocr_trigger_reasons = unit.ocr_trigger_reasons,
-                        .ocr_embedded_quality = unit.ocr_embedded_quality,
-                        .ocr_output_quality = unit.ocr_output_quality,
-                        .ocr_confidence = unit.ocr_confidence,
-                        .ocr_bbox = unit.ocr_bbox,
-                        .transcript_used = unit.transcript_used,
-                        .transcript_confidence = unit.transcript_confidence,
-                        .extraction_warning = unit.extraction_warning,
-                        .page_number = unit.page_number,
-                        .page_label = unit.page_label,
-                        .page_bbox = unit.page_bbox,
-                        .page_rotation = unit.page_rotation,
-                        .text_regions = unit.text_regions,
-                        .text_blocks = unit.text_blocks,
-                    },
-                },
-            }, .{});
+            return @import("enrichment/document_unit_payload.zig").encodeAlloc(alloc, doc_key, artifact_name, unit, unit_fingerprint, source_url, content_type, .{
+                .range_id = route.range_id,
+                .owner_group_id = route.owner_group_id,
+                .route_status = route.route_status,
+            });
         }
 
         pub fn dupeConsumerIndexNames(alloc: Allocator, names: []const []const u8) ![][]u8 {
@@ -12660,6 +12612,27 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             generation_attempts: u64,
             generation_error: []const u8,
         ) !void {
+            return recordArtifactRepairIssueContextDetailedGuarded(ctx, artifact_kind, index_name, doc_key, parent_doc_key, unit_id, index_source_artifact_name, source_artifact_name, artifact_name, artifact_key, chunk_id, sequence, reason, generation_attempts, generation_error, null);
+        }
+
+        pub fn recordArtifactRepairIssueContextDetailedGuarded(
+            ctx: *const AsyncContext,
+            artifact_kind: types.ArtifactRepairKind,
+            index_name: []const u8,
+            doc_key: []const u8,
+            parent_doc_key: []const u8,
+            unit_id: []const u8,
+            index_source_artifact_name: []const u8,
+            source_artifact_name: []const u8,
+            artifact_name: []const u8,
+            artifact_key: []const u8,
+            chunk_id: ?u32,
+            sequence: u64,
+            reason: types.ArtifactRepairReason,
+            generation_attempts: u64,
+            generation_error: []const u8,
+            guard: ?docstore_mod.DocStore.TransactionalGuard,
+        ) !void {
             const kind_name = @tagName(artifact_kind);
             const artifact_key_hex = if (artifact_key.len > 0)
                 try bytesToHexAlloc(ctx.alloc, artifact_key)
@@ -12710,6 +12683,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .first_seen_ns = now_ns,
                 };
             defer issue.deinit(ctx.alloc);
+            if (sequence < issue.sequence and reason == .enrichment_failed) {
+                if (guard != null) return error.EnrichmentSourceChanged;
+                return;
+            }
 
             const merged_generation_attempts = mergeGenerationFailureAttempts(
                 issue.reason,
@@ -12792,7 +12769,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 if (!existing_was_pending) completion.pending_issues +|= 1;
                 var encoded_completion: [artifact_repair_completion_state_len]u8 = undefined;
                 encodeArtifactRepairCompletionState(&encoded_completion, completion);
-                try saveArtifactRepairIssueToStoreWithSummary(
+                try saveArtifactRepairIssueToStoreWithSummaryGuarded(
                     ctx.alloc,
                     ctx.store,
                     issue_key,
@@ -12809,6 +12786,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .{ .key = terminal_marker.marker.issue_key, .value = terminal_marker.marker.sequence_key },
                     },
                     marker_deletes.items,
+                    guard,
                 );
             } else {
                 // A non-enrichment diagnosis supersedes the shared success fence. It
@@ -12830,7 +12808,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     true,
                 );
                 try marker_deletes.append(ctx.alloc, completion_key);
-                try saveArtifactRepairIssueToStoreWithSummary(
+                try saveArtifactRepairIssueToStoreWithSummaryGuarded(
                     ctx.alloc,
                     ctx.store,
                     issue_key,
@@ -12838,6 +12816,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     existing == null,
                     &.{},
                     marker_deletes.items,
+                    guard,
                 );
             }
             if (ctx.repair_issue_counter) |counter| _ = counter.fetchAdd(1, .monotonic);
@@ -13363,6 +13342,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             extra_writes: []const docstore_mod.KVPair,
             extra_deletes: []const []const u8,
         ) !void {
+            return saveArtifactRepairIssueToStoreWithSummaryGuarded(alloc, store, key, issue, new_issue, extra_writes, extra_deletes, null);
+        }
+
+        fn saveArtifactRepairIssueToStoreWithSummaryGuarded(
+            alloc: Allocator,
+            store: *docstore_mod.DocStore,
+            key: []const u8,
+            issue: types.ArtifactRepairIssue,
+            new_issue: bool,
+            extra_writes: []const docstore_mod.KVPair,
+            extra_deletes: []const []const u8,
+            guard: ?docstore_mod.DocStore.TransactionalGuard,
+        ) !void {
             const kind_key = try artifactRepairIssueKindKeyForIssueAlloc(alloc, issue);
             defer alloc.free(kind_key);
             const encoded = try encodeArtifactRepairIssueValueAlloc(alloc, issue);
@@ -13397,7 +13389,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             borrowed_write_count = writes.items.len;
             try deletes.appendSlice(alloc, extra_deletes);
             if (new_issue) try appendArtifactRepairSummaryDirtyForStore(alloc, store, &writes, &deletes, &owned_delete_keys);
-            try store.putBatch(writes.items, deletes.items);
+            if (guard) |proof| {
+                _ = try store.putBatchWithPromotionsReplayAndBuiltWrite(null, writes.items, deletes.items, &.{}, null, null, proof);
+            } else try store.putBatch(writes.items, deletes.items);
         }
 
         pub fn scanDerivedCoverageOutcomeFromStore(

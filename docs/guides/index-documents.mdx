@@ -208,6 +208,14 @@ sets the corrupted-line score threshold. Defaults work without any quality
 configuration. Images go directly to OCR when a reader is configured; they do
 not require a native text layer.
 
+When a short or empty text layer would trigger automatic OCR, Antfly checks
+whether the page’s only image is a simple, empty rectangular grid. For a
+verified grid, it keeps embedded text such as a footer and publishes the table’s
+row and column counts with an empty cell list.
+A mark inside a cell, overlapping text, or unsupported page artwork keeps the
+page eligible for OCR under the usual quality settings. Use `ocr.mode: "always"`
+to send even a verified empty form to the configured reader.
+
 After changing extraction settings, reprocess affected documents so stored text,
 geometry, chunks, and vectors use the new policy.
 
@@ -356,8 +364,20 @@ npx skills add antflydb/antfly-skills
 
 Then prompt it with the outcome, for example "Index the scanned PDFs in my contracts bucket with OCR and make them searchable", and use this page to judge the result.
 
+## Retrieve OCR tables and blocks
+
+Request `tables`, `blocks`, and `findings` alongside `text` in the unit query
+from step 4. Completed image reads at `POST /ai/v1/read` expose the same fields.
+A reader can transcribe a table (origin `transcription`) or interpret a chart
+as a table (origin `interpretation`). The original markup stays in `text`.
+Blocks identify headings, paragraphs, lists, code, and tables by half-open UTF-8
+byte ranges. Reprocessing an eligible retained page with the same source and
+recipe can recover these fields from the saved transcription. Grounded blocks include the reader's label and normalized
+`bbox_1000`. Findings identify markup the parser could only partially resolve.
+
 ## Next Steps
 
 - [Artifact-Backed Indexes](/docs/guides/artifact-indexes) to search whole documents and their extracted chunks in one index.
 - [LightOnOCR-3](/docs/guides/models/lightonocr3) for the model's request options and grounding output.
 - [Multimodal Embeddings](/docs/guides/multimodal) to search images by what they show rather than the text they contain.
+- [Index CSV and XLSX Documents](/docs/guides/spreadsheet-documents) to retrieve native cells and project typed rows.

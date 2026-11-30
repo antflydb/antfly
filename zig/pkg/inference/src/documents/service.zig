@@ -26,7 +26,7 @@ const image = @import("antfly_image");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const A = std.mem.Allocator;
 const V = std.json.Value;
-const adapter_version = "antfly-documents-v15";
+const adapter_version = "antfly-documents-v16";
 const durable = @import("durable.zig");
 
 /// Payloads are borrowed for the complete synchronous operation. Durable runs
@@ -58,6 +58,7 @@ pub const ReadRequest = struct {
     images: ?[]const struct { url: []const u8 } = null,
     prompt: ?[]const u8 = null,
     max_tokens: ?i64 = null,
+    cache_dtype: ?[]const u8 = null,
 };
 pub fn wantsDocuments(root: V) bool {
     return cf.field(root, "documents") != null;
@@ -353,6 +354,9 @@ pub fn Service(comptime Node: type) type {
             try def.validate();
             if (def.read == null) return error.DocumentCapabilityMismatch;
             var control = supplied;
+            if (request.cache_dtype) |dtype| control.reader_cache_dtype =
+                try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype);
+            if (audio_request and control.reader_cache_dtype != null) return error.UnsupportedReadCacheDType;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             var local_graph = Graph{};
@@ -916,6 +920,8 @@ pub fn Service(comptime Node: type) type {
             // definition also owns a per-view ceiling inside nested calls.
             const child_definition = if (binding.provider == .antfly) self.graph.get(.{ .name = binding.model, .operation = binding.operation }) else null;
             const encoded_limit = @min(run.limits.max_source_bytes, self.definition.budget.max_source_bytes, if (child_definition) |child| child.budget.max_source_bytes else std.math.maxInt(usize));
+            if (self.control.reader_cache_dtype != null and
+                (binding.provider != .antfly or self.source.parsed == .audio)) return error.UnsupportedReadCacheDType;
             if (std.mem.eql(u8, binding.model, "antfly/native-document")) {
                 if (bbox != null) return error.DocumentCapabilityMismatch;
                 const native = self.native_page orelse try self.source.analyzeWithRegionLimit(a, self.number, run.limits.max_regions, run.control);
@@ -1102,7 +1108,7 @@ pub fn Service(comptime Node: type) type {
                 const tables = try ir.cloneTables(a, page.tables, run.limits.max_regions);
                 try ir.transformRegions(regions, view.raster_to_source, offset, binding.output_origin == .interpretation);
                 try ir.transformTables(tables, view.raster_to_source, offset, binding.output_origin == .interpretation);
-                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .fields = page.fields };
+                return .{ .text = page.text, .model = binding.model, .origin = ir.inheritOrigin(page.origin, binding.output_origin), .status = page.status, .regions = regions, .tables = tables, .blocks = page.blocks, .findings = page.findings, .fields = page.fields };
             }
             const pinned = try self.verifyBinding(a, binding);
             const request = readers.EncodedRequest{
@@ -1531,7 +1537,7 @@ pub fn Service(comptime Node: type) type {
             if (root != .object) return error.InvalidDocumentSource;
             for (root.object.keys()) |key| {
                 var known = false;
-                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
+                for ([_][]const u8{ "model", "schema_version", "schema", "options", "inputs", "documents", "read_artifact", "audio_options", "read_cache_dtype" }) |allowed| if (std.mem.eql(u8, key, allowed)) {
                     known = true;
                 };
                 if (!known) return error.UnsupportedDocumentRequestField;
@@ -1540,6 +1546,11 @@ pub fn Service(comptime Node: type) type {
             const forms = @as(u8, @intFromBool(cf.field(root, "documents") != null)) + @as(u8, @intFromBool(cf.field(root, "inputs") != null)) + @as(u8, @intFromBool(cf.field(root, "read_artifact") != null));
             if (forms != 1) return error.InvalidDocumentSource;
             if (cf.field(root, "audio_options") != null and cf.field(root, "documents") == null) return error.UnsupportedDocumentRequestField;
+            const reader_cache_dtype = if (cf.field(root, "read_cache_dtype")) |dtype| dtype: {
+                if (cf.field(root, "documents") == null or dtype != .string)
+                    return error.InvalidReadCacheDType;
+                break :dtype try @import("../runtime/kv/pool.zig").parseReaderKvDType(dtype.string);
+            } else control.reader_cache_dtype;
             const requested_version: ?u32 = if (cf.field(root, "schema_version")) |v| version: {
                 const n = jsonUnsigned(v) catch return error.UnsupportedExtractionSchemaVersion;
                 if (n != 1 and n != 2) return error.UnsupportedExtractionSchemaVersion;
@@ -1559,6 +1570,7 @@ pub fn Service(comptime Node: type) type {
             const audio_options = if (cf.field(root, "audio_options")) |options| (try std.json.parseFromValueLeaky(c.AudioReadOptions, a, options, .{})) else c.AudioReadOptions{};
             if (@hasDecl(Node, "documentValidateAudioOptions")) try validateAudioGraph(node, a, def, &graph, audio_options, null, null, control, 0);
             var extraction_control = control;
+            extraction_control.reader_cache_dtype = reader_cache_dtype;
             const deadline = @import("antfly_platform").time.monotonicNs() +| def.budget.deadline_ms * std.time.ns_per_ms;
             extraction_control.deadline_ns = if (control.deadline_ns) |d| @min(d, deadline) else deadline;
             const Probe = struct {
@@ -1827,7 +1839,7 @@ test "document nested composites share one budget and one rendered view" {
             const results = try a.alloc(readers.Result, 1);
             results[0] = .{ .text = "Receipt total 12.50", .completion = if (self.incomplete) .length else .complete, .prompt_tokens = if (self.measured) @as(usize, 10) else null, .completion_tokens = if (self.measured) @as(usize, 256) else null };
             if (self.structured) results[0].document_json =
-                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
+                \\{"text":"Receipt total 12.50","origin":"interpretation","status":"complete","blocks":[{"kind":"table","start":0,"end":19,"table_id":3}],"findings":["unresolved_table_markup"],"regions":[{"id":42,"text":"Receipt total 12.50","bbox":null,"origin":"native","children":[{"id":7,"text":"Receipt total 12.50","origin":"transcription"}]}],"tables":[{"id":3,"rows":1,"columns":1,"cells":[{"row":0,"column":0,"text":"12.50","bbox":null}]}]}
             ;
             return .{ .items = results, .usage = try readers.measuredUsage(results), .execution = .{ .requested_items = 1, .serial_items = 1 } };
         }
@@ -1922,6 +1934,22 @@ test "document nested composites share one budget and one rendered view" {
     try std.testing.expect(hosted_region.object.get("bbox").? == .null);
     try std.testing.expectEqualStrings("interpretation", hosted_region.object.get("children").?.array.items[0].object.get("origin").?.string);
     try std.testing.expectEqualStrings("12.50", hosted_page.object.get("tables").?.array.items[0].object.get("cells").?.array.items[0].object.get("text").?.string);
+    const document = try Service(Fake).readJson(&fake, a,
+        \\{"model":"parent","documents":[{"id":"receipt","url":"fixture","media_type":"image/png"}]}
+    , .{});
+    defer a.free(document);
+    var document_result = try std.json.parseFromSlice(V, a, document, .{});
+    defer document_result.deinit();
+    const document_page = document_result.value.object.get("data").?.array.items[0];
+    try std.testing.expectEqual(@as(i64, 3), hosted_page.object.get("blocks").?.array.items[0].object.get("table_id").?.integer);
+    try std.testing.expectEqualStrings("unresolved_table_markup", hosted_page.object.get("findings").?.array.items[0].string);
+    for ([_][]const u8{ "text", "tables", "blocks", "findings" }) |key| {
+        const expected = try std.json.Stringify.valueAlloc(a, hosted_page.object.get(key).?, .{});
+        defer a.free(expected);
+        const actual = try std.json.Stringify.valueAlloc(a, document_page.object.get(key).?, .{});
+        defer a.free(actual);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
     fake = .{};
     try testDurableReading(Fake, &fake, false);
     // Document composition must preserve model defaults and larger explicit

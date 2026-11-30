@@ -167,7 +167,7 @@ from .index_config import (
 )
 from .native_kv import NativeKvCheckpoint
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from .read_requirements import read_after_write
 
@@ -397,3 +397,7 @@ __all__ += ["AntflyHTTPError", "AntflyNotFoundError", "AntflyResponseError"]
 from .time_series import fixed_duration_nanoseconds, series_query
 
 __all__ += ["fixed_duration_nanoseconds", "series_query"]
+
+from .document_tables import TableColumn, project_table_rows
+
+__all__ += ["TableColumn", "project_table_rows"]

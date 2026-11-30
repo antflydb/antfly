@@ -336,6 +336,10 @@ pub const BatchRequest = struct {
     online_source: ?@import("online_source_contract.zig").Command = null,
     /// Ordered complete artifact catalog; accepted only by private Raft ingress.
     artifact_catalog: ?@import("artifact_inventory.zig").Command = null,
+    /// Leader-planned context-dependency effects or delivered change notices
+    /// (see enrichment/context_dependency_command.zig). Private Raft ingress
+    /// only; replicas validate the read set and apply verbatim.
+    context_dependency: ?@import("enrichment/context_dependency_command.zig").Command = null,
     /// Private grouped-source control; public batch JSON cannot populate it.
     group_source: ?@import("group_source_contract.zig").Command = null,
     /// Exact producer result; only authenticated owner-leader Raft ingress.
@@ -804,16 +808,20 @@ pub const EnrichmentConfig = struct {
     content_type: []const u8 = "",
     producer_json: []const u8 = "",
     neighbor_context: ?EnrichmentNeighborContextConfig = null,
+    /// Canonical context-source declaration (see
+    /// `enrichment/context_sources.zig`); public `context_sources`/`refresh`
+    /// objects are canonicalized into this form at the API edge.
+    context_sources_json: []const u8 = "",
     execution: ?EnrichmentExecutionConfig = null,
 
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json" }) |field| @field(out, field) = "";
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| @field(out, field) = "";
         out.source = null;
         out.prior_context = null;
         out.neighbor_context = null;
         errdefer out.deinit(alloc);
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json" }) |field| {
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| {
             const value = @field(cfg, field);
             if (value.len > 0) @field(out, field) = try alloc.dupe(u8, value);
         }
@@ -834,6 +842,7 @@ pub const EnrichmentConfig = struct {
         if (self.chunker_json.len > 0) alloc.free(self.chunker_json);
         if (self.content_type.len > 0) alloc.free(self.content_type);
         if (self.producer_json.len > 0) alloc.free(self.producer_json);
+        if (self.context_sources_json.len > 0) alloc.free(self.context_sources_json);
         if (self.neighbor_context) |*context| context.deinit(alloc);
         self.* = undefined;
     }
@@ -914,6 +923,7 @@ pub fn enrichmentConfigHash(cfg: EnrichmentConfig) u64 {
         hashLengthPrefixedBytes(&hasher, @tagName(context.direction));
         hashU32(&hasher, context.limit);
     }
+    if (cfg.context_sources_json.len != 0) hashLengthPrefixedBytes(&hasher, cfg.context_sources_json);
     return hasher.final();
 }
 
@@ -1081,6 +1091,44 @@ pub const DocumentArtifactChildRangePlacementUpdate = struct {
     split_eligible: ?bool = null,
 };
 
+/// Durable intent read alongside the currently published artifact. Worker
+/// progress is scoped to the owning shard and is sampled independently.
+pub const DocumentArtifactReprocessAcceptance = struct {
+    handled: bool,
+    accepted_sequence: ?u64 = null,
+};
+
+pub const DocumentArtifactReprocessStatus = struct {
+    pub const AdmissionBlock = enum { document_workset, backlog_ticket_limit, backlog_byte_limit };
+
+    pub const Backlog = struct {
+        active_tickets: u32 = 0,
+        sleeping_tickets: u32 = 0,
+        oldest_unresolved_sequence: ?u64 = null,
+        admission_blocked_by: ?AdmissionBlock = null,
+    };
+
+    pub const Worker = struct {
+        scanned_sequence: u64,
+        applied_sequence: u64,
+        target_sequence: u64,
+        retry_queue_full: bool,
+        backlog: ?Backlog = null,
+        retrying: bool,
+        next_retry_at_ms: ?u64 = null,
+        failed: bool,
+        last_error_code: ?RuntimeErrorName = null,
+        last_progress_at_ms: ?u64 = null,
+        background_running: bool,
+    };
+
+    requested_generation: u64,
+    accepted_sequence: ?u64 = null,
+    status: enum { pending, published, superseded, unverified },
+    worker: ?Worker = null,
+    last_retry: ?@import("artifact_reprocess_intent.zig").RetryObservation = null,
+};
+
 pub const DocumentArtifactManifest = struct {
     document_id: []u8,
     artifact_name: []u8,
@@ -1111,6 +1159,8 @@ pub const DocumentArtifactManifest = struct {
     merge_operation_count: usize = 0,
     last_error_code: ?[]u8 = null,
     last_error_message: ?[]u8 = null,
+
+    reprocess: ?DocumentArtifactReprocessStatus = null,
 
     pub fn deinit(self: *DocumentArtifactManifest, alloc: Allocator) void {
         alloc.free(self.document_id);
@@ -1147,6 +1197,8 @@ pub const DocumentArtifactManifestList = struct {
 };
 
 pub const TextBoolQuery = struct {
+    /// Retains query-string semantics through worker transport.
+    query_string: ?struct { text: []const u8, boost: f32 } = null,
     must: []const TextQuery = &.{},
     should: []const TextQuery = &.{},
     must_not: []const TextQuery = &.{},
@@ -1374,6 +1426,7 @@ pub const TextQuery = union(enum) {
                 if (shape.polygons.len > 0) alloc.free(shape.polygons);
             },
             .bool_query => |bool_query| {
+                if (bool_query.query_string) |source| alloc.free(source.text);
                 for (bool_query.must) |*query| {
                     var owned = query.*;
                     owned.deinit(alloc);
@@ -2303,7 +2356,19 @@ pub const GraphQueryDiagnosticSink = struct {
 };
 
 pub const IndexAliasFence = struct { name: []const u8, incarnation: u64 };
+pub const QueryInferenceBinding = struct {
+    connections: *const @import("../../common/config.zig").Config.ConnectionsConfig,
+    principal: ?[]const u8 = null,
+    metadata_json: []const u8 = "",
+};
+
 pub const SearchRequest = struct {
+    pub fn usesInferenceBinding(self: @This()) bool {
+        if (self.evaluation_limit > 0) return true;
+        const reranker = self.reranker orelse return false;
+        return std.mem.startsWith(u8, reranker.model, "connections/");
+    }
+
     pub fn hasHitEvaluation(self: @This()) bool {
         return self.evaluation_limit > 0 and !self.evaluation_graph;
     }
@@ -2312,6 +2377,8 @@ pub const SearchRequest = struct {
     /// a nonzero value must match the installed policy before reading data.
     index_alias_fences: []const IndexAliasFence = &.{},
     privacy_policy_version: ?[64]u8 = null,
+    // Borrowed from the trusted query coordinator. Never serialized.
+    inference_binding: ?QueryInferenceBinding = null,
     /// Trusted graph admission workspace; never part of the public wire DSL.
     graph_work_budget: ?*@import("../../graph/work_budget.zig").WorkBudget = null,
     /// Trusted request-local preparation, never decoded from public input.
@@ -2611,6 +2678,7 @@ const hierarchy_children_rejected_fields = [_][]const u8{
     "merge_config",
     "reranker",
     "reranker_query_text",
+    "inference_binding",
     "pruner",
     "expand_strategy",
     "max_chunks_per_parent",
@@ -5953,6 +6021,21 @@ pub const IndexTargetVisibility = struct {
     serving_set_effect: ServingSetEffect = .may_reduce,
 };
 
+/// Revision-bound scalar replacement changes the effect language even
+/// though it uses the existing batch envelope. A catalog with the new floor
+/// must pass the same all-member barrier before any opaque upload can use it.
+pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
+    const floor = @import("artifact_inventory.zig").scalar_window_retirement_protocol;
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
+    if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
+    if (req.online_source) |source| if (source == .admit) {
+        if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    };
+    if (req.merge_checkpoint) |checkpoint| if (checkpoint.page_source) |source| if (source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    if (req.merge_page) |page| if (page.source.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
+    return false;
+}
+
 /// New dense envelopes use formerly reserved bits. Gate the complete transport
 /// before proposal, including fragmented uploads whose header is not visible.
 /// Legacy commands retain their original minimum and remain replayable.
@@ -6071,6 +6154,22 @@ pub const LeannPlanStatus = struct {
 
 /// Upper bound for one record: writes plus an inline generation.
 pub const leann_record_max_bytes: usize = 8 << 20;
+
+/// A context-dependency command is standalone, like a LEANN record.
+pub fn validateContextDependencyCommand(req: BatchRequest) !void {
+    const command = req.context_dependency orelse return;
+    command.validate() catch return error.InvalidBatchRequest;
+    const defaults = BatchRequest{};
+    inline for (@typeInfo(BatchRequest).@"struct".field_names, @typeInfo(BatchRequest).@"struct".field_types) |field_name, field_type| {
+        if (comptime std.mem.eql(u8, field_name, "document_version_scheme")) continue;
+        if (comptime !std.mem.eql(u8, field_name, "context_dependency") and !std.mem.eql(u8, field_name, "timestamp_ns") and !std.mem.eql(u8, field_name, "sync_level")) {
+            const value = @field(req, field_name);
+            if (comptime @typeInfo(field_type) == .pointer and @typeInfo(field_type).pointer.size == .slice) {
+                if (value.len != 0) return error.InvalidBatchRequest;
+            } else if (!std.meta.eql(value, @field(defaults, field_name))) return error.InvalidBatchRequest;
+        }
+    }
+}
 
 /// A LEANN record is a standalone private command: it carries no other
 /// effect, so replicas never apply part of a batch.

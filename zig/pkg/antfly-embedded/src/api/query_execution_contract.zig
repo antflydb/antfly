@@ -3202,6 +3202,7 @@ pub const RemoteDocumentArtifactManifest = struct {
     merge_operation_count: usize = 0,
     last_error_code: ?[]const u8 = null,
     last_error_message: ?[]const u8 = null,
+    reprocess: ?db_mod.types.DocumentArtifactReprocessStatus = null,
     manifest_json: []const u8,
     state_json: ?[]const u8 = null,
 };
@@ -3311,6 +3312,7 @@ pub fn remoteDocumentArtifactManifestAlloc(alloc: std.mem.Allocator, remote: Rem
         .merge_operation_count = remote.merge_operation_count,
         .last_error_code = last_error_code,
         .last_error_message = last_error_message,
+        .reprocess = remote.reprocess,
     };
 }
 
@@ -4796,6 +4798,13 @@ pub fn appendTextQueryValue(
             try out.append(alloc, '}');
         },
         .bool_query => |bool_query| {
+            if (bool_query.query_string) |source| {
+                try out.appendSlice(alloc, "{\"query\":");
+                try appendJsonString(alloc, out, source.text);
+                try appendTextQueryBoost(alloc, out, source.boost);
+                try out.append(alloc, '}');
+                return;
+            }
             try out.append(alloc, '{');
             var first = true;
             if (bool_query.must.len > 0) {

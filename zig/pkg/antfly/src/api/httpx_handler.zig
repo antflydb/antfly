@@ -1166,7 +1166,9 @@ const AgentGenerationRunner = struct {
     secret_store: ?*common_secrets.FileStore,
     io: std.Io,
     request_context: managed_embedder.RequestContext,
+    inference_api_url: ?[]const u8,
     inference_api_key: ?[]const u8,
+    managed_connections: ?generating_runtime.ManagedConnections = null,
 
     fn iface(runner: *@This()) retrieval_agent.GenerationRunner {
         return .{
@@ -1198,7 +1200,24 @@ const AgentGenerationRunner = struct {
         try runner.request_context.check();
         var client = httpx.Client.initWithConfig(a, runner.io, .{ .keep_alive = false });
         defer client.deinit();
-        return try generating_runtime.executeChainWithOptions(a, &client, chain, .{ .chatgpt = runner.chatgpt, .chatgpt_failure = &runner.chatgpt_failure, .chatgpt_pin = runner.chatgpt_pin, .personal_owner = runner.personal_owner, .antfly_provider = runner.antfly_provider, .secret_store = runner.secret_store, .inference_api_key = runner.inference_api_key, .request_context = runner.request_context }, messages);
+        return try generating_runtime.executeChainWithOptions(a, &client, chain, .{
+            .chatgpt = runner.chatgpt,
+            .chatgpt_failure = &runner.chatgpt_failure,
+            .chatgpt_pin = runner.chatgpt_pin,
+            .personal_owner = runner.personal_owner,
+            .antfly_provider = runner.antfly_provider,
+            .secret_store = runner.secret_store,
+            .inference_api_key = runner.inference_api_key,
+            .managed_connections = runner.managed_connections,
+            .execution = .{
+                // Keep the node endpoint with its credential. The backend
+                // still gives explicit URLs and linked providers precedence.
+                .default_endpoint = runner.inference_api_url,
+                .deadline_ns = runner.request_context.deadline_ns,
+                .cancellation = runner.request_context.cancellation orelse .none,
+            },
+            .request_context = runner.request_context,
+        }, messages);
     }
 };
 
@@ -2192,6 +2211,7 @@ pub const AntflyApiHandler = struct {
         const normalized = http_server_mod.normalizeQueryOperationalError(err) orelse return null;
         var response = switch (normalized) {
             error.QueryEmbeddingInputTooLarge => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 413, "query_embedding_input_too_large", "query embedding input too large", false),
+            error.InferenceAttributionDenied => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 403, "inference_attribution_denied", "inference attribution denied", false),
             error.QueryEmbeddingOverloaded => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_overloaded", "query embedding overloaded", true),
             error.EmbedRateLimited => try public_table_http.queryDependencyErrorOwnedResponse(ctx.allocator, 429, "query_embedding_rate_limited", "query embedding rate limited", true),
             error.EmbedTransientFailure => try public_table_http.queryTemporarilyUnavailableOwnedResponse(ctx.allocator, .query_embedding_temporarily_unavailable),
@@ -2814,6 +2834,14 @@ pub const AntflyApiHandler = struct {
             .is_cancelled_fn = Control.probe,
             .check_fn = Control.check,
         });
+    }
+
+    /// Read-only requests: the caller's table read authority and admitted
+    /// row-policy credential, without write authority.
+    fn tableReadContext(ctx: *httpx.Context, identity: *const ?AuthenticatedIdentity) operation_contract.RequestContext {
+        var request = tableMutationContext(ctx, identity);
+        request.table_write_authorization = null;
+        return request;
     }
 
     fn tableMutationContext(ctx: *httpx.Context, identity: *const ?AuthenticatedIdentity) operation_contract.RequestContext {
@@ -3847,12 +3875,12 @@ pub const AntflyApiHandler = struct {
             .manifest => {
                 var result = self.internalGroupOperations().documentArtifactManifest(ctx.allocator, manifest_context, params.group_id, params.table_name, key, input.value.artifact_name) catch |err| return internalGroupErrorResponse(ctx, err);
                 defer result.deinit(ctx.allocator);
-                return ctx.json(result);
+                return internalArtifactManifestResponse(ctx, &result);
             },
             .manifests => {
                 var result = self.internalGroupOperations().documentArtifactManifests(ctx.allocator, manifest_context, params.group_id, params.table_name, key) catch |err| return internalGroupErrorResponse(ctx, err);
                 defer result.deinit(ctx.allocator);
-                return ctx.json(result);
+                return ctx.openApiJson(result);
             },
         }
     }
@@ -4288,7 +4316,7 @@ pub const AntflyApiHandler = struct {
             key,
         ) catch |err| return internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        return ctx.json(result);
+        return ctx.openApiJson(result);
     }
 
     fn internalDocumentArtifactManifest(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -4303,7 +4331,16 @@ pub const AntflyApiHandler = struct {
             params.artifact_name,
         ) catch |err| return internalGroupErrorResponse(ctx, err);
         defer result.deinit(ctx.allocator);
-        return ctx.json(result);
+        return internalArtifactManifestResponse(ctx, &result);
+    }
+
+    fn internalArtifactManifestResponse(ctx: *httpx.Context, manifest: *db_mod.types.DocumentArtifactManifest) !httpx.Response {
+        const version = ctx.header(@import("http_routes.zig").artifact_reprocess_status_header) orelse "";
+        if (!std.mem.eql(u8, version, "1")) {
+            if (manifest.reprocess != null and manifest.manifest_json.len == 0) return textResponse(ctx, 404, "not found");
+            manifest.reprocess = null;
+        }
+        return ctx.openApiJson(manifest.*);
     }
 
     fn internalDocumentArtifactChildRangeBatch(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -4328,7 +4365,7 @@ pub const AntflyApiHandler = struct {
     fn internalDocumentArtifactReprocess(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         var params = (try internalDocumentArtifactParams(ctx)) orelse return textResponse(ctx, 400, "invalid path parameter");
         defer params.deinit(ctx.allocator);
-        self.internalGroupOperations().reprocessDocumentArtifact(
+        const accepted = self.internalGroupOperations().reprocessDocumentArtifact(
             ctx.allocator,
             operationContext(ctx, null),
             params.group_id,
@@ -4336,7 +4373,7 @@ pub const AntflyApiHandler = struct {
             params.key,
             params.artifact_name,
         ) catch |err| return internalArtifactWriteErrorResponse(ctx, err, "invalid document artifact reprocess request");
-        return ctx.json(.{ .reprocess = "triggered" });
+        return ctx.openApiJson(.{ .reprocess = "triggered", .accepted_sequence = accepted.accepted_sequence });
     }
 
     fn internalTableArtifactReprocess(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
@@ -5029,6 +5066,7 @@ pub const AntflyApiHandler = struct {
         const normalized = internal_query_operations.normalizeQueryEmbeddingOperationalError(err) orelse return err;
         return switch (normalized) {
             error.QueryEmbeddingInputTooLarge => textResponse(ctx, 413, "query embedding input too large"),
+            error.InferenceAttributionDenied => textResponse(ctx, 403, "inference attribution denied"),
             error.QueryEmbeddingOverloaded => textResponse(ctx, 429, "query embedding overloaded"),
             error.EmbedRateLimited => textResponse(ctx, 429, "query embedding rate limited"),
             error.EmbedTransientFailure => textResponse(ctx, 503, "query embedding temporarily unavailable"),
@@ -6251,7 +6289,7 @@ pub const AntflyApiHandler = struct {
         var identity: ?AuthenticatedIdentity = null;
         defer if (identity) |*value| value.deinit(self.api_server.alloc);
         if (try self.authorizeRequest(ctx, &identity)) |response| return response;
-        return @import("document_jobs.zig").handle(self.api_server, ctx, if (identity) |value| value.credential_principal else "anonymous", operation, action) catch |err| gatewayFailure(ctx, err);
+        return @import("document_jobs.zig").handle(self.api_server, ctx, if (identity) |value| value.credential_principal else "anonymous", if (identity) |value| value.username else null, if (identity) |value| value.metadata_json else "", operation, action) catch |err| gatewayFailure(ctx, err);
     }
     fn gatewayExtract(self: *AntflyApiHandler, ctx: *httpx.Context) !httpx.Response {
         return self.gatewayRequest(ctx, .extract);
@@ -6298,6 +6336,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &identity)) |response| return response;
         const response = blk: {
             inference_gateway.prepare(self.api_server, ctx) catch |err| break :blk @as(anyerror!httpx.Response, err);
+            if (identity) |value| try inference_gateway.setAttributionPrincipal(ctx, value.username, value.metadata_json);
             break :blk inference_gateway.session(self.api_server, ctx, if (identity) |value| value.credential_principal else "anonymous", method, action);
         };
         return response catch |err| gatewayFailure(ctx, err);
@@ -6309,6 +6348,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &identity)) |response| return response;
         const response = blk: {
             inference_gateway.prepare(self.api_server, ctx) catch |err| break :blk @as(anyerror!httpx.Response, err);
+            if (identity) |value| try inference_gateway.setAttributionPrincipal(ctx, value.username, value.metadata_json);
             var sources: GatewaySources = .{ .server = self.api_server, .ctx = ctx, .identity = identity };
             defer sources.release();
             break :blk inference_gateway.batchWithSources(self.api_server, ctx, sources.port());
@@ -6725,6 +6765,7 @@ pub const AntflyApiHandler = struct {
         if (try self.authorizeRequest(ctx, &identity)) |response| return response;
         const response = blk: {
             inference_gateway.prepare(self.api_server, ctx) catch |err| break :blk @as(anyerror!httpx.Response, err);
+            if (identity) |value| try inference_gateway.setAttributionPrincipal(ctx, value.username, value.metadata_json);
             var sources: GatewaySources = .{ .server = self.api_server, .ctx = ctx, .identity = identity };
             defer sources.release();
             break :blk if (task) |selected| inference_gateway.executeOperationWithSources(self.api_server, ctx, selected, operation, sources.port()) else if (inference_gateway.isPredictorDiscoveryPath(ctx.request.uri.path)) inference_gateway.predictors(self.api_server, ctx) else inference_gateway.models(self.api_server, ctx);
@@ -6737,15 +6778,15 @@ pub const AntflyApiHandler = struct {
         if (err == error.Timeout) return inference_gateway.timeoutResponse(ctx);
         const status: u16 = switch (err) {
             error.InferenceRequestTooLarge, error.ConstrainedInputTooLarge => 413,
-            error.ConnectionCapabilityMissing, error.PublicInferenceDisabled, error.Forbidden => 403,
+            error.InferenceAttributionDenied, error.ConnectionCapabilityMissing, error.PublicInferenceDisabled, error.Forbidden => 403,
             error.ModelNotFound, error.ConnectionNotFound, error.InferenceSessionNotFound => 404,
-            error.InferenceCapacityUnavailable, error.DecisionRateLimited, error.InferenceUpstreamRateLimited, error.RateLimit, error.AttemptLimitExceeded => 429,
-            error.InferenceUpstreamUnavailable, error.ServiceUnavailable => 503,
+            error.InferenceCapacityUnavailable, error.DecisionRateLimited, error.InferenceUpstreamRateLimited, error.ExtractionRateLimited, error.RateLimit, error.AttemptLimitExceeded => 429,
+            error.InferenceUpstreamUnavailable, error.ExtractionTransientFailure, error.ServiceUnavailable => 503,
             error.DecisionRefused => 422,
             error.Timeout => 504,
             error.EmbeddingIdentityMismatch, error.InferenceSourceMismatch => 409,
             error.InferenceSourceUnavailable => 404,
-            error.InvalidInferenceSource, error.InferenceSourceUnsupported => 400,
+            error.InvalidInferenceSource, error.InferenceSourceUnsupported, error.ExtractionInvalidRequest, error.UnsupportedExtractionSchemaVersion, error.UnsupportedCloudflareSchema, error.UnsupportedPioneerSchema, error.UnsupportedPioneerInput => 400,
             error.DocumentRunNotFound => 404,
             error.DocumentRunExpired => 410,
             error.DocumentRunBusy, error.DocumentRunLeaseLost, error.DocumentRunTerminal => 409,
@@ -6754,7 +6795,7 @@ pub const AntflyApiHandler = struct {
             error.InlineCredentialNotAllowed => 400,
             error.InvalidTranscriptionLanguage => 400,
             error.Canceled, error.Cancelled => return error.Canceled,
-            error.ProviderTokenBudgetExceeded, error.UnsupportedMediaTokenBudget, error.UnsupportedBedrockContentPart, error.UnsupportedBedrockGenerationOptions, error.UnsupportedLocalRateLimit, error.InvalidSynthesisOptions, error.UnsupportedSynthesisOptions, error.InvalidSynthesizingConfig, error.InvalidGeneratorConfig, error.UnsupportedDecisionKind, error.InvalidDecisionSpecification, error.InvalidInferenceMedia, error.InvalidReaderConfig, error.DecisionLimitExceeded, error.ModelRequired, error.InvalidModelIdentity, error.ModelTaskMismatch, error.AmbiguousModelIdentity, error.InvalidInferenceRequest, error.UnsupportedInferenceFeature, error.UnsupportedAudioReadCapability => 400,
+            error.ProviderTokenBudgetExceeded, error.UnsupportedMediaTokenBudget, error.UnsupportedBedrockContentPart, error.UnsupportedBedrockGenerationOptions, error.UnsupportedLocalRateLimit, error.InvalidSynthesisOptions, error.UnsupportedSynthesisOptions, error.InvalidSynthesizingConfig, error.InvalidGeneratorConfig, error.InvalidGeneratedExtractorConfig, error.UnsupportedGeneratedExtractionSchema, error.UnsupportedDecisionKind, error.InvalidDecisionSpecification, error.InvalidInferenceMedia, error.InvalidReaderConfig, error.DecisionLimitExceeded, error.ModelRequired, error.InvalidModelIdentity, error.ModelTaskMismatch, error.AmbiguousModelIdentity, error.InvalidInferenceRequest, error.UnsupportedInferenceFeature, error.UnsupportedAudioReadCapability => 400,
             else => 502,
         };
         _ = ctx.status(status);
@@ -6770,10 +6811,12 @@ pub const AntflyApiHandler = struct {
         if (std.mem.eql(u8, connection_id, common_config.named_inference_connection_id)) {
             const task = inference_gateway.taskForOperation(operation) orelse return gatewayFailure(ctx, error.UnsupportedInferenceFeature);
             inference_gateway.prepare(self.api_server, ctx) catch |err| return gatewayFailure(ctx, err);
+            if (authenticated_identity) |value| try inference_gateway.setAttributionPrincipal(ctx, value.username, value.metadata_json);
             var sources: GatewaySources = .{ .server = self.api_server, .ctx = ctx, .identity = authenticated_identity };
             return inference_gateway.executeOperationWithSources(self.api_server, ctx, task, operation, sources.port()) catch |err| gatewayFailure(ctx, err);
         }
         inference_gateway.prepare(self.api_server, ctx) catch |err| return gatewayFailure(ctx, err);
+        if (authenticated_identity) |value| try inference_gateway.setAttributionPrincipal(ctx, value.username, value.metadata_json);
         comptime std.debug.assert(request_admission_policy.publicOperationClass("invokeInferenceConnection").? == .inference);
         const admission_owner = self.api_server.inferenceConnectionAdmissionOwner(connection_id, operation) catch |err| switch (err) {
             error.ConnectionCapabilityMissing => return textResponse(ctx, 403, @errorName(err)),
@@ -6800,13 +6843,16 @@ pub const AntflyApiHandler = struct {
             deadline_ns,
             transport.stream(),
             inference_gateway.observeAttempt(ctx, null),
+            inference_gateway.attributionPrincipal(ctx),
+            inference_gateway.attributionScope(ctx),
+            ctx.response.headers.get("x-request-id"),
         ) catch |err| {
             // Once a stream has committed its headers, the listener must close
             // that stream on failure; attempting to synthesize a second HTTP
             // response would corrupt the transport.
             if (transport.started) return err;
             return switch (err) {
-                error.ConnectionCapabilityMissing => textResponse(ctx, 403, @errorName(err)),
+                error.InferenceAttributionDenied, error.ConnectionCapabilityMissing => textResponse(ctx, 403, @errorName(err)),
                 error.ConnectionNotFound, error.ConnectionNotInference, error.InvalidConfig, error.ConnectionURLMissing, error.InvalidConnectionURL, error.ProviderNotAntflyCompatible, error.UnsupportedInferenceOperation => textResponse(ctx, 400, @errorName(err)),
                 error.Canceled, error.Cancelled => error.Canceled,
                 error.Timeout => inference_gateway.timeoutResponse(ctx),
@@ -9334,6 +9380,75 @@ pub const AntflyApiHandler = struct {
         _ = encoder.encode(encoded, raw);
         try response.headers.set("X-Antfly-SQL-Completion", encoded);
     }
+    /// Run one read-only SQL statement for background work (context
+    /// sources) as `identity`, without a request: the same SQLJob as the
+    /// `/sql` endpoint, run synchronously on the caller's thread, with that
+    /// identity's table permissions and row policies and no write authority.
+    /// Returns the `/sql` response JSON (`{columns, rows, ...}`).
+    pub fn executeContextSqlRead(server: *ApiHttpServer, alloc: std.mem.Allocator, identity: *?AuthenticatedIdentity, deadline_ns: u64, statement: []const u8, parameters: []const std.json.Value, database: []const u8, namespace: []const u8, limit: usize) ![]u8 {
+        {
+            var compiled = sql_compiler.compile(alloc, statement, .{}) catch return error.InvalidContextSourcesConfig;
+            defer compiled.deinit();
+            if (compiled.statement != .select) return error.UnsupportedContextPredicate;
+        }
+        const io = server.sharedApiIo() orelse return error.SqlConnectionUnavailable;
+        var preparation = server.sql_preparation_admission.tryAcquireLease() orelse return error.SqlWriteCapacityUnavailable;
+        var context: operation_contract.RequestContext = .{};
+        context.deadline_ns = deadline_ns;
+        context.row_policy_credential = identity;
+        context.table_read_authorization = .{
+            .ptr = identity,
+            .allows = struct {
+                fn allowed(ptr: *const anyopaque, table: []const u8) bool {
+                    const admitted: *const ?AuthenticatedIdentity = @ptrCast(@alignCast(ptr));
+                    const authenticated = admitted.* orelse return true;
+                    return http_server_mod.permissionsAllow(authenticated.permissions, .table, table, .read);
+                }
+            }.allowed,
+        };
+        context.table_write_authorization = .{
+            .ptr = identity,
+            .allows = struct {
+                fn denied(_: *const anyopaque, _: []const u8) bool {
+                    return false;
+                }
+            }.denied,
+        };
+        var completion: @import("../pgwire/completion.zig").Completion = .{};
+        defer completion.deinit(alloc);
+        var job = SQLJob{
+            .statement_start_ns = platform_time.monotonicNs(),
+            .adapter = .{ .durable_http_session = true, .read_requirements = .{}, .lake_visibility = .committed, .server = server, .identity = identity, .context = context, .database = database, .namespace = namespace, .session_id = null, .connection_id = null, .inherit_session_database = false, .inherit_session_namespace = false },
+            .statement = statement,
+            .prepared_mode = .statement,
+            .prepared_id = null,
+            .principal = if (identity.*) |value| value.credential_principal else "anonymous",
+            .database = database,
+            .namespace = namespace,
+            .parameters = parameters,
+            .limit = limit,
+            .completion_io = io,
+            .completion = &completion,
+            .completion_alloc = alloc,
+            .cache_io = server.sqlPlanCacheIo(),
+            .cache = server.sqlPlanCache(),
+            .preparation = &preparation,
+        };
+        defer if (job.notice_buffer) |buffer| job.prepared_response_budget.allocator().destroy(buffer);
+        job.run();
+        defer if (job.result) |*owned| owned.deinit();
+        defer if (job.prepared_response) |encoded| job.prepared_response_budget.allocator().free(encoded);
+        defer if (job.encoded_read) |encoded| job.prepared_response_budget.allocator().free(encoded);
+        if (job.failure) |err| return err;
+        if (job.is_write) return error.UnsupportedContextPredicate;
+        if (job.encoded_read) |encoded| return alloc.dupe(u8, encoded);
+        const output = (job.result orelse return error.InvalidContextSourcesConfig).output;
+        const names = try alloc.alloc([]const u8, output.columns.len);
+        defer alloc.free(names);
+        for (output.columns, names) |column, *name| name.* = column.name;
+        return std.json.Stringify.valueAlloc(alloc, .{ .columns = names, .rows = output.rows }, .{});
+    }
+
     fn executeSQLMode(self: *AntflyApiHandler, ctx: *httpx.Context, mode: SQLPreparedMode, resource_id: ?[]const u8) !httpx.Response {
         if (mode != .statement) {
             if (try self.admitCompletion(ctx)) |response| return response;
@@ -9916,7 +10031,9 @@ pub const AntflyApiHandler = struct {
             .secret_store = self.api_server.cfg.secret_store,
             .io = self.api_server.inferenceIo(),
             .request_context = self.agentRequestContext(ctx),
+            .inference_api_url = self.api_server.configuredInferenceAPIURL(),
             .inference_api_key = self.api_server.cfg.inference_api_key,
+            .managed_connections = self.api_server.managedGenerationConnections(ApiHttpServer.queryEmbeddingSecurityScope(authenticated_identity)),
         };
 
         var query_runner = RetrievalQueryRunner{
@@ -10046,7 +10163,9 @@ pub const AntflyApiHandler = struct {
                 .secret_store = self.api_server.cfg.secret_store,
                 .io = self.api_server.inferenceIo(),
                 .request_context = request_context,
+                .inference_api_url = self.api_server.configuredInferenceAPIURL(),
                 .inference_api_key = self.api_server.cfg.inference_api_key,
+                .managed_connections = self.api_server.managedGenerationConnections(ApiHttpServer.queryEmbeddingSecurityScope(identity)),
             },
         };
     }
@@ -10086,6 +10205,16 @@ pub const AntflyApiHandler = struct {
 
     fn researchOwner(identity: ?AuthenticatedIdentity) []const u8 {
         return if (identity) |value| value.username else "";
+    }
+
+    fn researchAttribution(a: std.mem.Allocator, scope: ApiHttpServer.QueryEmbeddingSecurityScope) !?research_jobs.Attribution {
+        const principal = scope.attribution_principal orelse return null;
+        const attribution = try @import("antfly_local_sources").common_config.inferenceScopeFromAuthenticatedMetadata(a, scope.attribution_metadata_json);
+        return .{
+            .principal = principal,
+            .tenant = if (attribution) |value| value.tenant else null,
+            .project = if (attribution) |value| value.project else null,
+        };
     }
 
     fn researchJobResponse(ctx: *httpx.Context, status: u16, record: research_jobs.Record) !httpx.Response {
@@ -10180,7 +10309,8 @@ pub const AntflyApiHandler = struct {
         var id_buf: [36]u8 = undefined;
         const job_id = research_jobs.formatJobId(&id_buf, entropy);
         const owner = researchOwner(authenticated_identity);
-        const created = self.api_server.research_job_store.create(alloc, job_id, owner, start.request.query, request_json) catch |err| return researchErrorResponse(ctx, err);
+        const attribution = try researchAttribution(arena, runners.query.query_embedding_security_scope);
+        const created = self.api_server.research_job_store.createWithAttribution(alloc, job_id, owner, start.request.query, request_json, attribution) catch |err| return researchErrorResponse(ctx, err);
         alloc.free(created);
         const phases: usize = @intCast(std.math.clamp(start.advance orelse 0, 0, 10));
         const record = if (phases > 0)
@@ -10195,6 +10325,11 @@ pub const AntflyApiHandler = struct {
     /// live one.
     fn advanceStoredResearchJob(self: *AntflyApiHandler, ctx: *httpx.Context, arena: std.mem.Allocator, runners: *AgentRunners, job_id: []const u8, owner: []const u8, phases: usize) !research_jobs.Record {
         const store = &self.api_server.research_job_store;
+        const stored = (try store.load(arena, job_id, owner)) orelse return error.NotFound;
+        if (stored.attribution) |expected| {
+            const current = (try researchAttribution(arena, runners.query.query_embedding_security_scope)) orelse return error.InferenceAttributionDenied;
+            if (!expected.matches(current)) return error.InferenceAttributionDenied;
+        }
         const lease_ms = research_agent.max_deadline_ms + 60_000;
         const claim = (try store.begin(arena, job_id, owner, lease_ms)) orelse return error.NotFound;
         const claimed = switch (claim) {
@@ -10245,6 +10380,7 @@ pub const AntflyApiHandler = struct {
         var runners = self.agentRunners(ctx, source, authenticated_identity, null);
         const record = self.advanceStoredResearchJob(ctx, arena, &runners, job_id, owner, phases) catch |err| switch (err) {
             error.NotFound => return jsonErrorResponse(ctx, 404, "not found"),
+            error.InferenceAttributionDenied => return researchErrorResponse(ctx, err),
             else => return err,
         };
         // Lost a race with another advance that holds the lease.
@@ -10949,7 +11085,11 @@ pub const AntflyApiHandler = struct {
         };
         const bound_body = @import("sql/catalog/type_schema.zig").bindCreateBodyAlloc(self.api_server, alloc, authenticated_identity, operationContext(ctx, authenticated_identity), body_data) catch |err| return witnessDDLError(ctx, err);
         defer if (bound_body) |bytes| alloc.free(bytes);
-        var create_req = table_contract.parseCreateTableRequest(alloc, bound_body orelse body_data) catch |err| {
+        var create_req = table_contract.parseCreateTableRequestWithOptions(alloc, bound_body orelse body_data, .{
+            .antfly_provider = self.api_server.antfly_provider,
+            .inference_api_url = self.api_server.configuredInferenceAPIURL(),
+            .inference_connections = if (self.api_server.cfg.node_config) |config| &config.connections else null,
+        }) catch |err| {
             if (table_contract.classifyCreateTableRequestError(err) == .internal_failure) {
                 std.log.err("create table request parsing failed: {} body_len={d}", .{ err, body_data.len });
                 return err;
@@ -10968,17 +11108,23 @@ pub const AntflyApiHandler = struct {
         };
         if (create_req.schema_json) |old| alloc.free(old);
         create_req.schema_json = bound_schema;
+        const embedding_options: @import("antfly_local_sources").inference_managed_embedder.InitOptions = .{
+            .antfly_provider = self.api_server.antfly_provider,
+            .io = self.api_server.inferenceIo(),
+            .secret_store = self.api_server.cfg.secret_store,
+            .remote_content = self.api_server.cfg.remote_content,
+            .inference_api_url = self.api_server.configuredInferenceAPIURL(),
+            .inference_api_key = self.api_server.cfg.inference_api_key,
+            .inference_connections = if (self.api_server.cfg.node_config) |config| &config.connections else null,
+            .attribution_principal = if (authenticated_identity) |identity| identity.username else null,
+            .attribution_metadata_json = if (authenticated_identity) |identity| identity.metadata_json else "",
+            .source_table = decoded_table_name,
+            .enable_index_attribution = true,
+        };
         const normalized_indexes_json = table_index_config.normalizeManagedEmbeddingIndexDimensionsJsonWithOptions(
             alloc,
             create_req.indexes_json orelse tables_api.default_indexes_json,
-            .{
-                .antfly_provider = self.api_server.antfly_provider,
-                .io = self.api_server.inferenceIo(),
-                .secret_store = self.api_server.cfg.secret_store,
-                .remote_content = self.api_server.cfg.remote_content,
-                .inference_api_url = self.api_server.configuredInferenceAPIURL(),
-                .inference_api_key = self.api_server.cfg.inference_api_key,
-            },
+            embedding_options,
         ) catch |err| switch (err) {
             error.InvalidCreateTableRequest, error.UnsupportedCreateTableRequest, error.ChatGPTInteractiveOnly => {
                 _ = ctx.status(400);
@@ -11016,14 +11162,7 @@ pub const AntflyApiHandler = struct {
         table_index_config.validateManagedEmbeddingRuntimeConfigJsonWithOptions(
             alloc,
             create_req.indexes_json orelse tables_api.default_indexes_json,
-            .{
-                .antfly_provider = self.api_server.antfly_provider,
-                .io = self.api_server.inferenceIo(),
-                .secret_store = self.api_server.cfg.secret_store,
-                .remote_content = self.api_server.cfg.remote_content,
-                .inference_api_url = self.api_server.configuredInferenceAPIURL(),
-                .inference_api_key = self.api_server.cfg.inference_api_key,
-            },
+            embedding_options,
         ) catch |err| switch (err) {
             error.ModelNotFound => return respondJsonErrorBody(ctx, 404, "{\"error\":\"MODEL_NOT_FOUND\",\"message\":\"model not found\"}"),
             error.InferenceEndpointAccessDenied => {
@@ -12508,6 +12647,53 @@ pub const AntflyApiHandler = struct {
         return respondOwnedApiResponse(ctx, &resp);
     }
 
+    pub fn getArtifactDependencies(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, artifact_name: []const u8, params: metadata_server_openapi.server.GetArtifactDependenciesParams) !httpx.Response {
+        var authenticated_identity: ?AuthenticatedIdentity = null;
+        defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const alloc = ctx.allocator;
+        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        defer alloc.free(decoded_table_name);
+        const decoded_key = (try decodePathParamOrBadRequest(ctx, key)) orelse return ctx.text("invalid path parameter");
+        defer alloc.free(decoded_key);
+        const decoded_artifact_name = (try decodePathParamOrBadRequest(ctx, artifact_name)) orelse return ctx.text("invalid path parameter");
+        defer alloc.free(decoded_artifact_name);
+        const freshness = params.freshness orelse "any";
+        const require_current = if (std.mem.eql(u8, freshness, "require_current")) true else if (std.mem.eql(u8, freshness, "any")) false else return textResponse(ctx, 400, "freshness must be any or require_current");
+        const wait_timeout_ms: u32 = if (params.wait_timeout_ms) |raw| (std.fmt.parseInt(u32, raw, 10) catch return textResponse(ctx, 400, "wait_timeout_ms must be 0..30000")) else 0;
+        if (wait_timeout_ms > 30_000) return textResponse(ctx, 400, "wait_timeout_ms must be 0..30000");
+        // Dependency state names the source documents an output consumed:
+        // only callers who may see the source document itself get it.
+        if (!(try self.api_server.sourceDocumentVisibleToIdentity(decoded_table_name, decoded_key, authenticated_identity))) return textResponse(ctx, 404, "not found");
+        var resp = self.api_server.handlePublicArtifactDependencies(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, decoded_key, decoded_artifact_name, require_current, wait_timeout_ms) catch |err| return dependencyFailure(ctx, err);
+        return respondOwnedApiResponse(ctx, &resp);
+    }
+
+    pub fn analyzeDependencyImpact(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8) !httpx.Response {
+        var authenticated_identity: ?AuthenticatedIdentity = null;
+        defer if (authenticated_identity) |*identity| identity.deinit(self.api_server.alloc);
+        if (try self.authorizeRequest(ctx, &authenticated_identity)) |resp| return resp;
+        const alloc = ctx.allocator;
+        const decoded_table_name = (try self.resolvePublicTableName(ctx, table_name, &authenticated_identity)) orelse return ctx.response.build();
+        defer alloc.free(decoded_table_name);
+        const body_data = (try ctx.body()) orelse return textResponse(ctx, 400, "request body required");
+        var resp = self.api_server.handlePublicDependencyImpact(alloc, tableReadContext(ctx, &authenticated_identity), decoded_table_name, body_data) catch |err| return dependencyFailure(ctx, err);
+        return respondOwnedApiResponse(ctx, &resp);
+    }
+
+    fn dependencyFailure(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        return switch (err) {
+            error.Forbidden => textResponse(ctx, 403, "forbidden"),
+            error.TableNotFound, error.NotFound => textResponse(ctx, 404, "not found"),
+            error.InvalidArgument => textResponse(ctx, 400, "invalid dependency request"),
+            error.OutOfMemory => err,
+            else => blk: {
+                std.log.warn("context dependency read failed err={s}", .{@errorName(err)});
+                break :blk textResponse(ctx, 503, "dependency state temporarily unavailable; retry");
+            },
+        };
+    }
+
     pub fn listDocumentArtifactManifests(self: *AntflyApiHandler, ctx: *httpx.Context, table_name: []const u8, key: []const u8, params: metadata_server_openapi.server.ListDocumentArtifactManifestsParams) !httpx.Response {
         _ = params;
         var authenticated_identity: ?AuthenticatedIdentity = null;
@@ -13403,7 +13589,7 @@ pub const AntflyApiHandler = struct {
         defer alloc.free(decoded_artifact_name);
         if (try self.privacyCatalogMutationBlocked(ctx, decoded_table_name, decoded_artifact_name)) |response| return response;
         const body_data = (try ctx.body()) orelse "";
-        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(operationContext(ctx, authenticated_identity)));
+        var resp = try public_table_http.handlePutArtifactEnrichment(alloc, decoded_table_name, decoded_artifact_name, body_data, self.api_server.tableApi(tableMutationContext(ctx, &authenticated_identity)));
         return respondOwnedApiResponse(ctx, &resp);
     }
 
@@ -21694,7 +21880,7 @@ test "httpx SQL coordinated UNIQUE owner rejects duplicate batch and updates def
             self.owner_attempts += 1;
             if (!self.default_conflict) {
                 var empty: EmptyOwner = .{};
-                var effects = try owner.prepare(a, &empty, tables[0].integrity_commands, null);
+                var effects = try owner.prepare(a, &empty, tables[0].integrity_commands);
                 defer effects.deinit();
             }
             self.primary_apply_attempts += 1;
@@ -23799,6 +23985,187 @@ test "SQL catalog NUMERIC HTTP delivery preserves exact cells descriptors and NU
         }
         try std.testing.expectEqual(@as(i64, 24), result.columns[0].numeric_modifier.?.precision);
         try std.testing.expectEqual(@as(i64, 4), result.columns[0].numeric_modifier.?.scale);
+    }
+}
+
+test "httpx agent generation routes durable planning through the configured inference endpoint" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Upstream = struct {
+        fn check(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer node-inference-fixture", req.header("authorization").?);
+        }
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            server.handleOne() catch |err| {
+                if (err != error.Canceled and err != error.Cancelled) failure.* = err;
+            };
+        }
+    };
+    const plan = "{\"brief\":\"Synthetic planning check\",\"sub_questions\":[{\"question\":\"What does the fixture say?\",\"sources\":[\"tables\"]}]}";
+    const body = try std.json.Stringify.valueAlloc(a, .{ .choices = .{.{ .message = .{ .content = plan }, .finish_reason = "stop" }} }, .{});
+    defer a.free(body);
+    var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/ai/v1/generate", .assert_request = Upstream.check, .respond = .{ .body = body } }});
+    defer upstream.deinit();
+    var group = std.Io.Group.init;
+    var upstream_failure: ?anyerror = null;
+    try group.concurrent(io, Upstream.serve, .{ &upstream, &upstream_failure });
+    defer group.cancel(io);
+
+    var config = try common_config.Config.parseFromSlice(a, "{}");
+    defer config.deinit();
+    config.inference.api_url = try a.dupe(u8, upstream.baseUrl());
+    var status = AuthStatusSource{};
+    // Planning must not read a table. Any accidental read fails this test.
+    const reads = table_reads.TableReadSource{ .ptr = undefined, .vtable = &.{ .lookup = undefined, .scan = undefined, .query = undefined } };
+    var server = ApiHttpServer.init(a, .{ .node_config = &config, .inference_api_key = "node-inference-fixture", .imported_runtime_io = .{ .api = io, .api_network = io } }, status.iface(), reads, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    // HTTP handlers allocate transient decoded values in the request arena.
+    var request_arena = std.heap.ArenaAllocator.init(a);
+    defer request_arena.deinit();
+    var start = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/research/jobs");
+    defer start.deinit();
+    start.body =
+        \\{"request":{"query":"What does the fixture say?","queries":[{"table":"docs","filter_query":{"term":"allowed","field":"reader"}}],"generator":{"provider":"antfly","model":"fixture"},"budget":{"deadline_ms":5000,"max_rounds":1,"max_sub_questions":1}}}
+    ;
+    var start_ctx = httpx.Context.init(request_arena.allocator(), io, &start);
+    defer start_ctx.deinit();
+    var started = try handler.startResearchJob(&start_ctx);
+    defer started.deinit();
+    try std.testing.expectEqual(@as(u16, 202), started.status.code);
+    const job = try std.json.parseFromSlice(metadata_openapi.ResearchJob, a, started.body.?, .{ .ignore_unknown_fields = true });
+    defer job.deinit();
+    var advance = try httpx.Request.init(a, .POST, "http://localhost/db/v1/agents/research/jobs/advance");
+    defer advance.deinit();
+    advance.body = "{\"max_phases\":1}";
+    var advance_ctx = httpx.Context.init(request_arena.allocator(), io, &advance);
+    defer advance_ctx.deinit();
+    var advanced = try handler.advanceResearchJob(&advance_ctx, job.value.job_id);
+    defer advanced.deinit();
+    const checkpoint = try std.json.parseFromSlice(metadata_openapi.ResearchJob, a, advanced.body.?, .{ .ignore_unknown_fields = true });
+    defer checkpoint.deinit();
+    if (checkpoint.value.phase != .research) std.debug.print("planning checkpoint: state={s} phase={s} error={s}\n", .{ @tagName(checkpoint.value.state), @tagName(checkpoint.value.phase), checkpoint.value.last_error orelse "none" });
+    try std.testing.expectEqual(metadata_openapi.ResearchPhase.research, checkpoint.value.phase);
+    try std.testing.expect(checkpoint.value.last_error == null);
+    try group.await(io);
+    if (upstream_failure) |err| return err;
+    try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+}
+
+test "httpx agent generation explicit endpoints do not inherit node credentials" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Upstream = struct {
+        fn check(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expect(!std.mem.eql(u8, req.header("authorization") orelse "", "Bearer node-inference-fixture"));
+        }
+        fn explicit(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("Bearer explicit-fixture", req.header("authorization").?);
+        }
+        fn serve(server: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            server.handleOne() catch |err| {
+                if (err != error.Canceled and err != error.Cancelled) failure.* = err;
+            };
+        }
+        fn unexpected(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: ?managed_embedder.RequestContext) ![]u8 {
+            return error.TestUnexpectedResult;
+        }
+    };
+    for ([_]bool{ false, true }) |explicit_key| {
+        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/generate", .assert_request = if (explicit_key) Upstream.explicit else Upstream.check, .respond = .{ .body = "{\"choices\":[{\"message\":{\"content\":\"remote\"},\"finish_reason\":\"stop\"}]}" } }});
+        defer upstream.deinit();
+        var failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        try group.concurrent(io, Upstream.serve, .{ &upstream, &failure });
+        defer group.cancel(io);
+        var runner = AgentGenerationRunner{
+            .antfly_provider = .{ .ptr = undefined, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Upstream.unexpected },
+            .secret_store = null,
+            .io = io,
+            .request_context = .{ .io = io, .deadline_ns = null },
+            .inference_api_url = "http://127.0.0.1:0",
+            .inference_api_key = "node-inference-fixture",
+        };
+        var result = try runner.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = upstream.baseUrl(), .api_key = if (explicit_key) "explicit-fixture" else null, .tools_json = "[]" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }});
+        defer result.deinit();
+        try std.testing.expectEqualStrings("remote", result.content);
+        try group.await(io);
+        if (failure) |err| return err;
+        try std.testing.expectEqual(@as(usize, 1), upstream.routeHitCount(0));
+    }
+}
+
+test "httpx agent generation linked providers retain precedence and cancellation" {
+    const a = std.testing.allocator;
+    const Local = struct {
+        calls: usize = 0,
+        fn generate(raw: *anyopaque, alloc: std.mem.Allocator, _: []const u8, _: ?managed_embedder.RequestContext) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            return alloc.dupe(u8, "{\"choices\":[{\"message\":{\"content\":\"linked\"},\"finish_reason\":\"stop\"}]}");
+        }
+        fn cancelled(_: *const anyopaque) bool {
+            return true;
+        }
+    };
+    var local = Local{};
+    var runner = AgentGenerationRunner{
+        .antfly_provider = .{ .ptr = &local, .embed_dense_texts = undefined, .embed_sparse_texts = undefined, .generate_json = Local.generate },
+        .secret_store = null,
+        .io = std.testing.io,
+        .request_context = .{ .io = std.testing.io, .deadline_ns = null },
+        .inference_api_url = "http://127.0.0.1:0",
+        .inference_api_key = "node-inference-fixture",
+    };
+    const chain = &[_]generating_runtime.ChainLink{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "", .tools_json = "[]" } }};
+    const messages = &[_]generating_runtime.ChatMessage{.{ .role = .user, .content = .{ .text = "synthetic" } }};
+    var result = try runner.iface().executeChain(a, chain, messages);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("linked", result.content);
+    try std.testing.expectEqual(@as(usize, 1), local.calls);
+    runner.request_context.cancellation = .{ .ptr = &local, .is_cancelled_fn = Local.cancelled };
+    try std.testing.expectError(error.Cancelled, runner.iface().executeChain(a, chain, messages));
+    try std.testing.expectEqual(@as(usize, 1), local.calls);
+}
+
+test "httpx agent generation remote inference retains request deadlines and cancellation" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Upstream = struct {
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        fn cancel(_: httpx.testing_mod.RequestInfo) !void {
+            cancelled.store(true, .release);
+        }
+        fn serve(server: *httpx.TestServer) std.Io.Cancelable!void {
+            server.handleOne() catch {};
+        }
+    };
+    for ([_]bool{ false, true }) |cancel| {
+        Upstream.cancelled.store(false, .release);
+        var upstream = try httpx.TestServer.start(a, io, &.{.{ .method = .POST, .path = "/ai/v1/generate", .assert_request = if (cancel) Upstream.cancel else null, .respond = .{ .delay_ns = 2 * std.time.ns_per_s, .body = "{\"choices\":[{\"message\":{\"content\":\"late\"}}]}" } }});
+        defer upstream.deinit();
+        var group = std.Io.Group.init;
+        try group.concurrent(io, Upstream.serve, .{&upstream});
+        defer group.cancel(io);
+        var runner = AgentGenerationRunner{
+            .antfly_provider = null,
+            .secret_store = null,
+            .io = io,
+            .request_context = .{
+                .io = io,
+                .deadline_ns = if (cancel) null else @import("antfly_platform").time.monotonicNs() + 50 * std.time.ns_per_ms,
+                .cancellation = @import("antfly_cancellation").CancellationToken.fromAtomic(&Upstream.cancelled),
+            },
+            .inference_api_url = upstream.baseUrl(),
+            .inference_api_key = "node-inference-fixture",
+        };
+        try std.testing.expectError(if (cancel) error.Cancelled else error.Timeout, runner.iface().executeChain(a, &.{.{ .generator = .{ .provider = .antfly, .model = "fixture", .url = "" } }}, &.{.{ .role = .user, .content = .{ .text = "synthetic" } }}));
     }
 }
 
@@ -26044,6 +26411,95 @@ test "httpx inference gateway hosted legacy embedding parts produce one result p
     if (failure) |err| return err;
 }
 
+test "httpx inference gateway derives upstream attribution from authenticated identity" {
+    const a = std.testing.allocator;
+    var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
+    defer io_impl.deinit();
+    const io = io_impl.io();
+    const Fixture = struct {
+        fn request(req: httpx.testing_mod.RequestInfo) !void {
+            try std.testing.expectEqualStrings("team-project", req.header("x-billing-team") orelse return error.TestUnexpectedResult);
+            try std.testing.expectEqualStrings("Bearer provider-key", req.header("authorization") orelse return error.TestUnexpectedResult);
+        }
+        fn serve(peer: *httpx.TestServer, failure: *?anyerror) std.Io.Cancelable!void {
+            peer.handleOne() catch |err| {
+                failure.* = err;
+            };
+        }
+        fn invoke(test_alloc: std.mem.Allocator, test_io: std.Io, handler: *AntflyApiHandler, username: []const u8, task: @import("antfly_local_sources").common_inference_gateway.Task) !u16 {
+            var req = try httpx.Request.init(test_alloc, .POST, if (task == .embed) "http://localhost/ai/v1/embeddings" else "http://localhost/ai/v1/chat/completions");
+            defer req.deinit();
+            const authorization = try encodeBasicAuthorization(test_alloc, username, "password");
+            defer test_alloc.free(authorization);
+            try req.headers.set("authorization", authorization);
+            // The upstream value must come from the operator's authenticated project map.
+            try req.headers.set("x-billing-team", "supplied-by-caller");
+            req.body = if (task == .embed) "{\"model\":\"embedders/managed\",\"input\":\"hello\",\"dimensions\":2}" else "{\"model\":\"connections/gateway/models/gpt-4.1\",\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}";
+            var ctx = httpx.Context.init(test_alloc, test_io, &req);
+            defer ctx.deinit();
+            var response = try handler.gatewayRequestOperation(&ctx, task, if (task == .embed) "embeddings" else "chat/completions");
+            defer response.deinit();
+            return response.status.code;
+        }
+    };
+    var upstream = try httpx.TestServer.start(a, io, &.{
+        .{
+            .method = .POST,
+            .path = "/v1/chat/completions",
+            .assert_request = Fixture.request,
+            .respond = .{ .body = "{\"id\":\"mock-completion\",\"object\":\"chat.completion\",\"created\":1,\"model\":\"gpt-4.1\",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}" },
+        },
+        .{
+            .method = .POST,
+            .path = "/v1/embeddings",
+            .assert_request = Fixture.request,
+            .respond = .{ .body = "{\"object\":\"list\",\"data\":[{\"object\":\"embedding\",\"index\":0,\"embedding\":[0.25,0.5]}],\"usage\":{\"prompt_tokens\":1,\"total_tokens\":1}}" },
+        },
+    });
+    defer upstream.deinit();
+    const raw = try std.fmt.allocPrint(a,
+        \\{{"public_inference":{{"enabled":true}},"embedders":{{"managed":{{"provider":"openai","model":"connections/gateway/models/text-embedding-3-small","dimensions":2}}}},"connections":{{"gateway":{{"kind":"inference","capabilities":["models.generate","models.embed"],"inference":{{"provider":"openai","url":"{s}/v1","api_key":"provider-key","attribution":{{"header":"X-Billing-Team","principals":{{"alice":"team-alice","bob":"team-bob"}},"projects":{{"acme/search":"team-project"}}}}}}}}}}}}
+    , .{upstream.baseUrl()});
+    defer a.free(raw);
+    var config = try common_config.Config.parseFromSlice(a, raw);
+    defer config.deinit();
+    var auth = try initTestAuthManager(a);
+    try bindTestAuthManager(a, &auth);
+    defer auth.manager.deinit();
+    defer auth.policy_store.deinit();
+    defer auth.store.deinit();
+    var permission = try usermgr.Permission.initOwned(a, .inference, "*", .write);
+    defer permission.deinit(a);
+    for ([_][]const u8{ "alice", "bob" }) |username| {
+        const metadata = if (std.mem.eql(u8, username, "alice"))
+            "{\"tenant_id\":\"acme\",\"project_id\":\"search\"}"
+        else
+            "{\"tenant_id\":\"other\",\"project_id\":\"search\"}";
+        var user = try auth.manager.createUserWithMetadata(username, "password", &.{permission}, metadata);
+        defer user.deinit(a);
+    }
+
+    var source = AuthStatusSource{};
+    var server = ApiHttpServer.init(a, .{
+        .node_config = &config,
+        .auth_enabled = true,
+        .user_manager = &auth.manager,
+        .imported_runtime_io = .{ .api = io, .api_network = io },
+    }, source.iface(), null, null);
+    defer server.deinit();
+    var handler = AntflyApiHandler{ .api_server = &server };
+    for ([_]@import("antfly_local_sources").common_inference_gateway.Task{ .generate, .embed }) |task| {
+        var upstream_failure: ?anyerror = null;
+        var group = std.Io.Group.init;
+        defer group.cancel(io);
+        try group.concurrent(io, Fixture.serve, .{ &upstream, &upstream_failure });
+        try std.testing.expectEqual(@as(u16, 403), try Fixture.invoke(a, io, &handler, "bob", task));
+        try std.testing.expectEqual(@as(u16, 200), try Fixture.invoke(a, io, &handler, "alice", task));
+        try group.await(io);
+        if (upstream_failure) |err| return err;
+    }
+}
+
 test "httpx inference gateway typed vendor failures preserve transient HTTP status and retry guidance" {
     const a = std.testing.allocator;
     var io_impl = std.Io.Threaded.init(std.heap.page_allocator, .{});
@@ -26158,6 +26614,20 @@ test "httpx inference gateway request errors remain client errors without reclas
         var response = try AntflyApiHandler.gatewayFailure(&ctx, err);
         defer response.deinit();
         try std.testing.expectEqual(@as(u16, 502), response.status.code);
+    }
+    for ([_]struct { failure: anyerror, status: u16 }{
+        .{ .failure = error.UnsupportedPioneerSchema, .status = 400 },
+        .{ .failure = error.ExtractionRateLimited, .status = 429 },
+        .{ .failure = error.ExtractionTransientFailure, .status = 503 },
+    }) |expected| {
+        var request = try httpx.Request.init(a, .POST, "http://localhost/ai/v1/extract");
+        defer request.deinit();
+        var ctx = httpx.Context.init(a, std.testing.io, &request);
+        defer ctx.deinit();
+        var response = try AntflyApiHandler.gatewayFailure(&ctx, expected.failure);
+        defer response.deinit();
+        try std.testing.expectEqual(expected.status, response.status.code);
+        if (expected.status != 400) try std.testing.expectEqualStrings("1", response.headers.get("retry-after").?);
     }
     try std.testing.expectEqual(@as(usize, 0), server.inferenceAdmissionStats().in_flight);
 }

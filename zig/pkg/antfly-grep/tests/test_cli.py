@@ -177,14 +177,21 @@ class DecisionHandler(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        gate = getattr(self.server, "provider_lanes", None)
-        if gate is not None:
-            gate.acquire()
-        self.request_active = True
-        self.request_gate = gate
-        with self.server.lock:
-            self.server.active += 1
-            self.server.peak = max(self.server.peak, self.server.active)
+        # Ordered asset projection can overlap inference. A provider-only
+        # measurement excludes the independently admitted index requests.
+        provider_only = getattr(self.server, "measure_provider_work", False)
+        self.request_active = not (provider_only and "/tables/" in self.path)
+        self.request_gate = (
+            getattr(self.server, "provider_lanes", None)
+            if self.request_active
+            else None
+        )
+        if self.request_gate is not None:
+            self.request_gate.acquire()
+        if self.request_active:
+            with self.server.lock:
+                self.server.active += 1
+                self.server.peak = max(self.server.peak, self.server.active)
         try:
             if self.server.barrier and not self.path.startswith("/api/v1/tables/"):
                 try:
@@ -279,6 +286,11 @@ class DecisionHandler(BaseHTTPRequestHandler):
         if mode == "retry" and len(self.server.index_requests) == 1:
             self.send_response(429)
             self.send_header("Retry-After", "Sun, 06 Nov 1994 08:49:37 GMT")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if mode == "unavailable":
+            self.send_response(503)
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
@@ -1804,7 +1816,17 @@ class CliTests(unittest.TestCase):
             "--table-config", config, "--retries", "0", "-l", "STOP", code=2
         )
         self.assertEqual(result.stdout, b"a.py\n")
+        self.assertIn(b"IndexTemporarilyUnavailable", result.stderr)
         self.assertEqual(len(self.server.index_requests), 2)
+
+        self.server.index_mode = "unavailable"
+        self.server.index_requests = []
+        result = self.raw_cli(
+            "--table-config", config, "--retries", "0", "-l", "STOP", code=2
+        )
+        self.assertEqual(result.stdout, b"")
+        self.assertIn(b"IndexTemporarilyUnavailable", result.stderr)
+        self.assertEqual(len(self.server.index_requests), 1)
 
         config = self.table_config(
             [self.indexed_doc(f"{i}.py") for i in range(4)], page_size=2
@@ -1954,6 +1976,28 @@ class CliTests(unittest.TestCase):
                 if row[2].get("search_after")
             )
         )
+
+    def test_indexed_search_accepts_unknown_index_timestamp(self):
+        doc = self.indexed_doc("a.py")
+        del doc["indexed_at"]
+        config = self.table_config([doc])
+        result = self.raw_cli("--table-config", config, "-l", "STOP")
+        self.assertEqual(result.stdout, b"a.py\n")
+        self.server.mode = "exploration"
+        rendered = self.raw_cli(
+            "ask",
+            "retry enforcement",
+            "--table-config",
+            config,
+            "--model",
+            "fixture",
+            "--endpoint",
+            f"http://127.0.0.1:{self.server.server_port}/decisions",
+            "--broad",
+            "--no-cache",
+        ).stdout
+        self.assertIn(b" (indexed snapshot)", rendered)
+        self.assertNotIn(b"indexed_at=", rendered)
 
     def test_indexed_nested_contract_and_timestamp_sorting(self):
         docs = [self.indexed_doc("a.py"), self.indexed_doc("b.py")]
@@ -2210,22 +2254,12 @@ class CliTests(unittest.TestCase):
 
     def test_generated_differential_goldens(self):
         import differential
-        import platform
 
         manifest = json.loads(
             Path(__file__).with_name("generated_fixtures.json").read_text()
         )
-        host = platform.system().lower() + "-" + platform.machine()
         for index, case in enumerate(manifest["cases"]):
             source = base64.b64decode(case["input"])
-            # Pinned Linux x86 PCRE2 JIT visits intermediate UTF bytes on empty
-            # matches; native ARM references advance characters. Replay portable
-            # ASCII cases everywhere, and the full corpus on its oracle platform.
-            if (
-                manifest.get("platform", "linux-x86_64") != host
-                and not source.isascii()
-            ):
-                continue
             with self.subTest(index=index, args=case["args"]):
                 result = self.raw_cli(*case["args"], input=source, code=case["code"])
                 actual = (
@@ -2282,6 +2316,8 @@ class CliTests(unittest.TestCase):
         }
         self.env["HOME"] = str(self.root)
         self.env["XDG_CONFIG_HOME"] = str(self.root / "config")
+        # A host XDG override must not merge independent fixture caches.
+        self.env["XDG_CACHE_HOME"] = str(self.root / ".cache")
         self.server.asset_mode = None
         self.server.select_mode = None
         self.server.projected_asset_bytes = 0
@@ -3274,9 +3310,127 @@ class CliTests(unittest.TestCase):
         ]
         self.assertFalse(any(id.startswith("region-") for id in ids))
 
-    def test_pinned_pcre_empty_utf_platform_contract(self):
+    def test_nul_record_anchors_and_counts_across_read_paths(self):
+        # Frozen v16 expectations also run when ripgrep is not installed.
+        for engine in ("default", "pcre2", "auto"):
+            for data, pattern, count in (
+                (b"aa\r\n", "a|$", 3 if engine == "pcre2" else 2),
+                (b"aa\r\n\0", "a|$", 4 if engine == "pcre2" else 3),
+                (b"axb", "a|$", 1),
+                (b"axb", "$", 1),
+                (b"a\nb\0", "^b", 1 if engine == "pcre2" else 0),
+                (b"a\0b\0", "^b", 1),
+            ):
+                self.write("records", data)
+                for path in ("-", "records"):
+                    for mapping in ("--mmap", "--no-mmap"):
+                        with self.subTest(
+                            engine=engine, data=data, path=path, mapping=mapping
+                        ):
+                            result = self.raw_cli(
+                                "--engine",
+                                engine,
+                                "--null-data",
+                                mapping,
+                                "--count-matches",
+                                "--include-zero",
+                                pattern,
+                                path,
+                                input=data if path == "-" else None,
+                                code=0 if count else 1,
+                            )
+                            self.assertEqual(result.stdout, str(count).encode() + b"\0")
+        # A NUL record separator changes anchors, not the regex dot's LF policy.
+        self.assertEqual(
+            self.raw_cli("--null-data", "-o", ".", input=b"\n", code=1).stdout, b""
+        )
+
+    def test_nul_multiline_anchors_keep_engine_semantics(self):
+        for engine in ("default", "pcre2", "auto"):
+            for data, expected in (
+                (b"a\nb\0", 1),
+                (b"a\0b\0", 0 if engine == "pcre2" else 1),
+            ):
+                with self.subTest(engine=engine, data=data):
+                    r = self.raw_cli(
+                        "--engine",
+                        engine,
+                        "--null-data",
+                        "-U",
+                        "--count-matches",
+                        "--include-zero",
+                        "^b",
+                        input=data,
+                        code=0 if expected else 1,
+                    )
+                    self.assertEqual(r.stdout, str(expected).encode() + b"\0")
+        for data in (b"b\n", b"b\0"):
+            r = self.raw_cli("-P", "--null-data", "-o", r"b\Z", input=data)
+            self.assertEqual(r.stdout, b"b\0")
+
+    def test_nul_multiline_regular_subject_boundaries(self):
+        for engine in ("default", "auto", "pcre2"):
+            for pattern, count in (
+                ("a|$", 1),
+                ("$", 0),
+                ("^b", 0 if engine == "pcre2" else 1),
+            ):
+                with self.subTest(engine=engine, pattern=pattern):
+                    r = self.raw_cli(
+                        "--engine",
+                        engine,
+                        "--null-data",
+                        "-U",
+                        "--count-matches",
+                        "--include-zero",
+                        pattern,
+                        input=b"a\0b\0",
+                        code=0 if count else 1,
+                    )
+                    self.assertEqual(r.stdout, str(count).encode() + b"\0")
+        # Captures are translated back into the full source's byte coordinates.
+        r = self.raw_cli(
+            "--null-data",
+            "-U",
+            "-o",
+            "-r",
+            "[${id}]",
+            r"^(?P<id>b)",
+            input=b"a\0b\0b\0",
+        )
+        self.assertEqual(r.stdout, b"[b]\0[b]\0")
+        r = self.raw_cli("--null-data", "-U", "--json", r"^b", input=b"a\0b\0b\0")
+        matches = [
+            json.loads(line)["data"]
+            for line in r.stdout.splitlines()
+            if json.loads(line)["type"] == "match"
+        ]
+        self.assertEqual([m["absolute_offset"] for m in matches], [2, 4])
+        self.assertEqual([m["submatches"][0]["start"] for m in matches], [0, 0])
+
+    def test_nul_records_isolate_capture_context(self):
+        for pattern in ("^b", r"(?-m)^b", r"\Ab"):
+            for flags, expected in (
+                (["-o"], b"b\0"),
+                (["--count-matches"], b"1\0"),
+                (["-r", "[$0]"], b"[b]\0"),
+            ):
+                with self.subTest(pattern=pattern, flags=flags):
+                    r = self.raw_cli(
+                        "-P", "--null-data", *flags, pattern, input=b"a\0b\0"
+                    )
+                    self.assertEqual(r.stdout, expected)
+        for pattern in (r"(?<=\x00)b", r"(?<=a\x00)b"):
+            self.assertEqual(
+                self.raw_cli(
+                    "-P", "--null-data", "-o", pattern, input=b"a\0b\0", code=1
+                ).stdout,
+                b"",
+            )
+
+    def test_pcre_empty_utf_iteration_is_bytewise_across_platforms(self):
         self.write("pinned-utf.txt", "éΣ\naéa\n")
-        count = b"10\n" if sys.platform.startswith("linux") else b"7\n"
+        count = b"10\n"
         self.assertEqual(
             self.raw_cli("-P", "--count-matches", "", "pinned-utf.txt").stdout, count
         )
@@ -4215,6 +4369,7 @@ class CliTests(unittest.TestCase):
 
     def test_media_cross_parent_projection_coalescing_and_stable_delivery(self):
         config = self.visual_parents(count=20)
+        self.server.measure_provider_work = True
         args = [
             *self.decision_args(),
             "--media=images",
@@ -4245,6 +4400,7 @@ class CliTests(unittest.TestCase):
         )
         self.server.requests.clear()
         self.server.index_requests.clear()
+        self.server.peak = 0
         self.server.delay = 0.02
         try:
             streamed = self.raw_cli(*args, "--decision-transport=single", "--no-rank")

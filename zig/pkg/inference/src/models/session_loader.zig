@@ -18,6 +18,7 @@
 //! this owner selects artifacts, constructs/prepares a session, and transfers
 //! its retained lease only after all post-construction checks have succeeded.
 const std = @import("std");
+const platform = @import("antfly_platform");
 const backends = @import("../backends/backends.zig");
 pub const ModelSource = @import("model_source.zig").ModelSource;
 pub const PublishedArtifacts = @import("../registry/published_artifacts.zig").PublishedArtifacts;
@@ -420,11 +421,18 @@ fn loadPreferredWithArtifactsImpl(
             defer loaded.deinit();
             if (control) |active| try active.check();
             if (managed_admission) {
-                if (loaded.session.executionCapabilities().measured_resident_weights) |weight_bytes| {
+                const measured = loaded.session.executionCapabilities().measured_resident_weights orelse session_factory.getEagerCudaMediaResidentBytes(loaded.session);
+                if (measured) |weight_bytes| {
                     const construction_bytes = resident_amounts.backend_weight_bytes;
-                    resident_amounts.backend_weight_bytes = try session_factory.retainedCudaMirrorWeightBytes(construction_bytes, weight_bytes);
-                    std.log.info("cuda_eager_weight_residency construction_bytes={d} measured_weight_bytes={d} retained_weight_bytes={d}", .{
-                        construction_bytes, weight_bytes, resident_amounts.backend_weight_bytes,
+                    resident_amounts.backend_weight_bytes = switch (backend) {
+                        .cuda => try session_factory.retainedCudaMirrorWeightBytes(construction_bytes, weight_bytes),
+                        else => if (weight_bytes > 0 and weight_bytes <= construction_bytes)
+                            weight_bytes
+                        else
+                            return error.ResourceLimitExceeded,
+                    };
+                    std.log.info("model_weight_residency model_key={x} backend={s} construction_bytes={d} measured_weight_bytes={d} retained_weight_bytes={d}", .{
+                        std.hash.Wyhash.hash(0, model_dir), @tagName(backend), construction_bytes, weight_bytes, resident_amounts.backend_weight_bytes,
                     });
                 }
                 if (serving_floor) |floor| session_factory.configureReservedGenerationWorkspace(
@@ -447,6 +455,8 @@ fn loadPreferredWithArtifactsImpl(
                 model_resident.host_weight_bytes = try std.math.sub(usize, model_resident.host_weight_bytes, mapped_host_bytes);
                 try lease.retain(model_resident);
             }
+            if (platform.env.getenvBool("ANTFLY_INFERENCE_MEMORY_TRACE"))
+                session_factory.traceCudaMemoryPhase(loaded.session, std.hash.Wyhash.hash(0, model_dir), .load, .{});
             return loaded.take();
         } else |err| {
             std.log.warn("loadModel({s}) backend {s} failed: {s}", .{ model_dir, @tagName(backend), @errorName(err) });
@@ -807,7 +817,7 @@ pub const BoundDirectoryManifest = struct {
                 } else self.allocator.free(path);
             }
         }
-        if (result.manifest.isInkling2()) {
+        if (result.manifest.isInkling2() and !result.manifest.usesGgufWeights()) {
             const inkling = @import("../architectures/inkling2_checkpoint.zig");
             const index = result.manifest.safetensors_index_path orelse return error.NoModelFileFound;
             try proof.artifacts().verifyPath(index);
@@ -957,7 +967,7 @@ pub const BoundModelSource = struct {
         if (self.kind != .directory) return self.view();
         const directory = &self.directory_manifest.?;
         const man = &directory.manifest;
-        if (man.isInkling2() and backend != .cuda) return null;
+        if (man.isInkling2() and backend != .metal and (backend != .cuda or man.usesGgufWeights())) return null;
         if (backend == .wasm or !manifestHasNativeAssets(man.*)) {
             if (man.onnx_path) |selected| {
                 if (self.onnx_binding == null) {

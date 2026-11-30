@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -252,8 +253,8 @@ test "CUDA paged relative attention reads staged BF16 cache with GQA sink and ga
     for ([_]kv.Group{ .full, .sliding }) |group| {
         var ids: [32]u32 = undefined;
         const binding = try cache.stagedView(.{ .group = group, .slot = 0 }, &ids);
-        if (group == .sliding) try std.testing.expect(binding.first_page > 0);
-        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.page_count]));
+        if (group == .sliding) try std.testing.expect(binding.range.first_page > 0);
+        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.range.page_count]));
         defer pages.free(&ctx);
         const geometry: attention.Query = .{
             .rows = rows,
@@ -264,7 +265,7 @@ test "CUDA paged relative attention reads staged BF16 cache with GQA sink and ga
             .relative_extent = relative_extent,
             .score_scale = model_scale,
         };
-        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.visible_start, binding.visible_end));
+        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.range.visible_start, binding.range.visible_end));
         defer scratch.free(&ctx);
         var request: attention.Request = .{
             .geometry = geometry,
@@ -406,10 +407,10 @@ test "CUDA paged relative attention shares page translations with exact scalar G
     defer ctx.destroyProfileEventPair(pair);
     for ([_]kv.Group{ .full, .sliding }) |group| {
         const binding = try cache.stagedView(.{ .group = group, .slot = 0 }, &ids);
-        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.page_count]));
+        var pages = try upload(&ctx, std.mem.sliceAsBytes(ids[0..binding.range.page_count]));
         defer pages.free(&ctx);
         const geometry: attention.Query = .{ .rows = count, .start = start, .q_heads = q_heads, .kv_heads = kv_heads, .relative_extent = bias_extent, .score_scale = model_scale, .window = if (group == .sliding) window else 0 };
-        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.visible_start, binding.visible_end));
+        var scratch = try buffer.DeviceBuffer.alloc(&ctx, try attention.scratchBytes(geometry, binding.range.visible_start, binding.range.visible_end));
         defer scratch.free(&ctx);
         var request: attention.Request = .{ .geometry = geometry, .kv = binding, .device_page_ids = pages, .query = q_device, .relative = relative_device, .sinks = sink_device, .gate = gate_device, .scratch = scratch, .output = result };
         var times: [variants]u64 = undefined;

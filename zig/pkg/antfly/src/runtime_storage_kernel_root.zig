@@ -83,10 +83,12 @@ comptime {
     exportInternal(&storage_kernel_exports.storageOwnerContextCreate, "antfly_storage_context_create");
     exportInternal(&storage_kernel_exports.storageOwnerContextCreateWithRuntime, "antfly_storage_context_create_with_runtime");
     exportInternal(&storage_kernel_exports.storageOwnerContextDestroy, "antfly_storage_context_destroy");
+    exportInternal(&storage_kernel_exports.storageOwnerContextStopPhysicalMaintenance, "antfly_storage_context_stop_physical_maintenance");
     exportInternal(&storage_kernel_exports.storageContextAttachInferenceProvider, "antfly_storage_context_attach_inference_provider");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureSecrets, "antfly_storage_context_configure_secrets");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureNativeQueries, "antfly_storage_context_configure_native_queries");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureInferenceDefaults, "antfly_storage_context_configure_inference_defaults");
+    exportInternal(&storage_kernel_exports.storageOwnerContextConfigureInferenceConnections, "antfly_storage_context_configure_inference_connections");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureRemoteContentSource, "antfly_storage_context_configure_remote_content_source");
     exportInternal(&storage_kernel_exports.storageOwnerContextConfigureRemoteContentSecurity, "antfly_storage_context_configure_remote_content_security");
     exportInternal(&storage_kernel_exports.storageOwnerContextMetrics, "antfly_storage_context_metrics");

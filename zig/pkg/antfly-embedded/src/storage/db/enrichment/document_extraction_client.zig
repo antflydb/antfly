@@ -92,6 +92,8 @@ fn cloneUnit(alloc: Allocator, unit: extraction.Unit) !extraction.Unit {
     errdefer if (out.ocr_output_quality) |value| alloc.free(value);
     out.extraction_warning = try dupeOptional(alloc, unit.extraction_warning);
     errdefer if (out.extraction_warning) |value| alloc.free(value);
+    out.tables_json = try dupeOptional(alloc, unit.tables_json);
+    errdefer if (out.tables_json) |value| alloc.free(value);
     out.page_label = try dupeOptional(alloc, unit.page_label);
     errdefer if (out.page_label) |value| alloc.free(value);
     out.transcript_spans = if (unit.transcript_spans.len == 0) &.{} else try alloc.dupe(extraction.TranscriptSpan, unit.transcript_spans);

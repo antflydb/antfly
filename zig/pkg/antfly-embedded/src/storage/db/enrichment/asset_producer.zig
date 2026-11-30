@@ -37,6 +37,7 @@ pub const InvocationContext = struct {
     expected_model_revision: ?[32]u8 = null,
     document_checkpoints: ?@import("antfly_readers").document_rpc.Factory = null,
     progress: ?request_context.ProgressSink = null,
+    retry_after_ms: ?*?u64 = null,
 
     pub fn check(self: InvocationContext) !void {
         try self.cancellation.check();

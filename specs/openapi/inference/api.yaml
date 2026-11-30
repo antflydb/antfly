@@ -3084,6 +3084,14 @@ components:
           minimum: 1
           maximum: 8192
           example: 256
+        cache_dtype:
+          type: string
+          enum: [f16, polar4, turbo3]
+          description: |
+            Optional attention cache format for a native LightOnOCR-3 image reader.
+            The default is selected by the model and backend. The experimental
+            polar4 and turbo3 formats require supported CUDA attention geometry.
+            They reduce cache memory and can change the extracted text.
     TextRegion:
       type: object
       required:
@@ -3119,8 +3127,7 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: "#/components/schemas/DocumentTable"
           description: Tables owned by this region, including cells and provenance.
         fields:
           type: object
@@ -3144,6 +3151,62 @@ components:
         label:
           type: string
           description: Semantic label from layout analysis (e.g., text, title, table)
+    DocumentTableCell:
+      type: object
+      required: [row, column, text]
+      properties:
+        row: {type: integer, minimum: 0}
+        column: {type: integer, minimum: 0}
+        row_span: {type: integer, minimum: 1, default: 1}
+        column_span: {type: integer, minimum: 1, default: 1}
+        text: {type: string, description: Literal transcription or displayed cell text.}
+        header: {type: boolean}
+        formula: {type: string}
+        shared_formula_id:
+          x-go-type-skip-optional-pointer: false
+          type: integer
+          minimum: 0
+          description: Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+        value:
+          description: Native worksheet scalar or cached formula result.
+          oneOf:
+            - {type: string}
+            - {type: number, format: double}
+            - {type: boolean}
+        bbox:
+          type: array
+          nullable: true
+          minItems: 4
+          maxItems: 4
+          items: {type: number}
+    DocumentTable:
+      type: object
+      required: [id, rows, columns, cells]
+      properties:
+        id: {type: integer, minimum: 0}
+        rows: {type: integer, minimum: 1}
+        columns: {type: integer, minimum: 1}
+        cells:
+          type: array
+          items: {$ref: '#/components/schemas/DocumentTableCell'}
+        origin: {type: string, enum: [native, transcription, interpretation, derived, estimated]}
+        region_id: {type: integer, minimum: 0, nullable: true, x-go-type-skip-optional-pointer: false}
+        projection: {type: boolean}
+    DocumentMarkupBlock:
+      type: object
+      required: [kind, start, end]
+      properties:
+        kind: {type: string, enum: [heading, paragraph, list, table, code]}
+        start: {type: integer, minimum: 0, description: Inclusive UTF-8 byte offset in text.}
+        end: {type: integer, minimum: 0, description: Exclusive UTF-8 byte offset in text.}
+        table_id: {type: integer, minimum: 0, x-go-type-skip-optional-pointer: false}
+        grounding_label: {type: string, description: Original reader-supplied region label.}
+        bbox_1000:
+          type: array
+          description: Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom).
+          minItems: 4
+          maxItems: 4
+          items: {type: integer, minimum: 0, maximum: 1000}
     ReadResult:
       type: object
       required:
@@ -3197,9 +3260,11 @@ components:
         tables:
           type: array
           items:
-            type: object
-            additionalProperties: true
+            $ref: "#/components/schemas/DocumentTable"
           description: Tables and cells in source coordinates with provenance.
+        blocks:
+          type: array
+          items: {$ref: "#/components/schemas/DocumentMarkupBlock"}
         findings:
           type: array
           items:
@@ -4247,6 +4312,8 @@ components:
             - int8
             - fp8
             - int4
+            - polar4
+            - turbo3
           description: |
             inference-native KV cache quantization format. Lower precision reduces memory usage but may
             affect generation quality. Default auto-selects based on backend (f16 for GPU, f32 for CPU).

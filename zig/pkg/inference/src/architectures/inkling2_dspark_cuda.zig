@@ -1,5 +1,17 @@
 // Copyright 2026 Antfly, Inc.
 // SPDX-License-Identifier: Apache-2.0
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
 //! DSpark block drafter for the released Inkling 2 Mini checkpoint.
 const std = @import("std");
@@ -114,6 +126,8 @@ fn alloc(ctx: *Context, len: usize) !DeviceBuffer {
     return DeviceBuffer.allocWithPurpose(ctx, len, .command_workspace);
 }
 
+const feature_stage_count = 4;
+
 pub const Draft = struct {
     ctx: *Context,
     shared: SharedWeights,
@@ -124,7 +138,7 @@ pub const Draft = struct {
     taps: [3]u8,
     capacity: u32 = 0,
     max_capacity: u32,
-    stage: [4]DeviceBuffer = @splat(.{}),
+    stage: [feature_stage_count]DeviceBuffer = @splat(.{}),
     mix_weights: [4][4]f32 = undefined,
     layers: [num_layers]Buffers(LayerWeight) = @splat(@splat(.{})),
     kv: [num_layers][2]DeviceBuffer = @splat(@splat(.{})),
@@ -289,6 +303,10 @@ pub const Draft = struct {
             plane.* = try DeviceBuffer.allocWithPurpose(ctx, requestKvBytes(capacity) / (num_layers * 2), .kv_state);
         };
         self.capacity = capacity;
+    }
+
+    pub fn requestWorkspaceBytes(feature_rows: u32) usize {
+        return (feature_stage_count + 1) * @as(usize, feature_rows) * width * 2;
     }
 
     pub fn requestKvBytes(capacity: u32) usize {

@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -28,7 +29,7 @@ const Matvec = embedded.EmbeddedModule(struct {
     pub const image = embedded.profile(catalog.routed_block_scaled_matvec).image;
 }, catalog.routed_block_scaled_matvec_entries);
 
-pub const Format = enum { nvfp4, mxfp8 };
+pub const Format = @import("antfly_tile").native_projection.BlockScaledFormat;
 pub const ActivationPrecision = enum { block_scaled, bf16 };
 const small_grouped_routes = 128;
 const medium_grouped_routes = 512;
@@ -132,18 +133,15 @@ const threads = 128;
 const columns_per_block = threads / 32;
 
 fn validate(r: Request) !void {
-    const block_values: u32 = if (r.format == .nvfp4) 16 else 32;
-    if (r.rows == 0 or r.rows > 65535 or r.in_dim == 0 or r.in_dim % block_values != 0 or
-        r.out_dim == 0 or r.expert_count == 0) return error.InvalidShape;
-    const elements_per_row: usize = if (r.format == .nvfp4) r.in_dim / 2 else r.in_dim;
-    const scales_per_row: usize = r.in_dim / block_values;
+    if (r.rows == 0 or r.rows > 65535 or r.out_dim == 0 or r.expert_count == 0) return error.InvalidShape;
+    const layout = try r.format.row(r.in_dim);
     const weight_rows = try std.math.mul(usize, r.expert_count, r.out_dim);
     const output_values = try std.math.mul(usize, r.rows, r.out_dim);
     const lengths = [7]usize{
-        try std.math.mul(usize, r.rows, elements_per_row),
-        try std.math.mul(usize, r.rows, scales_per_row),
-        try std.math.mul(usize, weight_rows, elements_per_row),
-        try std.math.mul(usize, weight_rows, scales_per_row),
+        try std.math.mul(usize, r.rows, layout.values_bytes),
+        try std.math.mul(usize, r.rows, layout.scales_bytes),
+        try std.math.mul(usize, weight_rows, layout.values_bytes),
+        try std.math.mul(usize, weight_rows, layout.scales_bytes),
         try std.math.mul(usize, r.rows, @sizeOf(u32)),
         if (r.format == .nvfp4) try std.math.mul(usize, r.rows, @sizeOf(f32)) else 0,
         try std.math.mul(usize, output_values, @sizeOf(u16)),
@@ -304,6 +302,7 @@ pub const Module = struct {
     /// Reorder owned packed checkpoint tensors into contiguous Tensor Core
     /// fragments once at residency time. Both buffers retain their byte size.
     pub fn interleaveWeights(self: *Module, ctx: *Context, weights: *PackedWeights, format: Format, k: u32, n: u32, experts: u32) !void {
+        if (format == .q8_0) return error.UnsupportedWeightFormat;
         const group: u32 = if (format == .nvfp4) 64 else 32;
         if (weights.interleaved or !sm120(ctx) or k == 0 or k % group != 0 or n == 0 or n % 16 != 0 or experts == 0) return;
         if (weights.values.borrowed or weights.scales.borrowed) return error.InvalidShape;
@@ -336,6 +335,7 @@ pub const Module = struct {
     }
 
     fn projectBlockScaled(self: *Module, ctx: *Context, r: Request, grouped: GroupedRoutes) !void {
+        if (r.format == .q8_0) return error.UnsupportedWeightFormat;
         try validate(r);
         if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
         const routed = if (grouped.table.ptr != 0) grouped.table else r.expert_ids;
@@ -379,6 +379,7 @@ pub const Module = struct {
         try self.program.launch(ctx, switch (r.format) {
             .nvfp4 => .nvfp4,
             .mxfp8 => .mxfp8,
+            .q8_0 => unreachable,
         }, columns, r.rows, threads, &args);
     }
 
@@ -389,6 +390,7 @@ pub const Module = struct {
     }
 
     fn projectBf16(self: *Module, ctx: *Context, r: Bf16Request, grouped: GroupedRoutes, swiglu: ?WeightedSwiGlu) !void {
+        if (r.format == .q8_0) return error.UnsupportedWeightFormat;
         const fp4 = r.format == .nvfp4;
         const tile_width: u32 = if (fp4) 64 else 32;
         const scale_group: u32 = if (fp4) 16 else 32;

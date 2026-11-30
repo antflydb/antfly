@@ -368,6 +368,23 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    alloc.free(admitted.enrichment_json);
+    return admitted.indexes_json;
+}
+
+pub const AdmittedEnrichment = struct {
+    indexes_json: []u8,
+    enrichment_json: []u8,
+};
+
+pub fn addEnrichmentWithProviderBinding(
+    alloc: std.mem.Allocator,
+    current_indexes_json: []const u8,
+    enrichment_name: []const u8,
+    enrichment_json: []const u8,
+    binding: ?@import("httpx").EquivalentRoute,
+) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
@@ -386,8 +403,11 @@ pub fn addEnrichmentToTableIndexesJson(
     const inherited_producer = try inheritedInlineEmbeddingProducerAlloc(alloc, root, enrichment_name, config.value);
     defer if (inherited_producer) |value| alloc.free(value);
     if (inherited_producer) |value| try config.value.object.put(config.arena.allocator(), "producer_json", .{ .string = value });
+    if (binding) |b| try @import("enrichment_catalog_update.zig").reuseProducer(config.arena.allocator(), root, enrichment_name, &config.value, .{ .logical = b.logical, .transport = b.transport });
     _ = @import("enrichment_catalog_update.zig").replaceInline(root, enrichment_name, config.value);
 
+    const admitted_json = try std.json.Stringify.valueAlloc(alloc, config.value, .{});
+    errdefer alloc.free(admitted_json);
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -403,7 +423,7 @@ pub fn addEnrichmentToTableIndexesJson(
             wrote_enrichments = true;
             try appendJsonString(alloc, &out, "enrichments");
             try out.append(alloc, ':');
-            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, config.value);
+            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, admitted_json);
             continue;
         }
 
@@ -416,12 +436,12 @@ pub fn addEnrichmentToTableIndexesJson(
         if (!first) try out.append(alloc, ',');
         try appendJsonString(alloc, &out, "enrichments");
         try out.appendSlice(alloc, ":[");
-        try appendJsonValue(alloc, &out, config.value);
+        try out.appendSlice(alloc, admitted_json);
         try out.append(alloc, ']');
     }
 
     try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
+    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json };
 }
 
 pub fn removeEnrichmentFromTableIndexesJson(
@@ -556,7 +576,15 @@ pub fn validateArtifactEnrichmentsForTableIndexesJson(
     alloc: std.mem.Allocator,
     indexes_json: []const u8,
 ) !void {
-    const enrichments = try collectArtifactEnrichmentsFromTableIndexesJson(alloc, indexes_json);
+    return validateArtifactEnrichmentsForTableIndexesJsonWithOptions(alloc, indexes_json, .{});
+}
+
+pub fn validateArtifactEnrichmentsForTableIndexesJsonWithOptions(
+    alloc: std.mem.Allocator,
+    indexes_json: []const u8,
+    options: managed_embedder.InitOptions,
+) !void {
+    const enrichments = try collectArtifactEnrichmentsFromTableIndexesJsonWithOptions(alloc, indexes_json, options);
     defer db_mod.types.freeEnrichmentConfigs(alloc, enrichments);
     try validateArtifactEnrichmentConfigs(alloc, enrichments);
 
@@ -1803,7 +1831,7 @@ fn appendEnrichmentArrayWithReplacement(
     out: *std.ArrayListUnmanaged(u8),
     value: std.json.Value,
     enrichment_name: []const u8,
-    replacement: std.json.Value,
+    replacement_json: []const u8,
 ) !void {
     if (value != .array) return error.InvalidTableIndexMetadata;
     try out.append(alloc, '[');
@@ -1815,7 +1843,7 @@ fn appendEnrichmentArrayWithReplacement(
         try appendJsonValue(alloc, out, item);
     }
     if (!first) try out.append(alloc, ',');
-    try appendJsonValue(alloc, out, replacement);
+    try out.appendSlice(alloc, replacement_json);
     try out.append(alloc, ']');
 }
 
@@ -4502,10 +4530,17 @@ fn appendIndexReadinessStatus(
     // revoke an already admitted immutable snapshot. Load/repair failures have
     // their own active-generation fence; enrichment uses the exact serving
     // snapshot proof so threshold waits can still consume published results.
+    const full_text_serviceable = index_type == .full_text and
+        (active_generation_serviceable or
+            (observation.observation_available and consumerCheckpointComplete(item) and
+                !repair_blocks_queryable));
     const serving_failed = aggregate_query_blocked or
         ((terminal_load_failure or repair_failed) and
             (!active_generation_serviceable or repair_blocks_queryable)) or
-        (terminal_enrichment_failure and !serving_snapshot_ready);
+        // A producer supervisor failure still leaves a valid full-text
+        // checkpoint readable. Storage/load and repair admission above own
+        // serving failures; producer failures own extraction completeness.
+        (terminal_enrichment_failure and !serving_snapshot_ready and !full_text_serviceable);
     const publication_pending = incarnation_current and
         (!consumerCheckpointComplete(item) or (index_type == .embeddings and
             (replay_target_sequence > replay_applied_sequence or artifact_publish_pending or !serving_snapshot_ready)));
@@ -4522,6 +4557,11 @@ fn appendIndexReadinessStatus(
     // from repair lifecycle or result count here.
     const partial_generation_serviceable = if (index_type == .embeddings)
         serving_snapshot_ready
+    else if (index_type == .full_text)
+        // Full-text reads the existing checkpoint while producers and replay
+        // advance. Source coverage gates completion, not that read path. The
+        // common evaluator still requires a fresh, matching shard observation.
+        full_text_serviceable
     else
         active_generation_serviceable;
     const completion_fences = IndexCompletionFences{
@@ -5271,6 +5311,69 @@ fn consumerTests() type {
     const test_owner_root = @import("antfly_source_root");
     if (@hasDecl(test_owner_root, "implementation_tests_only") and test_owner_root.implementation_tests_only) return struct {};
     const Suite = struct {
+        test "full-text queryability is independent of source extraction coverage" {
+            const a = std.testing.allocator;
+            const metadata: runtime_status.RuntimeStatusMetadata = .{ .source = .live_writer_publish, .freshness = .fresh };
+            var sources = [_]db_mod.types.IndexSourceReplayStatus{.{ .artifact_name = "pages", .published_sequence = 9, .target_sequence = 9, .producer_complete = false, .repair_summary_ready = true, .observation_count = 1 }};
+            var item: db_mod.types.DBIndexStats = .{
+                .name = "text",
+                .kind = .full_text,
+                .coverage_generation = 7,
+                .coverage_config_hash = 41,
+                .coverage_identity_ready = true,
+                .replay_applied_sequence = 9,
+                .replay_target_sequence = 9,
+                .projection_checkpoint_status = "clean",
+                .source_replay = &sources,
+            };
+            var encoded: std.ArrayListUnmanaged(u8) = .empty;
+            defer encoded.deinit(a);
+            // Empty and nonempty full-text snapshots are both valid. Neither
+            // cardinality nor a producer's terminal failure is read admission.
+            for ([_]u64{ 0, 25 }) |count| {
+                item.doc_count = count;
+                for ([_]bool{ false, true }) |failed| {
+                    sources[0].failed = failed;
+                    encoded.clearRetainingCapacity();
+                    try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+                    try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":true,\"complete\":false,\"sources\":[{\"artifact\":\"pages\",\"complete\":false}]}}", encoded.items);
+                }
+            }
+            // Even a failed producer supervisor cannot revoke a readable
+            // full-text checkpoint. It does keep source completion failed.
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, .{ .enabled = true, .worker_failed = true }, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":true,\"complete\":false}}", encoded.items);
+            // Preserve the existing serving proof for a repair retaining its
+            // old checkpoint while the candidate checkpoint is rebuilding.
+            var repairing = item;
+            repairing.index_lifecycle_work_class = .repair;
+            repairing.index_repair_status = .rebuilding;
+            repairing.index_repair_active_generation_serviceable = true;
+            repairing.projection_checkpoint_status = "rebuilding";
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, repairing, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":true,\"complete\":false}}", encoded.items);
+            // New replay work changes the desired cut, not the readability of
+            // the existing full-text checkpoint.
+            item.replay_target_sequence = 10;
+            item.replay_catch_up_required = true;
+            encoded.clearRetainingCapacity();
+            try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, item, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, true);
+            try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":true,\"complete\":false}}", encoded.items);
+            // Serviceability does not override physical publication, stale
+            // observations, a missing runtime, or a different definition.
+            for (0..4) |fault| {
+                var unavailable = item;
+                if (fault == 0) unavailable.runtime_observation_stale = true;
+                if (fault == 1) unavailable.coverage_generation = 6;
+                if (fault == 2) unavailable.projection_checkpoint_status = "rebuilding";
+                encoded.clearRetainingCapacity();
+                try appendSingleIndexRuntimeStatus(a, &encoded, .full_text, unavailable, 1, .strict, false, 7, 41, .{}, null, null, null, .{}, metadata, fault != 3);
+                try ant_json.testing.expectSubsetJsonText(a, "{\"readiness\":{\"queryable\":false,\"complete\":false}}", encoded.items);
+            }
+        }
+
         test "public media pass admits named outputs from model chunks (#1210)" {
             const a = std.testing.allocator;
             const recipe =
@@ -8541,6 +8644,30 @@ fn consumerTests() type {
             defer std.testing.allocator.free(removed);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"memory_embed\"") == null);
             try std.testing.expect(std.mem.indexOf(u8, removed, "\"default\"") != null);
+        }
+
+        test "artifact replacement retains exact legacy producer bytes in the persisted catalog" {
+            const a = std.testing.allocator;
+            const pinned = "reader@bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            const old = "{ \"type\":\"document_extraction\", \"config\":{\"ocr\":{\"reader\":{\"model\":\"" ++ pinned ++ "\",\"provider\":\"antfly\",\"url\":\"https://public.test/ai/v1\"}}}}";
+            const declaration = .{ .name = "units", .kind = "asset", .field = "url", .producer_json = old };
+            const catalog = try std.json.Stringify.valueAlloc(a, .{ .text = .{ .type = "full_text", .enrichments = .{declaration} } }, .{});
+            defer a.free(catalog);
+            const new = "{\"type\":\"document_extraction\",\"config\":{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"" ++ pinned ++ "\"}}}}";
+            const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
+            defer a.free(replacement);
+            const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
+            defer a.free(result.indexes_json);
+            defer a.free(result.enrichment_json);
+            var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});
+            defer local.deinit();
+            try std.testing.expectEqualStrings(old, local.value.object.get("producer_json").?.string);
+            var reopened = try std.json.parseFromSlice(std.json.Value, a, result.indexes_json, .{});
+            defer reopened.deinit();
+            const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
+            for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {
+                try std.testing.expectEqualStrings(old, defs.array.items[0].object.get("producer_json").?.string);
+            }
         }
 
         test "artifact replacement repairs obsolete inline extraction without dropping its index" {

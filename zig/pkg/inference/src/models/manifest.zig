@@ -1663,7 +1663,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
     // embedders cannot silently fall back to symmetric raw-text behavior.
     if (try catalog.readOptional("model_manifest.json")) |manifest_bytes| {
         defer allocator.free(manifest_bytes);
-        try parseModelManifestJson(&manifest, allocator, manifest_bytes);
+        try parseDirectoryModelManifest(&manifest, allocator, manifest_bytes, if (catalog.receipt) |receipt| receipt.parsed.value.source else null);
     }
 
     if (try catalog.readOptional("antfly_inference_bundle.json")) |bundle_bytes| {
@@ -1780,7 +1780,7 @@ fn loadFromCatalog(allocator: std.mem.Allocator, catalog: *const ArtifactCatalog
 
 /// Load only the metadata needed to list a model in server discovery results.
 ///
-/// This intentionally avoids tokenizer parsing and GGUF metadata inspection. It
+/// This reads a GGUF architecture hint without parsing its tokenizer or tensor inventory. It
 /// still records enough artifact paths to hide obviously unloadable bundles and
 /// to expose text/image/audio listing metadata.
 pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const u8) !ModelManifest {
@@ -1792,6 +1792,8 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         defer direct.deinit();
         manifest.gguf_path = direct.takePath();
         manifest.managed_publication = if (direct.catalog.receipt) |receipt| receipt.publication_generation else null;
+        try applyListingGgufArchitecture(&manifest);
+        try applyImplicitModelTypeHints(&manifest, model_dir_path);
         return manifest;
     }
 
@@ -1835,7 +1837,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
         // Keep discovery and compatibility admission aligned with the full
         // loader. An invalid Antfly manifest must never be advertised as a
         // loadable model and then fail only when a session is created.
-        try parseModelManifestJson(&manifest, allocator, manifest_bytes);
+        try parseDirectoryModelManifest(&manifest, allocator, manifest_bytes, if (catalog.receipt) |receipt| receipt.parsed.value.source else null);
     }
 
     if (try catalog.readOptional("antfly_inference_bundle.json")) |bundle_bytes| {
@@ -1905,9 +1907,7 @@ pub fn loadListingFromDir(allocator: std.mem.Allocator, model_dir_path: []const 
     if (manifest.preprocessor_config_path == null) manifest.preprocessor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"preprocessor_config.json"}, &.{""});
     if (manifest.processor_config_path == null) manifest.processor_config_path = try findFileInSubdirs(allocator, &catalog, &.{"processor_config.json"}, &.{""});
     try fillAutoDetectedGgufPaths(&manifest, allocator, &catalog);
-    if (manifest.gguf_path != null and manifest.gguf_projector_path != null and manifest.config_model_arch.len == 0) {
-        manifest.gguf_generator_gemma4 = ggufMetadataIsGemma4(manifest.gguf_path.?);
-    }
+    try applyListingGgufArchitecture(&manifest);
 
     try applyImplicitSparseOutputLayout(&manifest, &catalog);
     try applySentenceTransformersTaskSidecars(&manifest, allocator, &catalog);
@@ -2512,6 +2512,14 @@ fn applyGgufTokenizerMetadata(
             if (manifest.config_model_arch.len == 0) {
                 manifest.config_model_arch = try allocator.dupe(u8, arch);
             }
+            if (std.mem.eql(u8, arch, "inkling2_loop")) {
+                inline for (.{ .{ "embedding_length", "hidden_size" }, .{ "context_length", "max_position_embeddings" }, .{ "block_count", "num_hidden_layers" }, .{ "expert_feed_forward_length", "intermediate_size" } }) |field| {
+                    if (view.getU64("inkling2_loop." ++ field[0])) |value| {
+                        if (std.math.cast(@TypeOf(@field(manifest, field[1])), value)) |geometry|
+                            @field(manifest, field[1]) = geometry;
+                    }
+                }
+            }
             if (std.mem.eql(u8, arch, "qwen3")) {
                 var key_buf: [64]u8 = undefined;
                 // Decoder GGUFs are not parsed by the BERT metadata reader.
@@ -2619,15 +2627,22 @@ fn artifactExists(
     return c_file.fileExistsInDirChecked(allocator, model_dir_path, relative_path);
 }
 
-fn ggufMetadataIsGemma4(path: []const u8) bool {
-    // Architecture metadata has no prescribed position. Skip unrelated values
-    // without materializing them; stop before tensor data, even for large files.
-    var region = c_file.MmapRegion.init(std.heap.smp_allocator, path) catch return false;
-    // Listing runs beside loaded models, whose pages must stay cached.
+fn applyListingGgufArchitecture(manifest: *ModelManifest) !void {
+    if (manifest.config_model_arch.len != 0 or !manifest.usesGgufWeights()) return;
+    const path = manifest.gguf_path orelse return;
+    // Inspect only the architecture key without materializing the tokenizer.
+    var region = c_file.MmapRegion.init(manifest.allocator, path) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
     region.preserveFileCacheOnDeinit();
     defer region.deinit();
-    const architecture = gguf_format.readArchitectureFromPrefix(region.data) orelse return false;
-    return std.mem.eql(u8, architecture, "gemma4");
+    const arch = gguf_format.readArchitectureFromPrefix(region.data) orelse return;
+    if (std.mem.eql(u8, arch, @import("../architectures/inkling2_checkpoint.zig").architecture)) {
+        manifest.config_model_arch = try manifest.allocator.dupe(u8, arch);
+    } else if (manifest.gguf_projector_path != null and std.mem.eql(u8, arch, "gemma4")) {
+        manifest.gguf_generator_gemma4 = true;
+    }
 }
 
 fn supportsGgufSentencePieceFallback(model_name: []const u8) bool {
@@ -3026,12 +3041,23 @@ test "decision architecture declaration requires a Laya ModernBERT config" {
     try std.testing.expect(!configDeclaresLaya(bad.value.object));
 }
 
+fn applyInklingContext(manifest: *ModelManifest, obj: std.json.ObjectMap) void {
+    const architecture = obj.get("model_type") orelse return;
+    if (architecture != .string or !std.mem.eql(u8, architecture.string, @import("../architectures/inkling2_checkpoint.zig").architecture)) return;
+    const text = obj.get("text_config") orelse return;
+    if (text != .object) return;
+    const value = text.object.get("model_max_length") orelse return;
+    const limit = jsonU32(value) orelse return;
+    if (limit > 0) manifest.max_position_embeddings = limit;
+}
+
 fn parseConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator, json_bytes: []const u8) !void {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json_bytes, .{});
     defer parsed.deinit();
 
     if (parsed.value != .object) return error.InvalidModelConfig;
     const obj = parsed.value.object;
+    applyInklingContext(manifest, obj);
     manifest.laya_declared = configDeclaresLaya(obj);
     const jina_v5_embedding_config = isJinaV5TextEmbeddingConfig(&obj);
     applyVisionTargetFromModelConfig(manifest, obj);
@@ -3289,6 +3315,7 @@ fn parseListingConfigJson(manifest: *ModelManifest, allocator: std.mem.Allocator
 
     if (parsed.value != .object) return error.InvalidModelConfig;
     const obj = parsed.value.object;
+    applyInklingContext(manifest, obj);
     manifest.laya_declared = configDeclaresLaya(obj);
     applyVisionTargetFromModelConfig(manifest, obj);
 
@@ -4326,6 +4353,42 @@ fn applyFlorence2GgufBundle(
     if (manifest.config_model_arch.len > 0) allocator.free(manifest.config_model_arch);
     manifest.config_model_arch = arch;
     arch = "";
+}
+
+const legacy_inkling_pull_manifest = "{\"type\":\"generator\",\"tasks\":[\"generate\"],\"inputs\":[\"text\"]}";
+
+fn parseDirectoryModelManifest(manifest: *ModelManifest, allocator: std.mem.Allocator, bytes: []const u8, source: ?@import("../registry/managed_receipt.zig").DownloadSource) !void {
+    try parseModelManifestJson(manifest, allocator, bytes);
+    // Early managed pulls omitted the vision tower from synthesized inputs.
+    // Preserve the published receipt and any explicitly authored manifests.
+    const origin = source orelse return;
+    if (manifest.isInkling2() and std.mem.eql(u8, origin.owner, "thinkingmachines") and
+        std.mem.eql(u8, origin.name, "Inkling-2-Mini") and
+        std.mem.eql(u8, bytes, legacy_inkling_pull_manifest))
+        try setManifestInputs(allocator, manifest, &.{ "text", "image" });
+}
+
+test "Inkling directory metadata repairs legacy managed pulls" {
+    const a = std.testing.allocator;
+    const architecture = @import("../architectures/inkling2_checkpoint.zig").architecture;
+    var local: ModelManifest = .{ .allocator = a };
+    defer local.deinit();
+    const config = try std.json.Stringify.valueAlloc(a, .{
+        .model_type = architecture,
+        .text_config = .{ .model_max_length = 1048576 },
+    }, .{});
+    defer a.free(config);
+    try parseListingConfigJson(&local, a, config);
+    try std.testing.expectEqual(@as(u32, 1048576), local.max_position_embeddings);
+    try parseDirectoryModelManifest(&local, a, legacy_inkling_pull_manifest, null);
+    try std.testing.expectEqual(@as(usize, 1), local.inputs.len);
+    try parseDirectoryModelManifest(&local, a, legacy_inkling_pull_manifest, .{
+        .owner = "thinkingmachines",
+        .name = "Inkling-2-Mini",
+        .variant = "safetensors",
+    });
+    try std.testing.expectEqual(@as(usize, 2), local.inputs.len);
+    try std.testing.expectEqualStrings("image", local.inputs[1]);
 }
 
 fn setManifestInputs(allocator: std.mem.Allocator, manifest: *ModelManifest, inputs: []const []const u8) !void {

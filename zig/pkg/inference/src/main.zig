@@ -80,9 +80,12 @@ const InferenceSettings = struct {
     prompt_cache: ?PromptCacheConfig = null,
 };
 
+const ReaderConfigs = std.json.ArrayHashMap(@FieldType(inference.server.NamedImageReader, "config"));
+
 const RunConfig = struct {
     resources: platform.resource_policy.Resources = .{},
     inference: InferenceSettings = .{},
+    readers: ReaderConfigs = .{},
 };
 
 const MemoryBudgetFields = std.EnumSet(std.meta.FieldEnum(inference.runtime.tier.memory.BudgetOverridesMib));
@@ -625,7 +628,10 @@ pub fn runServer(allocator: std.mem.Allocator, io: std.Io, args: []const []const
         .{ if (process_memory_resolution.value_mib == null and resource_policy.memory.max_bytes != 0) "config" else @tagName(process_memory_resolution.source), process_memory_limit_bytes },
     );
     const pjrt_policy = if (pjrt_configured) try pjrt_options.sessionOptions() else null;
+    const configured_readers = if (loaded_cfg) |parsed| try inference.server.NamedImageReader.collect(allocator, parsed.value.readers.map) else &.{};
+    defer allocator.free(configured_readers);
     var node_cfg = inference.server.NodeConfig{
+        .image_readers = configured_readers,
         .pjrt_memory_policy = if (pjrt_policy) |policy| policy.memory_policy else null,
         .pjrt_precision = pjrt_options.precision,
         .pjrt_gemm = pjrt_options.gemm,
@@ -1205,4 +1211,18 @@ test "run config preserves evictable preload retention" {
     const models = try preloadModelsFromConfig(std.testing.allocator, parsed.value.inference.preload);
     defer std.testing.allocator.free(models);
     try std.testing.expect(!models[0].pin);
+}
+
+test "standalone inference publishes configured OpenAI-compatible reader aliases" {
+    const allocator = std.testing.allocator;
+    const parsed = try parseRunConfig(allocator,
+        \\{"readers":{"lighton-quantized":{"provider":"openai","base_url":"http://127.0.0.1:18090/v1","model":"lighton-q4","prompt":"","max_tokens":8192}}}
+    );
+    defer parsed.deinit();
+    const readers = try inference.server.NamedImageReader.collect(allocator, parsed.value.readers.map);
+    defer allocator.free(readers);
+    try std.testing.expectEqual(@as(usize, 1), readers.len);
+    try std.testing.expectEqualStrings("lighton-quantized", readers[0].name);
+    try std.testing.expectEqualStrings("lighton-q4", readers[0].config.model.?);
+    try std.testing.expectEqualStrings("http://127.0.0.1:18090/v1", readers[0].config.base_url.?);
 }

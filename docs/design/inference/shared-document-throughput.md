@@ -72,6 +72,81 @@ their owning compiled-unit ABIs, so the data metrics endpoint does not report a
 host-side duplicate of their counters. Snapshot buffers follow existing owner
 buffer destruction contracts.
 
+## Inference memory accounting
+
+The dedicated inference worker exposes these gauges at `/ml/v1/metrics`.
+
+| Gauge | Measurement |
+| --- | --- |
+| `antfly_inference_admission_backend_{weight,kv,scratch}_bytes` | Outstanding inference leases, including estimated capacity for later request phases |
+| `antfly_inference_cuda_managed_live_bytes` | Outstanding process CUDA allocation quota, including in-flight driver allocations |
+| `antfly_inference_cuda_allocation_pending_bytes` | CUDA quota reserved before driver allocation succeeds |
+| `antfly_inference_cuda_allocated_bytes` | Live Antfly-owned CUDA allocation bytes confirmed by the driver |
+| `antfly_inference_cuda_allocated_{kv_state,model_cache,command_workspace,unclassified}_bytes` | Confirmed allocations grouped by the allocation owner's recorded purpose |
+
+Allocation purposes reflect physical buffer ownership. A shared workspace can
+serve several execution phases, and model transformations and base weights can
+appear in the unclassified bucket. The driver, vendor libraries, and other
+processes can also own device memory outside these counters. Use device-level
+telemetry for total usage. The admission and allocation gauges are sampled
+independently and cover different owners, so subtracting them is insufficient
+to estimate free device capacity. A failed allocation refunds pending quota,
+while a failed driver free retains its allocated charge until cleanup is
+confirmed.
+
+For a mixed OCR and transcription qualification, capture quiet, warmed, peak,
+and drained samples, including an interrupted OCR request. Record the model
+revision, page and audio completions, and phase timings from the same worker.
+Compare post-drain samples against the same warmed state and distinguish
+reusable model and workspace residency from memory retained by a request.
+
+### Mixed OCR and transcription admission
+
+Request limits bound the input and output of each request. The memory ledger
+bounds the sum of resident models and active work. These limits serve different
+purposes: a page can fit the configured output ceiling while current model or
+scratch residency prevents it from running.
+
+The memory controller coordinates a bounded FIFO for GPU Whisper window
+starts. A window that hits a temporary device limit can wait for a refund,
+subject to its caller deadline and a 60-second ceiling. While the queue is
+occupied, new LightOn GPU work cannot start, including a continuous-reader
+refill, a fixed cohort, or a serial read. Existing execution and retirement
+remain eligible. A queued window that reaches the head can keep its turn
+until its encoder and decoder owners retire. This keeps reader starts from
+taking the continuation headroom between those phases.
+If already-admitted OCR still holds capacity at decoder initialization, the
+head can wait on the same deadline and retry initialization with the encoder
+output still owned. A window that started without waiting can acquire the
+same protection when the queue is empty. If another waiter exists, the
+continuation returns capacity pressure and releases its encoder reservation
+instead of waiting for memory while holding it. A failed attempt releases
+its tentative decoder resources before waiting and consumes no output
+tokens. Waiters keep their order across retries, and cancellation removes
+the ticket. Cold model loads, allocations during token execution, and
+unrelated inference tasks retain their existing capacity contracts.
+
+The eager CUDA reader and transcriber can report their post-upload inventory
+to the load owner. The owner keeps the construction reservation until
+preparation completes, then retains the measured residency with the existing
+eager-weight margin. Lazy stores and independently packed owners retain their
+declared plans.
+
+Enable `ANTFLY_INFERENCE_MEMORY_TRACE` to sample model-context allocation
+counters and report the corresponding request plan at stage boundaries.
+Whisper reports decoder-private leases after initialization succeeds. The log
+uses a hashed model key. The allocation field includes concurrent
+requests using that context. A phase snapshot cannot attribute every buffer
+to a single request or establish the peak between samples. Use request-local
+capacity records for the exact blocking policy and device-level telemetry for
+memory outside owned buffers.
+
+Whisper releases the host mel tensor after the encoder returns. CUDA vision
+and encoder leases which still cover resident workspace stay charged until
+their backing is retired. Treat those leases as reduction candidates once the
+provider can prove that the workspace is no longer retained and that decode
+has continuation capacity.
+
 ## Reproduction and limits
 
 Run the native PDF orchestration smoke (real PDF parser/rendering, deterministic

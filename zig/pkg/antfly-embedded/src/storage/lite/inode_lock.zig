@@ -457,6 +457,17 @@ pub fn publishCommittedSequence(entry: *Entry, sequence: u64) void {
     }
 }
 
+/// A new handle may reuse a warm overlay after a peer replaced an unsealed
+/// suffix. Invalidate that suffix before consulting either replay watermark.
+pub fn observeRedoCut(entry: *Entry, io: Io, region: *const shared_lock_region.Region) u32 {
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    if (entry.redo_overlay_owner_pid == @as(u32, @bitCast(std.c.getpid()))) {
+        if (entry.redo_overlay) |*overlay| return overlay.observeCut(io, region);
+    }
+    return region.sealState().cut_generation;
+}
+
 /// This inode's latest known-durable commit sequence in this process (0 if
 /// nothing has published yet). See `publishCommittedSequence`.
 /// The highest sequence this process's shared redo overlay holds (its own

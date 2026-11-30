@@ -18,6 +18,7 @@ const Crc32 = @import("antfly_hash").Crc32;
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const platform_time = @import("antfly_platform").time;
+const documents = @import("antfly_documents");
 const reader_config = @import("antfly_reader_config");
 // The PDF package has a dedicated test artifact. Keeping it out of the already
 // large Antfly unit-test root prevents the Zig compiler and test process from
@@ -99,6 +100,14 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
             pub const CancellationProbe = struct {
                 context: ?*const anyopaque = null,
                 is_cancelled_fn: ?*const fn (?*const anyopaque) bool = null,
+
+                cancellation_error_fn: ?*const fn (?*const anyopaque, anyerror) anyerror = null,
+
+                pub fn classifyError(self: CancellationProbe, err: anyerror) anyerror {
+                    if (err != error.Canceled and err != error.Cancelled) return err;
+                    const classify = self.cancellation_error_fn orelse return err;
+                    return classify(self.context, err);
+                }
 
                 pub fn check(self: CancellationProbe) !void {
                     if (self.is_cancelled_fn) |is_cancelled| if (is_cancelled(self.context)) return error.Canceled;
@@ -493,6 +502,13 @@ pub fn failureStage(err: anyerror, fallback: []const u8) []const u8 {
 /// control flow while their bounded exact name remains available for durable
 /// diagnostics.
 pub fn failureStageFromErrorName(error_name: []const u8, fallback: []const u8) []const u8 {
+    if (std.mem.eql(u8, error_name, "PdfInspectionTimeout")) return "pdf_inspection";
+    if (std.mem.eql(u8, error_name, "PdfPreparationTimeout")) return "pdf_preparation";
+    if (std.mem.eql(u8, error_name, "PdfRenderTimeout")) return "pdf_page_render";
+    return deterministicPdfFailureStage(error_name, fallback);
+}
+
+pub fn deterministicPdfFailureStage(error_name: []const u8, fallback: []const u8) []const u8 {
     const stream_decode_errors = [_][]const u8{
         "InvalidFlateStream",          "MalformedLzw",         "MalformedPredictorData",
         "MalformedRunLength",          "MalformedAscii85",     "MalformedAsciiHex",
@@ -650,8 +666,11 @@ pub const PdfDecodeLimits = pdf.reader.DecodeLimits;
 /// A stack-owned monotonic deadline suitable for synchronous native PDF
 /// parsing and rendering. The owner must keep this value alive for as long as
 /// a reader holds the returned probe.
-pub const PdfRenderDeadline = struct {
+pub const PdfOperationDeadline = struct {
     deadline_ns: u64,
+    timeout_error: anyerror = error.PdfRenderTimeout,
+    inspection_page: ?usize = null,
+    owner: PdfCancellationProbe = .{},
 
     pub fn init(timeout_ms: u64) @This() {
         const timeout_ns = std.math.mul(u64, @max(timeout_ms, 1), std.time.ns_per_ms) catch std.math.maxInt(u64);
@@ -660,13 +679,62 @@ pub const PdfRenderDeadline = struct {
 
     fn isCancelled(context: ?*const anyopaque) bool {
         const self: *const @This() = @ptrCast(@alignCast(context orelse return true));
+        self.owner.check() catch return true;
         return platform_time.monotonicNs() >= self.deadline_ns;
     }
 
+    pub fn classifyError(self: *const @This(), err: anyerror) anyerror {
+        if (err != error.Canceled and err != error.Cancelled) return err;
+        const owner_outcome = self.owner.classifyError(err);
+        if (owner_outcome != err) return owner_outcome;
+        // A cancellation that outlived its operation must keep the owner's
+        // identity even when both clocks are now expired.
+        self.owner.check() catch return err;
+        return if (platform_time.monotonicNs() >= self.deadline_ns) self.timeout_error else err;
+    }
+
+    fn checkOwner(self: *const @This()) !void {
+        self.owner.check() catch |err| return self.owner.classifyError(err);
+    }
+
+    fn beginDownstream(self: *const @This()) !u64 {
+        try self.checkOwner();
+        const now = platform_time.monotonicNs();
+        if (now >= self.deadline_ns) return self.timeout_error;
+        return now;
+    }
+
+    fn endDownstream(self: *@This(), started_ns: u64) !void {
+        self.excludeDownstreamTime(started_ns, platform_time.monotonicNs());
+        try self.checkOwner();
+    }
+
+    fn excludeDownstreamTime(self: *@This(), started_ns: u64, finished_ns: u64) void {
+        // Keep the total inspection budget across pages. Only time spent
+        // outside the reader (e.g. in OCR) is excluded from that budget.
+        if (started_ns < self.deadline_ns)
+            self.deadline_ns +|= finished_ns -| started_ns;
+    }
+
+    fn cancellationError(raw: ?*const anyopaque, err: anyerror) anyerror {
+        const self: *const @This() = @ptrCast(@alignCast(raw orelse return err));
+        return self.classifyError(err);
+    }
+
     pub fn probe(self: *const @This()) PdfCancellationProbe {
-        return .{ .context = self, .is_cancelled_fn = isCancelled };
+        return .{ .context = self, .is_cancelled_fn = isCancelled, .cancellation_error_fn = cancellationError };
     }
 };
+
+test "PDF inspection budget excludes downstream time without replenishing work" {
+    var budget: PdfOperationDeadline = .{ .deadline_ns = 110, .timeout_error = error.PdfInspectionTimeout };
+    budget.excludeDownstreamTime(104, 204);
+    try std.testing.expectEqual(@as(u64, 210), budget.deadline_ns);
+    budget.excludeDownstreamTime(208, 308);
+    try std.testing.expectEqual(@as(u64, 310), budget.deadline_ns);
+    budget.excludeDownstreamTime(311, 411);
+    try std.testing.expectEqual(@as(u64, 310), budget.deadline_ns);
+}
 
 pub fn recordPdfRenderQualityWarningAlloc(alloc: Allocator, unit: *Unit, rendered: anytype) !void {
     if (rendered.quality == .native) return;
@@ -703,14 +771,19 @@ pub const PdfRenderSession = struct {
         return .{ .parsed = try pdf.reader.Reader.initWithDecodeLimitsAndCancellation(alloc, pdf_bytes, decode_limits, cancellation) };
     }
 
-    /// Build a task-local render session over a prepared document's immutable
-    /// xref, trailer, and page index. The prepared source must outlive this
-    /// session; mutable decode caches and diagnostics remain independently
-    /// owned by `alloc`. The caller must finish `prepareForBatchRendering`
-    /// before publishing the source to other task executors.
-    pub fn initFromPrepared(alloc: Allocator, source: *PdfRenderSession, cancellation: PdfCancellationProbe) !PdfRenderSession {
+    /// Fork a session that the owner may still use for serial rendering.
+    /// Refresh its template before taking the snapshot for this reader.
+    fn initFromPrepared(alloc: Allocator, source: *PdfRenderSession, cancellation: PdfCancellationProbe) !PdfRenderSession {
         try source.ensureRenderForkTemplate(cancellation);
-        return .{ .parsed = try source.render_fork_template.?.instantiate(alloc, cancellation) };
+        return initFromFrozen(alloc, source, cancellation);
+    }
+
+    /// Fork a published source without refreshing its shared metadata. The
+    /// owner must prepare the template before publication and keep the source
+    /// alive and immutable until all readers release their borrows.
+    pub fn initFromFrozen(alloc: Allocator, source: *const PdfRenderSession, cancellation: PdfCancellationProbe) !PdfRenderSession {
+        const template = if (source.render_fork_template) |*value| value else return error.PdfSourceNotPrepared;
+        return .{ .parsed = try template.instantiate(alloc, cancellation) };
     }
 
     pub fn deinit(self: *PdfRenderSession) void {
@@ -1173,6 +1246,8 @@ fn isBlankRange(text: []const u8, from: u32, to: u32) bool {
 pub const RenderPolicy = pdf.RenderPolicy;
 pub const ImageSamplingPolicy = pdf.ImageSamplingPolicy;
 pub const Unit = struct {
+    /// Canonical JSON for the native grid. Owned like the other unit payloads.
+    tables_json: ?[]u8 = null,
     unit_id: []u8,
     unit_type: []u8,
     text: []u8,
@@ -1213,6 +1288,7 @@ pub const Unit = struct {
     char_end: ?u32 = null,
 
     pub fn deinit(self: *Unit, alloc: Allocator) void {
+        if (self.tables_json) |bytes| alloc.free(bytes);
         alloc.free(self.unit_id);
         alloc.free(self.unit_type);
         alloc.free(self.text);
@@ -1298,6 +1374,8 @@ fn isUtf8Boundary(text: []const u8, offset: usize) bool {
 }
 
 pub const Result = struct {
+    /// Receipt credited by this manifest publication, if this pass owns it.
+    reprocess_sequence: u64 = 0,
     /// Borrowed policy snapshot, serialized before the request is released.
     execution_json: []const u8 = "",
     content_type: []u8,
@@ -2136,6 +2214,7 @@ const ExtractorType = enum {
     docx,
     pptx,
     xlsx,
+    csv,
     archive,
     ocr,
     audio,
@@ -2148,6 +2227,7 @@ const ExtractorType = enum {
         if (std.mem.eql(u8, value, "email")) return .email;
         if (std.mem.eql(u8, value, "docx")) return .docx;
         if (std.mem.eql(u8, value, "pptx")) return .pptx;
+        if (std.mem.eql(u8, value, "csv")) return .csv;
         if (std.mem.eql(u8, value, "xlsx")) return .xlsx;
         if (std.mem.eql(u8, value, "archive")) return .archive;
         if (std.mem.eql(u8, value, "ocr") or std.mem.eql(u8, value, "image")) return .ocr;
@@ -2778,6 +2858,7 @@ fn metadataFingerprintResolvedAlloc(alloc: Allocator, source_url: []const u8, co
                 isAudioContent(config.content_type, config.filename, source_url, ""),
                 isTextContent(config.content_type, config.filename, source_url, ""),
             };
+            if (isCsvContent(config.content_type, config.filename, source_url)) hashField(&hasher, "native_csv", "1");
             for (routing) |matched| hashField(&hasher, "url_route", if (matched) "1" else "0");
             for (config.routes) |route| {
                 hashField(&hasher, "url_route_match", if (routeMatches(route.match, config.content_type, config.filename, source_url, "")) "1" else "0");
@@ -2947,6 +3028,9 @@ fn extractDownloadedUnmarkedAlloc(
     if (config.route_preset == .explicit_only) {
         return try unsupportedResultAlloc(alloc, content_type, "no_configured_route_matched");
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return extractCsvAlloc(alloc, downloaded.data, content_type);
+    }
     if (isPdfContent(content_type, config.filename, source_url, downloaded.data)) {
         return try extractPdfAlloc(alloc, downloaded.data, content_type, config.native_text, config.ocr_mode, config.pdf_decode_limits);
     }
@@ -3008,6 +3092,9 @@ fn extractDownloadedStreamingUnmarked(
         try streamUnsupportedResult(sink, content_type, "no_configured_route_matched");
         return;
     }
+    if (isCsvContent(content_type, config.filename, source_url)) {
+        return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, downloaded.data, content_type), sink);
+    }
     if (isPdfContent(content_type, config.filename, source_url, downloaded.data)) {
         return try extractPdfStreaming(alloc, downloaded.data, content_type, config.native_text, config.ocr_mode, config.pdf_decode_limits, config.cancellation, sink);
     }
@@ -3024,7 +3111,7 @@ fn extractDownloadedStreamingUnmarked(
         return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, downloaded.data, content_type), sink);
     }
     if (isXlsxContent(content_type, config.filename, source_url)) {
-        return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, downloaded.data, content_type), sink);
+        return streamXlsx(alloc, downloaded.data, content_type, config.cancellation, sink);
     }
     if (isZipArchiveContent(content_type, config.filename, source_url)) {
         return try streamBufferedExtraction(alloc, try extractZipArchiveAlloc(alloc, downloaded.data, content_type), sink);
@@ -3060,7 +3147,8 @@ fn extractWithRouteStreaming(
         .email => return try streamBufferedExtraction(alloc, try extractEmailAlloc(alloc, bytes, content_type, if (route.unit.len > 0) route.unit else "email"), sink),
         .docx => return try streamBufferedExtraction(alloc, try extractDocxAlloc(alloc, bytes, content_type), sink),
         .pptx => return try streamBufferedExtraction(alloc, try extractPptxAlloc(alloc, bytes, content_type), sink),
-        .xlsx => return try streamBufferedExtraction(alloc, try extractXlsxAlloc(alloc, bytes, content_type), sink),
+        .csv => return streamBufferedExtraction(alloc, try extractCsvAlloc(alloc, bytes, content_type), sink),
+        .xlsx => return streamXlsx(alloc, bytes, content_type, cancellation, sink),
         .archive => return try streamBufferedExtraction(alloc, try extractZipArchiveAlloc(alloc, bytes, content_type), sink),
         .ocr => return try streamBufferedExtraction(alloc, try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "image", route.unit, "image", "ocr_pending", "pending_ocr"), sink),
         .audio => return try streamBufferedExtraction(alloc, try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "audio", route.unit, "audio", "transcript_pending", "pending_transcription"), sink),
@@ -3163,6 +3251,7 @@ fn extractWithRouteAlloc(
         .email => try extractEmailAlloc(alloc, bytes, content_type, if (route.unit.len > 0) route.unit else "email"),
         .docx => try extractDocxAlloc(alloc, bytes, content_type),
         .pptx => try extractPptxAlloc(alloc, bytes, content_type),
+        .csv => try extractCsvAlloc(alloc, bytes, content_type),
         .xlsx => try extractXlsxAlloc(alloc, bytes, content_type),
         .archive => try extractZipArchiveAlloc(alloc, bytes, content_type),
         .ocr => try extractConfiguredMediaPlaceholderAlloc(alloc, bytes, content_type, "image", route.unit, "image", "ocr_pending", "pending_ocr"),
@@ -3287,7 +3376,7 @@ pub fn resolvesToPdf(config: Config, source_url: []const u8, content_type: []con
         return route.extractor_type == .pdf;
     }
     if (config.route_preset == .explicit_only) return false;
-    return isPdfContent(content_type, config.filename, source_url, bytes);
+    return !isCsvContent(content_type, config.filename, source_url) and isPdfContent(content_type, config.filename, source_url, bytes);
 }
 
 const NativeTextAssessment = struct {
@@ -3299,6 +3388,26 @@ const NativeTextAssessment = struct {
         return .{ .quality = quality, .needs_ocr = mode == .always or quality.needsFallback() };
     }
 };
+
+// Retain the native text and publish sparse table geometry only when every
+// non-text mark has been accounted for. A forced read and damaged or
+// unpositioned text still go through the configured reader.
+fn nativeEmptyGridTables(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: usize, mode: OcrMode, quality: TextQuality, diagnostics: NativeTextDiagnostics, regions: []const TextRegion) !?[]u8 {
+    if (comptime !@hasDecl(pdf.reader.Reader, "emptyRuledGrid")) return null;
+    if (mode != .auto or !quality.too_short or quality.garbled or quality.font_corrupted or quality.replacement_corrupted or
+        !diagnostics.extraction_complete or diagnostics.outline_fallback or diagnostics.has_unrendered_annotations or !diagnostics.has_nontext_visual or
+        diagnostics.actual_text_incomplete or diagnostics.source_run_count != diagnostics.emitted_run_count or diagnostics.unaligned_runs != 0 or
+        diagnostics.outside_page_runs != 0 or diagnostics.invisible_runs != 0 or diagnostics.unsupported_ordering_runs != 0 or
+        (quality.non_whitespace_chars != 0 and regions.len == 0) or (quality.non_whitespace_chars == 0 and diagnostics.source_run_count != 0)) return null;
+    const grid = (parsed.emptyRuledGrid(page_num) catch |err| return parsed.cancellationProbe().classifyError(err)) orelse return null;
+    if (quality.non_whitespace_chars != grid.text_chars) return null;
+    const plate = grid.shape.placedBounds(grid.image_box);
+    for (regions) |region| {
+        const b = region.bbox;
+        if (!(b[0] < b[2] and b[1] < b[3]) or !(b[2] <= plate.min_x or b[0] >= plate.max_x or b[3] <= plate.min_y or b[1] >= plate.max_y)) return null;
+    }
+    return try std.json.Stringify.valueAlloc(alloc, [_]documents.types.Table{.{ .id = 0, .rows = grid.shape.rows, .columns = grid.shape.columns, .cells = &.{} }}, .{});
+}
 
 fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, decode_limits: pdf.reader.DecodeLimits) !Result {
     var parsed = try pdf.reader.Reader.initWithDecodeLimits(alloc, bytes, decode_limits);
@@ -3346,7 +3455,9 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
         errdefer if (unit_type) |value| alloc.free(value);
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        const native_tables = try nativeEmptyGridTables(alloc, &parsed, page_num, ocr_mode, quality, native_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var method: ?[]u8 = try alloc.dupe(u8, if (scanned_page) "pdf_ocr_pending" else "pdf_text");
         errdefer if (method) |value| alloc.free(value);
         var extraction_status: ?[]u8 = if (scanned_page) try alloc.dupe(u8, "pending_ocr") else null;
@@ -3360,6 +3471,7 @@ fn extractPdfAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = native_diagnostics,
             .extraction_status = extraction_status,
@@ -3404,7 +3516,9 @@ fn extractPdfStreaming(alloc: Allocator, bytes: []const u8, content_type: []cons
 /// Stream text through a task-local read fork. The prepared session may be
 /// shared by render work and is never mutated with a consumer's text policy.
 pub fn extractPreparedPdfStreaming(alloc: Allocator, session: *PdfRenderSession, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink) !void {
-    var text_session = try PdfRenderSession.initFromPrepared(alloc, session, session.parsed.cancellationProbe());
+    const cancellation = session.parsed.cancellationProbe();
+    var text_session = PdfRenderSession.initFromPrepared(alloc, session, cancellation) catch |err|
+        return cancellation.classifyError(err);
     defer text_session.deinit();
     text_session.parsed.setTextExtractionPolicy(native_text.policy);
     return extractParsedPdfStreaming(alloc, &text_session.parsed, content_type, native_text, ocr_mode, sink);
@@ -3454,16 +3568,20 @@ pub const PdfPageTextCache = struct {
     store_fn: *const fn (*anyopaque, usize, PdfPageText) anyerror!void,
 };
 
-pub fn extractPreparedPdfStreamingWithTextCache(alloc: Allocator, session: *PdfRenderSession, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink, cache: ?PdfPageTextCache) !void {
-    var text_session = try PdfRenderSession.initFromPrepared(alloc, session, session.parsed.cancellationProbe());
+pub fn extractPreparedPdfStreamingWithTextCache(alloc: Allocator, session: *PdfRenderSession, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink, cache: ?PdfPageTextCache, inspection_budget: ?*PdfOperationDeadline) !void {
+    const cancellation = if (inspection_budget) |budget| budget.probe() else session.parsed.cancellationProbe();
+    var text_session = PdfRenderSession.initFromPrepared(alloc, session, cancellation) catch |err|
+        return cancellation.classifyError(err);
     defer text_session.deinit();
     text_session.parsed.setTextExtractionPolicy(native_text.policy);
-    return extractParsedPdfStreamingWithTextCache(alloc, &text_session.parsed, content_type, native_text, ocr_mode, sink, cache);
+    return extractParsedPdfStreamingWithTextCache(alloc, &text_session.parsed, content_type, native_text, ocr_mode, sink, cache, inspection_budget);
 }
 
 fn inspectPdfPageText(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: usize, policy: NativeTextPolicy, cache: ?PdfPageTextCache) !PdfPageText {
     if (cache) |c| if (try c.load_fn(c.ptr, alloc, page_num)) |page| return page;
-    const candidate = try extractPdfPageTextBestEffort(alloc, parsed, page_num);
+    const cancellation = parsed.cancellationProbe();
+    const candidate = extractPdfPageTextBestEffort(alloc, parsed, page_num) catch |err|
+        return cancellation.classifyError(err);
     const analysis = candidate.analysis;
     defer {
         for (analysis.runs) |*run| run.deinit(alloc);
@@ -3477,26 +3595,40 @@ fn inspectPdfPageText(alloc: Allocator, parsed: *pdf.reader.Reader, page_num: us
         .native_text_diagnostics = nativeTextDiagnostics(policy, analysis, candidate.extraction_complete),
     };
     errdefer result.deinit(alloc);
-    result.text_regions = try extractPdfTextRegionsFromAnalysisAlloc(alloc, analysis.runs, analysis.semantic_spans, result.text, parsed.cancellationProbe());
-    result.text_blocks = try pdf.text_structure.blocksFromAnalysisAlloc(alloc, result.text, analysis.runs, analysis.semantic_spans, parsed.cancellationProbe());
-    const box = parsed.extractPageBox(page_num) catch null;
+    result.text_regions = extractPdfTextRegionsFromAnalysisAlloc(alloc, analysis.runs, analysis.semantic_spans, result.text, cancellation) catch |err|
+        return cancellation.classifyError(err);
+    result.text_blocks = pdf.text_structure.blocksFromAnalysisAlloc(alloc, result.text, analysis.runs, analysis.semantic_spans, cancellation) catch |err|
+        return cancellation.classifyError(err);
+    const box = parsed.extractPageBox(page_num) catch |err| switch (@as(anyerror, err)) {
+        error.Canceled, error.Cancelled => return cancellation.classifyError(err),
+        else => null,
+    };
     result.bbox = if (box) |b| .{ b.min_x, b.min_y, b.max_x, b.max_y } else null;
-    result.rotation = parsed.extractPageRotation(page_num) catch null;
+    result.rotation = parsed.extractPageRotation(page_num) catch |err| switch (@as(anyerror, err)) {
+        error.Canceled, error.Cancelled => return cancellation.classifyError(err),
+        else => null,
+    };
     if (cache) |c| try c.store_fn(c.ptr, page_num, result);
     return result;
 }
 
 fn extractParsedPdfStreaming(alloc: Allocator, parsed: *pdf.reader.Reader, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink) !void {
-    return extractParsedPdfStreamingWithTextCache(alloc, parsed, content_type, native_text, ocr_mode, sink, null);
+    return extractParsedPdfStreamingWithTextCache(alloc, parsed, content_type, native_text, ocr_mode, sink, null, null);
 }
 
-fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.Reader, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink, cache: ?PdfPageTextCache) !void {
-    const page_count = try parsed.pageCount();
+fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.Reader, content_type: []const u8, native_text: NativeTextConfig, ocr_mode: OcrMode, sink: UnitSink, cache: ?PdfPageTextCache, inspection_budget: ?*PdfOperationDeadline) !void {
+    const page_count = parsed.pageCount() catch |err| return parsed.cancellationProbe().classifyError(err);
+    const begin_started_ns = if (inspection_budget) |budget| try budget.beginDownstream() else 0;
     try sink.on_begin(sink.ptr, .{ .content_type = content_type, .route_type = "pdf" });
+    if (inspection_budget) |budget| try budget.endDownstream(begin_started_ns);
 
     var page_num: usize = 1;
     var cursor: usize = 0;
     while (page_num <= page_count) : (page_num += 1) {
+        if (inspection_budget) |budget| {
+            budget.inspection_page = page_num;
+            budget.probe().check() catch |err| return budget.classifyError(err);
+        }
         const force_ocr = ocr_mode == .always;
         // Keep embedded text even in forced mode so OCR is not a blind
         // replacement for usable born-digital content.
@@ -3520,7 +3652,9 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         const assessment = NativeTextAssessment.init(text, native_text, ocr_mode);
         const native_quality = assessment.quality;
         const quality = native_quality;
-        const scanned_page = assessment.needs_ocr;
+        var native_tables = try nativeEmptyGridTables(alloc, parsed, page_num, ocr_mode, quality, page.native_text_diagnostics, text_regions);
+        errdefer if (native_tables) |tables| alloc.free(tables);
+        const scanned_page = assessment.needs_ocr and native_tables == null;
         var unit_id: ?[]u8 = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page_num});
         errdefer if (unit_id) |value| alloc.free(value);
         var unit_type: ?[]u8 = try alloc.dupe(u8, "page");
@@ -3538,6 +3672,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .unit_type = unit_type.?,
             .text = text,
             .method = method.?,
+            .tables_json = native_tables,
             .native_text_quality = native_quality,
             .native_text_diagnostics = page.native_text_diagnostics,
             .extraction_status = extraction_status,
@@ -3554,6 +3689,7 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
             .char_start = char_start,
             .char_end = char_end,
         };
+        native_tables = null;
         unit_id = null;
         unit_type = null;
         method = null;
@@ -3565,12 +3701,20 @@ fn extractParsedPdfStreamingWithTextCache(alloc: Allocator, parsed: *pdf.reader.
         text_blocks = &.{};
         extraction_warning = null;
         errdefer unit.deinit(alloc);
+        const unit_started_ns = if (inspection_budget) |budget| try budget.beginDownstream() else 0;
         try sink.on_unit(sink.ptr, &unit);
+        if (inspection_budget) |budget| try budget.endDownstream(unit_started_ns);
         unit.deinit(alloc);
         cursor += page_text_len;
     }
 
+    if (inspection_budget) |budget| {
+        // The final callback can flush an OCR batch. The operation's reader
+        // budget stops here, but request cancellation remains in force.
+        _ = try budget.beginDownstream();
+    }
     try sink.on_end(sink.ptr);
+    if (inspection_budget) |budget| try budget.checkOwner();
 }
 
 fn extractPdfTextRegionsFromRunsAlloc(
@@ -3919,26 +4063,20 @@ fn extractSingleTextUnitAlloc(
     method: []const u8,
     strip_html: bool,
 ) !Result {
-    var units = try alloc.alloc(Unit, 1);
-    errdefer alloc.free(units);
-    const text = if (strip_html)
-        try htmlToTextAlloc(alloc, bytes)
-    else
-        try alloc.dupe(u8, bytes);
-    errdefer alloc.free(text);
-    units[0] = .{
-        .unit_id = try alloc.dupe(u8, unit_id),
-        .unit_type = try alloc.dupe(u8, unit_type),
-        .text = text,
-        .method = try alloc.dupe(u8, method),
-        .char_start = 0,
-        .char_end = std.math.cast(u32, text.len),
-    };
-    return .{
-        .content_type = try alloc.dupe(u8, content_type),
-        .route_type = try alloc.dupe(u8, if (strip_html) "html" else "text"),
-        .units = units,
-    };
+    const text = if (strip_html) try htmlToTextAlloc(alloc, bytes) else try alloc.dupe(u8, bytes);
+    var units: std.ArrayListUnmanaged(Unit) = .empty;
+    try appendOwnedUnit(alloc, &units, "{s}", .{unit_id}, unit_type, method, text, null);
+    errdefer {
+        units.items[0].deinit(alloc);
+        units.deinit(alloc);
+    }
+    units.items[0].char_start = 0;
+    units.items[0].char_end = std.math.cast(u32, text.len);
+    const mime = try alloc.dupe(u8, content_type);
+    errdefer alloc.free(mime);
+    const route = try alloc.dupe(u8, if (strip_html) "html" else if (std.mem.eql(u8, method, "csv")) "csv" else "text");
+    errdefer alloc.free(route);
+    return .{ .content_type = mime, .route_type = route, .units = try units.toOwnedSlice(alloc) };
 }
 
 fn extractEmailAlloc(
@@ -4073,52 +4211,96 @@ fn extractPptxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u
     };
 }
 
-fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
-    var shared_strings: [][]u8 = &.{};
-    defer freeStringList(alloc, shared_strings);
-    if (try zipEntryDataAlloc(alloc, bytes, "xl/sharedStrings.xml")) |shared_xml| {
-        defer alloc.free(shared_xml);
-        shared_strings = try xlsxSharedStringsAlloc(alloc, shared_xml);
-    }
+fn isCsvContent(content_type: []const u8, filename: []const u8, url: []const u8) bool {
+    if (contentTypeEquals(content_type, "text/csv")) return true;
+    if (!contentTypeAllowsTextSniff(content_type) and !contentTypeEquals(content_type, "text/plain")) return false;
+    return hasExtension(filename, ".csv") or hasExtension(url, ".csv");
+}
 
-    const entries = try zipEntriesAlloc(alloc, bytes);
-    defer alloc.free(entries);
-
-    var parts = std.ArrayListUnmanaged(OoxmlPart).empty;
-    defer {
-        for (parts.items) |*part| part.deinit(alloc);
-        parts.deinit(alloc);
-    }
-    for (entries) |entry| {
-        const sheet_index = xlsxSheetIndex(entry.name) orelse continue;
-        const xml = try zipEntryDataFromEntryAlloc(alloc, bytes, entry);
-        defer alloc.free(xml);
-        const text = try xlsxSheetTextAlloc(alloc, xml, shared_strings);
-        errdefer alloc.free(text);
-        if (text.len == 0) {
-            alloc.free(text);
-            continue;
+fn extractCsvAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
+    var params = std.mem.splitScalar(u8, content_type, ';');
+    var header = false;
+    while (params.next()) |param| {
+        if (std.mem.indexOfScalar(u8, param, '=')) |eq| {
+            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, param[0..eq], " "), "header"))
+                header = std.ascii.eqlIgnoreCase(std.mem.trim(u8, param[eq + 1 ..], " \""), "present");
         }
-        try parts.append(alloc, .{ .index = sheet_index, .text = text });
     }
-    std.mem.sort(OoxmlPart, parts.items, {}, OoxmlPart.lessThan);
+    var result = try extractSingleTextUnitAlloc(alloc, bytes, content_type, "document:000001", "document", "csv", false);
+    errdefer result.deinit(alloc);
+    if (result.units.len != 0) {
+        const limit = @import("../artifact_publication.zig").max_payload_bytes;
+        result.units[0].tables_json = documents.tabular.csvTablesAlloc(alloc, bytes, header, limit -| bytes.len) catch |err| fallback: {
+            const code = switch (err) {
+                error.InvalidCsv => "invalid_csv",
+                error.CsvCellLimitExceeded => "csv_cell_limit_exceeded",
+                error.DocumentOutputTooLarge => "csv_grid_byte_limit_exceeded",
+                else => return err,
+            };
+            result.units[0].extraction_warning = try alloc.dupe(u8, code);
+            break :fallback try alloc.dupe(u8, "[]");
+        };
+    }
+    return result;
+}
 
-    var units = std.ArrayListUnmanaged(Unit).empty;
-    errdefer {
-        for (units.items) |*unit| unit.deinit(alloc);
-        units.deinit(alloc);
-    }
-    for (parts.items, 1..) |*part, ordinal| {
-        const text = part.text;
-        part.text = &.{};
-        try appendOwnedUnit(alloc, &units, "sheet:{d:0>6}", .{ordinal}, "sheet", "xlsx_text", text, null);
-    }
-
-    return .{
-        .content_type = try alloc.dupe(u8, content_type),
-        .route_type = try alloc.dupe(u8, "xlsx"),
-        .units = try units.toOwnedSlice(alloc),
+fn readSheetUnit(alloc: Allocator, book: documents.workbook.Reader, index: usize) !Unit {
+    var sheet_arena = std.heap.ArenaAllocator.init(alloc);
+    defer sheet_arena.deinit();
+    const limit = @import("../artifact_publication.zig").max_payload_bytes;
+    const sheet = try book.readSheet(sheet_arena.allocator(), index, limit);
+    var unit = try ownedUnit(alloc, "sheet:{d:0>6}", .{index + 1}, "sheet", "xlsx_text", try alloc.dupe(u8, sheet.text), sheet.name);
+    errdefer unit.deinit(alloc);
+    var grid = documents.output.Writer.init(alloc, limit -| sheet.text.len);
+    defer grid.deinit();
+    var findings: std.ArrayList([]const u8) = .empty;
+    defer findings.deinit(alloc);
+    try findings.appendSlice(alloc, sheet.findings);
+    unit.tables_json = encoded: {
+        grid.value(sheet.tables) catch |err| switch (err) {
+            error.DocumentOutputTooLarge => {
+                try findings.append(alloc, "xlsx_grid_byte_limit_exceeded");
+                break :encoded try alloc.dupe(u8, "[]");
+            },
+            else => return err,
+        };
+        break :encoded try grid.toOwnedSlice();
     };
+    if (findings.items.len > 0) unit.extraction_warning = try std.mem.join(alloc, ", ", findings.items);
+    return unit;
+}
+
+fn streamXlsx(alloc: Allocator, bytes: []const u8, content_type: []const u8, cancellation: PdfCancellationProbe, sink: UnitSink) !void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const book = try documents.workbook.Reader.init(arena.allocator(), bytes);
+    try sink.on_begin(sink.ptr, .{ .content_type = content_type, .route_type = "xlsx" });
+    for (0..book.sheets.len) |index| {
+        try cancellation.check();
+        var unit = try readSheetUnit(alloc, book, index);
+        defer unit.deinit(alloc);
+        try sink.on_unit(sink.ptr, &unit);
+    }
+    try sink.on_end(sink.ptr);
+}
+
+fn extractXlsxAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const book = try documents.workbook.Reader.init(arena.allocator(), bytes);
+    const units = try alloc.alloc(Unit, book.sheets.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (units[0..initialized]) |*unit| unit.deinit(alloc);
+        alloc.free(units);
+    }
+    for (units, 0..) |*unit, index| {
+        unit.* = try readSheetUnit(alloc, book, index);
+        initialized += 1;
+    }
+    const mime = try alloc.dupe(u8, content_type);
+    errdefer alloc.free(mime);
+    return .{ .content_type = mime, .route_type = try alloc.dupe(u8, "xlsx"), .units = units };
 }
 
 fn extractZipArchiveAlloc(alloc: Allocator, bytes: []const u8, content_type: []const u8) !Result {
@@ -4221,6 +4403,20 @@ fn appendOwnedUnit(
     text: []u8,
     source_path: ?[]const u8,
 ) !void {
+    var unit = try ownedUnit(alloc, unit_id_fmt, unit_id_args, unit_type, method, text, source_path);
+    errdefer unit.deinit(alloc);
+    try units.append(alloc, unit);
+}
+
+fn ownedUnit(
+    alloc: Allocator,
+    comptime unit_id_fmt: []const u8,
+    unit_id_args: anytype,
+    unit_type: []const u8,
+    method: []const u8,
+    text: []u8,
+    source_path: ?[]const u8,
+) !Unit {
     errdefer alloc.free(text);
     const unit_id = try std.fmt.allocPrint(alloc, unit_id_fmt, unit_id_args);
     errdefer alloc.free(unit_id);
@@ -4230,13 +4426,13 @@ fn appendOwnedUnit(
     errdefer alloc.free(owned_method);
     const owned_source_path = if (source_path) |path| try alloc.dupe(u8, path) else null;
     errdefer if (owned_source_path) |path| alloc.free(path);
-    try units.append(alloc, .{
+    return .{
         .unit_id = unit_id,
         .unit_type = owned_type,
         .text = text,
         .method = owned_method,
         .source_path = owned_source_path,
-    });
+    };
 }
 
 const ZipEntry = struct {
@@ -4558,104 +4754,6 @@ fn pptxSlideIndex(name: []const u8) ?usize {
     if (!std.mem.startsWith(u8, name, "ppt/slides/slide") or !std.mem.endsWith(u8, name, ".xml")) return null;
     const start = "ppt/slides/slide".len;
     return std.fmt.parseInt(usize, name[start .. name.len - ".xml".len], 10) catch null;
-}
-
-fn xlsxSheetIndex(name: []const u8) ?usize {
-    if (!std.mem.startsWith(u8, name, "xl/worksheets/sheet") or !std.mem.endsWith(u8, name, ".xml")) return null;
-    const start = "xl/worksheets/sheet".len;
-    return std.fmt.parseInt(usize, name[start .. name.len - ".xml".len], 10) catch null;
-}
-
-fn xlsxSharedStringsAlloc(alloc: Allocator, xml: []const u8) ![][]u8 {
-    var strings = std.ArrayListUnmanaged([]u8).empty;
-    errdefer {
-        for (strings.items) |string| alloc.free(string);
-        strings.deinit(alloc);
-    }
-    var cursor: usize = 0;
-    while (findXmlTagStart(xml, cursor, "si")) |si_start| {
-        const si_start_end = xmlTagEnd(xml, si_start) orelse break;
-        const si_end = findXmlEndTagAfter(xml, si_start_end, "si") orelse break;
-        const text = try ooxmlXmlTextAlloc(alloc, xml[si_start_end .. si_end - "</si>".len], .word);
-        errdefer alloc.free(text);
-        try strings.append(alloc, text);
-        cursor = si_end;
-    }
-    return try strings.toOwnedSlice(alloc);
-}
-
-fn freeStringList(alloc: Allocator, strings: [][]u8) void {
-    for (strings) |string| alloc.free(string);
-    if (strings.len > 0) alloc.free(strings);
-}
-
-fn xlsxSheetTextAlloc(alloc: Allocator, xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    var cursor: usize = 0;
-    var first_row = true;
-    while (findXmlTagStart(xml, cursor, "row")) |row_start| {
-        const row_start_end = xmlTagEnd(xml, row_start) orelse break;
-        const row_end = findXmlEndTagAfter(xml, row_start_end, "row") orelse break;
-        const row = xml[row_start_end .. row_end - "</row>".len];
-        const row_text = try xlsxRowTextAlloc(alloc, row, shared_strings);
-        defer alloc.free(row_text);
-        if (row_text.len > 0) {
-            if (!first_row) try out.append(alloc, '\n');
-            first_row = false;
-            try out.appendSlice(alloc, row_text);
-        }
-        cursor = row_end;
-    }
-    trimTrailingAsciiWhitespace(&out);
-    return try out.toOwnedSlice(alloc);
-}
-
-fn xlsxRowTextAlloc(alloc: Allocator, row_xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    var cursor: usize = 0;
-    var first_cell = true;
-    while (findXmlTagStart(row_xml, cursor, "c")) |cell_start| {
-        const cell_start_end = xmlTagEnd(row_xml, cell_start) orelse break;
-        const cell_end = findXmlEndTagAfter(row_xml, cell_start_end, "c") orelse break;
-        const start_tag = row_xml[cell_start + 1 .. cell_start_end - 1];
-        const cell = row_xml[cell_start_end .. cell_end - "</c>".len];
-        const cell_text = try xlsxCellTextAlloc(alloc, start_tag, cell, shared_strings);
-        defer alloc.free(cell_text);
-        if (cell_text.len > 0) {
-            if (!first_cell) try out.append(alloc, '\t');
-            first_cell = false;
-            try out.appendSlice(alloc, cell_text);
-        }
-        cursor = cell_end;
-    }
-    return try out.toOwnedSlice(alloc);
-}
-
-fn xlsxCellTextAlloc(alloc: Allocator, start_tag: []const u8, cell_xml: []const u8, shared_strings: []const []const u8) ![]u8 {
-    if (xmlTagHasAttrValue(start_tag, "t", "s")) {
-        const value = try xmlFirstElementTextAlloc(alloc, cell_xml, "v");
-        defer alloc.free(value);
-        const index = std.fmt.parseInt(usize, std.mem.trim(u8, value, " \t\r\n"), 10) catch return try alloc.alloc(u8, 0);
-        if (index >= shared_strings.len) return try alloc.alloc(u8, 0);
-        return try alloc.dupe(u8, shared_strings[index]);
-    }
-    if (xmlTagHasAttrValue(start_tag, "t", "inlineStr")) {
-        return try ooxmlXmlTextAlloc(alloc, cell_xml, .word);
-    }
-    return try xmlFirstElementTextAlloc(alloc, cell_xml, "v");
-}
-
-fn xmlFirstElementTextAlloc(alloc: Allocator, xml: []const u8, local_name: []const u8) ![]u8 {
-    const start = findXmlTagStart(xml, 0, local_name) orelse return try alloc.alloc(u8, 0);
-    const start_end = xmlTagEnd(xml, start) orelse return try alloc.alloc(u8, 0);
-    const end = findXmlEndTagAfter(xml, start_end, local_name) orelse return try alloc.alloc(u8, 0);
-    var out = std.ArrayListUnmanaged(u8).empty;
-    errdefer out.deinit(alloc);
-    try appendXmlDecodedText(alloc, &out, xml[start_end .. end - (local_name.len + 3)]);
-    trimTrailingAsciiWhitespace(&out);
-    return try out.toOwnedSlice(alloc);
 }
 
 fn xmlTagHasAttrValue(tag: []const u8, attr_name: []const u8, expected: []const u8) bool {

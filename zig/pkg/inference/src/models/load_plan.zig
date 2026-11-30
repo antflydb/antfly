@@ -661,12 +661,11 @@ pub fn withNativeAuxiliaryAdmission(man: manifest_mod.ModelManifest, backend: ba
 
 pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, backend: backends.BackendType, base: ModelLoadAdmissionPlan, host_ple: bool) !ModelLoadAdmissionPlan {
     var result = base;
-    // Automatic donor mirrors apply only to the parsed qualified geometry.
-    // Do not inflate every CUDA model's load estimate on the same device.
+    // Admit mirrors from the parsed donor inventory. Automatic mirrors can
+    // fall back under pressure. A requested BF16 plan must fund its storage.
     const native_plan = @import("../execution/gemma4_native_plan.zig");
-    if (backend == .cuda and man.gguf_path != null and
-        native_plan.explicitSelection() == null and native_plan.selected() == .bf16_donors)
-    {
+    if (backend == .cuda and man.gguf_path != null and native_plan.selected() == .bf16_donors) {
+        const explicit = native_plan.explicitSelection() == .bf16_donors;
         const root = man.source_root orelse return error.UnsupportedModelLoadPlan;
         const store = try @import("tensor_store.zig").openFromManifest(man.allocator, man);
         defer {
@@ -674,10 +673,13 @@ pub fn withNativeAuxiliaryAdmissionForPolicy(man: manifest_mod.ModelManifest, ba
             store.deinit();
         }
         const arch = try @import("../architectures/model_definition.zig").detectArchitectureWithGgufFile(man.allocator, root, man, store.ggufFile());
-        if (arch == .gpt and native_plan.automaticArtifact(arch.gpt, store.ggufFile())) {
-            const mirrors = try native_plan.Geometry.resolve(arch.gpt).?.mirroredBf16Bytes(store.ggufFile().?);
-            result.optional_cuda_peak_weight_bytes = mirrors;
-            result.optional_cuda_resident_weight_bytes = mirrors;
+        if (arch == .gpt and (explicit or native_plan.automaticArtifact(arch.gpt, store.ggufFile()))) admitted: {
+            const selected = native_plan.Geometry.resolve(arch.gpt) orelse break :admitted;
+            const mirrors = try selected.mirroredBf16Bytes(store.ggufFile() orelse break :admitted);
+            if (!explicit) {
+                result.optional_cuda_peak_weight_bytes = mirrors;
+                result.optional_cuda_resident_weight_bytes = mirrors;
+            }
             result.peak.backend_weight_bytes = try std.math.add(usize, result.peak.backend_weight_bytes, mirrors);
             result.resident.backend_weight_bytes = try std.math.add(usize, result.resident.backend_weight_bytes, mirrors);
         }
@@ -789,7 +791,28 @@ pub fn estimateBaseModelLoadAdmission(
     laya_packed: bool,
 ) !ModelLoadAdmissionPlan {
     const weights = try estimateModelArtifactBytes(man);
+    if (man.isInkling2() and man.usesGgufWeights()) {
+        if (backend_runtime.backend != .metal) return error.UnsupportedBackend;
+        const inkling = @import("../architectures/inkling2_gguf.zig");
+        const decoder = try inkling.loadStorage(man.allocator, man.gguf_path.?);
+        var resident = try std.math.add(usize, weights, decoder.expansion_bytes);
+        var staging = decoder.staging_bytes;
+        if (man.gguf_projector_path) |path| {
+            const projector = try inkling.loadStorage(man.allocator, path);
+            try addArtifactBytes(&resident, man.allocator, path);
+            resident = try std.math.add(usize, resident, projector.expansion_bytes);
+            staging = @max(staging, projector.staging_bytes);
+        }
+        var plan = try nativeModelLoadAdmission(resident, .metal, .{});
+        // The mapped files supply the weights. Host-owned conversion buffers
+        // retire within a layer or endpoint, with room for the parser, router
+        // and controller banks that can be live alongside a converted weight.
+        plan.peak.host_weight_bytes = try std.math.add(usize, staging, 64 * 1024 * 1024);
+        return plan;
+    }
     if (man.isInkling2()) {
+        if (backend_runtime.backend == .metal)
+            return nativeModelLoadAdmission(weights, .metal, .{});
         if (backend_runtime.backend != .cuda) return error.UnsupportedBackend;
         var total = weights;
         if (man.inkling2_draft_path) |path| try addArtifactBytes(&total, man.allocator, path);

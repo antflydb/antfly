@@ -189,10 +189,15 @@ fn assessWithRuntimeFacts(
     }
 
     if (man.isInkling2()) {
-        if (!@import("build_options").enable_cuda or man.model_type != .generator or
-            man.nativeWeightArtifactKind() != .sharded_safetensors)
-            return makeIncompatible(architecture, .unsupported_backend, "Inkling 2 requires a CUDA build and the sharded NVFP4 generation checkpoint");
-        return makeCompatible(architecture, "Inkling 2 Mini CUDA text and image generation");
+        const enabled = @import("build_options");
+        const supported = if (man.nativeWeightArtifactKind()) |artifact| switch (artifact) {
+            .gguf => enabled.enable_metal,
+            .sharded_safetensors => enabled.enable_cuda or enabled.enable_metal,
+            .safetensors => false,
+        } else false;
+        if (!supported or man.model_type != .generator)
+            return makeIncompatible(architecture, .unsupported_backend, "Inkling 2 Mini requires Metal for GGUF or Metal or CUDA for sharded safetensors");
+        return makeCompatible(architecture, "Inkling 2 Mini generation");
     }
 
     if (man.isQwen3VlBundle()) {

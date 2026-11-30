@@ -2654,10 +2654,104 @@ pub const AppleSTTConfig = struct {
     }
 };
 
+/// Dependency state of one document artifact whose enrichment declares `context_sources`. `freshness` is null when the artifact was never generated with context dependencies. Freshness (`current`, `stale`, `failed`, `pending`) is reported separately from rebuild execution state. `versions` lists retained lineage manifests, newest first.
+pub const ArtifactDependencies = struct {
+    /// State, generation, published generation, version, validated-through frontier, input fingerprint, rebuild state, and bounded change reasons.
+    freshness: ?std.json.ArrayHashMap(std.json.Value),
+    /// Live subscription tuples registered for this artifact.
+    subscriptions: ?i64 = null,
+    versions: []const std.json.ArrayHashMap(std.json.Value),
+    /// Each declared context source with its effective tracking. A ranked query (or a source declared `snapshot`) keeps the artifact `unverified`.
+    sources: ?[]const std.json.Value = null,
+    /// Present when `freshness=require_current` was requested: true when a read barrier observed no undelivered committed change to any of the artifact's source tables and its dependency state is current.
+    current: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "freshness", "freshness", false },
+        .{ "subscriptions", "subscriptions", true },
+        .{ "versions", "versions", false },
+        .{ "sources", "sources", true },
+        .{ "current", "current", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("freshness");
+        try jw.write(self.freshness);
+        if (self.subscriptions) |value| {
+            try jw.objectField("subscriptions");
+            try jw.write(value);
+        }
+        try jw.objectField("versions");
+        try jw.write(self.versions);
+        if (self.sources) |value| {
+            try jw.objectField("sources");
+            try jw.write(value);
+        }
+        if (self.current) |value| {
+            try jw.objectField("current");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Named generated artifact stream consumed by an index. Producer inputs belong on the matching enrichment.
 pub const ArtifactIndexSource = struct {
     /// Stable name of a generated artifact stream.
     artifact: []const u8,
+};
+
+pub const ArtifactNotCurrent = struct {
+    @"error": []const u8,
+    message: []const u8,
+    retryable: bool,
+    /// What kept the artifact from being current when the wait ended (for example `stale`, `inbox`, or `outbox:<table>`).
+    pending: ?[]const []const u8 = null,
+    dependencies: ArtifactDependencies,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "error", "error", false },
+        .{ "message", "message", false },
+        .{ "retryable", "retryable", false },
+        .{ "pending", "pending", true },
+        .{ "dependencies", "dependencies", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("error");
+        try jw.write(self.@"error");
+        try jw.objectField("message");
+        try jw.write(self.message);
+        try jw.objectField("retryable");
+        try jw.write(self.retryable);
+        if (self.pending) |value| {
+            try jw.objectField("pending");
+            try jw.write(value);
+        }
+        try jw.objectField("dependencies");
+        try jw.write(self.dependencies);
+        try jw.endObject();
+    }
 };
 
 /// Kind of stored artifact tracked by the repair queue.
@@ -6110,7 +6204,8 @@ pub const ClassificationTransformationResult = struct {
 /// Cloudflare Workers AI embedding. Uses CLOUDFLARE_API_TOKEN or an Antfly secret reference.
 pub const CloudflareEmbedderConfig = struct {
     provider: []const u8,
-    account_id: []const u8,
+    /// Required for a direct model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     /// Optional AI Gateway ID, sent through cf-aig-gateway-id.
     gateway_id: ?[]const u8 = null,
     model: []const u8,
@@ -6125,7 +6220,7 @@ pub const CloudflareEmbedderConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "provider", "provider", false },
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -6146,8 +6241,10 @@ pub const CloudflareEmbedderConfig = struct {
         try jw.beginObject();
         try jw.objectField("provider");
         try jw.write(self.provider);
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -6177,7 +6274,8 @@ pub const CloudflareEmbedderConfig = struct {
 /// Cloudflare Workers AI generation. Uses CLOUDFLARE_API_TOKEN or an Antfly secret reference.
 pub const CloudflareGeneratorConfig = struct {
     provider: []const u8,
-    account_id: []const u8,
+    /// Required for a direct model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     /// Optional AI Gateway ID, sent through cf-aig-gateway-id.
     gateway_id: ?[]const u8 = null,
     model: []const u8,
@@ -6193,7 +6291,7 @@ pub const CloudflareGeneratorConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "provider", "provider", false },
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -6217,8 +6315,10 @@ pub const CloudflareGeneratorConfig = struct {
         try jw.beginObject();
         try jw.objectField("provider");
         try jw.write(self.provider);
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -6260,7 +6360,8 @@ pub const CloudflareGeneratorConfig = struct {
 /// Cloudflare Workers AI reranking. Uses CLOUDFLARE_API_TOKEN or an Antfly secret reference.
 pub const CloudflareRerankerConfig = struct {
     provider: []const u8,
-    account_id: []const u8,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     /// Optional AI Gateway ID, sent through cf-aig-gateway-id.
     gateway_id: ?[]const u8 = null,
     model: []const u8,
@@ -6271,7 +6372,7 @@ pub const CloudflareRerankerConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "provider", "provider", false },
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -6290,8 +6391,10 @@ pub const CloudflareRerankerConfig = struct {
         try jw.beginObject();
         try jw.objectField("provider");
         try jw.write(self.provider);
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -6313,7 +6416,8 @@ pub const CloudflareRerankerConfig = struct {
 /// Cloudflare Workers AI native speech adapter. Credentials use CLOUDFLARE_API_TOKEN.
 pub const CloudflareSTTConfig = struct {
     provider: []const u8,
-    account_id: []const u8,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
+    account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: []const u8,
     api_key: ?[]const u8 = null,
@@ -6325,7 +6429,7 @@ pub const CloudflareSTTConfig = struct {
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "provider", "provider", false },
-        .{ "account_id", "account_id", false },
+        .{ "account_id", "account_id", true },
         .{ "gateway_id", "gateway_id", true },
         .{ "model", "model", false },
         .{ "api_key", "api_key", true },
@@ -6346,8 +6450,10 @@ pub const CloudflareSTTConfig = struct {
         try jw.beginObject();
         try jw.objectField("provider");
         try jw.write(self.provider);
-        try jw.objectField("account_id");
-        try jw.write(self.account_id);
+        if (self.account_id) |value| {
+            try jw.objectField("account_id");
+            try jw.write(value);
+        }
         if (self.gateway_id) |value| {
             try jw.objectField("gateway_id");
             try jw.write(value);
@@ -11148,9 +11254,9 @@ pub const DeciderConfig = struct {
     output: ?ConstrainedOutput = null,
     probabilities: ?ConstrainedProbabilities = null,
     batch: ?ConstrainedGenerationBatch = null,
-    /// Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash.
+    /// Required for Antfly, OpenAI, and Cloudflare; Jev defaults to jev-latest. Typed deciders may select a connection-qualified model with models.decide. Cloudflare uses @cf/cloudflare/clef or @cf/cloudflare/clef-flash.
     model: ?[]const u8 = null,
-    /// Required with the cloudflare provider; Workers AI account identifier.
+    /// Workers AI account identifier. Required for a direct Cloudflare model. A connection-qualified model takes it from its connection.
     account_id: ?[]const u8 = null,
     /// Optional Cloudflare AI Gateway identifier.
     gateway_id: ?[]const u8 = null,
@@ -12164,6 +12270,173 @@ pub const DenseVectorPublicationStatus = struct {
     complete: bool,
 };
 
+pub const DependencyImpactRequest = struct {
+    /// Source document key whose dependents are requested.
+    key: []const u8,
+    /// Optional hex input revision; only outputs that consumed that revision are returned.
+    revision: ?[]const u8 = null,
+    /// `transitive` follows every dependent output onward: same-document artifacts that consume it (live candidates with their path) and rows of any table whose declarations read it as `_artifacts.<name>` (with `via`), up to `max_depth` hops.
+    traversal: ?[]const u8 = null,
+    max_depth: ?i64 = null,
+    limit: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "key", "key", false },
+        .{ "revision", "revision", true },
+        .{ "traversal", "traversal", true },
+        .{ "max_depth", "max_depth", true },
+        .{ "limit", "limit", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("key");
+        try jw.write(self.key);
+        if (self.revision) |value| {
+            try jw.objectField("revision");
+            try jw.write(value);
+        }
+        if (self.traversal) |value| {
+            try jw.objectField("traversal");
+            try jw.write(value);
+        }
+        if (self.max_depth) |value| {
+            try jw.objectField("max_depth");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Reverse lineage of one source document: dependent artifact versions that consumed it, across every table whose enrichments read this table. A dependency establishes possible impact, not that regenerated bytes differ. `complete` is false whenever a depth or row budget was reached or a group could not be read.
+pub const DependencyImpactResponse = struct {
+    input: std.json.Value,
+    dependents: []const DependencyImpactRow,
+    complete: bool,
+    traversal: []const u8,
+    semantics: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "input", "input", false },
+        .{ "dependents", "dependents", false },
+        .{ "complete", "complete", false },
+        .{ "traversal", "traversal", false },
+        .{ "semantics", "semantics", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("input");
+        try jw.write(self.input);
+        try jw.objectField("dependents");
+        try jw.write(self.dependents);
+        try jw.objectField("complete");
+        try jw.write(self.complete);
+        try jw.objectField("traversal");
+        try jw.write(self.traversal);
+        if (self.semantics) |value| {
+            try jw.objectField("semantics");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const DependencyImpactRow = struct {
+    table_id: []const u8,
+    /// Public name of the dependent table, when visible to the caller.
+    table: ?[]const u8 = null,
+    key: []const u8,
+    artifact: []const u8,
+    version: ?i64 = null,
+    historical: ?bool = null,
+    live_candidate: ?bool = null,
+    freshness: []const u8,
+    /// Same-document artifact chain from the consumed input to this output.
+    path: []const []const u8,
+    /// Transitive rows only, the generated outputs (in other rows or tables) this dependent consumed on the way from the input, nearest the input first.
+    via: ?[]const std.json.Value = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table_id", "table_id", false },
+        .{ "table", "table", true },
+        .{ "key", "key", false },
+        .{ "artifact", "artifact", false },
+        .{ "version", "version", true },
+        .{ "historical", "historical", true },
+        .{ "live_candidate", "live_candidate", true },
+        .{ "freshness", "freshness", false },
+        .{ "path", "path", false },
+        .{ "via", "via", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("table_id");
+        try jw.write(self.table_id);
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        try jw.objectField("key");
+        try jw.write(self.key);
+        try jw.objectField("artifact");
+        try jw.write(self.artifact);
+        if (self.version) |value| {
+            try jw.objectField("version");
+            try jw.write(value);
+        }
+        if (self.historical) |value| {
+            try jw.objectField("historical");
+            try jw.write(value);
+        }
+        if (self.live_candidate) |value| {
+            try jw.objectField("live_candidate");
+            try jw.write(value);
+        }
+        try jw.objectField("freshness");
+        try jw.write(self.freshness);
+        try jw.objectField("path");
+        try jw.write(self.path);
+        if (self.via) |value| {
+            try jw.objectField("via");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// A structured reason why the coverage projection cannot be treated as globally complete.
 pub const DerivedCoverageObservationIncompleteReason = enum {
     runtime_unavailable,
@@ -12711,6 +12984,7 @@ pub const DocumentArtifactManifest = struct {
     last_error_code: OpenApiOptionalNullable([]const u8) = .absent,
     /// Human-readable last extraction or materialization error summary, when available.
     last_error_message: OpenApiOptionalNullable([]const u8) = .absent,
+    reprocess: ?DocumentArtifactReprocessStatus = null,
     /// Opaque JSON manifest for the artifact units and provenance. Present only for raw detail responses. Newly produced document-extraction generations include the declared execution policy under execution, including on failed generations; it is not a measured provider budget. Older manifests may omit it.
     manifest_json: ?[]const u8 = null,
     /// Optional opaque JSON state for incremental processing. Present only for raw detail responses.
@@ -12745,6 +13019,7 @@ pub const DocumentArtifactManifest = struct {
         .{ "merge_operation_count", "merge_operation_count", false },
         .{ "last_error_code", "last_error_code", false },
         .{ "last_error_message", "last_error_message", false },
+        .{ "reprocess", "reprocess", true },
         .{ "manifest_json", "manifest_json", true },
         .{ "state_json", "state_json", false },
     };
@@ -12851,6 +13126,10 @@ pub const DocumentArtifactManifest = struct {
                 try jw.objectField("last_error_message");
                 try jw.write(value);
             },
+        }
+        if (self.reprocess) |value| {
+            try jw.objectField("reprocess");
+            try jw.write(value);
         }
         if (self.manifest_json) |value| {
             try jw.objectField("manifest_json");
@@ -13107,6 +13386,77 @@ pub const DocumentArtifactReprocessJobStartRequest = struct {
 pub const DocumentArtifactReprocessResponse = struct {
     /// Indicates that reprocessing was accepted.
     reprocess: []const u8,
+    /// Committed replay sequence for a deferred native extraction request. Scope to the accepting shard and the artifact identified by this route.
+    accepted_sequence: ?u64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "reprocess", "reprocess", false },
+        .{ "accepted_sequence", "accepted_sequence", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("reprocess");
+        try jw.write(self.reprocess);
+        if (self.accepted_sequence) |value| {
+            try jw.objectField("accepted_sequence");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Most recent durable deferral for this accepted extraction attempt, retained independently of publication status. This is a historical observation and does not imply the attempt is still waiting.
+pub const DocumentArtifactReprocessRetry = struct {
+    reason: []const u8,
+    /// Unix timestamp in milliseconds before which this attempt is deferred.
+    retry_at_ms: u64,
+    /// Enrichment stage identified by the retry outcome, when available. Enrichment is used when the failure does not identify a narrower stage.
+    stage: ?[]const u8 = null,
+    /// Stable error identifier associated with the deferral, when available.
+    error_code: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "reason", "reason", false },
+        .{ "retry_at_ms", "retry_at_ms", false },
+        .{ "stage", "stage", true },
+        .{ "error_code", "error_code", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("reason");
+        try jw.write(self.reason);
+        try jw.objectField("retry_at_ms");
+        try jw.write(self.retry_at_ms);
+        if (self.stage) |value| {
+            try jw.objectField("stage");
+            try jw.write(value);
+        }
+        if (self.error_code) |value| {
+            try jw.objectField("error_code");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
 };
 
 pub const DocumentArtifactReprocessShardCursor = struct {
@@ -13150,6 +13500,181 @@ pub const DocumentArtifactReprocessShardCursor = struct {
         try jw.write(self.failed);
         try jw.objectField("limit");
         try jw.write(self.limit);
+        try jw.endObject();
+    }
+};
+
+/// Latest explicit native document-extraction reprocess intent for this artifact. Present on single-artifact inspection when an intent exists. When the first publication is pending, the summary has generation zero and no raw manifest.
+pub const DocumentArtifactReprocessStatus = struct {
+    /// Target generation recorded by the accepted request.
+    requested_generation: u64,
+    /// Replay sequence committed with the request in the accepting shard, when available.
+    accepted_sequence: ?u64 = null,
+    /// Published has a manifest receipt for the accepted request and can include extraction failures. Pending has no matching publication. Superseded no longer matches the configured producer. Unverified is a legacy intent whose target generation was reached without a publication receipt.
+    status: []const u8,
+    worker: ?DocumentArtifactReprocessWorker = null,
+    last_retry: ?DocumentArtifactReprocessRetry = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "requested_generation", "requested_generation", false },
+        .{ "accepted_sequence", "accepted_sequence", true },
+        .{ "status", "status", false },
+        .{ "worker", "worker", true },
+        .{ "last_retry", "last_retry", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("requested_generation");
+        try jw.write(self.requested_generation);
+        if (self.accepted_sequence) |value| {
+            try jw.objectField("accepted_sequence");
+            try jw.write(value);
+        }
+        try jw.objectField("status");
+        try jw.write(self.status);
+        if (self.worker) |value| {
+            try jw.objectField("worker");
+            try jw.write(value);
+        }
+        if (self.last_retry) |value| {
+            try jw.objectField("last_retry");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Sample of the owning shard's enrichment worker, when present. The worker services multiple documents and producers. Sequence values use the shard's enrichment replay sequence space.
+pub const DocumentArtifactReprocessWorker = struct {
+    /// Replay scan watermark, which can run ahead of the contiguous applied watermark while requests wait.
+    scanned_sequence: u64,
+    /// Contiguous applied enrichment watermark.
+    applied_sequence: u64,
+    /// Latest enrichment replay watermark requested of the worker.
+    target_sequence: u64,
+    /// Whether retry debt is preventing the worker from admitting new source groups.
+    retry_queue_full: bool,
+    backlog: ?DocumentArtifactRetryBacklog = null,
+    /// Whether the worker has retry work.
+    retrying: bool,
+    /// Unix timestamp in milliseconds for the worker's next scheduled retry, when available. This is shard-wide.
+    next_retry_at_ms: ?u64 = null,
+    /// Whether the shard's worker has failed.
+    failed: bool,
+    /// Latest known worker error such as a publication wait. This is shard-wide.
+    last_error_code: ?[]const u8 = null,
+    /// Unix timestamp of the last observed worker activity, when available. This is shard-wide.
+    last_progress_at_ms: ?u64 = null,
+    /// Whether a background worker has started. Embedded callers can also drive replay inline.
+    background_running: bool,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "scanned_sequence", "scanned_sequence", false },
+        .{ "applied_sequence", "applied_sequence", false },
+        .{ "target_sequence", "target_sequence", false },
+        .{ "retry_queue_full", "retry_queue_full", false },
+        .{ "backlog", "backlog", true },
+        .{ "retrying", "retrying", false },
+        .{ "next_retry_at_ms", "next_retry_at_ms", true },
+        .{ "failed", "failed", false },
+        .{ "last_error_code", "last_error_code", true },
+        .{ "last_progress_at_ms", "last_progress_at_ms", true },
+        .{ "background_running", "background_running", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("scanned_sequence");
+        try jw.write(self.scanned_sequence);
+        try jw.objectField("applied_sequence");
+        try jw.write(self.applied_sequence);
+        try jw.objectField("target_sequence");
+        try jw.write(self.target_sequence);
+        try jw.objectField("retry_queue_full");
+        try jw.write(self.retry_queue_full);
+        if (self.backlog) |value| {
+            try jw.objectField("backlog");
+            try jw.write(value);
+        }
+        try jw.objectField("retrying");
+        try jw.write(self.retrying);
+        if (self.next_retry_at_ms) |value| {
+            try jw.objectField("next_retry_at_ms");
+            try jw.write(value);
+        }
+        try jw.objectField("failed");
+        try jw.write(self.failed);
+        if (self.last_error_code) |value| {
+            try jw.objectField("last_error_code");
+            try jw.write(value);
+        }
+        if (self.last_progress_at_ms) |value| {
+            try jw.objectField("last_progress_at_ms");
+            try jw.write(value);
+        }
+        try jw.objectField("background_running");
+        try jw.write(self.background_running);
+        try jw.endObject();
+    }
+};
+
+/// Shard-wide retry debt sampled from the replay worker.
+pub const DocumentArtifactRetryBacklog = struct {
+    active_tickets: u32,
+    sleeping_tickets: u32,
+    oldest_unresolved_sequence: ?u64 = null,
+    /// Admission constraint preventing replay from admitting fresh work, when blocked.
+    admission_blocked_by: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "active_tickets", "active_tickets", false },
+        .{ "sleeping_tickets", "sleeping_tickets", false },
+        .{ "oldest_unresolved_sequence", "oldest_unresolved_sequence", true },
+        .{ "admission_blocked_by", "admission_blocked_by", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("active_tickets");
+        try jw.write(self.active_tickets);
+        try jw.objectField("sleeping_tickets");
+        try jw.write(self.sleeping_tickets);
+        if (self.oldest_unresolved_sequence) |value| {
+            try jw.objectField("oldest_unresolved_sequence");
+            try jw.write(value);
+        }
+        if (self.admission_blocked_by) |value| {
+            try jw.objectField("admission_blocked_by");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
@@ -14458,6 +14983,7 @@ pub const EdgesResponse = struct {
 /// A unified configuration for an embedding provider. Embedders can be configured with templates to customize how documents are converted to text before embedding. Templates use Handlebars syntax and support various built-in helpers. **Template System:** - **Syntax**: Handlebars templating (https://handlebarsjs.com/guide/) - **Caching**: Templates are automatically cached with configurable TTL (default: 5 minutes) - **Context**: Templates receive the full document as context **Built-in Helpers:** 1. **scrubHtml** - Remove script/style tags and extract clean text from HTML ```handlebars {{scrubHtml html_content}} ``` - Removes `<script>` and `<style>` tags - Adds newlines after block elements (p, div, h1-h6, li, etc.) - Returns plain text with preserved readability 2. **eq** - Equality comparison for conditionals ```handlebars {{#if (eq status "active")}}Active user{{/if}} {{#if (eq @key "special")}}Special field{{/if}} ``` 3. **media** - GenKit dotprompt media directive for multimodal content ```handlebars {{media url=imageDataURI}} {{media url=this.image_url}} {{media url="https://example.com/image.jpg"}} {{media url="s3://endpoint/bucket/image.png"}} {{media url="file:///path/to/image.jpg"}} ``` **Supported URL Schemes:** - `data:` - Base64 encoded data URIs (e.g., `data:image/jpeg;base64,...`) - `http://` / `https://` - Web URLs with automatic content type detection - `file://` - Local filesystem paths - `s3://` - S3-compatible storage (format: `s3://endpoint/bucket/key`) **Automatic Content Processing:** - **Images**: Downloaded, resized (if needed), converted to data URIs - **PDFs**: Text extracted or first page rendered as image - **HTML**: Readable text extracted using Mozilla Readability **Security Controls:** Downloads are protected by content security settings (see Configuration Reference): - Allowed host whitelist - Private IP blocking (prevents SSRF attacks) - Download size limits (default: 100MB) - HTTP downloads time out after 30 seconds by default; zero disables the deadline - Image dimension limits (default: 2048px, auto-resized) See: https://antfly.io/docs/configuration#security--cors 4. **encodeToon** is not available in these templates. It is a helper of the retrieval agent's `document_renderer`, which renders documents into the generation prompt as TOON by default. **Template Examples:** Document with metadata: ```handlebars Title: {{metadata.title}} Date: {{metadata.date}} Tags: {{#each metadata.tags}}{{this}}, {{/each}} {{content}} ``` HTML content extraction: ```handlebars Product: {{name}} Description: {{scrubHtml description_html}} Price: ${{price}} ``` Multimodal with image: ```handlebars Product: {{title}} {{media url=image}} Description: {{description}} ``` Conditional formatting: ```handlebars {{title}} {{#if author}}By: {{author}}{{/if}} {{#if (eq category "premium")}}⭐ Premium Content{{/if}} {{body}} ``` **Environment Variables:** - `GEMINI_API_KEY` - API key for Google AI - `OPENAI_API_KEY` - API key for OpenAI - `OPENAI_BASE_URL` - Base URL for OpenAI-compatible APIs - `OLLAMA_HOST` - Ollama server URL (e.g., http://localhost:11434) **Importing Pre-computed Embeddings:** You can import existing embeddings (from OpenAI, Cohere, or any provider), but only for indexes configured with `external: true`. External indexes accept vectors written directly through the document `_embeddings` field and do not generate prompts from `field` or `template`. **Steps:** 1. Create an embeddings index with `external: true` 2. For dense indexes, set the index `dimension` 3. Write documents with `_embeddings: { "<indexName>": [...<embedding>...] }` **Example:** ```json { "title": "My Document", "content": "Document text...", "_embeddings": { "my_vector_index": [0.1, 0.2, 0.3, ...] } } ``` **Delete Behavior:** - Use `"_embeddings": { "<indexName>": null }` to delete a stored external vector - Omitting `_embeddings[<indexName>]` leaves the existing vector unchanged **Use Cases:** - Migrating from another vector database with existing embeddings - Using embeddings generated by external systems - Importing pre-computed OpenAI, Cohere, or other provider embeddings - Batch processing embeddings offline before ingestion
 pub const EmbedderConfig = struct {
     provider: ?[]const u8 = null,
+    /// Required for a direct model. A connection-qualified model takes the account from its connection.
     account_id: ?[]const u8 = null,
     /// Optional AI Gateway ID, sent through cf-aig-gateway-id.
     gateway_id: ?[]const u8 = null,
@@ -15867,6 +16393,9 @@ pub const EnrichmentConfig = struct {
     producer_json: ?[]const u8 = null,
     /// Optional bounded sample of the document's graph neighbors appended to the producer input. Only valid on asset enrichments whose producer consumes rendered prompt text (generator, extractor, or decision); producers that treat the source as a media locator (copy, reader, transcriber, document_extraction) reject it. Only same-shard graph state is sampled; a graph index without local state for a document yields empty neighbors at runtime while the graph index reference itself is validated at admission.
     neighbor_context: ?EnrichmentNeighborContextConfig = null,
+    /// Named cross-document context consumed by this asset producer, rendered as a canonical `{"context":{<name>:...}}` block appended to the producer input and folded into its skip state. Changes to consumed inputs (projected fields, query membership, insertion of a first match, deletion, TTL expiry, or a missing optional document becoming present) invalidate and rebuild the artifact; unrelated rows and unconsumed fields do not. Only valid on asset enrichments whose producer consumes prompt text. Supported by embedded runtimes (single-table and multi-table Lite) and by distributed tables, where context sources are declared through the artifact enrichment endpoint (not inline at table creation) and admission resolves table names and rejects cross-table generated-input cycles. Context reads execute as the declaring principal: it must be able to read every source table, and its row filter on each is conjoined into query sources (filters, traversals, and ranked queries) at declaration (document sources, ranked graph operations, and the `text`/`vector` shorthands are refused where a row filter applies). Re-declare the enrichment to re-capture changed policies.
+    context_sources: ?std.json.ArrayHashMap(EnrichmentContextSource) = null,
+    refresh: ?EnrichmentRefreshConfig = null,
     /// Non-semantic execution policy for this enrichment producer. This does not participate in generated artifact identity.
     execution: ?ExecutionPolicy = null,
     /// Typed shorthand for a transcription asset enrichment. Only valid with kind=asset and without producer_json; Antfly expands it into a document_extraction producer whose audio route transcribes each recording with this speech-to-text provider. The produced units carry the transcript text, provider confidence, and per-phrase time offsets, and chunk enrichments that consume them emit _start_time_ms/_end_time_ms on every chunk. With diarization: true the phrases also carry who spoke them, and a chunk that does not straddle a turn emits _speaker. content_type defaults to application/json.
@@ -15893,6 +16422,8 @@ pub const EnrichmentConfig = struct {
         .{ "producer", "producer", true },
         .{ "producer_json", "producer_json", true },
         .{ "neighbor_context", "neighbor_context", true },
+        .{ "context_sources", "context_sources", true },
+        .{ "refresh", "refresh", true },
         .{ "execution", "execution", true },
         .{ "transcriber", "transcriber", true },
     };
@@ -15979,12 +16510,382 @@ pub const EnrichmentConfig = struct {
             try jw.objectField("neighbor_context");
             try jw.write(value);
         }
+        if (self.context_sources) |value| {
+            try jw.objectField("context_sources");
+            try jw.write(value);
+        }
+        if (self.refresh) |value| {
+            try jw.objectField("refresh");
+            try jw.write(value);
+        }
         if (self.execution) |value| {
             try jw.objectField("execution");
             try jw.write(value);
         }
         if (self.transcriber) |value| {
             try jw.objectField("transcriber");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Ranking clause: a read-only Cypher statement against a graph, run as the principal that declared the enrichment (its graph and table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the nodes of the source `table` the statement returns, anywhere in a row (bare nodes, paths, lists, maps), in result order, each once, up to `limit`, and render as those rows' `fields`. Nodes of other tables are context the statement used, not members. Only `limit` may sit beside it. A Cypher source is a snapshot: a statement's result depends on rows it does not return, so dependents rebuild on `refresh_interval` or manually. Statements that write (`CREATE`, `MERGE`, `SET`, `DELETE`, `REMOVE`) or `EXPLAIN` are rejected.
+pub const EnrichmentContextCypher = struct {
+    /// Graph name (see `/graphs/{graphName}`).
+    graph: []const u8,
+    /// Cypher statement.
+    query: []const u8,
+    /// Statement parameters; values are literals or `{"$source":"/pointer"}` bindings from the dependent row.
+    parameters: ?std.json.ArrayHashMap(std.json.Value) = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "graph", "graph", false },
+        .{ "query", "query", false },
+        .{ "parameters", "parameters", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("graph");
+        try jw.write(self.graph);
+        try jw.objectField("query");
+        try jw.write(self.query);
+        if (self.parameters) |value| {
+            try jw.objectField("parameters");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const EnrichmentContextDocument = struct {
+    /// Table holding the referenced document; omitted means the enrichment's own table. Resolved to an immutable table identity at admission, so renaming or recreating a table cannot retarget the dependency.
+    table: ?[]const u8 = null,
+    /// JSON pointer into the source document yielding the referenced key.
+    key_from: []const u8,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", true },
+        .{ "key_from", "key_from", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        try jw.objectField("key_from");
+        try jw.write(self.key_from);
+        try jw.endObject();
+    }
+};
+
+/// A filter (tracked live) or a ranked retrieval (a snapshot). Any ranking clause makes the whole query a public QueryRequest executed by the table's query engine, with `{"$source":"/pointer"}` bindings anywhere; `limit` (at most 1000) is then the member count, and paging (`offset`, `search_after`, `search_before`), `count`, `aggregations`, and a top-N `order_by` are rejected. Distributed tables refuse `semantic_search` (data servers have no query embedder); pass precomputed vectors in `embeddings` instead.
+pub const EnrichmentContextQuery = struct {
+    /// Table queried; omitted means the enrichment's own table.
+    table: ?[]const u8 = null,
+    /// An Antfly `filter_query` (Query shape): `bool` (`must`/`filter`/`should`/`must_not`/`minimum_should_match`, filter-context semantics), `conjuncts`, `disjuncts` (`min`), `match_all`, `match_none`, and leaves. Leaves evaluated by context resolution itself: `term`/`terms` (equality; at the top of the conjunction they form indexed subscriptions, at most one bound `terms` set), `range` (`gt`/`gte`/`lt`/`lte`), `numeric_range`/`term_range` (`min`/`max`/`inclusive_*`), `prefix`, `match` and `match_phrase` (pinned `antfly.context.simple.v1` analyzer: lowercase ASCII words; `operator` and|or), and `similar` (`{vector, threshold, metric: cosine|dot, dims, model}` over a vector stored in a document field). Every other row-decidable leaf (wildcard, regexp, fuzzy, date and IP ranges, geo, bool fields, `exists`, doc ids, `equals`/`contains`/`matches`) is lowered at admission into the storage engine's per-row filter and evaluated per changed row. Values are literals or typed bindings `{"$source":"/json/pointer"}` from the source document (in storage-evaluated leaves, string-valued positions only). Corpus-relative text queries (`query_string`, `multi_match`, analyzer-specific `match`) are rejected in a live filter; express them as a ranking clause (`full_text_search`) instead.
+    filter_query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Live filters only: top-N by a field (ties by key); `max_documents` is N. Invalidation tracks the current boundary.
+    order_by: ?std.json.Value = null,
+    /// Ranking clause: full-text relevance (QueryRequest shape).
+    full_text_search: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Ranking clause: query text embedded for vector search (QueryRequest shape).
+    semantic_search: OpenApiOptionalNullable(std.json.Value) = .absent,
+    /// Ranking clause: precomputed query vectors by index (QueryRequest shape).
+    embeddings: ?std.json.ArrayHashMap(std.json.Value) = null,
+    indexes: ?[]const []const u8 = null,
+    merge_config: ?std.json.ArrayHashMap(std.json.Value) = null,
+    reranker: ?std.json.ArrayHashMap(std.json.Value) = null,
+    exclusion_query: ?std.json.ArrayHashMap(std.json.Value) = null,
+    /// Graph operations (QueryRequest shape). Exactly one `traverse` from the dependent row (or `start: {keys: [{"$source": "/pointer"}]}`) with only `edge_types`, `direction`, `max_depth` (at most 3), and the context options `max_fanout` (edges per visited node, default 100) and `include_generated` (also follow field-derived and enrichment-generated edges) is a live traversal: dependents watch every visited node's edges and every reached row, members render with depth, edge type, and direction, and `max_documents` bounds the rows reached. A `filter_query` beside it narrows the reached rows and stays live. Anything else (`match`, shortest paths, `edge_filter`, `edge_weight`, `limit`, metrics, deeper traversals, several operations) runs in the query engine as a snapshot.
+    graph_queries: ?std.json.ArrayHashMap(std.json.Value) = null,
+    cypher: ?EnrichmentContextCypher = null,
+    sql: ?EnrichmentContextSql = null,
+    /// Ranked queries: member count.
+    limit: ?i64 = null,
+    /// Shorthand ranking clause: query text literal or `{"$source":"/pointer"}`, with `text_field`.
+    text: OpenApiOptionalNullable(std.json.Value) = .absent,
+    text_field: ?[]const u8 = null,
+    /// Shorthand ranking clause: `{"$source":"/pointer"}` to a query vector in the dependent row, with `vector_index`.
+    vector: ?std.json.ArrayHashMap(std.json.Value) = null,
+    vector_index: ?[]const u8 = null,
+    k: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "table", "table", true },
+        .{ "filter_query", "filter_query", true },
+        .{ "order_by", "order_by", true },
+        .{ "full_text_search", "full_text_search", true },
+        .{ "semantic_search", "semantic_search", false },
+        .{ "embeddings", "embeddings", true },
+        .{ "indexes", "indexes", true },
+        .{ "merge_config", "merge_config", true },
+        .{ "reranker", "reranker", true },
+        .{ "exclusion_query", "exclusion_query", true },
+        .{ "graph_queries", "graph_queries", true },
+        .{ "cypher", "cypher", true },
+        .{ "sql", "sql", true },
+        .{ "limit", "limit", true },
+        .{ "text", "text", false },
+        .{ "text_field", "text_field", true },
+        .{ "vector", "vector", true },
+        .{ "vector_index", "vector_index", true },
+        .{ "k", "k", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.table) |value| {
+            try jw.objectField("table");
+            try jw.write(value);
+        }
+        if (self.filter_query) |value| {
+            try jw.objectField("filter_query");
+            try jw.write(value);
+        }
+        if (self.order_by) |value| {
+            try jw.objectField("order_by");
+            try jw.write(value);
+        }
+        if (self.full_text_search) |value| {
+            try jw.objectField("full_text_search");
+            try jw.write(value);
+        }
+        switch (self.semantic_search) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("semantic_search");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("semantic_search");
+                try jw.write(value);
+            },
+        }
+        if (self.embeddings) |value| {
+            try jw.objectField("embeddings");
+            try jw.write(value);
+        }
+        if (self.indexes) |value| {
+            try jw.objectField("indexes");
+            try jw.write(value);
+        }
+        if (self.merge_config) |value| {
+            try jw.objectField("merge_config");
+            try jw.write(value);
+        }
+        if (self.reranker) |value| {
+            try jw.objectField("reranker");
+            try jw.write(value);
+        }
+        if (self.exclusion_query) |value| {
+            try jw.objectField("exclusion_query");
+            try jw.write(value);
+        }
+        if (self.graph_queries) |value| {
+            try jw.objectField("graph_queries");
+            try jw.write(value);
+        }
+        if (self.cypher) |value| {
+            try jw.objectField("cypher");
+            try jw.write(value);
+        }
+        if (self.sql) |value| {
+            try jw.objectField("sql");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        switch (self.text) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("text");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("text");
+                try jw.write(value);
+            },
+        }
+        if (self.text_field) |value| {
+            try jw.objectField("text_field");
+            try jw.write(value);
+        }
+        if (self.vector) |value| {
+            try jw.objectField("vector");
+            try jw.write(value);
+        }
+        if (self.vector_index) |value| {
+            try jw.objectField("vector_index");
+            try jw.write(value);
+        }
+        if (self.k) |value| {
+            try jw.objectField("k");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// One named context source: exactly one of `document` (a referenced row) or `query` (a filter, a graph traversal, or a ranked retrieval). `tracking` decides the freshness guarantee. A query whose membership is decided row by row is tracked live: subscriptions invalidate dependents exactly and they can be `current`. That covers a `filter_query` (optionally with a top-N `order_by`) and one plain bounded `graph_queries` traverse (optionally with a `filter_query` narrowing the rows it reaches). A query with any ranking clause (`full_text_search`, `semantic_search`, `embeddings`, `indexes`, `merge_config`, `reranker`, `exclusion_query`, `limit`, `cypher`, `sql`, the `text`/`vector` shorthands, or `graph_queries` beyond one plain bounded traverse) depends on the whole corpus and is a snapshot: its dependents are `unverified` and rebuild on `refresh_interval` or manually. Registration reports each source's effective tracking and, for a snapshot, the clause that made it one.
+pub const EnrichmentContextSource = struct {
+    document: ?EnrichmentContextDocument = null,
+    query: ?EnrichmentContextQuery = null,
+    /// Projected fields consumed by the producer (dotted paths). Only these fields, predicate fields, and the order field participate in fingerprints and invalidation. `_artifacts.<artifact>[.<path>]` reads a row's generated output (asset: parsed JSON or text; chunk: array of chunk payloads; embedding: document vector) and may be used in projections and predicates; when the artifact is regenerated, dependents are invalidated like for a field change. Admission rejects artifacts that depend on the consuming enrichment (directly, through artifact streams, through other context sources, or across tables). Other fields starting with `_` are reserved and rejected.
+    fields: []const []const u8,
+    /// Document sources only: a missing referenced document fails the rebuild explicitly instead of rendering null.
+    required: ?bool = null,
+    /// Query sources: maximum members (for a traversal, rows reached). Exceeding it fails explicitly; with `order_by` it is the declared top-N.
+    max_documents: ?u32 = null,
+    /// Query sources with residual predicates (range, prefix, match, similar) or `order_by`: maximum candidate rows examined after equality filtering. Exceeding it fails explicitly.
+    max_candidates: ?u32 = null,
+    /// Maximum rendered bytes for this source.
+    max_bytes: ?u64 = null,
+    overflow: ?[]const u8 = null,
+    /// Defaults to the strongest guarantee the source supports: `live` for filters, `snapshot` for ranked queries. `live` registers subscriptions and keeps dependents current. `snapshot` registers nothing: dependents publish with freshness `unverified` (never `current`), rebuild on `refresh_interval` or manually, and `freshness=require_current` dependency reads refuse them. Declaring `live` asserts the guarantee: a query with a ranking clause is then rejected (400 `context_source_requires_snapshot`) instead of silently becoming a snapshot. Declaring `snapshot` opts a filter out of live tracking.
+    tracking: ?[]const u8 = null,
+    /// Snapshot sources only: rebuild interval (at least 1s).
+    refresh_interval: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "document", "document", true },
+        .{ "query", "query", true },
+        .{ "fields", "fields", false },
+        .{ "required", "required", true },
+        .{ "max_documents", "max_documents", true },
+        .{ "max_candidates", "max_candidates", true },
+        .{ "max_bytes", "max_bytes", true },
+        .{ "overflow", "overflow", true },
+        .{ "tracking", "tracking", true },
+        .{ "refresh_interval", "refresh_interval", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.document) |value| {
+            try jw.objectField("document");
+            try jw.write(value);
+        }
+        if (self.query) |value| {
+            try jw.objectField("query");
+            try jw.write(value);
+        }
+        try jw.objectField("fields");
+        try jw.write(self.fields);
+        if (self.required) |value| {
+            try jw.objectField("required");
+            try jw.write(value);
+        }
+        if (self.max_documents) |value| {
+            try jw.objectField("max_documents");
+            try jw.write(value);
+        }
+        if (self.max_candidates) |value| {
+            try jw.objectField("max_candidates");
+            try jw.write(value);
+        }
+        if (self.max_bytes) |value| {
+            try jw.objectField("max_bytes");
+            try jw.write(value);
+        }
+        if (self.overflow) |value| {
+            try jw.objectField("overflow");
+            try jw.write(value);
+        }
+        if (self.tracking) |value| {
+            try jw.objectField("tracking");
+            try jw.write(value);
+        }
+        if (self.refresh_interval) |value| {
+            try jw.objectField("refresh_interval");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Ranking clause: a read-only SQL `SELECT` (see `POST /sql`), run as the principal that declared the enrichment (its table permissions and row policies apply; the server binds the declaration to that principal, and revoking the credential stops rebuilds). Members are the rows of the source `table` named by the result's `_id` column (every table exposes its document key as `_id`; alias another key column `AS _id`), in result order, each once, up to `limit`, and render as those rows' `fields`. A result without an `_id` column fails. Results are admitted up to 4096 rows; a larger result fails rather than truncating, so bound it with `LIMIT`. Only `limit` may sit beside it. A SQL source is a snapshot: dependents rebuild on `refresh_interval` or manually. Any statement but a `SELECT` is rejected. Embedded Lite resolves names in its single catalog and rejects `database` and `namespace`.
+pub const EnrichmentContextSql = struct {
+    /// One SQL SELECT statement.
+    statement: []const u8,
+    /// Positional parameters (`$1`, `$2`, ...); values are literals or `{"$source":"/pointer"}` bindings from the dependent row.
+    parameters: ?[]const std.json.Value = null,
+    /// Database used to resolve unqualified names (default `default`).
+    database: ?[]const u8 = null,
+    /// Namespace used to resolve unqualified table names (default `public`).
+    namespace: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "statement", "statement", false },
+        .{ "parameters", "parameters", true },
+        .{ "database", "database", true },
+        .{ "namespace", "namespace", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("statement");
+        try jw.write(self.statement);
+        if (self.parameters) |value| {
+            try jw.objectField("parameters");
+            try jw.write(value);
+        }
+        if (self.database) |value| {
+            try jw.objectField("database");
+            try jw.write(value);
+        }
+        if (self.namespace) |value| {
+            try jw.objectField("namespace");
             try jw.write(value);
         }
         try jw.endObject();
@@ -16095,6 +16996,41 @@ pub const EnrichmentProducerConfig = struct {
         try jw.write(self.type);
         if (self.config) |value| {
             try jw.objectField("config");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// Rebuild policy for context-source invalidation. Invalidation (stale freshness) is always reported immediately; debounce only coalesces rebuild work.
+pub const EnrichmentRefreshConfig = struct {
+    /// `background` journals rebuilds automatically; `manual` only marks dependents stale (rebuild with the reprocess endpoints).
+    mode: ?[]const u8 = null,
+    /// Coalescing delay before a background rebuild (for example `2s`).
+    debounce: ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "mode", "mode", true },
+        .{ "debounce", "debounce", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.mode) |value| {
+            try jw.objectField("mode");
+            try jw.write(value);
+        }
+        if (self.debounce) |value| {
+            try jw.objectField("debounce");
             try jw.write(value);
         }
         try jw.endObject();
@@ -18632,6 +19568,7 @@ pub const ExtractionInputRequest = union(enum) {
             "inputs",
             "schema",
             "options",
+            "read_cache_dtype",
         })) {
             if (try parseStructuralVariant(ExtractionRequest, allocator, source, options)) |parsed| return .{ .extraction_request = parsed };
         }
@@ -19809,6 +20746,8 @@ pub const ExtractionRequest = struct {
     inputs: ?[]const ExtractionInput = null,
     schema: ExtractionSchema,
     options: ?ExtractionOptions = null,
+    /// Optional attention cache format for the native LightOnOCR-3 reader used by the documents input. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. Applies to OCR performed for this request. Existing read artifacts reuse their published text and do not accept this option.
+    read_cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -19820,6 +20759,7 @@ pub const ExtractionRequest = struct {
         .{ "inputs", "inputs", true },
         .{ "schema", "schema", false },
         .{ "options", "options", true },
+        .{ "read_cache_dtype", "read_cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -19858,6 +20798,10 @@ pub const ExtractionRequest = struct {
         try jw.write(self.schema);
         if (self.options) |value| {
             try jw.objectField("options");
+            try jw.write(value);
+        }
+        if (self.read_cache_dtype) |value| {
+            try jw.objectField("read_cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();
@@ -21933,6 +22877,7 @@ pub const GenerationStepConfig = struct {
 /// A unified configuration for a generative AI provider.
 pub const GeneratorConfig = struct {
     provider: ?[]const u8 = null,
+    /// Required for a direct model. A connection-qualified model takes the account from its connection.
     account_id: ?[]const u8 = null,
     /// Optional AI Gateway ID, sent through cf-aig-gateway-id.
     gateway_id: ?[]const u8 = null,
@@ -29747,9 +30692,9 @@ pub const IndexReadinessState = enum {
 
 pub const IndexReadinessStatus = struct {
     state: IndexReadinessState,
-    /// Whether the published generation can safely answer queries.
+    /// Whether the current index runtime can safely answer queries. Full-text extraction gaps and replay lag do not alone block queries against its valid existing checkpoint; unavailable or incompatible serving state still does.
     queryable: bool,
-    /// Whether the desired incarnation has complete coverage and publication according to its configured policies.
+    /// Whether the desired incarnation has complete coverage and publication at the captured target according to its configured policies and producer revision fences. Later writes can reopen completion. This observation is not a coverage certificate for an arbitrary retained query snapshot.
     complete: bool,
     /// Opaque identity for the desired index incarnation. Clients may compare it for equality but must not interpret its contents.
     incarnation: ?[]const u8 = null,
@@ -32553,6 +33498,205 @@ pub const InferenceDocumentJobRequest = struct {
     }
 };
 
+pub const InferenceDocumentMarkupBlock = struct {
+    kind: []const u8,
+    /// Inclusive UTF-8 byte offset in text.
+    start: i64,
+    /// Exclusive UTF-8 byte offset in text.
+    end: i64,
+    table_id: ?i64 = null,
+    /// Original reader-supplied region label.
+    grounding_label: ?[]const u8 = null,
+    /// Reader-supplied block bounds in normalized page coordinates (left, top, right, bottom).
+    bbox_1000: ?[]const i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "kind", "kind", false },
+        .{ "start", "start", false },
+        .{ "end", "end", false },
+        .{ "table_id", "table_id", true },
+        .{ "grounding_label", "grounding_label", true },
+        .{ "bbox_1000", "bbox_1000", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        try jw.objectField("start");
+        try jw.write(self.start);
+        try jw.objectField("end");
+        try jw.write(self.end);
+        if (self.table_id) |value| {
+            try jw.objectField("table_id");
+            try jw.write(value);
+        }
+        if (self.grounding_label) |value| {
+            try jw.objectField("grounding_label");
+            try jw.write(value);
+        }
+        if (self.bbox_1000) |value| {
+            try jw.objectField("bbox_1000");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const InferenceDocumentTable = struct {
+    id: i64,
+    rows: i64,
+    columns: i64,
+    cells: []const InferenceDocumentTableCell,
+    origin: ?[]const u8 = null,
+    region_id: OpenApiOptionalNullable(i64) = .absent,
+    projection: ?bool = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "id", "id", false },
+        .{ "rows", "rows", false },
+        .{ "columns", "columns", false },
+        .{ "cells", "cells", false },
+        .{ "origin", "origin", true },
+        .{ "region_id", "region_id", false },
+        .{ "projection", "projection", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("id");
+        try jw.write(self.id);
+        try jw.objectField("rows");
+        try jw.write(self.rows);
+        try jw.objectField("columns");
+        try jw.write(self.columns);
+        try jw.objectField("cells");
+        try jw.write(self.cells);
+        if (self.origin) |value| {
+            try jw.objectField("origin");
+            try jw.write(value);
+        }
+        switch (self.region_id) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("region_id");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("region_id");
+                try jw.write(value);
+            },
+        }
+        if (self.projection) |value| {
+            try jw.objectField("projection");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const InferenceDocumentTableCell = struct {
+    row: i64,
+    column: i64,
+    row_span: ?i64 = null,
+    column_span: ?i64 = null,
+    /// Literal transcription or displayed cell text.
+    text: []const u8,
+    header: ?bool = null,
+    formula: ?[]const u8 = null,
+    /// Worksheet-local XLSX shared formula group. The cell carrying formula holds the anchor expression for the group.
+    shared_formula_id: ?i64 = null,
+    /// Native worksheet scalar or cached formula result.
+    value: ?std.json.Value = null,
+    bbox: OpenApiOptionalNullable([]const f64) = .absent,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "row", "row", false },
+        .{ "column", "column", false },
+        .{ "row_span", "row_span", true },
+        .{ "column_span", "column_span", true },
+        .{ "text", "text", false },
+        .{ "header", "header", true },
+        .{ "formula", "formula", true },
+        .{ "shared_formula_id", "shared_formula_id", true },
+        .{ "value", "value", true },
+        .{ "bbox", "bbox", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("row");
+        try jw.write(self.row);
+        try jw.objectField("column");
+        try jw.write(self.column);
+        if (self.row_span) |value| {
+            try jw.objectField("row_span");
+            try jw.write(value);
+        }
+        if (self.column_span) |value| {
+            try jw.objectField("column_span");
+            try jw.write(value);
+        }
+        try jw.objectField("text");
+        try jw.write(self.text);
+        if (self.header) |value| {
+            try jw.objectField("header");
+            try jw.write(value);
+        }
+        if (self.formula) |value| {
+            try jw.objectField("formula");
+            try jw.write(value);
+        }
+        if (self.shared_formula_id) |value| {
+            try jw.objectField("shared_formula_id");
+            try jw.write(value);
+        }
+        if (self.value) |value| {
+            try jw.objectField("value");
+            try jw.write(value);
+        }
+        switch (self.bbox) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("bbox");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("bbox");
+                try jw.write(value);
+            },
+        }
+        try jw.endObject();
+    }
+};
+
 /// OpenAI-compatible embedding request with inference multimodal content-part extension. EmbeddingGemma 2 text encoding uses official task prefixes, a shared 8192-token limit, mean pooling including prompt tokens, and normalized vectors.
 pub const InferenceEmbedRequest = struct {
     /// Optional immutable execution revision from model capabilities. Every acquired model, including recovery attempts, must match before inference. A mismatch returns 409 with X-Antfly-Capability-Stale true. Successful execution acknowledges the pin in X-Antfly-Model-Revision for JSON and numeric responses; callers requiring a pin must reject missing or different acknowledgements.
@@ -34748,7 +35892,8 @@ pub const InferenceReadObject = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const InferenceDocumentTable = null,
+    blocks: ?[]const InferenceDocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -34775,6 +35920,7 @@ pub const InferenceReadObject = struct {
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -34859,6 +36005,10 @@ pub const InferenceReadObject = struct {
             try jw.objectField("tables");
             try jw.write(value);
         }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
+            try jw.write(value);
+        }
         if (self.findings) |value| {
             try jw.objectField("findings");
             try jw.write(value);
@@ -34905,6 +36055,8 @@ pub const InferenceReadRequest = struct {
     prompt: ?[]const u8 = null,
     /// Maximum output tokens per page. When omitted, the selected reader model supplies its default, bounded by deployment limits. Explicit values override the model default and must fit model and server limits. Audio generator backends accept this option; Whisper uses its recognition and execution budgets and rejects an explicit max_tokens.
     max_tokens: ?i64 = null,
+    /// Optional attention cache format for a native LightOnOCR-3 image reader. The default is selected by the model and backend. The experimental polar4 and turbo3 formats require supported CUDA attention geometry. They reduce cache memory and can change the extracted text.
+    cache_dtype: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -34916,6 +36068,7 @@ pub const InferenceReadRequest = struct {
         .{ "images", "images", true },
         .{ "prompt", "prompt", true },
         .{ "max_tokens", "max_tokens", true },
+        .{ "cache_dtype", "cache_dtype", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -34956,6 +36109,10 @@ pub const InferenceReadRequest = struct {
         }
         if (self.max_tokens) |value| {
             try jw.objectField("max_tokens");
+            try jw.write(value);
+        }
+        if (self.cache_dtype) |value| {
+            try jw.objectField("cache_dtype");
             try jw.write(value);
         }
         try jw.endObject();
@@ -35054,7 +36211,8 @@ pub const InferenceReadResult = struct {
     /// Mapping from rendered pixels to original source coordinates, including page rotation and actual render DPI.
     raster_to_source: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Tables and cells in source coordinates with provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const InferenceDocumentTable = null,
+    blocks: ?[]const InferenceDocumentMarkupBlock = null,
     findings: ?[]const []const u8 = null,
     /// Extracted text from the image
     text: []const u8,
@@ -35078,6 +36236,7 @@ pub const InferenceReadResult = struct {
         .{ "transform", "transform", true },
         .{ "raster_to_source", "raster_to_source", false },
         .{ "tables", "tables", true },
+        .{ "blocks", "blocks", true },
         .{ "findings", "findings", true },
         .{ "text", "text", false },
         .{ "fields", "fields", false },
@@ -35158,6 +36317,10 @@ pub const InferenceReadResult = struct {
         }
         if (self.tables) |value| {
             try jw.objectField("tables");
+            try jw.write(value);
+        }
+        if (self.blocks) |value| {
+            try jw.objectField("blocks");
             try jw.write(value);
         }
         if (self.findings) |value| {
@@ -35498,7 +36661,7 @@ pub const InferenceTextRegion = struct {
     /// Accepted subregions in the same source coordinate space and page text offsets.
     children: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
     /// Tables owned by this region, including cells and provenance.
-    tables: ?[]const std.json.ArrayHashMap(std.json.Value) = null,
+    tables: ?[]const InferenceDocumentTable = null,
     /// Structured output owned by this region.
     fields: OpenApiOptionalNullable(std.json.ArrayHashMap(std.json.Value)) = .absent,
     /// Recognized text within the region
@@ -58602,6 +59765,7 @@ pub const SSEToolMode = struct {
 /// Unified configuration for an STT provider. Select the provider type and configure provider-specific settings. **Supported Providers:** - `openai` - OpenAI Whisper (whisper-1) - `vertex` - Google Cloud Speech-to-Text (Vertex AI) - `antfly` - Antfly inference service (Whisper, Wav2Vec2, HuBERT) **Example:** ```yaml provider: antfly api_url: "http://localhost:8080" model: openai/whisper-base ```
 pub const STTConfig = struct {
     provider: ?[]const u8 = null,
+    /// Required for a direct Cloudflare model. A connection-qualified model takes the account from its connection.
     account_id: ?[]const u8 = null,
     gateway_id: ?[]const u8 = null,
     model: ?[]const u8 = null,

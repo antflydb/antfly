@@ -122,6 +122,41 @@ def verify_payload(
             raise SystemExit(f"release ledger artifact has invalid scope: {name}")
         entries[name] = entry
 
+    if "build_profile" in ledger:
+        from release_channels import resolve_channel
+        from release_profiles import PROFILES, expected_runtime_names
+
+        profile = ledger["build_profile"]
+        if profile not in PROFILES:
+            raise SystemExit("release ledger has an invalid build profile")
+        _, channel = resolve_channel(tag, allow_legacy=True)
+        if profile == "prerelease" and channel["tag_kind"] != "prerelease":
+            raise SystemExit("prerelease build profile requires a prerelease channel")
+        if not isinstance(ledger.get("platforms"), list):
+            raise SystemExit("release ledger is missing its platform inventory")
+        expected_runtime = expected_runtime_names(
+            tag.removeprefix("v"),
+            ledger.get("build_contract_schema"),
+            profile,
+            ledger["platforms"],
+        )
+        actual_runtime = {
+            name
+            for name, entry in entries.items()
+            if entry.get("kind") == "runtime-archive"
+        }
+        if actual_runtime != expected_runtime:
+            raise SystemExit(
+                "release ledger runtime archives differ from its build profile"
+            )
+        cli_entries = [
+            entry for entry in entries.values() if inferred_scope(entry) == "cli"
+        ]
+        if (profile == "prerelease" and cli_entries) or (
+            profile == "full" and not cli_entries
+        ):
+            raise SystemExit("release ledger CLI scope differs from its build profile")
+
     if scope:
         expected_names = {
             name for name, entry in entries.items() if inferred_scope(entry) == scope

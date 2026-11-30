@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, Any, TypeVar
 from attrs import define as _attrs_define
 from attrs import field as _attrs_field
 
+from ..models.inference_read_request_cache_dtype import InferenceReadRequestCacheDtype
 from ..types import UNSET, Unset
 
 if TYPE_CHECKING:
@@ -54,6 +55,11 @@ class InferenceReadRequest:
                 Audio generator backends accept this option; Whisper uses its recognition
                 and execution budgets and rejects an explicit max_tokens.
                  Example: 256.
+            cache_dtype (InferenceReadRequestCacheDtype | Unset): Optional attention cache format for a native LightOnOCR-3
+                image reader.
+                The default is selected by the model and backend. The experimental
+                polar4 and turbo3 formats require supported CUDA attention geometry.
+                They reduce cache memory and can change the extracted text.
     """
 
     model: str
@@ -64,6 +70,7 @@ class InferenceReadRequest:
     images: list[InferenceImageURL] | Unset = UNSET
     prompt: str | Unset = UNSET
     max_tokens: int | Unset = UNSET
+    cache_dtype: InferenceReadRequestCacheDtype | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
@@ -95,6 +102,10 @@ class InferenceReadRequest:
 
         max_tokens = self.max_tokens
 
+        cache_dtype: str | Unset = UNSET
+        if not isinstance(self.cache_dtype, Unset):
+            cache_dtype = self.cache_dtype.value
+
         field_dict: dict[str, Any] = {}
         field_dict.update(self.additional_properties)
         field_dict.update(
@@ -116,6 +127,8 @@ class InferenceReadRequest:
             field_dict["prompt"] = prompt
         if max_tokens is not UNSET:
             field_dict["max_tokens"] = max_tokens
+        if cache_dtype is not UNSET:
+            field_dict["cache_dtype"] = cache_dtype
 
         return field_dict
 
@@ -161,6 +174,13 @@ class InferenceReadRequest:
 
         max_tokens = d.pop("max_tokens", UNSET)
 
+        _cache_dtype = d.pop("cache_dtype", UNSET)
+        cache_dtype: InferenceReadRequestCacheDtype | Unset
+        if isinstance(_cache_dtype, Unset):
+            cache_dtype = UNSET
+        else:
+            cache_dtype = InferenceReadRequestCacheDtype(_cache_dtype)
+
         inference_read_request = cls(
             model=model,
             audio_options=audio_options,
@@ -170,6 +190,7 @@ class InferenceReadRequest:
             images=images,
             prompt=prompt,
             max_tokens=max_tokens,
+            cache_dtype=cache_dtype,
         )
 
         inference_read_request.additional_properties = d

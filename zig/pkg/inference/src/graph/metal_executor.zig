@@ -26,16 +26,16 @@ const metal_runtime = @import("../backends/metal_runtime.zig");
 const cache_mod = @import("cache.zig");
 const session_factory = @import("../architectures/session_factory.zig");
 const gemma4_runtime = @import("../architectures/gemma4_runtime.zig");
-const decode_state = @import("decode_state_runtime.zig");
+const decode_state = @import("../execution/decode_state_runtime.zig");
 const debug_timing = @import("../debug_timing.zig");
 const gpt_arch = @import("../architectures/gpt.zig");
 const gpt_mod = @import("../models/gpt.zig");
 const ops = @import("../ops/ops.zig");
 const runtime = @import("../runtime/root.zig");
 const contracts = @import("backend_contracts.zig");
-const model_runtime = @import("model_runtime.zig");
+const model_runtime = @import("../execution/model_runtime.zig");
 const decoder_storage = @import("../execution/decoder_storage.zig");
-const session_decoder = @import("session_decoder.zig");
+const session_decoder = @import("../execution/session_decoder.zig");
 const quant_matmul = @import("quant_matmul.zig");
 
 const c_std = std.c;
@@ -1965,7 +1965,7 @@ const RuntimeContext = struct {
                     &arm_context,
                 );
             }
-            const armed = metal_runtime.forwardGreedyTokenPipelinedArmFamily(
+            const armed = try metal_runtime.forwardGreedyTokenPipelinedArmFamily(
                 &self.cb,
                 allocator,
                 self.definition.configuration.value,
@@ -1973,7 +1973,7 @@ const RuntimeContext = struct {
                 request.token_id,
                 arm_seq_len,
                 &arm_context,
-            ) catch false;
+            );
             if (!armed) {
                 return try metal_runtime.forwardGreedyTokenFamily(
                     &self.cb,
@@ -2015,24 +2015,21 @@ const RuntimeContext = struct {
             next_step.seq_len,
             &next_step.decode_context,
         )) |token| {
+            self.pipelined_decode_armed = false;
+            self.pipelined_decode_mode = null;
+            self.pipelined_sampling = null;
+            errdefer decoder_gated_runtime.pipelinedCancelPending(&self.cb);
             if (token < 0) return error.InvalidModelOutput;
             if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.continuation)) {
-                self.pipelined_decode_armed = false;
-                self.pipelined_decode_mode = null;
-                self.pipelined_sampling = null;
                 // Same metadata-only speculative append as the existing
                 // cancel path; B never executes or claims written KV rows.
                 self.pipelined_kv_advanced_for = request.position + 1;
-            } else if (metal_runtime.decoderRuntimePipelinedSubmitPending(&self.cb)) {
+            } else if ((try decoder_gated_runtime.decoderRuntimePipelinedControl(&self.cb, .submit_pending)) != null) {
                 self.pipelined_decode_armed = true;
                 self.pipelined_decode_mode = .greedy;
-                self.pipelined_sampling = null;
                 self.pipelined_next_position = request.position + 1;
             } else {
-                metal_runtime.decoderRuntimePipelinedCancelPending(&self.cb);
-                self.pipelined_decode_armed = false;
-                self.pipelined_decode_mode = null;
-                self.pipelined_sampling = null;
+                decoder_gated_runtime.pipelinedCancelPending(&self.cb);
                 self.pipelined_kv_advanced_for = request.position + 1;
             }
             self.noteDecoderRuntimeStateFromCurrentView();
@@ -2124,10 +2121,13 @@ const RuntimeContext = struct {
             request.sampling,
             request.token_history,
         )) orelse return error.ResidentSamplingFrameFailed;
-        if (try cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.decode.continuation)) {
-            self.pipelined_decode_armed = false;
-            self.pipelined_decode_mode = null;
-            self.pipelined_sampling = null;
+        self.pipelined_decode_armed = false;
+        self.pipelined_decode_mode = null;
+        self.pipelined_sampling = null;
+        if (cancelStoppedPipelineToken(&self.cb, token, self.definition.configuration.value.vocab_size, request.decode.continuation) catch |err| {
+            decoder_gated_runtime.pipelinedCancelPending(&self.cb);
+            return err;
+        }) {
             self.pipelined_kv_advanced_for = request.decode.position + 1;
             self.noteDecoderRuntimeStateFromCurrentView();
             return token;
@@ -2633,6 +2633,22 @@ fn runtimePrefill(
         const timing_before = runtime_ctx.cb.directFamilyTimingSnapshot();
         const direct_started_at = monotonicNowNs();
         const config = runtime_ctx.definition.configuration.value;
+        if (request.prepared_rows == null and request.kv_only) {
+            if (try decoder_gated_runtime.tryMetalE2bSharedKvPrefill(
+                &runtime_ctx.cb,
+                allocator,
+                config,
+                configured_layer_count,
+                request.input_ids,
+                request.seq_len,
+                &decode_context,
+                .kv_only,
+            ) != null) {
+                recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
+                runtime_ctx.noteDecoderRuntimeStateFromCurrentView();
+                return .{};
+            }
+        }
         if (request.prepared_rows) |rows| {
             if (request.kv_only) {
                 var hidden_rows = (try decoder_gated_runtime.forwardFinalHiddenRowsFromEmbeddings(&runtime_ctx.cb, allocator, config, configured_layer_count, rows.tensor, request.input_ids, request.seq_len, &decode_context, if (request.query_seq_len > 1 and platform.env.getenvBoolDefault("ANTFLY_INFERENCE_METAL_SHARED_KV_PREFILL", true)) .kv_only else .all)) orelse return error.PreparedRowsExecutionUnavailable;
@@ -2662,7 +2678,11 @@ fn runtimePrefill(
             request.input_ids,
             request.seq_len,
             &decode_context,
-            .{ .prefer_greedy_token = request.prefer_greedy_token, .input_embeddings = if (request.prepared_rows) |rows| rows.tensor else null },
+            .{
+                .prefer_greedy_token = request.prefer_greedy_token,
+                .prefer_shared_kv_last_row = !request.kv_only,
+                .input_embeddings = if (request.prepared_rows) |rows| rows.tensor else null,
+            },
         );
         if (prepared_tail) |tail| {
             recordPrefillFamilyTiming(&runtime_ctx.cb, direct_started_at, timing_before, true);
@@ -2731,7 +2751,8 @@ fn runtimeDecodeSample(
 ) !model_runtime.SampledDecodeOutput {
     const runtime_ctx: *RuntimeContext = @ptrCast(@alignCast(ctx));
     try request.decode.check();
-    if (request.sampling.isPureGreedy()) {
+    const suppressed = runtime_ctx.definition.configuration.value.suppressTokenIds();
+    if (request.sampling.isPureGreedy() and suppressed.len == 0) {
         const greedy = try runtimeDecodeGreedy(ctx, allocator, request.decode);
         return .{ .token_id = greedy.token_id };
     }
@@ -2771,7 +2792,7 @@ fn runtimeDecodeSample(
         timing_stats.decode_sample_direct_nanos += @intCast(monotonicNowNs() - direct_started_at);
         return .{ .token_id = token_id };
     }
-    if (runtime_ctx.decoderRuntimeExecutorEnabled()) {
+    if (suppressed.len == 0 and runtime_ctx.decoderRuntimeExecutorEnabled()) {
         const direct_started_at = monotonicNowNs();
         if (try runtime_ctx.forwardDecoderRuntimeSampledToken(
             allocator,
@@ -2806,7 +2827,7 @@ fn runtimeDecodeSample(
     }
     timing_stats.decode_sample_fallback_nanos += @intCast(monotonicNowNs() - fallback_started_at);
     defer output.deinitWithCleanup(allocator, .{ .boundary = request.decode.cleanup_epoch, .operation = request.decode.backend_operation });
-    if (output.final_logit_softcap <= 0.0) {
+    if (suppressed.len == 0 and output.final_logit_softcap <= 0.0) {
         if (output.device_logits) |device_logits| {
             const backend = output.device_logits_backend orelse return error.InvalidModelOutput;
             if (try backend.sampleLastRow(&.{
@@ -2826,14 +2847,10 @@ fn runtimeDecodeSample(
             }
         }
     }
-    return .{
-        .token_id = @intCast(model_runtime.sampleTokenFromLogits(
-            allocator,
-            try output.hostLogitsWithCleanup(allocator, .{ .boundary = request.decode.cleanup_epoch, .operation = request.decode.backend_operation }),
-            request.sampling,
-            request.token_history,
-        )),
-    };
+    const logits = try output.takeHostLogitsWithCleanup(allocator, .{ .boundary = request.decode.cleanup_epoch, .operation = request.decode.backend_operation });
+    defer allocator.free(logits);
+    const token = try model_runtime.sampleTokenFromLogitsSuppressInPlace(allocator, logits, request.sampling, request.token_history, suppressed);
+    return .{ .token_id = @intCast(token) };
 }
 
 fn runtimeSupportsSampleDecodeRequest(
@@ -2894,6 +2911,16 @@ fn runtimeDecodeGreedy(
     if (try runtime_ctx.forwardDecoderRuntimeLastLogits(allocator, request.token_id, step.seq_len, &step.decode_context)) |output| {
         var owned_output = output;
         defer owned_output.deinitWithCleanup(allocator, .{ .boundary = request.cleanup_epoch, .operation = request.backend_operation });
+        const model = &runtime_ctx.definition.configuration.value;
+        if (model.isGemma4E2bDenseLayout() and model.suppressTokenIds().len != 0) {
+            const token = try owned_output.greedyTokenSuppressWithCleanup(allocator, model.vocab_size, model.suppressTokenIds(), .{
+                .boundary = request.cleanup_epoch,
+                .operation = request.backend_operation,
+            });
+            try runtime_ctx.seedGreedyDeviceToken(token);
+            timing_stats.decode_greedy_direct_nanos += @intCast(monotonicNowNs() - direct_started_at);
+            return .{ .token_id = token };
+        }
         if (owned_output.device_logits) |device_logits| {
             const backend = owned_output.device_logits_backend orelse return error.InvalidModelOutput;
             if (try backend.argmaxLastRow(device_logits, 1, runtime_ctx.definition.configuration.value.vocab_size)) |token_id| {
@@ -3060,10 +3087,6 @@ test "metal executor only enables split KV policy for mixed local and global Gem
 
     config.family = .llama;
     try std.testing.expect(!config.supportsSplitSwaGlobalKvRing());
-}
-
-test "metal executor pipelined decode frames delegate to the shared policy" {
-    try std.testing.expect(metal_runtime.pipelinedDecodeFrameEnabledForFlags(false, false, true));
 }
 
 test "metal executor keeps speculative decode frames opt in" {
@@ -3449,12 +3472,21 @@ test "cached Metal pipelined runtime settles each real request before Engine epo
         defer cleanup.finishAfterUnlock();
         var backend = try session_factory.getComputeBackend(session, a);
         const current: @import("../execution/cleanup_context.zig").Context = .{ .boundary = cleanup.epoch(), .operation = backend.operationToken() };
-        defer backend.deinitWithCleanup(current);
+        defer {
+            const closer = backend.retainCleanupFinish();
+            backend.deinitWithCleanup(current);
+            if (closer) |pin| pin.releaseLocalWithBoundary(current.boundary) catch platform.inference_process_supervisor.restartWorker();
+        }
         try std.testing.expect(try cleanup.bindBackend(&backend));
-        _ = try cleanup.retainThroughBackend(&backend);
+        try std.testing.expect(try cleanup.retainThroughBackend(&backend));
         // On every later assertion/allocation failure, pending numerical work
         // still retires through this same current owner before Engine cleanup.
-        defer instance.finishRequestWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
+        defer instance.finishRequestWithCleanup(current) catch |err| {
+            std.debug.print("Metal fixture cleanup failed in mode {d}: {s}\n", .{ mode, @errorName(err) });
+            platform.inference_process_supervisor.restartWorker();
+        };
+        errdefer std.debug.print("Metal fixture mode {d} failed before cleanup\n", .{mode});
+
         try instance.resetWithCleanup(current);
         try std.testing.expect(physical.pipelined_kv_advanced_for == null);
         _ = try instance.prepare(a, .{ .kv_tokens_hint = 16, .cleanup_epoch = current.boundary, .backend_operation = current.operation });
@@ -3536,4 +3568,30 @@ test "terminal pipeline cancels only an actual accepted stop before submit" {
     try std.testing.expectEqual(@as(usize, 0), probe.submits);
     try std.testing.expectError(error.InvalidModelOutput, cancelStoppedPipelineToken(&cb, 9, 8, policy));
     try std.testing.expectEqual(@as(usize, 4), probe.cancels);
+}
+
+test "actual Metal greedy arm rejects an already submitted frame without disturbing it" {
+    const Fixture = struct {
+        fn populate(_: *@import("../ops/native_compute.zig").WeightStore) !void {}
+        fn check(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            const Metal = @import("../ops/metal_compute.zig").MetalCompute;
+            const compute: *Metal = @ptrCast(@alignCast(cb.ptr));
+            const raw = compute.provider_impl.raw_decode_runtime orelse return error.ExpectedActualMetalProvider;
+            try std.testing.expect(cb.decoderRuntimeSetPipelinedFrames(true));
+            defer _ = cb.decoderRuntimeSetPipelinedFrames(false);
+            try metal_runtime.beginFrame(raw);
+            errdefer if (metal_runtime.hasActiveFrame(raw)) metal_runtime.cancelFrame(raw) catch {};
+            try metal_runtime.submitFrame(raw);
+            defer metal_runtime.waitFrame(raw) catch unreachable;
+            try std.testing.expectError(error.FrameAlreadyActive, decoder_gated_runtime.decoderRuntimePipelinedControl(&cb, .submit_only));
+            try std.testing.expect(metal_runtime.hasSubmittedFrame(raw));
+            try std.testing.expect(!metal_runtime.hasActiveFrame(raw));
+            try metal_runtime.beginFrame(raw);
+            defer if (metal_runtime.hasActiveFrame(raw)) metal_runtime.cancelFrame(raw) catch unreachable;
+            try std.testing.expectError(error.FrameAlreadyActive, decoder_gated_runtime.decoderRuntimePipelinedControl(&cb, .submit_pending));
+            try std.testing.expect(metal_runtime.hasSubmittedFrame(raw));
+            try std.testing.expect(metal_runtime.hasActiveFrame(raw));
+        }
+    };
+    try @import("../ops/media_residency_test.zig").onMetal(Fixture.populate, Fixture.check);
 }

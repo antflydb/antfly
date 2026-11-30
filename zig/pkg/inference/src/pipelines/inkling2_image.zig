@@ -3,8 +3,9 @@
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -14,9 +15,10 @@
 
 const std = @import("std");
 const image = @import("image.zig");
+const vision = @import("../architectures/inkling2_vision.zig");
 
 pub fn decodeRgb(allocator: std.mem.Allocator, data: []const u8) !image.Image {
-    _ = try image.inspectEncodedForInference(data, 4096);
+    _ = try image.inspectEncodedForInference(data, vision.max_image_side);
     const rgba = try image.decodeRgba(allocator, data);
     defer rgba.deinit(allocator);
     const rgb = try allocator.alloc(u8, @as(usize, rgba.width) * rgba.height * 3);

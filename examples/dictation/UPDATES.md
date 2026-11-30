@@ -16,6 +16,21 @@ migration from an ad hoc development build to Developer ID signing may require
 re-enabling Accessibility for the installed app. Test permission continuity when
 qualifying subsequent releases; macOS owns those permissions.
 
+Official releases opened outside Applications offer **Move to Applications** before
+starting the engine or permission onboarding. The installer copies the complete
+running bundle (including from an App Translocation mount), preserves extended
+attributes and framework symlinks, and verifies Antfly’s Developer ID signature
+before and after copying. It uses `/Applications` when writable, otherwise
+`~/Applications`. An existing installation is opened rather than overwritten.
+**Not Now** suppresses later launch prompts; **Install in Applications…** remains
+available in Settings → General. The original downloaded copy is kept. No
+administrator password is requested; failures offer manual Finder installation.
+Installation shows progress while copy and signature verification run on a worker.
+Cancel stops the owned subprocess and removes staging files before returning;
+after the verified bundle is published, installation completes. Applications
+symlinks pointing outside the installation folders are reported as conflicts and
+never relaunched as installed apps. Development builds never prompt.
+
 Use **Check for Updates…** in the application menu, menu-bar panel, or Settings.
 Settings also provides automatic checks, automatic downloads, and beta opt-in.
 Automatic checks and downloads are initially off. Sparkle owns the update
@@ -214,6 +229,31 @@ Feed URLs:
 - `https://releases.antfly.io/antfly-dictation/channels/stable/appcast.xml`
 - `https://releases.antfly.io/antfly-dictation/channels/beta/appcast.xml`
 
+Permanent installation link:
+`https://antfly.io/download/dictation`
+
+The website returns an HTTP 302 directly to the immutable Apple Silicon ZIP;
+no intermediate page is rendered. Its Worker resolves the publisher-owned version
+marker at `https://releases.antfly.io/antfly-dictation/download.html` with a bounded
+fetch, validates the version, and constructs the ZIP URL on the fixed release host.
+The redirect is not cached, and upstream failures return a retryable 503. It follows successful beta
+releases until the first stable app release; after that it follows stable only,
+even if a beta has a higher version. It is promoted only after exact release
+verification and feed publication. Conditional writes prevent concurrent releases
+from downgrading it, and retries repair partial feed/download promotion. Failed
+builds, signing, notarization, or uploads leave the previous download intact.
+The publisher-owned pointer uses `Cache-Control: no-cache, no-transform`; do not
+override it at the CDN. The website redirect uses `Cache-Control: no-store`.
+The signed Sparkle feeds remain the app updater’s authority.
+
+To initialize this link for an already published release after merging the
+publisher change, run the existing **Dictation release recovery** workflow with
+that release’s tag, original source commit, and trusted ledger SHA-256. It verifies
+and reuses the original signed bytes; no retagging or rebuilding is needed.
+Deploy the website Worker route before deploying documentation that uses the
+permanent installation link. The underlying release pointer must be initialized
+once; it already exists for currently published Dictation releases.
+
 Archive URL:
 `https://releases.antfly.io/antfly-dictation/releases/<version>/Antfly-Dictation-<version>-arm64.zip`
 
@@ -317,7 +357,7 @@ archive paths and links, and verifies the staged payload, including licenses.
 Cached downloads are verified before reuse. It never follows a mutable latest URL
 at app startup and never invokes Zig or builds Antfly from source.
 
-The current pin is **v0.3.1**, the published stable release used for
+The current pin is **v0.3.4**, the published stable release used for
 this app's compatibility qualification. The app and runtime require macOS 15 and
 Apple Silicon. Intel app builds and runtime fallbacks are not supported.
 The signed app contains the released CLI and its notices, not a separately built

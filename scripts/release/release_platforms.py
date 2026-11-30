@@ -47,17 +47,24 @@ REQUIRED_FIELDS = {
 
 
 def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
-    policy = json.loads(path.read_text(encoding="utf-8"))
+    return validate_policy(json.loads(path.read_text(encoding="utf-8")), str(path))
+
+
+def validate_policy(
+    policy: dict[str, Any], source: str = "release platform policy"
+) -> dict[str, Any]:
+    if not isinstance(policy, dict):
+        raise SystemExit(f"invalid release platform policy in {source}")
     if policy.get("schema_version") != 1:
-        raise SystemExit(f"unsupported release platform schema in {path}")
+        raise SystemExit(f"unsupported release platform schema in {source}")
     glibc_minimum = policy.get("glibc_minimum")
     if not isinstance(glibc_minimum, str) or not re.fullmatch(
         r"[0-9]+\.[0-9]+", glibc_minimum
     ):
-        raise SystemExit(f"invalid glibc_minimum in {path}")
+        raise SystemExit(f"invalid glibc_minimum in {source}")
     platforms = policy.get("platforms")
     if not isinstance(platforms, list) or not platforms:
-        raise SystemExit(f"release platform policy has no platforms: {path}")
+        raise SystemExit(f"release platform policy has no platforms: {source}")
 
     ids: set[str] = set()
     artifacts: set[str] = set()
@@ -115,6 +122,21 @@ def load_policy(path: Path = POLICY_PATH) -> dict[str, Any]:
         if platform.get("npm_package_dir") and "npm" not in platform["consumers"]:
             raise SystemExit(f"npm package is not listed as a consumer: {platform_id}")
     return policy
+
+
+def select_profile(policy: dict[str, Any], profile: str | None) -> dict[str, Any]:
+    from release_profiles import PROFILES, PRERELEASE_PLATFORMS
+
+    if profile not in (None, *PROFILES):
+        raise SystemExit(f"unknown release build profile: {profile}")
+    if profile != "prerelease":
+        return policy
+    platforms = [p for p in policy["platforms"] if p["id"] in PRERELEASE_PLATFORMS]
+    if {p["id"] for p in platforms} != PRERELEASE_PLATFORMS:
+        raise SystemExit(
+            "prerelease profile requires both GNU Linux targets and macOS arm64"
+        )
+    return {**policy, "platforms": platforms}
 
 
 def github_matrix(policy: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
@@ -187,8 +209,11 @@ def main() -> int:
         choices=("Linux", "Darwin"),
         help="select release targets for archive qualification",
     )
+    parser.add_argument(
+        "--build-profile", choices=("full", "prerelease"), default="full"
+    )
     args = parser.parse_args()
-    policy = load_policy()
+    policy = select_profile(load_policy(), args.build_profile)
     if args.archive_os:
         if args.command != "github-matrix":
             parser.error("--archive-os requires github-matrix")

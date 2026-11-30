@@ -8109,6 +8109,8 @@ test "capi SQL runtime refresh fences serving inputs while reusing lease and sha
     owner.worker.?.join();
     owner.worker = null;
     owner.stopping.store(false, .release);
+    // The stopped worker no longer releases the lane's idle parked lease.
+    owner.writer_lane.releaseParkedForTest();
     owner.gate.mutex.lockUncancelable(io);
     defer owner.gate.mutex.unlock(io);
     var path_lease = try lite_backend.native.lockWriterPathWithIo(a, io, path);
@@ -9040,11 +9042,20 @@ test "capi SQL idle native maintenance avoids runtime construction and resumes w
             defer shared.closeHandle(other);
             try other.db.core.store.put("\x00antfly/test/external-catalog", "external");
         }
-        fn notify(ptr: *anyopaque, _: *shared.Handle) void {
-            const self: *@This() = @ptrCast(@alignCast(ptr));
+        fn run(self: *@This()) void {
             self.publish() catch |err| {
                 self.failure = err;
             };
+        }
+        fn notify(ptr: *anyopaque, _: *shared.Handle) void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            // A runtime open needs the sized stack production opens run on,
+            // not whatever is left of this turn's.
+            const thread = std.Thread.spawn(.{ .stack_size = 64 * 1024 * 1024 }, run, .{self}) catch |err| {
+                self.failure = err;
+                return;
+            };
+            thread.join();
         }
     };
     try std.testing.expect(!owner.maintenance_pending);

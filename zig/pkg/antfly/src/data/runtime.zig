@@ -395,6 +395,10 @@ const DataRaftBatchRoute = struct {
     /// Local structural commands must not be forwarded into a successor term.
     required_local_term: ?u64 = null,
     allow_remote_forward: bool = true,
+    fail_on_remote_leader: bool = false,
+    /// Borrowed only by local publication jobs. Once Raft assigns an index,
+    /// even an unknown synchronous outcome must retain that position.
+    local_proposal: ?*artifact_publication_dispatch.Receipt.Observation = null,
     discovery: DataRaftMutationDiscovery,
     /// Local-only provenance. A forwarded target may follow an exact Raft
     /// leader, but must not choose another blind placement and bounce the
@@ -3255,13 +3259,17 @@ pub const HealthSource = struct {
         try antfly.db.enrichment_utf8_text.writePrometheus(writer);
         const pipeline_metrics = @import("antfly_platform").document_pipeline_metrics;
         var pipeline_snapshot = pipeline_metrics.snapshot();
-        if (comptime linked_storage) if (self.data_server.kernel_owner_source) |owner| {
-            var response = try owner.context.pipelineMetricsJson();
-            defer response.deinit();
-            const parsed = try std.json.parseFromSlice(pipeline_metrics.Snapshot, self.data_server.alloc, response.bytes(), .{});
-            defer parsed.deinit();
-            try pipeline_snapshot.merge(parsed.value);
-        };
+        if (comptime linked_storage) {
+            if (self.data_server.kernel_owner_source) |owner| {
+                var response = try owner.context.pipelineMetricsJson();
+                defer response.deinit();
+                const parsed = try std.json.parseFromSlice(pipeline_metrics.Snapshot, self.data_server.alloc, response.bytes(), .{});
+                defer parsed.deinit();
+                try pipeline_snapshot.merge(parsed.value);
+            }
+        } else {
+            try antfly.db.DB.mergePhysicalPipelineMetrics(&pipeline_snapshot);
+        }
         try pipeline_snapshot.writePrometheus(writer);
     }
 
@@ -6325,6 +6333,9 @@ pub const DataServer = struct {
     owner_apply_control_lease: ?backend_runtime_mod.BackendRuntime.WorkerLease = null,
     storage_kernel_context: ?StorageKernelContext = null,
     borrowed_storage_kernel_context: ?*anyopaque = null,
+    /// Set by the process owner when this server drives the whole process shutdown.
+    /// An ordinary borrower must leave other users of the shared context running.
+    stops_borrowed_context_on_shutdown: bool = false,
     read_source: antfly.public_api.ProvisionedTableReadSource,
     write_source: antfly.public_api.ProvisionedTableWriteSource,
     replica_catalog_path: ?[]const u8 = null,
@@ -6338,6 +6349,18 @@ pub const DataServer = struct {
     /// `write_source.source()` and is handed to the write source(s) so the
     /// promoter upserts canonical entities into whichever shard owns them.
     distributed_entity_sink: ?antfly.public_api.DistributedEntitySink = null,
+    /// Context-source host (#1634): replicated dependency commands, cross-group
+    /// notice delivery, routed reads, and table topology for every owner.
+    context_host: ?antfly.public_api.context_host.Host = null,
+    /// Some table declared context sources since this process started.
+    /// Whether the per-group context sweep must run. True at startup: group
+    /// topologies committed before a restart may still name dependents (and
+    /// keep staging notices) even if every declaration has since been removed.
+    context_sweep_needed: bool = true,
+    /// The current sweep started while no table declared context sources.
+    context_idle_sweep: bool = false,
+    context_maintenance_running: std.atomic.Value(bool) = .init(false),
+    context_maintenance_sweep: @import("graph_cleanup_sweep.zig").Sweep = .{},
     status_source: antfly.public_api.http_server.StatusSource,
     http_server: ?antfly.public_api.ApiHttpServer = null,
     owned_incoming_graph_route_backend: ?lsm_backend_mod.BackendHandle = null,
@@ -6862,7 +6885,7 @@ pub const DataServer = struct {
         // dispatcher there fences local production behind an unavailable
         // replicated authority, even for an empty index.
         if (owner_source.online_source_authority == .raft)
-            _ = owner_source.withArtifactPublications(.{ .ptr = self, .enqueue_fn = enqueueArtifactPublication });
+            _ = owner_source.withArtifactPublications(.{ .ptr = self, .enqueue_fn = enqueueArtifactPublication, .enqueue_tracked_fn = enqueueTrackedArtifactPublication, .applied_fn = artifactPublicationApplied });
         owner_source.schema_snapshot_retention = .{ .ptr = self, .retain = retainSchemaSnapshot, .reopen = reopenSchemaSnapshot, .release = releaseSchemaSnapshot };
         _ = owner_source.withSecretStore(self.api_server_cfg.secret_store);
         if (comptime linked_storage) {
@@ -8546,6 +8569,198 @@ pub const DataServer = struct {
     /// proposes it. Every replica (this one included) applies committed
     /// records in log order; see storage/leann_replicated.zig. Dispatch
     /// only, like graph endpoint cleanup.
+    // ---- Context-source host primitives (#1634) ----
+
+    fn contextPropose(ptr: *anyopaque, alloc: std.mem.Allocator, group_id: u64, table_name: []const u8, command: @import("antfly_local_sources").storage_db_enrichment_context_dependency_command.Command, remote: bool) anyerror!void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        const req: antfly.db.types.BatchRequest = .{ .context_dependency = command, .sync_level = .write };
+        if (self.data_raft == null) {
+            const applied = try self.write_source.source().batchGroupLocal(alloc, group_id, table_name, req);
+            if (applied == null) return error.StorageKernelOwnerUnavailable;
+            return;
+        }
+        // Returns once the entry applied on the local leader (owner plans) or
+        // on the forwarded group's leader (cross-group inbox delivery).
+        try self.proposeRaftBatchGroupWithLeaderWait(alloc, group_id, table_name, req, .{
+            .discovery = .cached,
+            .allow_remote_forward = remote,
+            .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown),
+            .admission_deadline_ns = self.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s,
+        }, 5 * std.time.ns_per_s);
+    }
+
+    fn contextIsLeader(ptr: *anyopaque, group_id: u64) bool {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        if (self.data_raft == null) return true;
+        const leadership = self.group_leadership_source orelse return false;
+        return leadership.isLocalLeader(group_id);
+    }
+
+    fn contextGroups(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8) anyerror![]const u64 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const catalog = antfly.public_api.table_catalog;
+        var routes = try catalog.routedSpanSnapshotUntil(a, self.write_source.catalog, table_name, "", "", self.write_source.catalog.deadlineFrom(.{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s }));
+        defer routes.deinit(a);
+        return a.dupe(u64, routes.group_ids);
+    }
+
+    fn contextGroupForKey(ptr: *anyopaque, a: std.mem.Allocator, table_name: []const u8, key: []const u8) anyerror!u64 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const catalog = antfly.public_api.table_catalog;
+        const route = try catalog.routedGroupSnapshotUntil(a, self.write_source.catalog, table_name, key, self.write_source.catalog.deadlineFrom(.{ .deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s }));
+        const selected = route.route orelse return error.TopologyChanged;
+        return selected.group_id;
+    }
+
+    fn contextTables(ptr: *anyopaque, a: std.mem.Allocator) anyerror![]const antfly.public_api.context_host.TableInfo {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var snapshot = try self.write_source.catalog.adminSnapshot();
+        defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
+        const out = try a.alloc(antfly.public_api.context_host.TableInfo, snapshot.tables.len);
+        for (snapshot.tables, out) |t, *o| o.* = .{ .table_id = t.table_id, .name = try a.dupe(u8, t.name), .indexes_json = try a.dupe(u8, t.indexes_json) };
+        return out;
+    }
+
+    fn contextReads(ptr: *anyopaque) antfly.public_api.TableReadSource {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.read_source.source();
+    }
+
+    fn contextCollect(a: std.mem.Allocator, indexes_json: []const u8) anyerror![]const antfly.db.types.EnrichmentConfig {
+        return antfly.public_api.indexes.collectArtifactEnrichmentsFromTableIndexesJson(a, indexes_json);
+    }
+
+    fn contextStatement(ptr: *anyopaque, a: std.mem.Allocator, owner_table_id: u64, request: []const u8) anyerror![]u8 {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        const server = if (self.http_server) |*server| server else return error.ContextSearchUnavailable;
+        return server.executeContextStatement(a, owner_table_id, request);
+    }
+
+    fn contextParseQuery(_: *anyopaque, a: std.mem.Allocator, table_name: []const u8, body: []const u8) anyerror!antfly.db.types.SearchRequest {
+        // Arena-owned: the parsed request lives as long as `a`.
+        const owned = try @import("antfly_local_sources").api_query_contract.parseQueryRequest(a, null, table_name, body);
+        return owned.req;
+    }
+
+    /// Leader-only context maintenance: one bounded job per round, for the
+    /// next led group (reconcile, shadow backfill, topology, inbox, and
+    /// outbox delivery run inside the owner and propose their effects).
+    fn runContextMaintenanceRound(self: *DataServer) !void {
+        const runtime = self.backend_runtime orelse return;
+        if (runtime.durable_jobs.executesInline() or self.background_jobs_shutdown.load(.acquire)) return;
+        if (self.context_host == null) return;
+        // Skip the per-group sweep while no table declares context sources
+        // (checked against a cached catalog digest at most once a second),
+        // but only after one full sweep without any: that sweep refreshes
+        // every group's topology (clearing dependents a removal or a restart
+        // left behind) and drains what they staged.
+        if (!self.context_sweep_needed) {
+            const any = self.context_host.?.anyContextSources(self.alloc, platform_time.monotonicNs(), std.time.ns_per_s) catch true;
+            if (!any) return;
+            self.context_sweep_needed = true;
+        }
+        if (self.context_maintenance_running.swap(true, .acq_rel)) return;
+        var scheduled = false;
+        defer if (!scheduled) self.context_maintenance_running.store(false, .release);
+        const catalog = self.write_source.catalog;
+        const deadline = catalog.budget(null).nowNs() +| 100 * std.time.ns_per_ms;
+        for (0..8) |_| {
+            const visit = (try self.context_maintenance_sweep.next(self.alloc, catalog, deadline)) orelse {
+                if (self.context_idle_sweep) self.context_sweep_needed = false;
+                self.context_idle_sweep = false;
+                return;
+            };
+            if (self.context_maintenance_sweep.cursor == 1) {
+                self.context_idle_sweep = !(self.context_host.?.anyContextSources(self.alloc, platform_time.monotonicNs(), std.time.ns_per_s) catch true);
+            }
+            if (self.data_raft) |raft| {
+                lockAtomic(&self.data_raft_mutex);
+                const leader = raft.host.http_host.host.isLocalLeader(visit.range.group_id);
+                self.data_raft_mutex.unlock();
+                if (!leader) continue;
+            }
+            const table = visit.table orelse continue;
+            // Only tables taking part in context dependencies (declaring
+            // context sources, or read by another table's) need a pass; the
+            // owner returns immediately otherwise.
+            const job = try self.alloc.create(ContextMaintenanceJob);
+            errdefer self.alloc.destroy(job);
+            const name = try self.alloc.dupe(u8, table.name);
+            errdefer self.alloc.free(name);
+            job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id };
+            try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runContextMaintenanceJob, .deinit = deinitContextMaintenanceJob });
+            scheduled = true;
+            return;
+        }
+    }
+
+    const ContextMaintenanceJob = struct { server: *DataServer, table: []const u8, group_id: u64 };
+
+    fn deinitContextMaintenanceJob(ptr: *anyopaque) void {
+        const job: *ContextMaintenanceJob = @ptrCast(@alignCast(ptr));
+        const server = job.server;
+        server.alloc.free(job.table);
+        server.alloc.destroy(job);
+        server.context_maintenance_running.store(false, .release);
+    }
+
+    fn runContextMaintenanceJob(ptr: *anyopaque) !void {
+        const job: *ContextMaintenanceJob = @ptrCast(@alignCast(ptr));
+        const server = job.server;
+        const budget_end = platform_time.monotonicNs() +| 2 * std.time.ns_per_s;
+        const command_mod = @import("antfly_local_sources").storage_db_enrichment_context_dependency_command;
+        for (0..64) |_| {
+            if (server.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+            if (server.hotStandbyWriteGate()) |gate| try gate.check();
+            if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return error.NotLeader;
+            var arena = std.heap.ArenaAllocator.init(server.alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            // The owner only plans; every proposal and delivery happens here,
+            // outside the owner call, so no proposal ever waits on an owner
+            // the caller holds.
+            var response = (try server.read_source.source().lookupGroupLocal(server.alloc, job.group_id, job.table, "", .{ .relational_topology_json = "{\"mode\":\"context_maintenance\"}", .execution_deadline_ns = platform_time.monotonicNs() +| 5 * std.time.ns_per_s, .cancellation = .fromAtomic(&server.background_jobs_shutdown) }, .leader_lease)) orelse return;
+            defer response.deinit(server.alloc);
+            const status = try std.json.parseFromSliceLeaky(struct {
+                more: bool = false,
+                proposals: []const []const u8 = &.{},
+                deliveries: []const struct { dependent: []const u8, notice: []const u8, ack: []const u8 } = &.{},
+            }, a, response.json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+            for (status.proposals) |encoded| {
+                const command = try std.json.parseFromSliceLeaky(command_mod.Command, a, encoded, .{ .allocate = .alloc_always });
+                try contextPropose(server, a, job.group_id, job.table, command, false);
+            }
+            if (status.deliveries.len != 0) {
+                const host = if (server.context_host) |*value| value else return;
+                var acks = std.ArrayListUnmanaged([]const u8).empty;
+                // Batch consecutive notices for the same dependent table: one
+                // inbox proposal per dependent group per batch, not per notice.
+                var batch_start: usize = 0;
+                while (batch_start < status.deliveries.len) {
+                    const dependent = status.deliveries[batch_start].dependent;
+                    var batch_end = batch_start + 1;
+                    while (batch_end < status.deliveries.len and batch_end - batch_start < 256 and std.mem.eql(u8, status.deliveries[batch_end].dependent, dependent)) batch_end += 1;
+                    const batch = status.deliveries[batch_start..batch_end];
+                    batch_start = batch_end;
+                    const notices = try a.alloc([]const u8, batch.len);
+                    for (batch, notices) |d, *n| n.* = d.notice;
+                    const request = try std.json.Stringify.valueAlloc(a, .{ .dependent = dependent, .notices = notices }, .{});
+                    _ = host.call(a, @backingInt(@import("antfly_local_sources").storage_db_context_host_wire.Op.deliver), job.group_id, job.table, request) catch |err| {
+                        // Undelivered entries stay in the outbox for the next pass.
+                        std.log.warn("context notice delivery deferred table={s} group_id={d} err={s}", .{ job.table, job.group_id, @errorName(err) });
+                        continue;
+                    };
+                    for (batch) |d| try acks.append(a, d.ack);
+                }
+                if (acks.items.len != 0) try contextPropose(server, a, job.group_id, job.table, .{ .acks = acks.items }, false);
+            }
+            if (!status.more) return;
+            if (platform_time.monotonicNs() >= budget_end) return;
+        }
+    }
+
     fn runLeannReplicationRound(self: *DataServer) !void {
         const raft = self.data_raft orelse return;
         const runtime = self.backend_runtime orelse return;
@@ -9054,12 +9269,27 @@ pub const DataServer = struct {
         if (self.data_raft_apply) |apply_sm| {
             _ = apply_sm.write_source.withEntitySink(entity_sink);
         }
+        self.context_host = .{ .primitives = .{
+            .ptr = self,
+            .propose_fn = contextPropose,
+            .is_leader_fn = contextIsLeader,
+            .groups_fn = contextGroups,
+            .group_for_key_fn = contextGroupForKey,
+            .tables_fn = contextTables,
+            .reads_fn = contextReads,
+            .collect = .{ .collect_fn = contextCollect },
+            .parse_query_fn = contextParseQuery,
+            .statement_fn = contextStatement,
+        } };
+        _ = self.write_source.withContextHost(&self.context_host.?);
+        if (self.data_raft_apply) |apply_sm| _ = apply_sm.write_source.withContextHost(&self.context_host.?);
         if (comptime linked_storage) {
             _ = self.kernel_owner_source.?.withRuntimeHooks(
                 candidate_source,
                 entity_sink,
                 promotion_leadership,
             );
+            _ = self.kernel_owner_source.?.withContextHost(&self.context_host.?);
         }
         self.syncInferenceRuntimeConfig();
         // Request allocations must share identity with the process allocator
@@ -9085,8 +9315,17 @@ pub const DataServer = struct {
     }
 
     fn enqueueArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8) !void {
+        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, null);
+    }
+
+    fn enqueueTrackedArtifactPublication(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: *artifact_publication_dispatch.Receipt) !void {
+        return enqueueArtifactPublicationObserved(ptr, group_id, namespace, command, receipt);
+    }
+
+    fn enqueueArtifactPublicationObserved(ptr: *anyopaque, group_id: u64, namespace: [24]u8, command: []const u8, receipt: ?*artifact_publication_dispatch.Receipt) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
+        try self.write_source.catalog.requireArtifactPublicationRouting();
         const runtime = self.backend_runtime orelse return error.ArtifactCatalogDrift;
         if (runtime.durable_jobs.executesInline()) return error.ArtifactCatalogDrift;
         const io = runtime.io() orelse return error.ArtifactCatalogDrift;
@@ -9099,12 +9338,31 @@ pub const DataServer = struct {
         }
         const recovery = try @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint.decode(command);
         const class: artifact_publication_dispatch.Queue.Class = if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(command) or recovery != null or @import("antfly_local_sources").storage_db_artifact_publication_transport_codec.controlAdmissionHint(command)) .control else .producer;
-        const proposal = (try self.artifact_publication_queue.reserveClass(io, self.alloc, group_id, namespace, command, class)) orelse return;
+        const proposal = (try self.artifact_publication_queue.reserveTracked(io, self.alloc, group_id, namespace, command, class, receipt)) orelse return;
         errdefer self.artifact_publication_queue.release(io, proposal);
+        errdefer if (receipt) |out| {
+            out.release();
+            out.* = .{};
+        };
         const job = try self.alloc.create(ArtifactPublicationJob);
         errdefer self.alloc.destroy(job);
         job.* = .{ .server = self, .proposal = proposal, .io = io };
         try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runArtifactPublicationJob, .deinit = deinitArtifactPublicationJob });
+    }
+
+    fn artifactPublicationApplied(ptr: *anyopaque, group_id: u64, out: *artifact_publication_dispatch.Receipt.Applied) void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        // A receipt poll must never wait on the Raft apply owner while the
+        // storage replay worker is reconciling its own state.
+        if (!self.data_raft_mutex.tryLock()) return;
+        defer self.data_raft_mutex.unlock();
+        const raft = self.data_raft orelse return;
+        const host = raft.host.http_host.host;
+        const status = host.raftStatus(group_id) orelse return;
+        out.* = .{
+            .index = status.applied_index,
+            .term = host.raftTermAt(group_id, status.applied_index) catch 0,
+        };
     }
 
     const ArtifactPublicationJob = struct {
@@ -9112,6 +9370,7 @@ pub const DataServer = struct {
         proposal: *artifact_publication_dispatch.Queue.Job,
         io: std.Io,
         owns_proposal: bool = true,
+        observed: artifact_publication_dispatch.Receipt.Observation = .{ .state = .abandoned },
         upload_root: ?[32]u8 = null,
         publication_digest: [32]u8 = @splat(0),
         next_chunk: usize = 0,
@@ -9126,35 +9385,91 @@ pub const DataServer = struct {
         };
     }
 
+    fn artifactPublicationRoute(cancellation: *const antfly.raft.transport.http_common.RequestCancellation, local_only: bool) DataRaftBatchRoute {
+        return .{
+            .discovery = .cached,
+            .allow_remote_forward = !local_only,
+            .fail_on_remote_leader = local_only,
+            .campaign_allowed = !local_only,
+            .cancellation = cancellation,
+            .visibility_cancellation = cancellation.token(),
+        };
+    }
+
+    fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !void {
+        const self = job.server;
+        const catalog = self.write_source.catalog;
+        var budget = catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| data_raft_batch_leader_wait_ns;
+        budget.cancellation = cancellation.token();
+        try budget.checkpoint();
+
+        const publication = @import("antfly_local_sources").storage_db_artifact_publication;
+        const expected = publication.namespaceFromBytes(job.proposal.namespace);
+        if (catalog.vtable.acquire_routing_generation) |capture| {
+            // Both initial jobs and successors need only the compact route.
+            // A missed or changed binding on an eventual view gets one fresh
+            // read. The same cancellation and deadline cover both captures.
+            for ([_]bool{ false, true }) |authoritative| {
+                const generation = try capture(catalog.ptr, budget, authoritative);
+                defer generation.release();
+                const session = &generation.indexed;
+                const range = session.rangeForGroup(expected.table_id, job.proposal.group_id, budget) catch |err| switch (err) {
+                    error.TopologyChanged => continue,
+                    else => return err,
+                };
+                if (!identityNamespaceFromRange(range.*).eql(expected)) continue;
+                const index = session.table_id_indexes.get(expected.table_id) orelse {
+                    if (authoritative) return error.TableNotFound;
+                    continue;
+                };
+                const table = session.snapshot.value.tables[index];
+                if (job.table_name) |name| {
+                    if (!std.mem.eql(u8, table.name, name)) continue;
+                }
+                try budget.checkpoint();
+                if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
+                return;
+            }
+            return error.IdentityNamespaceMismatch;
+        }
+
+        // Catalog adapters without a compact projection can supply the same
+        // budgeted admin capture. Avoid the generic legacy fallback, which
+        // cannot observe shutdown while its callback is running.
+        if (catalog.vtable.admin_snapshot_with_budget == null) return error.CatalogRoutingUnavailable;
+        var snapshot = try catalog.adminSnapshotWithBudget(budget);
+        defer catalog.freeAdminSnapshot(&snapshot);
+        const range = for (snapshot.ranges, 0..) |range, index| {
+            try budget.checkpointIndex(index);
+            if (range.group_id == job.proposal.group_id) break range;
+        } else return error.IdentityNamespaceMismatch;
+        if (!identityNamespaceFromRange(range).eql(expected)) return error.IdentityNamespaceMismatch;
+        const table = for (snapshot.tables, 0..) |table, index| {
+            try budget.checkpointIndex(index);
+            if (table.table_id == expected.table_id) break table;
+        } else return error.TableNotFound;
+        if (job.table_name) |name| {
+            if (!std.mem.eql(u8, table.name, name)) return error.IdentityNamespaceMismatch;
+        }
+        try budget.checkpoint();
+        if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
+    }
+
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
         const job: *ArtifactPublicationJob = @ptrCast(@alignCast(ptr));
         const self = job.server;
         if (self.background_jobs_shutdown.load(.acquire)) return error.Canceled;
         if (self.hotStandbyWriteGate()) |gate| try gate.check();
+        if (self.group_leadership_source) |leadership|
+            if (!leadership.isLocalLeader(job.proposal.group_id)) return error.NotLeader;
         const publication = @import("antfly_local_sources").storage_db_artifact_publication;
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
-        // Resolve from current authoritative routing only after leaving the
-        // producer stack. The job owns no resident DB or cache lease.
-        const expected_namespace = publication.namespaceFromBytes(job.proposal.namespace);
-        if (job.table_name) |table_name| {
-            // Successor slices revalidate one compact route, not an entire
-            // admin catalog per pair of chunks. No routing snapshot is kept
-            // across network waits or a scheduling handoff.
-            const route_snapshot = try antfly.public_api.table_catalog.routedGroupIdSnapshotUntil(self.alloc, self.write_source.catalog, table_name, job.proposal.group_id, null);
-            const route = route_snapshot.route orelse return error.IdentityNamespaceMismatch;
-            if (route.identity_namespace.table_id != expected_namespace.table_id or
-                route.identity_namespace.shard_id != expected_namespace.shard_id or
-                route.identity_namespace.range_id != expected_namespace.range_id) return error.IdentityNamespaceMismatch;
-        } else {
-            var snapshot = try self.write_source.catalog.adminSnapshot();
-            defer self.write_source.catalog.freeAdminSnapshot(&snapshot);
-            const range = findRangeByGroupId(snapshot.ranges, job.proposal.group_id) orelse return error.IdentityNamespaceMismatch;
-            if (!identityNamespaceFromRange(range).eql(expected_namespace)) return error.IdentityNamespaceMismatch;
-            const table = findTableById(snapshot.tables, range.table_id) orelse return error.TableNotFound;
-            job.table_name = try self.alloc.dupe(u8, table.name);
-        }
+        const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
+        try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
+        const control_route = artifactPublicationRoute(&cancellation, false);
         // Until the native publication apply path is installed, do not
         // substitute a Raft-shaped receipt for a standalone owner's clock.
         if (self.data_raft == null) return error.ArtifactCatalogDrift;
@@ -9168,27 +9483,28 @@ pub const DataServer = struct {
             const catalog = parsed.value;
             try catalog.validate();
             if (!std.mem.eql(u8, &catalog.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog, .sync_level = .write }, control_route);
             var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.namespace, .authority_epoch = catalog.binding.epoch, .catalog_digest = catalog.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
             activation.publication_digest = activation.digest();
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
             return;
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
         if (@import("antfly_local_sources").storage_db_artifact_catalog_proposal.isProposal(job.proposal.command)) {
             var catalog = try @import("antfly_local_sources").storage_db_artifact_catalog_proposal.decode(self.alloc, job.proposal.command);
             defer catalog.deinit();
             if (!std.mem.eql(u8, &catalog.value.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog.value, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_catalog = catalog.value, .sync_level = .write }, control_route);
             var activation: publication.Command = .{ .mode = .activate, .namespace = catalog.value.namespace, .authority_epoch = catalog.value.binding.epoch, .catalog_digest = catalog.value.binding.digest, .producer_name = "", .producer_generation = 0, .sources = &.{}, .mutations = &.{}, .publication_digest = @splat(0) };
             activation.publication_digest = activation.digest();
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = activation, .sync_level = .write }, control_route);
             return;
         }
+        const local_route = artifactPublicationRoute(&cancellation, true);
         const count = (job.proposal.command.len + codec.chunk_bytes - 1) / codec.chunk_bytes;
         // The queue already owns the compact bytes. Hash and send one bounded
         // chunk at a time; no whole-command JSON/base64 expansion is allocated.
@@ -9203,7 +9519,12 @@ pub const DataServer = struct {
             // instead of hashing a maximum-size payload two more times here.
             if (!std.mem.eql(u8, &command.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
             if (job.proposal.command.len <= codec.chunk_bytes) {
-                try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = command, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+                var route = local_route;
+                route.local_proposal = &job.observed;
+                defer if (job.observed.index != 0) {
+                    job.observed.state = .ordered;
+                };
+                try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication = command, .sync_level = .write }, route);
                 return;
             }
             var hashes: [codec.max_chunks]transport.Digest = undefined;
@@ -9212,7 +9533,7 @@ pub const DataServer = struct {
                 hashes[ordinal] = transport.chunkDigest(ordinal, job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)]);
             }
             const begin: transport.Request = .{ .action = .begin, .namespace = command.namespace, .publication_digest = command.publication_digest, .command_digest = command.publication_digest, .encoded_len = @intCast(job.proposal.command.len), .chunk_hashes = hashes[0..count], .control = transport.usesReservedControl(command.mode, job.proposal.command.len) };
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = begin, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = begin, .sync_level = .write }, local_route);
             job.upload_root = begin.proposedManifest().root();
             job.publication_digest = command.publication_digest;
         }
@@ -9241,11 +9562,20 @@ pub const DataServer = struct {
             const offset = ordinal * codec.chunk_bytes;
             const chunk = job.proposal.command[offset..@min(offset + codec.chunk_bytes, job.proposal.command.len)];
             const encoded = std.base64.standard.Encoder.encode(base64, chunk);
-            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .chunk, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+            var route = local_route;
+            if (ordinal + 1 == count) route.local_proposal = &job.observed;
+            defer if (job.observed.index != 0) {
+                // The final chunk may make this upload recoverable without
+                // another proposal from this job.
+                job.observed.state = .upload;
+            };
+            try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .chunk, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root, .ordinal = @intCast(ordinal), .chunk_base64 = encoded }, .sync_level = .write }, route);
             job.next_chunk += 1;
             slice_chunks += 1;
         }
-        try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, .{ .discovery = .cached, .visibility_cancellation = .fromAtomic(&self.background_jobs_shutdown) });
+        var finalize_route = local_route;
+        finalize_route.local_proposal = &job.observed;
+        try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
     }
 
     fn submitArtifactPublicationSuccessor(job: *ArtifactPublicationJob, runtime: *backend_runtime_mod.BackendRuntime, owner: u64) bool {
@@ -9272,7 +9602,7 @@ pub const DataServer = struct {
         const self = job.server;
         if (job.owns_proposal) {
             if (job.table_name) |name| self.alloc.free(name);
-            self.artifact_publication_queue.release(job.io, job.proposal);
+            self.artifact_publication_queue.finish(job.io, job.proposal, job.observed);
         }
         self.alloc.destroy(job);
     }
@@ -11289,9 +11619,12 @@ pub const DataServer = struct {
         _ = self.read_source.withInferenceAPIKey(inference_api_key);
         _ = self.write_source.withInferenceAPIURL(inference_api_url);
         _ = self.write_source.withInferenceAPIKey(inference_api_key);
+        const connections = if (self.api_server_cfg.node_config) |config| &config.connections else null;
+        _ = self.write_source.withInferenceConnections(connections);
         if (self.data_raft_apply) |apply_sm| {
             _ = apply_sm.write_source.withInferenceAPIURL(inference_api_url);
             _ = apply_sm.write_source.withInferenceAPIKey(inference_api_key);
+            _ = apply_sm.write_source.withInferenceConnections(connections);
         }
     }
 
@@ -11576,6 +11909,9 @@ pub const DataServer = struct {
         self.runGraphEndpointCleanupRound() catch |err| {
             std.log.warn("graph endpoint cleanup deferred err={s}", .{@errorName(err)});
         };
+        self.runContextMaintenanceRound() catch |err| {
+            std.log.warn("context maintenance round deferred err={s}", .{@errorName(err)});
+        };
         self.runSchemaRecoveryRound() catch |err| {
             if (err != error.Canceled and err != error.Cancelled) std.log.warn("schema recovery scheduling deferred err={s}", .{@errorName(err)});
         };
@@ -11727,10 +12063,23 @@ pub const DataServer = struct {
         );
     }
 
+    pub fn stopPhysicalMaintenance(self: *DataServer) void {
+        self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
+        if (comptime linked_storage) {
+            if (self.storage_kernel_context) |context| {
+                context.stopPhysicalMaintenance();
+            } else if (self.stops_borrowed_context_on_shutdown) {
+                const context: StorageKernelContext = .{ .handle = self.borrowed_storage_kernel_context };
+                context.stopPhysicalMaintenance();
+            }
+        }
+    }
+
     /// Publish every long-lived DataServer owner stop without joining it.
     /// A deployment using one borrowed deterministic scheduler calls this,
     /// drives the scheduler to quiescence, and only then calls `deinit`.
     pub fn beginTeardown(self: *DataServer) void {
+        self.stopPhysicalMaintenance();
         self.background_jobs_shutdown.store(true, .release);
         self.store_report_cancellation.cancel();
         self.replicated_transition_action_shutdown.store(true, .release);
@@ -11782,6 +12131,7 @@ pub const DataServer = struct {
     ) void {
         if (self.background_work_quiesced) return;
         self.background_work_quiesced = true;
+        self.stopPhysicalMaintenance();
         self.drainSqlConnectionsWithDeadline(deadline);
         lockAtomic(&self.background_worker_mutex);
         self.background_worker_closing = true;
@@ -11869,6 +12219,7 @@ pub const DataServer = struct {
             @panic("data server provider shutdown barrier failed");
         };
         if (self.hot_standby_admin_server) |*server| server.deinit();
+        if (self.context_host) |*host| host.deinit();
         if (self.hot_standby_promoted_primary) |*primary| primary.close();
         if (self.hot_standby_standby_replication_http_executor) |*executor| executor.deinit();
         // Safe only now: every replication round has been quiesced above, so
@@ -11977,6 +12328,7 @@ pub const DataServer = struct {
         self.group_source_sweep.deinit();
         if (self.group_source_worker) |*worker| worker.deinit();
         self.graph_cleanup_sweep.deinit();
+        self.context_maintenance_sweep.deinit();
         self.schema_recovery_queue.deinit(self.alloc);
         if (self.schema_source_recovery_cursor) |*cursor| cursor.deinit();
         self.leann_replication_sweep.deinit();
@@ -12099,6 +12451,7 @@ pub const DataServer = struct {
     }
 
     fn requestLsmMaintenanceBackground(self: *DataServer) !void {
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (!self.hotStandbyOwnerJobCanRun(.compaction_publish)) return;
         const now_ns = self.backgroundMonotonicNs();
         if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) return;
@@ -12332,9 +12685,18 @@ pub const DataServer = struct {
         }
     }
 
+    fn lsmMaintenanceWorkerStopping(self: *const DataServer) bool {
+        return self.lsm_maintenance_stop.load(.acquire) or
+            self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire);
+    }
+
+    fn isLsmMaintenanceShutdown(self: *const DataServer, err: anyerror) bool {
+        return (err == error.Canceled or err == error.Cancelled) and self.lsmMaintenanceWorkerStopping();
+    }
+
     fn lsmMaintenanceWorkerMain(self: *DataServer) void {
         var consecutive_lock_deferrals: usize = 0;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsmMaintenanceWorkerStopping()) {
             const now_ns = self.backgroundMonotonicNs();
             if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) {
                 self.sleepLsmMaintenanceWorker();
@@ -12367,6 +12729,7 @@ pub const DataServer = struct {
                 self.runtime_status_dirty.store(true, .release);
                 self.markStoreStatusDirtyImmediate();
                 const vector_steps = live_write_source.runVectorBlockMaintenanceRoundBestEffort() catch |err| blk: {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("vector block maintenance round failed: {}", .{err});
                     self.runtime_status_dirty.store(true, .release);
                     self.markStoreStatusDirtyImmediate();
@@ -12381,6 +12744,7 @@ pub const DataServer = struct {
                     self.markStoreStatusDirtyImmediate();
                 }
             }
+            if (self.lsmMaintenanceWorkerStopping()) break;
             if (self.resourcePressureDefersBackgroundMaintenance()) {
                 self.deferLsmMaintenance(now_ns, lsm_maintenance_worker_pressure_defer_ns);
                 _ = self.lsm_maintenance_capacity_denied.fetchAdd(1, .monotonic);
@@ -12404,8 +12768,9 @@ pub const DataServer = struct {
             var maintenance_progressed_group_count: usize = 0;
             var maintenance_progressed_unscoped = false;
             var steps: usize = 0;
-            while (steps < lsm_maintenance_worker_max_steps_per_wake and !self.lsm_maintenance_stop.load(.acquire)) : (steps += 1) {
+            while (steps < lsm_maintenance_worker_max_steps_per_wake and !self.lsmMaintenanceWorkerStopping()) : (steps += 1) {
                 if (self.work_cost_port) |port| port.charge(.lsm_maintenance_step, 1) catch |err| {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("lsm maintenance work-cost charge failed: {}", .{err});
                     _ = self.lsm_maintenance_failed.fetchAdd(1, .monotonic);
                     break;
@@ -12417,6 +12782,7 @@ pub const DataServer = struct {
                     live_write_source.runLsmMaintenanceRoundDetailed()
                 else
                     live_write_source.runLsmMaintenanceRoundBestEffortDetailed()) catch |err| {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     switch (err) {
                         error.ReadOnly,
                         error.FileNotFound,
@@ -12479,6 +12845,7 @@ pub const DataServer = struct {
                 self.runtime_status_dirty.store(true, .release);
                 self.markStoreStatusDirtyImmediate();
             }
+            if (self.lsmMaintenanceWorkerStopping()) break;
             // Bulk loads can leave leaf postings with stale quantized payloads
             // (deferred splits), which forces exact member scoring on every
             // query that visits them. Drain a bounded amount of that repair
@@ -12486,6 +12853,7 @@ pub const DataServer = struct {
             const posting_now_ns = self.backgroundMonotonicNs();
             if (self.densePostingMaintenanceDue(posting_now_ns)) {
                 const posting = live_write_source.runDensePostingMaintenanceRoundBestEffort() catch |err| blk: {
+                    if (self.isLsmMaintenanceShutdown(err)) break;
                     std.log.warn("dense posting refresh deferred: {}", .{err});
                     break :blk @import("antfly_local_sources").storage_posting_refresh_progress.Progress{ .pending = true };
                 };
@@ -16092,7 +16460,7 @@ pub const DataServer = struct {
         // artifact admission is a catalog-only command with no row timestamp.
         // A wall-clock override would change either command's replay contract.
         if (proposal_req.logical_publication_control != null or proposal_req.logical_publication_gc != null) return proposal_req;
-        if (proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null) return proposal_req;
+        if (proposal_req.merge_page != null or proposal_req.online_source != null or proposal_req.artifact_catalog != null or proposal_req.artifact_publication != null or proposal_req.artifact_publication_transport != null or proposal_req.row_policy_publication != null or proposal_req.group_source != null or proposal_req.sql_lock != null or proposal_req.resolver_review != null or proposal_req.leann_record != null or proposal_req.context_dependency != null) return proposal_req;
         // DB.batch treats zero as "read realtime now". Materialize that value
         // once before any forwarding or Raft encoding so every replica applies
         // identical document versions and TTL deadlines. Preserve zero as the
@@ -16167,6 +16535,7 @@ pub const DataServer = struct {
     }
 
     fn baseRequiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
+        if (req.context_dependency != null) return @import("../common/data_raft_protocol.zig").batch_context_dependency_protocol_version;
         if (req.merge_checkpoint) |checkpoint| if (checkpoint.kind == .qualify_cutover)
             return @import("../common/data_raft_protocol.zig").batch_merge_cutover_receipt_protocol_version;
         if (req.split_checkpoint) |checkpoint| if (checkpoint.history_policy != null)
@@ -16176,6 +16545,8 @@ pub const DataServer = struct {
         if (try @import("../common/data_raft_protocol.zig").completionProtocolVersion(alloc, req)) |required| return required;
         if (req.commit_requires == .direct_enrichments or req.prepared_enrichments_json != null)
             return @import("../common/data_raft_protocol.zig").batch_prepared_enrichments_protocol_version;
+        if (antfly.db.types.requiresScalarWindowRetirementProtocol(req))
+            return @import("../common/data_raft_protocol.zig").batch_scalar_window_retirement_protocol_version;
         if (antfly.db.types.requiresDenseArtifactFlagsProtocol(req))
             return @import("../common/data_raft_protocol.zig").batch_dense_artifact_flags_protocol_version;
         if (req.graph_endpoint_cleanup) return @import("../common/data_raft_protocol.zig").batch_graph_cleanup_neutral_protocol_version;
@@ -18334,6 +18705,10 @@ pub const DataServer = struct {
                         };
                         target_index = target_index orelse accepted_index orelse
                             return error.RaftBatchWriteOutcomeUnknown;
+                        if (route.local_proposal) |observed| {
+                            observed.index = target_index.?;
+                            observed.term = proposal_term;
+                        }
                         if (proposal_req.sync_level != .propose) {
                             const index = target_index.?;
                             const apply_sm = self.data_raft_apply orelse
@@ -18353,6 +18728,8 @@ pub const DataServer = struct {
                     local_status_missing = status == null;
                     local_status_is_voter = localRaftStatusIsVoter(status, local_node_id);
                     leader_node_id = if (status) |raft_status| raft_status.soft.leader_id else null;
+                    if (route.fail_on_remote_leader and leader_node_id != null and leader_node_id.? != local_node_id)
+                        return error.NotLeader;
                     if (leader_node_id == null and local_status_is_voter) {
                         // Ownership is monotonic for this request even if a
                         // later reconciliation removes or temporarily hides
@@ -27505,89 +27882,75 @@ pub const DataServer = struct {
         var snapshot = snapshot_opt orelse return stats;
         defer self.status_source.freeAdminSnapshot(&snapshot);
 
-        var local_group_ids = collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id) catch |err| {
-            _ = self.provisioned_warmup_failed.fetchAdd(1, .monotonic);
-            std.log.warn("provisioned cache warmup local groups failed err={}", .{err});
-            return stats;
-        };
-        if (local_group_ids.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id)) {
-            const fallback_group_ids = collectAllRangeGroupIds(self.alloc, snapshot.ranges) catch |err| {
-                self.alloc.free(local_group_ids);
+        // Linked serving groups share a writable owner. Only a release-phase
+        // donor can need a speculative open, so ordinary restarts need no
+        // placement enumeration before the handoff to catch-up.
+        if (comptime !linked_storage) {
+            stats.warmed_group_count = self.warmServingReadCaches(&snapshot, registration) catch |err| {
                 _ = self.provisioned_warmup_failed.fetchAdd(1, .monotonic);
-                std.log.warn("provisioned cache warmup fallback groups failed err={}", .{err});
+                std.log.warn("provisioned cache warmup local groups failed err={}", .{err});
                 return stats;
             };
-            self.alloc.free(local_group_ids);
-            local_group_ids = fallback_group_ids;
         }
-        defer self.alloc.free(local_group_ids);
-
-        for (snapshot.tables) |table| {
-            const warmed_groups = self.warmProvisionedTableGroups(snapshot.ranges, snapshot.merge_transitions, local_group_ids, table) catch |err| blk: {
-                std.log.warn("provisioned cache warmup failed table={s} err={}", .{ table.name, err });
-                break :blk 0;
+        for (snapshot.merge_transitions) |*merge| {
+            const eligible = isLocalRetainedWarmupDonor(&snapshot, registration.node_id, merge) catch |err| {
+                std.log.warn("provisioned cache warmup invalid donor group={d} err={}", .{ merge.donor_group_id, err });
+                continue;
             };
-            stats.warmed_group_count += warmed_groups;
+            if (eligible and self.warmProvisionedGroup(merge.donor_group_id, merge.table_contract.table_name))
+                stats.warmed_group_count += 1;
         }
         self.requestRuntimeStatusRefresh() catch |err| std.log.warn("provisioned cache warmup runtime status refresh deferred err={}", .{err});
         _ = self.provisioned_warmup_completed.fetchAdd(1, .monotonic);
         return stats;
     }
 
-    fn warmProvisionedTableGroups(
-        self: *DataServer,
-        ranges: []const antfly.metadata.table_manager.RangeRecord,
-        merges: []const antfly.metadata.MergeTransitionRecord,
-        local_group_ids: []const u64,
-        table: antfly.metadata.table_manager.TableRecord,
-    ) !u64 {
-        var warmed_group_count: u64 = 0;
-        const io = (try self.ensureBackendRuntime()).io() orelse
-            return error.BackendRuntimeUnavailable;
-        for (local_group_ids) |group_id| {
-            var retained_donor = false;
-            if (findRangeByGroupId(ranges, group_id)) |range| {
-                if (range.table_id != table.table_id) continue;
-            } else retained: {
-                // Cutover retires serving routing before source cleanup. A
-                // restart must still preopen assigned donors from their
-                // durable transition contract, outside the bounded I/O turn.
-                // Never invent a serving range for that physical owner.
-                for (merges) |merge| {
-                    if (merge.phase == .finalized or merge.phase == .rolled_back or merge.donor_group_id != group_id or
-                        merge.table_contract.table_id != table.table_id or !std.mem.eql(u8, merge.table_contract.table_name, table.name)) continue;
-                    const online = merge.online orelse continue;
-                    if (online.phase != .release) continue;
-                    try merge.table_contract.validateForMerge(merge.allow_doc_identity_reassignment);
-                    retained_donor = true;
-                    break :retained;
-                }
-                continue;
-            }
-
-            const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, group_id);
-            defer self.alloc.free(db_path);
-
-            _ = statFilePath(io, db_path) catch |err| switch (err) {
-                error.FileNotFound => continue,
-                else => return err,
-            };
-
-            // Startup warmup should only preopen query/read handles. Writer
-            // opens still run recovery/replay work and can block loaded-state
-            // startup for large tables.
-            if (comptime linked_storage) {
-                const owner_source = try self.ensureKernelOwnerSource();
-                if (retained_donor)
-                    try owner_source.prepareOnlineMergeOwner(group_id, table.name)
-                else
-                    try owner_source.warmTableGroup(group_id, table.name);
-            } else {
-                try self.read_source.warmTableGroup(self.alloc, group_id, table.name);
-            }
-            warmed_group_count += 1;
+    fn warmServingReadCaches(self: *DataServer, snapshot: *const antfly.metadata_api.AdminSnapshot, registration: StoreRegistrationConfig) !u64 {
+        const groups = try collectLocalGroupIds(self.alloc, snapshot.placement_intents, registration.node_id);
+        defer self.alloc.free(groups);
+        const all_local = groups.len == 0 and hasSingleRoleStore(snapshot.stores, registration.role, registration.store_id);
+        var warmed: u64 = 0;
+        for (snapshot.ranges) |range| {
+            if (!all_local and !containsSortedU64(groups, range.group_id)) continue;
+            const table = findTableById(snapshot.tables, range.table_id) orelse continue;
+            if (self.warmProvisionedGroup(range.group_id, table.name)) warmed += 1;
         }
-        return warmed_group_count;
+        return warmed;
+    }
+
+    fn isLocalRetainedWarmupDonor(snapshot: *const antfly.metadata_api.AdminSnapshot, node_id: u64, merge: *const antfly.metadata.MergeTransitionRecord) !bool {
+        if (merge.phase == .finalized or merge.phase == .rolled_back) return false;
+        const online = merge.online orelse return false;
+        if (online.phase != .release or findRangeByGroupId(snapshot.ranges, merge.donor_group_id) != null) return false;
+        for (snapshot.placement_intents) |intent| {
+            if (intent.record.local_node_id == node_id and intent.record.group_id == merge.donor_group_id) break;
+        } else return false;
+        const table = findTableById(snapshot.tables, merge.table_contract.table_id) orelse return false;
+        if (!std.mem.eql(u8, merge.table_contract.table_name, table.name)) return false;
+        try merge.table_contract.validateForMerge(merge.allow_doc_identity_reassignment);
+        return true;
+    }
+
+    fn warmProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) bool {
+        self.warmExistingProvisionedGroup(group_id, table_name) catch |err| {
+            if (err != error.FileNotFound)
+                std.log.warn("provisioned cache warmup failed table={s} group={d} err={}", .{ table_name, group_id, err });
+            return false;
+        };
+        return true;
+    }
+
+    fn warmExistingProvisionedGroup(self: *DataServer, group_id: u64, table_name: []const u8) !void {
+        const io = (try self.ensureBackendRuntime()).io() orelse return error.BackendRuntimeUnavailable;
+        const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(self.alloc, self.write_source.replica_root_dir, group_id);
+        defer self.alloc.free(db_path);
+        _ = try statFilePath(io, db_path);
+        if (comptime linked_storage) {
+            const source = try self.ensureKernelOwnerSource();
+            try source.prepareOnlineMergeOwner(group_id, table_name);
+        } else {
+            try self.read_source.warmTableGroup(self.alloc, group_id, table_name);
+        }
     }
 
     fn collectStartupCatchUpRoutes(self: *DataServer, snapshot: anytype, local_group_ids: []const u64, deferred_groups: anytype, dirty_tables: *const @import("dirty_tables.zig").Queue.Batch, full_scan: bool, now_ms: u64) ![]@import("schema_repair_schedule.zig").Route {
@@ -30342,6 +30705,7 @@ pub const DataServer = struct {
                     if (cfg.api_server_cfg.node_config) |node_config| node_config.inference.api_url else null,
                     cfg.api_server_cfg.inference_api_key,
                 );
+                if (cfg.api_server_cfg.node_config) |node| try storage_kernel_context.?.configureInferenceConnections(&node.connections);
                 if (cfg.api_server_cfg.node_config != null and cfg.api_server_cfg.node_config.?.storage.artifacts.connection != null) {
                     const retained_setup = try @import("../api/native_query_repository.zig").Repository.setupJsonAlloc(alloc, cfg.api_server_cfg.node_config, cfg.api_server_cfg.deployment_mode, cfg.api_server_cfg.native_lake_artifact_base_dir);
                     defer alloc.free(retained_setup);
@@ -38396,7 +38760,10 @@ pub fn runFromIterator(
         process_storage_kernel_context = context;
         try process_storage_kernel_context.?.configureRemoteContent(remote_content);
         try process_storage_kernel_context.?.configureSecrets(if (secret_store_initialized) &secret_store else null);
-        if (loaded_config) |*cfg| try process_storage_kernel_context.?.configureInferenceDefaults(cfg.inference.api_url, cfg.inference.api_key);
+        if (loaded_config) |*cfg| {
+            try process_storage_kernel_context.?.configureInferenceDefaults(cfg.inference.api_url, cfg.inference.api_key);
+            try process_storage_kernel_context.?.configureInferenceConnections(&cfg.connections);
+        }
         if (loaded_config) |*cfg| if (cfg.storage.artifacts.connection != null) {
             const retained_setup = try @import("../api/native_query_repository.zig").Repository.setupJsonAlloc(alloc, cfg, .distributed, null);
             defer alloc.free(retained_setup);
@@ -38549,6 +38916,7 @@ pub fn runFromIterator(
             .node_config = if (loaded_config) |*cfg| cfg else null,
         },
     }, metadata_api_urls.urls);
+    data_server.stops_borrowed_context_on_shutdown = process_storage_kernel_context != null;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     if (secret_store_initialized) {
         if (secret_store.native_config) |native| {
@@ -38666,6 +39034,7 @@ pub fn runFromIterator(
         try data_server.ensureHttpRuntime(),
     );
     defer if (health_server) |hs| hs.deinitWithDeadline(supervisor.deadline());
+    defer data_server.stopPhysicalMaintenance();
 
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {
@@ -41519,10 +41888,292 @@ fn runThreeDataServerReplicatedTransitionVoprHistory(
 
 const implementation_tests_only = @hasDecl(@import("antfly_source_root"), "implementation_tests_only") and @import("antfly_source_root").implementation_tests_only;
 
+fn checkProvisionedCacheWarmup() !void {
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-provisioned-warmup", .{tmp.sub_path});
+    defer alloc.free(replica_root_dir);
+    const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(alloc, replica_root_dir, 77);
+    defer alloc.free(db_path);
+
+    if (comptime control_only_storage_sources) {
+        try seedControlOnlyStorageOwnerForTest(
+            db_path,
+            "docs",
+            77,
+            .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+            "{\"inserts\":{\"doc:a\":{\"title\":\"alpha\"}},\"sync_level\":\"write\"}",
+        );
+    } else {
+        var db = try antfly.db.DB.open(alloc, db_path, .{
+            .identity_namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
+        });
+        defer db.close();
+        try db.batch(.{
+            .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
+            .sync_level = .write,
+        });
+    }
+
+    const FakeStatus = struct {
+        fn iface() antfly.public_api.http_server.StatusSource {
+            return .{
+                .ptr = undefined,
+                .vtable = &.{
+                    .status = status,
+                    .admin_snapshot = adminSnapshot,
+                    .free_admin_snapshot = freeAdminSnapshot,
+                    .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
+                    .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
+                    .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
+                },
+            };
+        }
+
+        fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
+            return .{ .metadata_group_id = 1, .metrics = .{} };
+        }
+
+        fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+            return .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
+                    .table_id = 7,
+                    .name = "docs",
+                    .placement_role = "data",
+                }})[0..]),
+                .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
+                    .group_id = 77,
+                    .table_id = 7,
+                    .start_key = "",
+                    .end_key = null,
+                }})[0..]),
+                .stores = @constCast((&[_]antfly.metadata.table_manager.StoreRecord{.{
+                    .store_id = 19,
+                    .node_id = 9,
+                    .role = "data",
+                    .live = true,
+                    .health_class = "healthy",
+                }})[0..]),
+                .placement_intents = @constCast((&[_]antfly.raft.reconciler.PlacementIntent{.{
+                    .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 },
+                    .store_id = 19,
+                    .peer_node_ids = &.{9},
+                }})[0..]),
+                .split_transitions = @constCast((&[_]antfly.metadata.SplitTransitionRecord{})[0..]),
+                .merge_transitions = @constCast((&[_]antfly.metadata.MergeTransitionRecord{})[0..]),
+            };
+        }
+
+        fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+    };
+
+    const FakeCatalog = struct {
+        fn iface() antfly.public_api.table_catalog.CatalogSource {
+            return .{
+                .ptr = undefined,
+                .vtable = &.{
+                    .admin_snapshot = adminSnapshot,
+                    .free_admin_snapshot = freeAdminSnapshot,
+                    .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
+                    .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
+                    .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
+                },
+            };
+        }
+
+        fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+            return try FakeStatus.adminSnapshot(undefined);
+        }
+
+        fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+    };
+
+    // Run the initial status refresh and catch-up in submission order.
+    var runtime = try backend_runtime_mod.BackendRuntimeHandle.init(alloc, .{
+        .backend = .manual,
+        .borrowed_io = .{ .general = std.testing.io },
+    });
+    defer runtime.deinit();
+    var server: DataServer = .{
+        .backend_runtime = runtime.ptr(),
+        .alloc = alloc,
+        .store_registration = .{
+            .node_id = 9,
+            .store_id = 19,
+            .role = "data",
+            .failure_domain = "test",
+        },
+        .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+        .read_source = antfly.public_api.ProvisionedTableReadSource.init(
+            replica_root_dir,
+            FakeCatalog.iface(),
+            antfly.raft.read_gate.alreadyReadSafeBarrier(),
+        ),
+        .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
+            replica_root_dir,
+            FakeCatalog.iface(),
+        ),
+        .status_source = FakeStatus.iface(),
+        .api_server_cfg = .{},
+        .query_async_limit = .limited(8),
+        .listener_cfg = undefined,
+    };
+    defer server.deinit();
+    try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
+    if (comptime linked_storage) _ = try server.ensureKernelOwnerSource();
+
+    try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
+    if (comptime !linked_storage)
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
+
+    try server.requestProvisionedCacheWarmup();
+    server.drainDataServerBackgroundJobs();
+
+    try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
+    if (comptime linked_storage) {
+        const owner_source = server.kernel_owner_source.?;
+        try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
+        const owner_cache = owner_source.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
+        // Startup catch-up inspects this cold group once. The
+        // speculative warmup must never open its writable owner.
+        try std.testing.expectEqual(@as(u64, 1), owner_cache.miss_count);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
+        try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
+    }
+    try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_started.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, 0), server.provisioned_warmup_failed.load(.monotonic));
+    try std.testing.expectEqual(@as(u64, if (linked_storage) 0 else 1), server.provisioned_warmup_last_group_count.load(.monotonic));
+    try std.testing.expect(server.provisioned_warmup_last_duration_ns.load(.monotonic) > 0);
+    if (comptime !linked_storage) {
+        const warmed_read_cache = server.provisioned_storage.read_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.miss_count);
+        const warmed_write_cache = server.provisioned_storage.write_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
+    }
+
+    // Closing the transient catch-up owner can invalidate the first status.
+    // Observe the next refresh after that lifecycle change.
+    if (comptime linked_storage) try server.requestRuntimeStatusRefresh();
+    var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")) orelse return error.MissingWarmupRuntimeStatus;
+    defer snapshot_statuses.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
+    try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
+    switch (snapshot_statuses.items[0].metadata.source) {
+        .synthetic_config => try std.testing.expectEqual(
+            runtime_status.RuntimeStatusFreshness.stale,
+            snapshot_statuses.items[0].metadata.freshness,
+        ),
+        .live_writer_publish, .cached_snapshot => try std.testing.expectEqual(
+            runtime_status.RuntimeStatusFreshness.fresh,
+            snapshot_statuses.items[0].metadata.freshness,
+        ),
+        else => return error.UnexpectedWarmupRuntimeStatusSource,
+    }
+    try std.testing.expectEqual(@as(u64, 0), snapshot_statuses.items[0].stats.doc_count);
+
+    var warmed_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
+    defer warmed_lookup.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, warmed_lookup.json, "\"alpha\"") != null);
+    if (comptime linked_storage) {
+        const owner_source = server.kernel_owner_source.?;
+        try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
+        const owner_cache = owner_source.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+    } else {
+        const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
+    }
+
+    const hits_before_batch = if (comptime linked_storage) server.kernel_owner_source.?.cacheStats().hit_count else 0;
+    _ = try server.write_source.source().batch(alloc, "docs", .{
+        .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
+        .timestamp_ns = 2,
+        .sync_level = .write,
+    });
+    if (comptime linked_storage) {
+        const owner_cache = server.kernel_owner_source.?.cacheStats();
+        try std.testing.expect(owner_cache.hit_count > hits_before_batch);
+        try std.testing.expectEqual(@as(u64, 2), owner_cache.miss_count);
+    } else {
+        const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
+        try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
+        try std.testing.expect(post_batch_write_cache.miss_count >= 1);
+    }
+
+    const pre_live_lookup_read_cache = if (comptime linked_storage)
+        server.kernel_owner_source.?.cacheStats()
+    else
+        server.provisioned_storage.read_cache.cacheStats();
+    var live_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:b", .{}, .read_index)).?;
+    defer live_lookup.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, live_lookup.json, "\"beta\"") != null);
+    const post_live_lookup_read_cache = if (comptime linked_storage)
+        server.kernel_owner_source.?.cacheStats()
+    else
+        server.provisioned_storage.read_cache.cacheStats();
+    if (comptime linked_storage) {
+        try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count + 1, post_live_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
+    } else {
+        try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count, post_live_lookup_read_cache.hit_count);
+        try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
+    }
+
+    if (comptime control_only_storage_sources) {
+        server.provisioned_storage.runtime_status_cache.invalidateTable("docs");
+        const synthetic_token = try server.provisioned_storage.runtime_status_cache.capturePublicationToken("docs");
+        try std.testing.expectEqual(
+            runtime_status.TableRuntimeSnapshotCache.PublishResult.published,
+            try server.provisioned_storage.runtime_status_cache.publishGroup(synthetic_token, "docs", .{
+                .group_id = 77,
+                .metadata = .{
+                    .source = .synthetic_config,
+                    .freshness = .stale,
+                },
+                .stats = .{},
+            }),
+        );
+
+        var promoted = (try server.write_source.source().localRuntimeStatuses(alloc, "docs")).?;
+        defer promoted.deinit(alloc);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, promoted.items[0].metadata.source);
+        // This fixture has no configured index, so indexed `doc_count` is
+        // correctly zero. The live owner still proves that both primary
+        // documents replaced the synthetic empty observation.
+        try std.testing.expectEqual(@as(u64, 0), promoted.items[0].stats.doc_count);
+        try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.source_doc_count);
+        try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.doc_identity.live_ordinals);
+
+        var published = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
+        defer published.deinit(alloc);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, published.items[0].metadata.source);
+        try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
+        try std.testing.expectEqual(@as(u64, 0), published.items[0].stats.doc_count);
+        try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.source_doc_count);
+        try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.doc_identity.live_ordinals);
+    }
+}
+
 pub const consumer_tests = consumerTests();
 fn consumerTests() type {
     if (!(@import("builtin").is_test and !implementation_tests_only)) return struct {};
     const Suite = struct {
+        test "data runtime provisioned cache warmup defers the linked serving owner" {
+            if (comptime !linked_storage) return error.SkipZigTest;
+            try checkProvisionedCacheWarmup();
+        }
+
         test "data runtime native reset generation two births a real owner under the current recovering Boot" {
             try qualifyNativeResetBirth(false);
             try qualifyNativeResetBirth(true);
@@ -55850,6 +56501,38 @@ fn consumerTests() type {
             try std.testing.expect(std.mem.indexOf(u8, admin_status.body, "\"replication_failures_total\":1") != null);
         }
 
+        test "data runtime lsm maintenance shutdown releases the reservation before posting repair" {
+            const alloc = std.testing.allocator;
+            const catalog = antfly.public_api.table_catalog.emptyCatalogSource();
+            var server: DataServer = .{
+                .alloc = alloc,
+                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
+                .read_source = antfly.public_api.ProvisionedTableReadSource.init("", catalog, antfly.raft.read_gate.alreadyReadSafeBarrier()),
+                .write_source = antfly.public_api.ProvisionedTableWriteSource.init("", catalog),
+                .status_source = undefined,
+                .api_server_cfg = .{},
+                .query_async_limit = .limited(8),
+                .listener_cfg = undefined,
+            };
+            defer server.deinit();
+            server.work_cost_port = .{ .ptr = &server, .charge_fn = struct {
+                fn charge(ptr: *anyopaque, _: DataServerWorkKind, _: u64) !void {
+                    const target: *DataServer = @ptrCast(@alignCast(ptr));
+                    target.stopPhysicalMaintenance();
+                    return error.Canceled;
+                }
+            }.charge };
+            server.lsm_maintenance_wake.store(true, .release);
+            server.vector_block_maintenance_next_eligible_ns.store(std.math.maxInt(u64), .release);
+            server.lsmMaintenanceWorkerMain();
+
+            try std.testing.expectEqual(@as(u64, 1), server.lsm_maintenance_started.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.lsm_maintenance_failed.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.dense_posting_maintenance_next_eligible_ns.load(.acquire));
+            try std.testing.expect(!server.lsm_maintenance_active.load(.acquire));
+            try std.testing.expectEqual(@as(u64, 0), server.provisioned_storage.resource_manager.sliceStats(.lsm_compaction_work).used_bytes);
+        }
+
         test "data runtime lsm maintenance scheduler defers under resource pressure" {
             const alloc = std.testing.allocator;
 
@@ -60583,12 +61266,83 @@ fn implementationTests() type {
             };
             defer server.deinit();
             runtime.durable_jobs = .{ .ptr = &lane, .vtable = &.{ .submit = Lane.submit, .drain_owner = Lane.drain, .close_owner = Lane.drain, .poll = Lane.poll } };
-            try DataServer.enqueueArtifactPublication(&server, 17, @splat(1), "owned command");
+            const CatalogProbe = struct {
+                const catalog = antfly.public_api.table_catalog;
+                shutdown: *std.atomic.Value(bool),
+                calls: usize = 0,
+
+                fn checkpoint(ptr: *anyopaque, budget: catalog.RoutingBudget) !void {
+                    const self: *@This() = @ptrCast(@alignCast(ptr));
+                    try std.testing.expect(budget.deadline_ns != null);
+                    try budget.checkpoint();
+                    self.calls += 1;
+                    self.shutdown.store(true, .release);
+                    try budget.checkpoint();
+                    return error.TestUnexpectedResult;
+                }
+                fn capture(ptr: *anyopaque, budget: catalog.RoutingBudget, _: bool) !*catalog.RoutingGeneration {
+                    try checkpoint(ptr, budget);
+                    unreachable;
+                }
+                fn adminWithBudget(ptr: *anyopaque, budget: catalog.RoutingBudget) !antfly.metadata_api.AdminSnapshot {
+                    try checkpoint(ptr, budget);
+                    unreachable;
+                }
+                fn admin(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
+                    return error.TestUnexpectedResult;
+                }
+                fn free(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+            };
+            var probe: CatalogProbe = .{ .shutdown = &server.background_jobs_shutdown };
+            server.write_source.catalog = .{
+                .ptr = &probe,
+                .vtable = &.{ .admin_snapshot = CatalogProbe.admin, .free_admin_snapshot = CatalogProbe.free },
+            };
+            const dispatch_port: artifact_publication_dispatch.Port = .{
+                .ptr = &server,
+                .enqueue_fn = DataServer.enqueueArtifactPublication,
+            };
+            {
+                var owner_source = antfly.public_api.ProvisionedKernelOwnerSource.init(
+                    alloc,
+                    server.write_source.replica_root_dir,
+                    server.write_source.catalog,
+                    server.read_source.read_safety_barrier,
+                );
+                defer owner_source.deinit();
+                _ = owner_source.withArtifactPublications(dispatch_port);
+                try std.testing.expect(owner_source.artifact_publications != null);
+            }
+            var receipt: artifact_publication_dispatch.Receipt = .{};
+            defer receipt.release();
+            try std.testing.expectError(error.CatalogRoutingUnavailable, DataServer.enqueueTrackedArtifactPublication(&server, 17, @splat(1), "owned command", &receipt));
+            try std.testing.expectEqual(@as(usize, 0), server.artifact_publication_queue.jobs);
+            try std.testing.expect(lane.pending == null);
+            server.write_source.catalog.vtable = &.{
+                .admin_snapshot = CatalogProbe.admin,
+                .free_admin_snapshot = CatalogProbe.free,
+                .admin_snapshot_with_budget = CatalogProbe.adminWithBudget,
+            };
+            const catalog_before = server.write_source.catalog;
+            try DataServer.enqueueTrackedArtifactPublication(&server, 17, @splat(1), "owned command", &receipt);
+            try std.testing.expect(!receipt.abandoned());
             const queued: *DataServer.ArtifactPublicationJob = @ptrCast(@alignCast(lane.pending.?.ptr));
+            try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
+            try std.testing.expect(queued.table_name == null);
+            server.background_jobs_shutdown.store(false, .release);
+
             queued.upload_root = @splat(2);
             queued.publication_digest = @splat(3);
             queued.next_chunk = 4;
             queued.table_name = try alloc.dupe(u8, "items");
+            server.write_source.catalog = .{
+                .ptr = &probe,
+                .vtable = &.{ .admin_snapshot = CatalogProbe.admin, .free_admin_snapshot = CatalogProbe.free, .acquire_routing_generation = CatalogProbe.capture },
+            };
+            try std.testing.expectError(error.Canceled, DataServer.runArtifactPublicationJobInner(queued));
+            try std.testing.expectEqual(@as(usize, 2), probe.calls);
+            server.background_jobs_shutdown.store(false, .release);
+            server.write_source.catalog = catalog_before;
             const proposal = queued.proposal;
             {
                 var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
@@ -60613,6 +61367,7 @@ fn implementationTests() type {
             try std.testing.expectEqualDeep(queued.upload_root, successor.upload_root);
             try std.testing.expectEqualDeep(queued.publication_digest, successor.publication_digest);
             previous.deinit(previous.ptr);
+            try std.testing.expect(!receipt.abandoned());
             try std.testing.expectEqual(@as(usize, 1), server.artifact_publication_queue.jobs);
             try std.testing.expectEqualStrings("owned command", successor.proposal.command);
             try std.testing.expectEqualStrings("items", successor.table_name.?);
@@ -60625,7 +61380,19 @@ fn implementationTests() type {
             try std.testing.expectError(error.InvalidBatchRequest, DataServer.enqueueArtifactPublication(&server, 17, recovery.namespace, hint[0..99]));
             const completed = lane.pending.?;
             lane.pending = null;
+            // The queued job belonged to the former leader. It must release
+            // its slot without reaching catalog resolution or leader wait.
+            const Leadership = struct {
+                fn owns(_: *anyopaque, group_id: u64) bool {
+                    std.debug.assert(group_id == 17);
+                    return false;
+                }
+            };
+            server.group_leadership_source = .{ .ptr = &lane, .vtable = &.{ .is_local_leader = Leadership.owns } };
+            try std.testing.expectError(error.NotLeader, completed.run(completed.ptr));
+            server.group_leadership_source = null;
             completed.deinit(completed.ptr);
+            try std.testing.expect(receipt.abandoned());
             var producers: [6]*artifact_publication_dispatch.Queue.Job = undefined;
             var producer_count: usize = 0;
             defer for (producers[0..producer_count]) |producer| server.artifact_publication_queue.release(std.testing.io, producer);
@@ -60638,7 +61405,13 @@ fn implementationTests() type {
             try DataServer.enqueueArtifactPublication(&server, 17, recovery.namespace, &hint); // deduplicated admission
             try std.testing.expectEqual(@as(usize, 7), server.artifact_publication_queue.jobs);
             try std.testing.expectEqual(@as(usize, 6), server.artifact_publication_queue.producer_bytes);
+            const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &server.background_jobs_shutdown };
+            const route = DataServer.artifactPublicationRoute(&cancellation, false);
+            try DataServer.ensureDataRaftBatchRouteActive(route);
+            try std.testing.expect(!route.cancellation.?.isCancelled());
             server.stopDataServerBackgroundJobs();
+            try std.testing.expect(route.cancellation.?.isCancelled());
+            try std.testing.expectError(error.Cancelled, DataServer.ensureDataRaftBatchRouteActive(route));
             try std.testing.expectEqual(@as(usize, 1), lane.drained);
             try std.testing.expectEqual(@as(usize, 6), server.artifact_publication_queue.jobs);
             for (producers) |producer| server.artifact_publication_queue.release(std.testing.io, producer);
@@ -63924,280 +64697,47 @@ fn implementationTests() type {
             try std.testing.expect(server.runtime_status_refresh_last_duration_ns.load(.monotonic) > 0);
         }
 
-        test "data runtime provisioned cache warmup populates runtime status without pinning db caches" {
-            const alloc = std.testing.allocator;
-
-            var tmp = std.testing.tmpDir(.{});
-            defer tmp.cleanup();
-
-            const replica_root_dir = try std.fmt.allocPrint(alloc, ".zig-cache/tmp/{s}/data-runtime-provisioned-warmup", .{tmp.sub_path});
-            defer alloc.free(replica_root_dir);
-            const db_path = try antfly.metadata.groupDbPathFromReplicaRoot(alloc, replica_root_dir, 77);
-            defer alloc.free(db_path);
-
-            if (comptime control_only_storage_sources) {
-                try seedControlOnlyStorageOwnerForTest(
-                    db_path,
-                    "docs",
-                    77,
-                    .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
-                    "{\"inserts\":{\"doc:a\":{\"title\":\"alpha\"}},\"sync_level\":\"write\"}",
-                );
-            } else {
-                var db = try antfly.db.DB.open(alloc, db_path, .{
-                    .identity_namespace = .{ .table_id = 7, .shard_id = 77, .range_id = 77 },
-                });
-                defer db.close();
-                try db.batch(.{
-                    .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\"}" }},
-                    .sync_level = .write,
-                });
-            }
-
-            const FakeStatus = struct {
-                fn iface() antfly.public_api.http_server.StatusSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .status = status,
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn status(_: *anyopaque) !antfly.metadata_api.MetadataStatus {
-                    return .{ .metadata_group_id = 1, .metrics = .{} };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return .{
-                        .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                        .tables = @constCast((&[_]antfly.metadata.table_manager.TableRecord{.{
-                            .table_id = 7,
-                            .name = "docs",
-                            .placement_role = "data",
-                        }})[0..]),
-                        .ranges = @constCast((&[_]antfly.metadata.table_manager.RangeRecord{.{
-                            .group_id = 77,
-                            .table_id = 7,
-                            .start_key = "",
-                            .end_key = null,
-                        }})[0..]),
-                        .stores = @constCast((&[_]antfly.metadata.table_manager.StoreRecord{.{
-                            .store_id = 19,
-                            .node_id = 9,
-                            .role = "data",
-                            .live = true,
-                            .health_class = "healthy",
-                        }})[0..]),
-                        .placement_intents = @constCast((&[_]antfly.raft.reconciler.PlacementIntent{.{
-                            .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 },
-                            .store_id = 19,
-                            .peer_node_ids = &.{9},
-                        }})[0..]),
-                        .split_transitions = @constCast((&[_]antfly.metadata.SplitTransitionRecord{})[0..]),
-                        .merge_transitions = @constCast((&[_]antfly.metadata.MergeTransitionRecord{})[0..]),
-                    };
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
+        test "data runtime provisioned cache warmup selects only assigned retained release donors" {
+            var tables = [_]antfly.metadata.table_manager.TableRecord{.{ .table_id = 7, .name = "docs", .placement_role = "data" }};
+            var ranges = [_]antfly.metadata.table_manager.RangeRecord{.{ .group_id = 77, .table_id = 7, .start_key = "", .end_key = null }};
+            var placements = [_]antfly.raft.reconciler.PlacementIntent{.{ .record = .{ .group_id = 77, .replica_id = 1, .local_node_id = 9 } }};
+            var snapshot: antfly.metadata_api.AdminSnapshot = .{
+                .status = .{ .metadata_group_id = 1, .metrics = .{} },
+                .tables = &tables,
+                .ranges = &ranges,
+                .stores = &.{},
+                .placement_intents = &placements,
+                .merge_transitions = &.{},
+                .split_transitions = &.{},
             };
-
-            const FakeCatalog = struct {
-                fn iface() antfly.public_api.table_catalog.CatalogSource {
-                    return .{
-                        .ptr = undefined,
-                        .vtable = &.{
-                            .admin_snapshot = adminSnapshot,
-                            .free_admin_snapshot = freeAdminSnapshot,
-                            .routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).routingSnapshot,
-                            .linearizable_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).linearizableSnapshot,
-                            .free_routing_snapshot = antfly.public_api.table_catalog.TestAdminRoutingAdapter(adminSnapshot, freeAdminSnapshot).freeRoutingSnapshot,
-                        },
-                    };
-                }
-
-                fn adminSnapshot(_: *anyopaque) !antfly.metadata_api.AdminSnapshot {
-                    return try FakeStatus.adminSnapshot(undefined);
-                }
-
-                fn freeAdminSnapshot(_: *anyopaque, _: *antfly.metadata_api.AdminSnapshot) void {}
-            };
-
-            var server: DataServer = .{
-                .alloc = alloc,
-                .store_registration = .{
-                    .node_id = 9,
-                    .store_id = 19,
-                    .role = "data",
-                    .failure_domain = "test",
+            var merge: antfly.metadata.MergeTransitionRecord = .{
+                .transition_id = 1,
+                .donor_group_id = 77,
+                .receiver_group_id = 78,
+                .online = .{ .phase = .release, .scope = undefined },
+                .table_contract = .{
+                    .table_id = 7,
+                    .table_name = "docs",
+                    .indexes_json = "{}",
+                    .source_identity = .{ .shard_id = 77, .range_id = 77 },
+                    .target_identity = .{ .shard_id = 77, .range_id = 77 },
                 },
-                .provisioned_storage = antfly.public_api.ProvisionedGroupStorage.init(alloc),
-                .read_source = antfly.public_api.ProvisionedTableReadSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                    antfly.raft.read_gate.alreadyReadSafeBarrier(),
-                ),
-                .write_source = antfly.public_api.ProvisionedTableWriteSource.init(
-                    replica_root_dir,
-                    FakeCatalog.iface(),
-                ),
-                .status_source = FakeStatus.iface(),
-                .api_server_cfg = .{},
-                .query_async_limit = .limited(8),
-                .listener_cfg = undefined,
             };
-            defer server.deinit();
-            try server.provisioned_storage.attachSources(&server.read_source, &server.write_source);
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            snapshot.ranges = &.{};
+            try std.testing.expect(try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 10, &merge));
+            merge.table_contract.indexes_json = "";
+            try std.testing.expectError(error.InvalidTransitionTableContract, DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            merge.online.?.phase = .tail;
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+            merge.online.?.phase = .release;
+            merge.phase = .finalized;
+            try std.testing.expect(!try DataServer.isLocalRetainedWarmupDonor(&snapshot, 9, &merge));
+        }
 
-            try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
-            if (comptime !linked_storage)
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
-
-            try server.requestProvisionedCacheWarmup();
-            server.drainDataServerBackgroundJobs();
-
-            try std.testing.expectEqual(@as(usize, 0), server.write_source.cachedWriteDbCount());
-            if (comptime linked_storage) {
-                const owner_source = server.kernel_owner_source.?;
-                try std.testing.expectEqual(@as(usize, 0), owner_source.ownerCountForTest());
-                const owner_cache = owner_source.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                // A control-only consumer performs two deliberately transient owner
-                // opens. Startup reconciliation reuses its resident owner to replace
-                // the synthetic status placeholder with an authoritative snapshot.
-                // Once published, subsequent status reads do not reopen a cold owner.
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 2 else 1),
-                    owner_cache.miss_count,
-                );
-            } else {
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.read_cache.entries.items.len);
-                try std.testing.expectEqual(@as(usize, 0), server.provisioned_storage.startup_write_cache.entries.items.len);
-            }
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_started.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_completed.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 0), server.provisioned_warmup_failed.load(.monotonic));
-            try std.testing.expectEqual(@as(u64, 1), server.provisioned_warmup_last_group_count.load(.monotonic));
-            try std.testing.expect(server.provisioned_warmup_last_duration_ns.load(.monotonic) > 0);
-            if (comptime !linked_storage) {
-                const warmed_read_cache = server.provisioned_storage.read_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), warmed_read_cache.miss_count);
-                const warmed_write_cache = server.provisioned_storage.write_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), warmed_write_cache.miss_count);
-            }
-
-            var snapshot_statuses = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
-            defer snapshot_statuses.deinit(alloc);
-            try std.testing.expectEqual(@as(usize, 1), snapshot_statuses.items.len);
-            try std.testing.expectEqual(@as(u64, 77), snapshot_statuses.items[0].group_id);
-            switch (snapshot_statuses.items[0].metadata.source) {
-                .synthetic_config => try std.testing.expectEqual(
-                    runtime_status.RuntimeStatusFreshness.stale,
-                    snapshot_statuses.items[0].metadata.freshness,
-                ),
-                .live_writer_publish => try std.testing.expectEqual(
-                    runtime_status.RuntimeStatusFreshness.fresh,
-                    snapshot_statuses.items[0].metadata.freshness,
-                ),
-                else => return error.UnexpectedWarmupRuntimeStatusSource,
-            }
-            try std.testing.expectEqual(@as(u64, 0), snapshot_statuses.items[0].stats.doc_count);
-
-            var warmed_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:a", .{}, .read_index)).?;
-            defer warmed_lookup.deinit(alloc);
-            try std.testing.expect(std.mem.indexOf(u8, warmed_lookup.json, "\"alpha\"") != null);
-            if (comptime linked_storage) {
-                const owner_source = server.kernel_owner_source.?;
-                try std.testing.expectEqual(@as(usize, 1), owner_source.ownerCountForTest());
-                const owner_cache = owner_source.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
-            } else {
-                const post_lookup_read_cache = server.provisioned_storage.read_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(@as(u64, 0), post_lookup_read_cache.miss_count);
-            }
-
-            _ = try server.write_source.source().batch(alloc, "docs", .{
-                .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"beta\"}" }},
-                .timestamp_ns = 2,
-                .sync_level = .write,
-            });
-            if (comptime linked_storage) {
-                const owner_cache = server.kernel_owner_source.?.cacheStats();
-                try std.testing.expectEqual(@as(u64, 1), owner_cache.hit_count);
-                try std.testing.expectEqual(
-                    @as(u64, if (control_only_storage_sources) 3 else 2),
-                    owner_cache.miss_count,
-                );
-            } else {
-                const post_batch_write_cache = server.provisioned_storage.write_cache.cacheStats();
-                try std.testing.expectEqual(@as(u64, 0), post_batch_write_cache.hit_count);
-                try std.testing.expect(post_batch_write_cache.miss_count >= 1);
-            }
-
-            const pre_live_lookup_read_cache = if (comptime linked_storage)
-                server.kernel_owner_source.?.cacheStats()
-            else
-                server.provisioned_storage.read_cache.cacheStats();
-            var live_lookup = (try server.read_source.source().lookup(alloc, "docs", "doc:b", .{}, .read_index)).?;
-            defer live_lookup.deinit(alloc);
-            try std.testing.expect(std.mem.indexOf(u8, live_lookup.json, "\"beta\"") != null);
-            const post_live_lookup_read_cache = if (comptime linked_storage)
-                server.kernel_owner_source.?.cacheStats()
-            else
-                server.provisioned_storage.read_cache.cacheStats();
-            if (comptime linked_storage) {
-                try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count + 1, post_live_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
-            } else {
-                try std.testing.expectEqual(pre_live_lookup_read_cache.hit_count, post_live_lookup_read_cache.hit_count);
-                try std.testing.expectEqual(pre_live_lookup_read_cache.miss_count, post_live_lookup_read_cache.miss_count);
-            }
-
-            if (comptime control_only_storage_sources) {
-                server.provisioned_storage.runtime_status_cache.invalidateTable("docs");
-                const synthetic_token = try server.provisioned_storage.runtime_status_cache.capturePublicationToken("docs");
-                try std.testing.expectEqual(
-                    runtime_status.TableRuntimeSnapshotCache.PublishResult.published,
-                    try server.provisioned_storage.runtime_status_cache.publishGroup(synthetic_token, "docs", .{
-                        .group_id = 77,
-                        .metadata = .{
-                            .source = .synthetic_config,
-                            .freshness = .stale,
-                        },
-                        .stats = .{},
-                    }),
-                );
-
-                var promoted = (try server.write_source.source().localRuntimeStatuses(alloc, "docs")).?;
-                defer promoted.deinit(alloc);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, promoted.items[0].metadata.source);
-                // This fixture has no configured index, so indexed `doc_count` is
-                // correctly zero. The live owner still proves that both primary
-                // documents replaced the synthetic empty observation.
-                try std.testing.expectEqual(@as(u64, 0), promoted.items[0].stats.doc_count);
-                try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.source_doc_count);
-                try std.testing.expectEqual(@as(u64, 2), promoted.items[0].stats.doc_identity.live_ordinals);
-
-                var published = (try server.provisioned_storage.runtime_status_cache.snapshot(alloc, "docs")).?;
-                defer published.deinit(alloc);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusSource.live_writer_publish, published.items[0].metadata.source);
-                try std.testing.expectEqual(runtime_status.RuntimeStatusFreshness.fresh, published.items[0].metadata.freshness);
-                try std.testing.expectEqual(@as(u64, 0), published.items[0].stats.doc_count);
-                try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.source_doc_count);
-                try std.testing.expectEqual(@as(u64, 2), published.items[0].stats.doc_identity.live_ordinals);
-            }
+        test "data runtime provisioned cache warmup populates runtime status without pinning db caches" {
+            try checkProvisionedCacheWarmup();
         }
 
         test "data runtime provisioned cache warmup defers while startup catch-up is active" {
@@ -69303,6 +69843,19 @@ fn z17RepeatString(comptime bytes: []const u8, comptime repetitions: usize) *con
         break :blk repeated;
     };
     return &result;
+}
+
+test "scalar window retirement ordered catalog requires the all-member protocol" {
+    const protocol = @import("../common/data_raft_protocol.zig");
+    const inventory = @import("antfly_local_sources").storage_db_artifact_inventory;
+    var request: antfly.db.types.BatchRequest = .{ .artifact_catalog = .{
+        .namespace = @splat(1),
+        .catalogs = .{},
+        .binding = .{ .epoch = 1, .digest = @splat(2), .semantic_digest = @splat(3), .effect_protocol = inventory.dense_artifact_flags_protocol },
+    } };
+    try std.testing.expectEqual(protocol.batch_dense_artifact_flags_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+    request.artifact_catalog.?.binding.effect_protocol = inventory.scalar_window_retirement_protocol;
+    try std.testing.expectEqual(protocol.batch_scalar_window_retirement_protocol_version, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
 }
 
 test "grouped source protocol dominates coexisting graph envelope features" {

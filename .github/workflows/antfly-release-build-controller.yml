@@ -67,6 +67,9 @@ jobs:
             scripts/release/release-lines.json
             scripts/release/release_lines.py
             scripts/release/release_channels.py
+            scripts/release/release_profiles.py
+            scripts/release/release_platforms.py
+            scripts/release/platforms.json
           )
           for path in "${policy_paths[@]}"; do
             controller_blob="$(git rev-parse "$build_controller_commit:$path")"
@@ -133,6 +136,7 @@ jobs:
     uses: ./.github/workflows/antfly-artifact-build.yml
     permissions:
       contents: read
+      actions: read
       id-token: write
     with:
       tag_name: ${{ needs.resolve.outputs.tag }}

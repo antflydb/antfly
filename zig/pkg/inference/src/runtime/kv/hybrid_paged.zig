@@ -5,7 +5,7 @@
 // you may not use this file except in compliance with the License.
 // You may obtain a copy of the License at
 //
-// https://www.apache.org/licenses/LICENSE-2.0
+//     http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
 // distributed under the License is distributed on an "AS IS" BASIS,
@@ -51,6 +51,80 @@ pub const Layout = struct {
         const page: usize = self.page_tokens;
         const live = @min(self.max_tokens, self.window_tokens +| self.max_append_tokens);
         return @min(full, live / page + self.pageEnd(live % page + page - 1));
+    }
+};
+
+pub const PlaneFormat = enum {
+    bf16,
+    q4_head128,
+
+    pub fn rowBytes(self: PlaneFormat, kv_heads: u32, head_dim: u32) !usize {
+        if (kv_heads == 0 or head_dim == 0) return error.InvalidKvShape;
+        const head_bytes: usize = switch (self) {
+            .bf16 => @as(usize, head_dim) * @sizeOf(u16),
+            .q4_head128 => if (head_dim == 128) 32 * @sizeOf(u16) + @sizeOf(f16) else return error.InvalidKvShape,
+        };
+        return std.math.mul(usize, kv_heads, head_bytes);
+    }
+};
+
+/// Resident bank geometry for independently stored full and sliding visits.
+pub const BankConfig = struct {
+    layout: Layout,
+    full_slots: u16,
+    sliding_slots: u16,
+    kv_heads: u32,
+    head_dim: u32,
+    full_format: PlaneFormat = .bf16,
+
+    pub fn slots(self: BankConfig, group: Group) u16 {
+        return switch (group) {
+            .full => self.full_slots,
+            .sliding => self.sliding_slots,
+        };
+    }
+
+    pub fn rowBytes(self: BankConfig) !usize {
+        return PlaneFormat.bf16.rowBytes(self.kv_heads, self.head_dim);
+    }
+
+    pub fn format(self: BankConfig, group: Group) PlaneFormat {
+        return if (group == .full) self.full_format else .bf16;
+    }
+
+    pub fn deviceBytes(self: BankConfig, group: Group) !usize {
+        const slot_count = self.slots(group);
+        if (slot_count == 0) return error.InvalidKvShape;
+        return std.math.mul(usize, try self.planeBytes(group), @as(usize, slot_count) * 2);
+    }
+
+    pub fn planeBytes(self: BankConfig, group: Group) !usize {
+        const rows = try std.math.mul(usize, try self.layout.pageCapacity(group), self.layout.page_tokens);
+        return std.math.mul(usize, rows, try self.format(group).rowBytes(self.kv_heads, self.head_dim));
+    }
+};
+
+pub const Visit = struct {
+    group: Group,
+    slot: u16,
+};
+
+/// A staged logical range and the physical geometry of its payload planes.
+pub const StagedRange = struct {
+    first_page: usize,
+    page_count: usize,
+    physical_pages: usize,
+    page_tokens: u16,
+    visible_start: usize,
+    visible_end: usize,
+
+    pub fn physicalRows(self: StagedRange) !usize {
+        if (self.page_tokens == 0 or self.physical_pages == 0 or self.physical_pages > std.math.maxInt(u32) or
+            self.visible_start >= self.visible_end or
+            self.first_page != self.visible_start / self.page_tokens or
+            self.page_count != (self.visible_end - 1) / self.page_tokens + 1 - self.first_page)
+            return error.InvalidAttentionGeometry;
+        return std.math.mul(usize, self.physical_pages, self.page_tokens);
     }
 };
 
@@ -132,6 +206,29 @@ pub const Append = struct {
     sliding: writable.PreparedAppend,
     active: bool = true,
 
+    pub fn stagedRange(self: *const Append, group: Group) !StagedRange {
+        if (!self.active) return error.KvAppendMissing;
+        const layout = self.sequence.layout;
+        const start = if (group == .sliding) self.sequence.committed_tokens -| layout.window_tokens else 0;
+        const first = layout.firstPage(group, self.sequence.committed_tokens);
+        return .{
+            .first_page = first,
+            .page_count = layout.pageEnd(self.next_tokens) - first,
+            .physical_pages = try layout.pageCapacity(group),
+            .page_tokens = layout.page_tokens,
+            .visible_start = start,
+            .visible_end = self.next_tokens,
+        };
+    }
+
+    pub fn stagedPageIds(self: *Append, group: Group, ids: []u32) !usize {
+        const range = try self.stagedRange(group);
+        if (ids.len < range.page_count) return error.KvCapacityTooSmall;
+        for (ids[0..range.page_count], range.first_page..) |*id, logical|
+            id.* = self.pageId(group, logical) orelse return error.InvalidKvRange;
+        return range.page_count;
+    }
+
     /// Old rows are readable during the append. Payload writes may touch only
     /// rows at or beyond the committed cursor and before next_tokens.
     pub fn pageId(self: *Append, group: Group, logical_page: usize) ?block.KvBlockId {
@@ -177,6 +274,72 @@ pub const Append = struct {
     }
 };
 
+/// Maps a linear token range to contiguous physical rows within each page.
+pub const RowSpans = struct {
+    sequence: *const Sequence,
+    append: ?*Append,
+    group: Group,
+    start: usize,
+    end: usize,
+    position: usize,
+    physical_pages: usize,
+
+    pub const Span = struct {
+        linear_row: usize,
+        physical_row: usize,
+        rows: usize,
+    };
+
+    pub fn init(sequence: *const Sequence, append: ?*Append, group: Group, start: usize, end: usize) !RowSpans {
+        const oldest = if (group == .sliding) sequence.committed_tokens -| sequence.layout.window_tokens else 0;
+        const available_end = if (append) |staged| blk: {
+            if (!staged.active or staged.sequence != sequence) return error.InvalidKvRange;
+            break :blk staged.next_tokens;
+        } else sequence.committed_tokens;
+        if (start < oldest or end < start or end > available_end) return error.InvalidKvRange;
+        return .{
+            .sequence = sequence,
+            .append = append,
+            .group = group,
+            .start = start,
+            .end = end,
+            .position = start,
+            .physical_pages = try sequence.layout.pageCapacity(group),
+        };
+    }
+
+    fn physicalPage(self: *const RowSpans, logical: usize) !usize {
+        const page = (if (self.append) |staged| staged.pageId(self.group, logical) else self.sequence.pageId(self.group, logical)) orelse
+            return error.InvalidKvRange;
+        if (page >= self.physical_pages) return error.InvalidKvRange;
+        return page;
+    }
+
+    /// Extend the copy only across consecutive physical pages. Partial pages
+    /// and recycled slots retain the same logical-to-physical boundaries.
+    pub fn next(self: *RowSpans) !?Span {
+        if (self.position == self.end) return null;
+        const tokens = self.sequence.layout.page_tokens;
+        const within = self.position % tokens;
+        const page = try self.physicalPage(self.position / tokens);
+        var span: Span = .{
+            .linear_row = self.position - self.start,
+            .physical_row = page * tokens + within,
+            .rows = @min(self.end - self.position, tokens - within),
+        };
+        var frontier = self.position + span.rows;
+        while (frontier < self.end) {
+            const next_page = try self.physicalPage(frontier / tokens);
+            if (next_page * tokens != span.physical_row + span.rows) break;
+            const count = @min(self.end - frontier, tokens);
+            span.rows += count;
+            frontier += count;
+        }
+        self.position = frontier;
+        return span;
+    }
+};
+
 const inkling_test_layout: Layout = .{ .page_tokens = 16, .window_tokens = 1024, .max_tokens = 32768, .max_append_tokens = 256 };
 
 fn testPool(layer_count: u16) !storage.KvStorage {
@@ -189,6 +352,29 @@ fn testPool(layer_count: u16) !storage.KvStorage {
         .head_dim = 128,
         .store_cpu_bytes = false,
     });
+}
+
+test "hybrid paged KV coalesces contiguous rows and splits at a physical gap" {
+    const a = std.testing.allocator;
+    var full = try testPool(8);
+    defer full.deinit(a);
+    var sliding = try testPool(40);
+    defer sliding.deinit(a);
+    var sequence = try Sequence.init(a, inkling_test_layout, &full, &sliding);
+    defer sequence.deinit();
+    var initial = try sequence.prepareAppend(16);
+    defer initial.abort();
+    initial.commit();
+
+    const pool = full.hostPool().?;
+    const gap = try pool.acquire(a);
+    defer _ = pool.releaseRef(a, gap) catch unreachable;
+    var suffix = try sequence.prepareAppend(31);
+    defer suffix.abort();
+    var spans = try RowSpans.init(&sequence, &suffix, .full, 3, 47);
+    try std.testing.expectEqual(RowSpans.Span{ .linear_row = 0, .physical_row = 3, .rows = 13 }, (try spans.next()).?);
+    try std.testing.expectEqual(RowSpans.Span{ .linear_row = 13, .physical_row = 32, .rows = 31 }, (try spans.next()).?);
+    try std.testing.expectEqual(null, try spans.next());
 }
 
 test "hybrid paged KV bounds sliding pages through long and misaligned prefills" {
@@ -215,6 +401,16 @@ test "hybrid paged KV bounds sliding pages through long and misaligned prefills"
         if (first_local > 0) try std.testing.expectEqual(null, append.pageId(.sliding, first_local - 1));
         try std.testing.expect(append.pageId(.sliding, last) != null);
         try std.testing.expectEqual(null, append.pageId(.sliding, last + 1));
+        const range = try append.stagedRange(.sliding);
+        try std.testing.expectEqual(before -| layout.window_tokens, range.visible_start);
+        try std.testing.expectEqual(before + count, range.visible_end);
+        try std.testing.expectEqual(first_local, range.first_page);
+        try std.testing.expectEqual(last + 1 - first_local, range.page_count);
+        var ids: [81]u32 = undefined;
+        try std.testing.expectEqual(range.page_count, try append.stagedPageIds(.sliding, &ids));
+        for (ids[0..range.page_count], first_local..) |id, logical|
+            try std.testing.expectEqual(append.pageId(.sliding, logical).?, id);
+        try std.testing.expectEqual(@as(usize, 81 * 16), try range.physicalRows());
         try std.testing.expectEqual(before, sequence.committed_tokens);
         append.commit();
     }

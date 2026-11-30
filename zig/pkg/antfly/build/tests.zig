@@ -1307,6 +1307,16 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         auth.addImport("antfly_platform", platform_mod);
         module.addImport("usermgr_storage", auth);
     }
+    const publication_dispatch_tests = b.step("antfly-publication-dispatch-test", "Run exact artifact publication queue and job lifecycle regressions");
+    for ([_]*std.Build.Module{ antfly_test_mod, data_implementation_module }, [_][]const u8{ "publication queue", "data runtime ordered artifact upload handoff" }) |module, filter| {
+        const tests = b.addTest(.{
+            .root_module = module,
+            .filters = b.allocator.dupe([]const u8, &.{filter}) catch @panic("OOM"),
+            .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
+        });
+        publication_dispatch_tests.dependOn(&addFilteredTestRunArtifact(b, tests).step);
+    }
+
     const cypher_remote_routing_tests = b.addTest(.{
         .root_module = data_consumer_module,
         .filters = &.{"remote graph"},
@@ -1756,6 +1766,11 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("antfly-reader-discovery-test", "Verify reader discovery, transport, identity and native batching").dependOn(&b.addRunArtifact(reader_discovery_tests).step);
     const transcriber_credential_tests = b.addTest(.{ .root_module = index_document_producer_mod, .filters = &.{"transcriber"}, .max_rss = 4 * 1024 * 1024 * 1024 });
     b.step("antfly-transcriber-credentials-test", "Verify native STT credentials, source ownership and batching").dependOn(&b.addRunArtifact(transcriber_credential_tests).step);
+    const asset_inference_connection_tests = b.addTest(.{
+        .root_module = index_document_producer_mod,
+        .filters = &.{ "asset producer runtime resolves native extraction", "asset producer runtime resolves an inference connection", "asset producer runtime resolves a managed reader connection" },
+    });
+    b.step("antfly-asset-inference-connection-test", "Verify managed connections for asset generation and extraction").dependOn(&b.addRunArtifact(asset_inference_connection_tests).step);
     const index_document_producer_tests = b.addTest(.{ .root_module = index_document_producer_mod, .filters = &.{"index document checkpoint producer"} });
     b.step("antfly-index-document-producer-test", "Verify native indexed document checkpoint propagation and final replay").dependOn(&b.addRunArtifact(index_document_producer_tests).step);
     const index_document_checkpoint_mod = b.createModule(.{ .root_source_file = b.path("pkg/antfly-embedded/src/storage/db/enrichment/document_checkpoints.zig"), .target = target, .optimize = optimize });
@@ -3125,6 +3140,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "table contract admits and preserves multi-source index requests",
         "table contract enforces stable graph source identities and numeric targets",
         "table contract admits and projects explicit embedding vector space",
+        "table contract admits embedding indexes backed by configured inference connections",
         "table contract retains pinned embedding identity through table and index admission and responses",
         "create index request defers upstream artifact resolution to merged catalog",
         "table contract rejects malformed multi-source members",
@@ -3150,6 +3166,9 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "api http stale hierarchy cursor response is actionable and machine readable",
         "api http server preserves public query availability errors",
         "public table query handler preserves retryable failure status",
+        "public document artifact manifest handler returns summary and raw state",
+        "public document artifact reprocess handler returns accepted",
+        "storage artifact inspection carries the reprocess intent across the owner boundary",
         "api http unsupported unsorted query response is machine readable",
         "api http unsupported hierarchy grouping response uses the public contract",
         "api http point lookup retries bounded local readiness races",
@@ -3195,7 +3214,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "httpx inference connection propagates failures after stream commit",
         "httpx retrieval SSE",
         "httpx retrieval read failures preserve retryable JSON and conflict status",
-        "httpx agent generation output failures",
+        "httpx agent generation",
         "query builder incomplete generation",
         "retrieval agent sse",
         "retrieval agent streaming emits go-shaped tree",
@@ -3340,13 +3359,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     b.step("install-api-http-runtime-tests", "Install the API runtime unit suite for cross-platform qualification")
         .dependOn(&b.addInstallArtifact(api_http_runtime_tests, .{ .dest_sub_path = "api-http-runtime-tests" }).step);
 
-    const agent_generation_filters = &.{ "httpx agent generation output failures", "query builder incomplete generation" };
+    const agent_generation_filters = &.{ "httpx agent generation", "query builder incomplete generation" };
     const agent_generation_tests = b.addTest(.{
         .root_module = api_http_runtime_test_mod,
         .filters = agent_generation_filters,
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
-    b.step("antfly-agent-generation-test", "Verify public agent incomplete-output HTTP responses")
+    b.step("antfly-agent-generation-test", "Verify public agent generation routing, controls and HTTP failures")
         .dependOn(&addFilteredTestRunArtifactWithRuntimeFilters(b, agent_generation_tests, agent_generation_filters).step);
 
     const lake_api_default_filters = [_][]const u8{ "lake SQL", "external lake", "httpx SQL executes one relational page with exact integer parameters" };
@@ -3564,7 +3583,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     test_imports.configure(b, lite_reader_test_mod, true, true);
     const lite_reader_tests = b.addTest(.{
         .root_module = lite_reader_test_mod,
-        .filters = selectTestFilters(b, &.{ "search.search.", "search.query.", "search.scorer.", "search.aggregation.", "datetime.", "index.", "merger.", "segment.", "section.inverted.", "section.typed_doc_values.", "section.doc_values.", "section.vector_section." }),
+        .filters = selectTestFilters(b, &.{ "search.search.", "search.query.", "search.scorer.", "search.aggregation.", "datetime.", "index.", "merger.", "segment.", "segment_view.", "section.inverted.", "section.typed_doc_values.", "section.doc_values.", "section.vector_section." }),
         .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple },
     });
     b.step("lite-bounded-reader-test", "Verify segment scratch reuse and stored search result ownership")
@@ -7128,7 +7147,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     });
     b.step("completion-recovery-maintenance-test", "Verify retained completion scheduling and preserve legacy maintenance").dependOn(&addFilteredTestRunArtifact(b, completion_recovery_maintenance_tests).step);
     b.step("antfly-local-transaction-recovery-test", "Run local transaction recovery regressions").dependOn(&addFilteredTestRunArtifact(b, local_recovery_tests).step);
-    const server_db_filters = [_][]const u8{ "storage.server_db_integration_test.", "storage.server_transaction_recovery.", "storage.artifact_upload_recovery.", "storage.server_coordinated_ttl.", "storage.server_query_visibility.", "storage.server_document_child_range.", "storage.server_group_metadata." };
+    const server_db_filters = [_][]const u8{ "storage.server_db_integration_test.", "storage.server_transaction_recovery.", "storage.artifact_upload_recovery.", "storage.server_coordinated_ttl.", "storage.server_query_visibility.", "storage.server_document_child_range.", "storage.server_group_metadata.", "api.context_host." };
     const server_db_tests = b.addTest(.{
         .root_module = server_db_test_mod,
         .filters = &server_db_filters,
@@ -7710,6 +7729,18 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     index_manager_vopr_step.dependOn(&run_index_manager_vopr_tests.step);
 
     const db_test_mod = makeLmdbModule(b, "pkg/antfly/src/db_test_root.zig", target, optimize, build_options, lmdb_engine_mod, platform_mod, hash_mod);
+    const tables_test_module = b.createModule(.{
+        .root_source_file = b.path("pkg/antfly-embedded/src/document_tables_test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    antfly_imports.configureEmbedded(b, tables_test_module, true);
+    const tabular_tests = b.addTest(.{
+        .root_module = tables_test_module,
+        .filters = &.{ "document extraction extracts xlsx", "document table publication", "ordered artifact inventory typed unit payload", "retained OCR backfill", "OCR sampling persisted v5" },
+    });
+    b.step("antfly-document-tables-test", "Verify native structured tables and authenticated unit publication")
+        .dependOn(&b.addRunArtifact(tabular_tests).step);
     const document_quality_tests = b.addTest(.{
         .root_module = db_test_mod,
         .filters = &.{ "db minimum chunk content", "db document quality policy", "enrichment chunker omits short text" },
@@ -8466,9 +8497,13 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
     sql_revision_codec_run.step.dependOn(&sql_revision_codec_audit.step);
     sql_revision_compatibility_step.dependOn(&sql_revision_codec_run.step);
     const artifact_policy_storage_filters = &.{
-        "db execution policy",                                                                "db document extraction manifest inspection and reprocess API",
-        "execution budgets preserve extraction fingerprints",                                 "execution policy preserves ordered semantic identity",
-        "ordered artifact inventory producer definition identity binds every provider field", "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
+        "db artifact member navigation reads selected logical chunks",
+        "db execution policy",
+        "db document extraction manifest inspection and reprocess API",
+        "execution budgets preserve extraction fingerprints",
+        "execution policy preserves ordered semantic identity",
+        "ordered artifact inventory producer definition identity binds every provider field",
+        "ordered artifact inventory direct producers carry unchanged input across unrelated row changes",
     };
     const artifact_policy_storage_tests = b.addTest(.{
         .root_module = db_test_mod,
@@ -9125,6 +9160,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
             "storage.db.coalesced_job_admission.",
             "storage.db.dense_publication_admission.",
             "storage.db.local_runtime_owner.",
+            "storage.db.context_api.",
+            "storage.db.context_host_json.",
             "storage.db.embedding_activity_cache.",
             "storage.db.managed_admission_owner.",
             "storage.db.result_collectors.",

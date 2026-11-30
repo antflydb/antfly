@@ -14,6 +14,7 @@
 // limitations under the License.
 
 const std = @import("std");
+const write_stage_profile = @import("../../write_stage_profile.zig");
 const ordinal_core = @import("storage_ordinals");
 const builtin = @import("builtin");
 const is_hostless = builtin.os.tag == .freestanding or builtin.os.tag == .wasi;
@@ -58,6 +59,7 @@ const enrichment_types = @import("../enrichment/enrichment_types.zig");
 const enrichment_artifact_codec = @import("../enrichment/artifact_codec.zig");
 const graph_edge_contender = @import("../graph_edge_contender.zig");
 const enrichment_config_validation = @import("../enrichment/config_validation.zig");
+const enrichment_context_sources = @import("../enrichment/context_sources.zig");
 const enrichment_neighbor_context = @import("../enrichment/neighbor_context.zig");
 const asset_producer_mod = @import("../enrichment/asset_producer.zig");
 const backfill_state_mod = @import("../backfill_state.zig");
@@ -294,8 +296,26 @@ const default_text_build_memory_target_bytes: usize = 96 * 1024 * 1024;
 const default_text_doc_scratch_retained_bytes: usize = 1024 * 1024;
 const force_merge_max_segments_at_once = 16;
 /// Level-0 folds: at least this many records, at most this many records
-/// and bytes per merge.
-const level0_fold_min_records = 4;
+/// and bytes per merge. A merge's cost is mostly fixed: folding a handful of
+/// one-write records at a time cost an 8-writer indexed bench more per write
+/// than encoding them. Below the minimum, level-0 records wait for the fold
+/// (writers merge at the producer cap regardless).
+const level0_fold_min_records = 32;
+
+/// Merging must keep an index's steady state well below its producer cap
+/// (`max_pending_segments`): within it, an inline write's producer admission
+/// fails and the write falls to the replay path, which holds the writer lane
+/// through its catch-up. Waiting level-0 records fold at a quarter of the cap,
+/// and eager (pressure) merging starts at three quarters, before admission
+/// blocks.
+fn level0FoldMinRecords(segment_cap: u64) usize {
+    if (segment_cap == 0) return level0_fold_min_records;
+    return @intCast(std.math.clamp(segment_cap / 4, 2, level0_fold_min_records));
+}
+
+fn mergePressureSegments(segment_cap: u64) u64 {
+    return segment_cap - segment_cap / 4;
+}
 const level0_fold_max_records = 256;
 const level0_fold_max_bytes: u64 = 8 * 1024 * 1024;
 
@@ -360,6 +380,10 @@ pub const ReplacementSwapBoundary = enum { before_commit, after_commit };
 pub var test_replacement_swap_boundary: ?*const fn (ReplacementSwapBoundary) void = null;
 pub var test_text_backfill_batch_size: ?usize = null;
 pub var test_abort_text_backfill_after_batches: ?usize = null;
+/// Named (not anonymous) so `IndexManager`'s ABI layout id matches between
+/// the separately compiled storage owner and its clients.
+pub const ContextDrainHook = struct { ptr: *anyopaque, drain_fn: *const fn (*anyopaque) void };
+
 pub var test_text_backfill_invocations: usize = 0;
 pub var test_graph_contributor_migrations: std.atomic.Value(usize) = .init(0);
 pub var test_inject_index_open_error: ?anyerror = null;
@@ -372,10 +396,6 @@ pub var test_vector_publication_entry_visits: std.atomic.Value(usize) = .init(0)
 pub var test_vector_block_primary_snapshot_builds: std.atomic.Value(usize) = .init(0);
 pub const test_vector_block_native_merge_builds = &vector_block_store_mod.test_native_base_build_attempts;
 pub var test_before_vector_block_primary_snapshot_build: ?struct {
-    ctx: *anyopaque,
-    call: *const fn (*anyopaque) anyerror!void,
-} = null;
-pub var test_before_source_vector_checkpoint: ?struct {
     ctx: *anyopaque,
     call: *const fn (*anyopaque) anyerror!void,
 } = null;
@@ -923,15 +943,17 @@ const TextMergeScheduler = struct {
     }
 
     fn noteComplete(entry: *IndexManager.TextIndex) void {
+        // Merge debt measured on a stale view says nothing about the tip.
+        if (entry.tipRefreshRequired()) return;
         entry.compaction_pending.store(false, .release);
     }
 
-    fn select(self: *TextMergeScheduler, entries: []IndexManager.TextIndex) ?usize {
+    fn select(self: *TextMergeScheduler, entries: []IndexManager.TextIndex, now_ns: u64) ?usize {
         if (entries.len == 0) return null;
         const start = if (self.next_index < entries.len) self.next_index else 0;
         for (0..entries.len) |offset| {
             const idx = (start + offset) % entries.len;
-            if (entries[idx].compaction_pending.load(.acquire)) {
+            if (entries[idx].compaction_pending.load(.acquire) and entries[idx].merge_retry_after_ns.load(.acquire) <= now_ns) {
                 self.next_index = (idx + 1) % entries.len;
                 return idx;
             }
@@ -1349,7 +1371,7 @@ pub const DenseSplitHandoff = struct {
 const source_payload_store_mod = @import("../../vector_payload_store.zig");
 const source_payload_mod = @import("../../artifact_payload.zig");
 
-const SharedVectorBlockGeneration = struct {
+pub const SharedVectorBlockGeneration = struct {
     alloc: Allocator,
     opened: vector_block_store_mod.Opened,
     source_snapshot: ?vector_block_store_mod.Opened = null,
@@ -1369,7 +1391,7 @@ const SharedVectorBlockGeneration = struct {
         _ = self.refs.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *SharedVectorBlockGeneration) void {
+    pub fn release(self: *SharedVectorBlockGeneration) void {
         if (self.refs.fetchSub(1, .acq_rel) != 1) return;
         const alloc = self.alloc;
         if (self.member_bindings) |bindings| bindings.deinit();
@@ -1446,7 +1468,8 @@ pub const IndexManager = struct {
     /// into `openConfiguredIndexWithAuthorization`, and cleared
     /// immediately after. `openConfiguredIndexDetached`'s dense_vector
     /// branch reads it to tell a genuinely fresh admission apart from a
-    /// normal reopen -- `self.get(cfg.name)` cannot make that distinction
+    /// normal reopen (the full_text branch reads it the same way) --
+    /// `self.get(cfg.name)` cannot make that distinction
     /// from inside the shared open path, since the index being opened is,
     /// by construction, absent from the open-indexes list in *either*
     /// case at that point. Must be set/read/cleared only while
@@ -1653,6 +1676,29 @@ pub const IndexManager = struct {
     graph_retirement_closed: std.atomic.Value(bool) = .init(false),
     algebraic_indexes: std.ArrayListUnmanaged(AlgebraicIndex),
     enrichments: std.ArrayListUnmanaged(enrichment_catalog.EnrichmentConfig),
+    /// Host-supplied context-dependency topology (in memory; hosts re-supply
+    /// it on open). `context_table_id` names this table; `context_inbound`
+    /// lists foreign enrichments whose context sources read this table.
+    context_host_arena: ?*std.heap.ArenaAllocator = null,
+    /// Serializes read-modify-write of context dependency state between the
+    /// enrichment runtime (register/publish) and notice application, so the
+    /// dependency-generation fence is linearizable even on stores whose
+    /// batches are not serializable transactions.
+    context_dependency_mutex: std.atomic.Mutex = .unlocked,
+    /// Delivers staged context notices after generated records commit
+    /// (installed by the owning DB; outside every apply lock when invoked).
+    context_drain: ?ContextDrainHook = null,
+    /// Replicated (Raft) owners: dependency-store mutations become leader
+    /// proposals validated by every replica (installed by the host).
+    context_replication: ?@import("../context_dependency_db.zig").Replication = null,
+    /// Serializes the owner leader's proposals. Never taken on the apply
+    /// path, so a proposer waiting for its entry cannot block apply.
+    context_proposal_mutex: std.atomic.Mutex = .unlocked,
+    /// Plans and commits context-dependency changes for components without
+    /// the primary store (the enrichment runtime), installed by the DB.
+    context_committer: ?@import("../context_dependency_db.zig").Committer = null,
+    context_table_id: []const u8 = "",
+    context_inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig = &.{},
     resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     retired_resolvers: std.ArrayListUnmanaged(resolver_catalog.ResolverConfig) = .empty,
     cached_has_generated_enrichment_targets: std.atomic.Value(bool),
@@ -1933,6 +1979,22 @@ pub const IndexManager = struct {
         // producer admission sample this bit without taking every index's
         // apply mutex, so it must not be a plain concurrently-mutated bool.
         compaction_pending: std.atomic.Value(bool) = .init(false),
+        // A merge refused at the tip whose refresh could not run keeps the
+        // index pending; the scheduler skips it until this monotonic time.
+        // An inline publication that finishes clears it, so a deferred
+        // refresh is retried as soon as the view can advance.
+        merge_retry_after_ns: std.atomic.Value(u64) = .init(0),
+        merge_refresh_failures: std.atomic.Value(u32) = .init(0),
+        // The view is behind the tip: a merge was refused there and its
+        // refresh did not run. The next plan refreshes first, and the index
+        // stays pending until a refresh succeeds.
+        //
+        // Requests and coverage are generations: a refused merge adds a
+        // request, and a refresh covers the requests made before it read the
+        // tip. A request made while a refresh prepares stays pending.
+        tip_refresh_requested: std.atomic.Value(u64) = .init(0),
+        tip_refresh_covered: std.atomic.Value(u64) = .init(0),
+
         // A merge's byte reservation is sized from a point-in-time estimate,
         // but deletion deltas that commit while the merge builds also compete
         // inside that same fixed ceiling (see TextMergeBudgetAllocator). Under
@@ -1944,6 +2006,18 @@ pub const IndexManager = struct {
         // and has a narrower window to accumulate deltas in, and let it grow
         // back on success so steady state is unaffected.
         merge_segment_cap: std.atomic.Value(u32) = .init(std.math.maxInt(u32)),
+
+        pub fn tipRefreshRequired(self: *const TextIndex) bool {
+            return self.tip_refresh_requested.load(.acquire) > self.tip_refresh_covered.load(.acquire);
+        }
+
+        pub fn requestTipRefresh(self: *TextIndex) void {
+            _ = self.tip_refresh_requested.fetchAdd(1, .acq_rel);
+        }
+
+        fn coverTipRefresh(self: *TextIndex, generation: u64) void {
+            _ = self.tip_refresh_covered.fetchMax(generation, .acq_rel);
+        }
 
         /// Default projections retain a native identity for every primary row,
         /// including rows with no text. Field and artifact projections have
@@ -3493,6 +3567,13 @@ pub const IndexManager = struct {
             self.manager.lockAtomicWithBackoff(self.mutex);
         }
 
+        /// For a caller that may already hold this index's mutex further up
+        /// its own stack (a group leader completing members while its own
+        /// replay apply holds the guard): false instead of waiting.
+        pub fn tryRelockIndex(self: *ManagedIndexApplyGuard) bool {
+            return self.mutex.tryLock();
+        }
+
         pub fn unlockCatalog(self: *ManagedIndexApplyGuard) void {
             self.manager.catalog_mutex.unlockShared();
             self.* = undefined;
@@ -4286,15 +4367,21 @@ pub const IndexManager = struct {
     }
 
     pub fn refreshSourcePayloadGeneration(self: *IndexManager) !void {
-        if (self.source_payload_store == null) return;
+        if (try self.replaceSourcePayloadGeneration()) |previous| previous.release();
+    }
+
+    /// The caller can retire the displaced source cut after releasing DB.apply.
+    pub fn replaceSourcePayloadGeneration(self: *IndexManager) !?*SharedVectorBlockGeneration {
+        if (self.source_payload_store == null) return null;
         self.lockAtomicWithBackoff(&self.vector_block_build_mu);
         defer self.vector_block_build_mu.unlock();
-        const current = self.acquireVectorBlockGeneration() orelse return;
-        defer current.release();
+        const current = self.acquireVectorBlockGeneration() orelse return null;
+        errdefer current.release();
         var opened = try current.opened.clone(self.alloc);
         errdefer opened.deinit();
         const successor = try self.createVectorBlockGeneration(opened);
         self.installVectorBlockGeneration(successor);
+        return current;
     }
 
     fn vectorBlockStorageEncoding(self: *const IndexManager) vector_block_store_mod.Encoding {
@@ -5171,15 +5258,13 @@ pub const IndexManager = struct {
         // builds. Capture continues appending while immutable shards stage.
         self.vector_block_build_mu.unlock();
         locked = false;
-        // The ANN cut is pinned already. Source checkpoint construction must
-        // not hold ANN capture exclusion while it stages its own generation.
-        try self.checkpointSourceVectorStore();
         var opened = try current.opened.clone(build_alloc);
         defer opened.deinit();
         if (builtin.is_test) if (test_before_vector_block_primary_snapshot_build) |hook| try hook.call(hook.ctx);
-        var build = (try opened.stageDeltasToBaseWithShardCount(
+        var build = (try opened.stageDeltasToBaseCancellable(
             (vector_block_store_mod.BaseBuildOptions{}).shard_count,
             (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
+            if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
         )) orelse return false;
         defer build.deinit();
 
@@ -5239,18 +5324,15 @@ pub const IndexManager = struct {
             self.vector_block_projection_dirty.store(false, .release);
             self.vector_block_build_mu.unlock();
             locked = false;
+            // Artifact references resolve against the source snapshot attached
+            // to the installed generation, including its durable WAL suffix.
+            // Flattening the source can rewrite the whole payload corpus.
+            if (self.source_payload_store) |source| source.requestConsolidation();
             prepared.reclaimObsolete();
             std.log.debug("shared vector-block native generations compacted sequence={} vectors={}", .{ covered_source_sequence, entry.index.stats().active_count });
             return true;
         }
         return error.VectorBlockSnapshotAdvancedWithoutWal;
-    }
-
-    fn checkpointSourceVectorStore(self: *IndexManager) !void {
-        if (self.source_payload_store) |source| {
-            if (builtin.is_test) if (test_before_source_vector_checkpoint) |hook| try hook.call(hook.ctx);
-            try source.checkpoint();
-        }
     }
 
     fn loadVectorBlockGenerationIfPresent(self: *IndexManager, read_only: bool) !void {
@@ -5302,7 +5384,23 @@ pub const IndexManager = struct {
         }
         const generation = try self.createVectorBlockGeneration(opened);
         opened_owned = false;
+        // Recover optional work lost between publishing the ANN base and
+        // running its source consolidation. Observe the same pinned snapshots
+        // used by serving, and leave read-only opens side-effect free.
+        if (!read_only) self.requestInitialSourceConsolidation(generation);
         self.installVectorBlockGeneration(generation);
+    }
+
+    fn requestInitialSourceConsolidation(self: *IndexManager, generation: *const SharedVectorBlockGeneration) void {
+        const source = self.source_payload_store orelse return;
+        const cut = if (generation.source_snapshot) |*snapshot| snapshot else return;
+        if (!source.append_only and cut.baseVectorCount() == 0 and
+            (cut.readers.len != 0 or cut.store.wal_has_mutations) and
+            generation.opened.usesBaseEncoding(.artifact_reference) and
+            (generation.opened.baseVectorCount() orelse 0) != 0)
+        {
+            source.requestConsolidation();
+        }
     }
 
     pub fn ensureVectorBlockBaseAtAppliedSequence(self: *IndexManager, name: []const u8, applied_sequence: u64) !void {
@@ -5667,6 +5765,7 @@ pub const IndexManager = struct {
         build.disarmCleanup();
         self.installVectorBlockGeneration(shared);
         installed = true;
+        self.requestInitialSourceConsolidation(shared);
         self.vector_block_projection_dirty.store(false, .release);
         self.vector_block_build_mu.unlock();
         build_mu_locked = false;
@@ -6975,6 +7074,15 @@ pub const IndexManager = struct {
         }
         const generated_templates = try self.planGeneratedEnrichments(alloc, "", "{}", &.{}, &.{});
         errdefer enrichment_types.deinitGeneratedRequests(alloc, generated_templates);
+        for (generated_templates) |*template| {
+            if (template.kind != .dense_embedding or template.input_kind != .materialized_chunks or template.chunker_json.len == 0) continue;
+            var chunker = chunking_types.parseConfigFromSlice(alloc, template.chunker_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue, // Classification does not replace execution-time validation.
+            };
+            defer chunker.deinit(alloc);
+            template.model_aware_chunking = chunker.isModelAware();
+        }
         var group_sources = try @import("../group_source_mutations.zig").Plan.init(alloc, generated_templates);
         errdefer group_sources.deinit();
         const chunk_dependents = try alloc.alloc([]u32, generated_templates.len);
@@ -7751,6 +7859,11 @@ pub const IndexManager = struct {
 
     fn deinitWithBackendDisposition(self: *IndexManager, abandon_after_crash: bool) void {
         self.waitForGraphMetricSchedulePins();
+        if (self.context_host_arena) |arena| {
+            arena.deinit();
+            self.alloc.destroy(arena);
+            self.context_host_arena = null;
+        }
         self.leann_reembed_cache.deinit(self.alloc);
         if (self.write_plan_cache) |cached| {
             self.write_plan_cache = null;
@@ -15514,6 +15627,24 @@ pub const IndexManager = struct {
         // finalization succeeds, so checkpoint and filesystem I/O need not hold
         // the catalog lock used by unrelated indexes.
         try apply_state.clearAppliedSequence(store, name);
+        // A native-catalog text backend keeps its records in the database
+        // file under each generation path's scope, not in the directories
+        // below. Delete them first, while the canonical directory's root
+        // pointer still names the active generation: a finalization
+        // interrupted after the directories went could no longer find it.
+        // Each step is idempotent, so a retry redoes whatever remains. The
+        // deletion is a new commit: reads pinned at an earlier checkpoint
+        // keep the retired generation until they end.
+        if (self.text_main_backend == .native_catalog) if (self.text_main_native_catalog_sink) |sink| {
+            if (active_path) |path| {
+                if (!std.mem.eql(u8, path, canonical_path)) try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, path);
+            }
+            try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, canonical_path);
+        };
+        if (builtin.is_test and test_interrupt_retired_storage_finalization.load(.acquire)) {
+            _ = test_retired_storage_finalization_interrupts.fetchAdd(1, .acq_rel);
+            return error.TestInterruptedFinalization;
+        }
         // Algebraic keyspaces are drained in bounded, cursor-backed outbox
         // phases before finalization reaches this filesystem-only tail.
         if (active_path) |path| {
@@ -15521,6 +15652,12 @@ pub const IndexManager = struct {
         }
         try self.deleteIndexDirUsingIoIfPresentFallible(canonical_path);
     }
+
+    /// Stops `finalizeRetiredIndexStorage` between its native-catalog scope
+    /// deletions and its directory deletions, as a crash there would.
+    /// Atomic: the cleanup job runs on a background thread.
+    pub var test_interrupt_retired_storage_finalization: std.atomic.Value(bool) = .init(false);
+    pub var test_retired_storage_finalization_interrupts: std.atomic.Value(usize) = .init(0);
 
     fn removeWithAtomicMutation(
         self: *IndexManager,
@@ -16427,6 +16564,181 @@ pub const IndexManager = struct {
         }
     };
 
+    /// Replace the host context-dependency topology. Callers hold the apply
+    /// lock so commits observe one consistent topology.
+    pub fn setContextDependencyHost(self: *IndexManager, table_id: []const u8, inbound: []const @import("../enrichment/context_notices.zig").DeclaredConfig) !void {
+        const arena = try self.alloc.create(std.heap.ArenaAllocator);
+        arena.* = std.heap.ArenaAllocator.init(self.alloc);
+        errdefer {
+            arena.deinit();
+            self.alloc.destroy(arena);
+        }
+        const a = arena.allocator();
+        const copy = try a.alloc(@import("../enrichment/context_notices.zig").DeclaredConfig, inbound.len);
+        for (inbound, copy) |d, *c| c.* = .{
+            .dependent_table_id = try a.dupe(u8, d.dependent_table_id),
+            .artifact = try a.dupe(u8, d.artifact),
+            .stored_json = try a.dupe(u8, d.stored_json),
+        };
+        const owned_table_id = try a.dupe(u8, table_id);
+        if (self.context_host_arena) |old| {
+            old.deinit();
+            self.alloc.destroy(old);
+        }
+        self.context_host_arena = arena;
+        self.context_table_id = owned_table_id;
+        self.context_inbound = copy;
+    }
+
+    pub fn lockContextDependencies(self: *IndexManager) void {
+        self.lockAtomicWithBackoff(&self.context_dependency_mutex);
+    }
+
+    pub fn unlockContextDependencies(self: *IndexManager) void {
+        self.context_dependency_mutex.unlock();
+    }
+
+    pub fn lockContextProposals(self: *IndexManager) void {
+        self.lockAtomicWithBackoff(&self.context_proposal_mutex);
+    }
+
+    pub fn unlockContextProposals(self: *IndexManager) void {
+        self.context_proposal_mutex.unlock();
+    }
+
+    /// Whether context-dependency state is replicated and this replica may
+    /// not mutate it (a follower).
+    pub fn contextFollower(self: *const IndexManager) bool {
+        const replication = self.context_replication orelse return false;
+        return !replication.isOwner();
+    }
+
+    /// Whether writes to this table can affect any context dependency (own
+    /// enrichments or registered foreign dependents). Cheap: no allocation.
+    pub fn hasContextDependents(self: *const IndexManager) bool {
+        return self.context_inbound.len != 0 or self.hasAssetContextSources();
+    }
+
+    /// Own and inbound declarations, for building source-side specs.
+    pub fn contextDeclarationsAlloc(self: *const IndexManager, alloc: Allocator) ![]@import("../enrichment/context_notices.zig").DeclaredConfig {
+        var out = std.ArrayListUnmanaged(@import("../enrichment/context_notices.zig").DeclaredConfig).empty;
+        errdefer out.deinit(alloc);
+        for (self.enrichments.items) |entry| {
+            if (entry.kind != .asset or entry.context_sources_json.len == 0) continue;
+            try out.append(alloc, .{ .dependent_table_id = "", .artifact = entry.name, .stored_json = entry.context_sources_json });
+        }
+        try out.appendSlice(alloc, self.context_inbound);
+        return try out.toOwnedSlice(alloc);
+    }
+
+    /// Reject a context source that reads a table this table's resolvers
+    /// promote into from this enrichment's own output (directly or through
+    /// downstream artifacts): its rebuild would rewrite its own input.
+    fn rejectContextSourceFeedback(self: *const IndexManager, cfg: enrichment_catalog.EnrichmentConfig) !void {
+        var parsed = enrichment_context_sources.parseStoredJson(self.alloc, cfg.context_sources_json) catch return error.InvalidEnrichmentConfig;
+        defer parsed.deinit();
+        for (parsed.sources) |source| {
+            // Promotion: resolvers writing the read table from this output.
+            if (source.table.len != 0) for (self.resolvers.items) |resolver| {
+                if (!std.mem.eql(u8, resolver.table, source.table)) continue;
+                if (self.contextDependsOn(resolver.source_artifact, cfg)) return error.ContextSourceFeedbackCycle;
+            };
+            // Generated inputs on this table must be strictly upstream.
+            if (!source.targetsOwnTable()) continue;
+            for (source.artifact_names) |artifact| {
+                if (self.contextDependsOn(artifact, cfg)) return error.ContextSourceFeedbackCycle;
+            }
+            if (source.kind == .graph and source.graph.include_generated) {
+                for (self.graph_indexes.items) |entry| {
+                    if (!std.mem.eql(u8, entry.config.name, source.graph.graph_index)) continue;
+                    for (entry.artifact_sources) |artifact_source| {
+                        if (self.contextDependsOn(artifact_source.artifact_name, cfg)) return error.ContextSourceFeedbackCycle;
+                    }
+                }
+            }
+        }
+        // Admitting `cfg` must not close a cycle for an existing consumer.
+        for (self.enrichments.items) |entry| {
+            if (entry.context_sources_json.len == 0 or std.mem.eql(u8, entry.name, cfg.name)) continue;
+            var other = enrichment_context_sources.parseStoredJson(self.alloc, entry.context_sources_json) catch continue;
+            defer other.deinit();
+            for (other.sources) |source| {
+                if (!source.targetsOwnTable()) continue;
+                for (source.artifact_names) |artifact| {
+                    if (std.mem.eql(u8, artifact, cfg.name) and self.contextDependsOnWith(cfg.name, entry.name, cfg)) return error.ContextSourceFeedbackCycle;
+                }
+            }
+        }
+    }
+
+    /// Whether producing `artifact` (transitively) requires `root`'s output:
+    /// through upstream artifact streams and through other enrichments'
+    /// context sources that read generated artifacts on this table.
+    fn contextDependsOn(self: *const IndexManager, artifact: []const u8, root: enrichment_catalog.EnrichmentConfig) bool {
+        return self.contextDependsOnWith(artifact, root.name, root);
+    }
+
+    fn contextDependsOnWith(self: *const IndexManager, artifact: []const u8, target: []const u8, candidate: enrichment_catalog.EnrichmentConfig) bool {
+        var stack: [64][]const u8 = undefined;
+        var depth: usize = 1;
+        stack[0] = artifact;
+        var visited: usize = 0;
+        while (depth > 0) {
+            depth -= 1;
+            const current = stack[depth];
+            if (std.mem.eql(u8, current, target)) return true;
+            visited += 1;
+            if (visited > 4 * (self.enrichments.items.len + 1)) return true;
+            const entry: ?enrichment_catalog.EnrichmentConfig = if (std.mem.eql(u8, current, candidate.name)) candidate else blk: {
+                for (self.enrichments.items) |e| if (std.mem.eql(u8, e.name, current)) break :blk e;
+                break :blk null;
+            };
+            const node = entry orelse continue;
+            if (node.source_artifact_name.len != 0 and depth < stack.len) {
+                stack[depth] = node.source_artifact_name;
+                depth += 1;
+            }
+            if (node.context_sources_json.len == 0) continue;
+            var parsed = enrichment_context_sources.parseStoredJson(self.alloc, node.context_sources_json) catch continue;
+            defer parsed.deinit();
+            for (parsed.sources) |source| {
+                if (!source.targetsOwnTable()) continue;
+                for (source.artifact_names) |name| {
+                    if (std.mem.eql(u8, name, target)) return true;
+                    for (self.enrichments.items) |e| if (std.mem.eql(u8, e.name, name) and depth < stack.len) {
+                        stack[depth] = e.name;
+                        depth += 1;
+                    };
+                }
+            }
+        }
+        return false;
+    }
+
+    /// Cheap gate for generated-record staging: does any declaration (own or
+    /// inbound) read generated artifacts or generated graph edges?
+    pub fn contextReadsGenerated(self: *const IndexManager) bool {
+        for (self.enrichments.items) |entry| {
+            if (std.mem.indexOf(u8, entry.context_sources_json, "_artifacts.") != null or
+                std.mem.indexOf(u8, entry.context_sources_json, "\"include_generated\":true") != null) return true;
+        }
+        for (self.context_inbound) |d| {
+            if (std.mem.indexOf(u8, d.stored_json, "_artifacts.") != null or
+                std.mem.indexOf(u8, d.stored_json, "\"include_generated\":true") != null) return true;
+        }
+        return false;
+    }
+
+    /// Whether any admitted asset enrichment declares context sources. The
+    /// commit path consults this before computing dependency notices so tables
+    /// without dependents pay nothing.
+    pub fn hasAssetContextSources(self: *const IndexManager) bool {
+        for (self.enrichments.items) |entry| {
+            if (entry.kind == .asset and entry.context_sources_json.len != 0) return true;
+        }
+        return false;
+    }
+
     pub fn hasAssetNeighborContext(self: *const IndexManager) bool {
         for (self.enrichments.items) |entry| {
             if (entry.kind == .asset and entry.neighbor_context_json.len != 0) return true;
@@ -16893,6 +17205,7 @@ pub const IndexManager = struct {
                     .group_source_json = entry.group_source_json,
                     .prior_context_json = entry.prior_context_json,
                     .neighbor_context_json = if (entry.neighbor_context_json.len > 0) entry.neighbor_context_json else "",
+                    .context_sources_json = entry.context_sources_json,
                     .execution_json = if (entry.execution_json.len > 0) entry.execution_json else "",
                 });
             }
@@ -17506,18 +17819,45 @@ pub const IndexManager = struct {
             return .not_loaded;
         };
         defer self.alloc.free(name);
-        var guard = try self.lockManagedIndexApply(.{ .name = name, .kind = .full_text });
-        defer guard.unlock();
+        // The delta is read and built with only the catalog held, as the
+        // index's appliers hold it; the apply guard is taken to validate and
+        // install, and a delta made stale meanwhile is built again.
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
         const entry = self.textIndexEntry(name) orelse return .reopen;
         var arena = std.heap.ArenaAllocator.init(self.alloc);
         defer arena.deinit();
         const delta = try readScopeDelta(arena.allocator(), file, scope, keys);
-        entry.persistent.refreshPeerDelta(delta) catch |err| switch (err) {
-            error.UnsupportedRefresh => return .reopen,
-            else => return err,
-        };
-        return .refreshed;
+        for (0..4) |_| {
+            var prepared = (entry.persistent.preparePeerDelta(delta) catch |err| switch (err) {
+                error.UnsupportedRefresh => return .reopen,
+                else => return err,
+            }) orelse return .refreshed;
+            defer prepared.deinit(entry.persistent.alloc);
+            if (builtin.is_test) if (test_after_peer_delta_prepared) |hook| hook(entry);
+            const installed = installed: {
+                self.lockAtomicWithBackoff(entry.apply_mutex);
+                defer entry.apply_mutex.unlock();
+                break :installed entry.persistent.installPeerDelta(&prepared) catch |err| switch (err) {
+                    error.UnsupportedRefresh => return .reopen,
+                    else => return err,
+                };
+            };
+            // After the guard: same-index writers need not wait for routing.
+            if (builtin.is_test) if (test_before_peer_delta_settle) |hook| hook(entry);
+            entry.persistent.settleVersionLocations();
+            if (installed) return .refreshed;
+        }
+        return .reopen;
     }
+
+    /// Runs between a connection refresh's preparation and its install,
+    /// with no lock of the index held.
+    pub var test_after_peer_delta_prepared: ?*const fn (entry: *TextIndex) void = null;
+
+    /// Runs before a connection refresh settles the routing its install
+    /// queued, with no lock of the index held.
+    pub var test_before_peer_delta_settle: ?*const fn (entry: *TextIndex) void = null;
 
     /// Caller holds the catalog shared; this takes the index's own mutex.
     fn refreshSparseIndexFromTipCatalogLocked(self: *IndexManager, name: []const u8, scope: []const u8, keys: []const native_catalog_backend.Mutation, file: *RefreshFile) !ScopeRefresh {
@@ -18035,6 +18375,48 @@ pub const IndexManager = struct {
 
     /// A replicated LEANN index's write position at the time a `full_index`
     /// wait started.
+    /// Fingerprints the catalog inputs a `full_index` or `enrichments` wait
+    /// reads from the serving runtime rather than from the write's own
+    /// targets: group sources, whether a generated template is rooted in
+    /// primary documents, and the replicated LEANN graphs. A write admitted
+    /// under one fingerprint cannot prove its obligations under another.
+    pub fn visibilityObligationDigest(self: *IndexManager) !u64 {
+        var hash = std.hash.Wyhash.init(0x5649534f424c4947);
+        var pinned = try self.acquireWritePlanSnapshot();
+        defer pinned.release();
+        const plan = pinned.plan();
+        if (plan.group_sources) |group_plan| for (group_plan.entries) |entry| {
+            hash.update(entry.name);
+            hash.update(&entry.configuration);
+        };
+        var primary_rooted = false;
+        for (plan.generated_templates) |request| {
+            if (request.group_source_json.len == 0 and request.group_artifact_name.len == 0) primary_rooted = true;
+        }
+        hash.update(&.{ @intFromBool(self.hasGroupSources()), @intFromBool(primary_rooted), @intFromBool(self.leann_replication) });
+        if (self.leann_replication) {
+            self.catalog_mutex.lockShared();
+            defer self.catalog_mutex.unlockShared();
+            for (self.dense_indexes.items) |*entry| {
+                if (entry.index.leann == null) continue;
+                hash.update(entry.config.name);
+                hash.update(std.mem.asBytes(&internal_keys.derivedCoverageGenerationForConfig(entry.config.coverage_generation, entry.config.config_json)));
+            }
+        }
+        return hash.final();
+    }
+
+    /// Whether a write waiting at `sync_level` waits for replicated LEANN
+    /// graph coverage: only `full_index` does, and only with a replicated
+    /// LEANN index to cover.
+    pub fn waitOwesLeannCoverage(self: *IndexManager, sync_level: types.SyncLevel) bool {
+        if (sync_level != .full_index or !self.leann_replication) return false;
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.dense_indexes.items) |*entry| if (entry.index.leann != null) return true;
+        return false;
+    }
+
     pub const LeannCoverageTarget = struct { name: []u8, seq: u64 };
 
     pub fn freeLeannCoverageTargets(alloc: Allocator, targets: []LeannCoverageTarget) void {
@@ -21844,6 +22226,7 @@ pub const IndexManager = struct {
                     filtered.items[start..end],
                     projection_options,
                 );
+                const project_span = write_stage_profile.begin(.text_project);
                 const source_docs_with_ordinals = try self.textProjectionSourceDocsWithOrdinals(arena, store, entry, source_batch.docs);
                 var chunk_observed = std.ArrayListUnmanaged(mapper.ObservedFieldAnalyzer).empty;
                 defer chunk_observed.deinit(arena);
@@ -21854,10 +22237,16 @@ pub const IndexManager = struct {
                     &chunk_observed,
                     null,
                 );
+                project_span.end();
                 try appendOwnedObservedFieldAnalyzers(alloc, &observed, projection_batch.observed_field_analyzers);
 
                 const runtime_index_sort = if (entry.runtime_schema) |schema| schema.index_sort else &.{};
                 const index_sort = try textIndexSortFieldsForSegmentAlloc(arena, runtime_index_sort);
+                const build_span = write_stage_profile.begin(.text_segment_build);
+                defer build_span.end();
+                var build_profile: introducer_mod.BuildTextProfile = .{};
+                const profiling = write_stage_profile.enabled();
+                defer if (profiling) noteTextBuildProfile(build_profile);
                 const built = try mapper.buildTextSegmentsFromProjectionBatch(
                     segment_alloc,
                     projection_batch,
@@ -21871,6 +22260,9 @@ pub const IndexManager = struct {
                         .target_build_memory_bytes = @max(@as(usize, 1), textBuildMemoryTargetBytes()),
                         .doc_scratch_retained_bytes = textDocScratchRetainedBytes(),
                         .index_sort = index_sort,
+                        .profile = if (profiling) &build_profile else null,
+                        .profile_timings = profiling,
+                        .profile_working_set = false,
                         .resource_manager = self.resource_manager,
                         .store_document_source = false,
                     },
@@ -21894,6 +22286,15 @@ pub const IndexManager = struct {
             .segments = try segments.toOwnedSlice(alloc),
             .observed_field_analyzers = try observed.toOwnedSlice(alloc),
         };
+    }
+
+    fn noteTextBuildProfile(profile: introducer_mod.BuildTextProfile) void {
+        write_stage_profile.add(.text_build_analyze, profile.analyzer_ns +| profile.term_accum_ns +| profile.hit_materialize_ns);
+        write_stage_profile.add(.text_build_typed, profile.typed_collect_ns +| profile.typed_build_ns);
+        write_stage_profile.add(.text_build_inverted, profile.inverted_build_ns);
+        write_stage_profile.add(.text_build_term_dict, profile.inverted_term_dict_ns);
+        write_stage_profile.add(.text_build_bloom, profile.inverted_bloom_finish_ns);
+        write_stage_profile.add(.text_build_assembly, profile.segment_assembly_ns -| profile.inverted_build_ns -| profile.typed_build_ns);
     }
 
     fn buildTextProjectionBatchForEntry(
@@ -22075,6 +22476,17 @@ pub const IndexManager = struct {
         return @intCast(snap.segments.len);
     }
 
+    /// Used on the foreground path before attempting producer assistance.
+    /// Segment count is available directly from the pinned snapshot.
+    pub fn textMergeAtSegmentCap(self: *IndexManager, cap: u64) bool {
+        for (self.text_indexes.items) |*entry| {
+            const snapshot = entry.persistent.acquireSnapshot();
+            defer snapshot.release();
+            if (snapshot.segments.len >= cap) return true;
+        }
+        return false;
+    }
+
     fn textMergeStatsWithPrune(self: *IndexManager, prune_expired: bool) types.TextMergeStats {
         const now_ns = platform_time.monotonicNs();
         if (prune_expired) self.text_merge_scheduler.pruneExpiredQuarantines(self.alloc, now_ns);
@@ -22189,7 +22601,22 @@ pub const IndexManager = struct {
         return stats;
     }
 
+    /// A deadline a caller's synchronous merge work runs within: checked
+    /// before each refresh and each merge attempt, a refused one included.
+    pub const WorkBudget = struct {
+        context: *const anyopaque,
+        check: *const fn (context: *const anyopaque) anyerror!void,
+
+        fn checkWithin(budget: ?WorkBudget) !void {
+            if (budget) |b| try b.check(b.context);
+        }
+    };
+
     pub fn runTextMergeScheduler(self: *IndexManager, max_steps: usize) !usize {
+        return self.runTextMergeSchedulerWithin(max_steps, null);
+    }
+
+    pub fn runTextMergeSchedulerWithin(self: *IndexManager, max_steps: usize, budget: ?WorkBudget) !usize {
         var completed: usize = 0;
         // Indexes whose publication was refused this pass. A refusal
         // (`EnrichmentWaitCanceled`) can be scoped to one index whose inputs
@@ -22203,6 +22630,7 @@ pub const IndexManager = struct {
             refused.deinit(self.alloc);
         }
         while (completed < max_steps) {
+            try WorkBudget.checkWithin(budget);
             var task = (try self.beginTextMergeTask()) orelse break;
             defer task.deinit(self.alloc);
             errdefer self.cancelTextMergeTask(&task);
@@ -24731,7 +25159,25 @@ pub const IndexManager = struct {
         var cfg = cfg_input;
         try populateCoverageConfigFingerprint(self.alloc, &cfg);
         try self.ensureConfiguredIndexDir(cfg);
-        switch (cfg.kind) {
+        return switch (cfg.kind) {
+            inline else => |kind| self.openDetachedKind(kind, store, cfg, allow_backfill, read_only, authorize_dense_native_candidate, ordered_graph_generation),
+        };
+    }
+
+    // Each backend constructs different index readers and builders. Keeping
+    // their temporaries in separate frames matters on Debug runtime opens,
+    // which already nest inside DB.open and can run on a caller-owned stack.
+    fn openDetachedKind(
+        self: *IndexManager,
+        comptime kind: types.IndexKind,
+        store: anytype,
+        cfg: types.IndexConfig,
+        allow_backfill: bool,
+        read_only: bool,
+        authorize_dense_native_candidate: bool,
+        ordered_graph_generation: bool,
+    ) !OpenedIndex {
+        switch (kind) {
             .full_text => {
                 const managed_admission_pending = self.managedAdmissionPending(cfg.name);
                 const allow_full_text_backfill = allow_backfill and !managed_admission_pending;
@@ -24745,6 +25191,20 @@ pub const IndexManager = struct {
 
                 const zpath = try self.alloc.dupeSentinel(u8, path, 0);
                 defer self.alloc.free(zpath);
+
+                // Index removal deletes a generation's directories, not the
+                // records a native-catalog text backend keeps under its path
+                // scope. A fresh same-name admission would otherwise open the
+                // retired generation's segments and provenance. As for dense
+                // indexes below, only a fresh admission may clear them.
+                if (self.text_main_backend == .native_catalog and
+                    self.fresh_admission_name != null and
+                    std.mem.eql(u8, self.fresh_admission_name.?, cfg.name))
+                {
+                    if (self.text_main_native_catalog_sink) |sink| {
+                        try persistent_mod.PersistentIndex.deleteNativeCatalogStorage(self.alloc, sink, path);
+                    }
+                }
 
                 const persistent_opts = persistent_mod.PersistentIndexOptions{
                     .path = zpath,
@@ -26827,6 +27287,7 @@ pub const IndexManager = struct {
                 !std.mem.eql(u8, existing.group_source_json, cfg.group_source_json) or
                 !std.mem.eql(u8, existing.prior_context_json, cfg.prior_context_json) or
                 !std.mem.eql(u8, existing.neighbor_context_json, cfg.neighbor_context_json) or
+                !std.mem.eql(u8, existing.context_sources_json, cfg.context_sources_json) or
                 !std.mem.eql(u8, existing.execution_json, cfg.execution_json))
             {
                 return error.ConflictingEnrichmentConfig;
@@ -26868,6 +27329,10 @@ pub const IndexManager = struct {
                 if (cfg.neighbor_context_json.len > 0) {
                     var context = try enrichment_neighbor_context.parseConfigJson(self.alloc, cfg.neighbor_context_json);
                     context.deinit(self.alloc);
+                }
+                if (cfg.context_sources_json.len > 0) {
+                    try validateContextSourcesConfig(self.alloc, cfg);
+                    try self.rejectContextSourceFeedback(cfg);
                 }
                 if (cfg.source_artifact_name.len > 0) {
                     // Asset-consumes-asset: the upstream chain must resolve
@@ -27105,6 +27570,10 @@ pub const IndexManager = struct {
     }
 
     pub fn beginTextMergeTask(self: *IndexManager) !?TextMergeTask {
+        return self.beginTextMergeTaskWithPressure(0, false);
+    }
+
+    pub fn beginTextMergeTaskWithPressure(self: *IndexManager, segment_cap: u64, producer_waiting: bool) !?TextMergeTask {
         const now_ns = platform_time.monotonicNs();
         self.text_merge_scheduler.pruneExpiredQuarantines(self.alloc, now_ns);
         _ = self.textMergeStats();
@@ -27112,12 +27581,22 @@ pub const IndexManager = struct {
             self.text_merge_scheduler.deferred_for_pressure += 1;
             return null;
         }
+        if (producer_waiting or segment_cap != 0) {
+            for (self.text_indexes.items) |*entry| {
+                const snapshot = entry.persistent.acquireSnapshot();
+                defer snapshot.release();
+                const segment_count = snapshot.segments.len;
+                if (segment_count >= 2 and (producer_waiting or (segment_cap != 0 and segment_count >= mergePressureSegments(segment_cap)))) {
+                    TextMergeScheduler.schedule(entry);
+                }
+            }
+        }
         var attempts: usize = 0;
         while (attempts < self.text_indexes.items.len) : (attempts += 1) {
-            const idx = self.text_merge_scheduler.select(self.text_indexes.items) orelse return null;
+            const idx = self.text_merge_scheduler.select(self.text_indexes.items, now_ns) orelse return null;
             const entry = &self.text_indexes.items[idx];
             const has_in_flight = self.text_merge_scheduler.indexHasInFlight(entry.config.name);
-            const maybe_task = self.beginTextMergeTaskForEntry(entry) catch |err| switch (err) {
+            const maybe_task = self.beginTextMergeTaskForEntryWithPressure(entry, segment_cap, producer_waiting) catch |err| switch (err) {
                 error.ResourceBudgetExceeded => {
                     self.text_merge_scheduler.deferred_for_pressure += 1;
                     return null;
@@ -27360,6 +27839,16 @@ pub const IndexManager = struct {
         return self.finishTextMergeTaskImpl(task, result, false);
     }
 
+    /// A merge whose output is empty removes its inputs instead. Removal
+    /// fails when an input already left the tip, which is stale like a
+    /// refused replacement (`IndexScopeChanged`): the caller refreshes
+    /// before planning again.
+    fn removeMergeInputs(entry: anytype, old_ids: []const u64, scope_changed: *bool) !bool {
+        const removed = try entry.persistent.removeSegmentsIfActive(old_ids);
+        if (!removed) scope_changed.* = true;
+        return removed;
+    }
+
     fn finishTextMergeTaskImpl(self: *IndexManager, task: *const TextMergeTask, result: *TextMergeResult, borrowed_apply_lease: bool) !bool {
         var retire_task = true;
         defer if (retire_task) self.completeTextMergeTaskTracking(task);
@@ -27432,9 +27921,10 @@ pub const IndexManager = struct {
 
         const input_bytes = textMergeTaskInputBytes(task);
         const output_stats = textMergeResultOutputStats(result);
-        const applied = if (result.prepared_segments.len == 0 and result.segments.len == 0) blk: {
-            break :blk try entry.persistent.removeSegmentsIfActive(old_ids);
-        } else if (result.prepared_segments.len > 0) blk: {
+        var scope_changed = false;
+        const applied = if (result.prepared_segments.len == 0 and result.segments.len == 0)
+            try removeMergeInputs(entry, old_ids, &scope_changed)
+        else if (result.prepared_segments.len > 0) blk: {
             const prepared_segments = result.prepared_segments;
             result.prepared_segments = &.{};
             result.prepared_owner = null;
@@ -27444,10 +27934,13 @@ pub const IndexManager = struct {
                 prepared_segments,
                 publication_deletes.bitmaps,
             ) catch |err| switch (err) {
-                error.EmptySegment => try entry.persistent.removeSegmentsIfActive(old_ids),
+                error.EmptySegment => try removeMergeInputs(entry, old_ids, &scope_changed),
                 // At the tip an input was no longer active, or a live key had
                 // two copies: stale, like any other; it is planned again.
-                error.IndexScopeChanged => false,
+                error.IndexScopeChanged => scope: {
+                    scope_changed = true;
+                    break :scope false;
+                },
                 else => {
                     const mapped_err = task.deletion_state.allocationError(err);
                     logTextMergeFailure("apply", task.index_name, mapped_err);
@@ -27463,10 +27956,13 @@ pub const IndexManager = struct {
                 segments,
                 publication_deletes.bitmaps,
             ) catch |err| switch (err) {
-                error.EmptySegment => try entry.persistent.removeSegmentsIfActive(old_ids),
+                error.EmptySegment => try removeMergeInputs(entry, old_ids, &scope_changed),
                 // At the tip an input was no longer active, or a live key had
                 // two copies: stale, like any other; it is planned again.
-                error.IndexScopeChanged => false,
+                error.IndexScopeChanged => scope: {
+                    scope_changed = true;
+                    break :scope false;
+                },
                 else => {
                     const mapped_err = task.deletion_state.allocationError(err);
                     logTextMergeFailure("apply", task.index_name, mapped_err);
@@ -27474,15 +27970,35 @@ pub const IndexManager = struct {
                 },
             };
         };
+        // Another process committed under this index (most often its own
+        // merge of these inputs). Planned again from this view, the merge
+        // would fail the same way while a producer waits for it: the index
+        // is taken from the tip first. That reload can be long, and the
+        // caller may hold the database-wide apply lock, so it is only
+        // recorded here; `refreshTextIndexesBehindTip` runs it without that
+        // lock, and nothing is planned for the index until it has.
+        const refresh: TextMergeRefresh = if (scope_changed) refresh: {
+            write_stage_profile.add(.merge_scope_changed, 0);
+            entry.requestTipRefresh();
+            break :refresh .deferred;
+        } else .current;
         entry.merge_delta_mutex.unlock(entry.io);
         merge_delta_locked = false;
         if (index_apply_locked) entry.apply_mutex.unlock();
         index_apply_locked = false;
 
-        if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
-            TextMergeScheduler.noteComplete(entry);
-        } else {
-            TextMergeScheduler.schedule(entry);
+        switch (refresh) {
+            .current => if (applied and !try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
+                TextMergeScheduler.noteComplete(entry);
+            } else {
+                TextMergeScheduler.schedule(entry);
+            },
+            // The view stays stale, so the index stays pending: planned
+            // again now, the merge would be refused the same way.
+            .deferred, .failed => TextMergeScheduler.schedule(entry),
+            // Only a versioned native-catalog index can refresh from the
+            // tip; any other sees no peer commits to catch up with.
+            .unsupported => TextMergeScheduler.noteComplete(entry),
         }
         if (applied) {
             self.text_merge_scheduler.noteAppliedMerge(
@@ -27500,6 +28016,145 @@ pub const IndexManager = struct {
             entry.merge_segment_cap.store(std.math.maxInt(u32), .release);
         }
         return applied;
+    }
+
+    const TextMergeRefresh = union(enum) {
+        current,
+        /// This process's inline installs are between commit and install;
+        /// the view advances when they land.
+        deferred,
+        /// The refresh itself failed; the payload counts consecutive failures.
+        failed: u32,
+        unsupported,
+    };
+
+    const text_merge_refresh_deferred_retry_ns: u64 = 10 * std.time.ns_per_ms;
+    const text_merge_refresh_max_backoff_ns: u64 = std.time.ns_per_s;
+
+    fn textMergeRefreshFailureBackoffNs(failures: u32) u64 {
+        const shift: u6 = @intCast(@min(failures -| 1, 7));
+        return @min(text_merge_refresh_deferred_retry_ns << shift, text_merge_refresh_max_backoff_ns);
+    }
+
+    /// Takes the index from the tip in two steps: the tip is read and the
+    /// refresh planned with none of the index's locks held, then validated
+    /// and installed under its apply and merge-delta locks. Until that
+    /// succeeds the index keeps its refresh request, behind a retry
+    /// backoff: 10 ms while this process's inline installs are in flight or
+    /// the index moved during preparation, exponential up to 1 s for a
+    /// refresh that failed. The catalog pins the index throughout.
+    fn refreshTextIndexForReplan(entry: *TextIndex, index_name: []const u8) TextMergeRefresh {
+        const now_ns = platform_time.monotonicNs();
+        // The requests this refresh answers: those made before it reads the tip.
+        const covers = entry.tip_refresh_requested.load(.acquire);
+        // From the changed records when their history is complete; the
+        // tip is read whole only when it is not.
+        if (entry.persistent.prepareRefreshFromChanges()) |maybe_changes| changes: {
+            var changes = maybe_changes orelse break :changes;
+            defer changes.deinit(entry.persistent.alloc);
+            if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
+            if (!entry.apply_mutex.tryLock()) {
+                entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+                return .deferred;
+            }
+            // A change refresh can enqueue a whole segment for routing.
+            // Finish it after releasing both publication locks.
+            defer entry.persistent.settleVersionLocations();
+            defer entry.apply_mutex.unlock();
+            entry.merge_delta_mutex.lockUncancelable(entry.io);
+            defer entry.merge_delta_mutex.unlock(entry.io);
+            switch (entry.persistent.installRefreshFromChanges(&changes) catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers)) {
+                .installed => {
+                    if (builtin.is_test) _ = text_change_refreshes.fetchAdd(1, .monotonic);
+                    entry.merge_refresh_failures.store(0, .release);
+                    entry.merge_retry_after_ns.store(0, .release);
+                    entry.coverTipRefresh(covers);
+                    return .current;
+                },
+                .stale => {
+                    entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+                    return .deferred;
+                },
+                .needs_tip => {},
+            }
+        } else |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        var prepared = entry.persistent.prepareRefreshFromTip() catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        defer prepared.deinit(entry.persistent.alloc);
+        if (builtin.is_test) if (test_after_tip_refresh_prepared) |hook| hook(entry);
+        // A busy index is not waited on: the plan is discarded and retried.
+        if (!entry.apply_mutex.tryLock()) {
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        defer entry.apply_mutex.unlock();
+        // As at merge publication: in-flight merges see one deletion state.
+        entry.merge_delta_mutex.lockUncancelable(entry.io);
+        defer entry.merge_delta_mutex.unlock(entry.io);
+        const installed = entry.persistent.installPreparedRefreshFromTip(&prepared) catch |err| return recordTipRefreshFailure(entry, index_name, err, now_ns, covers);
+        if (!installed) {
+            // Something reached the index while the plan was built.
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        entry.merge_refresh_failures.store(0, .release);
+        entry.merge_retry_after_ns.store(0, .release);
+        entry.coverTipRefresh(covers);
+        return .current;
+    }
+
+    /// Refreshes taken from changed records rather than the whole tip.
+    pub var text_change_refreshes: std.atomic.Value(u64) = .init(0);
+
+    /// Runs between a refresh's preparation and its install.
+    pub var test_after_tip_refresh_prepared: ?*const fn (entry: *TextIndex) void = null;
+
+    fn recordTipRefreshFailure(entry: *TextIndex, index_name: []const u8, err: anyerror, now_ns: u64, covers: u64) TextMergeRefresh {
+        if (err == error.UnsupportedRefresh and !entry.persistent.inlinePublicationsPending() and !entry.persistent.refreshesFromTip()) {
+            // No refresh can ever run: nothing it would answer stays owed.
+            entry.coverTipRefresh(covers);
+            return .unsupported;
+        }
+        if (err == error.UnsupportedRefresh and entry.persistent.inlinePublicationsPending()) {
+            entry.merge_retry_after_ns.store(now_ns +| text_merge_refresh_deferred_retry_ns, .release);
+            return .deferred;
+        }
+        logTextMergeFailure("refresh", index_name, err);
+        const failures = entry.merge_refresh_failures.fetchAdd(1, .acq_rel) +| 1;
+        entry.merge_retry_after_ns.store(now_ns +| textMergeRefreshFailureBackoffNs(failures), .release);
+        return .{ .failed = failures };
+    }
+
+    /// Takes every index a refused merge left behind the tip from the tip,
+    /// when its retry is due. Runs without the database-wide apply lock, and
+    /// holds an index's own locks only to install a refresh already read
+    /// and planned, so the reload stalls neither other indexes nor this
+    /// one's appliers. Callers run it before they plan merges.
+    pub fn refreshTextIndexesBehindTip(self: *IndexManager) void {
+        self.refreshTextIndexesBehindTipWithin(null) catch {};
+    }
+
+    pub fn refreshTextIndexesBehindTipWithin(self: *IndexManager, budget: ?WorkBudget) !void {
+        const now_ns = platform_time.monotonicNs();
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.text_indexes.items) |*entry| {
+            if (!entry.tipRefreshRequired()) continue;
+            try WorkBudget.checkWithin(budget);
+            if (entry.merge_retry_after_ns.load(.acquire) > now_ns) continue;
+            switch (refreshTextIndexForReplan(entry, entry.config.name)) {
+                .current, .unsupported => TextMergeScheduler.schedule(entry),
+                .deferred, .failed => {},
+            }
+        }
+    }
+
+    /// Some index still owes a refresh from the tip: merges planned for it
+    /// wait, and a synchronous drain is not done.
+    pub fn textTipRefreshPending(self: *IndexManager) bool {
+        self.catalog_mutex.lockShared();
+        defer self.catalog_mutex.unlockShared();
+        for (self.text_indexes.items) |*entry| if (entry.tipRefreshRequired()) return true;
+        return false;
     }
 
     pub fn cancelTextMergeTask(self: *IndexManager, task: *const TextMergeTask) void {
@@ -27542,6 +28197,10 @@ pub const IndexManager = struct {
     }
 
     fn beginTextMergeTaskForEntry(self: *IndexManager, entry: *TextIndex) !?TextMergeTask {
+        return self.beginTextMergeTaskForEntryWithPressure(entry, 0, false);
+    }
+
+    fn beginTextMergeTaskForEntryWithPressure(self: *IndexManager, entry: *TextIndex, segment_cap: u64, producer_waiting: bool) !?TextMergeTask {
         if (entry.backfill_active.load(.acquire) != 0) return error.IndexApplyBusy;
         // Full-text replay holds this mutex while changing the shared deletion
         // bitmap. Keep planning and cloning in one short critical section so a
@@ -27553,6 +28212,11 @@ pub const IndexManager = struct {
         // index scheduled and let replay's completion notification retry it.
         if (!entry.apply_mutex.tryLock()) return error.IndexApplyBusy;
         defer entry.apply_mutex.unlock();
+        // A plan from a view known to be behind the tip would only be
+        // refused there again. The planner runs under the database-wide
+        // apply lock, so the reload is not done here but by
+        // `refreshTextIndexesBehindTip` first; until then, plan nothing.
+        if (entry.tipRefreshRequired()) return null;
 
         const snap = entry.persistent.acquireSnapshot();
         defer snap.release();
@@ -27576,9 +28240,15 @@ pub const IndexManager = struct {
         if (infos.items.len < 2) return null;
 
         const policy = activeTextMergePolicy();
+        const pressure = producer_waiting or (segment_cap != 0 and snap.segments.len >= mergePressureSegments(segment_cap));
         // Inline writes publish one small level-0 record each. Fold them
         // wide and first: a tier-sized merge of ten cannot keep up with
         // them, and producer admission counts every one.
+        // Under pressure the fold also takes every other segment below the
+        // floor size: a merge's fixed cost (commit, lease) dominates for
+        // these, and one fold of all of them keeps the segment count well
+        // below the producer cap, where folding only level-0 records left
+        // their tiny outputs to tiered merges ten at a time.
         const level0_plan = level0: {
             var picked = std.ArrayListUnmanaged(usize).empty;
             errdefer picked.deinit(self.alloc);
@@ -27589,12 +28259,33 @@ pub const IndexManager = struct {
                 try picked.append(self.alloc, info.index);
                 bytes += info.size;
             }
-            if (picked.items.len < level0_fold_min_records) {
+            if (pressure) for (infos.items) |info| {
+                if (persistent_mod.isL0SegmentId(snap.segments[info.index].id) or info.size >= policy.floor_segment_size) continue;
+                if (picked.items.len >= level0_fold_max_records or bytes + info.size > level0_fold_max_bytes) break;
+                try picked.append(self.alloc, info.index);
+                bytes += info.size;
+            };
+            if (picked.items.len < (if (pressure) @as(usize, 2) else level0FoldMinRecords(segment_cap))) {
                 picked.deinit(self.alloc);
                 break :level0 null;
             }
             break :level0 try picked.toOwnedSlice(self.alloc);
         };
+        // Waiting level-0 records stay out of the tiered and forced plans,
+        // which would otherwise fold them a few at a time.
+        var waiting_level0: usize = 0;
+        if (level0_plan == null and !pressure) {
+            var kept: usize = 0;
+            for (infos.items) |info| {
+                if (persistent_mod.isL0SegmentId(snap.segments[info.index].id)) continue;
+                infos.items[kept] = info;
+                kept += 1;
+            }
+            waiting_level0 = infos.items.len - kept;
+            infos.shrinkRetainingCapacity(kept);
+            if (infos.items.len < 2) return null;
+        }
+        if (level0_plan) |picked| write_stage_profile.count(.merge_plan_level0, picked.len);
         const planned = level0_plan orelse (try policy.plan(self.alloc, infos.items)) orelse blk: {
             // The tiered policy found nothing to merge (for example every
             // eligible segment floors to the same effective size under
@@ -27604,7 +28295,11 @@ pub const IndexManager = struct {
             // segments so producer admission always has a merge in flight to
             // wait on instead of retrying TextMergeBackpressureTimeout
             // against a scheduler that gave up.
-            if (snap.segments.len <= policy.max_segments_per_tier) return null;
+            // Debt is the index's live segment count, less waiting level-0
+            // records, which would otherwise keep re-draining the same few
+            // merged segments. Segments in flight or quarantined still count:
+            // the healthy rest is what can drain it.
+            if (!pressure and snap.segments.len - waiting_level0 <= policy.max_segments_per_tier) return null;
             self.text_merge_scheduler.forced_drains += 1;
             break :blk try text_index_maintenance.planForceDrainFromInfos(
                 self.alloc,
@@ -27614,6 +28309,7 @@ pub const IndexManager = struct {
         };
         defer self.alloc.free(planned);
         if (planned.len < 2) return null;
+        if (level0_plan == null) write_stage_profile.count(.merge_plan_tiered, planned.len);
 
         // The tier policy optimizes write amplification by selecting a wider
         // group, but that group may exceed the merge-buffer slice even though
@@ -27820,7 +28516,7 @@ pub const IndexManager = struct {
                 break;
             }
             if (is_source) continue;
-            total_fields = try addTextMergeEstimate(total_fields, @intCast(segment.reader.fields.len));
+            total_fields = try addTextMergeEstimate(total_fields, @intCast(segment.reader.encoded().fields.len));
         }
         if (result.prepared_segments.len > 0) {
             for (result.prepared_segments) |*prepared| {
@@ -28102,11 +28798,22 @@ pub const IndexManager = struct {
     /// sequence; never compacts synchronously here, since that would
     /// defeat the inline path's whole point.
     pub fn noteInlineTextPublicationSegments(self: *IndexManager, entry: *TextIndex) !void {
+        // The view advanced: a merge waiting on it may plan again now.
+        entry.merge_retry_after_ns.store(0, .release);
         if (try self.textIndexNeedsMerge(&entry.persistent, activeTextMergePolicy())) {
             TextMergeScheduler.schedule(entry);
         } else {
             TextMergeScheduler.noteComplete(entry);
         }
+    }
+
+    /// An inline publication finished, installed or not. A merge whose
+    /// refresh it deferred may retry now; an aborted publication leaves no
+    /// install to schedule that retry.
+    pub fn noteInlineTextPublicationFinished(_: *IndexManager, entry: *TextIndex) void {
+        if (entry.merge_retry_after_ns.load(.acquire) == 0) return;
+        if (entry.persistent.inlinePublicationsPending()) return;
+        entry.merge_retry_after_ns.store(0, .release);
     }
 
     fn forceCompactTextIndexWithOptions(
@@ -36117,9 +36824,22 @@ pub const IndexManager = struct {
         ordinals: []const doc_identity.DocOrdinal,
     ) ![]u64 {
         const prefer_primary_mapping = if (self.denseIndex(index_name)) |entry| !entry.memberBacked() and entry.embedding_names.len == 0 else false;
+        var sorted_copy: ?[]doc_identity.DocOrdinal = null;
+        defer if (sorted_copy) |owned| alloc.free(owned);
+        var primary_ordinals = ordinals;
         if (prefer_primary_mapping) {
+            // Filter bitmaps already emit strictly increasing ordinals. Only
+            // unsorted or duplicate-bearing callers need a private sorted copy.
+            for (ordinals, 0..) |ordinal, i| {
+                if (i == 0 or ordinals[i - 1] < ordinal) continue;
+                const copy = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
+                sorted_copy = copy;
+                ordinal_core.sort(doc_identity.DocOrdinal, copy);
+                primary_ordinals = copy[0..uniqueSortedDocOrdinals(copy)];
+                break;
+            }
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, ordinals)) |cached| {
+            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, primary_ordinals)) |cached| {
                 return cached;
             }
         }
@@ -36132,7 +36852,7 @@ pub const IndexManager = struct {
 
         if (prefer_primary_mapping) {
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, ordinals);
+            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals);
         }
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -36202,14 +36922,9 @@ pub const IndexManager = struct {
         _ = self;
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
-        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, unique_ordinals.len);
+        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
         errdefer out.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             const vector_id = entry.ordinal_vector_ids.get(ordinal) orelse {
                 out.deinit(alloc);
                 return null;
@@ -36229,16 +36944,11 @@ pub const IndexManager = struct {
     ) ![]u64 {
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
         var cached_out = std.ArrayListUnmanaged(u64).empty;
         errdefer cached_out.deinit(alloc);
         var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
         defer missing.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             if (entry.ordinal_vector_ids.get(ordinal)) |vector_id| {
                 try cached_out.append(alloc, vector_id);
             } else {
@@ -36248,23 +36958,24 @@ pub const IndexManager = struct {
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
 
         const lookup_ordinals = missing.items;
+        // Every current-format probe has one encoded prefix and a fixed-width,
+        // big-endian ordinal. Keep all borrowed key slices in one allocation.
         const keys = try alloc.alloc([]const u8, lookup_ordinals.len);
         defer alloc.free(keys);
+        var prefix = try denseMetadataPrefixAlloc(alloc, index_name, "ordinal");
+        defer prefix.deinit(alloc);
+        const stride = try std.math.add(usize, prefix.items.len, @sizeOf(doc_identity.DocOrdinal));
+        const key_bytes = try alloc.alloc(u8, try std.math.mul(usize, stride, lookup_ordinals.len));
+        defer alloc.free(key_bytes);
+        for (keys, lookup_ordinals, 0..) |*key, ordinal, i| {
+            const bytes = key_bytes[i * stride ..][0..stride];
+            @memcpy(bytes[0..prefix.items.len], prefix.items);
+            std.mem.writeInt(doc_identity.DocOrdinal, bytes[prefix.items.len..][0..@sizeOf(doc_identity.DocOrdinal)], ordinal, .big);
+            key.* = bytes;
+        }
         const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
         defer alloc.free(values);
-        var key_count: usize = 0;
-        errdefer {
-            for (keys[0..key_count]) |key| self.alloc.free(@constCast(key));
-        }
-        for (lookup_ordinals, 0..) |ordinal, i| {
-            keys[i] = try denseOrdinalMappingKey(self.alloc, index_name, ordinal);
-            key_count += 1;
-            values[i] = null;
-        }
-        key_count = 0;
-        defer {
-            for (keys) |key| self.alloc.free(@constCast(key));
-        }
+        @memset(values, null);
 
         var mutable_txn = txn;
         try mutable_txn.getManySorted(keys, values);
@@ -37213,7 +37924,7 @@ pub fn onlineDirectVectorConfig(alloc: Allocator, cfg: types.IndexConfig) !bool 
 /// and protocol-15 transfer readiness are separate admission requirements.
 pub fn onlineBaseEmbeddingProducer(cfg: enrichment_catalog.EnrichmentConfig) bool {
     return cfg.kind == .embedding and cfg.embedding_input == .text and
-        cfg.source_artifact_name.len == 0 and cfg.neighbor_context_json.len == 0 and
+        cfg.source_artifact_name.len == 0 and (cfg.neighbor_context_json.len == 0 and cfg.context_sources_json.len == 0) and
         cfg.chunk_size == 0 and cfg.chunk_overlap == 0 and cfg.chunker_json.len == 0 and
         (cfg.source_field.len != 0 or cfg.source_template.len != 0);
 }
@@ -37313,7 +38024,7 @@ pub fn consumesGeneratedChunkVector(alloc: Allocator, cfg: types.IndexConfig, pr
     const producer = for (producers) |entry| {
         if (entry.kind == .embedding and std.mem.eql(u8, entry.name, embedding_name)) break entry;
     } else return false;
-    if (producer.embedding_input != .text or producer.expected_dims != dims or producer.neighbor_context_json.len != 0 or
+    if (producer.embedding_input != .text or producer.expected_dims != dims or (producer.neighbor_context_json.len != 0 or producer.context_sources_json.len != 0) or
         !std.mem.eql(u8, producer.source_artifact_name, chunk_name)) return false;
     return for (producers) |entry| {
         if (entry.kind == .chunk and std.mem.eql(u8, entry.name, chunk_name)) break true;
@@ -37337,6 +38048,14 @@ pub fn configUsesExternalCoverage(alloc: Allocator, cfg: types.IndexConfig) !boo
         },
         else => false,
     };
+}
+
+pub fn denseGeneratorChunkerJson(alloc: Allocator, raw: []const u8) ![]const u8 {
+    var generator = (try parseDenseGeneratorConfig(alloc, raw)) orelse return "";
+    defer generator.deinit(alloc);
+    const chunker = generator.chunker_json;
+    generator.chunker_json = &.{};
+    return chunker;
 }
 
 pub fn denseConfigDimensions(alloc: Allocator, cfg: types.IndexConfig) !u32 {
@@ -37610,6 +38329,26 @@ fn publicEnrichmentKindToInternal(kind: types.EnrichmentKind) enrichment_catalog
     };
 }
 
+/// Context sources feed rendered prompt text, so only asset producers that
+/// consume prompt text may declare them (as with neighbor context). Unsupported
+/// predicates, budgets, and reserved fields were rejected by the grammar.
+fn validateContextSourcesConfig(alloc: Allocator, cfg: enrichment_catalog.EnrichmentConfig) !void {
+    if (cfg.kind != .asset) return error.InvalidEnrichmentConfig;
+    var parsed = enrichment_context_sources.parseStoredJson(alloc, cfg.context_sources_json) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidEnrichmentConfig,
+    };
+    defer parsed.deinit();
+    var producer = try @import("../enrichment/asset_producer.zig").parseProducerConfig(alloc, cfg.producer_json);
+    defer producer.deinit(alloc);
+    if (!enrichment_config_validation.producerConsumesPromptText(producer.type)) return error.InvalidEnrichmentConfig;
+    for (parsed.sources) |source| {
+        // A named foreign table must have been resolved to an immutable
+        // identity by the host before reaching the catalog.
+        if (source.table.len != 0 and source.table_id.len == 0) return error.UnresolvedContextSourceTable;
+    }
+}
+
 fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichment_catalog.EnrichmentConfig {
     const execution_json = if (cfg.execution) |execution| blk: {
         const json = try std.json.Stringify.valueAlloc(alloc, execution, .{});
@@ -37626,6 +38365,14 @@ fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichme
         break :blk json;
     } else "";
     errdefer if (neighbor_context_json.len > 0) alloc.free(neighbor_context_json);
+    const context_sources_json = if (cfg.context_sources_json.len > 0) blk: {
+        // Re-canonicalize: the stored form is the only accepted shape here,
+        // public objects are converted (and table names resolved) at the edge.
+        var parsed = try enrichment_context_sources.parseStoredJson(alloc, cfg.context_sources_json);
+        defer parsed.deinit();
+        break :blk try parsed.canonicalJsonAlloc(alloc);
+    } else "";
+    errdefer if (context_sources_json.len > 0) alloc.free(context_sources_json);
     const group_source_json = if (cfg.source) |source| try canonicalEnrichmentPart(alloc, source) else "";
     errdefer if (group_source_json.len > 0) alloc.free(group_source_json);
     const prior_context_json = if (cfg.prior_context) |context| try canonicalEnrichmentPart(alloc, context) else "";
@@ -37648,6 +38395,7 @@ fn enrichmentFromPublic(alloc: Allocator, cfg: types.EnrichmentConfig) !enrichme
         .content_type = if (cfg.kind == .group) try alloc.dupe(u8, "application/json") else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
         .producer_json = if (cfg.kind == .group) try alloc.dupe(u8, "{\"type\":\"copy\"}") else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
         .neighbor_context_json = neighbor_context_json,
+        .context_sources_json = context_sources_json,
         .execution_json = execution_json,
     };
 }
@@ -37670,6 +38418,7 @@ fn internalEnrichmentConfigsEqual(alloc: Allocator, a: enrichment_catalog.Enrich
         std.mem.eql(u8, a.content_type, b.content_type) and
         try enrichment_config_validation.producerJsonValuesEqual(alloc, a.producer_json, b.producer_json) and
         std.mem.eql(u8, a.neighbor_context_json, b.neighbor_context_json) and
+        std.mem.eql(u8, a.context_sources_json, b.context_sources_json) and
         std.mem.eql(u8, a.execution_json, b.execution_json);
 }
 
@@ -37711,6 +38460,7 @@ pub fn enrichmentToPublic(alloc: Allocator, cfg: enrichment_catalog.EnrichmentCo
         .content_type = if (cfg.group_source_json.len > 0) "" else if (cfg.content_type.len > 0) try alloc.dupe(u8, cfg.content_type) else "",
         .producer_json = if (cfg.group_source_json.len > 0) "" else if (cfg.producer_json.len > 0) try alloc.dupe(u8, cfg.producer_json) else "",
         .neighbor_context = neighbor_context,
+        .context_sources_json = if (cfg.context_sources_json.len > 0) try alloc.dupe(u8, cfg.context_sources_json) else "",
         .execution = execution,
     };
     errdefer out.deinit(alloc);
@@ -43580,6 +44330,64 @@ test "shorthand chunk and embedding enrichment compatibility includes source_tem
     }));
 }
 
+// A committed write that finishes on a replacement runtime compares this
+// digest with the one it was admitted under. An unrelated index leaves it
+// alone; a generated enrichment the wait would now include changes it.
+// Only a full_index wait covers replicated LEANN graphs, and only when there
+// is one: a write at any other level, or with none, keeps its continuation.
+test "a wait owes LEANN coverage only at full_index with a replicated LEANN index" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "leann-coverage-owed");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.initWithOptions(alloc, std.mem.span(path), .{ .leann_replication = true });
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.full_index));
+
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "leann_idx",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":8,\"metric\":\"l2_squared\",\"algorithm\":\"leann\",\"leann\":{\"max_degree\":16,\"quantizer\":\"rabitq\",\"search_ef\":0,\"bound_scale\":1,\"batch_size\":0}}",
+    }});
+    try std.testing.expect((manager.denseIndex("leann_idx") orelse return error.IndexNotFound).index.leann != null);
+    try std.testing.expect(manager.waitOwesLeannCoverage(.full_index));
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.full_text));
+    try std.testing.expect(!manager.waitOwesLeannCoverage(.enrichments));
+}
+
+test "visibility obligation digest covers generated enrichment templates and nothing else" {
+    const alloc = std.testing.allocator;
+    var path_buf: [256]u8 = undefined;
+    const path = indexManagerTmpPathWithSuffix(&path_buf, "visibility-obligation-digest");
+    defer cleanupIndexManagerDir(path);
+    var store = try docstore_mod.DocStore.open(alloc, path, .{});
+    defer store.close();
+    var manager = try IndexManager.init(alloc, std.mem.span(path));
+    defer manager.deinit();
+    manager.updateRange(.{ .start = "", .end = "" });
+
+    const empty = try manager.visibilityObligationDigest();
+    try manager.addAllNoBackfill(&store, &.{.{ .name = "body_text", .kind = .full_text, .config_json = "{\"field\":\"body\"}" }});
+    try std.testing.expectEqual(empty, try manager.visibilityObligationDigest());
+
+    try std.testing.expect(try manager.ensureEmbeddingEnrichment(.{
+        .name = "sparse_terms_v1",
+        .kind = .embedding,
+        .source_field = "title",
+        .vector_space = "test:sparse-terms-v1",
+    }));
+    try manager.addAllNoBackfill(&store, &.{.{
+        .name = "sparse_union",
+        .kind = .sparse_vector,
+        .config_json = "{\"field\":\"embedding\",\"sources\":[{\"artifact\":\"sparse_terms_v1\"}]}",
+    }});
+    try std.testing.expect(manager.hasGeneratedEnrichmentTargets());
+    try std.testing.expect(empty != try manager.visibilityObligationDigest());
+}
+
 test "generated target cache detects sparse and graph artifact consumers independently" {
     const alloc = std.testing.allocator;
 
@@ -46579,6 +47387,14 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:a")), entry.ordinal_vector_ids.get(1));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:b")), entry.ordinal_vector_ids.get(2));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:c")), entry.ordinal_vector_ids.get(3));
+
+    // Exercise both cache and persisted probes with unordered duplicate input.
+    for ([_]bool{ false, true }) |cold| {
+        if (cold) entry.ordinal_vector_ids.clearRetainingCapacity();
+        const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{ 3, 1, 1, 2 });
+        defer alloc.free(ids);
+        try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
+    }
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {
@@ -50332,6 +51148,354 @@ test "text merge task carries concurrent deletes into publication" {
     try std.testing.expectEqual(@as(u64, 11), published.liveDocCount());
 }
 
+const StaleTextMergeFixture = struct {
+    alloc: Allocator,
+    sink: persistent_mod.InlinePublicationTestSink,
+    path_z: [:0]u8,
+    store: docstore_mod.DocStore,
+    manager: IndexManager,
+    peer: persistent_mod.PersistentIndex,
+    own_feed: persistent_mod.InlinePublicationTestSink.Feed,
+    peer_feed: persistent_mod.InlinePublicationTestSink.Feed,
+
+    /// One native-catalog text index with four single-document segments,
+    /// plus a second index on the same catalog standing in for a peer
+    /// process. The merge policy merges two segments at a time.
+    fn init(self: *StaleTextMergeFixture, alloc: Allocator, tmp: *std.testing.TmpDir) !void {
+        try self.initWith(alloc, tmp, false);
+    }
+
+    /// With `feed`, the catalog keeps a change history, as Lite's redo log.
+    fn initWith(self: *StaleTextMergeFixture, alloc: Allocator, tmp: *std.testing.TmpDir, feed: bool) !void {
+        self.alloc = alloc;
+        self.sink = .{ .allocator = alloc };
+        errdefer self.sink.deinit(alloc);
+        self.own_feed = .{ .sink = &self.sink, .origin = 1 };
+        self.peer_feed = .{ .sink = &self.sink, .origin = 2 };
+        var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = try std.fmt.bufPrint(&path_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+        self.path_z = try alloc.dupeSentinel(u8, path, 0);
+        errdefer alloc.free(self.path_z);
+        self.store = try docstore_mod.DocStore.open(alloc, self.path_z, .{});
+        errdefer self.store.close();
+        self.manager = try IndexManager.initWithOptions(alloc, path, .{
+            .text_main_backend = .native_catalog,
+            .text_main_native_catalog_sink = if (feed) self.own_feed.catalogSink() else self.sink.resolvingSink(),
+        });
+        errdefer self.manager.deinit();
+        self.manager.updateRange(.{ .start = "", .end = "" });
+        try self.manager.addAllNoBackfill(&self.store, &.{.{ .name = "ft", .kind = .full_text, .config_json = "{\"field\":\"title\"}" }});
+        const opts: IndexBatchOptions = .{ .compact_text = false, .defer_text_compaction = true };
+        for (0..4) |i| {
+            var key_buf: [32]u8 = undefined;
+            const key = try std.fmt.bufPrint(&key_buf, "doc:{d}", .{i});
+            var value_buf: [64]u8 = undefined;
+            const value = try std.fmt.bufPrint(&value_buf, "{{\"title\":\"stale merge {d}\"}}", .{i});
+            try self.store.putBatch(&.{.{ .key = key, .value = value }}, &.{});
+            try self.manager.indexTextBatchByNameWithOptions(&self.store, "ft", &.{.{ .key = key, .value = value }}, opts);
+        }
+        const entry = self.textEntry();
+        try std.testing.expect(entry.persistent.refreshesFromTip());
+        try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+        var peer_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const peer_path = try std.fmt.bufPrintSentinel(&peer_path_buf, "{s}/peer", .{path}, 0);
+        self.peer = try persistent_mod.PersistentIndex.open(alloc, .{
+            .path = peer_path,
+            .main_backend = .native_catalog,
+            .main_native_catalog_sink = if (feed) self.peer_feed.catalogSink() else self.sink.resolvingSink(),
+        });
+        errdefer self.peer.close();
+        try self.peer.refreshFromTip();
+    }
+
+    fn deinit(self: *StaleTextMergeFixture) void {
+        self.peer.close();
+        self.manager.deinit();
+        self.store.close();
+        self.alloc.free(self.path_z);
+        self.sink.deinit(self.alloc);
+    }
+
+    fn textEntry(self: *StaleTextMergeFixture) *IndexManager.TextIndex {
+        return self.manager.textIndexEntry("ft").?;
+    }
+
+    /// The peer retires the task's inputs, as its own merge of them would.
+    fn peerRetiresInputs(self: *StaleTextMergeFixture, task: *const IndexManager.TextMergeTask) !void {
+        const ids = try IndexManager.textMergeSourceIds(self.alloc, task.source);
+        defer self.alloc.free(ids);
+        try std.testing.expect(try self.peer.removeSegmentsIfActive(ids));
+    }
+
+    /// The index serves exactly the peer's active segments.
+    fn expectPeerActiveSet(self: *StaleTextMergeFixture) !void {
+        const ours = self.textEntry().persistent.snapshot();
+        const theirs = self.peer.snapshot();
+        try std.testing.expectEqual(theirs.segments.len, ours.segments.len);
+        for (ours.segments, theirs.segments) |a, b| try std.testing.expectEqual(b.id, a.id);
+    }
+};
+
+// A merge whose inputs a peer retired is refused at the tip. Its completion,
+// which may hold the database-wide apply lock, only records that the index
+// is behind; nothing is planned until the refresh run outside that lock
+// takes the index from the tip, and the next plan starts from the peer's
+// segments instead of the stale inputs.
+test "text merge refused at a peer-advanced tip replans from the peer's segments" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    const stale_inputs = try IndexManager.textMergeSourceIds(alloc, task.source);
+    defer alloc.free(stale_inputs);
+    try fixture.peerRetiresInputs(&task);
+
+    // Built from the stale inputs, the output is refused at the tip.
+    var result = try IndexManager.executeTextMergeTask(alloc, &task);
+    defer result.deinit(alloc);
+    try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    const entry = fixture.textEntry();
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+    try std.testing.expect((try fixture.manager.beginTextMergeTask()) == null);
+
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expectEqual(@as(u64, 0), entry.merge_retry_after_ns.load(.acquire));
+
+    // The next plan names only segments the peer still serves.
+    if (try fixture.manager.beginTextMergeTask()) |next_value| {
+        var next = next_value;
+        defer next.deinit(alloc);
+        const next_inputs = try IndexManager.textMergeSourceIds(alloc, next.source);
+        defer alloc.free(next_inputs);
+        for (next_inputs) |id| for (stale_inputs) |stale| try std.testing.expect(id != stale);
+        fixture.manager.cancelTextMergeTask(&next);
+    }
+}
+
+// With the catalog's change history complete, the refresh reads only the
+// records the peer's merge changed: no full load of the catalog scope, and
+// the same active set as a refresh from the tip.
+// A synchronous drain's budget is checked before every attempt: once it is
+// spent, neither a refresh nor a merge starts, a refused merge (which
+// completes nothing) included.
+test "text merge work starts no attempt once its budget is spent" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const Spent = struct {
+        fn check(_: *const anyopaque) anyerror!void {
+            return error.EnrichmentWaitTimeout;
+        }
+    };
+    const spent: IndexManager.WorkBudget = .{ .context = &fixture, .check = Spent.check };
+    const entry = fixture.textEntry();
+    const segments = entry.persistent.snapshot().segments.len;
+
+    try std.testing.expectError(error.EnrichmentWaitTimeout, fixture.manager.runTextMergeSchedulerWithin(1, spent));
+    try std.testing.expectEqual(segments, entry.persistent.snapshot().segments.len);
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+
+    entry.requestTipRefresh();
+    try std.testing.expectError(error.EnrichmentWaitTimeout, fixture.manager.refreshTextIndexesBehindTipWithin(spent));
+    try std.testing.expect(entry.tipRefreshRequired());
+    // Within budget the same work runs.
+    try fixture.manager.refreshTextIndexesBehindTipWithin(null);
+    try std.testing.expect(!entry.tipRefreshRequired());
+}
+
+test "text merge refused at a peer-advanced tip refreshes from the changed records" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.initWith(alloc, &tmp, true);
+    defer fixture.deinit();
+
+    var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+    defer task.deinit(alloc);
+    try fixture.peerRetiresInputs(&task);
+    var result = try IndexManager.executeTextMergeTask(alloc, &task);
+    defer result.deinit(alloc);
+    try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    const entry = fixture.textEntry();
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    const loads = fixture.sink.full_loads;
+    const by_change = IndexManager.text_change_refreshes.load(.monotonic);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expectEqual(loads, fixture.sink.full_loads);
+    try std.testing.expectEqual(by_change + 1, IndexManager.text_change_refreshes.load(.monotonic));
+
+    // Once the history past the sync point is gone, the refresh reads the tip.
+    try fixture.sink.foreignPut("meta", "unrelated", "x");
+    fixture.sink.reclaimed_through = fixture.sink.sequence;
+    entry.requestTipRefresh();
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    try std.testing.expect(fixture.sink.full_loads > loads);
+    try std.testing.expectEqual(by_change + 1, IndexManager.text_change_refreshes.load(.monotonic));
+}
+
+// While this process's own inline writes are between commit and install the
+// refresh is refused. The index keeps a required tip refresh: nothing clears
+// its pending state, and no merge is planned from the stale view. Once the
+// publication finishes, installed or aborted, the refresh runs and planning
+// resumes from the tip.
+test "text merge whose tip refresh is deferred refreshes before it plans again" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+
+    var stale_inputs: []u64 = &.{};
+    defer alloc.free(stale_inputs);
+    {
+        var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+        defer task.deinit(alloc);
+        stale_inputs = try IndexManager.textMergeSourceIds(alloc, task.source);
+        try fixture.peerRetiresInputs(&task);
+        _ = entry.persistent.inline_in_flight.fetchAdd(1, .acq_rel);
+        var result = try IndexManager.executeTextMergeTask(alloc, &task);
+        defer result.deinit(alloc);
+        try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    }
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+
+    // Another inline publication installs; this one is still in flight. The
+    // install measures merge debt on the stale view and must not clear the
+    // pending state. The refresh it lets run is refused, and nothing is
+    // planned.
+    try fixture.manager.noteInlineTextPublicationSegments(entry);
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(entry.merge_retry_after_ns.load(.acquire) > platform_time.monotonicNs());
+    try std.testing.expect((try fixture.manager.beginTextMergeTask()) == null);
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expect(entry.compaction_pending.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+
+    // The publication is dropped without installing anything.
+    _ = entry.persistent.inline_in_flight.fetchSub(1, .acq_rel);
+    fixture.manager.noteInlineTextPublicationFinished(entry);
+    try std.testing.expectEqual(@as(u64, 0), entry.merge_retry_after_ns.load(.acquire));
+
+    // The refresh now takes the index from the tip, and the plan after it
+    // starts there.
+    fixture.manager.refreshTextIndexesBehindTip();
+    const next = try fixture.manager.beginTextMergeTask();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+    if (next) |planned_value| {
+        var planned = planned_value;
+        defer planned.deinit(alloc);
+        const inputs = try IndexManager.textMergeSourceIds(alloc, planned.source);
+        defer alloc.free(inputs);
+        for (inputs) |id| for (stale_inputs) |stale| try std.testing.expect(id != stale);
+        fixture.manager.cancelTextMergeTask(&planned);
+    }
+}
+
+// The reload of an index from the tip is prepared without that index's
+// apply lock: with the lock held elsewhere, the refresh neither blocks nor
+// installs, and installs once the lock is free.
+test "text merge tip refresh never waits on the index apply lock" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+    {
+        var task = (try fixture.manager.beginTextMergeTask()) orelse return error.TestExpectedMergeTask;
+        defer task.deinit(alloc);
+        try fixture.peerRetiresInputs(&task);
+        var result = try IndexManager.executeTextMergeTask(alloc, &task);
+        defer result.deinit(alloc);
+        try std.testing.expect(!try fixture.manager.finishTextMergeTask(&task, &result));
+    }
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    // An applier holds the index.
+    try std.testing.expect(entry.apply_mutex.tryLock());
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(entry.tipRefreshRequired());
+    try std.testing.expectEqual(@as(usize, 4), entry.persistent.snapshot().segments.len);
+    entry.apply_mutex.unlock();
+
+    entry.merge_retry_after_ns.store(0, .release);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+    try fixture.expectPeerActiveSet();
+}
+
+// A merge refused while a refresh prepares asks for a refresh of a newer
+// tip. The older plan can still install, but it answers only the requests
+// made before it read the tip: the newer one stays owed until a refresh
+// prepared after it lands.
+test "text merge tip refresh answers only the requests made before it read the tip" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    setBenchmarkTextMergePolicyOverride(.{ .max_segments_per_tier = 2, .max_segment_size = 5 * 1024 * 1024 * 1024, .floor_segment_size = 0 });
+    defer setBenchmarkTextMergePolicyOverride(null);
+    var fixture: StaleTextMergeFixture = undefined;
+    try fixture.init(alloc, &tmp);
+    defer fixture.deinit();
+    const entry = fixture.textEntry();
+    entry.requestTipRefresh();
+
+    const Refusal = struct {
+        fn during(index: *IndexManager.TextIndex) void {
+            index.requestTipRefresh();
+        }
+    };
+    IndexManager.test_after_tip_refresh_prepared = Refusal.during;
+    fixture.manager.refreshTextIndexesBehindTip();
+    IndexManager.test_after_tip_refresh_prepared = null;
+    try std.testing.expect(entry.tipRefreshRequired());
+
+    entry.merge_retry_after_ns.store(0, .release);
+    fixture.manager.refreshTextIndexesBehindTip();
+    try std.testing.expect(!entry.tipRefreshRequired());
+}
+
+test "text merge refresh failures back off exponentially up to a second" {
+    try std.testing.expectEqual(IndexManager.text_merge_refresh_deferred_retry_ns, IndexManager.textMergeRefreshFailureBackoffNs(1));
+    try std.testing.expectEqual(4 * IndexManager.text_merge_refresh_deferred_retry_ns, IndexManager.textMergeRefreshFailureBackoffNs(3));
+    try std.testing.expectEqual(IndexManager.text_merge_refresh_max_backoff_ns, IndexManager.textMergeRefreshFailureBackoffNs(40));
+}
+
 test "text merge file provenance resolves deletion races off lock and retries read failures" {
     const a = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -50374,7 +51538,7 @@ test "text merge file provenance resolves deletion races off lock and retries re
     var output = segment_mod.MemorySegmentSink.init(a);
     defer output.deinit();
     var sink = output.sink();
-    const inputs = [_]segment_mod.MergeInput{ .{ .reader = &snap.segments[0].reader }, .{ .reader = &snap.segments[1].reader } };
+    const inputs = [_]segment_mod.MergeInput{ .{ .reader = snap.segments[0].reader.encoded() }, .{ .reader = snap.segments[1].reader.encoded() } };
     try segment_mod.writeMergedSegmentToSinkWithOptions(alloc, &sink, &inputs, .{ .index_sort = &sort, .source_map = &provenance, .scratch = .{ .io = std.testing.io, .directory = path, .in_memory_plan_bytes = 0 } });
     try provenance.finishOutput(4);
     result.source_map.?.deinit();
@@ -54042,7 +55206,7 @@ test "replay matrix reads exact native base plus captured updates and fences del
     try std.testing.expectEqual(@as(u64, 1), session.matrix_generation_rejections);
 }
 
-test "source checkpoint leaves ANN capture admission open after pinning the native cut" {
+test "ANN base publication serves exact source references before source consolidation" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -54054,14 +55218,11 @@ test "source checkpoint leaves ANN capture admission open after pinning the nati
     defer primary.close();
     var memory = lsm_backend_mod.MemoryStorage.init(alloc);
     defer memory.deinit();
-    var source = try source_payload_store_mod.Store.open(alloc, memory.storage(), "/source-checkpoint-admission", false);
+    var pacing_manager = @import("../../resource_manager.zig").ResourceManager.init(.{});
+    defer pacing_manager.deinit(alloc);
+    var source = try source_payload_store_mod.Store.openManaged(alloc, &pacing_manager, memory.storage(), "/source-checkpoint-admission", false);
     defer source.deinit();
     source.positional_batch_reads = true;
-    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
-    defer alloc.free(artifact);
-    const reference = try source_payload_mod.Reference.forArtifact("model", artifact);
-    const payload_store = source.interface();
-    try payload_store.vtable.prepare(payload_store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
     var manager = try IndexManager.init(alloc, path);
     defer manager.deinit();
     try manager.addAllNoBackfill(&primary, &.{.{
@@ -54071,39 +55232,101 @@ test "source checkpoint leaves ANN capture admission open after pinning the nati
     }});
     manager.setVectorBlockStorage(memory.storage());
     manager.source_payload_store = &source;
+    const entry = manager.denseIndex("dense_idx").?;
+    var vector = [_]f32{ 1, 2, 3 };
+    try entry.index.insertVectorForTest(42, &vector);
+    const key = try IndexManager.denseVectorArtifactKeyForMetadataAlloc(alloc, entry, "doc:a");
+    defer alloc.free(key);
+    const artifact = try enrichment_artifact_codec.encodeDenseEmbeddingAlloc(alloc, 1, &vector);
+    defer alloc.free(artifact);
+    const reference = try source_payload_mod.Reference.forArtifact(key, artifact);
+    const payload_store = source.interface();
+    try payload_store.vtable.prepare(payload_store.ptr, &.{.{ .reference = reference, .artifact = artifact }});
+    const scopes = try manager.vectorBlockArtifactScopesAlloc();
+    defer alloc.free(scopes);
     const root = try manager.vectorBlockRootAlloc();
     defer alloc.free(root);
     {
         var writer = try vector_block_store_mod.Store.open(alloc, memory.storage(), root);
         defer writer.deinit();
-        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = IndexManager.denseVectorBlockPreferredEncoding() });
-        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = "embedding:a", .source_sequence = 1, .revision = 1, .vector = &.{ 1, 2, 3 } }}, 1, .{});
+        try writer.publishEmptyBase(1, 0, .{ .shard_count = 1, .encoding = .artifact_reference, .artifact_scopes = scopes });
+        try writer.appendBatch(1, &.{.{ .kind = .upsert, .key = key, .source_sequence = 1, .revision = 1, .reference = .{ .digest = reference.digest, .dims = 3 } }}, 1, .{});
     }
     const opened = try vector_block_store_mod.Store.openWithBlocks(alloc, memory.storage(), root);
     manager.installVectorBlockGeneration(try manager.createVectorBlockGeneration(opened));
     const Probe = struct {
         manager: *IndexManager,
         calls: usize = 0,
-        fn run(raw: *anyopaque) !void {
+        fn beforeBuild(raw: *anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             try std.testing.expect(self.manager.vector_block_build_mu.tryLock());
             self.manager.vector_block_build_mu.unlock();
             try std.testing.expect(self.manager.vector_block_base_staging.load(.acquire));
-            const current = self.manager.acquireVectorBlockGeneration().?;
-            defer current.release();
-            try std.testing.expectEqual(@as(u64, 1), current.opened.store.covered_source_sequence);
             self.calls += 1;
         }
     };
     var probe: Probe = .{ .manager = &manager };
-    const previous = test_before_source_vector_checkpoint;
-    test_before_source_vector_checkpoint = .{ .ctx = &probe, .call = Probe.run };
-    defer test_before_source_vector_checkpoint = previous;
-    // The synthetic ANN key has no scope coverage for the empty HBC index,
-    // so final certification may decline; checkpoint admission is still real.
-    _ = try manager.compactVectorBlockGenerationAtStableTip(manager.denseIndex("dense_idx").?, 1);
-    try std.testing.expectEqual(@as(usize, 1), probe.calls);
-    try std.testing.expect(!source.checkpoint_running);
+    const previous = test_before_vector_block_primary_snapshot_build;
+    test_before_vector_block_primary_snapshot_build = .{ .ctx = &probe, .call = Probe.beforeBuild };
+    defer test_before_vector_block_primary_snapshot_build = previous;
+    const source_tip = source.opened.store.manifest.?.latest_generation;
+    manager.resource_manager = &pacing_manager;
+    pacing_manager.physical_maintenance_stopping.store(true, .release);
+    try std.testing.expectError(error.Canceled, manager.compactVectorBlockGenerationAtStableTip(entry, 1));
+    pacing_manager.physical_maintenance_stopping.store(false, .release);
+    try std.testing.expect(try manager.compactVectorBlockGenerationAtStableTip(entry, 1));
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqual(source_tip, source.opened.store.manifest.?.latest_generation);
+    const published = manager.acquireVectorBlockGeneration().?;
+    defer published.release();
+    try std.testing.expectEqual(@as(?u64, 1), IndexManager.denseVectorArtifactCoverageCount(&published.opened, entry));
+    const first = try published.opened.get(key, 1, 1);
+    var scratch: [3]f32 = undefined;
+    try std.testing.expectEqualSlices(f32, &vector, try first.vector.decodeExactInto(&scratch));
+
+    // Reopening from the durable ANN manifest reconstructs the optional
+    // request on a writer, even if the original process stopped first.
+    try std.testing.expect(source.consolidation_requested.swap(false, .acq_rel));
+    manager.clearVectorBlockGeneration();
+    try manager.loadVectorBlockGenerationIfPresent(true);
+    try std.testing.expect(!source.consolidation_requested.load(.acquire));
+    manager.clearVectorBlockGeneration();
+    try manager.loadVectorBlockGenerationIfPresent(false);
+    var stopping = std.atomic.Value(bool).init(true);
+    try std.testing.expectError(error.Canceled, source.runRequestedConsolidation(&stopping));
+    stopping.store(false, .release);
+    pacing_manager.beginForegroundQuery();
+    const admitted = source.runRequestedConsolidation(&stopping);
+    pacing_manager.finishForegroundQuery();
+    try std.testing.expect(!try admitted);
+    // A stop after staging has reserved a generation must leave the old
+    // publication intact and keep the request available for another owner turn.
+    pacing_manager.foreground_query_quiet_until_ns.store(0, .release);
+    const StopAtStage = struct {
+        var stop = std.atomic.Value(bool).init(false);
+        fn hook(_: *source_payload_store_mod.Store, phase: source_payload_store_mod.Store.CheckpointPhase) !void {
+            if (phase == .stage) stop.store(true, .release);
+        }
+    };
+    const prior_base = source.opened.store.manifest.?.base_generation;
+    StopAtStage.stop.store(false, .release);
+    source.checkpoint_test_hook = StopAtStage.hook;
+    const interrupted = source.runRequestedConsolidation(&StopAtStage.stop);
+    source.checkpoint_test_hook = null;
+    try std.testing.expectError(error.Canceled, interrupted);
+    // The preceding WAL checkpoint is independently durable. Only the new
+    // consolidated base is fenced by the maintenance cancellation.
+    try std.testing.expectEqual(prior_base, source.opened.store.manifest.?.base_generation);
+    try std.testing.expect(try source.runRequestedConsolidation(&stopping));
+    try std.testing.expect(source.opened.store.manifest.?.base_generation > source_tip);
+    try std.testing.expect(!try source.runRequestedConsolidation(&stopping));
+    try manager.refreshSourcePayloadGeneration();
+    const refreshed = manager.acquireVectorBlockGeneration().?;
+    defer refreshed.release();
+    for ([_]*SharedVectorBlockGeneration{ published, refreshed }) |lease| {
+        const value = try lease.opened.get(key, 1, 1);
+        try std.testing.expectEqualSlices(f32, &vector, try value.vector.decodeExactInto(&scratch));
+    }
 }
 
 test "native member bindings preserve updates deletes old readers and restart" {

@@ -33,6 +33,8 @@
  * ```
  */
 
+export { type AnswerRetrievalOptions, answerRetrieval } from "./answer-retrieval.js";
+
 // Main client export
 export {
   AntflyClient,
@@ -253,7 +255,11 @@ export type {
   DocumentArtifactReprocessJob,
   DocumentArtifactReprocessJobStartRequest,
   DocumentArtifactReprocessResponse,
+  DocumentArtifactReprocessRetry,
   DocumentArtifactReprocessShardCursor,
+  DocumentArtifactReprocessStatus,
+  DocumentArtifactReprocessWorker,
+  DocumentArtifactRetryBacklog,
   DocumentArtifactTableReprocessRequest,
   DocumentArtifactTableReprocessResponse,
   // Schema types

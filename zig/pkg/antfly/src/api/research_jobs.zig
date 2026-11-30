@@ -69,9 +69,25 @@ pub const JobState = enum { queued, running, succeeded, failed, cancelled };
 /// Persisted record. `request` is the research request JSON whose
 /// research_state is replaced after every pass; `result` is the latest
 /// ResearchAgentResult JSON.
+pub const Attribution = struct {
+    principal: []const u8,
+    tenant: ?[]const u8 = null,
+    project: ?[]const u8 = null,
+
+    pub fn matches(self: Attribution, other: Attribution) bool {
+        return std.mem.eql(u8, self.principal, other.principal) and
+            sameOptionalString(self.tenant, other.tenant) and sameOptionalString(self.project, other.project);
+    }
+
+    fn sameOptionalString(left: ?[]const u8, right: ?[]const u8) bool {
+        return if (left) |value| if (right) |other| std.mem.eql(u8, value, other) else false else right == null;
+    }
+};
+
 pub const Record = struct {
     job_id: []const u8,
     owner: []const u8,
+    attribution: ?Attribution = null,
     state: JobState,
     phase: []const u8 = "plan",
     query: []const u8 = "",
@@ -196,7 +212,7 @@ pub const Store = struct {
             if (active >= self.cfg.max_active_per_owner) return error.TooManyActiveJobs;
             outer = .{ .job_id = next.run_id, .owner = next.owner, .request = "", .state = .queued, .created_at_ms = nowMillis(), .updated_at_ms = nowMillis(), .expires_at_ms = 0 };
         }
-        outer.request = try std.json.Stringify.valueAlloc(a, next, .{});
+        outer.request = try std.json.Stringify.valueAlloc(a, next, .{ .emit_null_optional_fields = false });
         outer.state = std.meta.stringToEnum(JobState, @tagName(next.state)) orelse return error.InvalidDocumentCheckpoint;
         outer.phase = if (next.retired) "document-retired" else "document";
         outer.attempt = next.attempt;
@@ -407,6 +423,10 @@ pub const Store = struct {
     /// Create a queued job. Returns error.TooManyActiveJobs when the owner
     /// already has the configured number of non-terminal jobs.
     pub fn create(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8) ![]u8 {
+        return self.createWithAttribution(alloc, job_id, owner, query, request, null);
+    }
+
+    pub fn createWithAttribution(self: *Store, alloc: std.mem.Allocator, job_id: []const u8, owner: []const u8, query: []const u8, request: []const u8, attribution: ?Attribution) ![]u8 {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
@@ -420,6 +440,7 @@ pub const Store = struct {
         const record = Record{
             .job_id = job_id,
             .owner = owner,
+            .attribution = attribution,
             .state = .queued,
             .query = agent_tools.truncateUtf8(query, 4096),
             .request = request,
@@ -698,6 +719,9 @@ pub fn normalizeRequest(arena: std.mem.Allocator, request: std.json.Value) ![]co
 /// Errors after which the same pass may succeed if advanced again.
 fn transient(err: anyerror) bool {
     return switch (err) {
+        // No upstream accepted work when the connection was refused. Keep
+        // the last checkpoint so a later explicit advance can retry it.
+        error.ConnectionRefused,
         error.RateLimit,
         error.GenerationCapacityUnavailable,
         error.GenerateRequestFailed,
@@ -712,8 +736,8 @@ fn transient(err: anyerror) bool {
 }
 
 /// Run up to `max_phases` phases of the stored request and produce the
-/// checkpoint to persist. Never returns request errors to the caller: they
-/// become a failed job with last_error.
+/// checkpoint to persist. Retryable errors leave the job queued. Other
+/// request errors fail the job. Both outcomes carry last_error.
 pub fn advance(
     arena: std.mem.Allocator,
     query_runner: research_agent.QueryRunner,
@@ -727,7 +751,12 @@ pub fn advance(
     };
     const current_phase: []const u8 = if (parsed.request.research_state) |state| @tagName(state.phase) else "plan";
     // The stored request's state is server-held, not client-carried.
-    const result = research_agent.run(arena, query_runner, generator, parsed, null, .{ .max_phases = max_phases, .deadline_ns = deadline_ns, .trusted_state = true }) catch |err| switch (err) {
+    const result = research_agent.run(arena, query_runner, generator, parsed, null, .{
+        .max_phases = max_phases,
+        .deadline_ns = deadline_ns,
+        .trusted_state = true,
+        .retry_connection_refusal = true,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return .{
             .state = if (transient(err)) .queued else .failed,
@@ -776,7 +805,13 @@ pub fn advanceClaimed(
     var current = claimed;
     var phase: usize = 0;
     while (true) : (phase += 1) {
-        const outcome = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        var outcome = try advance(arena, query_runner, generator, current.request, 1, deadline_ns);
+        if (outcome.state == .queued and outcome.last_error != null) {
+            // A failed phase produced no result. Release the lease and keep
+            // the last completed checkpoint for the next explicit advance.
+            outcome.result = current.result orelse outcome.result;
+            return store.finish(arena, claimed, outcome);
+        }
         const expired = if (deadline_ns) |deadline| platform_time.monotonicNs() >= deadline else false;
         const last = phase + 1 >= max_phases or outcome.state != .queued or expired;
         if (last) return store.finish(arena, claimed, outcome);
@@ -889,7 +924,7 @@ test "research job store survives reopen and recovers interrupted attempts" {
         const opened = try alloc.create(OpenedStore);
         opened.* = try OpenedStore.open(alloc, db_path);
         try store.attachOpenedStore(opened);
-        alloc.free(try store.create(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}"));
+        alloc.free(try store.createWithAttribution(alloc, "rsj_x", "alice", "q", "{\"query\":\"q\"}", .{ .principal = "alice", .tenant = "acme", .project = "search" }));
         _ = (try store.begin(arena, "rsj_x", "alice", 60_000)).?.started;
     }
     var store = Store.init(alloc, .{});
@@ -900,6 +935,8 @@ test "research job store survives reopen and recovers interrupted attempts" {
     const recovered = (try store.load(arena, "rsj_x", "alice")).?;
     try std.testing.expectEqual(JobState.queued, recovered.state);
     try std.testing.expectEqualStrings("recovered_interrupted_attempt", recovered.last_error.?);
+    try std.testing.expect(recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "acme", .project = "search" }));
+    try std.testing.expect(!recovered.attribution.?.matches(.{ .principal = "alice", .tenant = "other", .project = "search" }));
     try std.testing.expectEqual(@as(u64, 1), recovered.attempt);
 }
 
