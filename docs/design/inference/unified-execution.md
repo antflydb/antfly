@@ -4950,3 +4950,28 @@ original readback. Six Mac checks passed in each of the final prefill
 and Metal destination cohorts, including allocation failure and alias
 rejection. The physical decoder event recipe and vendor compatibility
 rows above retain their individual qualification boundaries.
+
+At `28869ba800`, positioned prefill and scheduled decode use one head-row
+selector. It borrows an entire result, slices a contiguous interval or
+gathers disjoint rows once per packet. The released serving matrix matched
+all 14 CPU, 17 Metal and 17 GB10 reference responses. The Spark packet
+fixture compared logits bit for bit between unmanaged and admitted CUDA
+execution with the optional attention library loaded.
+
+| Two-page LightOnOCR HTTP | Previous median / p95, ms | Shared selection median / p95, ms |
+| --- | ---: | ---: |
+| M4 Max Metal | 547.45 / 560.11 | 549.24 / 562.23 |
+| GB10 CUDA | 608.23 / 612.08 | 610.50 / 612.87 |
+
+All two-page outputs matched. The mixed comparison had 16 measured
+requests per revision. The two baseline control medians were 546.04 and
+552.92 ms on Metal and 612.88 and 607.50 ms on CUDA.
+
+At `4da92ae896`, Metal decoder operations request the intermediate buffers
+used by their schedule. Cold quantized PLE claimed four graph slots.
+Ternary attention without pre/post normalization claimed one and reused
+it on its second call. Q8_0 and Q4 PLE share the launch path and preserve
+their tuned kernels. Encoding and submission errors propagate to the
+caller. The M4 Max cohort passed 21 of 22 checks. The optional staged
+Q4_K/Q6_K attention-FFN case skipped. The full serving results above
+precede this Metal-only change.
