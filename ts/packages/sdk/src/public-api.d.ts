@@ -41272,6 +41272,15 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Validation-only seed plan (`validate_only` set); nothing was written. */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SeedPlanResponse"];
+                };
+            };
             /** @description Batch operation successful */
             201: {
                 headers: {
@@ -41456,6 +41465,15 @@ export interface operations {
             query?: {
                 /** @description Comma-separated list of fields to include in the response. */
                 fields?: string;
+                /**
+                 * @description How selected `_artifacts` and `_chunks` render. `descriptive` (the
+                 *     default) returns artifact metadata. `seed` returns exactly the
+                 *     artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors
+                 *     included, so the response can be written into another table to
+                 *     publish the same outputs without invoking producers. Example:
+                 *     `fields=*,_artifacts,_chunks&artifact_view=seed`.
+                 */
+                artifact_view?: components["schemas"]["ArtifactView"];
                 /** @description Read consistency; defaults to read_index. */
                 consistency?: "read_index" | "stale";
             };

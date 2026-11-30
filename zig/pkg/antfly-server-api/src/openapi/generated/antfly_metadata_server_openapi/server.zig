@@ -367,6 +367,8 @@ pub const LookupNamespaceTableDocumentPathParams = struct {
 pub const LookupNamespaceTableDocumentParams = struct {
     /// Comma-separated list of fields to include in the response.
     fields: ?[]const u8 = null,
+    /// How selected `_artifacts` and `_chunks` render. `descriptive` (the default) returns artifact metadata. `seed` returns exactly the artifact seed write shapes (`ArtifactSeed`, `ChunkSeed`), vectors included, so the response can be written into another table to publish the same outputs without invoking producers. Example: `fields=*,_artifacts,_chunks&artifact_view=seed`.
+    artifact_view: ?[]const u8 = null,
     /// Read consistency; defaults to read_index.
     consistency: ?[]const u8 = null,
 };
@@ -3347,6 +3349,7 @@ pub fn ServerRouter(comptime Impl: type) type {
             const key = ctx.param("key") orelse return ctx.status(400).json(.{ .@"error" = "missing_path_param", .message = "Missing path parameter: key" });
             const query_params = LookupNamespaceTableDocumentParams{
                 .fields = try ctx.queryDecoded("fields"),
+                .artifact_view = try ctx.queryDecoded("artifact_view"),
                 .consistency = try ctx.queryDecoded("consistency"),
             };
             return impl.lookupNamespaceTableDocument(ctx, database_name, namespace_name, table_name, key, query_params);
