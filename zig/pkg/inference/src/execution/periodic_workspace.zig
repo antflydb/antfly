@@ -147,6 +147,7 @@ pub const PhysicalLayout = struct {
     boundary: std.AutoHashMapUnmanaged(usize, u16) = .empty,
     interior_operations: usize = 0,
     compact: bool = false,
+    in_use: usize = 0,
 
     pub fn init(a: std.mem.Allocator, lengths: []const usize, banks: Banks, expected_bytes: usize) !PhysicalLayout {
         const compact = banks.interior.len != 0;
@@ -203,6 +204,39 @@ pub const PhysicalLayout = struct {
         return result;
     }
 
+    /// Each claim is a logical span in the one provider-owned allocation.
+    /// The caller holds the submission lock and supplies a ticket sequence
+    /// that outlives individual layouts, including reuse of a parked backing.
+    pub const Claim = struct { bank: u16, ticket: u32, offset: usize };
+
+    pub fn claim(self: *PhysicalLayout, root: u16, bytes: usize, sequence: *u32) error{ WorkspaceBusy, InvalidExecutionPlan }!Claim {
+        if (root >= self.slots.len) return error.InvalidExecutionPlan;
+        const group = self.slots[root].size_class;
+        const bank = if (group) |class| self.slots[class].first_idle orelse return error.WorkspaceBusy else root;
+        const slot = &self.slots[bank];
+        if (slot.ticket != 0) return error.WorkspaceBusy;
+        if (slot.bytes != bytes) return error.InvalidExecutionPlan;
+        if (group) |class| self.slots[class].first_idle = slot.next_idle;
+        sequence.* +%= 1;
+        if (sequence.* == 0) sequence.* = 1;
+        slot.ticket = sequence.*;
+        self.in_use += 1;
+        return .{ .bank = bank, .ticket = slot.ticket, .offset = slot.offset };
+    }
+
+    pub fn release(self: *PhysicalLayout, span: Claim) bool {
+        if (span.ticket == 0 or span.bank >= self.slots.len) return false;
+        const slot = &self.slots[span.bank];
+        if (slot.ticket != span.ticket or slot.offset != span.offset) return false;
+        slot.ticket = 0;
+        if (slot.size_class) |class| {
+            slot.next_idle = self.slots[class].first_idle;
+            self.slots[class].first_idle = span.bank;
+        }
+        self.in_use -= 1;
+        return true;
+    }
+
     pub fn matches(self: *const PhysicalLayout, lengths: []const usize, backing_bytes: usize) bool {
         const slots = self.slots;
         if (lengths.len == 0 or slots.len == 0) return false;
@@ -246,6 +280,18 @@ test "periodic physical layout validates fixed compact and mixed-width boundary 
             const interior = layout.classes.get(64).?;
             try std.testing.expect(layout.slots[interior].has_boundary_width);
             try std.testing.expect(layout.boundary.get(3).? != interior);
+            var tick: u32 = std.math.maxInt(u32);
+            const held = try layout.claim(interior, 64, &tick);
+            try std.testing.expectEqual(@as(u32, 1), held.ticket);
+            try std.testing.expectError(error.WorkspaceBusy, layout.claim(interior, 64, &tick));
+            const carried = try layout.claim(layout.boundary.get(3).?, 64, &tick);
+            try std.testing.expect(!layout.release(.{ .bank = held.bank, .ticket = held.ticket, .offset = carried.offset }));
+            try std.testing.expect(layout.release(held));
+            const reused = try layout.claim(interior, 64, &tick);
+            try std.testing.expect(!layout.release(held));
+            try std.testing.expect(layout.release(carried));
+            try std.testing.expect(layout.release(reused));
+            try std.testing.expectEqual(@as(usize, 0), layout.in_use);
         }
     };
     try std.testing.checkAllAllocationFailures(a, Check.run, .{ &sizes, recipe, bytes });
