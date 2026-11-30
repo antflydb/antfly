@@ -445,10 +445,12 @@ test "arena cold chronology preserves hot-shape aging and exact aggregate victim
     // Four distinct one-limit arenas fit the exact existing four-limit cache.
     for (1..4) |index| {
         wide.grid_x += 1;
+        wide.sequence = wide.grid_x * wide.grid_y;
         const selected = (try replacement.advance(wide)).?;
         try std.testing.expectEqual(index, selected.index);
     }
     wide.grid_x += 1;
+    wide.sequence = wide.grid_x * wide.grid_y;
     try std.testing.expectError(error.UnsupportedPreparedArenaChronology, replacement.advance(wide));
 }
 

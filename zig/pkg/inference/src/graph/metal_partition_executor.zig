@@ -22350,7 +22350,7 @@ test "metal partition lifetime sweep preserves inputs to later native partitions
     values[input] = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{4});
     defer if (values[input]) |value| cb.free(value);
     var devices: [3]DeviceId = @splat(0);
-    const first_refs = try PartitionReferences.init(a, &g, &.{ input, early });
+    const first_refs = try PartitionReferences.init(a, &g, &.{ input, early }, &.{});
     defer a.free(first_refs.last);
     const first = sweepExpiredValuesThroughNode(first_refs, &cb, &values, &devices, 1, early, 0, last_use, null, .empty, .empty, .{});
     try std.testing.expectEqual(@as(usize, 0), first);

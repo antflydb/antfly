@@ -65255,7 +65255,9 @@ test "vision source matmul cold request funds exact disjoint workspace and keeps
         var preview = @import("../../backends/embedding_gemma2_cuda.zig").ArenaPreview{};
         const miss = (try preview.advance(request.arena)).?;
         try std.testing.expect(!miss.hit);
-        try std.testing.expectEqual(new_total, miss.bytes);
+        // The 900-row position plane ends 128 bytes before the next
+        // 256-byte BLAS boundary. Admission covers that gap as well.
+        try std.testing.expectEqual(new_total + 128, miss.bytes);
         try std.testing.expect((try preview.select(request.arena)).?.hit);
         try std.testing.expectError(error.InvalidCudaState, preview.select(old.arena));
     }
