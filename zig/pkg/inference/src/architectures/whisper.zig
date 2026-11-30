@@ -1232,11 +1232,15 @@ pub const PreparedSingleToken = struct {
         position_node: NodeId,
         inputs: []i64,
 
+        pub fn queryRows(self: Initial) usize {
+            return self.inputs.len / 2;
+        }
+
         fn tokens(self: Initial) []i64 {
-            return self.inputs[0 .. self.inputs.len / 2];
+            return self.inputs[0..self.queryRows()];
         }
         fn positions(self: Initial) []i64 {
-            return self.inputs[self.inputs.len / 2 ..];
+            return self.inputs[self.queryRows()..];
         }
     };
     const Authored = struct { schedule: *schedule_mod.Schedule, token_node: NodeId, position_node: NodeId };
@@ -1535,7 +1539,7 @@ pub const PreparedSingleToken = struct {
         const phase = if (self.initial) |*value| value else return null;
         // A truthful declaration is a routing hint, never permission to change
         // token shape or replay numerical work. Mismatches keep ordinary math.
-        if (phase.tokens().len != tokens.len) return null;
+        if (phase.queryRows() != tokens.len) return null;
         for (tokens) |token| if (token < 0 or @as(u64, @intCast(token)) >= self.token_rows) return error.InvalidTensorShape;
         if (tokens.len > self.position_rows) return error.InvalidTensorShape;
         try phase.schedule.beforeHostInputReuse();

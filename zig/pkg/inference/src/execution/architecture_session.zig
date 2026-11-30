@@ -6185,7 +6185,7 @@ const WhisperConstructionObservation = struct {
             }
             if (program.initial) |initial| {
                 self.program.producer = .whisper_dense_decoder_schedule;
-                self.program.initial_query_rows = initial.tokens.len;
+                self.program.initial_query_rows = initial.queryRows();
                 if (initial.schedule.definition.shared) |shared| {
                     if (definition.shared == null or shared != definition.shared.?) initial_bytes = shared.admittedAmounts().host_scratch_bytes;
                 }
