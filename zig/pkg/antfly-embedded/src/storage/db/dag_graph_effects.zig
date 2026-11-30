@@ -235,10 +235,30 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
     return entries.toOwnedSlice(alloc);
 }
 
+/// Bind the complete normalized source effect set to its physical root. This
+/// is computed before consulting the authority so a source with no local
+/// ledger can produce the same evidence as a co-located source.
+pub fn sourceChangesDigest(namespace: [24]u8, entries: []const BoundReplacement) !authority.Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/dag-source-effects/v1");
+    hash.update(&namespace);
+    var previous: ?BoundReplacement = null;
+    for (entries) |entry| {
+        if (previous) |prior| if (!BoundReplacement.before({}, prior, entry)) return error.InvalidDagMutation;
+        previous = entry;
+        hash.update(&entry.domain);
+        const digest = authority.Contributions.candidate(@splat(0), &.{entry.replacement});
+        hash.update(&digest);
+    }
+    return hash.finalResult();
+}
+
 /// Stage all co-located contributions of a physical writer in their final
 /// state. Already staged producer decisions are recognized by their manifest.
 pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, changes: []const ArtifactChange, publication: ?authority.Digest, budget: *validation.Budget) !void {
     const entries = try collectBoundArtifactChanges(alloc, txn, namespace, changes, budget);
+    if (entries.len == 0) return;
+    const source_digest = try sourceChangesDigest(namespace, entries);
     var len: usize = 0;
     for (entries) |entry| {
         try budget.consume(.requests, 1);
@@ -256,7 +276,8 @@ pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, chan
         while (end < len and std.mem.eql(u8, &domain, &entries[end].domain)) : (end += 1) {}
         const state = try authority.Storage.requireActive(txn, domain);
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
-        hash.update("antfly/dag-physical-writer/v1");
+        hash.update("antfly/dag-physical-writer/v2");
+        hash.update(&source_digest);
         hash.update(&domain);
         var revision: [8]u8 = undefined;
         std.mem.writeInt(u64, &revision, state.revision, .big);

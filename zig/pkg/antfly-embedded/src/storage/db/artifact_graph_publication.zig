@@ -294,6 +294,10 @@ test "ordered artifact inventory graph publication validates guards generations 
             try std.testing.expectEqual(@as(usize, 1), budget.stats.requests);
             try std.testing.expectEqual(@as(usize, 2), normalized.len);
             for (normalized) |item| try std.testing.expectEqual(request.domain, item.domain);
+            const digest = try effects.sourceChangesDigest(command.namespace, normalized);
+            try std.testing.expect(!std.mem.eql(u8, &digest, &try effects.sourceChangesDigest(@splat(9), normalized)));
+            try std.testing.expect(!std.mem.eql(u8, &digest, &try effects.sourceChangesDigest(command.namespace, normalized[0..1])));
+            try std.testing.expectError(error.InvalidDagMutation, effects.sourceChangesDigest(command.namespace, &.{ normalized[1], normalized[0] }));
         }
         {
             var writer = try store.beginWriteTxn();
