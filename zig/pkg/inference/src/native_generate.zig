@@ -513,7 +513,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     else
         try generation.formatMessages(allocator, &messages);
     defer allocator.free(rendered_prompt);
-    const prompt_projector = if (opts.audio_count != 0) try model.ensureProjectorStore() else null;
+    const prompt_projector = if (generation.needsAudioProjectorMetadata(&messages)) try model.ensureProjectorStore() else null;
     var transport_inspection = @import("pipelines/gemma4_video.zig").transportInspection(allocator);
     defer transport_inspection.deinit();
     const prompt_media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(

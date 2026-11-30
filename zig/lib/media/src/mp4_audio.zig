@@ -101,6 +101,48 @@ pub fn demux(allocator: std.mem.Allocator, audio_bytes: []const u8) !DemuxedAudi
     };
 }
 
+/// Probe sample descriptions without parsing packet tables or copying media.
+/// Only the bounded moov/trak/mdia/minf/stbl/stsd hierarchy can select audio.
+pub fn hasSupportedTrack(bytes: []const u8, control: @import("source.zig").Control) !bool {
+    return hasSupportedDescription(bytes, control, &.{ fourcc("moov"), fourcc("trak"), fourcc("mdia"), fourcc("minf"), fourcc("stbl"), fourcc("stsd") });
+}
+
+fn hasSupportedDescription(bytes: []const u8, control: @import("source.zig").Control, comptime path: []const u32) !bool {
+    if (path.len == 0) {
+        if (bytes.len < 8) return error.MalformedMedia;
+        const count = readU32(bytes[4..8]);
+        var cursor: usize = 8;
+        for (0..count) |_| {
+            try control.check();
+            const entry = try readBox(bytes, cursor);
+            cursor = entry.end;
+            if (entry.typ != fourcc("mp4a") and entry.typ != fourcc("alac")) continue;
+            var description = TrackTables{};
+            parseSampleEntry(entry.typ, entry.data, entry.payload, &description) catch continue;
+            return true;
+        }
+        return false;
+    }
+    if (path[0] == fourcc("minf")) {
+        // A sample description must belong to the same mdia as the sound handler.
+        var index: usize = 0;
+        while (index < bytes.len) {
+            try control.check();
+            const child = try readBox(bytes, index);
+            index = child.end;
+            if (child.typ == fourcc("hdlr") and isAudioHandler(child.payload)) break;
+        } else return false;
+    }
+    var cursor: usize = 0;
+    while (cursor < bytes.len) {
+        try control.check();
+        const box = try readBox(bytes, cursor);
+        cursor = box.end;
+        if (box.typ == path[0] and try hasSupportedDescription(box.payload, control, path[1..])) return true;
+    }
+    return false;
+}
+
 pub fn parseTopLevel(
     allocator: std.mem.Allocator,
     bytes: []const u8,

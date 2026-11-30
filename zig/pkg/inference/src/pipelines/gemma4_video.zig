@@ -49,6 +49,23 @@ pub fn transportInspection(a: std.mem.Allocator) embedding_video.InspectionScope
     return .{ .allocator = a, .limit = inspection_bytes };
 }
 
+/// An audiovisual MP4 borrows the same container bytes for both frontends.
+pub fn soundtrack(bytes: []const u8, file: *const @import("../gguf/format.zig").File, control: Control) !?projector_mod.AudioInput {
+    const projector_type = @import("../gguf/metadata.zig").View.init(file).getString("clip.audio.projector_type") orelse return null;
+    if (!@import("../architectures/projector_format.zig").isGemma4AudioProjectorType(projector_type)) return null;
+    if (@import("inference_audio").detectFormat(bytes) != .mp4) return null;
+    if (bytes.len > video.packet_sampling.reference_max_input_bytes) return error.VideoInputTooLarge;
+    const work = control.imageWorkControl();
+    if (!try media.mp4_audio.hasSupportedTrack(bytes, .{ .context = work.context, .check_fn = work.check_fn })) return null;
+    return .{ .encoded = bytes };
+}
+
+test "video soundtrack selects AAC metadata without reading packet payloads" {
+    const clip = @embedFile("../testdata/video/codecs/hevc-aac.mp4");
+    try std.testing.expect(try media.mp4_audio.hasSupportedTrack(clip, .{}));
+    try std.testing.expect(!try media.mp4_audio.hasSupportedTrack(@embedFile("../testdata/video/h264-two-pps.mp4"), .{}));
+}
+
 pub fn promptAllowance(a: std.mem.Allocator, bytes: []const u8, control: Control, inspection: ?*embedding_video.InspectionScope) !usize {
     try control.check();
     const adapter = control.imageWorkControl();

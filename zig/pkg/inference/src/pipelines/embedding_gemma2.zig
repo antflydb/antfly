@@ -1188,7 +1188,7 @@ fn embedCompiledMedia(a: std.mem.Allocator, session: Session, tokenizer: Tokeniz
     if (outputs.len != 1 or outputs[0].dtype != .f32 or !std.mem.eql(i64, outputs[0].shape, &.{ 1, @intCast(options.dimensions) })) return error.InvalidEmbeddingOutputShape;
     const vector = outputs[0].asFloat32();
     for (vector) |value| if (!std.math.isFinite(value)) return error.NonFiniteEmbeddingOutput;
-    return .{ .vector = try a.dupe(f32, vector), .input_tokens = count };
+    return .{ .vector = try outputs[0].takeOrCopyFloat32(a), .input_tokens = count };
 }
 
 /// Independent windows share backbone execution, never attention or pooling.
@@ -4521,7 +4521,7 @@ fn preparedTextProgram(permit: *RunPermit, allocator: std.mem.Allocator, ids: []
     if (outputs.len != 1 or outputs[0].dtype != .f32 or outputs[0].shape.len != 2 or outputs[0].shape[0] != 1 or outputs[0].shape[1] != dimensions) return error.UnexpectedOutputShape;
     const vector = outputs[0].asFloat32();
     for (vector) |value| if (!std.math.isFinite(value)) return error.InvalidEmbeddingOutput;
-    return allocator.dupe(f32, vector);
+    return outputs[0].takeOrCopyFloat32(allocator);
 }
 
 pub fn preparedText(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encoder.Config, ids: []const i64, mask: []const i64, dimensions: usize) ![]f32 {

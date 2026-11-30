@@ -146,6 +146,11 @@ pub fn messagesHaveAudio(messages: []const Message) bool {
     return false;
 }
 
+pub fn needsAudioProjectorMetadata(messages: []const Message) bool {
+    for (messages) |message| if (message.hasAudio() or message.video_bytes != null) return true;
+    return false;
+}
+
 /// Extra positions introduced when model-declared image placeholders expand.
 /// Audio expansion is measured after projection because its token count varies
 /// with the clip and projector metadata.
@@ -314,9 +319,14 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
             error.OutOfMemory, error.VideoInputTooLarge, error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => return err,
             else => gemma4_video.token_allowance,
         };
+        if (projector_file) |file| if (try gemma4_video.soundtrack(bytes, file, control)) |track| {
+            admission.host_scratch_bytes = @import("inference_audio").default_decode_working_bytes;
+            const extra = try gemma4_projector.projectedAudioPromptTokenAllowance(file, &.{track});
+            admission.token_allowance = try std.math.add(usize, admission.token_allowance, extra);
+        };
         if (backend != .cuda) {
             const reserved = try gemma4_video.reservationControlled(bytes, control);
-            admission.host_scratch_bytes = reserved.host_bytes;
+            admission.host_scratch_bytes = @max(admission.host_scratch_bytes, reserved.host_bytes);
             admission.backend_scratch_bytes = reserved.surface_bytes;
         }
     }
@@ -3326,13 +3336,18 @@ pub const NativeGenerationPipeline = struct {
                     else
                         null;
                     defer if (native_images) |*projected| projected.deinit();
-                    const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us) else null;
+                    const video_audio: ?gemma4_projector.AudioInput = if (video_bytes) |bytes| track: {
+                        const metadata = if (projector) |store| &store.gguf.parsed else session_factory.getAuxiliaryProjectorMetadata(pjrt_session.?) orelse break :track null;
+                        break :track try gemma4_video.soundtrack(bytes, metadata, self.execution_control orelse .{});
+                    } else null;
+                    const prompt_audio: []const gemma4_projector.AudioInput = if (video_audio) |track| &.{track} else audio_clips;
+                    const video_prompt = if (projected_video) |*video| try gemma4_mm.expandVideoPromptText(allocator, prompt, video.timestamps_us, video_audio != null) else null;
                     defer if (video_prompt) |text| allocator.free(text);
                     if (native_images) |*projected| try projected.prepareHost();
                     defer if (native_images) |*projected| projected.releaseHost();
                     const image_rows: ?decoder_prefill.ProjectedInputRows = if (projected_video) |*video| video.images.promptRows() else if (compiled_images) |*projected| projected.promptRows() else if (native_images) |*projected| try projected.rows() else null;
-                    var projected_audio = if (audio_clips.len > 0)
-                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, audio_clips, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, audio_clips))
+                    var projected_audio = if (prompt_audio.len > 0)
+                        (if (pjrt_session) |session| try @import("../execution/media_projection.zig").companionAudio(session, allocator, prompt_audio, self.execution_control) else try gemma4_projector.encodeProjectedAudioForPrompt(&media_backend, allocator, projector.?, prompt_audio))
                     else
                         null;
                     defer if (projected_audio) |*projected| projected.deinit();

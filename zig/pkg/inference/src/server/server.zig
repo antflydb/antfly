@@ -6656,7 +6656,7 @@ pub const Node = struct {
             prompt = expanded;
         }
 
-        const audio_projector = if (generation.messagesHaveAudio(messages)) try model.ensureProjectorStore() else null;
+        const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
         const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
             allocator,
             model_dir,
@@ -15396,7 +15396,7 @@ pub const Node = struct {
             allocator.free(prompt);
             prompt = expanded;
         }
-        const audio_projector = if (generation.messagesHaveAudio(messages)) try model.ensureProjectorStore() else null;
+        const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
         const media_admission = try generation.nativeGenerationMediaAdmissionControlled(
             allocator,
             model_dir,

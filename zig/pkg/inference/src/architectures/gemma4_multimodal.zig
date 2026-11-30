@@ -36,7 +36,7 @@ const SpecialTokenIds = struct {
 /// use the existing image placeholder for soft slots: it is replaced by projected
 /// rows and masked from PLE, so no dynamic tokenizer vocabulary entry is needed.
 /// This preserves the same per-frame vision mask as upstream video token slots.
-pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64) ![]u8 {
+pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, timestamps_us: []const i64, include_audio: bool) ![]u8 {
     const marker = "<|video|>";
     const offset = std.mem.indexOf(u8, prompt, marker) orelse return error.VideoPlaceholderCountMismatch;
     if (std.mem.indexOfPos(u8, prompt, offset + marker.len, marker) != null or timestamps_us.len == 0 or timestamps_us.len > @import("antfly_video").packet_sampling.gemma4_max_frames) return error.VideoPlaceholderCountMismatch;
@@ -52,20 +52,24 @@ pub fn expandVideoPromptText(allocator: std.mem.Allocator, prompt: []const u8, t
         const seconds: u64 = @intCast(@divFloor(us, 1_000_000));
         try out.appendSlice(allocator, try std.fmt.bufPrint(&buffer, "{d:0>2}:{d:0>2} <|image|>", .{ @divFloor(seconds, 60), @mod(seconds, 60) }));
     }
+    if (include_audio) try out.appendSlice(allocator, " <|audio|>");
     try out.appendSlice(allocator, prompt[offset + marker.len ..]);
     return out.toOwnedSlice(allocator);
 }
 
 test "gemma4 video prompt preserves timestamps and frame boundaries" {
     const a = std.testing.allocator;
-    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 });
+    const result = try expandVideoPromptText(a, "User: <|video|> summarize", &.{ 0, 1_500_000, 59_000_000 }, false);
     defer a.free(result);
     try std.testing.expectEqualStrings("User: 00:00 <|image|> 00:01 <|image|> 00:59 <|image|> summarize", result);
+    const with_audio = try expandVideoPromptText(a, "<|video|> transcribe", &.{0}, true);
+    defer a.free(with_audio);
+    try std.testing.expectEqualStrings("00:00 <|image|> <|audio|> transcribe", with_audio);
     const expanded = try expandPromptText(a, result, &.{ 2, 1, 2 }, &.{});
     defer a.free(expanded);
     try std.testing.expectEqualStrings("User: 00:00 <|image><|image|><|image|><image|> 00:01 <|image><|image|><image|> 00:59 <|image><|image|><|image|><image|> summarize", expanded);
-    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}));
-    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }));
+    try std.testing.expectError(error.VideoPlaceholderCountMismatch, expandVideoPromptText(a, "<|video|><|video|>", &.{0}, false));
+    try std.testing.expectError(error.InvalidVideoTimestamp, expandVideoPromptText(a, "<|video|>", &.{ 1_000_000, 0 }, false));
 }
 
 pub fn expandPromptText(
