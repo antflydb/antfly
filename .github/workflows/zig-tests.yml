@@ -119,27 +119,32 @@ jobs:
           ref: ${{ github.workflow_sha }}
           path: .ci-dependency-policy
           persist-credentials: false
-          sparse-checkout: scripts/ci/install_ubuntu_packages.sh
+          sparse-checkout: |
+            scripts/ci/install_ubuntu_packages.sh
+            scripts/ci/build_grep_oracle.sh
           sparse-checkout-cone-mode: false
 
-      - name: Install compression oracles
-        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time
+      - name: Install grep qualification dependencies
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time cmake pkg-config
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
+      # ripgrep 16 requires Rust 1.96 to build its PCRE2-enabled CLI.
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: 1.96.0
       - name: Verify native Linux and pinned oracle
         shell: bash
         run: |
           test "$(uname -m)" = x86_64
-          curl --fail --location --retry 3 https://github.com/BurntSushi/ripgrep/releases/download/15.2.0/ripgrep-15.2.0-x86_64-unknown-linux-musl.tar.gz -o "$RUNNER_TEMP/rg.tar.gz"
-          tar -xzf "$RUNNER_TEMP/rg.tar.gz" -C "$RUNNER_TEMP"
-          echo 'e62198eb19b136b88c330af83647b5a962cb99b6b1f066758568f12de1974849  '"$RUNNER_TEMP/ripgrep-15.2.0-x86_64-unknown-linux-musl/rg" | sha256sum --check
-          echo "$RUNNER_TEMP/ripgrep-15.2.0-x86_64-unknown-linux-musl" >> "$GITHUB_PATH"
+          oracle="$GITHUB_WORKSPACE/zig/.zig-cache/grep-oracle"
+          bash .ci-dependency-policy/scripts/ci/build_grep_oracle.sh "$oracle"
+          echo "$oracle/bin" >> "$GITHUB_PATH"
       - name: Native tests and generated differential campaign
         env:
           DIFFERENTIAL_CASES: ${{ matrix.cases }}
         run: |
-          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=ReleaseFast -Dstrip=true grep grep-test
+          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" grep grep-test
           mkdir -p zig/zig-out/grep-qualification
           python3 zig/pkg/antfly-grep/tests/differential.py zig/zig-out/bin/antfly-grep "$(command -v rg)" --seed 116417 --cases "$DIFFERENTIAL_CASES" --output zig/zig-out/grep-qualification/differential.json
       - name: Benchmark native CPU and cache configurations
@@ -328,6 +333,7 @@ jobs:
             scripts/ci/zig_e2e_shard.py \
             scripts/ci/test_zig_e2e_shard.py scripts/ci/merge_e2e_durations.py scripts/ci/summarize_e2e_timings.py scripts/ci/antfly_e2e_durations.json \
             ':(glob)scripts/ci/*vopr*.py' \
+            scripts/ci/build_grep_oracle.sh \
             .github/workflows/zig-vopr-soak.yml \
             scripts/ci/check_zig_checksum_usage.py \
             scripts/ci/test_check_zig_checksum_usage.py \
