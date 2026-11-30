@@ -112,7 +112,7 @@ test "vision projection and attention share only disjoint stream phases" {
         try std.testing.expectEqual(0, plan.sizes[5]);
         try std.testing.expectEqual(0, plan.sizes[9]);
         try std.testing.expectEqual(@max(attention, separate.sizes[5] + 1024), plan.sizes[10]);
-        const layout = try @import("prepared_cache.zig").Arena.visionLayout(plan.sizes);
+        const layout = try @import("prepared_cache.zig").Arena.privateLayout(plan.sizes);
         const physical = try layout.bind(.{ .ptr = 0x10000, .len = layout.bytes });
         const views = try plan.bind(physical);
         try std.testing.expectEqual(views[5].ptr, views[10].ptr);

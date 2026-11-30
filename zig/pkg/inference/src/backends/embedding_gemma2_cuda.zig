@@ -202,13 +202,15 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
     ctx.driver.fns.cuGraphExecDestroy = Mock.graph;
     var cache = Cache{};
     defer cache.clear(std.testing.allocator, &ctx) catch unreachable;
-    try std.testing.expect((try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1025, .mask_kind = 0, .sizes = @splat(16) })) == null);
-    const first = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = @splat(16) })).?;
-    try std.testing.expect(first == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = @splat(16) })).?);
+    // One logical view holds this synthetic 176-byte retention payload.
+    const sizes = [11]usize{ 176, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 };
+    try std.testing.expect((try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1025, .mask_kind = 0, .sizes = sizes })) == null);
+    const first = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = sizes })).?;
+    try std.testing.expect(first == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = sizes })).?);
     try std.testing.expectError(error.InvalidCudaState, cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = @splat(32) }));
     const pointer = first.buffers[0].ptr;
     first.graph = @ptrFromInt(3);
-    const cohort = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 2, .sizes = @splat(16) })).?;
+    const cohort = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 2, .sizes = sizes })).?;
     try std.testing.expect(first != cohort);
     try std.testing.expectEqual(pointer, first.buffers[0].ptr);
     _ = (try cache.allocatePacked(std.testing.allocator, &ctx, "qkv", 512)).?;
@@ -221,7 +223,7 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
     try std.testing.expectEqual(@as(usize, 864), ctx.device_allocations.snapshot().live);
     try cache.clear(std.testing.allocator, &ctx);
     try std.testing.expectEqual(@as(usize, 1), Mock.graphs);
-    try std.testing.expectEqual(@as(usize, 23), Mock.frees);
+    try std.testing.expectEqual(@as(usize, 3), Mock.frees);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
     // Actual shared host admission refuses the new retained metadata BEFORE
@@ -229,7 +231,7 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
     const before_denial = controller.snapshot();
     const allocations_before_denial = ctx.device_allocations.snapshot();
     ctx.video_cache_budget.admission.?.limits.host_limit_bytes = @sizeOf(LogicalUpload) - 1;
-    try std.testing.expect((try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = @splat(16) })) == null);
+    try std.testing.expect((try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 64, .mask_kind = 1, .sizes = sizes })) == null);
     try std.testing.expectEqualDeep(before_denial, controller.snapshot());
     try std.testing.expectEqualDeep(allocations_before_denial, ctx.device_allocations.snapshot());
     ctx.video_cache_budget.admission.?.limits.host_limit_bytes = 0;
@@ -237,9 +239,9 @@ test "embeddinggemma2 execution cache retains shared admission and releases grap
     _ = (try other.allocatePacked(std.testing.allocator, &ctx, "gate", 256)).?;
     try other.discardPacked(std.testing.allocator, &ctx, "gate");
     try std.testing.expectEqual(@as(usize, 0), ctx.device_allocations.snapshot().live);
-    const large = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1024, .mask_kind = 1, .sizes = @splat(16) })).?;
-    try std.testing.expect(large == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1024, .mask_kind = 1, .sizes = @splat(16) })).?);
-    const smaller_batch = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 2, .sequence = 1024, .mask_kind = 1, .sizes = @splat(16) })).?;
+    const large = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1024, .mask_kind = 1, .sizes = sizes })).?;
+    try std.testing.expect(large == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 4, .sequence = 1024, .mask_kind = 1, .sizes = sizes })).?);
+    const smaller_batch = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 2, .sequence = 1024, .mask_kind = 1, .sizes = sizes })).?;
     try std.testing.expect(large != smaller_batch);
     const vision_request: prepared.Arena = .{ .kind = .vision, .batch = 2, .sequence = 32 * 32, .grid_x = 32, .grid_y = 32, .sizes = .{ 7, 0, 0, 0, 0, 0, 0, 0, 9, 0, 0 } };
     var over_budget = vision_request;
@@ -515,7 +517,10 @@ test "CUDA retained cache purposes reach uniform report across checked free fail
     try std.testing.expectEqual(packed_buffer.ptr, cache.findPacked("telemetry.packed").?.ptr);
     Mock.fail_free = false;
     const arena = (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 16, .mask_kind = 0, .sizes = @splat(16) })).?;
-    for (arena.buffers) |buffer| try std.testing.expectEqual(Purpose.model_cache, buffer.allocation_purpose);
+    try std.testing.expectEqual(Purpose.model_cache, arena.buffers[0].allocation_purpose);
+    for (arena.buffers[1..]) |buffer| try std.testing.expect(buffer.borrowed and buffer.allocation_token == null);
+    try std.testing.expectEqual(16, arena.buffers[0].len);
+    try std.testing.expectEqual(2576, arena.bytes());
     const allocations = ctx.device_allocations.snapshot().allocations;
     try std.testing.expect(arena == (try cache.bindArenaRequest(&ctx, .{ .kind = .encoder, .batch = 1, .sequence = 16, .mask_kind = 0, .sizes = @splat(16) })).?);
     try std.testing.expectEqual(allocations, ctx.device_allocations.snapshot().allocations);
@@ -524,7 +529,7 @@ test "CUDA retained cache purposes reach uniform report across checked free fail
     var command = try Buffer.allocWithPurpose(&ctx, 64, .command_workspace);
     defer _ = command.freeChecked(&ctx) catch unreachable;
     const live = registry.snapshot().reports[0];
-    try std.testing.expectEqual(@as(u64, 272), live.purpose_live_bytes[@backingInt(Purpose.model_cache)]);
+    try std.testing.expectEqual(@as(u64, 2672), live.purpose_live_bytes[@backingInt(Purpose.model_cache)]);
     try std.testing.expectEqual(@as(u64, 32), live.purpose_live_bytes[@backingInt(Purpose.unclassified)]);
     try std.testing.expectEqual(@as(u64, 64), live.purpose_live_bytes[@backingInt(Purpose.command_workspace)]);
     try cache.clear(std.testing.allocator, &ctx);
@@ -533,7 +538,7 @@ test "CUDA retained cache purposes reach uniform report across checked free fail
     const summary = registry.end();
     registry_live = false;
     try std.testing.expectEqual(@as(u64, 0), summary.reports[0].live_bytes);
-    try std.testing.expectEqual(@as(u64, 272), summary.reports[0].purpose_interval_peak_bytes[@backingInt(Purpose.model_cache)]);
+    try std.testing.expectEqual(@as(u64, 2672), summary.reports[0].purpose_interval_peak_bytes[@backingInt(Purpose.model_cache)]);
     var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
     diagnostics.configure(true);
     diagnostics.publish(.{ .runtime = .{ .device_allocator_roots = summary } });
@@ -909,89 +914,113 @@ test "encoder replay invalidates when attention or BLAS workspace moves" {
 
 /// Statically bound model composition; tuned kernels and prepared buffer
 /// ownership remain in the CUDA provider. This adds no runtime dispatch.
-pub fn runEncoder(comptime Operations: type, self: anytype, module: *EncoderAttention.Module, policy: EncoderPolicy, config: EncoderConfig, batch: usize, encoder_sequence: usize, source_sequence: usize, all_attention_tokens_valid: bool, mask: Buffer, sequence_lengths: Buffer, immutable: Buffer, hidden_buf: Buffer, a: Buffer, bbuf: Buffer, c: Buffer, d: Buffer, joined: Buffer, ple: Buffer, full: Buffer, attention_workspace: Buffer, logical_metadata: Buffer, control: ?@import("../execution_control.zig").InferenceExecutionControl) !void {
-    const hidden: usize = config.hidden_size;
-    const intermediate: usize = config.intermediate_size;
-    const rows = batch * encoder_sequence;
-    const Compute = @TypeOf(self);
-    const weight = struct {
-        fn f(compute: Compute, name: []const u8) !Buffer {
-            return Operations.weight(compute, name);
-        }
-    }.f;
-    // Preserve the original full output width before BF16 scale and source
-    // normalization. The retained bank is independent of optional packing.
-    const ple_width = try Operations.checkedMul(hidden, config.num_hidden_layers);
-    const ple_rows = try Operations.checkedMul(rows, config.num_hidden_layers);
-    const reference_rows = try Operations.checkedMul(batch, source_sequence);
-    const ple_reference_rows = try Operations.checkedMul(reference_rows, config.num_hidden_layers);
-    if (control) |value| try value.check();
-    try Operations.matmul(self, module, ple, immutable, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.ple_projection), rows, hidden, ple_width, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-    try module.launchScale(&self.ctx, ple, ple, @intCast(try Operations.checkedMul(rows, ple_width)), 1.0 / @sqrt(@as(f32, @floatFromInt(hidden))));
-    // RMS consumes each entire row before its first store; rows and stores
-    // are disjoint, so the same admitted bank safely holds normalized values.
-    try module.launchRmsNormScheduled(&self.ctx, ple, ple, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.ple_norm), @intCast(ple_rows), @intCast(ple_reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-    var name_buf: [256]u8 = undefined;
-    for (0..config.num_hidden_layers) |layer_index| {
+pub const EncoderInvocation = struct {
+    policy: EncoderPolicy,
+    config: EncoderConfig,
+    batch: usize,
+    sequence: usize,
+    source: AttentionSource,
+    buffers: [11]Buffer,
+    lengths: Buffer,
+    attention_workspace: Buffer,
+    logical_metadata: Buffer,
+    control: ?@import("../execution_control.zig").InferenceExecutionControl,
+
+    pub fn run(job: *const EncoderInvocation, comptime Operations: type, self: anytype, module: *EncoderAttention.Module) !void {
+        const policy = job.policy;
+        const config = job.config;
+        const batch = job.batch;
+        const encoder_sequence = job.sequence;
+        const source_sequence = job.source.sequence;
+        const all_attention_tokens_valid = job.source.all_valid;
+        const control = job.control;
+        const sequence_lengths = job.lengths;
+        const attention_workspace = job.attention_workspace;
+        const logical_metadata = job.logical_metadata;
+        const mask, _, const immutable, const hidden_buf, const a, const bbuf, const c, const d, const joined, const full, const ple = job.buffers;
+        const hidden: usize = config.hidden_size;
+        const intermediate: usize = config.intermediate_size;
+        const rows = batch * encoder_sequence;
+        const Compute = @TypeOf(self);
+        const weight = struct {
+            fn f(compute: Compute, name: []const u8) !Buffer {
+                return Operations.weight(compute, name);
+            }
+        }.f;
+        // Preserve the original full output width before BF16 scale and source
+        // normalization. The retained bank is independent of optional packing.
+        const ple_width = try Operations.checkedMul(hidden, config.num_hidden_layers);
+        const ple_rows = try Operations.checkedMul(rows, config.num_hidden_layers);
+        const reference_rows = try Operations.checkedMul(batch, source_sequence);
+        const ple_reference_rows = try Operations.checkedMul(reference_rows, config.num_hidden_layers);
         if (control) |value| try value.check();
-        const lc = try config.layer(layer_index);
-        const qw = lc.queryWidth();
-        const kvw = lc.keyValueWidth();
-        const in_norm = try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "input_layernorm.weight"));
-        try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, in_norm, @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-        var projection_names: [3][256]u8 = undefined;
-        const packed_qkv = try Operations.projection(self, module, policy, .{ bbuf, c, d }, a, .{
-            try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[0], layer_index, "self_attn.q_proj.weight"),
-            try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[1], layer_index, "self_attn.k_proj.weight"),
-            try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[2], layer_index, "self_attn.v_proj.weight"),
-        }, .{ qw, kvw, kvw }, rows, hidden, joined, true, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        const ash = EncoderAttention.Attention{ .batch = @intCast(batch), .seq = @intCast(encoder_sequence), .q_heads = lc.num_attention_heads, .kv_heads = lc.num_key_value_heads, .head_dim = lc.head_dim, .local_radius = if (lc.kind == .sliding_attention) config.sliding_window else 0 };
-        if (packed_qkv) {
-            var qname: [256]u8 = undefined;
-            try module.launchPackedHeads(&self.ctx, a, bbuf, c, joined, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&qname, layer_index, "self_attn.q_norm.weight")), try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), mask, .{}, @intCast(rows), @intCast(encoder_sequence), lc.num_attention_heads, lc.num_key_value_heads, lc.head_dim, config.rms_norm_eps, lc.rope_theta, @intCast(reference_rows), false, 1);
-        } else {
-            try module.launchRmsNormScheduled(&self.ctx, a, bbuf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.q_norm.weight")), @intCast(rows * lc.num_attention_heads), @intCast(reference_rows * lc.num_attention_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchRmsNormScheduled(&self.ctx, bbuf, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchRmsNormScheduled(&self.ctx, c, d, null, @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchTrainingRope(&self.ctx, a, bbuf, mask, ash, lc.rope_theta, 1.0);
+        try Operations.matmul(self, module, ple, immutable, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.ple_projection), rows, hidden, ple_width, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+        try module.launchScale(&self.ctx, ple, ple, @intCast(try Operations.checkedMul(rows, ple_width)), 1.0 / @sqrt(@as(f32, @floatFromInt(hidden))));
+        // RMS consumes each entire row before its first store; rows and stores
+        // are disjoint, so the same admitted bank safely holds normalized values.
+        try module.launchRmsNormScheduled(&self.ctx, ple, ple, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.ple_norm), @intCast(ple_rows), @intCast(ple_reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+        var name_buf: [256]u8 = undefined;
+        for (0..config.num_hidden_layers) |layer_index| {
+            if (control) |value| try value.check();
+            const lc = try config.layer(layer_index);
+            const qw = lc.queryWidth();
+            const kvw = lc.keyValueWidth();
+            const in_norm = try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "input_layernorm.weight"));
+            try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, in_norm, @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+            var projection_names: [3][256]u8 = undefined;
+            const packed_qkv = try Operations.projection(self, module, policy, .{ bbuf, c, d }, a, .{
+                try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[0], layer_index, "self_attn.q_proj.weight"),
+                try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[1], layer_index, "self_attn.k_proj.weight"),
+                try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[2], layer_index, "self_attn.v_proj.weight"),
+            }, .{ qw, kvw, kvw }, rows, hidden, joined, true, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            const ash = EncoderAttention.Attention{ .batch = @intCast(batch), .seq = @intCast(encoder_sequence), .q_heads = lc.num_attention_heads, .kv_heads = lc.num_key_value_heads, .head_dim = lc.head_dim, .local_radius = if (lc.kind == .sliding_attention) config.sliding_window else 0 };
+            if (packed_qkv) {
+                var qname: [256]u8 = undefined;
+                try module.launchPackedHeads(&self.ctx, a, bbuf, c, joined, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&qname, layer_index, "self_attn.q_norm.weight")), try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), mask, .{}, @intCast(rows), @intCast(encoder_sequence), lc.num_attention_heads, lc.num_key_value_heads, lc.head_dim, config.rms_norm_eps, lc.rope_theta, @intCast(reference_rows), false, 1);
+            } else {
+                try module.launchRmsNormScheduled(&self.ctx, a, bbuf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.q_norm.weight")), @intCast(rows * lc.num_attention_heads), @intCast(reference_rows * lc.num_attention_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchRmsNormScheduled(&self.ctx, bbuf, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.k_norm.weight")), @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchRmsNormScheduled(&self.ctx, c, d, null, @intCast(rows * lc.num_key_value_heads), @intCast(reference_rows * lc.num_key_value_heads), lc.head_dim, config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchTrainingRope(&self.ctx, a, bbuf, mask, ash, lc.rope_theta, 1.0);
+            }
+            try Operations.attention(self, module, policy, d, a, bbuf, c, mask, sequence_lengths, ash, @intCast(source_sequence), all_attention_tokens_valid, attention_workspace, logical_metadata, control);
+            try Operations.matmul(self, module, a, d, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.o_proj.weight")), rows, qw, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            if (policy.fused_backbone) {
+                var post_name: [256]u8 = undefined;
+                try module.launchNormResidual(&self.ctx, hidden_buf, a, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&post_name, layer_index, "post_attention_layernorm.weight")), try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "pre_feedforward_layernorm.weight")), null, @intCast(rows), @intCast(hidden), config.rms_norm_eps);
+            } else {
+                try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_attention_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
+                try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "pre_feedforward_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+            }
+            const packed_mlp = try Operations.projection(self, module, policy, .{ bbuf, c, .{} }, a, .{
+                try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[0], layer_index, "mlp.gate_proj.weight"),
+                try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[1], layer_index, "mlp.up_proj.weight"),
+                "",
+            }, .{ intermediate, intermediate, 0 }, rows, hidden, joined, true, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            if (packed_mlp) try module.launchPackedGelu(&self.ctx, d, joined, @intCast(rows), @intCast(intermediate)) else try module.launchGeluMul(&self.ctx, d, bbuf, c, @intCast(rows * intermediate));
+            try Operations.matmul(self, module, a, d, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "mlp.down_proj.weight")), rows, intermediate, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            if (policy.fused_backbone) {
+                try module.launchNormResidual(&self.ctx, hidden_buf, .{}, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_feedforward_layernorm.weight")), null, null, @intCast(rows), @intCast(hidden), config.rms_norm_eps);
+            } else {
+                try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_feedforward_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
+            }
+            try self.kernels.launchCopyPackedBf16Columns(&self.ctx, bbuf, ple, rows, ple_width, layer_index * hidden, hidden);
+            try Operations.matmul(self, module, a, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.per_layer_input_gate.weight")), rows, hidden, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            try module.launchGeluPle(&self.ctx, c, a, bbuf, @intCast(rows * hidden));
+            try Operations.matmul(self, module, a, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.per_layer_projection.weight")), rows, hidden, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+            if (policy.fused_backbone) {
+                var scalar_name: [256]u8 = undefined;
+                try module.launchNormResidual(&self.ctx, hidden_buf, .{}, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.post_per_layer_input_norm.weight")), null, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&scalar_name, layer_index, "layer_scalar")), @intCast(rows), @intCast(hidden), config.rms_norm_eps);
+            } else {
+                try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+                try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
+                try module.launchScaleDevice(&self.ctx, hidden_buf, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "layer_scalar")), @intCast(rows * hidden));
+            }
         }
-        try Operations.attention(self, module, policy, d, a, bbuf, c, mask, sequence_lengths, ash, @intCast(source_sequence), all_attention_tokens_valid, attention_workspace, logical_metadata, control);
-        try Operations.matmul(self, module, a, d, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "self_attn.o_proj.weight")), rows, qw, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        if (policy.fused_backbone) {
-            var post_name: [256]u8 = undefined;
-            try module.launchNormResidual(&self.ctx, hidden_buf, a, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&post_name, layer_index, "post_attention_layernorm.weight")), try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "pre_feedforward_layernorm.weight")), null, @intCast(rows), @intCast(hidden), config.rms_norm_eps);
-        } else {
-            try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_attention_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
-            try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "pre_feedforward_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-        }
-        const packed_mlp = try Operations.projection(self, module, policy, .{ bbuf, c, .{} }, a, .{
-            try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[0], layer_index, "mlp.gate_proj.weight"),
-            try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&projection_names[1], layer_index, "mlp.up_proj.weight"),
-            "",
-        }, .{ intermediate, intermediate, 0 }, rows, hidden, joined, true, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        if (packed_mlp) try module.launchPackedGelu(&self.ctx, d, joined, @intCast(rows), @intCast(intermediate)) else try module.launchGeluMul(&self.ctx, d, bbuf, c, @intCast(rows * intermediate));
-        try Operations.matmul(self, module, a, d, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "mlp.down_proj.weight")), rows, intermediate, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        if (policy.fused_backbone) {
-            try module.launchNormResidual(&self.ctx, hidden_buf, .{}, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_feedforward_layernorm.weight")), null, null, @intCast(rows), @intCast(hidden), config.rms_norm_eps);
-        } else {
-            try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "post_feedforward_layernorm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
-        }
-        try self.kernels.launchCopyPackedBf16Columns(&self.ctx, bbuf, ple, rows, ple_width, layer_index * hidden, hidden);
-        try Operations.matmul(self, module, a, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.per_layer_input_gate.weight")), rows, hidden, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        try module.launchGeluPle(&self.ctx, c, a, bbuf, @intCast(rows * hidden));
-        try Operations.matmul(self, module, a, c, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.per_layer_projection.weight")), rows, hidden, hidden, .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-        if (policy.fused_backbone) {
-            var scalar_name: [256]u8 = undefined;
-            try module.launchNormResidual(&self.ctx, hidden_buf, .{}, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.post_per_layer_input_norm.weight")), null, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&scalar_name, layer_index, "layer_scalar")), @intCast(rows), @intCast(hidden), config.rms_norm_eps);
-        } else {
-            try module.launchRmsNormScheduled(&self.ctx, bbuf, a, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "ple_block.post_per_layer_input_norm.weight")), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-            try module.launchResidual(&self.ctx, hidden_buf, hidden_buf, bbuf, null, @intCast(rows * hidden), 1, 0);
-            try module.launchScaleDevice(&self.ctx, hidden_buf, hidden_buf, try weight(self, try @import("../architectures/embedding_gemma2_reference.zig").layerWeightName(&name_buf, layer_index, "layer_scalar")), @intCast(rows * hidden));
-        }
+        try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.final_norm), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
+        try Operations.matmul(self, module, bbuf, a, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.output_projection), rows, hidden, config.outputDim(), .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
+        try module.launchMeanL2(&self.ctx, full, bbuf, mask, @intCast(batch), @intCast(encoder_sequence), config.outputDim());
     }
-    try module.launchRmsNormScheduled(&self.ctx, a, hidden_buf, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.final_norm), @intCast(rows), @intCast(reference_rows), @intCast(hidden), config.rms_norm_eps, .contiguous_four_lane);
-    try Operations.matmul(self, module, bbuf, a, try weight(self, @import("../architectures/embedding_gemma2_reference.zig").WeightNames.output_projection), rows, hidden, config.outputDim(), .{ .arithmetic = policy.matmul_arithmetic, .workspace = attention_workspace });
-    try module.launchMeanL2(&self.ctx, full, bbuf, mask, @intCast(batch), @intCast(encoder_sequence), config.outputDim());
-}
+};

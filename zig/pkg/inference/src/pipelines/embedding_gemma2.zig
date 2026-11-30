@@ -908,7 +908,7 @@ fn embedScoped(bounded: *@import("../runtime/bounded_allocator.zig").BoundedAllo
             t.resident_cohorts += 1;
         }
         var counts: [1]usize = undefined;
-        const vectors = try runResidentMediaBatchObserved(a, cb, cfg, tokenizer, &projected, options, false, &permit, &counts);
+        const vectors = try runResidentMediaBatch(a, a, cb, cfg, tokenizer, &projected, options, false, &permit, &counts, &lane);
         defer a.free(vectors);
         errdefer a.free(vectors[0]);
         try effective.check();
@@ -1458,23 +1458,19 @@ pub fn embedVideos(out: std.mem.Allocator, session: Session, tokenizer: Tokenize
     if (options.video_prepared) |hook| try hook.ready(hook.context);
     const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, batch_inputs.embeddings, batch_inputs.mask, items.len, batch_inputs.sequence, options.dimensions, batch_inputs.compact_input);
     defer cb.free(output);
-    const vectors = try readPooledBatch(a, cb, output, items.len, options.dimensions);
-    defer {
-        for (vectors) |vector| a.free(vector);
-        a.free(vectors);
-    }
-    const result_vectors = try out.alloc([]f32, items.len);
-    errdefer out.free(result_vectors);
     const counts = try out.alloc(usize, items.len);
     errdefer out.free(counts);
-    var copied: usize = 0;
-    errdefer for (result_vectors[0..copied]) |vector| out.free(vector);
-    for (result_vectors, counts, rows[0..initialized], 0..) |*dst, *count, row, index| {
-        try control.check();
-        const physical = if (composition) |*owner| owner.physicalRow(index) else index;
-        dst.* = try out.dupe(f32, vectors[physical]);
-        copied += 1;
-        count.* = row.ids.len;
+    for (counts, rows[0..initialized]) |*count, row| count.* = row.ids.len;
+    const result_vectors = try readPooledBatch(a, out, cb, output, items.len, options.dimensions);
+    errdefer {
+        for (result_vectors) |vector| out.free(vector);
+        out.free(result_vectors);
+    }
+    try control.check();
+    if (composition) |*owner| {
+        var physical_rows: [rows.len][]f32 = undefined;
+        @memcpy(physical_rows[0..initialized], result_vectors);
+        for (result_vectors, 0..) |*dst, index| dst.* = physical_rows[owner.physicalRow(index)];
     }
     return .{ .vectors = result_vectors, .input_tokens = counts, .execution = if (items.len > 1) .native_batch else .serial, .shared_vision_batches = shared_vision_batches };
 }
@@ -1801,16 +1797,13 @@ const CohortReady = struct {
                 const take = admitted.count;
                 var packed_rows = try packVideoRows(a, cb, rows[offset..][0..take]);
                 defer packed_rows.deinit(a, cb);
-                const compact = if (@import("build_options").enable_cuda and cb.kind() == .cuda) try runCudaPackedGroups(a, self.lane, cfg, &packed_rows, take, options.dimensions) else read: {
+                const compact = if (@import("build_options").enable_cuda and cb.kind() == .cuda) try runCudaPackedGroups(a, out, self.lane, cfg, &packed_rows, take, options.dimensions) else read: {
                     const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, take, packed_rows.sequence, options.dimensions, packed_rows.compact_input);
                     defer cb.free(output);
-                    break :read try readPooledBatch(a, cb, output, take, options.dimensions);
+                    break :read try readPooledBatch(a, out, cb, output, take, options.dimensions);
                 };
-                defer {
-                    for (compact) |vector| a.free(vector);
-                    a.free(compact);
-                }
-                for (compact, owners[offset..][0..take]) |vector, index| vectors[index] = try out.dupe(f32, vector);
+                defer out.free(compact);
+                for (compact, owners[offset..][0..take]) |vector, index| vectors[index] = vector;
                 observation.record(take);
                 offset += take;
             }
@@ -2160,21 +2153,10 @@ fn prepareCudaProjectedGroup(a: std.mem.Allocator, cb: *const ComputeBackend, to
     // Transfer all owned fields; no tower output is downloaded for composition.
     return .{ .ids = prepared.input_ids, .mask = prepared.attention_mask, .embeddings = prepared.input_embeddings, .tensor = prepared.resident_embeddings, .backend = cb };
 }
-fn runCudaPackedGroups(a: std.mem.Allocator, lane: *StageLane, cfg: encoder.Config, rows: *ResidentPackedGroups, batch: usize, dimensions: usize) ![][]f32 {
+fn runCudaPackedGroups(a: std.mem.Allocator, out: std.mem.Allocator, lane: *StageLane, cfg: encoder.Config, rows: *ResidentPackedGroups, batch: usize, dimensions: usize) ![][]f32 {
     try lane.prepareCudaInputHandoff(&rows.embeddings);
     const values = try lane.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, rows.embeddings, rows.mask, batch, rows.sequence, dimensions, true);
-    defer a.free(values);
-    const output = try a.alloc([]f32, batch);
-    var initialized: usize = 0;
-    errdefer {
-        for (output[0..initialized]) |row| a.free(row);
-        a.free(output);
-    }
-    for (output, 0..) |*row, index| {
-        row.* = try a.dupe(f32, values[index * dimensions ..][0..dimensions]);
-        initialized += 1;
-    }
-    return output;
+    return takePooledRows(a, out, values, batch, dimensions, false);
 }
 
 fn packVideoRows(a: std.mem.Allocator, cb: *const ComputeBackend, rows: []const PreparedGroup) !ResidentPackedGroups {
@@ -2185,10 +2167,7 @@ fn packVideoRows(a: std.mem.Allocator, cb: *const ComputeBackend, rows: []const 
     errdefer a.free(mask);
     @memset(mask, 0);
     const use_cuda = @import("build_options").enable_cuda and cb.kind() == .cuda;
-    const input = if (use_cuda) cuda: {
-        const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        break :cuda try compute.embeddingGemma2Composition(sequence * rows.len);
-    } else (try cb.allocUninitF32Shape(&.{ @intCast(sequence * rows.len), 512 })) orelse return error.ResidentImageOperationUnavailable;
+    const input = if (use_cuda) try @import("../ops/cuda/cuda_compute.zig").CudaCompute.embeddingGemma2Composition(cb, try std.math.mul(usize, sequence, rows.len)) else (try cb.allocUninitF32Shape(&.{ @intCast(sequence * rows.len), 512 })) orelse return error.ResidentImageOperationUnavailable;
     errdefer cb.free(input);
     var padding: usize = 0;
     for (rows) |row| padding = @max(padding, sequence - row.ids.len);
@@ -3331,14 +3310,11 @@ fn consumePreparedAudios(out: std.mem.Allocator, slot: *@import("audio_preparati
             t.resident_cohorts += 1;
         }
         if (staged_cuda) try lane.prepareCudaInputHandoff(&projected.embeddings);
-        const result = try runResidentMediaBatchObservedUsing(a, cb, cfg, tokenizer, &projected, options, true, if (cursor + count == slot.retained) &permit else null, null, if (staged) &lane else null);
-        defer {
-            for (result) |vector| a.free(vector);
-            a.free(result);
-        }
+        const result = try runResidentMediaBatch(a, out, cb, cfg, tokenizer, &projected, options, true, if (cursor + count == slot.retained) &permit else null, null, if (staged) &lane else null);
+        defer out.free(result);
         for (order[cursor..][0..count], result, lengths) |index, vector, tokens| {
             const dst = slot.indexes[index];
-            vectors[dst] = try out.dupe(f32, vector);
+            vectors[dst] = vector;
             token_counts[dst] = tokens + 4;
         }
         observation.record(count);
@@ -3762,7 +3738,7 @@ fn consumePreparedMedia(slot: *PreparationSlot, tokenizer: Tokenizer, cfg: encod
         if (options.timings) |t| t.vision_ns += mediaNow() - vision_started;
         try releaseImagePreparation(slot.pixels[0..slot.retained], &slot.permit.?, &permit, &lane);
         slot.retained_bytes = slot.input_bytes;
-        const compact = try runResidentImageBatch(a, &managed.backend, cfg, tokenizer, &resident, options, &permit);
+        const compact = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
         defer a.free(compact);
         for (slot.indexes[0..slot.retained], compact) |index, vector| vectors[index] = vector;
         try control.check();
@@ -3862,7 +3838,7 @@ fn embedImageCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenizer
         defer resident.deinit();
         if (options.timings) |t| t.vision_ns += mediaNow() - started;
         try releaseImagePreparation(pixels[0..retained], &host_permit, &permit, &lane);
-        const compact = try runResidentImageBatch(a, &managed.backend, cfg, tokenizer, &resident, options, &permit);
+        const compact = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
         defer a.free(compact);
         for (indexes[0..retained], compact) |index, vector| vectors[index] = vector;
         try control.check();
@@ -3941,7 +3917,7 @@ fn embedRasterCohort(a: std.mem.Allocator, session: Session, tokenizer: Tokenize
         defer resident.deinit();
         if (options.timings) |t| t.vision_ns += mediaNow() - started;
         try releaseImagePreparation(pixels[0..pixel_count], &host_permit, &permit, &lane);
-        const vectors = try runResidentImageBatch(a, &managed.backend, cfg, tokenizer, &resident, options, &permit);
+        const vectors = try runResidentMediaBatch(a, a, &managed.backend, cfg, tokenizer, &resident, options, false, &permit, null, if (managed.backend.kind() == .cuda) &lane else null);
         errdefer {
             for (vectors) |vector| a.free(vector);
             a.free(vectors);
@@ -4006,14 +3982,6 @@ fn observeResidentTransfers(cb: *const ComputeBackend, before: MediaTransferSnap
     }
 }
 
-/// Tokenization stays on CPU; projected pixels and prompt embedding rows stay
-/// on their creating backend through the encoder. Padding never pools into a row.
-fn runResidentImageBatch(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, tokenizer: Tokenizer, projected: *const projector.ResidentProjectedImages, options: Options, permit: *RunPermit) ![][]f32 {
-    return runResidentMediaBatch(a, cb, cfg, tokenizer, projected, options, false, permit);
-}
-fn runResidentMediaBatch(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, tokenizer: Tokenizer, projected: *const projector.ResidentProjectedImages, options: Options, is_audio: bool, permit: ?*RunPermit) ![][]f32 {
-    return runResidentMediaBatchObserved(a, cb, cfg, tokenizer, projected, options, is_audio, permit, null);
-}
 fn mediaTemplateKey(tokenizer: Tokenizer, count: usize, max_sequence: usize, is_audio: bool) ?u64 {
     const generation = tokenizer.cache_identity orelse return null;
     var hash = std.hash.Wyhash.init(0x6d65646961746f6b);
@@ -4024,10 +3992,10 @@ fn mediaTemplateKey(tokenizer: Tokenizer, count: usize, max_sequence: usize, is_
     hash.update(std.mem.asBytes(&is_audio));
     return hash.final();
 }
-fn runResidentMediaBatchObserved(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, tokenizer: Tokenizer, projected: *const projector.ResidentProjectedImages, options: Options, is_audio: bool, permit: ?*RunPermit, input_tokens: ?[]usize) ![][]f32 {
-    return runResidentMediaBatchObservedUsing(a, cb, cfg, tokenizer, projected, options, is_audio, permit, input_tokens, null);
-}
-fn runResidentMediaBatchObservedUsing(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, tokenizer: Tokenizer, projected: *const projector.ResidentProjectedImages, options: Options, is_audio: bool, permit: ?*RunPermit, input_tokens: ?[]usize, stage: ?*StageLane) ![][]f32 {
+fn runResidentMediaBatch(a: std.mem.Allocator, out: std.mem.Allocator, cb: *const ComputeBackend, cfg: encoder.Config, tokenizer: Tokenizer, projected: *const projector.ResidentProjectedImages, options: Options, is_audio: bool, permit: ?*RunPermit, input_tokens: ?[]usize, stage: ?*StageLane) ![][]f32 {
+    if (stage) |owner| {
+        if (!owner.active or owner.cb != cb) return error.UnsupportedEmbeddingStage;
+    } else if (cb.kind() == .cuda) return error.UnsupportedEmbeddingStage;
     const max_sequence: usize = @min(options.max_tokens, if (is_audio) @as(usize, 1024) else raster_max_sequence);
     const marker: i64 = if (is_audio) 258881 else 258880;
     const started = mediaNow();
@@ -4061,6 +4029,7 @@ fn runResidentMediaBatchObservedUsing(a: std.mem.Allocator, cb: *const ComputeBa
         const ids = try a.alloc(i64, length);
         errdefer a.free(ids);
         const mask = try a.alloc(i64, length);
+        errdefer a.free(mask);
         for (ids, encoded.ids[0..length]) |*dest, id| dest.* = id;
         for (mask, encoded.attention_mask[0..length]) |*dest, m| dest.* = m;
         if (template_cache) |cache| {
@@ -4085,22 +4054,8 @@ fn runResidentMediaBatchObservedUsing(a: std.mem.Allocator, cb: *const ComputeBa
     }
     if (comptime @import("build_options").enable_cuda) {
         if (cb.kind() == .cuda) {
-            const compute: *@import("../ops/cuda/cuda_compute.zig").CudaCompute = @ptrCast(@alignCast(cb.ptr));
-            const flat = if (stage) |owner|
-                try owner.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, false)
-            else
-                try compute.runEmbeddingGemma2(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, .{ .resident_embeddings = batch_inputs.embeddings }, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, cb.execution_control);
-            defer a.free(flat);
-            const vectors = try a.alloc([]f32, batch);
-            var copied_vectors: usize = 0;
-            errdefer {
-                for (vectors[0..copied_vectors]) |vector| a.free(vector);
-                a.free(vectors);
-            }
-            for (vectors, 0..) |*vector, index| {
-                vector.* = try a.dupe(f32, flat[index * options.dimensions ..][0..options.dimensions]);
-                copied_vectors += 1;
-            }
+            const flat = try stage.?.runResidentEmbeddingEncoder(a, cfg.resident orelse return error.UnsupportedEmbeddingGemma2Backend, batch_inputs.embeddings, batch_inputs.mask, batch, batch_inputs.sequence, options.dimensions, false);
+            const vectors = try takePooledRows(a, out, flat, batch, options.dimensions, false);
             if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
             return vectors;
         }
@@ -4109,7 +4064,7 @@ fn runResidentMediaBatchObservedUsing(a: std.mem.Allocator, cb: *const ComputeBa
     defer cb.free(output);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     const pool_started = mediaNow();
-    const vectors = try readPooledBatch(a, cb, output, batch, options.dimensions);
+    const vectors = try readPooledBatch(a, out, cb, output, batch, options.dimensions);
     if (options.timings) |t| t.pool_readback_ns += mediaNow() - pool_started;
     return vectors;
 }
@@ -4246,27 +4201,60 @@ fn packResidentMediaRowsPolicy(a: std.mem.Allocator, cb: *const ComputeBackend, 
     return .{ .embeddings = input, .mask = mask, .sequence = sequence };
 }
 
-fn readPooledBatch(a: std.mem.Allocator, cb: *const ComputeBackend, output: CT, batch: usize, dimensions: usize) ![][]f32 {
-    const data = try cb.toFloat32(output, a);
-    defer a.free(data);
-    if (data.len != batch * dimensions) return error.InvalidTensorShape;
-    const vectors = try a.alloc([]f32, batch);
+fn readPooledBatch(a: std.mem.Allocator, out: std.mem.Allocator, cb: *const ComputeBackend, output: CT, batch: usize, dimensions: usize) ![][]f32 {
+    return takePooledRows(a, out, try cb.toFloat32(output, a), batch, dimensions, true);
+}
+
+fn takePooledRows(source: std.mem.Allocator, out: std.mem.Allocator, data: []f32, batch: usize, dimensions: usize, comptime validate: bool) ![][]f32 {
+    var adopted = false;
+    defer if (!adopted) source.free(data);
+    if (data.len != try std.math.mul(usize, batch, dimensions)) return error.InvalidTensorShape;
+    const vectors = try out.alloc([]f32, batch);
     var initialized: usize = 0;
     errdefer {
-        for (vectors[0..initialized]) |vector| a.free(vector);
-        a.free(vectors);
+        for (vectors[0..initialized]) |vector| out.free(vector);
+        out.free(vectors);
     }
     for (vectors, 0..) |*vector, item| {
-        var nonzero = false;
-        for (data[item * dimensions ..][0..dimensions]) |value| {
-            if (!std.math.isFinite(value)) return error.InvalidEmbeddingDecisionOutput;
-            nonzero = nonzero or value != 0;
+        const row = data[item * dimensions ..][0..dimensions];
+        if (validate) {
+            var nonzero = false;
+            for (row) |value| {
+                if (!std.math.isFinite(value)) return error.InvalidEmbeddingDecisionOutput;
+                nonzero = nonzero or value != 0;
+            }
+            if (!nonzero) return error.InvalidEmbeddingDecisionOutput;
         }
-        if (!nonzero) return error.InvalidEmbeddingDecisionOutput;
-        vector.* = try a.dupe(f32, data[item * dimensions ..][0..dimensions]);
+        if (batch == 1 and source.vtable == out.vtable and source.ptr == out.ptr) {
+            vector.* = data;
+            adopted = true;
+        } else vector.* = try out.dupe(f32, row);
         initialized += 1;
     }
     return vectors;
+}
+
+test "pooled embedding rows adopt singleton storage and unwind partial publication" {
+    const a = std.testing.allocator;
+    const data = try a.dupe(f32, &.{ 0, 0 });
+    const singleton = try takePooledRows(a, a, data, 1, 2, false);
+    defer a.free(singleton);
+    defer a.free(singleton[0]);
+    try std.testing.expectEqual(data.ptr, singleton[0].ptr);
+    try std.testing.expectError(error.InvalidEmbeddingDecisionOutput, takePooledRows(a, a, try a.dupe(f32, &.{ 1, 0 }), 2, 1, true));
+    try std.testing.expectError(error.InvalidEmbeddingDecisionOutput, takePooledRows(a, a, try a.dupe(f32, &.{std.math.nan(f32)}), 1, 1, true));
+    try std.testing.expectError(error.InvalidTensorShape, takePooledRows(a, a, try a.dupe(f32, &.{1}), 1, 2, false));
+    const Case = struct {
+        fn run(out: std.mem.Allocator) !void {
+            const source = std.testing.allocator;
+            const rows = try takePooledRows(source, out, try source.dupe(f32, &.{ 1, 2, 3, 4 }), 2, 2, true);
+            defer out.free(rows);
+            defer for (rows) |row| out.free(row);
+            try std.testing.expectEqualSlices(f32, &.{ 1, 2 }, rows[0]);
+            try std.testing.expectEqualSlices(f32, &.{ 3, 4 }, rows[1]);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Case.run, .{});
 }
 
 fn poolResidentBatch(a: std.mem.Allocator, cb: *const ComputeBackend, output: @import("../ops/ops.zig").CT, mask: []const i64, batch: usize, sequence: usize, dimensions: usize) ![][]f32 {
@@ -4351,7 +4339,7 @@ fn runPreparedBatchTimed(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: e
         try retainPackedPhase(permit, rows.len, packed_rows);
         const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, packed_rows.embeddings, packed_rows.mask, rows.len, packed_rows.sequence, options.dimensions, true);
         defer cb.free(output);
-        return readPooledBatch(a, cb, output, rows.len, options.dimensions);
+        return readPooledBatch(a, a, cb, output, rows.len, options.dimensions);
     }
     const started = mediaNow();
     const batch_inputs = try packPreparedGroups(a, rows);
@@ -4366,7 +4354,7 @@ fn runPreparedBatchTimed(a: std.mem.Allocator, cb: *const ComputeBackend, cfg: e
     defer cb.free(output);
     if (options.timings) |t| t.encoder_ns += mediaNow() - encoder_started;
     const pool_started = mediaNow();
-    const vectors = try readPooledBatch(a, cb, output, rows.len, options.dimensions);
+    const vectors = try readPooledBatch(a, a, cb, output, rows.len, options.dimensions);
     if (options.timings) |t| t.pool_readback_ns += mediaNow() - pool_started;
     return vectors;
 }
@@ -4583,7 +4571,7 @@ pub fn preparedTexts(cb: *const ComputeBackend, a: std.mem.Allocator, cfg: encod
     defer cb.free(input);
     const output = try encoder.forwardPackedPooledEmbeddingsCT(cb, a, cfg, input, mask, batch, sequence, dimensions, compact_input);
     defer cb.free(output);
-    return readPooledBatch(a, cb, output, batch, dimensions);
+    return readPooledBatch(a, a, cb, output, batch, dimensions);
 }
 
 test "embeddinggemma2 grouped tokenization rejects overflow without truncating" {

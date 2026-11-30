@@ -163,16 +163,19 @@ pub const ByteSpan = struct {
 
 /// A fixed set of disjoint command workspace ranges. Preserve CUDA allocation
 /// alignment for consumers such as cuBLASLt, including when binding a subarena.
-pub fn WorkspaceLayout(comptime Role: type) type {
+pub fn WorkspaceLayout(comptime roles: anytype) type {
+    const named = @TypeOf(roles) == type;
+    const count = if (named) std.enums.values(roles).len else roles;
+    const Lengths = if (named) std.EnumArray(roles, usize) else [count]usize;
     return struct {
-        spans: std.EnumArray(Role, ByteSpan),
+        spans: [count]ByteSpan,
         bytes: usize,
         const Self = @This();
-        const Views = [std.enums.values(Role).len]DeviceBuffer;
+        const Views = [count]DeviceBuffer;
 
-        pub fn init(lengths: std.EnumArray(Role, usize)) !Self {
+        pub fn init(lengths: Lengths) !Self {
             var result: Self = .{ .spans = undefined, .bytes = 0 };
-            for (&result.spans.values, lengths.values) |*span, length| {
+            for (&result.spans, if (named) lengths.values else lengths) |*span, length| {
                 span.* = if (length == 0) .{} else try ByteSpan.append(&result.bytes, length, DeviceBuffer.allocation_alignment);
             }
             return result;
@@ -181,7 +184,7 @@ pub fn WorkspaceLayout(comptime Role: type) type {
         pub fn bind(self: *const Self, backing: DeviceBuffer) !Views {
             if (backing.len < self.bytes or backing.ptr % DeviceBuffer.allocation_alignment != 0) return error.InvalidShape;
             var views: Views = undefined;
-            for (&views, self.spans.values) |*view, span| view.* = try span.view(backing);
+            for (&views, self.spans) |*view, span| view.* = try span.view(backing);
             return views;
         }
     };

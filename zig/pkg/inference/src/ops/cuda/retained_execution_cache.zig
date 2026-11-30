@@ -222,7 +222,7 @@ pub fn Program(comptime Recipe: type) type {
             pub fn bytes(self: *const Arena) usize {
                 var total: usize = 0;
                 for (self.buffers) |b| {
-                    if (self.kind == .vision and b.allocation_bytes != 0) return b.allocation_bytes;
+                    if (self.kind != .audio and b.allocation_bytes != 0) return b.allocation_bytes;
                     total += b.len;
                 }
                 return total;
@@ -232,26 +232,28 @@ pub fn Program(comptime Recipe: type) type {
                 errdefer for (&self.buffers) |*part| {
                     _ = part.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
                 };
-                if (self.kind == .vision) {
-                    const layout = try prepared.Arena.visionLayout(request.sizes);
-                    if (layout.bytes == 0) return;
-                    var bank = try Buffer.allocWithPurpose(ctx, layout.bytes, .model_cache);
-                    errdefer _ = bank.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-                    self.buffers = try layout.bind(bank);
-                    // The first nonempty span starts at offset zero. It retains
-                    // the ledger token and full allocation size for retirement.
-                    for (&self.buffers) |*part| {
-                        if (part.len == 0) continue;
-                        bank.len = part.len;
-                        part.* = bank;
-                        break;
+                if (self.kind != .audio) {
+                    const layout = try prepared.Arena.privateLayout(request.sizes);
+                    if (layout.bytes != 0) {
+                        var bank = try Buffer.allocWithPurpose(ctx, layout.bytes, .model_cache);
+                        errdefer _ = bank.freeChecked(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+                        self.buffers = try layout.bind(bank);
+                        // The first nonempty span starts at offset zero. It retains
+                        // the ledger token and full allocation size for retirement.
+                        for (&self.buffers) |*part| {
+                            if (part.len == 0) continue;
+                            bank.len = part.len;
+                            part.* = bank;
+                            break;
+                        }
                     }
-                } else {
-                    for (&self.buffers, request.sizes) |*part, size| part.* = try Buffer.allocWithPurpose(ctx, size, .model_cache);
                     if (self.kind == .encoder) {
                         self.logical_upload = try std.heap.smp_allocator.create(LogicalUpload);
                         self.logical_upload.?.* = .{};
                     }
+                } else {
+                    // The retained audio output transfers its own allocation and quota.
+                    for (&self.buffers, request.sizes) |*part, size| part.* = try Buffer.allocWithPurpose(ctx, size, .model_cache);
                 }
             }
             pub const GraphAction = enum { eager, capture, replay };

@@ -8131,7 +8131,7 @@ pub const CudaCompute = struct {
     fn encoderGraphRouteState(self: *const CudaCompute) @import("../../backends/embedding_gemma2_cuda.zig").EncoderRouteState {
         return .{ .cudnn_enabled = platform.env.getenvBoolDefault("ANTFLY_INFERENCE_CUDA_EMBEDDING_GEMMA2_CUDNN", true), .cudnn_unavailable = self.embedding_gemma2_cudnn_unavailable, .cudnn_initialized = self.embedding_gemma2_cudnn != null, .scratch_bytes = self.embedding_gemma2_cudnn_attention_scratch.buffer.len, .scratch_limit = if (self.run_budget) |budget| budget.limits.scratch_limit_bytes else 0, .matmul_arithmetic = self.embedding_gemma2_policy.matmul_arithmetic, .matmul_workspace_bytes = self.embedding_gemma2_policy.matmul_arithmetic.workspaceBytes(self.ctx.info.compute_major) catch 0 };
     }
-    fn encoderArenaRequest(self: *const CudaCompute, config: embedding_gemma2_model.Config, batch: usize, encoder_sequence: usize, source_sequence: usize, source_mask_kind: u8) !CacheFunding.Request {
+    fn encoderArenaRequest(self: *const CudaCompute, config: embedding_gemma2_model.Config, batch: usize, encoder_sequence: usize, source_sequence: usize, source_mask_kind: u8, reserve_prefix: bool) !CacheFunding.Request {
         const policy = self.embeddingGemma2Policy(.encoder, batch, source_sequence);
         const rows = try std.math.mul(usize, batch, encoder_sequence);
         const hidden: usize = config.hidden_size;
@@ -8139,7 +8139,7 @@ pub const CudaCompute = struct {
         const row_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, @max(intermediate, 2048)), 2);
         const joined = try std.math.mul(usize, try std.math.mul(usize, rows, @max(4096, try std.math.mul(usize, intermediate, 2))), 2);
         const hidden_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, hidden), 2);
-        const attention_workspace = try self.encoderAttentionWorkspaceBytes(config, batch, encoder_sequence, source_sequence, source_mask_kind, true);
+        const attention_workspace = try self.encoderAttentionWorkspaceBytes(config, batch, encoder_sequence, source_sequence, source_mask_kind, reserve_prefix);
         return .{ .arena = .{ .kind = .encoder, .batch = batch, .sequence = encoder_sequence, .mask_kind = if (encoder_sequence != source_sequence and source_mask_kind == 0) @as(u8, 1) else source_mask_kind, .sizes = .{
             try @import("../../backends/embedding_gemma2_cuda.zig").encoderMaskBytes(rows), try std.math.mul(usize, batch, 4),                                              hidden_bytes,                                                                                                    hidden_bytes,
             row_bytes,                                                                      row_bytes,                                                                      row_bytes,                                                                                                       try checkedAdd(row_bytes, attention_workspace),
@@ -8163,7 +8163,7 @@ pub const CudaCompute = struct {
         const actual_sequence = try self.encoderCacheSequence(config, batch, sequence);
         if (!policy.graph_replay or batch > 4 or try std.math.mul(usize, batch, actual_sequence) > 4096) return null;
         const source_mask_kind = try encoderSourceMaskKind(mask, batch, sequence);
-        return try self.encoderArenaRequest(config, batch, actual_sequence, sequence, source_mask_kind);
+        return try self.encoderArenaRequest(config, batch, actual_sequence, sequence, source_mask_kind, true);
     }
     /// Complete backbone phase inventory, including packed weights when graph
     /// replay is disabled. Direct projection caches use the FIRST weight key;
@@ -8583,7 +8583,10 @@ pub const CudaCompute = struct {
 
     /// Zero-filled typed composition storage. BF16 media copies round at the
     /// same boundary previously applied to the completed F32 composition.
-    pub fn embeddingGemma2Composition(self: *CudaCompute, rows: usize) !CT {
+    pub fn embeddingGemma2Composition(cb: *const ops.ComputeBackend, rows: usize) !CT {
+        if (!acceptsPhysicalImplementation(cb.vtable)) return error.UnsupportedEmbeddingStage;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.capability_profile != .embedding_gemma2) return error.UnsupportedEmbeddingStage;
         const result = try self.createEmbeddingGemma2Tensor(&.{ @intCast(rows), 512 }, .bf16);
         errdefer freeTensor(self, result);
         errdefer self.ctx.synchronize() catch {};
@@ -8748,54 +8751,34 @@ pub const CudaCompute = struct {
                 std.log.info("native_vendor_operation provider=cudnn operation=convolution successful_sdk_calls_total={} f16_calls_total={} bf16_calls_total={} backend_graph_calls_total={} bias_add_calls_total={} explicit_workspace_peak_bytes={} internal_workspace_bytes=unavailable gpu_kernel_count=unavailable", .{ vendor.calls, vendor.f16_calls, vendor.bf16_calls, vendor.graph_calls, vendor.bias_calls, vendor.workspace_peak_bytes });
             }
         };
-        var owned = std.ArrayListUnmanaged(buffer_mod.DeviceBuffer).empty;
-        defer {
-            for (owned.items) |*b| releaseDeviceBuffer(self, b);
-            owned.deinit(allocator);
-        }
-        // Every request allocation below may be referenced by queued driver
-        // work. Declared after cleanup so LIFO drains before buffers are freed.
-        errdefer self.ctx.synchronize() catch {};
-        const allocBuf = struct {
-            fn f(list: *std.ArrayListUnmanaged(buffer_mod.DeviceBuffer), a: std.mem.Allocator, compute: *CudaCompute, bytes: usize) !buffer_mod.DeviceBuffer {
-                var b = try allocDeviceBuffer(compute, bytes);
-                errdefer releaseDeviceBuffer(compute, &b);
-                try list.append(a, b);
-                return b;
-            }
-        }.f;
-        const weight = struct {
-            fn f(c: *CudaCompute, name: []const u8) !buffer_mod.DeviceBuffer {
-                return c.embeddingGemma2Bf16Weight(name);
-            }
-        }.f;
-        const view = struct {
-            fn f(b: buffer_mod.DeviceBuffer, off: usize, len: usize) !buffer_mod.DeviceBuffer {
-                if (off > b.len or len > b.len - off) return error.InvalidCudaState;
-                return .{ .ptr = b.ptr + off, .len = len };
-            }
-        }.f;
         var host_lengths: [32]i32 = undefined;
         const prefix_mask = !all_attention_tokens_valid and batch <= host_lengths.len and
             cudnn_sdpa_mod.rightPaddedLengths(encoder_attention_mask, batch, encoder_sequence, host_lengths[0..batch]);
-        const joined_bytes = rows * @max(4096, intermediate * 2) * 2;
         const source_mask_kind = try encoderSourceMaskKind(attention_mask, batch, sequence);
-        const cache_request = try self.encoderArenaRequest(config, batch, encoder_sequence, sequence, source_mask_kind);
-        const arena = if (policy.graph_replay and batch <= 4 and rows <= 4096)
-            try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, cache_request.arena)
-        else
-            null;
+        const retainable = policy.graph_replay and batch <= 4 and rows <= 4096;
+        var workspace = (try self.encoderArenaRequest(config, batch, encoder_sequence, sequence, source_mask_kind, retainable)).arena;
+        const arena = if (retainable) try self.embedding_gemma2_execution.bindArenaRequest(&self.ctx, workspace) else null;
         defer if (arena) |entry| entry.noteUse(&self.ctx);
-        const mask = if (arena) |entry| entry.buffers[0] else try allocBuf(&owned, allocator, self, try @import("../../backends/embedding_gemma2_cuda.zig").encoderMaskBytes(rows));
+        var eager: buffer_mod.DeviceBuffer = .{};
+        defer releaseDeviceBuffer(self, &eager);
+        const buffers = if (arena) |entry| entry.buffers else uncached: {
+            if (retainable) workspace.sizes[7] = try checkedAdd(workspace.sizes[4], try self.encoderAttentionWorkspaceBytes(config, batch, encoder_sequence, sequence, source_mask_kind, false));
+            if (!prefix_mask) workspace.sizes[1] = 0;
+            const layout = try CacheFunding.Arena.privateLayout(workspace.sizes);
+            eager = try allocOperationScratch(self, layout.bytes);
+            break :uncached try layout.bind(eager);
+        };
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        const mask = buffers[0];
         try copyFromHostTracked(self, mask, std.mem.sliceAsBytes(encoder_attention_mask));
         // cuDNN's padding descriptors consume one INT32 valid-prefix length
         // per row. Keep holes and left padding on the general masked kernels.
         var sequence_lengths: buffer_mod.DeviceBuffer = .{};
         if (prefix_mask) {
-            sequence_lengths = if (arena) |entry| entry.buffers[1] else try allocBuf(&owned, allocator, self, batch * @sizeOf(i32));
+            sequence_lengths = buffers[1];
             try copyFromHostTracked(self, sequence_lengths, std.mem.sliceAsBytes(host_lengths[0..batch]));
         }
-        const immutable = if (arena) |entry| entry.buffers[2] else try allocBuf(&owned, allocator, self, rows * hidden * 2);
+        const immutable = buffers[2];
         switch (encoder_input) {
             .resident_embeddings => |tensor| {
                 const source_tensor = tensorFromCt(tensor);
@@ -8805,39 +8788,39 @@ pub const CudaCompute = struct {
                 // F32 staging allocation and a subsequent full conversion.
                 if (encoder_sequence != sequence) try self.kernels.launchFillF32(&self.ctx, immutable, rows * hidden / 2, 0);
                 for (0..batch) |bi| {
-                    const dst = try view(immutable, bi * encoder_sequence * hidden * 2, sequence * hidden * 2);
-                    const src = try view(source_tensor.buffer, bi * row_bytes, row_bytes);
+                    const dst = try immutable.borrowRange(bi * encoder_sequence * hidden * 2, sequence * hidden * 2);
+                    const src = try source_tensor.buffer.borrowRange(bi * row_bytes, row_bytes);
                     if (source_tensor.dtype == .bf16) try copyFromDeviceTracked(self, dst, src, sequence * hidden * 2) else try self.kernels.launchF32ToBf16(&self.ctx, dst, src, sequence * hidden);
                 }
             },
             .token_ids => |ids| {
                 if (ids.len != rows) return error.InvalidEmbeddingGemma2Shape;
-                const idbuf = try allocBuf(&owned, allocator, self, rows * 8);
+                const idbuf = try buffers[4].borrowRange(0, rows * 8);
                 try copyFromHostTracked(self, idbuf, std.mem.sliceAsBytes(ids));
-                try module.launchLookup(&self.ctx, immutable, try weight(self, embedding_gemma2_arch.WeightNames.token_embedding), idbuf, @intCast(rows), config.vocab_size, @intCast(hidden), 22.625);
+                try module.launchLookup(&self.ctx, immutable, try self.embeddingGemma2Bf16Weight(embedding_gemma2_arch.WeightNames.token_embedding), idbuf, @intCast(rows), config.vocab_size, @intCast(hidden), 22.625);
             },
             .input_embeddings => |values| {
                 if (values.len != rows * hidden) return error.InvalidEmbeddingGemma2Shape;
-                const f32buf = try allocBuf(&owned, allocator, self, values.len * 4);
+                const f32buf = try buffers[4].borrowRange(0, values.len * 4);
                 try copyFromHostTracked(self, f32buf, std.mem.sliceAsBytes(values));
                 try self.kernels.launchF32ToBf16(&self.ctx, immutable, f32buf, values.len);
             },
         }
-        const hidden_buf = if (arena) |entry| entry.buffers[3] else try allocBuf(&owned, allocator, self, rows * hidden * 2);
-        try hidden_buf.copyFromDevice(&self.ctx, immutable, rows * hidden * 2);
-        // Reused arena slices. Q/K/V maxima are 2048/1024 elements per row.
-        const a = if (arena) |entry| entry.buffers[4] else try allocBuf(&owned, allocator, self, rows * @max(intermediate, 2048) * 2);
-        const bbuf = if (arena) |entry| entry.buffers[5] else try allocBuf(&owned, allocator, self, rows * @max(intermediate, 2048) * 2);
-        const c = if (arena) |entry| entry.buffers[6] else try allocBuf(&owned, allocator, self, rows * @max(intermediate, 2048) * 2);
-        const d_base_bytes = try checkedMul(try checkedMul(rows, @max(intermediate, 2048)), 2);
-        const attention_workspace_bytes = try self.encoderAttentionWorkspaceBytes(config, batch, encoder_sequence, sequence, source_mask_kind, arena != null);
-        const d = if (arena) |entry| entry.buffers[7] else try allocBuf(&owned, allocator, self, try checkedAdd(d_base_bytes, attention_workspace_bytes));
-        const attention_workspace = try view(d, d_base_bytes, attention_workspace_bytes);
-        const joined = if (arena) |entry| entry.buffers[8] else if (policy.packed_projections) try allocBuf(&owned, allocator, self, joined_bytes) else buffer_mod.DeviceBuffer{};
-        const full = if (arena) |entry| entry.buffers[9] else try allocBuf(&owned, allocator, self, batch * config.outputDim() * 4);
-        const ple = if (arena) |entry| entry.buffers[10] else try allocBuf(&owned, allocator, self, try @import("../../backends/embedding_gemma2_cuda.zig").encoderPleBytes(rows, hidden, config.num_hidden_layers));
+        try buffers[3].copyFromDevice(&self.ctx, immutable, immutable.len);
         const attention_source = @import("../../backends/embedding_gemma2_cuda.zig").AttentionSource{ .sequence = sequence, .all_valid = source_mask_kind == 0, .mask_kind = source_mask_kind };
-        const logical_metadata = if (arena != null) try view(mask, rows * 8, 8) else buffer_mod.DeviceBuffer{};
+        const logical_metadata = if (arena != null) try mask.borrowRange(rows * 8, 8) else buffer_mod.DeviceBuffer{};
+        const invocation = @import("../../backends/embedding_gemma2_cuda.zig").EncoderInvocation{
+            .policy = policy,
+            .config = config,
+            .batch = batch,
+            .sequence = encoder_sequence,
+            .source = attention_source,
+            .buffers = buffers,
+            .lengths = sequence_lengths,
+            .attention_workspace = try buffers[7].borrowRange(buffers[4].len, buffers[7].len - buffers[4].len),
+            .logical_metadata = logical_metadata,
+            .control = control,
+        };
         if (arena) |entry| {
             // No captured host copy; update the retained device record before
             // graph selection/capture using the actual Arena-owned host cell.
@@ -8859,42 +8842,43 @@ pub const CudaCompute = struct {
                 if (replay) {
                     try entry.launch(&self.ctx);
                     self.stats.cuda_graph_capture_replays += 1;
-                } else try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+                } else try invocation.run(EncoderOperations, self, module);
                 replay_sample = replay;
             } else if (graph_action == .capture) capture: {
                 self.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED) catch {
                     entry.disabled = true;
-                    try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+                    try invocation.run(EncoderOperations, self, module);
                     break :capture;
                 };
                 self.stats.cuda_graph_capture_begins += 1;
-                @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control) catch |err| {
+                invocation.run(EncoderOperations, self, module) catch |err| {
                     graph_mod.discardRecording(&self.ctx);
                     entry.captureFailed(err);
                     if (err == error.Cancelled or err == error.Timeout) return err;
                     // Capture records rather than executes these layers. A
                     // backend which declines capture can still run eagerly.
-                    try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+                    try invocation.run(EncoderOperations, self, module);
                     break :capture;
                 };
                 entry.graph = graph_mod.endCaptureExec(&self.ctx) catch {
                     entry.disabled = true;
-                    try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+                    try invocation.run(EncoderOperations, self, module);
                     break :capture;
                 };
                 self.stats.cuda_graph_capture_instantiates += 1;
                 try entry.launch(&self.ctx);
             } else {
-                try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+                try invocation.run(EncoderOperations, self, module);
                 entry.warm = true;
                 entry.setAttentionWorkspaces(self.embedding_gemma2_cudnn_attention_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.buffer.ptr, self.embedding_gemma2_global_scratch.generation, self.cublaslt_workspace_scratch.buffer.ptr);
                 entry.weight_generation = self.embedding_gemma2_execution.weight_generation;
             }
-        } else try @import("../../backends/embedding_gemma2_cuda.zig").runEncoder(EncoderOperations, self, module, policy, config, batch, encoder_sequence, sequence, source_mask_kind == 0, mask, sequence_lengths, immutable, hidden_buf, a, bbuf, c, d, joined, ple, full, attention_workspace, logical_metadata, control);
+        } else try invocation.run(EncoderOperations, self, module);
         if (arena) |entry| @import("../../backends/embedding_gemma2_cuda.zig").noteAttentionSource(entry, attention_source, config, policy, self.encoderGraphRouteState());
         if (control) |value| try value.check();
+        const full = buffers[9];
         const compact = if (requested_dim == config.outputDim()) full else compact: {
-            const output = try allocBuf(&owned, allocator, self, batch * requested_dim * 4);
+            const output = try buffers[4].borrowRange(0, batch * requested_dim * 4);
             try self.kernels.launchSliceLastDimF32(&self.ctx, output, full, batch, config.outputDim(), 0, requested_dim);
             break :compact output;
         };
@@ -32950,7 +32934,7 @@ fn runEmbeddingGemma2VisionTowerImpl(ctx: *anyopaque, input_ct: CT, logical_sequ
     var eager: buffer_mod.DeviceBuffer = .{};
     defer releaseDeviceBuffer(self, &eager);
     const buffers = try workspace.layout.bind(if (arena) |entry| entry.buffers else uncached: {
-        const layout = try CudaCompute.CacheFunding.Arena.visionLayout(workspace.request.sizes);
+        const layout = try CudaCompute.CacheFunding.Arena.privateLayout(workspace.request.sizes);
         eager = try allocOperationScratch(self, layout.bytes);
         break :uncached try layout.bind(eager);
     });
@@ -41814,11 +41798,11 @@ test "embeddinggemma2 CUDA BF16 composition converts media and preserves zero pa
     for (&values, 0..) |*x, i| x.* = @sin(@as(f32, @floatFromInt(i)) * 0.013);
     const source = try cb.fromFloat32Shape(&values, &.{ 3, 512 });
     defer cb.free(source);
-    const result = try compute.embeddingGemma2Composition(6);
+    const result = try CudaCompute.embeddingGemma2Composition(&cb, 6);
     defer cb.free(result);
     try std.testing.expectEqual(tensor_mod.DType.bf16, tensorFromCt(result).dtype);
     try std.testing.expect(try cb.copyRows2D(a, result, 1, source, 0, 3, 512));
-    const cohort_rows = try compute.embeddingGemma2Composition(8);
+    const cohort_rows = try CudaCompute.embeddingGemma2Composition(&cb, 8);
     defer cb.free(cohort_rows);
     try std.testing.expect(try cb.copyRows2D(a, cohort_rows, 2, result, 0, 6, 512));
     const actual = try a.alloc(u16, 8 * 512);
