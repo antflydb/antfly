@@ -12159,7 +12159,7 @@ pub const AntflyApiHandler = struct {
         if (try self.acquirePublicOperation(ctx, "countEnrichmentOutputs")) |response| return response;
         defer self.releasePublicOperation("countEnrichmentOutputs");
         const reads = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 503, "range owners unavailable");
-        const body = @import("enrichment_counts.zig").collect(alloc, self.api_server.source, reads, binding.physical, body_data) catch |err| switch (err) {
+        const body = @import("enrichment_counts.zig").collect(alloc, self.api_server.source, reads, binding.physical, binding.table_id, body_data, operationContext(ctx, identity)) catch |err| switch (err) {
             error.InvalidArgument => return jsonErrorResponse(ctx, 400, "limit must be between 1 and 100000"),
             error.TableNotFound => return jsonErrorResponse(ctx, 404, "not found"),
             error.RelationalTableUnsupported => return jsonErrorResponse(ctx, 400, "relational tables have no enrichment outputs"),
