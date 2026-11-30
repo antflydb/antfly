@@ -1111,6 +1111,10 @@ pub const ResourceManager = struct {
     memory: MutableMemory,
     latency_sensitive_derived_replay_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     latency_sensitive_derived_replay_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
+    /// Permanent owner teardown. Optional physical staging can abandon its
+    /// unpublished output while WAL flushes and manifest installation drain.
+    physical_maintenance_stopping: std.atomic.Value(bool) = .init(false),
+
     foreground_query_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_query_quiet_until_ns: @import("antfly_platform").atomic.Value(u64) = .init(0),
     foreground_write_sessions: @import("antfly_platform").atomic.Value(u64) = .init(0),

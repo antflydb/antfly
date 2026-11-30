@@ -5029,9 +5029,10 @@ pub const IndexManager = struct {
         var opened = try current.opened.clone(build_alloc);
         defer opened.deinit();
         if (builtin.is_test) if (test_before_vector_block_primary_snapshot_build) |hook| try hook.call(hook.ctx);
-        var build = (try opened.stageDeltasToBaseWithShardCount(
+        var build = (try opened.stageDeltasToBaseCancellable(
             (vector_block_store_mod.BaseBuildOptions{}).shard_count,
             (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
+            if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
         )) orelse return false;
         defer build.deinit();
 

@@ -35178,6 +35178,7 @@ pub const DB = struct {
     fn independentSourceRecoveryCancelled(ptr: *anyopaque) bool {
         const self: *DB = @ptrCast(@alignCast(ptr));
         return self.independent_maintenance.stopping.load(.acquire) or
+            (if (self.core.index_manager.resource_manager) |manager| manager.physical_maintenance_stopping.load(.acquire) else false) or
             !replicationWriteGateAllowsBackgroundWork(self.local_execution.replication_write_gate);
     }
     fn independentMaintenanceFailed(ptr: *anyopaque, work: independent_maintenance.Owner.Work) void {
