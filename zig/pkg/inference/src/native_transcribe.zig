@@ -474,13 +474,29 @@ test "Whisper CUDA checkpoint transcribes English with reusable model state" {
     const audio_data = try c_file.readFile(a, std.mem.span(audio_path));
     defer a.free(audio_data);
     pipeline.execution_control = .{ .io = std.testing.io, .native_call_policy = .in_process };
+    var expected_text: ?[]u8 = null;
+    defer if (expected_text) |text| a.free(text);
     for (0..5) |_| {
         var result = try pipeline.transcribe(audio_data);
         defer result.deinit();
         for ([_][]const u8{ "quick", "brown", "fox", "lazy", "dog" }) |word|
             try std.testing.expect(std.mem.indexOf(u8, result.text, word) != null);
         try writeResultJson(a, std.mem.span(model_dir), result.text, result.language, result.timing);
+        if (expected_text == null) expected_text = try a.dupe(u8, result.text);
     }
+    var cpu_sessions = backends.SessionManager.initWithIo(a, std.testing.io);
+    cpu_sessions.native_call_policy = .in_process;
+    cpu_sessions.process_termination_available = false;
+    configureBackendPreference(&cpu_sessions, .native);
+    var cpu_manager = model_manager_mod.ModelManager.init(a, cpu_sessions);
+    defer cpu_manager.deinit();
+    const cpu_model = try cpu_manager.loadFromDir(std.mem.span(model_dir));
+    try std.testing.expectEqual(backends.BackendType.native, cpu_model.session.backend());
+    pipeline.encoder = cpu_model.session;
+    try std.testing.expect(@import("execution/architecture_session.zig").IncrementalDecoderAdapter.qualify(pipeline.encoder, pipeline.decoder) != null);
+    var mixed = try pipeline.transcribe(audio_data);
+    defer mixed.deinit();
+    try std.testing.expectEqualStrings(expected_text.?, mixed.text);
 }
 
 test "task CLI accepts explicit PJRT device precision and memory policy" {

@@ -76130,6 +76130,10 @@ size_t antfly_metal_standalone_allocation_bytes(void *device_handle, size_t byte
 }
 // Host-initialized banks may use direct Shared writes only on a unified-memory
 // device. Discrete/managed devices keep their existing Private+staging policy.
+bool antfly_metal_runtimes_share_device(const termite_metal_decode_runtime *a, const termite_metal_decode_runtime *b) {
+    return a != NULL && b != NULL && a->device != nil && a->device == b->device;
+}
+
 bool antfly_metal_host_input_shared_supported(termite_metal_decode_runtime *r) {
     return r && r->device && r->device.hasUnifiedMemory;
 }

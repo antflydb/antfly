@@ -71,7 +71,8 @@ pub fn supportsAssignedDescriptor(descriptor: *const ops.kernel_descriptor.Descr
             if (norm.dim == 0 or descriptor.output_shape.dim(rank - 1) != norm.dim or
                 descriptor.input_shapes[1].rank() != 1 or descriptor.input_shapes[1].numElements().? != norm.dim) return false;
             switch (norm.kind) {
-                .rms => if (rank != 2) return false,
+                .rms => if (!descriptor.input_shapes[0].eq(descriptor.output_shape) or
+                    descriptor.elements() / norm.dim > std.math.maxInt(u32)) return false,
                 .layer => if (!descriptor.input_shapes[0].eq(descriptor.output_shape) or
                     descriptor.elements() / norm.dim > std.math.maxInt(u32) or
                     descriptor.input_shapes[2].rank() != 1 or descriptor.input_shapes[2].numElements().? != norm.dim) return false,
@@ -9824,6 +9825,25 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var cloned = try metal_tensor.retainedView(0, byte_len, shape);
         errdefer self.retireTemporaryWorkspaceValue(&cloned);
         return self.ctFromOwnedMetalTensor(cloned);
+    }
+
+    pub fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend) bool {
+        if (!isCanonicalVTable(to.vtable) or !isCanonicalVTable(source.vtable)) return false;
+        const receiver: *MetalCompute = @ptrCast(@alignCast(to.ptr));
+        const producer: *MetalCompute = @ptrCast(@alignCast(source.ptr));
+        return metal_runtime.antfly_metal_runtimes_share_device(receiver.provider_impl.raw_decode_runtime, producer.provider_impl.raw_decode_runtime);
+    }
+
+    pub fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
+        if (!canCopyPeerStage(to, source)) return false;
+        const self: *MetalCompute = @ptrCast(@alignCast(to.ptr));
+        const other: *MetalCompute = @ptrCast(@alignCast(source.ptr));
+        const src = denseDeviceF32(value) orelse return false;
+        const dst = (try self.projectionDestination(output)) orelse return false;
+        if (src.device.?.ref.runtime != @as(?*anyopaque, @ptrCast(other.provider_impl.raw_decode_runtime)) or
+            !std.mem.eql(i32, src.shape(), dst.shape()) or !dst.hasPhysicalLease()) return false;
+        try src.copyIntoFreshPeer(dst);
+        return true;
     }
 
     fn copyTensorFromBackendOp(
@@ -42323,7 +42343,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             input.shape_buf[0] = input.shape_buf[1];
             input.shape_buf[1] = input.shape_buf[2];
         }
-        if (!try metal_runtime.decoderRuntimeApplyLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)) return error.PreparedDenseProjectionChanged;
+        if (!try metal_runtime.decoderRuntimeApplyAssignedLinearDeviceInto(self.provider_impl, slot, input, dims.rows, dims.in_dim, dims.out_dim, output.*)) return error.PreparedDenseProjectionChanged;
         output.invalidateHostMirror();
         return true;
     }
@@ -42944,9 +42964,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     fn materializesOutputOp(_: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) bool {
-        // Assigned last-dimension broadcasts write dense output, unlike
-        // the inferred affine view. Contiguous slices retain zero-copy views.
-        return (descriptor.operation == .slice or descriptor.operation == .broadcast) and supportsAssignedDescriptor(descriptor);
+        // The assigned kernels publish dense results. Contiguous slices
+        // retain their views, and fused regions elide internal transposes.
+        return switch (descriptor.operation) {
+            .slice, .broadcast, .transpose => supportsAssignedDescriptor(descriptor),
+            else => false,
+        };
     }
 
     fn assignedKernelSupportedOp(_: *anyopaque, descriptor: *const ops.kernel_descriptor.Descriptor) bool {
@@ -56689,11 +56712,24 @@ test "Metal norm descriptors preserve prepared and F32 SIMD schedules and mutabl
 
     descriptor.operation.norm.kind = .rms;
     descriptor.input_count = 2;
+    const batched = try auditDeviceTensor(compute, &cb, &.{ 1, 2, 3, 5, 5, 1, 4, 7 }, &.{ 1, 2, 4 });
+    defer cb.free(batched);
+    const result = try auditDeviceTensor(compute, &cb, &.{ 0, 0, 0, 0, 0, 0, 0, 0 }, &.{ 1, 2, 4 });
+    defer cb.free(result);
+    var batched_descriptor = descriptor;
+    batched_descriptor.output_shape = Shape.init(.f32, &.{ 1, 2, 4 });
+    batched_descriptor.input_shapes[0] = batched_descriptor.output_shape;
     request.inputs = inputs[0..2];
     for ([_]bool{ false, true }) |strict_f32| {
         compute.require_f32_linears = strict_f32;
+        try std.testing.expect(try dispatch(cb.ptr, .{ .descriptor = &batched_descriptor, .inputs = &.{ batched, weight }, .output = result }));
+        const batched_values = try cb.toFloat32(result, a);
+        defer a.free(batched_values);
         const ordinary_rms = try cb.rmsNorm(input, weight, 4, 1e-5);
         defer cb.free(ordinary_rms);
+        const ordinary_values = try cb.toFloat32(ordinary_rms, a);
+        defer a.free(ordinary_values);
+        try std.testing.expectEqualSlices(f32, ordinary_values, batched_values);
         const before = metal_runtime_mod.antfly_metal_audio_norm_clamp_launches(compute.provider_impl.raw_decode_runtime);
         request.output = null;
         try std.testing.expect(try dispatch(cb.ptr, request));

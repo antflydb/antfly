@@ -4031,7 +4031,7 @@ pub const CudaCompute = struct {
             const WorkspaceScope = @import("../../execution/stream_workspace.zig").Scope;
             const capture = phase == .capture;
             const layout = owner.storage_layout orelse return error.InvalidExecutionPlan;
-            const check_declared_warmup = phase == .warm and layout.supportsDeclaredWarmup(self.head_destination != null) and
+            const check_declared_warmup = phase == .warm and layout.supportsDeclaredWarmup(self.head_destination != null, owner.attention_layers, owner.recurrent_layers) and
                 platform.env.getenvBoolDefault("ANTFLY_CUDA_LIGHTON_GRAPH_DECLARED_WARMUP", true);
             var scope: ?WorkspaceScope = if (capture)
                 self.capture_scope orelse return error.InvalidExecutionPlan
@@ -4102,7 +4102,7 @@ pub const CudaCompute = struct {
             } else {
                 const declared = check_declared_warmup and @import("bounded_decode_graph.zig").Module.finishDeclaredWarmup(
                     plan,
-                    scope.?.valid and matched_dispatch and owner.bound_recurrent_joined_projection_bytes != 0 and owner.attention_gates_in_place == owner.expected_attention_gates,
+                    scope.?.valid and matched_dispatch and owner.attention_gates_in_place == owner.expected_attention_gates,
                 );
                 owner.phase = if (declared) .capture else .learn;
                 self.launch_route = .warmed;
@@ -22993,22 +22993,24 @@ fn tensorCopySpan(tensor: *const CudaTensor) !buffer_mod.DeviceBuffer {
     return tensor.buffer.borrowRange(0, bytes);
 }
 
-fn copyTensorFromBackendOp(ctx: *anyopaque, source: *const ops.ComputeBackend, src_tensor_ct: CT) anyerror!?CT {
-    if (!acceptsPhysicalImplementation(source.vtable)) return null;
-    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    const src_self: *CudaCompute = @ptrCast(@alignCast(source.ptr));
-    const src_tensor = tensorFromCt(src_tensor_ct);
-    const span = try tensorCopySpan(src_tensor);
+/// Copy into the receiver's pre-admitted physical stage output. All device
+/// ordering, including recovery after a failed return fence, is shared with
+/// the ordinary allocating peer transfer.
+pub fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
+    const target = foreignTensorCopyTarget(to) orelse return false;
+    if (!target.matches(foreignTensorCopyTarget(source) orelse return false)) return false;
+    const src = tensorFromCt(value);
+    const dst = tensorFromCt(output);
+    if (src.dtype != .f32 or dst.dtype != .f32 or src.quant_type != null or dst.quant_type != null or
+        !sameShape(src.shape, dst.shape) or dst.physical_lease == null) return false;
+    const span = try tensorCopySpan(src);
+    const destination = try tensorCopySpan(dst);
+    if (destination.len != span.len) return error.InvalidTensorShape;
+    try copyPeerSpan(@ptrCast(@alignCast(to.ptr)), @ptrCast(@alignCast(source.ptr)), destination, span);
+    return true;
+}
 
-    const shape = try dupeShape(self.allocator, src_tensor.shape);
-    errdefer self.allocator.free(shape);
-    const tensor = try self.allocator.create(CudaTensor);
-    errdefer self.allocator.destroy(tensor);
-    var device = if (src_self == self)
-        try allocDeviceBuffer(self, span.len)
-    else
-        try allocRetainedDeviceBuffer(self, span.len);
-    errdefer discardUnpublishedDeviceBuffer(self, &device);
+fn copyPeerSpan(self: *CudaCompute, src_self: *CudaCompute, device: buffer_mod.DeviceBuffer, span: buffer_mod.DeviceBuffer) !void {
     if (src_self == self) {
         try copyFromDeviceTracked(self, device, span, span.len);
     } else {
@@ -23041,6 +23043,25 @@ fn copyTensorFromBackendOp(ctx: *anyopaque, source: *const ops.ComputeBackend, s
             self.stats.cross_backend_event_waits += 1;
         }
     }
+}
+
+fn copyTensorFromBackendOp(ctx: *anyopaque, source: *const ops.ComputeBackend, src_tensor_ct: CT) anyerror!?CT {
+    if (!acceptsPhysicalImplementation(source.vtable)) return null;
+    const self: *CudaCompute = @ptrCast(@alignCast(ctx));
+    const src_self: *CudaCompute = @ptrCast(@alignCast(source.ptr));
+    const src_tensor = tensorFromCt(src_tensor_ct);
+    const span = try tensorCopySpan(src_tensor);
+
+    const shape = try dupeShape(self.allocator, src_tensor.shape);
+    errdefer self.allocator.free(shape);
+    const tensor = try self.allocator.create(CudaTensor);
+    errdefer self.allocator.destroy(tensor);
+    var device = if (src_self == self)
+        try allocDeviceBuffer(self, span.len)
+    else
+        try allocRetainedDeviceBuffer(self, span.len);
+    errdefer discardUnpublishedDeviceBuffer(self, &device);
+    try copyPeerSpan(self, src_self, device, span);
 
     tensor.* = .{
         .buffer = device,

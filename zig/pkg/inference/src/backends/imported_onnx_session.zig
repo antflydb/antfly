@@ -1728,16 +1728,21 @@ fn runConcreteObservedWithOutputs(
     for (dynamic_inputs[0..imported_count]) |ri| {
         if (resident_inputs == null) self.cb.free(ri.value);
     }
+    return ownSharedOutputs(self.shared_backend_ctx, outputs, exec_result.allocator);
+}
+
+/// The shared context outlives every independently published stage output.
+pub fn ownSharedOutputs(shared: *SharedBackendContext, outputs: []ops_mod.CT, allocator: std.mem.Allocator) ResidentOutputs {
     return .{
         .outputs = outputs,
-        .backend = self.shared_backend_ctx.stableBackend(),
-        .backend_owner = self.shared_backend_ctx.retain(),
+        .backend = shared.stableBackend(),
+        .backend_owner = shared.retain(),
         .deinit_backend_owner = releaseResidentContext,
         .backend_owner_cleanup_services = if (comptime build_options.enable_metal)
-            if (self.shared_backend_ctx.ctx == .metal_hosted and self.shared_backend_ctx.ctx.metal_hosted.weight_store.tier_cache != null) &resident_context_cleanup_services else null
+            if (shared.ctx == .metal_hosted and shared.ctx.metal_hosted.weight_store.tier_cache != null) &resident_context_cleanup_services else null
         else
             null,
-        .allocator = exec_result.allocator,
+        .allocator = allocator,
     };
 }
 

@@ -1659,7 +1659,6 @@ pub const MetalPartitionExecutor = struct {
             }
             if (shouldDeferTransposeForLinearDot(graph, id, reachable, last_use)) {
                 const pending = required_deferrals orelse return .deferred_producer;
-                if (std.mem.indexOfScalar(NodeId, graph.outputs.items, id) != null) return .deferred_producer;
                 for (graph.nodes.items, reachable, 0..) |consumer, active, consumer_id| {
                     if (!active or std.mem.indexOfScalar(NodeId, consumer.getInputs(), id) == null) continue;
                     const consumer_node: NodeId = @intCast(consumer_id);
@@ -15289,6 +15288,8 @@ fn shouldDeferTransposeForLinearDot(
     };
     if (node.num_inputs == 0 or node.inputs[0] == null_node) return false;
     if (!transposeIsSimple2D(attrs, graph.node(node.inputs[0]).output_shape)) return false;
+    // Publication consumes the transposed layout independently of every dot.
+    if (std.mem.indexOfScalar(NodeId, graph.outputs.items, node_id) != null) return false;
     var compatible_consumers: usize = 0;
     var consumer_id: NodeId = 0;
     while (consumer_id < graph.nodeCount()) : (consumer_id += 1) {

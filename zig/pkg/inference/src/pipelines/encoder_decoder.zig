@@ -555,6 +555,57 @@ test "encoder decoder task shares actual resident and host route owner without c
         defer expected.deinit();
         try std.testing.expectEqualSlices(i32, &.{ 0, 1 }, actual.text_ids);
         try std.testing.expectEqualSlices(i32, expected.text_ids, actual.text_ids);
+        if (kind != .native) {
+            const independent = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer independent.close();
+            var peer = try stage_runtime.encode(a, encoder, independent, &.{pixels}, null, null);
+            defer peer.deinit(a);
+            try std.testing.expect(peer == .resident);
+            try std.testing.expectEqual(independent.shared_compute_context.?.stableBackend(), peer.resident.values.backend);
+            var peer_task = task;
+            peer_task.decoder = independent;
+            var peer_result = try peer_task.greedyDecodeOutputs(a, &peer, &.{1}, 1, false);
+            defer peer_result.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, peer_result.text_ids);
+
+            var controller = @import("../runtime/root.zig").tier.memory.AdmissionController{};
+            defer controller.deinit();
+            var budgeted = independent;
+            budgeted.run_admission = .{ .controller = &controller, .backend_class = .gpu, .limits = .{ .backend_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
+            try std.testing.expectError(error.ResourceLimitExceeded, stage_runtime.encode(a, encoder, budgeted, &.{pixels}, null, null));
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
+            budgeted.run_admission.?.limits.backend_limit_bytes = 1024 * 1024;
+            {
+                var retained = try stage_runtime.encode(a, encoder, budgeted, &.{pixels}, null, null);
+                defer retained.deinit(a);
+                try std.testing.expect(retained == .resident and retained.resident.values.resource_lease != null);
+                const bytes = retained.resident.values.resource_lease.?.amounts.backend_scratch_bytes;
+                try std.testing.expect(bytes > 0);
+                try std.testing.expectEqual(bytes, controller.snapshot().backend_scratch_bytes);
+            }
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
+
+            const cpu_decoder = try imported.createSessionWithOptions(a, decoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer cpu_decoder.close();
+            var downloaded = try stage_runtime.encode(a, encoder, cpu_decoder, &.{pixels}, null, null);
+            defer downloaded.deinit(a);
+            try std.testing.expect(downloaded == .resident);
+            try std.testing.expectEqual(cpu_decoder.shared_compute_context.?.stableBackend(), downloaded.resident.values.backend);
+            peer_task.decoder = cpu_decoder;
+            var cpu_result = try peer_task.greedyDecodeOutputs(a, &downloaded, &.{1}, 1, false);
+            defer cpu_result.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, cpu_result.text_ids);
+
+            const cpu_encoder = try imported.createSessionWithOptions(a, encoder_path, .native, .{ .graph_runtime_strategy = .compiled_preferred });
+            defer cpu_encoder.close();
+            var mixed = try stage_runtime.encode(a, cpu_encoder, decoder, &.{pixels}, null, null);
+            defer mixed.deinit(a);
+            try std.testing.expect(mixed == .resident);
+            try std.testing.expectEqual(decoder.shared_compute_context.?.stableBackend(), mixed.resident.values.backend);
+            var decoded = try task.greedyDecodeOutputs(a, &mixed, &.{1}, 1, false);
+            defer decoded.deinit();
+            try std.testing.expectEqualSlices(i32, expected.text_ids, decoded.text_ids);
+        }
         const Cancel = struct {
             fn check(_: ?*anyopaque) !void {
                 return error.Cancelled;

@@ -1471,8 +1471,15 @@ pub const MetalTensor = struct {
         const cross_queue = if (self.device) |source| source.ref.runtime != runtime else false;
         var dst = try deviceAllocateChecked(allocator, runtime, self.deviceByteLen(), mode, self.shape(), cross_queue, self.dtype);
         errdefer dst.deinit();
-        try self.copyIntoOnQueue(&dst, cross_queue);
+        try self.copyIntoFreshPeer(&dst);
         return dst;
+    }
+
+    /// Caller supplies a fresh destination whose previous queue has no writer.
+    pub fn copyIntoFreshPeer(self: *const MetalTensor, dst: *MetalTensor) !void {
+        const target = dst.device orelse return error.UnsupportedTensorType;
+        const cross_queue = if (self.device) |src| src.ref.runtime != target.ref.runtime else false;
+        return self.copyIntoOnQueue(dst, cross_queue);
     }
 
     fn copyIntoOnQueue(self: *const MetalTensor, dst: *MetalTensor, cross_queue: bool) !void {

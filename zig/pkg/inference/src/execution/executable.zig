@@ -4892,5 +4892,21 @@ test "planned Metal shared transpose publishes two assigned dot outputs" {
     } else {
         try std.testing.expect(published_pool.plan.allocationForSlot(published_slot.id) != null);
     }
-    try std.testing.expectEqual(@as(?@import("owned_coverage.zig").Reason, .deferred_producer), published_pool.cold_coverage_decline);
+    const published_routes = (try published_pool.prepareRoutes(&facts)) orelse return error.MissingPreparedKernelRoute;
+    defer published_routes.release();
+    try std.testing.expect(published_routes.pool.completeOwnedPayload() != null);
+    var escaped = try published.run(a, .{ .host_inputs = &inputs, .prepared_routes = published_routes, .output_placement = .producer, .activation_readbacks = .forbidden });
+    defer escaped.deinit(&published.runtime);
+    try std.testing.expectEqual(@as(usize, 3), escaped.outputs.len);
+    for (escaped.outputs[0..2], ordinary.outputs) |actual, expected| {
+        const result = try cb.toFloat32(actual, a);
+        defer a.free(result);
+        const reference = try cb.toFloat32(expected, a);
+        defer a.free(reference);
+        try std.testing.expectEqualSlices(f32, reference, result);
+    }
+    const matrix = try cb.toFloat32(escaped.outputs[2], a);
+    defer a.free(matrix);
+    try std.testing.expectEqual(@as(usize, 91), matrix.len);
+    for (matrix, 0..) |value, i| try std.testing.expectEqual(rows[2][(i % 13) * 7 + i / 13], value);
 }

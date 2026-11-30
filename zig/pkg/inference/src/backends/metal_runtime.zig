@@ -50931,6 +50931,7 @@ pub extern fn antfly_metal_audio_storage_admission(runtime: ?*RawMetalDecodeRunt
 
 pub extern fn antfly_metal_audio_pad(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, params: *const @import("../ops/ops.zig").AudioPadParams) c_int;
 
+pub extern fn antfly_metal_runtimes_share_device(a: ?*RawMetalDecodeRuntime, b: ?*RawMetalDecodeRuntime) bool;
 pub extern fn antfly_metal_host_input_shared_supported(runtime: ?*RawMetalDecodeRuntime) bool;
 pub extern fn antfly_metal_host_input_allocation_bytes(runtime: ?*RawMetalDecodeRuntime, bytes: usize) usize;
 pub extern fn antfly_metal_buffer_is_shared(handle: ?*anyopaque) bool;

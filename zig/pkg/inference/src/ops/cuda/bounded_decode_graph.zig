@@ -212,10 +212,13 @@ pub const StorageLayout = struct {
 
     /// Physical prerequisites for observing a declared warm burst at any
     /// supported graph width. The actual dispatch still proves coverage.
-    pub fn supportsDeclaredWarmup(self: StorageLayout, has_head_destination: bool) bool {
-        return (has_head_destination or self.fused_head_workspace != null) and
-            self.layer_norm != null and self.ffn_workspace != null and
-            self.recurrent_projection_joined != null and self.attention_inputs != null;
+    pub fn supportsDeclaredWarmup(self: StorageLayout, has_head_destination: bool, attention_layers: usize, recurrent_layers: usize) bool {
+        if ((!has_head_destination and self.fused_head_workspace == null) or self.layer_norm == null or self.ffn_workspace == null) return false;
+        if (attention_layers == 0 and recurrent_layers == 0) return false;
+        if (self.input_projections == null) return false;
+        if (attention_layers != 0 and (self.attention_output == null or self.attention_projection_bytes[0] == 0)) return false;
+        if (recurrent_layers != 0 and (self.recurrent_output == null or self.recurrent_projection_bytes[0] == 0)) return false;
+        return true;
     }
 
     /// The terminal head runs after the final normalization publishes a
@@ -1616,8 +1619,18 @@ test "bounded CUDA decoder shares declared attention and recurrent workspace" {
         projection_policy.adjust_norm_weights = true;
         try phase.prepareWorkspace(projection_policy);
         const projection_layout = phase.storage_layout;
-        try std.testing.expectEqual(gated, projection_layout.supportsDeclaredWarmup(true));
-        try std.testing.expect(!projection_layout.supportsDeclaredWarmup(false));
+        try std.testing.expect(projection_layout.supportsDeclaredWarmup(true, projected.attention_layers, projected.recurrent_layers));
+        try std.testing.expect(!projection_layout.supportsDeclaredWarmup(false, projected.attention_layers, projected.recurrent_layers));
+        var attention_only = projection_layout;
+        attention_only.recurrent_projection_joined = null;
+        attention_only.recurrent_output = null;
+        try std.testing.expect(attention_only.supportsDeclaredWarmup(true, 1, 0));
+        try std.testing.expect(!attention_only.supportsDeclaredWarmup(true, 1, 1));
+        var recurrent_only = projection_layout;
+        recurrent_only.attention_output = null;
+        recurrent_only.recurrent_projection_joined = null;
+        try std.testing.expect(recurrent_only.supportsDeclaredWarmup(true, 0, 1));
+        try std.testing.expect(!recurrent_only.supportsDeclaredWarmup(true, 1, 1));
         const projection_owner: Module = .{
             .storage_layout = projection_layout,
             .hidden = projected.hidden,
