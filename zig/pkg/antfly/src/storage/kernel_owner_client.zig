@@ -64,6 +64,10 @@ pub const Context = struct {
         self.handle = handle orelse return error.StorageKernelFailure;
     }
 
+    pub fn stopPhysicalMaintenance(self: Context) void {
+        abi.antfly_storage_context_stop_physical_maintenance(self.handle);
+    }
+
     pub fn deinit(self: *Context) void {
         const status = abi.antfly_storage_context_destroy(self.handle);
         std.debug.assert(status == .ok);

@@ -8175,6 +8175,7 @@ pub fn runFromIterator(
     if (standaloneNativeAuthorityInitiallyPermitted(cli)) {
         data_server.provisioned_storage.setDenseNativeAuthorityPermitted(true);
     }
+    data_server.stops_borrowed_context_on_shutdown = control_only_storage_sources;
     defer data_server.deinitWithDeadline(supervisor.deadline());
     // Control callers are joined by the later unified lifecycle defer. Release
     // borrowed resource-manager charges before DataServer destroys that owner.
