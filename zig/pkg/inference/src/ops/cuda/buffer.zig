@@ -161,6 +161,46 @@ pub const ByteSpan = struct {
     }
 };
 
+/// A fixed set of disjoint command workspace ranges. Preserve CUDA allocation
+/// alignment for consumers such as cuBLASLt, including when binding a subarena.
+pub fn WorkspaceLayout(comptime Role: type) type {
+    return struct {
+        spans: std.EnumArray(Role, ByteSpan),
+        bytes: usize,
+        const Self = @This();
+        const Views = [std.enums.values(Role).len]DeviceBuffer;
+
+        pub fn init(lengths: std.EnumArray(Role, usize)) !Self {
+            var result: Self = .{ .spans = undefined, .bytes = 0 };
+            for (&result.spans.values, lengths.values) |*span, length| {
+                span.* = if (length == 0) .{} else try ByteSpan.append(&result.bytes, length, DeviceBuffer.allocation_alignment);
+            }
+            return result;
+        }
+
+        pub fn bind(self: *const Self, backing: DeviceBuffer) !Views {
+            if (backing.len < self.bytes or backing.ptr % DeviceBuffer.allocation_alignment != 0) return error.InvalidShape;
+            var views: Views = undefined;
+            for (&views, self.spans.values) |*view, span| view.* = try span.view(backing);
+            return views;
+        }
+    };
+}
+
+test "CUDA command workspace uses aligned, exact, borrowed role views" {
+    const Role = enum { first, absent, last };
+    const layout = try WorkspaceLayout(Role).init(.init(.{ .first = 7, .absent = 0, .last = 4 }));
+    try std.testing.expectEqual(260, layout.bytes);
+    const bank: DeviceBuffer = .{ .ptr = 4096, .len = 260 };
+    const views = try layout.bind(bank);
+    try std.testing.expect(views[0].borrowed and views[2].borrowed);
+    try std.testing.expectEqualDeep(DeviceBuffer{}, views[1]);
+    try std.testing.expectEqual(bank.ptr + 256, views[2].ptr);
+    try std.testing.expectEqual(4, views[2].len);
+    try std.testing.expectError(error.InvalidShape, layout.bind(.{ .ptr = 4096, .len = 259 }));
+    try std.testing.expectError(error.InvalidShape, layout.bind(.{ .ptr = 4097, .len = 260 }));
+}
+
 pub const DeviceBuffer = struct {
     pub const Purpose = @import("allocation_budget.zig").OwnedPurpose;
     /// CUDA cuMemAlloc base guarantee, also used by canonical cuBLASLt profiles.

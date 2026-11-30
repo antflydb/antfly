@@ -165,6 +165,13 @@ fn verifyBatchedImagePrefill(allocator: std.mem.Allocator, model: *decoder.Decod
 fn verifyDSparkTransactions(allocator: std.mem.Allocator, model: *decoder.Decoder, model_dir: []const u8, config: checkpoint.DraftConfig, limit: u32) !void {
     var draft = try dspark.Draft.load(allocator, model.ctx, &model.blas, model_dir, config, model.sharedDraftWeights(), limit, decoder.prefill_chunk_rows);
     defer draft.deinit();
+    try std.testing.expectError(error.InvalidInkling2DraftContext, draft.beginRequest(limit, 1));
+    try std.testing.expectEqual(dspark.Draft.requestWorkspaceBytes(decoder.prefill_chunk_rows), draft.feature_bank.allocation_bytes);
+    for (draft.stage, 0..) |plane, i| {
+        try std.testing.expect(plane.borrowed);
+        try std.testing.expectEqual(draft.feature_bank.ptr + i * plane.len, plane.ptr);
+    }
+    try std.testing.expectEqual(draft.feature_bank.ptr + draft.feature_bank.len, draft.context_mix.ptr + draft.context_mix.len);
     var reference: decoder.Request = undefined;
     try reference.init(allocator, model, limit);
     defer reference.deinit() catch @panic("unable to drain the serial Inkling request");
@@ -485,8 +492,15 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     const before = ctx.device_allocations.snapshot().physical_live;
     try request.initWithPlan(allocator, plan);
     defer request.deinit() catch @panic("unable to drain Inkling decode request");
+    try std.testing.expectEqual(plan.workspace.bytes, request.command_workspace.allocation_bytes);
+    try std.testing.expectEqual(plan.workspace.bytes + plan.shortlist_bytes, amounts.workspace);
+    for (request.temps) |view| {
+        if (view.len == 0) continue;
+        try std.testing.expect(view.borrowed and view.ptr >= request.command_workspace.ptr);
+        try std.testing.expect(view.ptr - request.command_workspace.ptr + view.len <= plan.workspace.bytes);
+    }
     const added = ctx.device_allocations.snapshot().physical_live - before;
-    try std.testing.expect(added != 0 and added <= amounts.kv + amounts.workspace);
+    try std.testing.expectEqual(amounts.kv + plan.workspace.bytes + request.shortlist_workspace.len, added);
     try std.testing.expectError(error.InvalidInkling2Token, request.step(model.text.unpadded_vocab_size));
     try std.testing.expectEqual(@as(usize, 0), request.position());
     var token: u32 = 42;

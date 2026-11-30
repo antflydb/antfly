@@ -30,63 +30,12 @@ const width = schema.width;
 const inner = schema.inner;
 const features = schema.patch_features;
 
-const Temp = enum { patches, embedded, hidden, normalized, q, k, v, attention, update, wide, merged };
+const Temp = schema.Plane;
+const WorkspacePlan = schema.WorkspacePlan;
 
 fn Buffers(comptime E: type) type {
     return std.EnumArray(E, Tensor);
 }
-
-fn workspaceCounts(geometry: Geometry) std.EnumArray(Temp, usize) {
-    const patches: usize = geometry.patchRows();
-    const rows = patches + 1;
-    const narrow = rows * width;
-    return .init(.{
-        .patches = patches * features,
-        .embedded = patches * width,
-        .hidden = narrow,
-        .normalized = narrow,
-        .q = narrow,
-        .k = narrow,
-        .v = narrow,
-        .attention = narrow,
-        .update = narrow,
-        .wide = rows * inner,
-        .merged = geometry.mergedRows() * (width * 4),
-    });
-}
-
-const WorkspacePlan = struct {
-    elements: std.EnumArray(Temp, usize),
-    offsets: std.EnumArray(Temp, usize) = .initFill(0),
-    bytes: usize = 0,
-
-    fn reserve(self: *WorkspacePlan, key: Temp, cursor: *usize) void {
-        const offset = std.mem.alignForward(usize, cursor.*, 256);
-        self.offsets.set(key, offset);
-        cursor.* = offset + self.elements.get(key) * @sizeOf(u16);
-        self.bytes = @max(self.bytes, cursor.*);
-    }
-
-    fn init(geometry: Geometry) WorkspacePlan {
-        var plan: WorkspacePlan = .{ .elements = workspaceCounts(geometry) };
-        var fixed: usize = 0;
-        plan.reserve(.hidden, &fixed);
-        plan.reserve(.normalized, &fixed);
-        plan.offsets.set(.update, plan.offsets.get(.normalized));
-
-        // These phases run in order in each frame. Keep their live operands
-        // disjoint within a phase and reuse the same space between phases.
-        var cursor = fixed;
-        plan.reserve(.patches, &cursor);
-        plan.reserve(.embedded, &cursor);
-        cursor = fixed;
-        for ([_]Temp{ .q, .k, .v, .attention }) |key| plan.reserve(key, &cursor);
-        cursor = fixed;
-        plan.reserve(.wide, &cursor);
-        plan.reserve(.merged, &cursor);
-        return plan;
-    }
-};
 
 pub const AdmissionBytes = struct { host: usize = 0, device: usize = 0 };
 

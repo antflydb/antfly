@@ -194,7 +194,7 @@ const FfnLayout = struct {
             return error.InvalidShape;
         const routed_rows = try std.math.mul(u32, r.rows, r.topk);
         if (routed_rows > 65535) return error.InvalidShape;
-        const largest = try std.math.mul(usize, routed_rows, @max(r.hidden, r.intermediate));
+        const packed_elements = if (r.activation_precision == .block_scaled) try std.math.mul(usize, routed_rows, @max(r.hidden, r.intermediate)) else 0;
         const expert_intermediate = try std.math.mul(usize, routed_rows, r.intermediate);
         const expert_hidden = try std.math.mul(usize, routed_rows, r.hidden);
         var cursor: usize = 0;
@@ -202,9 +202,9 @@ const FfnLayout = struct {
             .routed_rows = routed_rows,
             .ids = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
             .route_weights = try Span.append(&cursor, @as(usize, routed_rows) * 4, 16),
-            .encoded = try Span.append(&cursor, if (fp4) largest / 2 else largest, 16),
-            .block_scale = try Span.append(&cursor, largest / group, 16),
-            .outer_scale = try Span.append(&cursor, if (fp4) @as(usize, routed_rows) * 4 else 0, 16),
+            .encoded = try Span.append(&cursor, if (fp4) packed_elements / 2 else packed_elements, 16),
+            .block_scale = try Span.append(&cursor, packed_elements / group, 16),
+            .outer_scale = try Span.append(&cursor, if (fp4 and packed_elements != 0) @as(usize, routed_rows) * 4 else 0, 16),
             // The activation consumes gate/up before down writes its result.
             .projected = try Span.append(&cursor, @max(try std.math.mul(usize, expert_intermediate, 4), try std.math.mul(usize, expert_hidden, 2)), 16),
             .activated = try Span.append(&cursor, try std.math.mul(usize, expert_intermediate, 2), 16),
@@ -214,6 +214,37 @@ const FfnLayout = struct {
         return result;
     }
 };
+
+test "CUDA routed expert workspace only reserves packed activations for block-scaled projections" {
+    var request: FfnRequest = .{
+        .format = .nvfp4,
+        .input = .{},
+        .logits = .{},
+        .router_bias = .{},
+        .gate_up = .{ .values = .{}, .scales = .{} },
+        .down = .{ .values = .{}, .scales = .{} },
+        .output = .{},
+        .scratch = .{},
+        .rows = 256,
+        .hidden = 2304,
+        .intermediate = 1152,
+        .experts = 128,
+        .topk = 8,
+        .route_scale = 1,
+        .gate_cap = 1,
+        .up_cap = 1,
+    };
+    for ([_]Format{ .nvfp4, .mxfp8 }) |format| {
+        request.format = format;
+        request.activation_precision = .block_scaled;
+        const quantized = try FfnLayout.plan(request);
+        request.activation_precision = .bf16;
+        const bf16 = try FfnLayout.plan(request);
+        try std.testing.expectEqual(14_172_160, bf16.bytes);
+        try std.testing.expectEqual(0, bf16.encoded.bytes + bf16.block_scale.bytes + bf16.outer_scale.bytes);
+        try std.testing.expectEqual(quantized.bytes, bf16.bytes + quantized.encoded.bytes + quantized.block_scale.bytes + quantized.outer_scale.bytes);
+    }
+}
 
 pub fn ffnScratchBytes(r: FfnRequest) !usize {
     return (try FfnLayout.plan(r)).bytes;

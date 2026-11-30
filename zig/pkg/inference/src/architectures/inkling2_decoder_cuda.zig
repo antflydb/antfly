@@ -234,7 +234,7 @@ pub const Decoder = struct {
     }
 };
 
-const Temp = enum { stack, prelude, bank, inputs, mix, message, pair, rank, gain_forget, raw, attn, mlp, normalized, logits, blas, relative, router, routed, pages, cohort, position };
+const Temp = enum { stack, prelude, bank, inputs, mix, message, pair, rank, gain_forget, raw, attn, mlp, normalized, logits, blas, relative, router, routed, pages, cohort, position, attention_planes };
 
 /// A request is bound to one CUDA stream. Initialize it in place and keep it
 /// at that address until deinit so the cache can retain its internal owners.
@@ -260,7 +260,7 @@ pub const RequestPlan = struct {
     page_table_bytes: usize,
     logits_bytes: usize,
     shortlist_bytes: usize,
-    temp_bytes: std.EnumArray(Temp, usize),
+    workspace: buffer.WorkspaceLayout(Temp),
     replay_enabled: bool,
 
     pub fn init(model: *Decoder, max_tokens: u32, chunk_rows: u32) !RequestPlan {
@@ -275,21 +275,23 @@ pub const RequestPlan = struct {
         const kv_row = @as(usize, text.num_key_value_heads) * text.head_dim * 2;
         const head_bytes = @as(usize, text.num_attention_heads) * text.head_dim * 2;
         const page_table_bytes = (try std.math.divCeil(usize, max_tokens, page_tokens)) * 8;
-        const nv = try moe.scratchBytes(.nvfp4, text, chunk_rows);
-        const mx = try moe.scratchBytes(.mxfp8, text, chunk_rows);
+        const nv = try moe.scratchBytes(.nvfp4, text, chunk_rows, model.expert_activation_precision);
+        const mx = try moe.scratchBytes(.mxfp8, text, chunk_rows, model.expert_activation_precision);
+        const attention_space = try attention.Workspace.layout(text, chunk_rows);
         const activation_bytes = hidden * chunk_rows;
         return .{
             .model = model,
             .max_tokens = max_tokens,
             .chunk_rows = chunk_rows,
             .kv = requestCacheConfig(text, max_tokens, chunk_rows),
-            .attention_space = try attention.Workspace.layout(text, chunk_rows),
+            .attention_space = attention_space,
             .history_bytes = 2 * checkpoint.visit_count * 6 * (hidden + kv_row),
             .page_table_bytes = page_table_bytes,
             .logits_bytes = @as(usize, text.unpadded_vocab_size) * 4,
             .shortlist_bytes = model.head_shortlist.workspaceBytes(),
             .replay_enabled = replay_enabled,
-            .temp_bytes = .initDefault(0, .{
+            .workspace = try .init(.init(.{
+                .attention_planes = attention_space.storage.bytes,
                 .stack = block_slots * activation_bytes,
                 .prelude = activation_bytes,
                 .bank = 2 * activation_bytes,
@@ -311,15 +313,12 @@ pub const RequestPlan = struct {
                 .routed = @max(nv.routed, mx.routed),
                 .pages = page_table_bytes,
                 .position = if (replay_enabled) 4 else 0,
-            }),
+            })),
         };
     }
 
     pub fn memory(self: RequestPlan, speculative: bool, batched_verification: bool) !struct { host: usize, kv: usize, workspace: usize } {
-        var workspace = self.attention_space.bytes + self.shortlist_bytes;
-        for (self.temp_bytes.values) |bytes| workspace = try std.math.add(usize, workspace, bytes);
-        const legacy_floor = 64 * 1024 * 1024 + 2 * self.page_table_bytes +
-            self.temp_bytes.get(.relative) + self.temp_bytes.get(.router) + self.temp_bytes.get(.routed);
+        var workspace = try std.math.add(usize, self.workspace.bytes, self.shortlist_bytes);
         if (speculative) {
             workspace = try std.math.add(usize, workspace, dspark.Draft.requestWorkspaceBytes(self.chunk_rows));
             if (batched_verification and speculativeBlockContextSupported(self.model.text, self.max_tokens))
@@ -327,8 +326,8 @@ pub const RequestPlan = struct {
         }
         return .{
             .host = @max(self.logits_bytes + self.page_table_bytes + @as(usize, if (self.replay_enabled) 4 else 0), 16 * self.page_table_bytes + @as(usize, self.model.text.vocab_size) * 4),
-            .kv = try self.kv.deviceBytes(.full) + try self.kv.deviceBytes(.sliding) + 2 * self.history_bytes,
-            .workspace = @max(workspace, legacy_floor),
+            .kv = try self.kv.deviceBytes(.full) + try self.kv.deviceBytes(.sliding) + self.history_bytes,
+            .workspace = workspace,
         };
     }
 };
@@ -372,6 +371,7 @@ pub const Request = struct {
     record_history: bool = false,
     batched_verification: bool = false,
     draft: ?*dspark.Draft = null,
+    command_workspace: DeviceBuffer = .{},
     temps: Weights(Temp) = @splat(.{}),
     history_side: usize = 0,
     /// Opt in to a different BF16 dot-product reduction order.
@@ -398,20 +398,15 @@ pub const Request = struct {
         };
         try self.kv.init(allocator, ctx, plan.kv);
         errdefer self.kv.deinit() catch {};
-        self.workspace = try attention.Workspace.allocate(ctx, plan.attention_space);
-        self.workspace.rows = 1;
-        errdefer self.workspace.deinit(ctx);
         errdefer self.freeBuffers();
+        self.command_workspace = try DeviceBuffer.allocWithPurpose(ctx, plan.workspace.bytes, .command_workspace);
+        self.temps = try plan.workspace.bind(self.command_workspace);
+        self.workspace = try attention.Workspace.bind(plan.attention_space, self.get(.attention_planes));
+        self.workspace.rows = 1;
         self.history = try DeviceBuffer.allocWithPurpose(ctx, plan.history_bytes, .kv_state);
         self.pages = try HostBuffer.alloc(ctx, plan.page_table_bytes);
-        if (plan.replay_enabled) {
-            self.replay_position = try HostBuffer.alloc(ctx, 4);
-            self.temps[@backingInt(Temp.position)] = try DeviceBuffer.allocWithPurpose(ctx, plan.temp_bytes.get(.position), .command_workspace);
-        }
+        if (plan.replay_enabled) self.replay_position = try HostBuffer.alloc(ctx, 4);
         self.logits = try HostBuffer.alloc(ctx, plan.logits_bytes);
-        for (plan.temp_bytes.values[0..@backingInt(Temp.position)], self.temps[0..@backingInt(Temp.position)]) |bytes, *target| {
-            if (bytes != 0) target.* = try DeviceBuffer.allocWithPurpose(ctx, bytes, .command_workspace);
-        }
         if (plan.shortlist_bytes != 0) {
             self.shortlist_workspace = DeviceBuffer.allocWithPurpose(ctx, plan.shortlist_bytes, .command_workspace) catch |err| switch (err) {
                 error.CudaMemoryLimitExceeded => .{},
@@ -426,12 +421,11 @@ pub const Request = struct {
         for (&self.replay_graphs) |*owner| try owner.deinitChecked(ctx);
         try self.kv.deinit();
         self.freeBuffers();
-        self.workspace.deinit(self.model.ctx);
     }
 
     fn freeBuffers(self: *Request) void {
         const ctx = self.model.ctx;
-        for (&self.temps) |*temp| temp.free(ctx);
+        self.command_workspace.free(ctx);
         self.history.free(ctx);
         self.verification_history.free(ctx);
         self.shortlist_workspace.free(ctx);

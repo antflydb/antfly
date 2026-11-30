@@ -482,7 +482,7 @@ pub const Pipeline = struct {
         for (self.prompt.media) |item| {
             const pixels = @as(usize, item.image.width) * item.image.height;
             image_pixels = @max(image_pixels, pixels);
-            image_workspace = @max(image_workspace, vision.requestWorkspaceBytes(item.image.rows(), pixels));
+            image_workspace = @max(image_workspace, try vision.requestWorkspaceBytes(item.image.width, item.image.height));
         }
         const plan = try decoder.RequestPlan.init(&model.model, self.context_tokens, self.chunk_rows);
         const amount = try plan.memory(self.speculate, self.draft_verification == .batched);
