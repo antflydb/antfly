@@ -131,6 +131,7 @@ pub const DenseSearchProfile = struct {
     hbc_leaf_payload_missing: u64 = 0,
     hbc_native_leaf_scan_hits: u64 = 0,
     hbc_native_leaf_scan_fallbacks: u64 = 0,
+    hbc_fallback_leaf_score_ns: u64 = 0,
     hbc_subgroup_leaves_scored: u64 = 0,
     hbc_subgroup_vectors_skipped: u64 = 0,
     hbc_subgroup_compact_groups_scored: u64 = 0,

@@ -332,6 +332,7 @@ pub const SearchProfile = struct {
     leaf_payload_missing: u64 = 0,
     native_leaf_scan_hits: u64 = 0,
     native_leaf_scan_fallbacks: u64 = 0,
+    fallback_leaf_score_ns: u64 = 0,
     subgroup_leaves_scored: u64 = 0,
     subgroup_vectors_skipped: u64 = 0,
     subgroup_compact_groups_scored: u64 = 0,

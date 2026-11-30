@@ -551,6 +551,7 @@ pub const QueryResponseMeta = struct {
         hbc_subgroup_compact_groups_scored: u64 = 0,
         hbc_subgroup_routing_ns: u64 = 0,
         hbc_native_leaf_scan_fallbacks: u64 = 0,
+        hbc_fallback_leaf_score_ns: u64 = 0,
         hbc_reranked_vectors: u64 = 0,
         hbc_approx_candidate_count: u64 = 0,
         hbc_rerank_candidate_count: u64 = 0,

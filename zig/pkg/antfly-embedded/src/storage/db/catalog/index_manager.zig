@@ -35092,9 +35092,22 @@ pub const IndexManager = struct {
         ordinals: []const doc_identity.DocOrdinal,
     ) ![]u64 {
         const prefer_primary_mapping = if (self.denseIndex(index_name)) |entry| !entry.memberBacked() and entry.embedding_names.len == 0 else false;
+        var sorted_copy: ?[]doc_identity.DocOrdinal = null;
+        defer if (sorted_copy) |owned| alloc.free(owned);
+        var primary_ordinals = ordinals;
         if (prefer_primary_mapping) {
+            // Filter bitmaps already emit strictly increasing ordinals. Only
+            // unsorted or duplicate-bearing callers need a private sorted copy.
+            for (ordinals, 0..) |ordinal, i| {
+                if (i == 0 or ordinals[i - 1] < ordinal) continue;
+                const copy = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
+                sorted_copy = copy;
+                ordinal_core.sort(doc_identity.DocOrdinal, copy);
+                primary_ordinals = copy[0..uniqueSortedDocOrdinals(copy)];
+                break;
+            }
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, ordinals)) |cached| {
+            if (try self.lookupPrimaryDenseCachedVectorIdsForOrdinalsAlloc(alloc, entry, primary_ordinals)) |cached| {
                 return cached;
             }
         }
@@ -35107,7 +35120,7 @@ pub const IndexManager = struct {
 
         if (prefer_primary_mapping) {
             const entry = self.denseIndex(index_name) orelse return try alloc.alloc(u64, 0);
-            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, ordinals);
+            return try self.lookupPrimaryDenseVectorIdsForOrdinalsAlloc(alloc, &txn, entry, index_name, primary_ordinals);
         }
         var cursor = try txn.openCursor();
         defer cursor.close();
@@ -35177,14 +35190,9 @@ pub const IndexManager = struct {
         _ = self;
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
-        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, unique_ordinals.len);
+        var out = try std.ArrayListUnmanaged(u64).initCapacity(alloc, ordinals.len);
         errdefer out.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             const vector_id = entry.ordinal_vector_ids.get(ordinal) orelse {
                 out.deinit(alloc);
                 return null;
@@ -35204,16 +35212,11 @@ pub const IndexManager = struct {
     ) ![]u64 {
         if (ordinals.len == 0) return try alloc.alloc(u64, 0);
 
-        var sorted_ordinals = try alloc.dupe(doc_identity.DocOrdinal, ordinals);
-        defer alloc.free(sorted_ordinals);
-        ordinal_core.sort(doc_identity.DocOrdinal, sorted_ordinals);
-        const unique_ordinals = sorted_ordinals[0..uniqueSortedDocOrdinals(sorted_ordinals)];
-
         var cached_out = std.ArrayListUnmanaged(u64).empty;
         errdefer cached_out.deinit(alloc);
         var missing = std.ArrayListUnmanaged(doc_identity.DocOrdinal).empty;
         defer missing.deinit(alloc);
-        for (unique_ordinals) |ordinal| {
+        for (ordinals) |ordinal| {
             if (entry.ordinal_vector_ids.get(ordinal)) |vector_id| {
                 try cached_out.append(alloc, vector_id);
             } else {
@@ -35223,23 +35226,24 @@ pub const IndexManager = struct {
         if (missing.items.len == 0) return try cached_out.toOwnedSlice(alloc);
 
         const lookup_ordinals = missing.items;
+        // Every current-format probe has one encoded prefix and a fixed-width,
+        // big-endian ordinal. Keep all borrowed key slices in one allocation.
         const keys = try alloc.alloc([]const u8, lookup_ordinals.len);
         defer alloc.free(keys);
+        var prefix = try denseMetadataPrefixAlloc(alloc, index_name, "ordinal");
+        defer prefix.deinit(alloc);
+        const stride = try std.math.add(usize, prefix.items.len, @sizeOf(doc_identity.DocOrdinal));
+        const key_bytes = try alloc.alloc(u8, try std.math.mul(usize, stride, lookup_ordinals.len));
+        defer alloc.free(key_bytes);
+        for (keys, lookup_ordinals, 0..) |*key, ordinal, i| {
+            const bytes = key_bytes[i * stride ..][0..stride];
+            @memcpy(bytes[0..prefix.items.len], prefix.items);
+            std.mem.writeInt(doc_identity.DocOrdinal, bytes[prefix.items.len..][0..@sizeOf(doc_identity.DocOrdinal)], ordinal, .big);
+            key.* = bytes;
+        }
         const values = try alloc.alloc(?[]const u8, lookup_ordinals.len);
         defer alloc.free(values);
-        var key_count: usize = 0;
-        errdefer {
-            for (keys[0..key_count]) |key| self.alloc.free(@constCast(key));
-        }
-        for (lookup_ordinals, 0..) |ordinal, i| {
-            keys[i] = try denseOrdinalMappingKey(self.alloc, index_name, ordinal);
-            key_count += 1;
-            values[i] = null;
-        }
-        key_count = 0;
-        defer {
-            for (keys) |key| self.alloc.free(@constCast(key));
-        }
+        @memset(values, null);
 
         var mutable_txn = txn;
         try mutable_txn.getManySorted(keys, values);
@@ -45325,6 +45329,14 @@ test "dense bulk-ingest populates primary ordinal vector cache before first look
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:a")), entry.ordinal_vector_ids.get(1));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:b")), entry.ordinal_vector_ids.get(2));
     try std.testing.expectEqual(@as(?u64, deterministicDenseVectorId("doc:c")), entry.ordinal_vector_ids.get(3));
+
+    // Exercise both cache and persisted probes with unordered duplicate input.
+    for ([_]bool{ false, true }) |cold| {
+        if (cold) entry.ordinal_vector_ids.clearRetainingCapacity();
+        const ids = try manager.lookupDenseVectorIdsForOrdinalsAlloc(alloc, &store, "dv_v1", &.{ 3, 1, 1, 2 });
+        defer alloc.free(ids);
+        try std.testing.expectEqualSlices(u64, &.{ deterministicDenseVectorId("doc:a"), deterministicDenseVectorId("doc:b"), deterministicDenseVectorId("doc:c") }, ids);
+    }
 }
 
 test "dense embedding writes prefer inline vectors over artifact reloads" {

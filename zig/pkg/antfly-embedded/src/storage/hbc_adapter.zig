@@ -2655,7 +2655,7 @@ const ExperimentalPostingReadState = struct {
     /// Postings with an immutable mutation above the base directory. Built
     /// from authenticated segment indexes, not payloads, before publication.
     /// Queries must still check recovered WAL/overlay mutations separately.
-    leaf_scan_shadow_ids: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    latest_leaf_delta: std.AutoHashMapUnmanaged(u64, usize) = .empty,
     leaf_scan_shadows_ready: bool = false,
     /// Lower bound: superseded delta serving rows only. Does not count base
     /// rows, patches, or metadata that a retained generation may still need.
@@ -2701,7 +2701,7 @@ const ExperimentalPostingReadState = struct {
         var scan_blocks = self.delta_scan_blocks.valueIterator();
         while (scan_blocks.next()) |block| block.directory.deinit();
         self.delta_scan_blocks.deinit(self.alloc);
-        self.leaf_scan_shadow_ids.deinit(self.alloc);
+        self.latest_leaf_delta.deinit(self.alloc);
         for (&self.patch_cache) |*shard| shard.deinit(self.alloc);
         if (self.vector_directory) |*directory| directory.deinit();
         if (self.quantized_directory) |*directory| directory.deinit();
@@ -2743,7 +2743,7 @@ const ExperimentalPostingReadState = struct {
         if (self.materialized.get(experimentalPostingValueKey(posting_id, kind))) |value_bytes|
             return value_bytes.bytes != null;
         const full_kind = experimentalPostingSegmentKind(kind) orelse return false;
-        var index = self.segments.len;
+        var index = self.leafSegmentLimit(posting_id, kind);
         while (index > 0) {
             index -= 1;
             if (try self.segments[index].getValue(posting_id, full_kind)) |_| return true;
@@ -2847,7 +2847,7 @@ const ExperimentalPostingReadState = struct {
         const full_kind = experimentalPostingSegmentKind(kind) orelse return 0;
         const patch_kind = experimentalPostingSegmentPatchKind(kind) orelse return 0;
         var bytes: u64 = 0;
-        var index = self.segments.len;
+        var index = self.leafSegmentLimit(posting_id, kind);
         while (index > 1) {
             index -= 1;
             if (try self.segments[index].getValue(posting_id, full_kind)) |_| return bytes;
@@ -2908,7 +2908,7 @@ const ExperimentalPostingReadState = struct {
         if (self.quantized_directory == null) return false;
         const key = experimentalPostingValueKey(posting_id, .quantized_checkpoint);
         if (self.materialized.contains(key)) return false;
-        var index = self.segments.len;
+        var index = self.leafSegmentLimit(posting_id, .quantized_checkpoint);
         while (index > 1) {
             index -= 1;
             if ((try self.segments[index].getValue(posting_id, .quantized_checkpoint)) != null or
@@ -2932,7 +2932,7 @@ const ExperimentalPostingReadState = struct {
         if (self.quantized_directory == null) return false;
         if (self.leaf_scan_shadows_ready) {
             if (self.walShadowsLeafScan(posting_id)) return false;
-            return !self.leaf_scan_shadow_ids.contains(posting_id);
+            return !self.latest_leaf_delta.contains(posting_id);
         }
         inline for (.{
             vectorindex_posting_wal.RecordKind.base,
@@ -2993,7 +2993,7 @@ const ExperimentalPostingReadState = struct {
 
     fn loadDeltaScanBlocks(self: *ExperimentalPostingReadState, dims: usize, metric: u8) !void {
         self.leaf_scan_shadows_ready = false;
-        self.leaf_scan_shadow_ids.clearRetainingCapacity();
+        self.latest_leaf_delta.clearRetainingCapacity();
         var old_blocks = self.delta_scan_blocks.valueIterator();
         while (old_blocks.next()) |block| block.directory.deinit();
         self.delta_scan_blocks.clearRetainingCapacity();
@@ -3029,10 +3029,12 @@ const ExperimentalPostingReadState = struct {
                     }
                     next = try keys.next();
                 }
-                const newer_mutation = if (mutation != null)
-                    (try self.leaf_scan_shadow_ids.getOrPut(self.alloc, first.id)).found_existing
-                else if (row != null)
-                    self.leaf_scan_shadow_ids.contains(first.id)
+                const newer_mutation = if (mutation != null) known: {
+                    const newest = try self.latest_leaf_delta.getOrPut(self.alloc, first.id);
+                    if (!newest.found_existing) newest.value_ptr.* = index;
+                    break :known newest.found_existing;
+                } else if (row != null)
+                    self.latest_leaf_delta.contains(first.id)
                 else
                     continue;
                 const key = row orelse continue;
@@ -3052,6 +3054,13 @@ const ExperimentalPostingReadState = struct {
             }
         }
         self.leaf_scan_shadows_ready = true;
+    }
+
+    /// Newest segment that can shadow this kind, plus one. A recursive patch
+    /// resolver may restrict this further to its preceding segment prefix.
+    fn leafSegmentLimit(self: *const ExperimentalPostingReadState, id: u64, kind: vectorindex_posting_wal.RecordKind) usize {
+        if (!self.leaf_scan_shadows_ready or !experimentalPostingKindAffectsLeafScan(kind)) return self.segments.len;
+        return if (self.latest_leaf_delta.get(id)) |index| index + 1 else 1;
     }
 
     fn walShadowsLeafScan(self: *const ExperimentalPostingReadState, id: u64) bool {
@@ -3148,21 +3157,12 @@ const ExperimentalPostingReadState = struct {
                 if (directory.missingProjectionLeafAt(index)) |id| try changed.put(self.alloc, id, {});
             }
         }
-        for (self.segments[1..]) |*segment| {
-            var keys = segment.keys();
-            while (try keys.next()) |key| switch (key.kind) {
-                .base,
-                .base_patch,
-                .base_tombstone,
-                .posting_state,
-                .posting_state_tombstone,
-                .quantized_checkpoint,
-                .quantized_checkpoint_patch,
-                .quantized_checkpoint_tombstone,
-                => try changed.put(self.alloc, key.id, {}),
-                else => {},
-            };
-        }
+        // loadDeltaScanBlocks already authenticated and indexed these exact
+        // mutation kinds. Reuse its distinct IDs instead of scanning every
+        // delta key a second time.
+        std.debug.assert(self.leaf_scan_shadows_ready);
+        var immutable_ids = self.latest_leaf_delta.keyIterator();
+        while (immutable_ids.next()) |id| try changed.put(self.alloc, id.*, {});
         var materialized = self.materialized.keyIterator();
         while (materialized.next()) |key| {
             const kind: vectorindex_posting_wal.RecordKind = @fromBackingInt(@as(u8, @truncate(key.*)));
@@ -3292,7 +3292,7 @@ const ExperimentalPostingReadState = struct {
         kind: vectorindex_posting_wal.RecordKind,
     ) !?ExperimentalPostingResolvedValue {
         const entry_kind = experimentalPostingSegmentKind(kind) orelse return null;
-        var index = segment_count;
+        var index = @min(segment_count, self.leafSegmentLimit(posting_id, kind));
         while (index > 1) {
             index -= 1;
             if (try self.segments[index].getValue(posting_id, entry_kind)) |value_bytes| {
@@ -12793,10 +12793,18 @@ pub const HBCIndex = struct {
         var state_initialized = true;
         errdefer if (state_initialized) state.deinit();
         if (resource_manager) |manager| try state.attachPatchCacheManager(manager);
+        const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
+        const activate_start = if (profile_open) nowNs() else 0;
         try state.materializeWal(&wal);
+        const wal_end = if (profile_open) nowNs() else 0;
         try state.loadDeltaScanBlocks(metadata_config.dims, metadata_config.metric);
+        const blocks_end = if (profile_open) nowNs() else 0;
         try state.rebuildScanAdmission(metadata_config.dims, metadata_config.use_quantization);
+        const admission_end = if (profile_open) nowNs() else 0;
         try state.rebuildRowDebt();
+        if (profile_open) std.log.info("dense_posting_activation_profile segments={} immutable_changed={} wal_ns={} scan_blocks_ns={} admission_ns={} row_debt_ns={}", .{
+            segments.len, state.latest_leaf_delta.count(), wal_end -| activate_start, blocks_end -| wal_end, admission_end -| blocks_end, elapsedSince(admission_end),
+        });
         // Materialized full values borrow from the recovered byte buffer; the
         // replay frame index itself is no longer needed after activation.
         state.wal_bytes = wal.bytes;
@@ -23936,15 +23944,24 @@ test "missing optional projections preserve immutable scan admission and shadow 
     const delta_segment = try buildTestExperimentalPostingSegment(alloc, 11, .base, 2, base);
     defer alloc.free(delta_segment);
 
+    const metadata_delta = try buildTestExperimentalPostingSegment(alloc, 11, .vector_metadata, 3, "metadata");
+    defer alloc.free(metadata_delta);
+
     // The immutable directory, not the old node representation, determines
     // the serving plane. A later base mutation invalidates that fast path.
     for ([_]bool{ false, true }) |immutable_shadow| {
-        const segments = [_][]const u8{ base_segment, delta_segment };
-        const state = try createTestExperimentalPostingReadState(alloc, segments[0..if (immutable_shadow) @as(usize, 2) else 1]);
+        const segments: []const []const u8 = if (immutable_shadow)
+            &.{ base_segment, delta_segment, metadata_delta }
+        else
+            &.{ base_segment, metadata_delta };
+        const state = try createTestExperimentalPostingReadState(alloc, segments);
         defer alloc.destroy(state);
         defer state.deinit();
         state.quantized_directory = try vectorindex_quantized_directory.VerifiedReader.init(alloc, directory_bytes);
+        try state.loadDeltaScanBlocks(64, @backingInt(vec.DistanceMetric.l2_squared));
         try state.rebuildScanAdmission(64, true);
+        try std.testing.expectEqual(@as(usize, if (immutable_shadow) 2 else 1), state.leafSegmentLimit(11, .base));
+        try std.testing.expectEqualStrings("metadata", (try state.value(11, .vector_metadata)).?);
         const expected: u64 = if (immutable_shadow) 512 else 16;
         try std.testing.expectEqual(expected, state.scan_admission.max_unfiltered_scan_bytes);
         try std.testing.expectEqual(expected, state.scan_admission.max_filtered_scan_bytes);
