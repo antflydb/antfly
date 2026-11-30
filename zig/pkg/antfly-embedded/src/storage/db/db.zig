@@ -2949,7 +2949,9 @@ fn openPrimaryStore(alloc: Allocator, path: []const u8, opts: db_config.CoreOpen
             };
         },
         .lsm => |lsm_opts| lsm_blk: {
-            var handle = try lsm_backend_mod.BackendHandle.open(alloc, path, lsm_opts);
+            var open_options = lsm_opts;
+            open_options.defer_soft_compaction_during_open = opts.opening_indexes and !opts.read_only;
+            var handle = try lsm_backend_mod.BackendHandle.open(alloc, path, open_options);
             errdefer handle.close();
 
             var runtime_store = try handle.backend.runtimeStore(alloc, .{ .name = "docs" });
@@ -3939,6 +3941,7 @@ pub const DB = struct {
             }
             installIndexLsmReadRuntime(&effective_index_backends, backend_runtime);
             const core_opts: db_config.CoreOpenOptions = .{
+                .opening_indexes = true,
                 .map_size = opts.map_size,
                 .no_sync = opts.no_sync,
                 .read_only = openModeRequiresReadOnlyBackends(opts.open_mode),
@@ -4467,6 +4470,7 @@ pub const DB = struct {
                 db.scheduleGeneratedArtifactCleanup();
             }
             if (!openModeRequiresReadOnlyBackends(opts.open_mode)) _ = try db.drainStandaloneGraphEndpointCleanup();
+            if (db.core.primary_store_owner.lsmBackend()) |primary| primary.finishOwnerOpen();
             profile.total_ns = monotonicTimeNs() - open_started_ns;
             if (openProfileEnabled()) {
                 logOpenProfile(path, opts.open_mode, db.start_index_workers, profile);

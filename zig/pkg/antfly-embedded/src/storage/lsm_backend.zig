@@ -382,6 +382,9 @@ pub const Options = struct {
     write_pressure_reject_on_overload: bool = false,
     write_pressure_during_bulk_ingest: bool = false,
     foreground_soft_compaction: bool = false,
+    /// The owning DB releases this after its persisted indexes become usable.
+    /// Flushes, WAL pressure and hard-limit compaction stay eligible.
+    defer_soft_compaction_during_open: bool = false,
     defer_flush_on_commit: bool = false,
     max_deferred_immutable_memtables: usize = 8,
     // Bound the aggregate allocator-backed immutable queue independently of
@@ -1712,6 +1715,7 @@ pub const Backend = struct {
     compaction_stats: CompactionStats = .{},
     compaction_scheduler: compaction_scheduler_mod.Scheduler = .{},
     background_executor: BackgroundExecutor = BackgroundExecutor.initInline(0),
+    optional_compaction_resume_ns: u64 = 0,
     immutable_flush_job_in_flight: bool = false,
     immutable_flush_build_in_flight: bool = false,
     immutable_flush_completion: ImmutableFlushCompletion = .{},
@@ -1891,6 +1895,7 @@ pub const Backend = struct {
             .root_generation = options.root_generation,
             .compaction_scheduler = compaction_scheduler_mod.Scheduler.init(options.compaction_scheduler),
             .background_executor = resolveBackgroundExecutor(options.background_executor),
+            .optional_compaction_resume_ns = if (options.defer_soft_compaction_during_open) std.math.maxInt(u64) else 0,
             .storage_owner = null,
             .storage = options.storage,
         };
@@ -3537,7 +3542,21 @@ pub const Backend = struct {
 
     const maintenance_admission_retry_ns: u64 = 100 * std.time.ns_per_ms;
 
-    pub fn optionalMaintenanceDeferredLocked(self: *const Backend) bool {
+    /// Give a waiting foreground operation one existing scheduler quantum to
+    /// take its normal admission lease before optional file rewrites resume.
+    pub fn finishOwnerOpen(self: *Backend) void {
+        const locked = runtime_mod.lockBackend(Backend, self);
+        defer runtime_mod.unlockBackend(Backend, self, locked);
+        if (self.optional_compaction_resume_ns != std.math.maxInt(u64)) return;
+        self.optional_compaction_resume_ns = if (self.storage != null) self.nowNs() +| maintenance_admission_retry_ns else 0;
+        self.notePotentialMaintenanceDebtLocked();
+    }
+
+    pub fn optionalMaintenanceDeferredLocked(self: *Backend) bool {
+        if (self.optional_compaction_resume_ns != 0) {
+            if (self.optional_compaction_resume_ns == std.math.maxInt(u64) or self.nowNs() < self.optional_compaction_resume_ns) return true;
+            self.optional_compaction_resume_ns = 0;
+        }
         return if (self.options.resource_manager) |manager|
             manager.shouldDeferSoftCompactionForDerivedReplay() or manager.shouldDeferOptionalMaintenanceForForegroundTraffic()
         else
@@ -14754,6 +14773,30 @@ fn implementationTests() type {
             }
             try std.testing.expect(countLevelRuns(&backend.runs, 0) <= 1);
             manager.finishForegroundQuery();
+        }
+
+        test "lsm backend owner open admits flushes before resuming soft compaction" {
+            var backend = Backend.init(std.testing.allocator, .{
+                .flush_threshold = 1,
+                .compact_threshold_runs = 100,
+                .l0_soft_limit_runs = 1,
+                .l0_hard_limit_runs = 100,
+                .defer_soft_compaction_during_open = true,
+            });
+            defer backend.close();
+            for (0..3) |i| {
+                const key = [_]u8{@intCast(i)};
+                var txn = try backend.beginWrite();
+                try txn.put(.{ .name = "docs" }, &key, "value");
+                try txn.commit();
+            }
+            while (backend.activeImmutableMemtableCount() > 0)
+                try std.testing.expect(try backend.runMaintenanceStep());
+            try std.testing.expect(!(try backend.runMaintenanceStep()));
+            try std.testing.expect(countLevelRuns(&backend.runs, 0) > 1);
+            backend.finishOwnerOpen();
+            try std.testing.expect(try drainMaintenanceQuantaForTest(&backend));
+            try std.testing.expect(countLevelRuns(&backend.runs, 0) <= 1);
         }
 
         test "lsm backend public maintenance mutators serialize on backend mutex" {
