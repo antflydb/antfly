@@ -2303,7 +2303,7 @@ test "lite allocator v4 allocation failures release every private owner" {
             try file.commitTransaction();
         }
     };
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
+    try antfly_platform.allocator.checkAllAllocationFailures(std.testing.allocator, Runner.run, .{});
 }
 
 test "lite allocator v4 large deletes enqueue bounded foreground work" {
@@ -4166,7 +4166,9 @@ const PageAllocator = struct {
     // once `use_redo_log` became the default.
     diverting: bool = false,
     pack_records: bool = false,
-    record_buffer: [65536]u8 = undefined,
+    // Allocated with the first packed record: the allocator itself is returned
+    // by value through the whole commit path.
+    record_buffer: []u8 = &.{},
     record_used: usize = 0,
     record_page: u64 = 0,
     encoded_record: std.ArrayListUnmanaged(u8) = .empty,
@@ -4190,6 +4192,7 @@ const PageAllocator = struct {
         }
         if (self.coordinated_reader_window) self.file.endReaderWindow();
         self.file.allocator.free(self.free_pages);
+        self.file.allocator.free(self.record_buffer);
         self.encoded_record.deinit(self.file.allocator);
         self.reused.deinit(self.file.allocator);
         self.pending_values.deinit(self.file.allocator);
@@ -4298,6 +4301,7 @@ const PageAllocator = struct {
         }
         if (self.record_used + 4 + payload.len > capacity) try self.flushRecords();
         if (self.record_used == 0) {
+            if (self.record_buffer.len == 0) self.record_buffer = try self.file.allocator.alloc(u8, capacity);
             self.record_page = try self.allocate();
             if (self.record_page > packed_page_mask) return error.RecordTooLarge;
         }

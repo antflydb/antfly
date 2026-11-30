@@ -7920,6 +7920,8 @@ pub const DB = struct {
         });
         defer db.close();
         const backend = db.core.primary_store_owner.lsmBackend().?;
+        // A fresh open briefly defers optional compaction (`finishOwnerOpen`).
+        backend.optional_compaction_resume_ns = 0;
         try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
         const initial_runs = backend.snapshotMaintenanceStats().l0_runs;
         for (0..5) |i| {
