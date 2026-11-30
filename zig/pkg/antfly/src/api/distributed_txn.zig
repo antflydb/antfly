@@ -8838,7 +8838,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
             }
-            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired }) |failure| {
+            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.GraphCycle, error.GraphConstraintNotReady, error.GraphConstraintCapacity }) |failure| {
                 recorder.prepare_failure = failure;
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;
