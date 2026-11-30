@@ -1404,6 +1404,8 @@ pub const Store = struct {
             try result.configureDirectory();
             return result;
         }
+        const profile_open = @import("dense_perf_experiments.zig").enabled("ANTFLY_DB_OPEN_PROFILE");
+        const start = if (profile_open) time.monotonicNs() else 0;
         const opened = blk: {
             var current = try native.Store.openWithBlocks(alloc, storage, root);
             if (current.store.manifest != null) break :blk current;
@@ -1413,29 +1415,21 @@ pub const Store = struct {
         };
         var result: Store = .{ .alloc = alloc, .opened = opened, .read_only = false, .segment_sizing = sizing, .snapshot_reads = snapshot_reads, .checkpoint_receipts = policy.checkpoint_receipts };
         errdefer result.deinit();
-        if (!try result.loadCheckpointReceipt() and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
+        const blocks_end = if (profile_open) time.monotonicNs() else 0;
+        const has_receipt = try result.loadCheckpointReceipt();
+        if (!has_receipt and !experimentEnabled("ANTFLY_SOURCE_VECTOR_INCREMENTAL_INVENTORY")) try result.inventoryRetainedPayloads();
+        const inventory_end = if (profile_open) time.monotonicNs() else 0;
         // This is the table's writable startup owner, before any builder can
         // reserve a generation. A clean liveness receipt must not hide files
         // left by a crash during an unpublished incremental copy.
-        _ = try result.opened.store.reclaimUnreferencedFiles();
-        try result.reclaimStartupTemporaryFiles();
+        _ = try result.opened.store.reclaimStartupFiles();
+        const reclaim_end = if (profile_open) time.monotonicNs() else 0;
         try result.configureLocationCache();
         try result.configureDirectory();
+        if (profile_open) std.log.info("source_vector_open_profile blocks={} receipt={} block_open_ns={} inventory_ns={} reclaim_ns={} directory_ns={}", .{
+            result.opened.readers.len, has_receipt, blocks_end -| start, inventory_end -| blocks_end, reclaim_end -| inventory_end, time.monotonicNs() -| reclaim_end,
+        });
         return result;
-    }
-
-    fn reclaimStartupTemporaryFiles(self: *Store) !void {
-        const names = try self.opened.store.storage.listFileNamesAlloc(self.alloc, self.opened.store.root_dir);
-        defer lsm.Storage.freeFileNames(self.alloc, names);
-        for (names) |name| {
-            if (!native.isTemporaryArtifactName(name)) continue;
-            const path = try std.fs.path.join(self.alloc, &.{ self.opened.store.root_dir, name });
-            defer self.alloc.free(path);
-            self.opened.store.storage.deleteFileAbsolute(path) catch |err| switch (err) {
-                error.FileNotFound => {},
-                else => return err,
-            };
-        }
     }
 
     const InventoryTotals = struct { count: u64, bytes: u64 };
