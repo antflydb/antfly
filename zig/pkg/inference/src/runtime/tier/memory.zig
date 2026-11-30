@@ -1448,6 +1448,8 @@ pub const AdmissionController = struct {
     mutex: std.atomic.Mutex = .unlocked,
     capacity_epoch: std.atomic.Value(u32) = .init(0),
     capacity_waiters: std.atomic.Value(u32) = .init(0),
+    capacity_wait_list: std.DoublyLinkedList = .{},
+
     device_queue_head: ?*DeviceWaiter = null,
     device_queue_tail: ?*DeviceWaiter = null,
     device_queue_len: usize = 0,
@@ -1486,6 +1488,19 @@ pub const AdmissionController = struct {
     /// Opt-in fault injection for live server regression tests. Production
     /// callers leave this at zero, so normal admission behavior is unchanged.
     forced_run_denials_for_testing: std.atomic.Value(usize) = .init(0),
+
+    const CapacityWaiter = struct {
+        link: std.DoublyLinkedList.Node = .{},
+        io: std.Io,
+
+        fn from(link: *std.DoublyLinkedList.Node) *@This() {
+            return @fieldParentPtr("link", link);
+        }
+
+        fn sameDomain(self: *const @This(), io: std.Io) bool {
+            return self.io.vtable == io.vtable and self.io.userdata == io.userdata;
+        }
+    };
 
     pub fn deinit(self: *AdmissionController) void {
         self.configureResourceBudget(null) catch
@@ -2026,9 +2041,24 @@ pub const AdmissionController = struct {
         observed: u32,
         max_wait_ns: u64,
     ) std.Io.Cancelable!void {
-        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
-        defer _ = self.capacity_waiters.fetchSub(1, .seq_cst);
         if (self.capacityEpoch() != observed or max_wait_ns == 0) return;
+        var waiter = CapacityWaiter{ .io = io };
+        spinLockAdmission(&self.mutex);
+        // Keep each I/O domain contiguous so one wake broadcasts to its waiters.
+        var next = self.capacity_wait_list.first;
+        while (next) |node| : (next = node.next) {
+            if (CapacityWaiter.from(node).sameDomain(io)) break;
+        }
+        if (next) |node| self.capacity_wait_list.insertBefore(node, &waiter.link) else self.capacity_wait_list.prepend(&waiter.link);
+        _ = self.capacity_waiters.fetchAdd(1, .seq_cst);
+        self.mutex.unlock();
+        defer {
+            spinLockAdmission(&self.mutex);
+            self.capacity_wait_list.remove(&waiter.link);
+            _ = self.capacity_waiters.fetchSub(1, .seq_cst);
+            self.mutex.unlock();
+        }
+        if (self.capacityEpoch() != observed) return;
         try io.futexWaitTimeout(u32, &self.capacity_epoch.raw, observed, .{
             .duration = .{ .raw = .fromNanoseconds(@intCast(max_wait_ns)), .clock = .awake },
         });
@@ -2052,9 +2082,20 @@ pub const AdmissionController = struct {
 
     fn signalCapacityChange(self: *AdmissionController) void {
         _ = self.capacity_epoch.fetchAdd(1, .seq_cst);
-        if (self.capacity_waiters.load(.seq_cst) != 0) {
-            const io = std.Io.Threaded.global_single_threaded.io();
-            io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+        if (self.capacity_waiters.load(.seq_cst) == 0) return;
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const last = CapacityWaiter.from(self.capacity_wait_list.last orelse return);
+        var next = self.capacity_wait_list.first;
+        while (next) |node| {
+            const waiter = CapacityWaiter.from(node);
+            waiter.io.futexWake(u32, &self.capacity_epoch.raw, std.math.maxInt(u32));
+            // A server normally has one I/O domain, regardless of queue depth.
+            if (last.sameDomain(waiter.io)) break;
+            next = node.next;
+            while (next) |n| : (next = n.next) {
+                if (!CapacityWaiter.from(n).sameDomain(waiter.io)) break;
+            }
         }
     }
 
@@ -6623,6 +6664,51 @@ test "capacity waiter observes a released admission lease" {
     try std.testing.expectEqual(@as(u32, 0), controller.capacity_waiters.load(.acquire));
     var next = try controller.tryAcquire(.gpu, limits, .{ .backend_kv_bytes = 32 }, false);
     next.release();
+}
+
+test "capacity refunds broadcast once through each registered I/O domain" {
+    const Domain = struct {
+        controller: *AdmissionController,
+        table: *const std.Io.VTable,
+        nested: ?*@This() = null,
+        waits: usize = 0,
+        wakes: usize = 0,
+
+        fn io(self: *@This()) std.Io {
+            return .{ .userdata = self, .vtable = self.table };
+        }
+
+        fn wait(raw: ?*anyopaque, _: *const u32, observed: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.waits += 1;
+            if (self.nested) |next| {
+                self.nested = null;
+                return self.controller.waitForCapacityChange(next.io(), observed, 1);
+            }
+            self.controller.signalCapacityChange();
+        }
+
+        fn wake(raw: ?*anyopaque, _: *const u32, _: u32) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.wakes += 1;
+        }
+    };
+    var controller = AdmissionController{};
+    defer controller.deinit();
+    var table = std.testing.io.vtable.*;
+    table.futexWait = Domain.wait;
+    table.futexWake = Domain.wake;
+    var a = Domain{ .controller = &controller, .table = &table };
+    var b = Domain{ .controller = &controller, .table = &table, .nested = &a };
+    a.nested = &b;
+    const observed = controller.capacityEpoch();
+    try controller.waitForCapacityChange(a.io(), observed, 1);
+    try std.testing.expectEqual(2, a.waits);
+    try std.testing.expectEqual(1, b.waits);
+    try std.testing.expectEqual(1, a.wakes);
+    try std.testing.expectEqual(1, b.wakes);
+    try std.testing.expectEqual(observed +% 1, controller.capacityEpoch());
+    try std.testing.expect(controller.capacity_wait_list.first == null);
 }
 
 test "device admission drains refills and serves ordered starts without blocking continuation" {
