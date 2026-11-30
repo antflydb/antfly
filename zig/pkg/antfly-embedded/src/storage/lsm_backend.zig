@@ -14941,6 +14941,65 @@ fn implementationTests() type {
             try std.testing.expect(backend.compaction_stats.compactions > 0);
         }
 
+        test "lsm scheduled shutdown retains published runs and reopens acknowledged versions" {
+            const alloc = std.testing.allocator;
+            const path = "/lsm-scheduled-shutdown";
+            var files = storage_io.MemoryStorage.init(alloc);
+            defer files.deinit();
+            var manager = resource_manager_mod.ResourceManager.init(.{});
+            defer manager.deinit(alloc);
+            const options: Options = .{
+                .storage = files.storage(),
+                .resource_manager = &manager,
+                .flush_threshold = 1,
+                .compact_threshold_runs = 2,
+                .l0_hard_limit_runs = 100,
+            };
+            {
+                var backend = try Backend.open(alloc, path, options);
+                defer backend.close();
+                for ([_][]const u8{ "first", "second", "last" }, 0..) |version, i| {
+                    var txn = try backend.beginWrite();
+                    defer txn.abort();
+                    try txn.put(.{}, "version", version);
+                    if (i == 0) try txn.put(.{}, "removed", "value");
+                    if (i == 2) try txn.delete(.{}, "removed");
+                    try txn.commit();
+                }
+                try backend.finalizeDeferredStorageWork();
+                try std.testing.expectEqual(@as(usize, 3), countLevelRuns(&backend.runs, 0));
+                const generation = backend.run_directory_generation;
+                manager.physical_maintenance_stopping.store(true, .release);
+                const canceled = blk: {
+                    for (0..128) |_| {
+                        _ = backend.runMaintenanceStep() catch |err| {
+                            if (err == error.Canceled) break :blk true;
+                            return err;
+                        };
+                    }
+                    break :blk false;
+                };
+                try std.testing.expect(canceled);
+                try std.testing.expectEqual(generation, backend.run_directory_generation);
+                try std.testing.expectEqual(@as(usize, 3), countLevelRuns(&backend.runs, 0));
+                const stats = backend.snapshotMaintenanceStats();
+                try std.testing.expect(stats.compaction_scheduler_grants > 0);
+                try std.testing.expectEqual(stats.compaction_scheduler_grants, stats.compaction_scheduler_completions);
+            }
+            var next_manager = resource_manager_mod.ResourceManager.init(.{});
+            defer next_manager.deinit(alloc);
+            var reopened_options = options;
+            reopened_options.resource_manager = &next_manager;
+            var reopened = try Backend.open(alloc, path, reopened_options);
+            defer reopened.close();
+            try std.testing.expect(try drainMaintenanceQuantaForTest(&reopened));
+            try std.testing.expect(reopened.compaction_stats.compactions > 0);
+            var read = try reopened.beginRead();
+            defer read.abort();
+            try std.testing.expectEqualStrings("last", try read.get(.{}, "version"));
+            try std.testing.expectError(error.NotFound, read.get(.{}, "removed"));
+        }
+
         test "lsm backend persisted compaction streams run blocks without full run loads" {
             const alloc = std.testing.allocator;
             var backing = storage_io.MemoryStorage.init(alloc);
