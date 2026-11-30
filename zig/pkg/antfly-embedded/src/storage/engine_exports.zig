@@ -384,6 +384,9 @@ fn getEnrichment(self: *DB, alloc: Allocator, kind: types.EnrichmentKind, name: 
     return .{ .value = self.getEnrichment(alloc, kind, name) catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
 
+fn runScheduledLsmMaintenanceStep(self: *DB, primary_only: bool) engine.Outcome(bool) {
+    return .{ .value = self.runScheduledLsmMaintenanceStep(primary_only) catch |err| return .{ .failure = .init(@errorName(err)) } };
+}
 fn runLsmMaintenanceStep(self: *DB) engine.Outcome(bool) {
     return .{ .value = self.runLsmMaintenanceStep() catch |err| return .{ .failure = .init(@errorName(err)) } };
 }
