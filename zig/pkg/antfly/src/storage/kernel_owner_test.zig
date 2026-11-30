@@ -3063,6 +3063,8 @@ test "linked storage context stops optional maintenance for its own live owners"
     stopping.stopPhysicalMaintenance();
     stopping.stopPhysicalMaintenance();
     try std.testing.expectError(error.Canceled, first.maintenance("docs", .lsm_step_best_effort));
+    try std.testing.expectError(error.Canceled, first.maintenance("docs", .lsm_step));
+    _ = try second.maintenance("docs", .lsm_step);
     _ = try second.maintenance("docs", .lsm_step_best_effort);
 
     var acknowledged = try first.batchJson("docs",

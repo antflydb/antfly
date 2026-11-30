@@ -12063,7 +12063,7 @@ pub const DataServer = struct {
         );
     }
 
-    fn stopPhysicalMaintenance(self: *DataServer) void {
+    pub fn stopPhysicalMaintenance(self: *DataServer) void {
         self.provisioned_storage.resource_manager.physical_maintenance_stopping.store(true, .release);
         if (comptime linked_storage) {
             if (self.storage_kernel_context) |context| {
@@ -12451,6 +12451,7 @@ pub const DataServer = struct {
     }
 
     fn requestLsmMaintenanceBackground(self: *DataServer) !void {
+        if (self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) return;
         if (!self.hotStandbyOwnerJobCanRun(.compaction_publish)) return;
         const now_ns = self.backgroundMonotonicNs();
         if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) return;
@@ -12686,7 +12687,7 @@ pub const DataServer = struct {
 
     fn lsmMaintenanceWorkerMain(self: *DataServer) void {
         var consecutive_lock_deferrals: usize = 0;
-        while (!self.lsm_maintenance_stop.load(.acquire)) {
+        while (!self.lsm_maintenance_stop.load(.acquire) and !self.provisioned_storage.resource_manager.physical_maintenance_stopping.load(.acquire)) {
             const now_ns = self.backgroundMonotonicNs();
             if (now_ns < self.lsm_maintenance_next_eligible_ns.load(.monotonic)) {
                 self.sleepLsmMaintenanceWorker();
@@ -39018,6 +39019,7 @@ pub fn runFromIterator(
         try data_server.ensureHttpRuntime(),
     );
     defer if (health_server) |hs| hs.deinitWithDeadline(supervisor.deadline());
+    defer data_server.stopPhysicalMaintenance();
 
     try supervisor.publishReady();
     while (!supervisor.shouldStop(termination_signals.cancellationRequested())) {

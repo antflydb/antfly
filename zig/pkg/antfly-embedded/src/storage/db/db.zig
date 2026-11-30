@@ -7743,19 +7743,51 @@ pub const DB = struct {
 
     pub fn runLsmMaintenanceStep(self: *DB) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("runLsmMaintenanceStep", .{self});
-        var replication_mutation = self.acquireReplicationMutationShared();
+        return self.runBlockingLsmMaintenanceStep(false, null);
+    }
+
+    /// A scheduler fair turn may wait behind capture, but must relinquish
+    /// its leases when optional work stops. Explicit idle drains keep their
+    /// existing admission contract.
+    pub fn runScheduledLsmMaintenanceStep(self: *DB, primary_only: bool) !bool {
+        if (comptime storage_engine.enabled) return storage_engine.call("runScheduledLsmMaintenanceStep", .{ self, primary_only });
+        return self.runBlockingLsmMaintenanceStep(primary_only, self.core.index_manager.resource_manager);
+    }
+
+    fn runBlockingLsmMaintenanceStep(self: *DB, primary_only: bool, manager: ?*resource_manager_mod.ResourceManager) !bool {
+        const Stop = struct {
+            token: types.CancellationToken,
+            pub fn ensureActive(stop: @This()) !void {
+                try stop.token.check();
+            }
+        };
+        const cancellation: ?types.CancellationToken = if (manager) |m| .fromAtomic(&m.physical_maintenance_stopping) else null;
+        if (cancellation) |token| try token.check();
+        var replication_mutation = if (self.replicationMutationBarrier()) |barrier|
+            if (cancellation) |token| try barrier.acquireSharedChecked(Stop{ .token = token }) else barrier.acquireShared()
+        else
+            null;
         defer if (replication_mutation) |*lease| lease.release();
-        var physical = try self.acquireLsmPhysicalMaintenance();
+        var physical = try self.acquireLsmPhysicalMaintenance(cancellation);
         defer physical.release();
+        if (cancellation) |token| try token.check();
+        if (primary_only) return self.runPrimaryLsmMaintenanceStepAdmitted();
         return self.runLsmMaintenanceStepAdmitted(&physical);
     }
 
-    fn acquireLsmPhysicalMaintenance(self: *DB) !snapshot_admission_mod.SnapshotAdmission.PhysicalMaintenanceLease {
+    fn acquireLsmPhysicalMaintenance(self: *DB, cancellation: ?types.CancellationToken) !snapshot_admission_mod.SnapshotAdmission.PhysicalMaintenanceLease {
         const admission = self.core.snapshot_replay_admission;
-        if (self.backend_runtime.filesystemIo()) |io| {
-            return try admission.acquirePhysicalMaintenanceIo(io, @as(?types.CancellationToken, null));
-        }
-        return admission.acquirePhysicalMaintenance();
+        // Memory-backed native owners may have no filesystem lane. Use the
+        // lock's native futex fallback for a cancellable wait in that case.
+        const io = self.backend_runtime.filesystemIo() orelse admission.lock.io orelse
+            if (cancellation != null and builtin.os.tag != .freestanding)
+                std.Io.Threaded.global_single_threaded.io()
+            else
+                return admission.acquirePhysicalMaintenance();
+        return admission.acquirePhysicalMaintenanceIo(io, cancellation) catch |err| switch (err) {
+            error.Cancelled => error.Canceled,
+            else => err,
+        };
     }
 
     fn runLsmMaintenanceStepAdmitted(self: *DB, physical: *const snapshot_admission_mod.SnapshotAdmission.PhysicalMaintenanceLease) !bool {
@@ -7843,10 +7875,10 @@ pub const DB = struct {
 
     pub fn runPrimaryLsmMaintenanceStep(self: *DB) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("runPrimaryLsmMaintenanceStep", .{self});
-        var replication_mutation = self.acquireReplicationMutationShared();
-        defer if (replication_mutation) |*lease| lease.release();
-        var physical = try self.acquireLsmPhysicalMaintenance();
-        defer physical.release();
+        return self.runBlockingLsmMaintenanceStep(true, null);
+    }
+
+    fn runPrimaryLsmMaintenanceStepAdmitted(self: *DB) !bool {
         if (try self.core.primary_store_owner.runDueLsmObsoleteReclaim()) return true;
         const primary_score = self.core.primary_store_owner.lsmMaintenanceScore();
         const primary_reclaim_due = if (self.core.primary_store_owner.nextLsmMaintenanceWakeDelayNsBestEffort()) |delay_ns| delay_ns == 0 else false;
@@ -7858,6 +7890,9 @@ pub const DB = struct {
 
     pub fn runPrimaryLsmMaintenanceStepBestEffort(self: *DB) !bool {
         if (comptime storage_engine.enabled) return storage_engine.call("runPrimaryLsmMaintenanceStepBestEffort", .{self});
+        if (self.core.index_manager.resource_manager) |manager| {
+            if (manager.physical_maintenance_stopping.load(.acquire)) return error.Canceled;
+        }
         const primary = &self.core.primary_store_owner;
         if (!primary.hasReadyLsmMaintenanceWorkBestEffort()) return false;
 
@@ -7888,7 +7923,7 @@ pub const DB = struct {
         if (comptime storage_engine.enabled) return storage_engine.call("runDueLsmObsoleteReclaimUntilIdle", .{ self, max_steps });
         var replication_mutation = self.acquireReplicationMutationShared();
         defer if (replication_mutation) |*lease| lease.release();
-        var physical = try self.acquireLsmPhysicalMaintenance();
+        var physical = try self.acquireLsmPhysicalMaintenance(null);
         defer physical.release();
         var steps: usize = 0;
         while (steps < max_steps) : (steps += 1) {
@@ -7903,6 +7938,55 @@ pub const DB = struct {
             }
         }
         return steps;
+    }
+
+    test "db lsm maintenance shutdown releases a fair turn queued behind snapshot capture" {
+        const alloc = std.testing.allocator;
+        var directory = try TestDirectory.init("lsm-shutdown-admission");
+        defer directory.cleanup();
+        var manager = resource_manager_mod.ResourceManager.init(.{});
+        defer manager.deinit(alloc);
+        var db = try DB.open(alloc, directory.path(), .{
+            .resource_manager = &manager,
+            .start_optional_runtimes = false,
+            .start_index_workers = false,
+        });
+        defer db.close();
+
+        const Worker = struct {
+            db: *DB,
+            done: std.atomic.Value(bool) = .init(false),
+            failure: ?anyerror = null,
+
+            fn run(self: *@This()) void {
+                defer self.done.store(true, .release);
+                _ = self.db.runScheduledLsmMaintenanceStep(false) catch |err| {
+                    self.failure = err;
+                };
+            }
+        };
+        var worker = Worker{ .db = &db };
+        const admission = db.core.snapshot_replay_admission;
+        var capture = admission.acquireCapture();
+        var future = std.testing.io.concurrent(Worker.run, .{&worker}) catch |err| {
+            capture.release();
+            return err;
+        };
+        const deadline = monotonicTimeNs() + 5 * std.time.ns_per_s;
+        while (admission.lock.shared_waiters.load(.acquire) == 0 and monotonicTimeNs() < deadline)
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        const queued = admission.lock.shared_waiters.load(.acquire) != 0;
+        manager.physical_maintenance_stopping.store(true, .release);
+        while (!worker.done.load(.acquire) and monotonicTimeNs() < deadline)
+            std.testing.io.sleep(.fromMilliseconds(1), .awake) catch {};
+        const stopped_before_release = worker.done.load(.acquire);
+        capture.release();
+        future.await(std.testing.io);
+        try std.testing.expect(queued and stopped_before_release);
+        try std.testing.expectEqual(@as(?anyerror, error.Canceled), worker.failure);
+        try std.testing.expectError(error.Canceled, db.runScheduledLsmMaintenanceStep(true));
+        try std.testing.expectError(error.Canceled, db.runPrimaryLsmMaintenanceStepBestEffort());
+        _ = try db.runLsmMaintenanceUntilIdle();
     }
 
     test "db lsm maintenance schedules only actionable partitioned L0 pressure" {
