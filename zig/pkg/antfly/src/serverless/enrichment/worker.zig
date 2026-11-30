@@ -52,6 +52,9 @@ pub const EnrichmentRunStats = struct {
     failed_documents: usize = 0,
     stage_failures: usize = 0,
     idle_namespaces: usize = 0,
+    /// Another bounded scan can advance the current cursor or begin a cycle
+    /// for records past its original upper bound.
+    scan_has_more: bool = false,
 };
 
 pub const lexical_sparse_enrichment_version: u32 = 1;
@@ -619,7 +622,10 @@ pub const SparseEnricher = struct {
         defer declarations.deinit(self.alloc);
         if (named_stage) {
             // Declarations come from the pinned manifest, never a newer catalog.
-            declarations = named_enrichments.parseAlloc(self.alloc, manifest.stats.indexes_json) catch return error.EnrichmentPolicyChanged;
+            declarations = named_enrichments.parseAlloc(self.alloc, manifest.stats.indexes_json) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return error.EnrichmentPolicyChanged,
+            };
             if (!facts.named_format) return error.EnrichmentPolicyChanged;
         }
         self.named_declarations = &declarations;
@@ -713,6 +719,7 @@ pub const SparseEnricher = struct {
                     // New WAL records sort after this finite cycle across HEADs,
                     // irrespective of document ID ordering or arrival rate.
                     // Wrap on the next pass to revisit failures and updates.
+                    stats.scan_has_more = maybe_record != null;
                     if (next_key) |key| self.alloc.free(key);
                     next_key = null;
                     self.alloc.free(cycle_upper.?);
@@ -759,6 +766,7 @@ pub const SparseEnricher = struct {
                 scanned += 1;
                 if (stats.wal_appends >= cfg.batch_size) break;
             }
+            if (cycle_upper != null) stats.scan_has_more = true;
         } else {
             if (next_key) |key| self.alloc.free(key);
             next_key = null;
@@ -3694,6 +3702,7 @@ test "serverless enricher generates named enrichments and clears their pending f
 
     const indexes =
         \\{"enrichments":[
+        \\  {"name":"unavailable","kind":"embedding","field":"vector_text","expected_dims":2},
         \\  {"name":"passages","kind":"chunk","field":"text","chunk_size":16},
         \\  {"name":"title_copy","kind":"asset","field":"title","content_type":"text/plain"},
         \\  {"name":"summary","kind":"asset","field":"text","content_type":"text/plain","producer":{"type":"generator","config":{"provider":"antfly","model":"g"}}},
@@ -3705,6 +3714,7 @@ test "serverless enricher generates named enrichments and clears their pending f
         .table_definition = .{ .indexes_json = @constCast(indexes) },
     };
     const batch = [_]api_types.DocumentMutation{
+        .{ .kind = .upsert, .doc_id = "blocked", .body = "{\"vector_text\":\"no provider\"}" },
         .{ .kind = .upsert, .doc_id = "doc-a", .body = "{\"title\":\"Alpha\",\"text\":\"alpha bravo charlie delta echo foxtrot\"}" },
     };
     var ingest = try api.ingestBatch(.{ .namespace = "docs", .timestamp_ns = 100, .mutations = &batch });
@@ -3724,11 +3734,14 @@ test "serverless enricher generates named enrichments and clears their pending f
     var enricher = SparseEnricher.init(alloc, &artifact_store, &manifest_store, &progress_store, &wal_store);
     defer enricher.deinit();
     enricher.named_producers = .{ .ctx = &generator, .asset = Generator.asset };
+    const skipped = try enricher.runNamespaceWithConfig("docs", .{ .scan_batch_size = 1, .pipeline_version = named_enrichment_version, .stage = .named });
+    try std.testing.expectEqual(@as(usize, 0), skipped.wal_appends);
+    try std.testing.expect(skipped.scan_has_more);
     const stats = try enricher.runNamespaceWithConfig("docs", .{ .batch_size = 4, .pipeline_version = named_enrichment_version, .stage = .named });
     try std.testing.expectEqual(@as(usize, 1), stats.enriched_documents);
     try std.testing.expectEqual(@as(usize, 1), generator.calls);
 
-    const tail = try wal_store.readFromAlloc("docs", 2);
+    const tail = try wal_store.readFromAlloc("docs", 3);
     defer wal_mod.freeRecords(alloc, tail);
     try std.testing.expectEqual(@as(usize, 1), tail.len);
     var mutation = try api_codec.decodeMutationAlloc(alloc, tail[0].payload);
@@ -3748,6 +3761,7 @@ test "serverless enricher generates named enrichments and clears their pending f
     defer republished.deinit(alloc);
     const again = try enricher.runNamespaceWithConfig("docs", .{ .batch_size = 4, .pipeline_version = named_enrichment_version, .stage = .named });
     try std.testing.expectEqual(@as(usize, 0), again.enriched_documents);
+    try std.testing.expect(!again.scan_has_more);
     try std.testing.expectEqual(@as(usize, 1), generator.calls);
 }
 

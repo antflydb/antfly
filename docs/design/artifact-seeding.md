@@ -619,8 +619,10 @@ outputs a write does not carry are regenerated) and `publish` records the
 declarations. Document vectors use the host's embedding task and assets the
 host's `asset` inference task (`{"task": "asset", "name", "producer",
 "content_type", "source"}` answered with `{"output": text}`); `status`
-reports `pending_named`. The Cloudflare example serves assets with a Workers
-AI text model (`ASSET_MODEL`) and runs the stage after publication when
+reports `pending_named`. In the Cloudflare example, set the
+`ANTFLY_INDEXES_JSON` string binding to the table's index declarations so
+the writer and background publisher use the same definition. The example
+serves assets with a Workers AI text model (`ASSET_MODEL`) and runs the stage after publication when
 `NAMED_ENRICHMENTS` is `true`.
 
 `POST /tables/{table}/enrichments/counts` (body `{"from": key, "limit": n}`,

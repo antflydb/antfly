@@ -547,7 +547,7 @@ fn executeAdditional(a: std.mem.Allocator, raw: []const u8) ![]u8 {
             error.HostedEmbeddingYield => return std.json.Stringify.valueAlloc(a, .{ .yielded = true, .wal_appends = @as(usize, 0), .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{}),
             else => return err,
         };
-        return std.json.Stringify.valueAlloc(a, .{ .yielded = false, .wal_appends = stats.wal_appends, .enriched_documents = stats.enriched_documents, .enriched_namespaces = stats.enriched_namespaces, .model_documents = stats.model_documents, .fallback_documents = stats.fallback_documents, .failed_documents = stats.failed_documents, .stage_failures = stats.stage_failures, .idle_namespaces = stats.idle_namespaces, .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{});
+        return std.json.Stringify.valueAlloc(a, .{ .yielded = false, .scan_has_more = stats.scan_has_more, .wal_appends = stats.wal_appends, .enriched_documents = stats.enriched_documents, .enriched_namespaces = stats.enriched_namespaces, .model_documents = stats.model_documents, .fallback_documents = stats.fallback_documents, .failed_documents = stats.failed_documents, .stage_failures = stats.stage_failures, .idle_namespaces = stats.idle_namespaces, .checkpoint_hits = context.hits, .checkpoint_writes = context.writes, .provider_calls = context.provider_calls }, .{});
     }
     if (req.op == .compact) {
         const work = @import("serverless/build/work_lease.zig");

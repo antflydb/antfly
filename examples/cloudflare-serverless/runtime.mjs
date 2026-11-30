@@ -230,6 +230,7 @@ async function run(env, input, signal, collection, host, trace,readAdmission,req
     const settings = input.op === "latest" ? {} : { ...(["conditional","bounded-journal"].includes(env.METADATA_ROOT_BACKEND)&&["lookup","list","count","search","status"].includes(input.op)?{bounded_manifest_reads:true}:{}), ...(env.NATIVE_READ_STATE==="true"?{native_read_state:true}:{}),...(env.WAL_DOCUMENT_INDEX==="true"?{wal_document_index:true}:{}), wal_inline_tail:env.WAL_INLINE_TAIL==="true", coarse_probes:Number(input.coarse_probes??env.ANN_COARSE_PROBES??0), enrichment: Boolean(env.EMBEDDING_MODEL), embedding_dimensions: Number(env.EMBEDDING_DIMENSIONS ?? 384), publication_records: publicationBudget,
       publication_lease:preparedPublication?.lease??null,
       reindex_records: Math.min(64, publicationBudget),
+      ...(env.ANTFLY_INDEXES_JSON !== undefined && ["mutate", "publish"].includes(input.op) ? {indexes_json: env.ANTFLY_INDEXES_JSON} : {}),
       enrichment_documents: Number(env.ENRICHMENT_DOCUMENTS ?? 1),
       ...(readAdmission?.nativePlan?{native_read_plan_mode:true,native_read_plan:readAdmission.nativePlan.hint}:{}),
       ...(readAdmission?.nativePreparation?{native_read_plan_mode:true,native_read_plan:readAdmission.nativePreparation.hint,native_read_prepare:readAdmission.nativePreparation.ticket,native_read_spent_bytes:readAdmission.nativePreparation.spentBytes??0}:{}),
