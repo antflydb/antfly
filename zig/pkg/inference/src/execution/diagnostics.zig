@@ -191,9 +191,10 @@ pub const StagePlacement = struct {
     pub const Transfer = struct {
         transport: enum { retained, device_copy, upload, download, host_bridge, host_publication },
         logical_bytes: usize,
-        /// Newly published backing. A retained source requires zero additional bytes.
-        receiver_backing_bytes: usize,
-        temporary_host_bytes: usize,
+        /// Newly published backing. A retained source adds zero bytes. A borrowed host view can hide its backing extent.
+        receiver_backing_bytes: ?usize,
+        /// Unknown when an external host dispatcher does not expose staging.
+        temporary_host_bytes: ?usize,
     };
     transfer: ?Transfer = null,
     source_backend: @import("../backends/backends.zig").BackendType,

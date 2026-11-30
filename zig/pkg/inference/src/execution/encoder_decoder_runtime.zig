@@ -243,7 +243,11 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
         };
         return .{ .resident = .{ .values = values, .shape = shape, .incremental_receiver = incremental } };
     }
-    return encodeHost(allocator, encoder, inputs, dispatch, control, supplied);
+    const outputs = try @import("tensor_dispatch.zig").run(allocator, encoder, supplied, null, inputs, control, dispatch);
+    if (encoder.invocation_diagnostics) |binding| {
+        if (binding.diagnostics.isEnabled()) observePlacement(encoder, decoder, selected.placement, hostPublication(outputs));
+    }
+    return .{ .host = outputs };
 }
 
 fn materializeEncoder(allocator: std.mem.Allocator, encoder: backends.Session, decoder: backends.Session, values: *session_mod.ResidentOutputs, shape: [3]i64, control: ?Control) !EncoderOutputs {
@@ -294,8 +298,15 @@ noinline fn publishPlacement(publisher: *@import("diagnostics.zig").Diagnostics,
     });
 }
 
-fn encodeHost(allocator: std.mem.Allocator, encoder: backends.Session, inputs: []const backends.Tensor, dispatch: anytype, control: ?Control, supplied: ?*session_mod.RunPermit) !EncoderOutputs {
-    return .{ .host = try @import("tensor_dispatch.zig").run(allocator, encoder, supplied, null, inputs, control, dispatch) };
+fn hostPublication(outputs: []const backends.Tensor) ?@import("diagnostics.zig").StagePlacement.Transfer {
+    if (outputs.len == 0) return null;
+    var logical: usize = 0;
+    var owned = true;
+    for (outputs) |output| {
+        logical = std.math.add(usize, logical, output.data.len) catch return null;
+        owned = owned and output.owns_data;
+    }
+    return .{ .transport = .host_publication, .logical_bytes = logical, .receiver_backing_bytes = if (owned) logical else null, .temporary_host_bytes = null };
 }
 
 /// Full-prefix decoder ABI resolved once for a request. Token and encoder

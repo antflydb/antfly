@@ -546,7 +546,17 @@ test "encoder decoder task shares actual resident and host route owner without c
         var encoded = try stage_runtime.encode(a, encoder, decoder, &.{pixels}, null, null);
         defer encoded.deinit(a);
         try std.testing.expect(encoded == .resident);
-        var host_encoded = stage_runtime.EncoderOutputs{ .host = try encoder.runWithControl(&.{pixels}, a, null) };
+        var host_diagnostics: @import("../execution/diagnostics.zig").Diagnostics = .{};
+        host_diagnostics.configure(true);
+        var host_encoder = encoder;
+        host_encoder.invocation_diagnostics = .{ .diagnostics = &host_diagnostics };
+        var host_decoder = decoder;
+        host_decoder.shared_compute_context = null;
+        var host_encoded = try stage_runtime.encode(a, host_encoder, host_decoder, &.{pixels}, null, null);
+        const report = host_diagnostics.snapshot().?.report.?.stage_placement.?;
+        try std.testing.expectEqual(.host_publication, report.transfer.?.transport);
+        try std.testing.expectEqual(host_encoded.host[0].data.len, report.transfer.?.logical_bytes);
+        try std.testing.expectEqual(@as(?usize, null), report.transfer.?.temporary_host_bytes);
         defer host_encoded.deinit(a);
         var task = EncoderDecoderPipeline{ .allocator = a, .encoder = encoder, .decoder = decoder, .owns_sessions = false, .config = .{ .vocab_size = 3, .max_length = 1, .decoder_start_token_id = 0, .eos_token_id = 2 } };
         var actual = try task.greedyDecodeOutputs(a, &encoded, &.{1}, 1, false);
@@ -565,7 +575,7 @@ test "encoder decoder task shares actual resident and host route owner without c
             var peer = try stage_runtime.encode(a, observed, independent, &.{pixels}, null, null);
             const transfer = diagnostics.snapshot().?.report.?.stage_placement.?.transfer.?;
             try std.testing.expectEqual(.device_copy, transfer.transport);
-            try std.testing.expect(transfer.logical_bytes > 0 and transfer.receiver_backing_bytes >= transfer.logical_bytes);
+            try std.testing.expect(transfer.logical_bytes > 0 and transfer.receiver_backing_bytes.? >= transfer.logical_bytes);
             try std.testing.expectEqual(0, transfer.temporary_host_bytes);
             defer peer.deinit(a);
             try std.testing.expect(peer == .resident);
