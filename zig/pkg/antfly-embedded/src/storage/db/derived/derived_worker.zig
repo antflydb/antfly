@@ -20,6 +20,7 @@ const catch_up_policy = @import("catch_up_policy.zig");
 const replay_source_mod = @import("replay_source.zig");
 const wal_trace = @import("../../write_amplification_trace.zig");
 const derived_types = @import("derived_types.zig");
+const DocVersion = @import("../../persistent.zig").DocVersion;
 const index_manager_mod = @import("../catalog/index_manager.zig");
 const db_types = @import("../types.zig");
 const batcher = @import("../batcher.zig");
@@ -599,20 +600,12 @@ fn catchUpNowNs(clock: ?platform_clock.Clock) u64 {
     return if (clock) |value| value.nowRealtimeNs() else monotonicTimeNs();
 }
 
-/// A key with no recorded sequence (never: every key comes from a record).
 const ReplayChunkBuilder = struct {
-    // A replay version has 39 sequence bits and 24 position bits. Keep
-    // per-key window accounting to one word, including delete-only sources.
-    const Source = packed struct(u64) {
-        sequence: u40,
-        text_position: u24,
-
-        fn init(sequence: u64, position: usize) !Source {
-            return .{
-                .sequence = std.math.cast(u40, sequence) orelse return error.InvalidDocVersion,
-                .text_position = std.math.cast(u24, position) orelse return error.InvalidDocVersion,
-            };
-        }
+    // The index kind is fixed for the window. Both representations occupy
+    // one word, and only full-text copies use the DocVersion encoding.
+    const Source = extern union {
+        text_version: u64,
+        document_sequence: u64,
     };
     const KeyBlock = struct { next: ?*KeyBlock, allocation_len: usize, used: usize };
     alloc: Allocator,
@@ -639,10 +632,8 @@ const ReplayChunkBuilder = struct {
     seen_deleted_docs: std.StringHashMapUnmanaged(usize) = .empty,
     seen_overwritten_docs: std.StringHashMapUnmanaged(void) = .empty,
     seen_changed_artifacts: std.StringHashMapUnmanaged(void) = .empty,
-    /// Full-text: each changed, deleted or overwritten key's last record
-    /// sequence in this window, so its replayed copy or delete gets that
-    /// record's version (`DerivedDocument.sequence`,
-    /// `DerivedBatch.deleted_sequences`/`delete_sequences`). Keys of the
+    /// The source of each changed document. Full-text replay also tracks
+    /// deletes and overwrites to order them against copies. Keys of the
     /// window's first keyed record are at `base_sequence` and enter the map
     /// only when a later record touches them, so a one-record window needs
     /// no map. Keys borrow the key blocks.
@@ -701,22 +692,29 @@ const ReplayChunkBuilder = struct {
     }
 
     fn noteSequences(self: *@This(), sequence: u64, record: change_journal_mod.Record) !void {
-        if (self.index_ref.kind != .full_text) return;
-        if (record.changed_doc_keys.len == 0 and record.deleted_doc_keys.len == 0 and record.overwritten_doc_keys.len == 0) return;
+        if (self.index_ref.kind == .graph) return;
+        const text = self.index_ref.kind == .full_text;
+        if (record.changed_doc_keys.len == 0 and (!text or (record.deleted_doc_keys.len == 0 and record.overwritten_doc_keys.len == 0))) return;
+        if (text) _ = try DocVersion.of(sequence, record.changed_doc_keys.len);
         if (self.base_sequence == 0) {
             self.base_sequence = sequence;
-            if (self.changed_doc_keys.items.len == record.changed_doc_keys.len) return;
+            if (!text or self.changed_doc_keys.items.len == record.changed_doc_keys.len) return;
         }
         const prior_capacity = self.last_sequences.capacity();
         const maps = .{ &self.seen_deleted_docs, &self.seen_overwritten_docs, &self.seen_changed_docs };
         inline for (.{ record.deleted_doc_keys, record.overwritten_doc_keys, record.changed_doc_keys }, maps, .{ false, false, true }) |keys, seen, has_copy| {
-            for (keys, 0..) |key, ordinal| {
+            const tracked_keys = if (has_copy or text) keys else &.{};
+            for (tracked_keys, 0..) |key, ordinal| {
                 const owned = seen.getKey(key) orelse continue;
                 const slot = try self.last_sequences.getOrPut(self.alloc, owned);
                 if (!slot.found_existing) slot.key_ptr.* = owned;
                 // Transferred keys may repeat a key already in this record.
-                if (has_copy and slot.found_existing and slot.value_ptr.sequence == sequence and slot.value_ptr.text_position != 0) continue;
-                slot.value_ptr.* = try Source.init(sequence, if (has_copy) ordinal + 1 else 0);
+                if (text) {
+                    if (has_copy and slot.found_existing and DocVersion.sequenceOf(slot.value_ptr.text_version) == sequence and DocVersion.positionOf(slot.value_ptr.text_version) != 0) continue;
+                    slot.value_ptr.* = .{ .text_version = try DocVersion.of(sequence, if (has_copy) ordinal + 1 else 0) };
+                } else {
+                    slot.value_ptr.* = .{ .document_sequence = sequence };
+                }
             }
         }
         const grown = self.last_sequences.capacity() - prior_capacity;
@@ -724,14 +722,15 @@ const ReplayChunkBuilder = struct {
     }
 
     fn sequenceAdmissionBytes(self: *const @This(), record: change_journal_mod.Record) u64 {
-        if (self.index_ref.kind != .full_text or self.base_sequence == 0) return 0;
-        const count = @as(u64, record.changed_doc_keys.len) +| record.deleted_doc_keys.len +| record.overwritten_doc_keys.len;
+        if (self.index_ref.kind == .graph or self.base_sequence == 0) return 0;
+        const deletes: u64 = if (self.index_ref.kind == .full_text) @as(u64, record.deleted_doc_keys.len) +| record.overwritten_doc_keys.len else 0;
+        const count = @as(u64, record.changed_doc_keys.len) +| deletes;
         if (count == 0) return 0;
         const capacity = self.last_sequences.capacity();
         const upper = @max(@as(u64, capacity), @max(@as(u64, 8), (@as(u64, self.last_sequences.count()) +| count) *| 4));
         // Plus the deleted and overwritten sequence slices built at finish.
         return (upper - capacity) *| @sizeOf(std.StringHashMapUnmanaged(Source).KV) +|
-            (@as(u64, record.deleted_doc_keys.len) +| record.overwritten_doc_keys.len) *| @sizeOf(u64);
+            deletes *| @sizeOf(u64);
     }
 
     fn noteWork(self: *@This(), sequence: u64, record: change_journal_mod.Record) void {
@@ -1102,24 +1101,26 @@ const ReplayChunkBuilder = struct {
         };
         var doc_count: usize = 0;
         for (self.changed_doc_keys.items, 0..) |key, ordinal| {
+            const source = self.last_sequences.get(key);
+            const base = if (self.base_sequence == 0) sequence else self.base_sequence;
             if (self.index_ref.kind != .full_text) {
-                self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets };
+                self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = if (source) |value| value.document_sequence else base };
                 doc_count += 1;
                 continue;
             }
-            const source = self.last_sequences.get(key) orelse try Source.init(self.base_sequence, ordinal + 1);
+            const version = if (source) |value| value.text_version else try DocVersion.of(base, ordinal + 1);
             // A later record retired this key without writing another copy.
-            if (source.text_position == 0) continue;
-            self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = source.sequence };
-            self.documents[doc_count].setTextPosition(source.text_position);
+            if (DocVersion.positionOf(version) == 0) continue;
+            self.documents[doc_count] = .{ .key = key, .action = .upsert, .targets = targets, .sequence = DocVersion.sequenceOf(version) };
+            self.documents[doc_count].setTextPosition(DocVersion.positionOf(version));
             doc_count += 1;
         }
         if (self.last_sequences.count() != 0) {
             inline for (.{ self.deleted_doc_keys.items, self.overwritten_doc_keys.items }, 0..) |keys, i| {
-                if (keys.len != 0) {
+                if (self.index_ref.kind == .full_text and keys.len != 0) {
                     try self.observeTrackedBytes(self.tracked_bytes +| @as(u64, keys.len) * @sizeOf(u64));
                     const sequences = try self.alloc.alloc(u64, keys.len);
-                    for (keys, sequences) |key, *slot| slot.* = if (self.last_sequences.get(key)) |source| source.sequence else self.base_sequence;
+                    for (keys, sequences) |key, *slot| slot.* = if (self.last_sequences.get(key)) |source| DocVersion.sequenceOf(source.text_version) else self.base_sequence;
                     self.sequence_slices[i] = sequences;
                 }
             }
@@ -1142,7 +1143,7 @@ const ReplayChunkBuilder = struct {
             .changed_artifact_keys = self.changed_artifact_keys.items,
             .deleted_sequences = self.sequence_slices[0],
             .delete_sequences = self.sequence_slices[1],
-            .key_sequence = self.base_sequence,
+            .key_sequence = if (self.index_ref.kind == .full_text) self.base_sequence else 0,
         };
     }
 };
@@ -1517,6 +1518,40 @@ test "catchUpIndex batches replay-stream records and respects from_sequence" {
     try std.testing.expectEqual(@as(usize, 2), last.documents.len);
     try std.testing.expectEqualStrings("doc:b", last.documents[0].key);
     try std.testing.expectEqualStrings("doc:c", last.documents[1].key);
+}
+
+test "replay windows preserve full-width non-text document sequences" {
+    const first: u64 = DocVersion.max_sequence + 1;
+    for ([_]db_types.IndexKind{ .dense_vector, .sparse_vector, .algebraic }) |kind| {
+        var builder = ReplayChunkBuilder.init(std.testing.allocator, .{ .kind = kind, .name = "index" }, null, 0);
+        defer builder.deinit();
+        const initial: change_journal_mod.Record = .{ .changed_doc_keys = &.{ "old", "updated" } };
+        try builder.appendRecord(initial);
+        try builder.noteSequences(first, initial);
+        try std.testing.expectEqual(0, builder.last_sequences.capacity());
+        const latest: change_journal_mod.Record = .{ .changed_doc_keys = &.{ "updated", "new" }, .overwritten_doc_keys = &.{"old"} };
+        try builder.appendRecord(latest);
+        try builder.noteSequences(std.math.maxInt(u64), latest);
+        const batch = try builder.finishBorrowed(std.math.maxInt(u64));
+        try std.testing.expectEqual(3, batch.documents.len);
+        for (batch.documents, [_]u64{ first, std.math.maxInt(u64), std.math.maxInt(u64) }) |doc, expected| {
+            try std.testing.expectEqual(expected, doc.sequence);
+            try std.testing.expectEqual(0, doc.textPosition());
+        }
+        try std.testing.expectEqual(0, batch.delete_sequences.len);
+    }
+}
+
+test "full-text replay enforces the document version limit on the first keyed record" {
+    const record: change_journal_mod.Record = .{ .deleted_doc_keys = &.{"deleted"} };
+    var builder = ReplayChunkBuilder.init(std.testing.allocator, .{ .kind = .full_text, .name = "text" }, null, 0);
+    defer builder.deinit();
+    try builder.appendRecord(record);
+    try std.testing.expectError(error.InvalidDocVersion, builder.noteSequences(0, record));
+    try std.testing.expectError(error.InvalidDocVersion, builder.noteSequences(DocVersion.max_sequence + 1, record));
+    try builder.noteSequences(DocVersion.max_sequence, record);
+    const batch = try builder.finishBorrowed(DocVersion.max_sequence);
+    try std.testing.expectEqual(DocVersion.max_sequence, batch.key_sequence);
 }
 
 // A full-text replay window folds several records; each key keeps its own

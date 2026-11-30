@@ -6129,6 +6129,14 @@ pub const DocVersion = struct {
     pub const max_position: u64 = (@as(u64, 1) << position_bits) - 1;
     pub const max_sequence: u64 = (@as(u64, 1) << (63 - position_bits)) - 1;
 
+    pub fn sequenceOf(value: u64) u39 {
+        return @intCast(order(value) >> position_bits);
+    }
+
+    pub fn positionOf(value: u64) u24 {
+        return @truncate(value);
+    }
+
     pub fn of(sequence: u64, position: u64) !u64 {
         if (sequence == 0 or sequence > max_sequence or position > max_position) return error.InvalidDocVersion;
         return (sequence << position_bits) | position;
@@ -6163,7 +6171,7 @@ pub const DocVersion = struct {
 
     pub fn coversReplayCopy(current: u64, copy: u64) bool {
         const stored = order(current);
-        if (!isDeletion(current)) return (stored >> position_bits) >= (copy >> position_bits);
+        if (!isDeletion(current)) return sequenceOf(stored) >= sequenceOf(copy);
         return stored >= copy;
     }
 
