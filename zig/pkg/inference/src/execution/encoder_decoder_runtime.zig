@@ -672,6 +672,12 @@ test "encoder decoder resident stages retain hidden state and materialize only t
                 a.free(host);
             }
             try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 0, 3, 0, 1, 0 }, host[0].asFloat32());
+            receiver.run_admission.?.limits.backend_limit_bytes = 1;
+            var refused = try encode(a, host_encoder, receiver, &.{input}, null, null);
+            defer refused.deinit(a);
+            try std.testing.expect(refused == .host);
+            try std.testing.expectEqualSlices(f32, host[0].asFloat32(), refused.host[0].asFloat32());
+            try std.testing.expectEqual(PlacementReason.stage_storage, observed.snapshot().?.report.?.stage_placement.?.reason);
         }
         const Mismatched = struct {
             fn outputInfo(_: *anyopaque) []const backends.TensorInfo {
