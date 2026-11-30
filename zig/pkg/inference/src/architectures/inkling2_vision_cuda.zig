@@ -154,7 +154,7 @@ pub const Vision = struct {
         defer pinned.free(ctx);
         var result: Embeddings = .{ .device = try DeviceBuffer.allocWithPurpose(ctx, plan.result_bytes, .command_workspace), .rows = merged_rows };
         errdefer result.deinit(ctx);
-        errdefer ctx.synchronize() catch {};
+        errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         const workspace = storage[@backingInt(WorkspaceRole.blas)];
         const hidden = arena[@backingInt(Temp.hidden)];
         const normed = arena[@backingInt(Temp.normalized)];

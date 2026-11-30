@@ -324,7 +324,7 @@ pub const Draft = struct {
 
     pub fn deinit(self: *Draft) void {
         const ctx = self.ctx;
-        ctx.synchronize() catch {};
+        ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         self.program.deinit(ctx);
         self.mix.deinit(ctx);
         self.result.free(ctx);

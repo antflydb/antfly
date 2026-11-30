@@ -108,7 +108,7 @@ const Layer = struct {
         if (layer >= core.core_start and layer < core.core_end) {
             const down_bytes = 4 * @as(usize, text.hidden_size) * core.gate_rank;
             result.attention_controller_down = try DeviceBuffer.allocWithPurpose(ctx, 3 * down_bytes, .model_cache);
-            errdefer ctx.synchronize() catch {};
+            errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
             inline for (std.enums.values(Stream)) |stream| {
                 const controller = &result.controllers[@backingInt(stream)];
                 const weights = try source.controller(layer, stream);
@@ -122,7 +122,7 @@ const Layer = struct {
                 const each_bytes = @as(usize, text.hidden_size) * core.gate_rank * 2;
                 const gate_weights = try DeviceBuffer.allocWithPurpose(ctx, 2 * each_bytes, .model_cache);
                 controller[@backingInt(ControllerWeight.gain_forget)] = gate_weights;
-                errdefer ctx.synchronize() catch {};
+                errdefer ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
                 for ([_][]const u8{ weights.gain, weights.forget }, 0..) |gate, index|
                     try arena.copyWeight(ctx, row(gate_weights, index, each_bytes), gate);
             }
@@ -397,7 +397,7 @@ pub const Request = struct {
             .replay_enabled = plan.replay_enabled,
         };
         try self.kv.init(allocator, ctx, plan.kv);
-        errdefer self.kv.deinit() catch {};
+        errdefer self.kv.deinit() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         errdefer self.freeBuffers();
         self.command_workspace = try DeviceBuffer.allocWithPurpose(ctx, plan.workspace.bytes, .command_workspace);
         self.temps = try plan.workspace.bind(self.command_workspace);
@@ -417,9 +417,9 @@ pub const Request = struct {
 
     pub fn deinit(self: *Request) !void {
         const ctx = self.model.ctx;
-        try ctx.synchronize();
+        const done = try cache.Cache.Completion.wait(ctx);
         for (&self.replay_graphs) |*owner| try owner.deinitChecked(ctx);
-        try self.kv.deinit();
+        self.kv.deinitCompleted(done);
         self.freeBuffers();
     }
 
@@ -792,20 +792,24 @@ pub const Request = struct {
     /// Share the attention output projection and routed FFN. Attention scores,
     /// convolution histories and vocabulary heads stay per sequence.
     pub fn stepGreedyBatch(requests: []const *Request, tokens: []const u32, results: []u32) !void {
-        std.debug.assert(requests.len >= 2 and requests.len <= decode_batch_rows and tokens.len == requests.len and results.len == requests.len);
+        if (requests.len < 2 or requests.len > decode_batch_rows or tokens.len != requests.len or results.len != requests.len) return error.InvalidInkling2DecodeBatch;
         const leader = requests[0];
-        std.debug.assert(requests.len <= leader.append_capacity);
+        if (requests.len > leader.append_capacity) return error.InvalidInkling2DecodeBatch;
         const m = leader.model;
         const ctx = m.ctx;
         const text = m.text;
         const hidden = @as(usize, text.hidden_size) * 2;
         for (requests, tokens, 0..) |request, token, index| {
-            std.debug.assert(request.model == m and request.canBatchGreedy() and request.workspace.rows == 1);
-            std.debug.assert(std.mem.indexOfScalar(*Request, requests[0..index], request) == null);
+            if (request.model != m or !request.canBatchGreedy() or request.workspace.rows != 1 or
+                std.mem.indexOfScalar(*Request, requests[0..index], request) != null) return error.InvalidInkling2DecodeBatch;
             try request.validateInput(.{ .tokens = &.{token} }, 1);
         }
         var staged: usize = 0;
-        errdefer for (requests[0..staged]) |request| request.abortAppend();
+        var completion: ?cache.Cache.Completion = null;
+        errdefer if (staged != 0) {
+            const done = completion orelse cache.Cache.Completion.wait(ctx) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+            for (requests[0..staged]) |request| done.abort(&request.kv);
+        };
         for (requests, tokens) |request, token| {
             try request.kv.prepareAppend(1);
             staged += 1;
@@ -845,10 +849,15 @@ pub const Request = struct {
             try request.normalizeOutput(cursor.depth);
             try request.submitGreedy();
         }
-        for (requests, results) |request, *result| {
-            try request.commitAppend(1);
-            result.* = try request.greedyToken();
+        for (requests) |request| try request.kv.requireFullAppend(1);
+        completion = try cache.Cache.Completion.wait(ctx);
+        var selected: [decode_batch_rows]u32 = undefined;
+        for (requests, selected[0..requests.len]) |request, *token| token.* = try request.greedyToken();
+        for (requests) |request| {
+            completion.?.commitFull(&request.kv);
+            request.advanceCommittedState(1);
         }
+        @memcpy(results, selected[0..requests.len]);
     }
 
     /// The shortlist certifies which rows may tie or beat an exact capped
@@ -863,8 +872,9 @@ pub const Request = struct {
             }
             return @intCast(best);
         }
-        try self.run(.{ .tokens = &.{token} }, 1, .greedy);
-        return self.greedyToken();
+        var result: u32 = undefined;
+        try self.run(.{ .tokens = &.{token} }, 1, .{ .greedy = &result });
+        return result;
     }
 
     fn greedyToken(self: *const Request) !u32 {
@@ -911,7 +921,7 @@ pub const Request = struct {
     }
 
     const Input = union(enum) { tokens: []const u32, embedding: DeviceBuffer };
-    const Output = union(enum) { none, logits, greedy, verify: *Verification };
+    const Output = union(enum) { none, logits, greedy: *u32, verify: *Verification };
 
     pub const Verification = struct {
         ids: [dspark.block_rows]u32,
@@ -1055,12 +1065,6 @@ pub const Request = struct {
         }
     }
 
-    fn abortAppend(self: *Request) void {
-        // Some work may be in flight even when no KV write was reached.
-        self.model.ctx.synchronize() catch {};
-        self.kv.abort() catch {};
-    }
-
     fn run(self: *Request, input: Input, rows: u32, output: Output) !void {
         std.debug.assert(rows > 0 and rows <= self.append_capacity and (rows == 1 or output == .none or output == .verify));
         try self.validateInput(input, rows);
@@ -1069,7 +1073,7 @@ pub const Request = struct {
         self.record_history = output == .verify;
         defer self.record_history = false;
         try self.kv.prepareAppend(rows);
-        errdefer self.abortAppend();
+        errdefer self.kv.abortSubmitted() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         try self.stageInput(input);
         const depth = if (try self.replayVisits()) block_slots - 1 else try self.runVisits(.{});
         try self.finishAppend(input, rows, output, depth);
@@ -1104,7 +1108,15 @@ pub const Request = struct {
             try draft.stage[3].copyFromDevice(ctx, normalized, self.blockBytes());
             try draft.stageContext(&m.blas, @intCast(self.position()), committed);
         }
-        try self.commitAppend(committed);
+        if (output == .greedy) {
+            try self.kv.requireFullAppend(committed);
+            const done = try cache.Cache.Completion.wait(ctx);
+            errdefer done.abort(&self.kv);
+            const selected = try self.greedyToken();
+            done.commitFull(&self.kv);
+            output.greedy.* = selected;
+        } else try self.kv.commitPrefix(committed);
+        self.advanceCommittedState(committed);
     }
 
     fn normalizeOutput(self: *Request, depth: usize) !void {
@@ -1117,8 +1129,7 @@ pub const Request = struct {
         try m.matvec.runGreedy(m.ctx, self.get(.normalized), m.packed_head, m.head_shortlist, self.shortlist_workspace, self.logits.bytes()[0..4], m.text.final_logit_softcapping);
     }
 
-    fn commitAppend(self: *Request, committed: u32) !void {
-        try self.kv.commitPrefix(committed);
+    fn advanceCommittedState(self: *Request, committed: u32) void {
         if (self.draft) |draft| draft.commitContext(committed);
         self.history_side = 1 - self.history_side;
     }
