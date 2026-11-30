@@ -21197,12 +21197,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (start_row > total_rows or row_count > total_rows - start_row) return error.InvalidTensorShape;
         if (input_buf.metal_tensor) |*metal_tensor| {
             if (metal_tensor.isDevice()) {
-                const byte_offset = start_row * cols * @sizeOf(f32);
-                const byte_len = row_count * cols * @sizeOf(f32);
+                const byte_offset = try std.math.mul(usize, start_row * cols, metal_tensor.dtype.byteSize());
                 const shape = [_]i32{ @intCast(row_count), @intCast(cols) };
-                var view = try metal_tensor.retainedView(byte_offset, byte_len, &shape);
-                errdefer self.retireTemporaryWorkspaceValue(&view);
-                return self.metalTensorBufWithHostMaterialization(view, false);
+                return self.takeTensor(try metal_tensor.retainedTypedView(byte_offset, &shape, metal_tensor.dtype));
             }
         }
         // A row slice of immutable native BF16/F16 storage must convert
@@ -56612,6 +56609,38 @@ test "metal_compute: K V cache append preserves history across geometry declines
     try std.testing.expect(try compute.updateBackendKvLayerCache(key, &.{ 9, 10, 11 }, &.{ 12, 13, 14 }, 3, 3, 0, 1, 1));
     try std.testing.expectEqualSlices(f32, &.{ 9, 10, 11 }, try entry.k.toHostSlice());
     try std.testing.expectEqualSlices(f32, &.{ 12, 13, 14 }, try entry.v.toHostSlice());
+}
+
+test "Metal device row slices preserve typed offsets after parent retirement" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer context.deinit(a);
+    var cb = context.computeBackend();
+    const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.SkipZigTest;
+    inline for (.{ i64, i16, u8 }) |T| {
+        const dtype = @field(@import("../backends/metal_tensor.zig").DType, @typeName(T));
+        var data = try MetalTensor.deviceAllocateTyped(a, @ptrCast(runtime), dtype, .shared, &.{ 3, 2 });
+        const values = [_]T{ 11, 12, 21, 22, 31, 32 };
+        data.uploadBytes(std.mem.sliceAsBytes(&values)) catch |err| {
+            data.deinit();
+            return err;
+        };
+        const input = try compute.takeTensor(data);
+        const view = cb.sliceRows2D(a, input, 1, 2, 2) catch |err| {
+            cb.free(input);
+            return err;
+        };
+        cb.free(input);
+        defer cb.free(view);
+        const row = &MetalCompute.toBuf(view).metal_tensor.?;
+        try std.testing.expectEqual(dtype, row.dtype);
+        var result: [4]T = undefined;
+        try row.downloadBytesInto(std.mem.sliceAsBytes(&result));
+        try std.testing.expectEqualSlices(T, values[2..], &result);
+    }
 }
 
 test "Metal shared descriptors execute resident operations with strict transfer admission" {

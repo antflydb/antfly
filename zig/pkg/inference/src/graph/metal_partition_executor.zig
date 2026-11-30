@@ -4758,7 +4758,7 @@ fn buildRuntimeRegionPlan(
             region_count += 1;
             continue;
         }
-        if (matchPackedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped)) |pattern| {
+        if (matchPackedLinearQkvSlicePattern(graph, null_values, node_ids, node_pos, reachable, skipped, last_use)) |pattern| {
             regions[node_pos] = .{ .packed_linear_qkv_slice = pattern };
             markLinearQkvSlicesSkipped(skipped, pattern);
             region_count += 1;
@@ -6209,28 +6209,35 @@ fn preparePackedLinearQkvSliceRegion(
     const weight = valueFor(values, pattern.weight_id) orelse return null;
     const bias = valueFor(values, pattern.bias_id) orelse return null;
 
-    const q_weight = try cb.sliceRows2D(allocator, weight, 0, pattern.q_out_dim, pattern.in_dim);
-    defer cb.free(q_weight);
-    const k_weight = try cb.sliceRows2D(allocator, weight, pattern.q_out_dim, pattern.kv_out_dim, pattern.in_dim);
-    defer cb.free(k_weight);
-    const v_weight = try cb.sliceRows2D(allocator, weight, pattern.q_out_dim + pattern.kv_out_dim, pattern.kv_out_dim, pattern.in_dim);
-    defer cb.free(v_weight);
-
-    const q_bias = try slicePackedBias(cb, bias, 0, pattern.q_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(q_bias);
-    const k_bias = try slicePackedBias(cb, bias, pattern.q_out_dim, pattern.q_out_dim + pattern.kv_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(k_bias);
-    const v_bias = try slicePackedBias(cb, bias, pattern.q_out_dim + pattern.kv_out_dim, pattern.q_out_dim + pattern.kv_out_dim * 2, pattern.q_out_dim + pattern.kv_out_dim * 2);
-    defer cb.free(v_bias);
-
-    const q_slot = (try ensurePreparedLinearSlotFromTensor(cb, q_weight, q_bias, pattern.in_dim, pattern.q_out_dim, stats)) orelse return null;
-    const k_slot = (try ensurePreparedLinearSlotFromTensor(cb, k_weight, k_bias, pattern.in_dim, pattern.kv_out_dim, stats)) orelse return null;
-    const v_slot = (try ensurePreparedLinearSlotFromTensor(cb, v_weight, v_bias, pattern.in_dim, pattern.kv_out_dim, stats)) orelse return null;
-    return .{
-        .q_slot = q_slot,
-        .k_slot = k_slot,
-        .v_slot = v_slot,
+    for ([_]CT{ weight, bias }) |source| {
+        if (metal_compute_mod.MetalCompute.preparedParameterIdentity(cb.backend, source) == null) return null;
+        switch (try cb.backend.tensorDType(source)) {
+            .f32, .bf16, .f16 => {},
+            else => return null,
+        }
+    }
+    const widths = [3]usize{ pattern.q_out_dim, pattern.kv_out_dim, pattern.kv_out_dim };
+    const total = widths[0] + widths[1] + widths[2];
+    var slots: [3]usize = undefined;
+    // Keep every slice alive while installing its siblings. A slot may be
+    // keyed by an allocation address within this preparation scope.
+    var parts: [6]?CT = @splat(null);
+    defer for (parts) |part| {
+        if (part) |value| cb.free(value);
     };
+    var start: usize = 0;
+    for (widths, &slots, 0..) |width, *slot, index| {
+        const part = cb.sliceRows2D(allocator, weight, start, width, pattern.in_dim) catch |err| switch (err) {
+            error.UnsupportedTensorType => return null,
+            else => return err,
+        };
+        parts[2 * index] = part;
+        const offset = try slicePackedBias(cb, bias, start, start + width, total);
+        parts[2 * index + 1] = offset;
+        slot.* = (try ensurePreparedLinearSlotFromTensor(cb, part, offset, pattern.in_dim, width, stats)) orelse return null;
+        start += width;
+    }
+    return .{ .q_slot = slots[0], .k_slot = slots[1], .v_slot = slots[2] };
 }
 
 fn slicePackedBias(cb: *const PreparationBackend, bias: CT, start: usize, limit: usize, total: usize) !CT {
@@ -13357,6 +13364,7 @@ fn matchPackedLinearQkvSlicePattern(
     node_pos: usize,
     reachable: []const bool,
     skipped_nodes: []const bool,
+    last_use: []const u32,
 ) ?PackedLinearQkvSlicePattern {
     const linear_id = node_ids[node_pos];
     const linear_index: usize = @intCast(linear_id);
@@ -13368,12 +13376,13 @@ fn matchPackedLinearQkvSlicePattern(
     };
     if (attrs.rows == 0 or attrs.in_dim == 0 or attrs.out_dim == 0) return null;
     const inputs = linear.getInputs();
-    if (inputs.len < 3) return null;
-    const weight_name = linearWeightParameterName(graph, linear) orelse return null;
-    if (!isGlinerPackedQkvWeightName(weight_name)) return null;
-    if (attrs.out_dim % 3 != 0) return null;
-    const projection_dim = attrs.out_dim / 3;
-    if (projection_dim == 0) return null;
+    if (inputs.len != 3 or inputs[1] == null_node or inputs[2] == null_node) return null;
+    if (graph.node(inputs[1]).op != .parameter or graph.node(inputs[2]).op != .parameter) return null;
+    // Liveness gives a constant-time rejection for ordinary linears. Any
+    // of the three consumers determines the full Q/K/V split, even when
+    // the schedule visits them out of column order.
+    if (linear_id >= last_use.len) return null;
+    const split = ops_mod.kernel_descriptor.packedProjectionSplit(graph, linear_id, last_use[linear_id]) orelse return null;
 
     const rows = shapeDimUsize(linear.output_shape, 0) orelse return null;
     const total_out_dim = shapeDimUsize(linear.output_shape, 1) orelse return null;
@@ -13383,9 +13392,9 @@ fn matchPackedLinearQkvSlicePattern(
     const bias_shape = graph.node(inputs[2]).output_shape;
     if (bias_shape.rank() != 1 or bias_shape.dim(0) != attrs.out_dim) return null;
 
-    const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, projection_dim) orelse return null;
-    const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim, projection_dim * 2) orelse return null;
-    const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, projection_dim * 2, projection_dim * 3) orelse return null;
+    const q_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, 0, split.q) orelse return null;
+    const k_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, split.q, split.q + split.kv) orelse return null;
+    const v_slice = findLinearSliceCandidate(graph, values, node_ids, node_pos + 1, reachable, skipped_nodes, linear_id, split.q + split.kv, total_out_dim) orelse return null;
     if (graphOutputContains(graph, linear_id) or !hasOnlyExpectedUses(graph, reachable, skipped_nodes, linear_id, &.{ q_slice, k_slice, v_slice })) return null;
 
     return .{
@@ -13398,16 +13407,9 @@ fn matchPackedLinearQkvSlicePattern(
         .bias_id = inputs[2],
         .rows = attrs.rows,
         .in_dim = attrs.in_dim,
-        .q_out_dim = projection_dim,
-        .kv_out_dim = projection_dim,
+        .q_out_dim = split.q,
+        .kv_out_dim = split.kv,
     };
-}
-
-fn isGlinerPackedQkvWeightName(name: []const u8) bool {
-    return (std.mem.indexOf(u8, name, "count_embed.transformer.transformer.layers.") != null and
-        std.mem.endsWith(u8, name, ".self_attn.in_proj_weight")) or
-        std.mem.endsWith(u8, name, "count_embed.gru.weight_ih_l0") or
-        std.mem.endsWith(u8, name, "count_embed.gru.weight_hh_l0");
 }
 
 fn findNodePos(node_ids: []const NodeId, needle: NodeId) ?usize {
@@ -19277,7 +19279,7 @@ test "metal partition executor recognizes grouped qkv linear slice graph region"
     try std.testing.expect(matchGroupedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
 }
 
-test "metal partition executor recognizes gliner packed biased qkv slice graph region" {
+test "metal partition executor recognizes a structural packed biased qkv slice graph region" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -19287,15 +19289,14 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     const hidden: usize = 8;
     const dim: usize = 8;
     const x = try b.parameter("x", ml.graph.Shape.init(.f32, &.{ rows, hidden }));
-    const w = try b.parameter("count_embed.transformer.transformer.layers.0.self_attn.in_proj_weight", ml.graph.Shape.init(.f32, &.{ dim * 3, hidden }));
-    const bias = try b.parameter("count_embed.transformer.transformer.layers.0.self_attn.in_proj_bias", ml.graph.Shape.init(.f32, &.{dim * 3}));
-    const qkv = try b.linear(x, w, bias, @intCast(rows), @intCast(hidden), @intCast(dim * 3));
-    const q = try b.sliceLastDim(qkv, 0, @intCast(dim));
-    const k = try b.sliceLastDim(qkv, @intCast(dim), @intCast(dim * 2));
-    const v = try b.sliceLastDim(qkv, @intCast(dim * 2), @intCast(dim * 3));
-    const kv = try b.add(k, v);
-    const out = try b.add(q, kv);
-    try g.markOutput(out);
+    const w = try b.parameter("blocks.0.attention.proj.weight", ml.graph.Shape.init(.f32, &.{ dim * 4, hidden }));
+    const bias = try b.parameter("blocks.0.attention.proj.bias", ml.graph.Shape.init(.f32, &.{dim * 4}));
+    const qkv = try b.linear(x, w, bias, @intCast(rows), @intCast(hidden), @intCast(dim * 4));
+    const v = try b.sliceLastDim(qkv, @intCast(dim * 3), @intCast(dim * 4));
+    const k = try b.sliceLastDim(qkv, @intCast(dim * 2), @intCast(dim * 3));
+    const q = try b.sliceLastDim(qkv, 0, @intCast(dim * 2));
+    try g.markOutput(q);
+    try g.markOutput(try b.add(k, v));
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
@@ -19311,7 +19312,7 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     defer allocator.free(values);
     @memset(values, null);
 
-    const pattern = matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) orelse return error.ExpectedPackedQkvRegion;
+    const pattern = matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) orelse return error.ExpectedPackedQkvRegion;
     try std.testing.expectEqual(qkv, pattern.linear_id);
     try std.testing.expectEqual(q, pattern.q_slice_id);
     try std.testing.expectEqual(k, pattern.k_slice_id);
@@ -19321,7 +19322,7 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     try std.testing.expectEqual(bias, pattern.bias_id);
     try std.testing.expectEqual(@as(usize, rows), pattern.rows);
     try std.testing.expectEqual(@as(usize, hidden), pattern.in_dim);
-    try std.testing.expectEqual(@as(usize, dim), pattern.q_out_dim);
+    try std.testing.expectEqual(@as(usize, dim * 2), pattern.q_out_dim);
     try std.testing.expectEqual(@as(usize, dim), pattern.kv_out_dim);
 
     var plan = try buildRuntimeRegionPlan(allocator, &g, node_ids, @intCast(g.nodeCount()), reachable, last_use);
@@ -19338,13 +19339,13 @@ test "metal partition executor recognizes gliner packed biased qkv slice graph r
     // A three-column split can replace the original linear only when every
     // slice keeps every row and the full-width value is private.
     g.nodeMut(k).op.slice.limits[0] -= 1;
-    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
     g.nodeMut(k).op.slice.limits[0] += 1;
     try g.markOutput(qkv);
-    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
 }
 
-test "metal partition executor ignores non gliner packed biased qkv slice graph region" {
+test "metal partition executor preserves an escaped packed biased qkv linear" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
     defer g.deinit();
@@ -19368,6 +19369,8 @@ test "metal partition executor ignores non gliner packed biased qkv slice graph 
 
     const reachable = try interpreter.computeReachable(allocator, &g);
     defer allocator.free(reachable);
+    const last_use = try interpreter.computeLastUse(allocator, &g, reachable);
+    defer allocator.free(last_use);
     const node_ids = try allocator.alloc(NodeId, @intCast(g.nodeCount()));
     defer allocator.free(node_ids);
     for (node_ids, 0..) |*node_id, idx| node_id.* = @intCast(idx);
@@ -19378,7 +19381,7 @@ test "metal partition executor ignores non gliner packed biased qkv slice graph 
     defer allocator.free(values);
     @memset(values, null);
 
-    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped) == null);
+    try std.testing.expect(matchPackedLinearQkvSlicePattern(&g, values, node_ids, @intCast(qkv), reachable, skipped, last_use) == null);
 }
 
 test "metal partition executor recognizes rms norm grouped qkv graph region" {

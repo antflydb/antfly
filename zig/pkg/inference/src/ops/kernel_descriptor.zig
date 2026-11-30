@@ -611,12 +611,32 @@ pub const ProjectionSliceSelection = struct {
     find: *const fn (*anyopaque, ml.graph.NodeId, usize, usize) ?ml.graph.NodeId,
 };
 
+/// Infer contiguous widths [Q, KV, KV] from any full-row output slice of
+/// the packed projection. The caller proves all three consumers and liveness.
+pub fn packedProjectionSplit(graph: *const ml.graph.Graph, producer: ml.graph.NodeId, consumer: ml.graph.NodeId) ?struct { q: usize, kv: usize } {
+    if (producer >= graph.nodeCount() or consumer >= graph.nodeCount()) return null;
+    const node = graph.node(consumer);
+    if (node.op != .slice or node.op.slice.num_axes != 2 or graph.node(producer).output_shape.rank() != 2) return null;
+    const total = std.math.cast(usize, graph.node(producer).output_shape.dim(1)) orelse return null;
+    const start = std.math.cast(usize, node.op.slice.starts[1]) orelse return null;
+    const end = std.math.cast(usize, node.op.slice.limits[1]) orelse return null;
+    if (end <= start or end > total or !projectionSliceMatches(graph, consumer, producer, start, end)) return null;
+    const kv = if (start == 0) (total - end) / 2 else end - start;
+    if (kv == 0 or kv > (total - 1) / 2) return null;
+    const q = total - 2 * kv;
+    if (start == 0 and end == q or start == q and end == q + kv or start == q + kv and end == total) return .{ .q = q, .kv = kv };
+    return null;
+}
+
 pub fn projectionSliceMatches(graph: *const ml.graph.Graph, id: ml.graph.NodeId, linear: ml.graph.NodeId, start: usize, end: usize) bool {
     if (id >= graph.nodeCount() or linear >= graph.nodeCount() or graph.node(linear).output_shape.rank() != 2) return false;
     const node = graph.node(id);
     if (node.op != .slice or node.getInputs().len != 1 or node.inputs[0] != linear) return false;
     const slice = node.op.slice;
-    return slice.num_axes == 2 and slice.starts[0] == 0 and slice.limits[0] == graph.node(linear).output_shape.dim(0) and
+    const source = graph.node(linear).output_shape;
+    const output = node.output_shape;
+    if (end <= start or output.rank() != 2 or output.dtype != source.dtype or output.dim(0) != source.dim(0) or output.dim(1) != end - start) return false;
+    return slice.num_axes == 2 and slice.starts[0] == 0 and slice.limits[0] == source.dim(0) and
         slice.strides[0] == 1 and slice.strides[1] == 1 and slice.starts[1] == start and slice.limits[1] == end;
 }
 
