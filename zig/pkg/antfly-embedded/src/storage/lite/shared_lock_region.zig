@@ -1619,6 +1619,24 @@ pub const Region = struct {
         return generation == hdr.log_generation.load(.seq_cst) and std.meta.eql(current, state);
     }
 
+    /// Whether the session that made the current publication, or died making
+    /// one, is positively gone. Unlike `!isLogStateLive`, an unattributed
+    /// publication or a busy probe is no evidence of death.
+    pub fn publisherDead(self: *const Region) bool {
+        const hdr = self.header();
+        const generation = hdr.log_generation.load(.seq_cst);
+        if (generation == 0) return false;
+        // Mid-publish: the publication owner is whoever is making it.
+        const torn = generation & 1 != 0;
+        if (!torn and generation != self.logPublisherGeneration().load(.seq_cst)) return false;
+        const session = if (torn) self.publicationOwner().load(.acquire) else self.logPublisher().load(.seq_cst);
+        if (session == 0) return false;
+        const slot: u32 = @truncate(session);
+        if (slot >= hdr.max_readers) return false;
+        const claim: u32 = @truncate(session >> 32);
+        return self.isReferenceDead(slot, claim) and generation == hdr.log_generation.load(.seq_cst);
+    }
+
     /// v5: the per-liveness-slot claim-generation array immediately after
     /// the ticket ring -- the authoritative "how many times has this
     /// index been claimed" counter `claimLivenessSlot` bumps on every
@@ -3264,6 +3282,12 @@ pub const Region = struct {
     /// Test support: a publisher that died with the generation odd.
     pub fn tearLogStateForTest(self: *Region) void {
         _ = self.header().log_generation.fetchOr(1, .release);
+    }
+
+    /// Test support: dies mid-publish unless the caller's process lives on.
+    pub fn tearOwnLogStateForTest(self: *Region) void {
+        _ = self.tryOwnPublication(self.publicationToken());
+        self.tearLogStateForTest();
     }
 
     /// Spins `readLogState` tolerates on an odd generation that never
