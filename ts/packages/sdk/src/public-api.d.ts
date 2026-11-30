@@ -12498,7 +12498,6 @@ export interface components {
              *     `SeedPlanResponse`) reports one outcome per seeded output, and
              *     items the write would reject are reported as `rejected` with the
              *     error instead of failing the request.
-             * @default false
              */
             validate_only?: boolean;
             commit_requires?: components["schemas"]["CommitRequires"];

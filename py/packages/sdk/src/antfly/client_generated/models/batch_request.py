@@ -124,7 +124,6 @@ class BatchRequest:
                 `SeedPlanResponse`) reports one outcome per seeded output, and
                 items the write would reject are reported as `rejected` with the
                 error instead of failing the request.
-                 Default: False.
             commit_requires (CommitRequires | Unset): Admission prerequisite independent of sync_level. Explicit none
                 commits the
                 source without precomputing enrichments. direct_enrichments requires eligible
@@ -163,7 +162,7 @@ class BatchRequest:
     deletes: list[str] | Unset = UNSET
     transforms: list[Transform] | Unset = UNSET
     seed_conflict: SeedConflictPolicy | Unset = UNSET
-    validate_only: bool | Unset = False
+    validate_only: bool | Unset = UNSET
     commit_requires: CommitRequires | Unset = UNSET
     sync_level: SyncLevel | Unset = UNSET
     additional_properties: dict[str, Any] = _attrs_field(init=False, factory=dict)

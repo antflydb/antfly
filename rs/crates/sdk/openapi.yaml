@@ -33786,7 +33786,6 @@ components:
           $ref: '#/components/schemas/SeedConflictPolicy'
         validate_only:
           type: boolean
-          default: false
           description: >
             Plan the batch's artifact seeds without writing anything. Each
 
