@@ -660,7 +660,8 @@ test "encoder decoder task shares actual resident and host route owner without c
                 // Three DMA ranges cross the staging wrap. Cancellation after
                 // the first range must drain its event before refund and retry.
                 const audit_mod = @import("../execution/transfer_audit.zig");
-                const columns = transfer_stage.staging_limit_bytes / (2 * @sizeOf(f32)) + 3;
+                const staging_limit = gpu.vtable.kernels.?.stage_storage.?.gather.?.staging_limit_bytes;
+                const columns = staging_limit / (2 * @sizeOf(f32)) + 3;
                 const data = try a.alloc(f32, 2 * columns);
                 defer a.free(data);
                 for (data, 0..) |*v, i| v.* = @floatFromInt(i);
@@ -671,7 +672,7 @@ test "encoder decoder task shares actual resident and host route owner without c
                 var items = [_]@import("../ops/ops.zig").CT{logical};
                 const large_source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = cpu, .allocator = a };
                 var staging_controller: @import("../runtime/tier/memory.zig").AdmissionController = .{};
-                producer.run_admission = .{ .controller = &staging_controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = transfer_stage.staging_limit_bytes }, .static_workspace_bytes = 0, .check_live_memory = false };
+                producer.run_admission = .{ .controller = &staging_controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = staging_limit }, .static_workspace_bytes = 0, .check_live_memory = false };
                 const CancelAfterUpload = struct {
                     fn check(context: ?*anyopaque) !void {
                         const audit: *audit_mod.Audit = @ptrCast(@alignCast(context.?));
@@ -688,7 +689,7 @@ test "encoder decoder task shares actual resident and host route owner without c
                 try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
                 var uploaded = (try transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
                 defer uploaded.values.deinit();
-                try std.testing.expectEqual(transfer_stage.staging_limit_bytes, uploaded.transfer.temporary_host_bytes);
+                try std.testing.expectEqual(staging_limit, uploaded.transfer.temporary_host_bytes);
                 const measured = uploaded.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
                 try std.testing.expectEqual(3, measured.upload_calls);
                 try std.testing.expectEqual(data.len * @sizeOf(f32), measured.upload_bytes);

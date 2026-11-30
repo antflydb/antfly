@@ -82,11 +82,13 @@ pub const StageStorage = struct {
     /// same tensor representation. Device peers normally require a copy.
     shared_representation: ?*const fn (*const ops.ComputeBackend.VTable) bool = null,
     upload_usage: physical_storage.Usage = .ordinary,
-    /// Gather logical F32 rows directly into the fresh CPU-writable receiver lease.
-    gatherIntoMappedStorage: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
-    /// Fill and retire a bounded host staging allocation before returning.
-    /// Only the final device lease persists across the stage boundary.
-    uploadGatheredRanges: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT, usize, ?@import("../execution_control.zig").InferenceExecutionControl) anyerror!bool = null,
+    /// Initialize a fresh receiver allocation in logical order. Zero staging
+    /// bytes selects directly mapped storage. The provider retires all reads
+    /// and uploads using temporary host memory before returning.
+    gather: ?struct {
+        staging_limit_bytes: usize = 0,
+        fill: *const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT, usize, ?@import("../execution_control.zig").InferenceExecutionControl) anyerror!bool,
+    } = null,
     peer: ?struct {
         /// A null value checks the provider pair before encoder execution.
         /// The published value permits a metadata-only layout check.

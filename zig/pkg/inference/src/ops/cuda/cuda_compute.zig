@@ -39843,7 +39843,7 @@ const decoder_workspace = ops.DecoderWorkspace{
     .packedAttentionInto = tryCapturedPackedAttentionInto,
 };
 const kernel_backend_impl: ops.KernelBackend = .{
-    .stage_storage = &.{ .domain = .device, .uploadGatheredRanges = uploadGatheredStageRanges, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
+    .stage_storage = &.{ .domain = .device, .gather = .{ .staging_limit_bytes = pinned_upload_arena_capacity, .fill = uploadGatheredStageRanges }, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
     .decoderWorkspace = &decoder_workspace,
     .regionRoutesInOrdinaryFrame = true,
     .gatherDeviceColumns = gatherDeviceColumnsOp,
