@@ -44,6 +44,8 @@ pub const default_mcp_max_tool_result_bytes: u32 = 96 * 1024;
 pub const minimum_mcp_max_tool_result_bytes: u32 = 512;
 pub const default_backup_operation_timeout_ms: u64 = 60 * 60 * 1_000;
 pub const max_backup_operation_timeout_ms: u64 = 24 * 60 * 60 * 1_000;
+pub const provider_recipe_migration = @import("provider_recipe_migration.zig");
+pub const provider_transport_route = @import("provider_transport_route.zig");
 pub const default_inference_connection_id = "default-inference";
 pub const named_inference_connection_id = "named-inference";
 pub const local_inference_connection_id = "local-inference";
@@ -658,6 +660,7 @@ pub const Config = struct {
             const url = self.url orelse default_url orelse return error.ConnectionURLMissing;
             if (!validInferenceURL(url)) return error.InvalidConnectionURL;
             var config = base;
+            config.equivalent_route = try @import("provider_transport_route.zig").configured();
             config.request_origin = @import("httpx").Uri.parse(url) catch return error.InvalidConnectionURL;
             config.base_url = null;
             config.tls_ca_file = self.tls_ca_file;
