@@ -1162,19 +1162,6 @@ const DenseHostPrefetchEntry = struct {
 
 const DenseHostPrefetchQueue = prefetch_mod.Queue(*DenseHostPrefetchEntry);
 
-const TempPinnedSlot = struct {
-    bytes: usize,
-    offset: usize,
-    bank: u16,
-    ticket: u32 = 0,
-    // An idle bank may serve any interior value of this physical size. Banks
-    // carrying a value through an iteration boundary keep their own address.
-    size_class: ?u16 = null,
-    has_boundary_width: bool = false,
-    next_idle: ?u16 = null,
-    first_idle: ?u16 = null,
-};
-
 const DecoderBankSet = std.StaticBitSet(max_temp_pinned_slots);
 
 const PinnedScalarUploadRing = struct {
@@ -6654,15 +6641,10 @@ pub const CudaCompute = struct {
     dense_host_prefetch_epoch: u64 = 1,
     temp_buffer_mutex: std.atomic.Mutex = .unlocked,
     temp_buffers: @import("buffer_cache.zig").Cache(buffer_mod.DeviceBuffer) = .empty,
-    temp_pinned_slots: std.ArrayListUnmanaged(TempPinnedSlot) = .empty,
+    periodic_layout: periodic_workspace.PhysicalLayout = .{},
     temp_pinned_slots_in_use: usize = 0,
-    decoder_interior_classes: std.AutoHashMapUnmanaged(usize, u16) = .empty,
-    decoder_interior_operations: usize = 0,
-    decoder_boundary_banks: std.AutoHashMapUnmanaged(usize, u16) = .empty,
-    decoder_lifetime_layout: bool = false,
     periodic_workspace_buffer: buffer_mod.DeviceBuffer = .{},
     periodic_ticket: u32 = 0,
-    periodic_regions: usize = 0,
     observed_temp_ends: std.ArrayListUnmanaged(u16) = .empty,
     temp_observation_epoch: u32 = 1,
     temp_arena_planner: periodic_workspace.TempArenaPlanner = .{},
@@ -9533,9 +9515,7 @@ pub const CudaCompute = struct {
         if (self.florence_tail_temporal_f32) |tensor| freeTensor(self, tensor);
         if (self.florence_image_projection_t_f32) |tensor| freeTensor(self, tensor);
         self.periodic_workspace_buffer.free(&self.ctx);
-        self.temp_pinned_slots.deinit(self.allocator);
-        self.decoder_interior_classes.deinit(self.allocator);
-        self.decoder_boundary_banks.deinit(self.allocator);
+        self.periodic_layout.deinit(self.allocator);
         self.observed_temp_ends.deinit(self.allocator);
         self.temp_arena_planner.deinit(self.allocator);
         self.generated_gqa_score_prework_templates.deinit(self.allocator);
@@ -18174,26 +18154,9 @@ fn pinnedWorkspaceBytes(buffer: buffer_mod.DeviceBuffer) usize {
 fn hasBoundPeriodicWorkspace(self: *CudaCompute) bool {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    const lengths = self.temp_arena_planner.candidate_lengths.items;
-    const slots = self.temp_pinned_slots.items;
-    if (lengths.len == 0 or slots.len == 0) return false;
-    if (self.decoder_lifetime_layout) {
-        if (lengths.len != self.decoder_interior_operations + self.decoder_boundary_banks.count()) return false;
-        for (lengths, 0..) |width, index| {
-            const bank = self.decoder_boundary_banks.get(index) orelse self.decoder_interior_classes.get(width) orelse return false;
-            if (bank >= slots.len or slots[bank].bytes != width) return false;
-        }
-    } else if (lengths.len != slots.len) return false;
     const root = self.periodic_workspace_buffer;
-    if (root.ptr == 0 or root.borrowed or root.allocation_bytes != root.len) return false;
-    var end: usize = 0;
-    for (slots, 0..) |slot, index| {
-        if (slot.bytes == 0 or slot.bank != index or (!self.decoder_lifetime_layout and slot.bytes != lengths[index])) return false;
-        const offset = periodic_workspace.slotOffset(end) catch return false;
-        if (slot.offset != offset or offset > root.len or slot.bytes > root.len - offset) return false;
-        end = offset + slot.bytes;
-    }
-    return end == root.len;
+    return root.ptr != 0 and !root.borrowed and root.allocation_bytes == root.len and
+        self.periodic_layout.matches(self.temp_arena_planner.candidate_lengths.items, root.len);
 }
 
 // A configured diagnostic period supplies a phase and count only. Observe its
@@ -18215,22 +18178,22 @@ fn allocPinnedTempSlot(self: *CudaCompute, seq: usize, len: usize) !?buffer_mod.
     // A width used only for within-step values has no ordinal ABI. Only
     // widths shared with an independently retained boundary value require
     // the warm trace to distinguish the two lifetimes.
-    const root = if (self.decoder_lifetime_layout) local: {
+    const root = if (self.periodic_layout.compact) local: {
         if (!self.temp_arena_planner.active or self.temp_arena_planner.disabled or self.temp_arena_planner.installation_pending) return null;
-        const class = self.decoder_interior_classes.get(len);
-        if (class) |bank| if (!self.temp_pinned_slots.items[bank].has_boundary_width) break :local bank;
+        const class = self.periodic_layout.classes.get(len);
+        if (class) |bank| if (!self.periodic_layout.slots[bank].has_boundary_width) break :local bank;
         const index = pinnedTempSlotIndex(self, seq) orelse return null;
-        break :local self.decoder_boundary_banks.get(index) orelse class orelse return null;
+        break :local self.periodic_layout.boundary.get(index) orelse class orelse return null;
     } else ordinal: {
         const index = pinnedTempSlotIndex(self, seq) orelse return null;
-        if (self.temp_pinned_slots.items.len == 0) {
+        if (self.periodic_layout.slots.len == 0) {
             if (self.temp_slot_config.configured_period == 0 or self.debug_cuda_graph_capture_active or
                 self.ctx.debug_graph_capture_active or !try prepareFixedWorkspace(self, index, len)) return null;
         }
-        if (index >= self.temp_pinned_slots.items.len) return null;
-        break :ordinal self.temp_pinned_slots.items[index].bank;
+        if (index >= self.periodic_layout.slots.len) return null;
+        break :ordinal self.periodic_layout.slots[index].bank;
     };
-    const slots = self.temp_pinned_slots.items;
+    const slots = self.periodic_layout.slots;
     const group = slots[root].size_class;
     const bank = if (group) |class| slots[class].first_idle orelse {
         self.temp_arena_planner.markPinnedValidationFailure();
@@ -18257,12 +18220,12 @@ fn allocPinnedTempSlot(self: *CudaCompute, seq: usize, len: usize) !?buffer_mod.
 }
 
 fn releasePinnedTempSlot(self: *CudaCompute, buffer: *buffer_mod.DeviceBuffer) bool {
-    if (buffer.periodic_ticket == 0 or buffer.periodic_slot >= self.temp_pinned_slots.items.len) return false;
-    const slot = &self.temp_pinned_slots.items[buffer.periodic_slot];
+    if (buffer.periodic_ticket == 0 or buffer.periodic_slot >= self.periodic_layout.slots.len) return false;
+    const slot = &self.periodic_layout.slots[buffer.periodic_slot];
     if (slot.ticket != buffer.periodic_ticket or self.periodic_workspace_buffer.ptr + slot.offset != buffer.ptr) return false;
     slot.ticket = 0;
     if (slot.size_class) |class| {
-        const group = &self.temp_pinned_slots.items[class];
+        const group = &self.periodic_layout.slots[class];
         slot.next_idle = group.first_idle;
         group.first_idle = buffer.periodic_slot;
     }
@@ -18296,12 +18259,7 @@ const TempSlotReuse = union(enum) {
 
 fn recycleTempPinnedSlotsUnlocked(self: *CudaCompute, reuse: TempSlotReuse) !void {
     if (self.temp_pinned_slots_in_use != 0) return error.InvalidCudaState;
-    self.temp_pinned_slots.clearRetainingCapacity();
-    self.decoder_interior_classes.clearRetainingCapacity();
-    self.decoder_boundary_banks.clearRetainingCapacity();
-    self.decoder_lifetime_layout = false;
-    self.decoder_interior_operations = 0;
-    self.periodic_regions = 0;
+    self.periodic_layout.deinit(self.allocator);
     const retain = switch (reuse) {
         .none => false,
         .idle => cudaTempCacheMaxBuffers(self) != 0 and
@@ -18376,68 +18334,15 @@ fn installLearnedTempArenaPlan(self: *CudaCompute) !bool {
 
 fn bindPeriodicWorkspaceUnlocked(self: *CudaCompute, lengths: []const usize, banks: periodic_workspace.Banks, bytes: usize) !void {
     if (lengths.len > max_temp_pinned_slots) return error.InvalidExecutionPlan;
-    const compact = banks.interior.len != 0;
-    if (compact and (banks.interior.len != lengths.len or banks.first.len != lengths.len)) return error.InvalidExecutionPlan;
-    var regions: usize = 0;
-    var external: usize = 0;
-    for (0..lengths.len) |i| {
-        if (banks.index(i) == i) regions += 1;
-        if (compact and !banks.interior[i]) external += 1;
-    }
-    var classes = std.AutoHashMapUnmanaged(usize, u16){};
-    defer classes.deinit(self.allocator);
-    var boundary = std.AutoHashMapUnmanaged(usize, u16){};
-    defer boundary.deinit(self.allocator);
-    if (compact) {
-        try classes.ensureTotalCapacity(self.allocator, @intCast(regions - external));
-        try boundary.ensureTotalCapacity(self.allocator, @intCast(external));
-    }
-    try self.temp_pinned_slots.ensureTotalCapacity(self.allocator, regions);
+    var layout = try periodic_workspace.PhysicalLayout.init(self.allocator, lengths, banks, bytes);
+    errdefer layout.deinit(self.allocator);
     try recycleTempPinnedSlotsUnlocked(self, .{ .install_bytes = bytes });
     if (self.periodic_workspace_buffer.ptr == 0) {
         self.periodic_workspace_buffer = try allocFreshTempBufferUnlocked(self, bytes, .required);
         self.noteDeviceBytes(bytes);
         self.stats.device_alloc_calls += 1;
     }
-    var end: usize = 0;
-    for (lengths, 0..) |len, index| {
-        if (banks.index(index) != index) continue;
-        const physical: u16 = @intCast(self.temp_pinned_slots.items.len);
-        const offset = periodic_workspace.slotOffset(end) catch unreachable;
-        end = offset + len;
-        self.temp_pinned_slots.appendAssumeCapacity(.{ .offset = offset, .bytes = len, .bank = physical });
-        if (compact and !banks.interior[index]) boundary.putAssumeCapacity(index, physical);
-    }
-    self.periodic_regions = regions;
-    if (compact) {
-        // Store one descriptor per physical region. Only values that live
-        // across a token boundary retain an ordinal-to-region binding.
-        var i = lengths.len;
-        var physical = regions;
-        while (i != 0) {
-            i -= 1;
-            if (banks.index(i) != i) continue;
-            physical -= 1;
-            if (!banks.interior[i]) continue;
-            const slot = &self.temp_pinned_slots.items[physical];
-            const entry = classes.getOrPutAssumeCapacity(slot.bytes);
-            if (!entry.found_existing) entry.value_ptr.* = @intCast(physical);
-            const class = entry.value_ptr.*;
-            slot.size_class = class;
-            slot.next_idle = self.temp_pinned_slots.items[class].first_idle;
-            self.temp_pinned_slots.items[class].first_idle = @intCast(physical);
-        }
-        var carried = boundary.valueIterator();
-        while (carried.next()) |bank| {
-            if (classes.get(self.temp_pinned_slots.items[bank.*].bytes)) |class|
-                self.temp_pinned_slots.items[class].has_boundary_width = true;
-        }
-        std.mem.swap(@TypeOf(classes), &self.decoder_interior_classes, &classes);
-        std.mem.swap(@TypeOf(boundary), &self.decoder_boundary_banks, &boundary);
-        self.decoder_interior_operations = lengths.len - external;
-        self.decoder_lifetime_layout = true;
-    }
-    std.debug.assert(end == bytes);
+    self.periodic_layout = layout;
 }
 
 fn discardLearnedTempArenaSlots(self: *CudaCompute) !void {
@@ -18460,8 +18365,8 @@ fn noteLearnedTempArenaBoundary(self: *CudaCompute) !void {
                 "cuda_temp_arena_plan: activated slots={d} regions={d} interior_operations={d} physical_high_water_bytes={d} budget_bytes={d} alloc_seq_base={d} observations={d}",
                 .{
                     self.temp_arena_planner.period(),
-                    self.periodic_regions,
-                    self.decoder_interior_operations,
+                    self.periodic_layout.slots.len,
+                    self.periodic_layout.interior_operations,
                     self.temp_arena_planner.planned_physical_high_water_bytes,
                     self.temp_arena_planner.admission_budget_bytes,
                     self.temp_arena_planner.allocation_seq_base,
@@ -20344,7 +20249,7 @@ test "CUDA learned decoder workspace binds one allocation and clears leases befo
         if (iteration == 0) first_address = compute.periodic_workspace_buffer.ptr;
         try std.testing.expectEqual(first_address, compute.periodic_workspace_buffer.ptr);
         const telemetry = observePeriodicWorkspace(&compute).?;
-        try std.testing.expectEqual(@as(usize, 4), compute.periodic_regions);
+        try std.testing.expectEqual(@as(usize, 4), compute.periodic_layout.slots.len);
         try std.testing.expectEqual(@as(usize, 4), telemetry.bound_slots);
         try std.testing.expectEqual(@as(usize, 1796), telemetry.live_backing_bytes);
         try std.testing.expectEqual(telemetry.live_backing_bytes, telemetry.bound_backing_bytes);
@@ -20406,16 +20311,14 @@ test "CUDA learned decoder metadata OOM preserves a parked workspace without pub
     planner.installation_pending = true;
     try std.testing.expectError(error.OutOfMemory, installLearnedTempArenaPlan(&compute));
     try std.testing.expectEqual(@as(u64, 0x1000), compute.periodic_workspace_buffer.ptr);
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     try std.testing.expect(!planner.active and !planner.ready_for_capture);
 }
 
 test "CUDA decoder operations lease idle banks by width and replay checks actual captured addresses" {
     const a = std.testing.allocator;
     var compute = metadataOnlyTestCompute();
-    defer compute.temp_pinned_slots.deinit(a);
-    defer compute.decoder_interior_classes.deinit(a);
-    defer compute.decoder_boundary_banks.deinit(a);
+    defer compute.periodic_layout.deinit(a);
     defer compute.temp_arena_planner.deinit(a);
     compute.temp_slot_config.autoplan_enabled = true;
     const planner = &compute.temp_arena_planner;
@@ -20433,7 +20336,7 @@ test "CUDA decoder operations lease idle banks by width and replay checks actual
     compute.debug_cuda_graph_capture_active = true;
     // Ordinal 4 belongs to a different, independently held 128-byte value.
     var captured = (try allocPinnedTempSlot(&compute, 4, 64)).?;
-    try std.testing.expectEqual(@as(usize, 4), compute.decoder_interior_operations);
+    try std.testing.expectEqual(@as(usize, 4), compute.periodic_layout.interior_operations);
     compute.debug_cuda_graph_capture_active = false;
     try std.testing.expect(captured.ptr != held.ptr);
     const bank = captured.periodic_slot;
@@ -20454,9 +20357,7 @@ test "CUDA decoder operations lease idle banks by width and replay checks actual
 test "CUDA request reset clears pinned temp slot ABI mappings" {
     const a = std.testing.allocator;
     var self = metadataOnlyTestCompute();
-    defer self.temp_pinned_slots.deinit(a);
-    defer self.decoder_interior_classes.deinit(a);
-    defer self.decoder_boundary_banks.deinit(a);
+    defer self.periodic_layout.deinit(a);
     defer self.temp_arena_planner.deinit(a);
     self.temp_slot_config.autoplan_enabled = true;
     self.runtime_policy = .{ .max_temp_buffers = 1, .temp_cache_mb = 1 };
@@ -20465,7 +20366,7 @@ test "CUDA request reset clears pinned temp slot ABI mappings" {
     self.periodic_workspace_buffer = .{ .ptr = 0x1000, .len = 512, .allocation_bytes = 512 };
     try bindPeriodicWorkspaceUnlocked(&self, lengths.items, .{}, 512);
     try std.testing.expect(hasBoundPeriodicWorkspace(&self));
-    self.temp_pinned_slots.items[1].offset += 4;
+    self.periodic_layout.slots[1].offset += 4;
     try std.testing.expect(!hasBoundPeriodicWorkspace(&self));
     var replay_mode = try TestEnvGuard.captureAndClear(a, "ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY");
     defer replay_mode.restore(a);
@@ -20479,16 +20380,16 @@ test "CUDA request reset clears pinned temp slot ABI mappings" {
     _ = setenv("ANTFLY_INFERENCE_CUDA_DECODE_GRAPH_REPLAY", "required", 1);
     try std.testing.expectError(error.CudaGraphReplayRequired, debugCudaGraphCaptureBegin(&self, "unbound-workspace"));
     try std.testing.expectEqual(@as(usize, 2), self.temp_arena_planner.capture_binding_denials);
-    self.temp_pinned_slots.items[1].offset -= 4;
-    self.temp_pinned_slots.items[1].bank = 0;
+    self.periodic_layout.slots[1].offset -= 4;
+    self.periodic_layout.slots[1].bank = 0;
     try std.testing.expect(!hasBoundPeriodicWorkspace(&self));
-    self.temp_pinned_slots.items[1].bank = 1;
+    self.periodic_layout.slots[1].bank = 1;
     var held = (try allocPinnedTempSlot(&self, self.temp_trace_seq, 64)).?;
     try std.testing.expectError(error.InvalidCudaState, resetTempPinnedSlotsForRequest(&self));
     try std.testing.expect(releasePinnedTempSlot(&self, &held));
     try resetTempPinnedSlotsForRequest(&self);
     try std.testing.expectEqual(@as(usize, 0), self.temp_trace_seq);
-    try std.testing.expectEqual(@as(usize, 0), self.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), self.periodic_layout.slots.len);
     try std.testing.expectEqual(@as(u64, 0x1000), self.periodic_workspace_buffer.ptr);
 }
 
@@ -21051,10 +20952,10 @@ fn pinnedTempReplayRangeIdle(self: *const CudaCompute, start: usize, count: usiz
     if (self.temp_pinned_slots_in_use == 0) return true;
     // A compatibility capture without an actual address set cannot establish
     // which dynamically leased region it will touch.
-    if (self.decoder_lifetime_layout) return false;
+    if (self.periodic_layout.compact) return false;
     const period = cudaEffectiveTempSlotPeriod(self);
-    if (period == 0 or start >= period or period > self.temp_pinned_slots.items.len) return false;
-    const slots = self.temp_pinned_slots.items[0..period];
+    if (period == 0 or start >= period or period > self.periodic_layout.slots.len) return false;
+    const slots = self.periodic_layout.slots[0..period];
     const span = @min(count, period);
     const tail = @min(span, period - start);
     for (slots[start..][0..tail]) |slot| if (slots[slot.bank].ticket != 0) return false;
@@ -21089,8 +20990,8 @@ fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraph
             if (self.temp_pinned_slots_in_use != 0) {
                 var it = used.iterator(.{});
                 while (it.next()) |index| {
-                    if (index >= self.temp_pinned_slots.items.len) return .stale;
-                    if (self.temp_pinned_slots.items[index].ticket != 0) return .borrowed;
+                    if (index >= self.periodic_layout.slots.len) return .stale;
+                    if (self.periodic_layout.slots[index].ticket != 0) return .borrowed;
                 }
             }
         } else if (!pinnedTempReplayRangeIdle(self, current_start, slot.captured_temp_allocation_count)) return .borrowed;
@@ -39573,13 +39474,13 @@ fn observePeriodicWorkspace(self: *CudaCompute) ?@import("../../execution/runtim
     const plan = &self.temp_arena_planner;
     const period = cudaEffectiveTempSlotPeriod(self);
     const physical_bytes = self.periodic_workspace_buffer.allocation_bytes;
-    const bound_slots = self.temp_pinned_slots.items.len;
+    const bound_slots = self.periodic_layout.slots.len;
     const learned = config.configured_period == 0;
     return .{
         .state = if (!learned) .fixed else if (plan.disabled) .disabled else if (plan.installation_pending) .installing else if (plan.ready_for_capture and !plan.pinned_validation_failed and !plan.replay_validation_failed) .capture_ready else if (plan.active) .validating else if (plan.hasEmptyWorkspace()) .capture_ready_empty else if (plan.observing) .observing else .idle,
         .slots = period,
         .bound_slots = bound_slots,
-        .interior_operations = self.decoder_interior_operations,
+        .interior_operations = self.periodic_layout.interior_operations,
         .bound_backing_bytes = if (bound_slots != 0) physical_bytes else 0,
         .live_backing_bytes = physical_bytes,
         .planned_bytes = if (learned and plan.active) plan.planned_physical_high_water_bytes else null,
@@ -45800,7 +45701,7 @@ test "CUDA resident weight publication is independent of decoder ordinals and su
     try compute.insertWeightFromTensor(try a.dupe(u8, name), &tensor);
     const root = tensorFromCt(try cb.getWeight(name)).buffer;
     try std.testing.expectEqual(seq, compute.temp_trace_seq);
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     var ephemeral = try allocDeviceBuffer(&compute, root.len);
     try std.testing.expect(ephemeral.ptr != root.ptr);
     releaseDeviceBuffer(&compute, &ephemeral);
@@ -58541,7 +58442,7 @@ test "CUDA stage input handoff keeps actual independent planes and copies actual
     const pinned = try cb.fromFloat32(&.{ 5, 6, -7, 8 });
     var pinned_live = true;
     defer if (pinned_live) cb.free(pinned);
-    try std.testing.expect(compute.temp_pinned_slots.items.len != 0 and compute.temp_pinned_slots.items[0].ticket != 0);
+    try std.testing.expect(compute.periodic_layout.slots.len != 0 and compute.periodic_layout.slots[0].ticket != 0);
     try std.testing.expect(!try CudaCompute.keepEmbeddingStageInput(&cb, &compute, pinned));
     const copy_before = compute.stats.d2d_bytes;
     const seq_before = compute.temp_trace_seq;
@@ -68533,7 +68434,7 @@ test "Gemma4 CUDA projector optional scratch leaves graph slots available after 
     var scratch = try allocDeviceBufferOrdinaryWithPolicy(&compute, 512, .optional);
     releaseDeviceBuffer(&compute, &scratch);
     try std.testing.expectEqual(seq, compute.temp_trace_seq);
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     {
         const Workspace = @import("../../execution/stream_workspace.zig");
         var plan: Workspace.Plan = .{};
@@ -68545,7 +68446,7 @@ test "Gemma4 CUDA projector optional scratch leaves graph slots available after 
         try std.testing.expect(plan.finishNoOutput());
         try std.testing.expectEqual(@as(usize, 1), plan.count);
         try std.testing.expectEqual(seq, compute.temp_trace_seq);
-        try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+        try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     }
     const budget = &compute.ctx.device_allocations;
     const before = budget.snapshot();
@@ -68554,7 +68455,7 @@ test "Gemma4 CUDA projector optional scratch leaves graph slots available after 
     try std.testing.expect(!compute.prefill_cache_pressure.load(.acquire));
     try std.testing.expectError(error.CudaMemoryLimitExceeded, allocDeviceBufferOrdinaryWithPolicy(&compute, 1024, .required));
     try std.testing.expect(compute.prefill_cache_pressure.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     defer budget.setLimit(before.limit) catch unreachable;
     var required = try allocDeviceBufferOrdinaryWithPolicy(&compute, 256, .required);
     defer releaseDeviceBuffer(&compute, &required);
@@ -69346,7 +69247,7 @@ test "CUDA configured decoder schedule shares the aligned workspace and reproves
     try std.testing.expect(observed.planned_bytes == null);
     try resetTempPinnedSlotsForRequest(&compute);
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.buffers.items.len);
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     const retained = observePeriodicWorkspace(&compute).?;
     try std.testing.expectEqual(@as(usize, 0), retained.bound_slots);
     try std.testing.expectEqual(@as(usize, 0), retained.bound_backing_bytes);
@@ -69369,7 +69270,7 @@ test "CUDA configured decoder schedule shares the aligned workspace and reproves
     // Disabling retention drops the physical allocations as well as metadata.
     compute.runtime_policy.temp_cache_mb = 0;
     try resetTempPinnedSlotsForRequest(&compute);
-    try std.testing.expectEqual(@as(usize, 0), compute.temp_pinned_slots.items.len);
+    try std.testing.expectEqual(@as(usize, 0), compute.periodic_layout.slots.len);
     try std.testing.expectEqual(@as(usize, 0), observePeriodicWorkspace(&compute).?.live_backing_bytes);
     try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.buffers.items.len);
     try synchronizeAndDrainDeferredDeviceFrees(&compute);

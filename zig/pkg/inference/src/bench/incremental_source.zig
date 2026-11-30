@@ -110,6 +110,12 @@ const ConstructorTrace = struct {
     }
 };
 
+fn excludeSpan(base: u64, end: u64, span: anytype) !void {
+    if (span.ptr == 0) return;
+    const limit = try std.math.add(u64, span.ptr, @intCast(span.len));
+    if (base < limit and span.ptr < end) return error.WorkspaceSource;
+}
+
 // Independent physical-root inspection: do not call the selector under test.
 fn inspectRoot(comptime Cuda: type, source: anytype, bytes: usize) !*Cuda.CudaTensor {
     var root: *Cuda.CudaTensor = @ptrCast(@alignCast(source.value));
@@ -123,10 +129,26 @@ fn inspectRoot(comptime Cuda: type, source: anytype, bytes: usize) !*Cuda.CudaTe
             for (compute.temp_buffers.buffers.items) |cached| if (cached.ptr == root.buffer.ptr) return error.WorkspaceSource;
             for (compute.deferred_device_frees.items) |pending| if (pending.ptr == root.buffer.ptr) return error.WorkspaceSource;
             const end = try std.math.add(u64, root.buffer.ptr, @intCast(bytes));
-            for (compute.temp_pinned_slots.items) |slot| if (slot.buffer.ptr != 0 and root.buffer.ptr < try std.math.add(u64, slot.buffer.ptr, @intCast(slot.buffer.len)) and slot.buffer.ptr < end) return error.WorkspaceSource;
-            for (compute.debug_cuda_graph_slots) |slot| {
-                const spans = .{ slot.input_storage, slot.aux_input_storage, slot.output_storage, slot.input, slot.aux_input, slot.output };
-                inline for (spans) |span| if (span.ptr != 0 and root.buffer.ptr < try std.math.add(u64, span.ptr, @intCast(span.len)) and span.ptr < end) return error.WorkspaceSource;
+            if (comptime @hasField(Cuda.CudaCompute, "periodic_workspace_buffer")) {
+                try excludeSpan(root.buffer.ptr, end, compute.periodic_workspace_buffer);
+            } else for (compute.temp_pinned_slots.items) |slot| try excludeSpan(root.buffer.ptr, end, slot.buffer);
+            for (&compute.debug_cuda_graph_slots) |*slot| {
+                if (comptime @hasField(@TypeOf(slot.*), "input_bank")) {
+                    inline for (.{ slot.input_bank, slot.aux_input_bank, slot.output_bank }) |candidate| {
+                        if (candidate) |bank| {
+                            const tensor: *Cuda.CudaTensor = @ptrCast(@alignCast(bank.tensor));
+                            try excludeSpan(root.buffer.ptr, end, tensor.buffer);
+                        }
+                    }
+                    for (slot.physical_storage.values.items) |bank| {
+                        if (bank.backend.ptr != source.backend.ptr or bank.backend.vtable != source.backend.vtable) continue;
+                        const tensor: *Cuda.CudaTensor = @ptrCast(@alignCast(bank.tensor));
+                        try excludeSpan(root.buffer.ptr, end, tensor.buffer);
+                    }
+                } else {
+                    inline for (.{ slot.input_storage, slot.aux_input_storage, slot.output_storage, slot.input, slot.aux_input, slot.output }) |span|
+                        try excludeSpan(root.buffer.ptr, end, span);
+                }
             }
             return root;
         }

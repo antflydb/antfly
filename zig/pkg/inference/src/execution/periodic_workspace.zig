@@ -125,6 +125,139 @@ pub const Banks = struct {
     }
 };
 
+pub const Slot = struct {
+    bytes: usize,
+    offset: usize,
+    bank: u16,
+    ticket: u32 = 0,
+    // An idle bank may serve any interior value of this physical size. Banks
+    // carrying a value through an iteration boundary keep their own address.
+    size_class: ?u16 = null,
+    has_boundary_width: bool = false,
+    next_idle: ?u16 = null,
+    first_idle: ?u16 = null,
+};
+
+/// Physical bank offsets and lifetime classes for a single repeating program.
+/// All sizes and aliases are validated before the provider retires or replaces
+/// its current allocation. Only the provider owns the backing and stream.
+pub const PhysicalLayout = struct {
+    slots: []Slot = &.{},
+    classes: std.AutoHashMapUnmanaged(usize, u16) = .empty,
+    boundary: std.AutoHashMapUnmanaged(usize, u16) = .empty,
+    interior_operations: usize = 0,
+    compact: bool = false,
+
+    pub fn init(a: std.mem.Allocator, lengths: []const usize, banks: Banks, expected_bytes: usize) !PhysicalLayout {
+        const compact = banks.interior.len != 0;
+        if (lengths.len == 0 or lengths.len >= Banks.live or
+            banks.first.len != banks.interior.len or (compact and banks.first.len != lengths.len)) return error.InvalidExecutionPlan;
+        var regions: usize = 0;
+        var external: usize = 0;
+        for (lengths, 0..) |width, i| {
+            const parent = banks.index(i);
+            if (width == 0 or parent > i or banks.index(parent) != parent or lengths[parent] != width) return error.InvalidExecutionPlan;
+            if (parent != i and (!banks.interior[i] or !banks.interior[parent])) return error.InvalidExecutionPlan;
+            if (parent == i) regions += 1;
+            if (compact and !banks.interior[i]) external += 1;
+        }
+        var result = PhysicalLayout{ .compact = compact, .interior_operations = if (compact) lengths.len - external else 0 };
+        errdefer result.deinit(a);
+        result.slots = try a.alloc(Slot, regions);
+        if (compact) {
+            try result.classes.ensureTotalCapacity(a, @intCast(regions - external));
+            try result.boundary.ensureTotalCapacity(a, @intCast(external));
+        }
+        var next: usize = 0;
+        var end: usize = 0;
+        for (lengths, 0..) |width, i| {
+            if (banks.index(i) != i) continue;
+            const offset = try slotOffset(end);
+            end = try std.math.add(usize, offset, width);
+            result.slots[next] = .{ .offset = offset, .bytes = width, .bank = @intCast(next) };
+            if (compact and !banks.interior[i]) result.boundary.putAssumeCapacity(i, @intCast(next));
+            next += 1;
+        }
+        if (end != expected_bytes) return error.InvalidExecutionPlan;
+        if (!compact) return result;
+        // The first idle bank and its followers retain physical order across
+        // installations. Boundary values never join an interchangeable class.
+        var i = lengths.len;
+        while (i != 0) {
+            i -= 1;
+            if (banks.index(i) != i) continue;
+            next -= 1;
+            if (!banks.interior[i]) continue;
+            const slot = &result.slots[next];
+            const entry = result.classes.getOrPutAssumeCapacity(slot.bytes);
+            if (!entry.found_existing) entry.value_ptr.* = @intCast(next);
+            const class = entry.value_ptr.*;
+            slot.size_class = class;
+            slot.next_idle = result.slots[class].first_idle;
+            result.slots[class].first_idle = @intCast(next);
+        }
+        var carried = result.boundary.valueIterator();
+        while (carried.next()) |bank| {
+            if (result.classes.get(result.slots[bank.*].bytes)) |class| result.slots[class].has_boundary_width = true;
+        }
+        return result;
+    }
+
+    pub fn matches(self: *const PhysicalLayout, lengths: []const usize, backing_bytes: usize) bool {
+        const slots = self.slots;
+        if (lengths.len == 0 or slots.len == 0) return false;
+        if (self.compact) {
+            if (lengths.len != self.interior_operations + self.boundary.count()) return false;
+            for (lengths, 0..) |width, index| {
+                const bank = self.boundary.get(index) orelse self.classes.get(width) orelse return false;
+                if (bank >= slots.len or slots[bank].bytes != width) return false;
+            }
+        } else if (lengths.len != slots.len) return false;
+        var end: usize = 0;
+        for (slots, 0..) |slot, index| {
+            if (slot.bytes == 0 or slot.bank != index or (!self.compact and slot.bytes != lengths[index])) return false;
+            const offset = slotOffset(end) catch return false;
+            if (slot.offset != offset or offset > backing_bytes or slot.bytes > backing_bytes - offset) return false;
+            end = offset + slot.bytes;
+        }
+        return end == backing_bytes;
+    }
+
+    pub fn deinit(self: *PhysicalLayout, a: std.mem.Allocator) void {
+        a.free(self.slots);
+        self.classes.deinit(a);
+        self.boundary.deinit(a);
+        self.* = .{};
+    }
+};
+
+test "periodic physical layout validates fixed compact and mixed-width boundary banks before storage publication" {
+    const a = std.testing.allocator;
+    const sizes = [_]usize{ 64, 128, 64, 64 };
+    const recipe: Banks = .{ .first = &.{ 0, 1, 0, 3 }, .interior = &.{ true, true, true, false } };
+    const bytes = tempArenaAdmission(&sizes, recipe, 4096).physical_high_water_bytes;
+    const Check = struct {
+        fn run(allocator: std.mem.Allocator, lengths: []const usize, banks: Banks, backing: usize) !void {
+            var layout = try PhysicalLayout.init(allocator, lengths, banks, backing);
+            defer layout.deinit(allocator);
+            try std.testing.expect(layout.matches(lengths, backing));
+            try std.testing.expect(!layout.matches(lengths, backing - 1));
+            try std.testing.expectEqual(@as(usize, 3), layout.slots.len);
+            const interior = layout.classes.get(64).?;
+            try std.testing.expect(layout.slots[interior].has_boundary_width);
+            try std.testing.expect(layout.boundary.get(3).? != interior);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(a, Check.run, .{ &sizes, recipe, bytes });
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, recipe, bytes - 1));
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 0, 2, 3 }, .interior = recipe.interior }, bytes));
+    try std.testing.expectError(error.InvalidExecutionPlan, PhysicalLayout.init(a, &sizes, .{ .first = &.{ 0, 1, 0, 0 }, .interior = recipe.interior }, bytes));
+    var fixed = try PhysicalLayout.init(a, &sizes, .{}, tempArenaAdmission(&sizes, .{}, 4096).physical_high_water_bytes);
+    defer fixed.deinit(a);
+    try std.testing.expectEqual(sizes.len, fixed.slots.len);
+    try std.testing.expect(!fixed.compact);
+}
+
 pub const TempArenaAdmission = struct {
     physical_high_water_bytes: usize,
     largest_slot_bytes: usize,
