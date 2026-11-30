@@ -738,23 +738,18 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     const prepared_storage = @import("../execution/prepared_storage_admission.zig");
     var requirements: std.ArrayList(prepared_storage.Requirement) = .empty;
     defer requirements.deinit(allocator);
-    const shared_bank = backend.kind() == .metal;
-    const alignment = if (shared_bank) try storage.minimumAlignment(backend.*) else 1;
-    var bank_bytes: usize = 0;
+    const alignment = try storage.minimumAlignment(backend.*);
+    const bank_bytes = try gatherBankBytes(backend.kind(), alignment, first.stage.?, tensors);
     var bytes: usize = 0;
-    for (first.stage.?, tensors) |source, tensor| if (source == .resident) {
+    if (bank_bytes != 0) {
+        bytes = try storage.reservationBytes(backend.*, .{ .byte_size = bank_bytes, .admitted = true });
+        try requirements.append(allocator, .{ .backend = backend.kind(), .class = .activation, .bytes = bytes });
+    } else for (first.stage.?, tensors) |source, tensor| {
+        if (source != .resident) continue;
         const size = try denseBytes(tensor.shape, @sizeOf(f32));
-        if (shared_bank) {
-            bank_bytes = try std.math.add(usize, try alignedGatherOffset(bank_bytes, alignment), size);
-            continue;
-        }
         const bound = try storage.reservationBytes(backend.*, .{ .byte_size = size, .admitted = true });
         bytes = try std.math.add(usize, bytes, bound);
         try requirements.append(allocator, .{ .backend = backend.kind(), .class = .activation, .bytes = bound });
-    };
-    if (bank_bytes != 0) {
-        bytes = try storage.reservationBytes(backend.*, .{ .byte_size = bank_bytes, .admitted = true });
-        try requirements.append(allocator, .{ .backend = .metal, .class = .activation, .bytes = bytes });
     }
     const storage_admission = @import("../execution/storage_admission.zig");
     const Reserve = struct {
@@ -811,7 +806,7 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     defer scope.deinitChecked() catch fatal();
     if (backend.kind() == .metal and (backend.decoderRuntimeHasActiveFrame() or backend.decoderRuntimeHasSubmittedFrame())) return error.ResidentGatherUnavailable;
 
-    const bank = if (shared_bank)
+    const bank = if (bank_bytes != 0)
         (try storage.Lease.createAdmitted(allocator, backend.*, bank_bytes, null, .activation, capability)) orelse return error.ResidentGatherUnavailable
     else
         null;
@@ -906,6 +901,21 @@ fn gatherStageInputs(first: *const Ticket, items: []const micro.ExecuteItem, ten
     }
     try scope.finish();
     return result;
+}
+
+// All gathered columns live until the same copy completion and forward.
+// Preserve the separate CUDA allocations when alignment padding would raise
+// the existing admission floor, and the Native whole-lease row-copy contract.
+fn gatherBankBytes(kind: @import("../graph/backend_contracts.zig").BackendKind, alignment: usize, stage: []const StageInput, tensors: []const Tensor) !usize {
+    if (kind != .metal and kind != .cuda) return 0;
+    var end: usize = 0;
+    for (stage, tensors) |source, tensor| {
+        if (source != .resident) continue;
+        const offset = try alignedGatherOffset(end, alignment);
+        if (kind == .cuda and offset != end) return 0;
+        end = try std.math.add(usize, offset, try denseBytes(tensor.shape, @sizeOf(f32)));
+    }
+    return end;
 }
 
 fn alignedGatherOffset(offset: usize, alignment: usize) !usize {
@@ -2261,6 +2271,19 @@ test "resident serving cohort releases actual provider before publishing receive
         try std.testing.expectEqualSlices(f32, if (index == 0) &.{ 2, 4 } else &.{ 6, 8 }, actual);
     }
     try receiver.finish();
+}
+
+test "decoder gather shares aligned CUDA columns without increasing a tight admission limit" {
+    const resident: StageInput = .{ .resident = undefined };
+    const stage = [_]StageInput{ resident, .{ .host = undefined }, resident };
+    var tensors: [3]Tensor = undefined;
+    tensors[0].shape = &.{ 4, 64 };
+    tensors[2].shape = &.{ 4, 1 };
+    try std.testing.expectEqual(@as(usize, 1040), try gatherBankBytes(.cuda, 256, &stage, &tensors));
+    tensors[0].shape = &.{ 4, 1 };
+    try std.testing.expectEqual(@as(usize, 0), try gatherBankBytes(.cuda, 256, &stage, &tensors));
+    try std.testing.expectEqual(@as(usize, 272), try gatherBankBytes(.metal, 256, &stage, &tensors));
+    try std.testing.expectEqual(@as(usize, 0), try gatherBankBytes(.native, 256, &stage, &tensors));
 }
 
 test "tensor microbatch CPU gathers backend-owned ONNX decoder cache" {
