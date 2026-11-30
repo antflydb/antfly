@@ -8026,7 +8026,7 @@ pub const NativeGenerationPipeline = struct {
                 }
             }
             if (self.packed_greedy_tokens) |tokens| {
-                dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout);
+                dispatchPackedGreedyResultsWithLayout(self.vocab_size, claimed, self.logits, tokens, self.prefix_logits_layout, self.current);
                 return;
             }
             if (self.greedy_tokens) |tokens| {
@@ -8055,7 +8055,7 @@ pub const NativeGenerationPipeline = struct {
                 }
                 return;
             }
-            dispatchStepLogitsLayout(self.vocab_size, claimed, self.logits, self.max_query_seq_len, self.last_rows_only);
+            dispatchStepLogitsLayout(self.vocab_size, claimed, self.logits, self.max_query_seq_len, self.last_rows_only, self.current);
         }
     };
 
@@ -8121,14 +8121,14 @@ pub const NativeGenerationPipeline = struct {
         logits: ?[]const f32,
         max_query_seq_len: usize,
     ) void {
-        dispatchStepLogitsLayout(vocab_size, claimed, logits, max_query_seq_len, false);
+        dispatchStepLogitsLayout(vocab_size, claimed, logits, max_query_seq_len, false, .{});
     }
 
     fn dispatchPackedGreedyResults(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32) void {
-        dispatchPackedGreedyResultsWithLayout(vocab_size, claimed, logits, tokens, .all_host_rows);
+        dispatchPackedGreedyResultsWithLayout(vocab_size, claimed, logits, tokens, .all_host_rows, .{});
     }
 
-    fn dispatchPackedGreedyResultsWithLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32, layout: PrefixLogitsLayout) void {
+    fn dispatchPackedGreedyResultsWithLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, tokens: []const u32, layout: PrefixLogitsLayout, current: @import("../execution/cleanup_context.zig").Context) void {
         var prefills: usize = 0;
         var valid = tokens.len == claimed.len;
         for (claimed) |item| switch (item.phase) {
@@ -8160,7 +8160,7 @@ pub const NativeGenerationPipeline = struct {
         }
         var row: usize = 0;
         for (claimed, tokens) |item, token| switch (item.phase) {
-            .decode => publishGreedyToken(@ptrCast(@alignCast(item.work_ptr)), token),
+            .decode => publishGreedyToken(@ptrCast(@alignCast(item.work_ptr)), token, current),
             .prefill => {
                 const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
                 if (work.wants_greedy) {
@@ -8178,7 +8178,7 @@ pub const NativeGenerationPipeline = struct {
         };
     }
 
-    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, max_query_seq_len: usize, last_rows_only: bool) void {
+    fn dispatchStepLogitsLayout(vocab_size: usize, claimed: []const runtime.scheduler.native_generate.StepItem, logits: ?[]const f32, max_query_seq_len: usize, last_rows_only: bool, current: @import("../execution/cleanup_context.zig").Context) void {
         const logits_buf = logits orelse {
             for (claimed) |item| {
                 switch (item.phase) {
@@ -8218,7 +8218,7 @@ pub const NativeGenerationPipeline = struct {
                         applySuppressTokenMask(masked, sequence.model_config.suppressTokenIds());
                         const token = activations.argmax(masked);
                         allocator.free(masked);
-                        publishGreedyToken(work, @intCast(token));
+                        publishGreedyToken(work, @intCast(token), current);
                         continue;
                     }
                     if (work.allocator.dupe(f32, slice)) |buf| {
@@ -13884,7 +13884,7 @@ test "LightOnOCR3 packed last logits publish independent rows for unequal query 
         .{ .work_ptr = &prefill, .phase = .prefill, .query_sequence_len = 554, .total_sequence_len = 554, .kv_sequence_len = 0, .kv_position_offset = 0 },
     };
     var logits = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 555, true);
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &logits, 555, true, .{});
     logits[0] = 99;
     try std.testing.expectEqualSlices(f32, &.{ 1, 2, 3 }, decode.logits.?);
     try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, prefill.logits.?);
@@ -13896,7 +13896,7 @@ test "LightOnOCR3 packed last logits publish independent rows for unequal query 
     decode.ready.store(false, .release);
     prefill.ready.store(false, .release);
 
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 7, 8, 9 }, 555, true);
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 7, 8, 9 }, 555, true, .{});
     try std.testing.expectEqualSlices(f32, &.{ 7, 8, 9 }, decode.logits.?);
     try std.testing.expectEqual(error.InvalidBatchDecodeState, prefill.failure.?);
     try std.testing.expect(prefill.logits == null and prefill.ready.load(.acquire));
@@ -15032,8 +15032,8 @@ test "cooperative decode publication cancels only the expired row after a shared
     expired.execution_control = .{ .check_fn = Probe.check };
     var x = NativeGenerationPipeline.PendingDecodeBatchWork{ .allocator = a, .decode_state = &expired, .token_id = 1, .seq_len = 100 };
     var y = NativeGenerationPipeline.PendingDecodeBatchWork{ .allocator = a, .decode_state = &healthy, .token_id = 2, .seq_len = 9000 };
-    NativeGenerationPipeline.publishGreedyToken(&x, 17);
-    NativeGenerationPipeline.publishGreedyToken(&y, 29);
+    NativeGenerationPipeline.publishGreedyToken(&x, 17, .{});
+    NativeGenerationPipeline.publishGreedyToken(&y, 29, .{});
     try std.testing.expectEqual(@as(?anyerror, error.DeadlineExceeded), x.failure);
     try std.testing.expect(x.greedy_token == null and x.ready.load(.acquire));
     try std.testing.expect(y.failure == null and y.ready.load(.acquire));
@@ -15045,7 +15045,7 @@ test "cooperative decode publication cancels only the expired row after a shared
         .{ .work_ptr = &x, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 100, .kv_sequence_len = 100, .kv_position_offset = 0 },
         .{ .work_ptr = &y, .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 9000, .kv_sequence_len = 9000, .kv_position_offset = 0 },
     };
-    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 1, 2, 3, 4, 5, 6 }, 1, false);
+    NativeGenerationPipeline.dispatchStepLogitsLayout(3, &items, &.{ 1, 2, 3, 4, 5, 6 }, 1, false, .{});
     try std.testing.expect(x.logits == null and x.ready.load(.acquire));
     defer a.free(y.logits.?);
     try std.testing.expectEqualSlices(f32, &.{ 4, 5, 6 }, y.logits.?);

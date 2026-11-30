@@ -57977,7 +57977,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             second: [14]u32 = undefined,
             steps: usize = 0,
             failure: ?anyerror = null,
-            fn publish(raw: *anyopaque, claimed: []const Item, outcome: anyerror!Executor.StepForwardResult) void {
+            fn publish(raw: *anyopaque, claimed: []const Item, outcome: anyerror!Executor.StepForwardResult, _: @import("../execution/cleanup_context.zig").Context) void {
                 const self: *@This() = @ptrCast(@alignCast(raw));
                 const result = outcome catch |err| {
                     self.failure = err;

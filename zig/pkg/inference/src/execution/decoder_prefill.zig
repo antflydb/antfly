@@ -2998,7 +2998,7 @@ test "positioned request cancellation preserves actual Native prefix and state b
         fn cancelled(_: ?*anyopaque) !void {
             return error.Cancelled;
         }
-        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, _: anyerror!graph_mod.decoder_step_executor.Result) void {
+        fn publish(raw: *anyopaque, _: []const runtime.scheduler.native_generate.StepItem, _: anyerror!graph_mod.decoder_step_executor.Result, _: @import("cleanup_context.zig").Context) void {
             const calls: *usize = @ptrCast(@alignCast(raw));
             calls.* += 1;
         }
