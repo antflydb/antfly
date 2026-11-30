@@ -59,9 +59,28 @@ pub fn freeOutcomes(alloc: Allocator, outcomes: []artifact_seeds.OutcomeEntry) v
     if (outcomes.len != 0) alloc.free(outcomes);
 }
 
+/// Return owned source bytes only when stored outputs must be removed before
+/// folding a client transform. Acceptance reads those outputs from the prior
+/// body, independently of which names the client actually set.
+pub fn sourceForTransformAlloc(alloc: Allocator, body: []const u8) !?[]u8 {
+    if (!try artifact_seeds.documentHasSeedMember(alloc, body)) return null;
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{ .parse_numbers = false });
+    defer parsed.deinit();
+    _ = parsed.value.object.swapRemove("_artifacts");
+    _ = parsed.value.object.swapRemove("_chunks");
+    return try std.json.Stringify.valueAlloc(alloc, parsed.value, .{});
+}
+
+fn documentObject(a: Allocator, body: []const u8) !?std.json.Value {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return null, // Text documents have no named fields.
+    };
+    return if (parsed == .object) parsed else null;
+}
+
 /// Accepts the write of `body` for `doc_key`, whose stored body was
-/// `prior_body`: explicit seeds (`_artifacts`/`_chunks` values that differ
-/// from the stored outputs), field-mapping seeds, carried-over outputs whose
+/// `prior_body`: explicit seeds, field-mapping seeds, carried-over outputs whose
 /// input is unchanged, and pending markers. `policy` is the request's
 /// `seed_conflict`; a body's own `_seed_conflict` wins.
 pub fn acceptAlloc(
@@ -75,21 +94,15 @@ pub fn acceptAlloc(
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var document = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return .{ .body = try alloc.dupe(u8, body) };
-    if (document != .object) {
-        // A plain-text body has no room for outputs; seeds cannot be in it.
-        return .{ .body = try alloc.dupe(u8, body) };
-    }
-    const prior: ?std.json.Value = if (prior_body) |bytes| prior: {
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch break :prior null;
-        break :prior if (parsed == .object) parsed else null;
-    } else null;
+    var document = (try documentObject(a, body)) orelse return .{ .body = try alloc.dupe(u8, body) };
+    const prior = if (prior_body) |bytes| try documentObject(a, bytes) else null;
 
     var row_policy = policy;
     if (document.object.fetchSwapRemove("_seed_conflict")) |entry| {
         if (entry.value != .string) return error.InvalidArtifactSeed;
         row_policy = artifact_seeds.ConflictPolicy.parse(entry.value.string) orelse return error.InvalidArtifactSeed;
     }
+    if (declarations.configs.len == 0 and artifact_seeds.hasSeedFields(document.object)) return error.UnknownArtifactSeed;
     const incoming_artifacts = try reservedObject(&document, "_artifacts");
     const incoming_chunks = try reservedObject(&document, "_chunks");
     // Acceptance records are private: a client cannot assert them.
@@ -103,6 +116,7 @@ pub fn acceptAlloc(
 
     // Seeds of undeclared names fail visibly, as in embedded writes.
     for ([_]?std.json.ObjectMap{ incoming_artifacts, incoming_chunks }, [_]bool{ false, true }) |incoming, chunk_field| if (incoming) |map| {
+        if (map.count() > artifact_seeds.max_seed_names) return error.InvalidArtifactSeed;
         for (map.keys()) |name| {
             const cfg = declarations.find(name) orelse return error.UnknownArtifactSeed;
             if ((cfg.kind == .chunk) != chunk_field) return error.UnknownArtifactSeed;
@@ -134,21 +148,19 @@ pub fn acceptAlloc(
         const prior_origin: ?artifact_seeds.Origin = if (prior_marker) |marker| originOf(marker) else null;
         const prior_valid = prior_value != null and (external or (prior_marker != null and prior_origin != null and markerInputMatches(prior_marker.?, input)));
 
-        // The seed: an explicit value that is not just the stored output
-        // echoed back, else the field mapping.
+        // Explicit input takes precedence over the field mapping.
         var via: artifact_seeds.Via = .explicit;
         const Seed = union(enum) { value: std.json.Value, delete, pending };
         const seed: ?Seed = seed: {
             const incoming = if (chunk_kind) incoming_chunks else incoming_artifacts;
             if (incoming) |map| if (map.get(cfg.name)) |value| {
                 if (value == .null) break :seed .delete;
-                if (prior_value) |stored| if (try jsonEqual(a, stored, value)) break :seed null;
                 break :seed .{ .value = value };
             };
             if (cfg.seed_json.len == 0) break :seed null;
             const mapping = try artifact_seeds.parseMapping(a, cfg.seed_json);
             via = .mapping;
-            const entry = (try artifact_seeds.mappedEntry(mapping, document, chunk_kind)) orelse switch (mapping.on_missing) {
+            const entry = (try artifact_seeds.mappedEntry(a, mapping, document, chunk_kind)) orelse switch (mapping.on_missing) {
                 .fail => return error.ArtifactSeedMissing,
                 .pending => break :seed if (prior_valid) null else .pending,
                 .generate => break :seed null,
@@ -177,6 +189,7 @@ pub fn acceptAlloc(
                 try appendOutcome(alloc, &outcomes, doc_key, name, .{ .outcome = .pending }, via);
             },
             .value => |value| {
+                if (input == null and !external) return error.ArtifactSeedNotAccepted;
                 try validateSeed(a, cfg, value);
                 const origin: artifact_seeds.Origin = if (external) .external else .seeded;
                 const result: artifact_seeds.Result = if (!prior_valid)
@@ -212,8 +225,10 @@ pub fn acceptAlloc(
     if (out_chunks.count() != 0) try document.object.put(a, "_chunks", .{ .object = out_chunks });
     if (markers.count() != 0) try state.object.put(a, marker_key, .{ .object = markers });
     if (state.object.count() != 0) try document.object.put(a, "_enrichment", state) else _ = document.object.swapRemove("_enrichment");
+    const accepted_body = try std.json.Stringify.valueAlloc(alloc, document, .{});
+    errdefer alloc.free(accepted_body);
     return .{
-        .body = try std.json.Stringify.valueAlloc(alloc, document, .{}),
+        .body = accepted_body,
         .outcomes = try outcomes.toOwnedSlice(alloc),
     };
 }
@@ -226,8 +241,7 @@ pub fn needsGeneration(alloc: Allocator, declarations: named_enrichments.Declara
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const document = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return false;
-    if (document != .object) return false;
+    const document = (try documentObject(a, body)) orelse return false;
     const artifacts = objectMember(document, "_artifacts") orelse std.json.ObjectMap.empty;
     const chunks = objectMember(document, "_chunks") orelse std.json.ObjectMap.empty;
     const markers = if (objectMember(document, "_enrichment")) |state| if (state.get(marker_key)) |named| if (named == .object) named.object else null else null else null;
@@ -262,8 +276,7 @@ pub fn tally(alloc: Allocator, declarations: named_enrichments.Declarations, bod
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    const document = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return;
-    if (document != .object) return;
+    const document = (try documentObject(a, body)) orelse return;
     const artifacts = objectMember(document, "_artifacts") orelse std.json.ObjectMap.empty;
     const chunks = objectMember(document, "_chunks") orelse std.json.ObjectMap.empty;
     const markers = if (objectMember(document, "_enrichment")) |state| if (state.get(marker_key)) |named| if (named == .object) named.object else null else null else null;
@@ -313,16 +326,21 @@ pub const Producers = struct {
 pub fn outputValue(a: Allocator, content_type: []const u8, bytes: []const u8) !std.json.Value {
     const media = std.mem.trim(u8, if (std.mem.indexOfScalar(u8, content_type, ';')) |end| content_type[0..end] else content_type, " ");
     if (std.ascii.eqlIgnoreCase(media, "application/json") or std.ascii.endsWithIgnoreCase(media, "+json"))
-        return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always }) catch error.InvalidProducerOutput;
+        return std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{ .allocate = .alloc_always, .parse_numbers = false }) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.InvalidProducerOutput,
+        };
     return .{ .string = bytes };
 }
 
 pub const SparseVector = struct { indices: []const u32, values: []const f32 };
 
 fn sparseValue(a: Allocator, vector: SparseVector) !std.json.Value {
+    if (vector.indices.len != vector.values.len or vector.indices.len > artifact_seeds.max_vector_dims) return error.InvalidEmbeddingResponse;
     var indices = std.json.Array.init(a);
     var values = std.json.Array.init(a);
     for (vector.indices, vector.values) |index, weight| {
+        if (!std.math.isFinite(weight)) return error.InvalidEmbeddingResponse;
         try indices.append(.{ .integer = index });
         try values.append(.{ .float = weight });
     }
@@ -383,11 +401,10 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
                 const texts = try a.alloc([]const u8, collection.array.items.len);
                 const ids = try a.alloc(i64, collection.array.items.len);
                 for (collection.array.items, texts, ids) |item, *text, *id| {
-                    if (item != .object) continue;
-                    const content = item.object.get("_content") orelse return .skip;
-                    const chunk_id = item.object.get("_chunk_id") orelse return .skip;
-                    text.* = if (content == .string) content.string else "";
-                    id.* = if (chunk_id == .integer) chunk_id.integer else 0;
+                    if (item != .object) return error.InvalidArtifactSeed;
+                    const fields = try artifact_seeds.parseChunkObject(item);
+                    text.* = fields.content;
+                    id.* = fields.chunk_id;
                 }
                 const vectors = embed(producers.ctx, a, cfg, texts) catch |err| if (err == error.EmbedderUnavailable) break :embedding null else return err;
                 if (vectors.len != texts.len) return error.InvalidEmbeddingResponse;
@@ -395,7 +412,7 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
                 for (vectors, ids) |vector, id| {
                     var row = std.json.ObjectMap.empty;
                     try row.put(a, "chunk_id", .{ .integer = id });
-                    try row.put(a, "vector", try vectorValue(a, vector));
+                    try row.put(a, "vector", try vectorValue(a, vector, cfg.expected_dims));
                     try rows.append(.{ .object = row });
                 }
                 break :embedding try envelopeValue(a, .{ .array = rows });
@@ -403,12 +420,15 @@ fn produceOutput(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, 
             const text = (try sourceTextAlloc(a, cfg, document, artifacts)) orelse return .skip;
             const vectors = embed(producers.ctx, a, cfg, &.{text}) catch |err| if (err == error.EmbedderUnavailable) break :embedding null else return err;
             if (vectors.len != 1) return error.InvalidEmbeddingResponse;
-            break :embedding try envelopeValue(a, try vectorValue(a, vectors[0]));
+            break :embedding try envelopeValue(a, try vectorValue(a, vectors[0], cfg.expected_dims));
         },
         .asset => asset: {
             // A field asset without a producer copies its source.
             if (cfg.producer_json.len == 0) {
-                const source = sourceValue(cfg, document, artifacts) orelse return .skip;
+                const source = if (cfg.template.len > 0)
+                    std.json.Value{ .string = (try sourceTextAlloc(a, cfg, document, artifacts)) orelse return .skip }
+                else
+                    sourceValue(cfg, document, artifacts) orelse return .skip;
                 break :asset try envelopeValue(a, source);
             }
             const produce = producers.asset orelse break :asset null;
@@ -433,7 +453,11 @@ pub const max_generation_attempts: u32 = 3;
 
 fn failedAttempts(marker: std.json.ObjectMap) ?u32 {
     const failed = marker.get("failed") orelse return null;
-    return if (failed == .integer and failed.integer >= 0) std.math.cast(u32, failed.integer) orelse max_generation_attempts else 0;
+    return switch (failed) {
+        .integer => |i| std.math.cast(u32, i) orelse max_generation_attempts,
+        .number_string => |n| std.fmt.parseInt(u32, n, 10) catch max_generation_attempts,
+        else => 0,
+    };
 }
 
 /// A record satisfies its declaration while its input stands, unless it
@@ -452,8 +476,7 @@ pub fn generateAlloc(alloc: Allocator, declarations: named_enrichments.Declarati
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var document = std.json.parseFromSliceLeaky(std.json.Value, a, body, .{}) catch return .{};
-    if (document != .object) return .{};
+    var document = (try documentObject(a, body)) orelse return .{};
     var artifacts = objectMember(document, "_artifacts") orelse std.json.ObjectMap.empty;
     var chunks = objectMember(document, "_chunks") orelse std.json.ObjectMap.empty;
     var state = if (objectMember(document, "_enrichment")) |value| value else std.json.ObjectMap.empty;
@@ -502,9 +525,13 @@ pub fn generateAlloc(alloc: Allocator, declarations: named_enrichments.Declarati
     return result;
 }
 
-fn vectorValue(a: Allocator, vector: []const f32) !std.json.Value {
+fn vectorValue(a: Allocator, vector: []const f32, expected_dims: u32) !std.json.Value {
     var array = std.json.Array.init(a);
-    for (vector) |component| try array.append(.{ .float = component });
+    if (vector.len == 0 or vector.len > artifact_seeds.max_vector_dims or (expected_dims != 0 and vector.len != expected_dims)) return error.InvalidEmbeddingResponse;
+    for (vector) |component| {
+        if (!std.math.isFinite(component)) return error.InvalidEmbeddingResponse;
+        try array.append(.{ .float = component });
+    }
     return .{ .array = array };
 }
 
@@ -528,6 +555,12 @@ fn sourceValue(cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.j
 /// Producer input text: strings as they are, an extraction value's `text`,
 /// anything else as JSON. Null when the source is absent or empty.
 fn sourceTextAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.json.ObjectMap) !?[]const u8 {
+    if (cfg.template.len > 0) {
+        const input = try std.json.Stringify.valueAlloc(a, try templateSource(a, document), .{});
+        const text = try local.storage_db_template_stub.renderDocument(a, cfg.template, input);
+        if (local.storage_db_template_stub.containsErrorDirective(text)) return error.PermanentPromptFailure;
+        return if (text.len == 0) null else text;
+    }
     const value = sourceValue(cfg, document, artifacts) orelse return null;
     const text: []const u8 = switch (value) {
         .string => |text| text,
@@ -541,7 +574,6 @@ fn reservedObject(document: *std.json.Value, name: []const u8) !?std.json.Object
     const entry = document.object.fetchSwapRemove(name) orelse return null;
     return switch (entry.value) {
         .object => |map| map,
-        .null => null,
         else => error.InvalidArtifactSeed,
     };
 }
@@ -581,8 +613,11 @@ fn envelopeValue(a: Allocator, value: std.json.Value) !std.json.Value {
 }
 
 fn validateSeed(a: Allocator, cfg: EnrichmentConfig, value: std.json.Value) !void {
-    if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(value);
+    if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(a, value);
     try artifact_seeds.validateArtifactEnvelope(value);
+    // Admission has the declaration and the source, but no pinned native
+    // embedder revision with which to verify a caller's xxh64 identity.
+    if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
     if (cfg.kind != .embedding) return;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
     switch (inner) {
@@ -607,6 +642,15 @@ fn jsonEqual(a: Allocator, left: std.json.Value, right: std.json.Value) !bool {
     return std.mem.eql(u8, try canonical(a, left), try canonical(a, right));
 }
 
+fn templateSource(a: Allocator, document: std.json.Value) !std.json.Value {
+    var record = std.json.ObjectMap.empty;
+    var it = document.object.iterator();
+    while (it.next()) |entry| {
+        if (!isOutputField(entry.key_ptr.*)) try record.put(a, entry.key_ptr.*, entry.value_ptr.*);
+    }
+    return .{ .object = record };
+}
+
 /// Hex SHA-256 of the declaration and its source value, or null for an
 /// externally maintained asset (bound to nothing) or an absent source.
 fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.Value, artifacts: std.json.ObjectMap, chunks: std.json.ObjectMap) !?[]const u8 {
@@ -620,16 +664,7 @@ fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.V
         if (cfg.source_artifact_name.len != 0) {
             break :source artifacts.get(cfg.source_artifact_name) orelse chunks.get(cfg.source_artifact_name);
         }
-        if (cfg.template.len != 0) {
-            // The template reads the whole record; outputs are not input.
-            var record = std.json.ObjectMap.empty;
-            var it = document.object.iterator();
-            while (it.next()) |entry| {
-                if (isOutputField(entry.key_ptr.*)) continue;
-                try record.put(a, entry.key_ptr.*, entry.value_ptr.*);
-            }
-            break :source .{ .object = record };
-        }
+        if (cfg.template.len != 0) break :source try templateSource(a, document);
         var current = document;
         var parts = std.mem.splitScalar(u8, cfg.field, '.');
         while (parts.next()) |part| {
@@ -639,6 +674,7 @@ fn inputDigestHexAlloc(a: Allocator, cfg: EnrichmentConfig, document: std.json.V
         break :source current;
     };
     const value = source orelse return null;
+    if (value == .null) return null;
     hashPart(&hash, try canonical(a, value));
     var digest: [32]u8 = undefined;
     hash.final(&digest);
@@ -702,6 +738,18 @@ test "serverless named outputs accept seeds and keep them while their input stan
     try std.testing.expect(std.mem.indexOf(u8, first.body, "\"origin\":\"seeded\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, first.body, "\"origin\":\"external\"") != null);
 
+    const repeated = "{\"body\":\"alpha beta\",\"precise\":1.234567890123456789,\"_chunks\":{\"passages\":[{\"_chunk_id\":0,\"_content\":\"alpha beta\"}]}}";
+    var unchanged = try acceptAlloc(alloc, declarations, "doc:a", first.body, repeated, .keep);
+    defer unchanged.deinit(alloc);
+    try expectOutcome(unchanged, "passages", .unchanged);
+    try std.testing.expect(std.mem.indexOf(u8, unchanged.body, "1.234567890123456789") != null);
+    const stripped = (try sourceForTransformAlloc(alloc, unchanged.body)).?;
+    defer alloc.free(stripped);
+    try std.testing.expect(std.mem.indexOf(u8, stripped, "\"_chunks\"") == null);
+    var rebound = try acceptAlloc(alloc, declarations, "doc:a", first.body, "{\"body\":\"changed\",\"_chunks\":{\"passages\":[{\"_chunk_id\":0,\"_content\":\"alpha beta\"}]}}", .keep);
+    defer rebound.deinit(alloc);
+    try expectOutcome(rebound, "passages", .accepted);
+
     // An unrelated edit keeps every output; a changed input drops the
     // summary so its producer regenerates it.
     var edited = try acceptAlloc(alloc, declarations, "doc:a", first.body, "{\"body\":\"alpha beta\",\"legacy\":{\"summary\":\"short\"},\"title\":\"t\"}", .keep);
@@ -722,12 +770,29 @@ test "serverless named outputs accept seeds and keep them while their input stan
     try expectOutcome(conflicting, "passages", .conflict);
     try std.testing.expect(std.mem.indexOf(u8, conflicting.body, "\"_content\":\"alpha beta\"") != null);
 
+    try std.testing.expectError(error.ArtifactSeedNotAccepted, acceptAlloc(alloc, declarations, "doc:b", null,
+        \\{"_artifacts":{"notes":{"value":"n","source":{"source_hash":"xxh64:1"}}}}
+    , .keep));
+    try std.testing.expectError(error.InvalidArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_chunks\":null}", .keep));
+
     // Clients cannot assert acceptance records, and undeclared names fail.
     try std.testing.expectError(error.UnknownArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_artifacts\":{\"missing\":{\"value\":1}}}", .keep));
     try std.testing.expectError(error.UnknownArtifactSeed, acceptAlloc(alloc, declarations, "doc:b", null, "{\"_artifacts\":{\"passages\":{\"value\":1}}}", .keep));
     var forged = try acceptAlloc(alloc, declarations, "doc:b", null, "{\"body\":\"x\",\"_enrichment\":{\"named\":{\"summary_v1\":{\"origin\":\"seeded\"}}}}", .keep);
     defer forged.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, forged.body, "\"origin\"") == null);
+}
+
+test "serverless named seed declarations generate template values from source fields" {
+    const a = std.testing.allocator;
+    var declarations = try named_enrichments.parseAlloc(a,
+        \\{"enrichments":[{"kind":"asset","name":"label","template":"Title: {{title}}","content_type":"text/plain"}]}
+    );
+    defer declarations.deinit(a);
+    const generated = try generateAlloc(a, declarations, "{\"title\":\"one\"}", .{});
+    defer if (generated.body) |body| a.free(body);
+    try std.testing.expectEqual(@as(usize, 1), generated.generated);
+    try std.testing.expect(std.mem.indexOf(u8, generated.body.?, "Title: one") != null);
 }
 
 test "serverless named outputs generate chains in dependency order and leave unavailable producers pending" {

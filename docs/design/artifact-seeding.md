@@ -176,7 +176,8 @@ Each seeded output has one outcome:
 `seed_conflict: keep | replace` (default `keep`) chooses what a conflict does.
 The public batch lowers a request-level `seed_conflict: replace` into a
 reserved per-document `_seed_conflict` member (a document's own wins), so the
-policy travels with the seeds through replication and 2PC. Under `keep`, a
+policy travels with the seeds through replication and 2PC. This also covers
+ordinary fields that the owning table maps to seeds. Under `keep`, a
 conflict is not applied: the accepted output stays, the rest of the write
 commits, and the item is reported as `conflict` with the existing output's
 origin. Each outcome except `missing` also reports `via: explicit | mapping`:
@@ -480,10 +481,10 @@ acknowledged before the guards are checked, so a lost race would drop them.
 Writes with trigger receipts are not prepared either: the trigger proof signs
 the encoded body.
 
-The packet requires Raft batch protocol 77. It is an optional upgrade: the
-leader prepares only once every applying peer can decode protocol 77, and
-drops the packet if the proposal is encoded at an older version, in which case
-replicas accept the seeds at apply as before. `direct_enrichments` writes are
+Writes carrying explicit seed fields or a seed preparation packet require
+Raft batch protocol 77 on every applying peer. This also covers unprepared
+proposals so an older decoder cannot persist a seed as ordinary source JSON.
+`direct_enrichments` writes are
 leader-prepared already: their packet carries the seeded output beside the
 generated one, and a seeded output is never embedded (window prewarming skips
 it).
@@ -606,6 +607,10 @@ enrichment outputs alike), returned as `X-Antfly-Version` by
 checked against the namespace LSN they were read at and the batch is appended
 only while that LSN is still the latest (`409` otherwise), and a transform
 that only writes seeds for outputs with an input must carry one (`400`).
+
+Serverless admission rejects a seed carrying `source.source_hash` with
+`ArtifactSeedNotAccepted`. It has the declaration and document digest at
+admission, while that hash requires the native embedder's pinned revision.
 
 The hosted (wasm) runtime runs the same stage with `enrich` and
 `"named_enrichment": true`. Requests carry the table's `indexes_json`; with it,

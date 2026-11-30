@@ -54,6 +54,10 @@ pub const IngestBatchRequest = struct {
     /// (`VersionConflict` otherwise): the cut its version preconditions
     /// were checked at.
     expected_latest_lsn: ?u64 = null,
+    /// Read-modify-write of named outputs. Legacy stores compare the WAL
+    /// frontier, indexed stores validate each touched document and catalog.
+    source_cut: ?u64 = null,
+    catalog_fence: ?@import("../wal/types.zig").CatalogFence = null,
 };
 
 pub const TableUpsertMutation = struct {

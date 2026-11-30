@@ -13,7 +13,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Seed planning request: the `{inserts, transforms}` subset of a public batch
+//! Seed planning request: the `{inserts, deletes, transforms}` subset of a public batch
 //! whose artifact seeds should be planned. Planning runs the exact producer
 //! preparation of the write and reports one outcome per seeded output
 //! (`accepted | unchanged | conflict | replaced | deleted`) without committing.
@@ -28,6 +28,7 @@ pub const max_plan_documents: usize = 1024;
 pub const Request = struct {
     arena: std.heap.ArenaAllocator,
     writes: []types.BatchWrite = &.{},
+    deletes: []const []const u8 = &.{},
     transforms: []types.DocumentTransform = &.{},
     /// Lowered `expected_version` of each transform that names one.
     predicates: []TransactionVersionPredicate = &.{},
@@ -50,12 +51,24 @@ pub fn parse(alloc: Allocator, json: []const u8) !Request {
     var out: Request = .{ .arena = std.heap.ArenaAllocator.init(alloc) };
     errdefer out.arena.deinit();
     const a = out.arena.allocator();
-    const root = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return error.InvalidArgument;
+    const root = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidArgument,
+    };
     if (root != .object) return error.InvalidArgument;
     var it = root.object.iterator();
     while (it.next()) |entry| {
-        if (!std.mem.eql(u8, entry.key_ptr.*, "inserts") and !std.mem.eql(u8, entry.key_ptr.*, "transforms")) return error.InvalidArgument;
+        if (!std.mem.eql(u8, entry.key_ptr.*, "inserts") and !std.mem.eql(u8, entry.key_ptr.*, "deletes") and !std.mem.eql(u8, entry.key_ptr.*, "transforms")) return error.InvalidArgument;
     }
+    if (root.object.get("deletes")) |deletes| if (deletes != .null) {
+        if (deletes != .array or deletes.array.items.len > max_plan_documents) return error.InvalidArgument;
+        const keys = try a.alloc([]const u8, deletes.array.items.len);
+        for (deletes.array.items, keys) |item, *key| {
+            if (item != .string) return error.InvalidArgument;
+            key.* = item.string;
+        }
+        out.deletes = keys;
+    };
     if (root.object.get("inserts")) |inserts| if (inserts != .null) {
         if (inserts != .object or inserts.object.count() > max_plan_documents) return error.InvalidArgument;
         const writes = try a.alloc(types.BatchWrite, inserts.object.count());
@@ -122,6 +135,6 @@ test "seed plan requests parse the public insert and transform subset" {
     try std.testing.expect(std.mem.indexOf(u8, request.writes[0].value, "_artifacts") != null);
     try std.testing.expectEqual(types.TransformOpType.set, request.transforms[0].operations[0].op);
     try std.testing.expectEqualStrings("[]", request.transforms[0].operations[0].value_json.?);
-    for ([_][]const u8{ "{\"deletes\":[]}", "{\"inserts\":{\"a\":1}}", "{\"transforms\":[{\"key\":\"a\",\"operations\":[{\"op\":\"$nope\",\"path\":\"x\"}]}]}" }) |bad|
+    for ([_][]const u8{ "{\"deletes\":[123]}", "{\"inserts\":{\"a\":1}}", "{\"transforms\":[{\"key\":\"a\",\"operations\":[{\"op\":\"$nope\",\"path\":\"x\"}]}]}" }) |bad|
         try std.testing.expectError(error.InvalidArgument, parse(alloc, bad));
 }

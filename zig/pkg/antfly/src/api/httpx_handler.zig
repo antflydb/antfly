@@ -3241,6 +3241,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalLookupErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (@import("seed_planning.zig").rejectionFromName(@errorName(err))) |reason| return textResponse(ctx, if (reason == error.VersionConflict) 409 else 400, @errorName(reason));
         if (err == error.AuthoritativeLookupMissing) {
             try ctx.setHeader(metadata_api.read_index_absence_header, metadata_api.read_index_absence_value);
             return textResponse(ctx, 404, "not found");
@@ -11648,25 +11649,28 @@ pub const AntflyApiHandler = struct {
         };
         if (try self.acquirePublicOperation(ctx, "batchWrite")) |response| return response;
         defer self.releasePublicOperation("batchWrite");
-        // Validation-only artifact seed planning: plan every seeded item on
-        // its owning shard and report outcomes; nothing is written.
-        if (@import("seed_planning.zig").requested(body_data)) {
-            const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
-            const planned = @import("seed_planning.zig").planTableBatch(ctx.allocator, source, decoded_table_name, body_data) catch |err| switch (err) {
-                error.OutOfMemory => return err,
-                else => return jsonErrorResponse(ctx, 400, @errorName(err)),
-            };
-            _ = ctx.status(200);
-            try ctx.setHeader("content-type", "application/json");
-            _ = ctx.response.bodyOwned(ctx.allocator, planned);
-            return ctx.response.build();
-        }
         if (self.api_server.tryObjectTableRequest(decoded_table_name, .post, "batch", body_data, authenticated_identity, operationContext(ctx, authenticated_identity)) catch |err| switch (err) {
             error.TableGenerationChanged => return jsonErrorResponse(ctx, 409, "table incarnation changed; refresh and retry"),
             else => return err,
         }) |value| {
             var response = value;
             return respondOwnedContextualResponse(ctx, &response, self.api_server.alloc);
+        }
+        // Validation-only artifact seed planning: plan every seeded item on
+        // its owning shard and report outcomes; nothing is written.
+        if (try @import("seed_planning.zig").requested(ctx.allocator, body_data)) {
+            const source = self.api_server.table_reads orelse return jsonErrorResponse(ctx, 404, "not found");
+            const planned = @import("seed_planning.zig").planTableBatch(ctx.allocator, source, decoded_table_name, body_data) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                error.InvalidBatchRequest, error.InvalidArgument => return jsonErrorResponse(ctx, 400, @errorName(err)),
+                error.ValueTooLong => return jsonErrorResponse(ctx, 413, @errorName(err)),
+                error.Timeout => return jsonErrorResponse(ctx, 504, "seed planning timed out"),
+                else => return internalGroupErrorResponse(ctx, err),
+            };
+            _ = ctx.status(200);
+            try ctx.setHeader("content-type", "application/json");
+            _ = ctx.response.bodyOwned(ctx.allocator, planned);
+            return ctx.response.build();
         }
         return try handleTableBatchOffEventLoop(
             ctx,

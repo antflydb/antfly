@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import os
 import queue
+import random
 import shutil
 import subprocess
 import sys
@@ -167,6 +168,22 @@ def test_close_races_in_flight_calls(tmp_path: Path) -> None:
     assert closed_seen["count"] == 8, f"{closed_seen['count']} of 8 readers observed the closed handle"
     with pytest.raises(antfly_embedded.InvalidArgumentError):
         db.stats()
+
+
+def test_validation_only_batch_leaves_documents_unchanged(tmp_path: Path) -> None:
+    with antfly_embedded.create(tmp_path / "seed-plan.aflite") as db:
+        db.batch_json({"inserts": {"existing": {"body": "before"}}})
+        result = db.batch_json(
+            {
+                "validate_only": True,
+                "inserts": {"new": {"body": "planned"}},
+                "deletes": ["existing"],
+            }
+        )
+        assert result == {"seeds": []}
+        assert db.lookup("existing")["body"] == "before"
+        with pytest.raises(antfly_embedded.NotFoundError):
+            db.lookup("new")
 
 
 @pytest.mark.parametrize("no_sync", [False, True])
@@ -917,8 +934,13 @@ def test_portable_restore_retains_reader_epoch_page_reuse(tmp_path: Path) -> Non
     path = tmp_path / "restored.aflite"
     antfly_embedded.restore(path, backup, storage=antfly_embedded.Storage.LITE)
     with antfly_embedded.open(path, no_sync=True) as restored:
+        # Distinct pages fill the redo log and force a checkpoint. Rewriting
+        # the same compressible payload can finish entirely in the overlay.
+        rng = random.Random(1912)
         for value in range(80):
-            restored.batch_json({"inserts": {"doc": {"payload": "x" * 8192, "value": value}}})
+            payload = rng.randbytes(16 * 1024).hex()
+            restored.batch_json({"inserts": {"doc": {"payload": payload, "value": value}}})
+        restored.run_until_idle()
         assert restored.status()["storage"]["reclamation"]["reused_pages"] > 0
         assert restored.lookup("doc")["value"] == 79
         assert restored.check()["valid"] is True

@@ -556,8 +556,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 &transform_snapshot,
             );
             // After coalescing, so a missing document reports as such.
-            try @import("artifact_seeds.zig").requireSeedOnlyTransformBindings(S.ownerField(self, "core").*.index_manager, req.transforms, req.predicates);
             defer effective_ops.deinit(commit_alloc);
+            const seeds = @import("artifact_seeds.zig");
+            const BindingCatalog = struct {
+                manager: *index_manager_mod.IndexManager,
+                view: ?index_manager_mod.IndexManager.WritePlanSnapshotView = null,
+
+                fn external(ctx: *@This(), name: []const u8) !bool {
+                    if (ctx.view == null) ctx.view = try ctx.manager.acquireWritePlanSnapshot();
+                    return seeds.externallyMaintainedAsset(&ctx.view.?.plan().seed_catalog, name);
+                }
+
+                fn validate(ctx: *const @This()) !void {
+                    if (ctx.view) |view| if (view.generation() != ctx.manager.writePlanGeneration()) return error.PreparedGenerationChanged;
+                }
+            };
+            var bindings = BindingCatalog{ .manager = S.ownerField(self, "core").*.index_manager };
+            defer if (bindings.view) |*view| view.release();
+            try seeds.requireSeedOnlyTransformBindings(commit_alloc, req, &bindings, BindingCatalog.external);
             if (req.commit_requires == .direct_enrichments)
                 _ = try @import("commit_requirements.zig").sourceBudget(effective_ops.writes, effective_ops.deletes);
             if (profile) |active_profile| recordProfileNs(profile, &active_profile.resolve_transforms_ns, resolve_transforms_start_ns);
@@ -1134,6 +1150,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     capture.alloc.free(json);
                     capture.json = null;
                 };
+                try bindings.validate();
                 try self.validateTransformReadSnapshot(transform_snapshot);
                 try self.validateGeneratedWriteReadSnapshot(preparation.generated_snapshot);
                 if (preparation.write_plan.?.generation() != S.ownerField(self, "core").*.index_manager.writePlanGeneration()) return error.PreparedGenerationChanged;
@@ -1195,6 +1212,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             }
             // A durable epoch survives active-schema publication, not replacement
             // of the entire database namespace with reused version/transaction IDs.
+            try bindings.validate();
             if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) return error.PreparedGenerationChanged;
             // A document batch has no AROW preparation to perform this fence on
             // its behalf. Check the pinned epoch again under exclusive admission.
@@ -1552,6 +1570,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Validate the final post-transform rows at the storage boundary. API
             // preflight remains useful for early UX feedback, but every embedded,
             // replicated, recovery, and direct DB caller gets the same contract.
+            try bindings.validate();
             if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) return error.PreparedGenerationChanged;
             // Coalescer draining above can release/reacquire apply. Even a
             // schemaless or unconstrained document write must not bypass a newly

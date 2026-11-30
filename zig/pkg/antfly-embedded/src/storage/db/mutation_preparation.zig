@@ -54,6 +54,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         const ChunkCacheEntry = execution_resources.ChunkCacheEntry;
         const ChunkEmbeddingSource = execution_resources.ChunkEmbeddingSource;
         const EmbeddingArtifactOrigin = execution_resources.EmbeddingArtifactOrigin;
+        const SeedCatalog = @import("catalog/enrichment_catalog.zig").SeedCatalog;
         const GeneratedBatchWritePlan = execution_resources.GeneratedBatchWritePlan;
         const GeneratedDenseMemoJob = execution_resources.GeneratedDenseMemoJob;
         const GeneratedEmbeddingMemo = execution_resources.GeneratedEmbeddingMemo;
@@ -911,6 +912,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .alloc = alloc,
                 .rows = &.{},
                 .catalog = write_plan,
+                .seed_catalog = write_plan.seed_catalog,
                 .direct_gate_supported = @import("commit_requirements.zig").catalogSupported(write_plan),
             };
             return planGeneratedWindow(alloc, req, extracted, write_plan, null, null);
@@ -928,7 +930,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 index_manager_mod.IndexManager.WritePlanSnapshot.BorrowedGeneratedRowPlan,
                 req.writes.len,
             );
-            var plan = GeneratedBatchWritePlan{ .alloc = alloc, .rows = rows, .direct_gate_supported = @import("commit_requirements.zig").catalogSupported(write_plan) };
+            var plan = GeneratedBatchWritePlan{ .alloc = alloc, .rows = rows, .seed_catalog = write_plan.seed_catalog, .direct_gate_supported = @import("commit_requirements.zig").catalogSupported(write_plan) };
             errdefer plan.deinit();
             for (req.writes, extracted) |write, row| {
                 if (context) |control| try control.check();
@@ -1290,7 +1292,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (precompute_mode != .direct and preplanned == null and !S.ownerField(self, "core").*.hasGeneratedEnrichmentTargets()) {
                 // Seeds name producer-backed outputs; with no generated targets
                 // they match nothing and must not be dropped silently.
-                for (extracted) |row| if (row.artifact_seeds_json != null) return error.UnknownArtifactSeed;
+                for (extracted) |row| if (row.artifact_seeds_json) |json| {
+                    var seeds = try artifact_seeds.Seeds.parse(alloc, json);
+                    defer seeds.deinit();
+                    if (artifact_seeds.hasSeedFields(seeds.parsed.value.object)) return error.UnknownArtifactSeed;
+                };
                 return .{};
             }
             if (preplanned) |plan| if (plan.catalog == null and plan.rows.len != req.writes.len) return error.InvalidArgument;
@@ -1305,6 +1311,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 null;
             defer if (fallback_generated_plan) |*plan| plan.deinit();
             const resolved_plan = preplanned orelse if (fallback_generated_plan) |*plan| plan else null;
+            const seed_catalog = if (resolved_plan) |plan| &plan.seed_catalog else &fallback_write_plan.?.plan().seed_catalog;
             // Bind every prewarmed result to the target resolved before any
             // provider call. The same memo survives optimistic retries, while
             // epochs may advance during the preceding attempt.
@@ -1386,13 +1393,14 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (coverage_outcomes.items) |outcome| outcome.deinit(alloc);
                 coverage_outcomes.deinit(alloc);
             }
-            var seed_outcomes = std.ArrayListUnmanaged(artifact_seeds.OutcomeEntry).empty;
+            var seed_outcomes = SeedOutcomes{ .alloc = alloc };
+            defer seed_outcomes.names.deinit(alloc);
             errdefer {
-                for (seed_outcomes.items) |entry| {
+                for (seed_outcomes.entries.items) |entry| {
                     alloc.free(entry.key);
                     alloc.free(entry.name);
                 }
-                seed_outcomes.deinit(alloc);
+                seed_outcomes.entries.deinit(alloc);
             }
             var coverage_candidates = std.ArrayListUnmanaged(PrecomputedCoverageCandidate).empty;
             defer {
@@ -1461,12 +1469,13 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 };
                 // Externally maintained assets have no producer request; their
                 // seeds are written here, unconditionally.
-                try applyExternalAssetSeeds(alloc, self, req.writes[i].key, &extracted[i], &artifact_writes, &artifact_delete_keys, &seed_outcomes);
+                seed_outcomes.names.clearRetainingCapacity();
+                try applyExternalAssetSeeds(alloc, self, seed_catalog, req.writes[i].key, &extracted[i], &artifact_writes, &artifact_delete_keys, &seed_outcomes);
                 if (generated_templates.len == 0) {
                     if (extracted[i].artifact_seeds_json) |json| {
                         var seeds = try artifact_seeds.Seeds.parse(alloc, json);
                         defer seeds.deinit();
-                        try requireEverySeedMatchesRequest(alloc, self, &seeds, &.{});
+                        try requireEverySeedMatchesRequest(alloc, seed_catalog, &seeds, &.{});
                     }
                     continue;
                 }
@@ -1505,7 +1514,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // field mappings (`seed: {field, ...}`) for the same output.
                 var row_seeds: ?artifact_seeds.Seeds = if (extracted[i].artifact_seeds_json) |json| try artifact_seeds.Seeds.parse(alloc, json) else null;
                 defer if (row_seeds) |*seeds| seeds.deinit();
-                if (row_seeds) |*seeds| try requireEverySeedMatchesRequest(alloc, self, seeds, generated);
+                if (row_seeds) |*seeds| try requireEverySeedMatchesRequest(alloc, seed_catalog, seeds, generated);
                 const row_policy: artifact_seeds.ConflictPolicy = if (row_seeds) |*seeds| seeds.conflictPolicy() else .keep;
                 var mapping_arena = std.heap.ArenaAllocator.init(alloc);
                 defer mapping_arena.deinit();
@@ -1521,8 +1530,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 @memset(request_pending, false);
                 // Each outcome of this row reports whether its seed was
                 // explicit or came from the enrichment's field mapping.
-                const row_outcomes_start = seed_outcomes.items.len;
-                defer markSeedOutcomesVia(seed_outcomes.items[row_outcomes_start..], generated, request_seed_mapped);
+                defer seed_outcomes.markMappings(generated, request_seed_mapped);
                 var seeded_row = row_seeds != null;
                 // Seeded collections above the synchronous bound publish on
                 // replay: their chunk requests and chunk consumers defer.
@@ -1539,7 +1547,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     }
                     if (slot.* != null or pending.*) seeded_row = true;
                 }
-                if (row_seeds) |*seeds| try requireUnitChunkSeedsBound(alloc, self, seeds, generated, request_seeds);
+                if (row_seeds) |*seeds| try requireUnitChunkSeedsBound(alloc, seed_catalog, seeds, generated, request_seeds);
                 // Seeded chunks become this revision's chunker output before
                 // any chunk record, text or inline-embedding consumer runs.
                 if (seeded_row) for (generated) |request| {
@@ -1622,24 +1630,24 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         if (seed) |entry| if (request.kind != .chunk_text) {
                             const items = chunkSeedFor(generated, request_seeds, chunk_name) orelse return error.ArtifactSeedNotAccepted;
                             const result = try recordStagedSeededChunkVectors(alloc, self, request, chunk_name, items, entry, &artifact_writes, &artifact_delete_keys);
-                            try appendSeedOutcome(alloc, &seed_outcomes, request, result);
+                            try seed_outcomes.add(request, result);
                         };
-                        if (request.kind == .chunk_text) try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .accepted });
+                        if (request.kind == .chunk_text) try seed_outcomes.add(request, .{ .outcome = .accepted });
                         try appendGeneratedEnrichmentRef(alloc, &planned, request);
                         continue;
                     }
                     // Waiting for its seed: nothing runs or is scheduled.
                     if (request_pending[request_index]) {
-                        try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .pending });
+                        try seed_outcomes.add(request, .{ .outcome = .pending });
                         continue;
                     }
                     // Planning a seeded document also names what it will generate.
-                    if (seeded_row and seed == null) try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .missing });
+                    if (seeded_row and seed == null) try seed_outcomes.add(request, .{ .outcome = .missing });
                     const execution_position = unseeded_index;
                     if (seed == null) unseeded_index += 1;
                     if (seed) |entry| {
                         try requireSeedableRequest(request);
-                        if ((request.kind == .dense_embedding or request.kind == .sparse_embedding) and request.upstream_artifact_name.len != 0 and try upstreamIsDocumentExtraction(alloc, self, request.upstream_artifact_name)) {
+                        if ((request.kind == .dense_embedding or request.kind == .sparse_embedding) and request.upstream_artifact_name.len != 0 and try upstreamIsDocumentExtraction(alloc, seed_catalog, request.upstream_artifact_name)) {
                             // Vectors of extraction unit chunks are accepted
                             // by the extraction seeded in this write; only
                             // an explicit seed reaches it.
@@ -1654,12 +1662,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                             // collection was chunked again above: both are
                             // regenerated below, in this write, without reuse.
                             if (request.upstream_artifact_name.len != 0) return error.ArtifactSeedNotAccepted;
-                            try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .deleted });
+                            try seed_outcomes.add(request, .{ .outcome = .deleted });
                         } else if (entry == .delete) {
                             // Drop the accepted output so its producer
                             // regenerates through ordinary replay.
                             try appendSeedDeleteKeys(alloc, request, &artifact_delete_keys);
-                            try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .deleted });
+                            try seed_outcomes.add(request, .{ .outcome = .deleted });
                             try appendGeneratedEnrichmentRef(alloc, &planned, request);
                             continue;
                         }
@@ -1718,7 +1726,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                 break :extraction producer.type == .document_extraction;
                             } else false;
                             if (seed != null and !extraction) {
-                                try appendSeedOutcome(alloc, &seed_outcomes, request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source));
+                                try seed_outcomes.add(request, try computeSeededAssetRequestDerived(alloc, self, cleaned, request, seed.?.artifact.value, &artifact_writes, &artifact_delete_keys, &documents, &coverage_outcomes, row_policy, seed.?.artifact.source));
                             } else {
                                 // Document extraction seeds run the native text
                                 // route in place of fetching and OCR.
@@ -1770,8 +1778,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     if (precompute_mode == .direct and err == error.InferenceResultTooLarge) return error.CommitRequirementTooLarge;
                                     return err;
                                 };
-                                if (extraction_seed != null) try appendSeedOutcome(alloc, &seed_outcomes, request, extraction_result);
-                                for (unit_vector_results.keys(), unit_vector_results.values()) |name, result| try appendSeedOutcomeNamed(alloc, &seed_outcomes, request.doc_key, name, result);
+                                if (extraction_seed != null) try seed_outcomes.add(request, extraction_result);
+                                for (unit_vector_results.keys(), unit_vector_results.values()) |name, result| _ = try seed_outcomes.addNamed(request.doc_key, name, result);
                                 // A partial extraction seed is extracted on replay.
                                 if (extraction_deferred) try appendGeneratedEnrichmentRef(alloc, &planned, request);
                             }
@@ -1779,8 +1787,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .chunk_text => {
                             // The seeded set becomes this revision's chunks
                             // and is kept for this input (`artifact_seed_chunks`).
-                            if (seed != null and seed.? != .delete) try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .accepted });
-                            if (seed != null and request.upstream_artifact_name.len != 0 and try upstreamIsDocumentExtraction(alloc, self, request.upstream_artifact_name)) {
+                            if (seed != null and seed.? != .delete) try seed_outcomes.add(request, .{ .outcome = .accepted });
+                            if (seed != null and request.upstream_artifact_name.len != 0 and try upstreamIsDocumentExtraction(alloc, seed_catalog, request.upstream_artifact_name)) {
                                 // Unit-scoped chunks of a document extraction
                                 // are accepted by that extraction, which must
                                 // be seeded in this same write.
@@ -1795,12 +1803,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     .chunks => |items| items,
                                     .delete, .artifact => return error.ArtifactSeedNotAccepted,
                                 };
-                                const document = try upstreamChunkDocumentAlloc(alloc, self, request, &artifact_writes);
+                                const document = try upstreamChunkDocumentAlloc(alloc, seed_catalog, request, &artifact_writes);
                                 errdefer alloc.free(document);
                                 if (try installSeededChunks(alloc, self, document, request, items, &chunk_cache, &artifact_writes) == .staged) {
                                     alloc.free(document);
                                     try staged_chunk_names.append(alloc, requestArtifactName(request));
-                                    try appendSeedOutcome(alloc, &seed_outcomes, request, .{ .outcome = .accepted });
+                                    try seed_outcomes.add(request, .{ .outcome = .accepted });
                                     try appendGeneratedEnrichmentRef(alloc, &planned, request);
                                     continue;
                                 }
@@ -1851,7 +1859,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     try computeSeededDenseRequestDerived(alloc, self, cleaned, request, entry.artifact.value, &artifact_writes, &dense_embeddings, preparation_memo, row_policy, entry.artifact.source)
                                 else
                                     try computeSeededDenseChunkRequestDerived(alloc, self, cleaned, request, entry.artifact.value, &artifact_writes, &dense_embeddings, &chunk_cache, preparation_memo, row_policy, entry.artifact.source);
-                                try appendSeedOutcome(alloc, &seed_outcomes, request, result);
+                                try seed_outcomes.add(request, result);
                             } else computeDenseRequestDerived(alloc, self, cleaned, request, &artifact_writes, &pending_deletes.keys, &dense_embeddings, &chunk_cache, preparation_memo, &pending_writes, reuse_unchanged) catch |err| switch (err) {
                                 error.MissingDenseEmbedder => {
                                     if (precompute_mode == .direct) return error.CommitRequirementUnavailable;
@@ -1886,7 +1894,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                                     try computeSeededSparseRequestDerived(alloc, self, cleaned, request, entry.artifact.value, &artifact_writes, &sparse_embeddings, preparation_memo, row_policy, entry.artifact.source)
                                 else
                                     try computeSeededSparseChunkRequestDerived(alloc, self, cleaned, request, entry.artifact.value, &artifact_writes, &sparse_embeddings, &chunk_cache, preparation_memo, row_policy, entry.artifact.source);
-                                try appendSeedOutcome(alloc, &seed_outcomes, request, result);
+                                try seed_outcomes.add(request, result);
                             } else computeSparseRequestDerived(alloc, self, cleaned, request, &artifact_writes, &pending_deletes.keys, &sparse_embeddings, &chunk_cache, preparation_memo, &pending_writes, reuse_unchanged) catch |err| switch (err) {
                                 error.MissingSparseEmbedder => {
                                     if (precompute_mode == .direct) return error.CommitRequirementUnavailable;
@@ -1971,7 +1979,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             result.sparse_embeddings = try sparse_embeddings.toOwnedSlice(alloc);
             result.generated_enrichment_refs = try planned.toOwnedSlice(alloc);
             result.coverage_outcomes = try coverage_outcomes.toOwnedSlice(alloc);
-            result.seed_outcomes = try seed_outcomes.toOwnedSlice(alloc);
+            result.seed_outcomes = try seed_outcomes.entries.toOwnedSlice(alloc);
             if (precompute_mode == .direct) {
                 try output_budget.checkpoint(result.artifact_writes, result.artifact_delete_keys);
                 for (result.coverage_outcomes) |outcome|
@@ -2353,42 +2361,42 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// or null when the field is absent and the mapping generates.
         fn mappedSeed(arena: Allocator, request: enrichment_types.GeneratedEnrichmentRequest, document: std.json.Value) !?artifact_seeds.Entry {
             const mapping = try artifact_seeds.parseMapping(arena, request.seed_mapping_json);
-            return try artifact_seeds.mappedEntry(mapping, document, request.kind == .chunk_text) orelse {
+            return try artifact_seeds.mappedEntry(arena, mapping, document, request.kind == .chunk_text) orelse {
                 if (mapping.on_missing == .fail) return error.ArtifactSeedMissing;
                 return null;
             };
         }
 
         /// The document extraction whose unit chunks an embedding consumes.
-        fn extractionVectorSource(alloc: Allocator, db: anytype, embedding_name: []const u8) !?[]const u8 {
-            const embedding = S.ownerField(db, "core").*.index_manager.getEnrichment(.embedding, embedding_name) orelse return null;
+        fn extractionVectorSource(alloc: Allocator, catalog: *const SeedCatalog, embedding_name: []const u8) !?[]const u8 {
+            const embedding = catalog.getEnrichment(.embedding, embedding_name) orelse return null;
             if (embedding.source_artifact_name.len == 0) return null;
-            return try extractionConsumerSource(alloc, db, embedding.source_artifact_name);
+            return try extractionConsumerSource(alloc, catalog, embedding.source_artifact_name);
         }
 
         /// The document extraction a chunk enrichment consumes, if any.
-        fn extractionConsumerSource(alloc: Allocator, db: anytype, chunk_name: []const u8) !?[]const u8 {
-            const chunk = S.ownerField(db, "core").*.index_manager.getEnrichment(.chunk, chunk_name) orelse return null;
+        fn extractionConsumerSource(alloc: Allocator, catalog: *const SeedCatalog, chunk_name: []const u8) !?[]const u8 {
+            const chunk = catalog.getEnrichment(.chunk, chunk_name) orelse return null;
             if (chunk.source_artifact_name.len == 0) return null;
-            return if (try upstreamIsDocumentExtraction(alloc, db, chunk.source_artifact_name)) chunk.source_artifact_name else null;
+            return if (try upstreamIsDocumentExtraction(alloc, catalog, chunk.source_artifact_name)) chunk.source_artifact_name else null;
         }
 
         /// Unit-scoped chunk seeds bind to units of the extraction seeded in
         /// the same write; without that seed nothing would accept them.
-        fn requireUnitChunkSeedsBound(alloc: Allocator, db: anytype, seeds: *const artifact_seeds.Seeds, requests: []const enrichment_types.GeneratedEnrichmentRequest, request_seeds: []const ?artifact_seeds.Entry) !void {
+        fn requireUnitChunkSeedsBound(alloc: Allocator, catalog: *const SeedCatalog, seeds: *const artifact_seeds.Seeds, requests: []const enrichment_types.GeneratedEnrichmentRequest, request_seeds: []const ?artifact_seeds.Entry) !void {
             const names = try seeds.names(alloc);
             defer alloc.free(names);
             for (names) |seeded| {
                 const source = (if (seeded.field == .chunks)
-                    try extractionConsumerSource(alloc, db, seeded.name)
+                    try extractionConsumerSource(alloc, catalog, seeded.name)
                 else
-                    try extractionVectorSource(alloc, db, seeded.name)) orelse continue;
+                    try extractionVectorSource(alloc, catalog, seeded.name)) orelse continue;
                 if (!assetSeededInWrite(requests, request_seeds, source)) return error.ArtifactSeedNotAccepted;
             }
         }
 
-        fn upstreamIsDocumentExtraction(alloc: Allocator, db: anytype, name: []const u8) !bool {
-            const upstream = S.ownerField(db, "core").*.index_manager.getEnrichment(.asset, name) orelse return false;
+        fn upstreamIsDocumentExtraction(alloc: Allocator, catalog: *const SeedCatalog, name: []const u8) !bool {
+            const upstream = catalog.getEnrichment(.asset, name) orelse return false;
             var producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(alloc, upstream.producer_json);
             defer producer.deinit(alloc);
             return producer.type == .document_extraction;
@@ -2417,10 +2425,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         /// output prepared earlier in this write (seeded, or generated
         /// synchronously), in the shape the replay worker chunks. An upstream
         /// whose output is not in this write cannot bind a chunk seed.
-        fn upstreamChunkDocumentAlloc(alloc: Allocator, db: anytype, request: enrichment_types.GeneratedEnrichmentRequest, artifact_writes: anytype) ![]u8 {
+        fn upstreamChunkDocumentAlloc(alloc: Allocator, catalog: *const SeedCatalog, request: enrichment_types.GeneratedEnrichmentRequest, artifact_writes: anytype) ![]u8 {
             const privacy = @import("../../privacy/document.zig");
             if (privacy.isProtectedArtifactName(request.upstream_artifact_name) or privacy.consumerPolicyVersion(request.upstream_artifact_name) != null) return error.ArtifactSeedNotAccepted;
-            const upstream = S.ownerField(db, "core").*.index_manager.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.ArtifactSeedNotAccepted;
+            const upstream = catalog.getEnrichment(.asset, request.upstream_artifact_name) orelse return error.ArtifactSeedNotAccepted;
             var producer = try @import("enrichment/asset_producer.zig").parseProducerConfig(alloc, upstream.producer_json);
             defer producer.deinit(alloc);
             // Extraction units and transcripts chunk inside their producer.
@@ -2455,20 +2463,49 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             return null;
         }
 
-        fn markSeedOutcomesVia(entries: []artifact_seeds.OutcomeEntry, generated: []const enrichment_types.GeneratedEnrichmentRequest, mapped: []const bool) void {
-            for (entries) |*entry| {
-                if (entry.outcome == .missing) continue;
-                entry.via = .explicit;
+        const SeedOutcomes = struct {
+            alloc: Allocator,
+            entries: std.ArrayListUnmanaged(artifact_seeds.OutcomeEntry) = .empty,
+            // Coalesced writes visit each document once. Consumers may share the
+            // same output, so index its result within that document only.
+            names: std.StringHashMapUnmanaged(usize) = .empty,
+
+            fn nameFor(request: enrichment_types.GeneratedEnrichmentRequest) []const u8 {
+                return if (request.kind == .asset or request.kind == .chunk_text) requestArtifactName(request) else requestEmbeddingName(request);
+            }
+
+            fn markMappings(self: *@This(), generated: []const enrichment_types.GeneratedEnrichmentRequest, mapped: []const bool) void {
                 for (generated, mapped) |request, was_mapped| {
-                    if (was_mapped and std.mem.eql(u8, requestArtifactName(request), entry.name)) entry.via = .mapping;
+                    if (!was_mapped) continue;
+                    const index = self.names.get(nameFor(request)) orelse continue;
+                    if (self.entries.items[index].outcome != .missing) self.entries.items[index].via = .mapping;
                 }
             }
-        }
 
-        fn appendSeedOutcome(alloc: Allocator, outcomes: *std.ArrayListUnmanaged(artifact_seeds.OutcomeEntry), request: enrichment_types.GeneratedEnrichmentRequest, result: artifact_seeds.Result) !void {
-            const name = if (request.kind == .asset or request.kind == .chunk_text) requestArtifactName(request) else requestEmbeddingName(request);
-            try appendSeedOutcomeNamed(alloc, outcomes, request.doc_key, name, result);
-        }
+            fn add(self: *@This(), request: enrichment_types.GeneratedEnrichmentRequest, result: artifact_seeds.Result) !void {
+                _ = try self.addNamed(request.doc_key, nameFor(request), result);
+            }
+
+            fn addNamed(self: *@This(), doc_key: []const u8, name: []const u8, result: artifact_seeds.Result) !*artifact_seeds.OutcomeEntry {
+                if (self.names.get(name)) |index| {
+                    const existing = &self.entries.items[index];
+                    const merged = (artifact_seeds.Result{ .outcome = existing.outcome, .existing_origin = existing.existing_origin }).merge(result);
+                    existing.outcome = merged.outcome;
+                    existing.existing_origin = merged.existing_origin;
+                    if (existing.via == null and merged.outcome != .missing) existing.via = .explicit;
+                    return existing;
+                }
+                try self.entries.ensureUnusedCapacity(self.alloc, 1);
+                const key = try self.alloc.dupe(u8, doc_key);
+                errdefer self.alloc.free(key);
+                const owned_name = try self.alloc.dupe(u8, name);
+                errdefer self.alloc.free(owned_name);
+                try self.names.put(self.alloc, owned_name, self.entries.items.len);
+                const entry = self.entries.addOneAssumeCapacity();
+                entry.* = .{ .key = key, .name = owned_name, .outcome = result.outcome, .existing_origin = result.existing_origin, .via = if (result.outcome == .missing) null else .explicit };
+                return entry;
+            }
+        };
 
         /// Whether `request`'s output is seeded in this row: explicitly, or by
         /// a field mapping whose field the record carries.
@@ -2485,12 +2522,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             const json = (try extracted.logicalJson()) orelse return false;
             const document = std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .parse_numbers = false }) catch return false;
             const mapping = try artifact_seeds.parseMapping(a, request.seed_mapping_json);
-            return (try artifact_seeds.mappedEntry(mapping, document, false)) != null;
-        }
-
-        fn externalAsset(db: anytype, name: []const u8) ?*const @import("catalog/enrichment_catalog.zig").EnrichmentConfig {
-            const entry = S.ownerField(db, "core").*.index_manager.getEnrichment(.asset, name) orelse return null;
-            return if (@import("catalog/enrichment_catalog.zig").externallyMaintained(entry.*)) entry else null;
+            return (try artifact_seeds.mappedEntry(a, mapping, document, false)) != null;
         }
 
         /// Externally maintained assets (`enrichment_catalog.externallyMaintained`):
@@ -2500,27 +2532,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
         fn applyExternalAssetSeeds(
             alloc: Allocator,
             self: anytype,
+            catalog: *const SeedCatalog,
             doc_key: []const u8,
             extracted: anytype,
             artifact_writes: anytype,
             artifact_delete_keys: anytype,
-            outcomes: *std.ArrayListUnmanaged(artifact_seeds.OutcomeEntry),
+            outcomes: *SeedOutcomes,
         ) !void {
-            const enrichment_catalog = @import("catalog/enrichment_catalog.zig");
-            const manager = S.ownerField(self, "core").*.index_manager;
-            var any_external = false;
-            for (manager.enrichments.items) |entry| {
-                if (enrichment_catalog.externallyMaintained(entry)) any_external = true;
-            }
-            if (!any_external) return;
+            if (catalog.external_assets.items.len == 0) return;
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const a = arena.allocator();
             var seeds: ?artifact_seeds.Seeds = if (extracted.artifact_seeds_json) |json| try artifact_seeds.Seeds.parse(alloc, json) else null;
             defer if (seeds) |*parsed| parsed.deinit();
             var document: ?std.json.Value = null;
-            for (manager.enrichments.items) |entry| {
-                if (!enrichment_catalog.externallyMaintained(entry)) continue;
+            for (catalog.external_assets.items) |entry| {
                 var via: artifact_seeds.Via = .explicit;
                 const seed: artifact_seeds.Entry = explicit: {
                     if (seeds) |*parsed| {
@@ -2531,7 +2557,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     if (document == null) document = try std.json.parseFromSliceLeaky(std.json.Value, a, (try extracted.logicalJson()) orelse continue, .{ .parse_numbers = false });
                     const mapping = try artifact_seeds.parseMapping(a, entry.seed_json);
                     via = .mapping;
-                    break :explicit (try artifact_seeds.mappedEntry(mapping, document.?, false)) orelse {
+                    break :explicit (try artifact_seeds.mappedEntry(a, mapping, document.?, false)) orelse {
                         if (mapping.on_missing == .fail) return error.ArtifactSeedMissing;
                         continue;
                     };
@@ -2557,24 +2583,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     },
                     .chunks => return error.UnknownArtifactSeed,
                 };
-                try appendSeedOutcomeNamed(alloc, outcomes, doc_key, entry.name, result);
-                outcomes.items[outcomes.items.len - 1].via = via;
+                const outcome = try outcomes.addNamed(doc_key, entry.name, result);
+                outcome.via = via;
             }
-        }
-
-        fn appendSeedOutcomeNamed(alloc: Allocator, outcomes: *std.ArrayListUnmanaged(artifact_seeds.OutcomeEntry), doc_key: []const u8, name: []const u8, result: artifact_seeds.Result) !void {
-            // One entry per output even when several consumers plan it.
-            for (outcomes.items) |*existing| if (std.mem.eql(u8, existing.key, doc_key) and std.mem.eql(u8, existing.name, name)) {
-                const merged = (artifact_seeds.Result{ .outcome = existing.outcome, .existing_origin = existing.existing_origin }).merge(result);
-                existing.outcome = merged.outcome;
-                existing.existing_origin = merged.existing_origin;
-                return;
-            };
-            const key = try alloc.dupe(u8, doc_key);
-            errdefer alloc.free(key);
-            const owned_name = try alloc.dupe(u8, name);
-            errdefer alloc.free(owned_name);
-            try outcomes.append(alloc, .{ .key = key, .name = owned_name, .outcome = result.outcome, .existing_origin = result.existing_origin });
         }
 
         /// The seed for `request`, if any. Assets and embeddings are seeded
@@ -2597,7 +2608,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
 
         /// Every seeded name must address a producer request of this row.
         /// Names that match no declared, applicable enrichment fail visibly.
-        pub fn requireEverySeedMatchesRequest(alloc: Allocator, db: anytype, seeds: *const artifact_seeds.Seeds, requests: []const enrichment_types.GeneratedEnrichmentRequest) !void {
+        pub fn requireEverySeedMatchesRequest(alloc: Allocator, catalog: *const SeedCatalog, seeds: *const artifact_seeds.Seeds, requests: []const enrichment_types.GeneratedEnrichmentRequest) !void {
             const names = try seeds.names(alloc);
             defer alloc.free(names);
             for (names) |seeded| {
@@ -2605,16 +2616,16 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 // vectors of those chunks, are accepted by that extraction
                 // (checked against its seed below).
                 const extraction_source = if (seeded.field == .chunks)
-                    try extractionConsumerSource(alloc, db, seeded.name)
+                    try extractionConsumerSource(alloc, catalog, seeded.name)
                 else
-                    try extractionVectorSource(alloc, db, seeded.name);
+                    try extractionVectorSource(alloc, catalog, seeded.name);
                 if (extraction_source) |source| {
                     for (requests) |request| {
                         if (request.kind == .asset and std.mem.eql(u8, requestArtifactName(request), source)) break;
                     } else return error.UnknownArtifactSeed;
                     continue;
                 }
-                if (seeded.field == .artifacts and externalAsset(db, seeded.name) != null) continue;
+                if (seeded.field == .artifacts and artifact_seeds.externallyMaintainedAsset(catalog, seeded.name)) continue;
                 const matched = for (requests) |request| {
                     const name = switch (request.kind) {
                         .chunk_text => if (seeded.field == .chunks) requestArtifactName(request) else continue,

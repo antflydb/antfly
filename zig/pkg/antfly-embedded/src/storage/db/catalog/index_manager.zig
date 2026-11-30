@@ -6492,6 +6492,7 @@ pub const IndexManager = struct {
         /// publication fence. Worker authorization never joins this epoch to
         /// generation numbers borrowed from the mutable manager.
         artifact_catalogs: ?@import("../artifact_inventory.zig").Catalogs = null,
+        seed_catalog: enrichment_catalog.SeedCatalog = .{},
         catalog_empty: [3]bool = @splat(false),
         publication_catalog_digests: [8][32]u8 = undefined,
         publication_catalog_digest_count: usize = 0,
@@ -6527,6 +6528,7 @@ pub const IndexManager = struct {
                 self.alloc.free(entry.value_ptr.*);
             }
             self.external_vector_spaces.deinit(self.alloc);
+            self.seed_catalog.deinit(self.alloc);
             if (self.group_sources) |*plan| plan.deinit();
             if (self.completion_plan) |*plan| plan.deinit();
             if (self.artifact_catalogs) |*catalogs| catalogs.deinit(self.alloc);
@@ -7176,10 +7178,13 @@ pub const IndexManager = struct {
                 return std.mem.lessThan(u8, lhs, rhs);
             }
         }.less);
+        var seed_catalog = try enrichment_catalog.SeedCatalog.init(alloc, self.enrichments.items);
+        errdefer seed_catalog.deinit(alloc);
         var result: WritePlanSnapshot = .{
             .alloc = alloc,
             .generation = self.writePlanGeneration(),
             .external_vector_spaces = external_spaces,
+            .seed_catalog = seed_catalog,
             .artifact_catalogs = .{ .indexes = catalog_indexes, .enrichments = catalog_enrichments, .resolvers = catalog_resolvers },
             .catalog_empty = .{ self.count() == 0, self.enrichments.items.len == 0, self.resolvers.items.len == 0 and self.retired_resolvers.items.len == 0 },
             .has_text_consumers = blk: {
@@ -7316,6 +7321,24 @@ pub const IndexManager = struct {
         try std.testing.expectEqual(first.generation() + 1, next.generation());
         try std.testing.expectEqual(@as(usize, 0), first.plan().dense_fields.len);
         try std.testing.expect(!first.plan().has_text_consumers);
+    }
+
+    test "seed catalog retains external source bindings across a producer replacement" {
+        const a = std.testing.allocator;
+        var manager = try IndexManager.init(a, ".");
+        defer manager.deinit();
+        try manager.enrichments.ensureUnusedCapacity(a, 1);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "", .content_type = "text/plain" }));
+        var before = try manager.acquireWritePlanSnapshot();
+        defer before.release();
+        manager.truncateEnrichments(0);
+        manager.enrichments.appendAssumeCapacity(try enrichment_catalog.EnrichmentConfig.clone(a, .{ .name = "notes", .kind = .asset, .source_field = "body", .content_type = "text/plain" }));
+        _ = manager.write_plan_generation.fetchAdd(1, .release);
+        var after = try manager.acquireWritePlanSnapshot();
+        defer after.release();
+        try std.testing.expectEqualStrings("notes", before.plan().seed_catalog.external_assets.items[0].name);
+        try std.testing.expectEqual(@as(usize, 0), after.plan().seed_catalog.external_assets.items.len);
+        try std.testing.expectEqualStrings("body", after.plan().seed_catalog.getEnrichment(.asset, "notes").?.source_field);
     }
 
     test "schema view set reuses transient epoch without consulting the registry" {

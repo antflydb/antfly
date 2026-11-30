@@ -172,6 +172,38 @@ pub fn isSeedField(name: []const u8) bool {
     return std.mem.eql(u8, name, artifacts_field) or std.mem.eql(u8, name, chunks_field) or std.mem.eql(u8, name, conflict_field);
 }
 
+/// Recognize reserved members in opaque document bytes without materializing
+/// the document. Ordinary rows and binary storage values need no JSON scan.
+pub fn documentHasSeedMember(alloc: Allocator, bytes: []const u8) error{OutOfMemory}!bool {
+    const json = std.mem.trimStart(u8, bytes, " \r\n\t");
+    if (json.len == 0 or json[0] != '{') return false;
+    if (std.mem.indexOfScalar(u8, json, '\\') == null and
+        std.mem.indexOf(u8, json, "\"_artifacts\"") == null and
+        std.mem.indexOf(u8, json, "\"_chunks\"") == null and
+        std.mem.indexOf(u8, json, "\"_seed_conflict\"") == null) return false;
+    return scanSeedMembers(alloc, json) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => false,
+    };
+}
+
+fn scanSeedMembers(alloc: Allocator, json: []const u8) !bool {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, json);
+    defer scanner.deinit();
+    if ((try scanner.next()) != .object_begin) return false;
+    while (try scanner.peekNextTokenType() == .string) {
+        const token = try scanner.nextAllocMax(alloc, .alloc_if_needed, json.len);
+        const key = switch (token) {
+            .string, .allocated_string => |key| key,
+            else => return false,
+        };
+        defer if (token == .allocated_string) alloc.free(token.allocated_string);
+        if (isSeedField(key)) return true;
+        try scanner.skipValue();
+    }
+    return false;
+}
+
 /// Returns whether a JSON object contains either reserved seed field.
 pub fn hasSeedFields(object: std.json.ObjectMap) bool {
     return object.contains(artifacts_field) or object.contains(chunks_field);
@@ -184,16 +216,14 @@ pub fn extractCanonicalAlloc(alloc: Allocator, object: std.json.ObjectMap) !?[]u
     const artifacts = object.get(artifacts_field);
     const chunks = object.get(chunks_field);
     const conflict = object.get(conflict_field);
-    if (artifacts == null and chunks == null) {
-        // A policy without seeds would be silently meaningless.
-        if (conflict != null) return error.InvalidArtifactSeed;
-        return null;
-    }
+    // A plain source field can supply a mapped seed. Only the owner knows
+    // its declaration, so carry a policy even without explicit output names.
+    if (artifacts == null and chunks == null and conflict == null) return null;
     if (conflict) |value| {
         if (value != .string or ConflictPolicy.parse(value.string) == null) return error.InvalidArtifactSeed;
     }
     if (artifacts) |value| try validateArtifactsField(value);
-    if (chunks) |value| try validateChunksField(value);
+    if (chunks) |value| try validateChunksField(alloc, value);
     if (artifacts != null and chunks != null) {
         // One write path per kind: a name may not be seeded through both.
         var it = artifacts.?.object.iterator();
@@ -302,24 +332,26 @@ fn validateProvenance(value: std.json.Value) !void {
     }
 }
 
-fn validateChunksField(value: std.json.Value) !void {
+fn validateChunksField(alloc: Allocator, value: std.json.Value) !void {
     if (value != .object) return error.InvalidArtifactSeed;
     if (value.object.count() > max_seed_names) return error.InvalidArtifactSeed;
     var it = value.object.iterator();
     while (it.next()) |entry| {
         try validateName(entry.key_ptr.*);
-        try validateChunkCollection(entry.value_ptr.*);
+        try validateChunkCollection(alloc, entry.value_ptr.*);
     }
 }
 
 /// `null` deletes accepted output; otherwise the plain `_chunks` read array.
-pub fn validateChunkCollection(value: std.json.Value) !void {
+pub fn validateChunkCollection(alloc: Allocator, value: std.json.Value) !void {
     switch (value) {
         .null => return,
         .array => {},
         else => return error.InvalidArtifactSeed,
     }
     if (value.array.items.len > max_staged_seed_chunks) return error.InvalidArtifactSeed;
+    var completed_units = std.StringHashMapUnmanaged(void).empty;
+    defer completed_units.deinit(alloc);
     var previous: ?ChunkFields = null;
     var scoped: ?bool = null;
     for (value.array.items) |item| {
@@ -330,7 +362,12 @@ pub fn validateChunkCollection(value: std.json.Value) !void {
         if (previous) |prior| {
             // Unit-scoped collections list each unit's chunks contiguously.
             const same_unit = !is_scoped or std.mem.eql(u8, prior.parent_unit_id.?, parsed.parent_unit_id.?);
-            if (same_unit and parsed.chunk_id <= prior.chunk_id) return error.InvalidArtifactSeed;
+            if (same_unit) {
+                if (parsed.chunk_id <= prior.chunk_id) return error.InvalidArtifactSeed;
+            } else {
+                try completed_units.put(alloc, prior.parent_unit_id.?, {});
+                if (completed_units.contains(parsed.parent_unit_id.?)) return error.InvalidArtifactSeed;
+            }
         }
         previous = parsed;
     }
@@ -479,7 +516,7 @@ pub const Seeds = struct {
         // Canonical bytes may arrive from a durable intent or a peer; repeat
         // the envelope checks rather than trusting their producer.
         if (parsed.value.object.get(artifacts_field)) |value| try validateArtifactsField(value);
-        if (parsed.value.object.get(chunks_field)) |value| try validateChunksField(value);
+        if (parsed.value.object.get(chunks_field)) |value| try validateChunksField(alloc, value);
         if (parsed.value.object.get(conflict_field)) |value| {
             if (value != .string or ConflictPolicy.parse(value.string) == null) return error.InvalidArtifactSeed;
         }
@@ -591,19 +628,22 @@ pub const Mapping = struct {
 /// deleted or transformed otherwise in the request is not seed-only.
 pub fn seedOnlyDocumentsAlloc(alloc: Allocator, req: anytype) ![]const []const u8 {
     const transform_mod = @import("transform.zig");
-    var out = std.ArrayListUnmanaged([]const u8).empty;
-    errdefer out.deinit(alloc);
-    outer: for (req.transforms) |transform| {
-        for (req.writes) |write| if (std.mem.eql(u8, write.key, transform.key)) continue :outer;
-        for (req.deletes) |key| if (std.mem.eql(u8, key, transform.key)) continue :outer;
-        for (req.transforms) |other| {
-            if (!std.mem.eql(u8, other.key, transform.key)) continue;
-            if (!try transformOnlySeeds(transform_mod, other)) continue :outer;
-        }
-        for (out.items) |known| if (std.mem.eql(u8, known, transform.key)) continue :outer;
-        try out.append(alloc, transform.key);
+    // Most transforms only touch source fields. Only allocate state for keys
+    // that could keep their primary revision, then eliminate mixed mutations.
+    var candidates = std.StringArrayHashMapUnmanaged(void).empty;
+    defer candidates.deinit(alloc);
+    for (req.transforms) |transform| {
+        if (try transformOnlySeeds(transform_mod, transform)) try candidates.put(alloc, transform.key, {});
     }
-    return try out.toOwnedSlice(alloc);
+    if (candidates.count() != 0) {
+        for (req.writes) |write| _ = candidates.swapRemove(write.key);
+        for (req.deletes) |key| _ = candidates.swapRemove(key);
+        for (req.transforms) |transform| {
+            if (candidates.contains(transform.key) and !try transformOnlySeeds(transform_mod, transform))
+                _ = candidates.swapRemove(transform.key);
+        }
+    }
+    return alloc.dupe([]const u8, candidates.keys());
 }
 
 fn transformOnlySeeds(transform_mod: anytype, transform: anytype) !bool {
@@ -619,31 +659,44 @@ fn transformOnlySeeds(transform_mod: anytype, transform: anytype) !bool {
     return seeds;
 }
 
-pub fn requireSeedOnlyTransformBindings(manager: anytype, transforms: anytype, predicates: anytype) !void {
+/// A new source supplied by this batch binds its seeds atomically. A seed
+/// against stored source needs a predicate unless the catalog says the
+/// output is externally maintained. Index just the keys needing a binding.
+pub fn requireSeedOnlyTransformBindings(alloc: Allocator, req: anytype, catalog: anytype, comptime isExternal: anytype) !void {
     const transform_mod = @import("transform.zig");
-    const enrichment_catalog = @import("catalog/enrichment_catalog.zig");
-    for (transforms) |transform| {
-        if (transform.operations.len == 0) continue;
-        var seeds = false;
-        var bound_required = false;
+    var required = std.StringHashMapUnmanaged(void).empty;
+    defer required.deinit(alloc);
+    for (req.transforms) |transform| {
+        var needs_binding = false;
         for (transform.operations) |operation| {
             const reserved = (try transform_mod.reservedProjectionPath(operation.path)) orelse break;
             switch (reserved.field) {
-                .artifacts, .chunks => {
-                    seeds = true;
-                    const external = if (reserved.field == .artifacts) if (manager.getEnrichment(.asset, reserved.name)) |entry| enrichment_catalog.externallyMaintained(entry.*) else false else false;
-                    if (!external) bound_required = true;
+                .artifacts => if (!try isExternal(catalog, reserved.name)) {
+                    needs_binding = true;
                 },
+                .chunks => needs_binding = true,
                 .seed_conflict => {},
                 .embeddings => break,
             }
-        } else {
-            if (!seeds or !bound_required) continue;
-            for (predicates) |predicate| {
-                if (std.mem.eql(u8, predicate.key, transform.key)) break;
-            } else return error.ArtifactSeedSourceBindingRequired;
-        }
+        } else if (needs_binding) try required.put(alloc, transform.key, {});
     }
+    if (required.count() == 0) return;
+    for (req.predicates) |predicate| _ = required.remove(predicate.key);
+    if (required.count() == 0) return;
+    // Writes precede deletes. A deleted row cannot supply source to a
+    // subsequent seed-only transform (resolution also checks existence).
+    var deleted = std.StringHashMapUnmanaged(void).empty;
+    defer deleted.deinit(alloc);
+    for (req.deletes) |key| if (required.contains(key)) try deleted.put(alloc, key, {});
+    for (req.writes) |write| if (!deleted.contains(write.key)) {
+        _ = required.remove(write.key);
+    };
+    if (required.count() != 0) return error.ArtifactSeedSourceBindingRequired;
+}
+
+pub fn externallyMaintainedAsset(manager: anytype, name: []const u8) bool {
+    const entry = manager.getEnrichment(.asset, name) orelse return false;
+    return @import("catalog/enrichment_catalog.zig").externallyMaintained(entry.*);
 }
 
 pub fn canonicalMappingAlloc(alloc: Allocator, value: std.json.Value) ![]u8 {
@@ -679,7 +732,10 @@ pub fn pendingMappingUnsatisfied(alloc: Allocator, canonical: []const u8, docume
     const a = arena.allocator();
     const mapping = try parseMapping(a, canonical);
     if (mapping.on_missing != .pending) return false;
-    const document = std.json.parseFromSliceLeaky(std.json.Value, a, document_json, .{ .parse_numbers = false }) catch return false;
+    const document = std.json.parseFromSliceLeaky(std.json.Value, a, document_json, .{ .parse_numbers = false }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return !mappedFieldPresent(mapping, document);
 }
 
@@ -699,13 +755,16 @@ fn mappedFieldPresent(mapping: Mapping, document: std.json.Value) bool {
 }
 
 pub fn parseMapping(a: Allocator, canonical: []const u8) !Mapping {
-    return std.json.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch error.InvalidArtifactSeed;
+    return std.json.parseFromSliceLeaky(Mapping, a, canonical, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => error.InvalidArtifactSeed,
+    };
 }
 
 /// The seed a field mapping derives from `document`, or null when the field
 /// is absent or null. `chunk_collection` selects the `_chunks` shape. The
 /// entry borrows `document`'s values.
-pub fn mappedEntry(mapping: Mapping, document: std.json.Value, chunk_collection: bool) !?Entry {
+pub fn mappedEntry(alloc: Allocator, mapping: Mapping, document: std.json.Value, chunk_collection: bool) !?Entry {
     var current = document;
     var parts = std.mem.splitScalar(u8, mapping.field, '.');
     while (parts.next()) |part| {
@@ -715,7 +774,7 @@ pub fn mappedEntry(mapping: Mapping, document: std.json.Value, chunk_collection:
     if (current == .null) return null;
     if (chunk_collection) {
         if (mapping.format != .auto and mapping.format != .chunks) return error.InvalidArtifactSeed;
-        try validateChunkCollection(current);
+        try validateChunkCollection(alloc, current);
         return .{ .chunks = current.array.items };
     }
     switch (mapping.format) {
@@ -744,12 +803,12 @@ test "enrichment field mappings derive typed seeds from record fields" {
         \\{"legacy":{"ocr":"scanned text"},"chunks":[{"_chunk_id":0,"_content":"a"}]}
     );
     defer doc.deinit();
-    const entry = (try mappedEntry(mapping, doc.value, false)).?;
+    const entry = (try mappedEntry(alloc, mapping, doc.value, false)).?;
     try std.testing.expectEqualStrings("scanned text", entry.artifact.value.string);
     const chunk_mapping: Mapping = .{ .field = "chunks" };
-    try std.testing.expectEqual(@as(usize, 1), (try mappedEntry(chunk_mapping, doc.value, true)).?.chunks.len);
-    try std.testing.expect((try mappedEntry(.{ .field = "absent" }, doc.value, false)) == null);
-    try std.testing.expectError(error.InvalidArtifactSeed, mappedEntry(.{ .field = "legacy", .format = .text }, doc.value, false));
+    try std.testing.expectEqual(@as(usize, 1), (try mappedEntry(alloc, chunk_mapping, doc.value, true)).?.chunks.len);
+    try std.testing.expect((try mappedEntry(alloc, .{ .field = "absent" }, doc.value, false)) == null);
+    try std.testing.expectError(error.InvalidArtifactSeed, mappedEntry(alloc, .{ .field = "legacy", .format = .text }, doc.value, false));
 
     for ([_][]const u8{
         \\{"field":""}
@@ -796,16 +855,16 @@ pub fn decodeSparseVectorAlloc(alloc: Allocator, value: std.json.Value) !SparseV
     defer pairs.deinit(alloc);
     if (value.object.get("indices")) |indices| {
         const weights = value.object.get("values") orelse return error.InvalidArtifactSeed;
-        if (value.object.count() != 2 or indices != .array or weights != .array or indices.array.items.len != weights.array.items.len) return error.InvalidArtifactSeed;
+        if (value.object.count() != 2 or indices != .array or weights != .array or indices.array.items.len > max_vector_dims or indices.array.items.len != weights.array.items.len) return error.InvalidArtifactSeed;
         for (indices.array.items, weights.array.items) |index, weight| try pairs.append(alloc, .{ .index = try jsonU32(index), .weight = try jsonF32(weight) });
     } else {
+        if (value.object.count() > max_vector_dims) return error.InvalidArtifactSeed;
         var it = value.object.iterator();
         while (it.next()) |entry| {
             const index = std.fmt.parseUnsigned(u32, entry.key_ptr.*, 10) catch return error.InvalidArtifactSeed;
             try pairs.append(alloc, .{ .index = index, .weight = try jsonF32(entry.value_ptr.*) });
         }
     }
-    if (pairs.items.len > max_vector_dims) return error.InvalidArtifactSeed;
     std.mem.sort(@TypeOf(pairs.items[0]), pairs.items, {}, struct {
         fn less(_: void, a: @TypeOf(pairs.items[0]), b: @TypeOf(pairs.items[0])) bool {
             return a.index < b.index;
@@ -1542,6 +1601,8 @@ test "artifact seeds reject descriptive and internal read fields" {
         ,
         \\{"_chunks":{"c":[{"_chunk_id":1,"_content":"x","_parent_unit_id":"p"},{"_chunk_id":0,"_content":"y","_parent_unit_id":"p"}]}}
         ,
+        \\{"_chunks":{"c":[{"_chunk_id":0,"_content":"x","_parent_unit_id":"p"},{"_chunk_id":0,"_content":"y","_parent_unit_id":"q"},{"_chunk_id":0,"_content":"z","_parent_unit_id":"p"}]}}
+        ,
         \\{"_chunks":{"c":[{"_chunk_id":0,"_content":"x","_speaker":"SPEAKER_X"}]}}
     }) |bad| {
         var doc = try parseForTest(alloc, bad);
@@ -1628,7 +1689,7 @@ test "artifact seed conflict policy travels with the seeds" {
     try std.testing.expectEqual(@as(usize, 1), names.len);
 
     for ([_][]const u8{
-        \\{"b":1,"_seed_conflict":"replace"}
+        \\{"b":1,"_seed_conflict":false}
         ,
         \\{"b":1,"_artifacts":{"a":{"value":"x"}},"_seed_conflict":"merge"}
     }) |json| {

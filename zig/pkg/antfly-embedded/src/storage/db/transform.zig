@@ -417,6 +417,7 @@ pub fn reservedProjectionOperation(op: types.TransformOp) !?ReservedProjectionOp
     const path = try reservedProjectionPath(op.path) orelse return null;
     return switch (op.op) {
         .set => .{ .path = path, .value_json = op.value_json orelse return error.InvalidArgument },
+        .set_on_insert => if (path.field == .seed_conflict) .{ .path = path, .value_json = op.value_json orelse return error.InvalidArgument } else error.UnsupportedTransformOperation,
         .unset => .{ .path = path, .value_json = null },
         else => error.UnsupportedTransformOperation,
     };
@@ -461,11 +462,15 @@ pub fn resolveDocumentTransformWithReservedFields(alloc: Allocator, existing_jso
     defer document.deinit(alloc);
     for (transform.operations) |operation| {
         if (try reservedProjectionOperation(operation)) |classified| {
-            try reserved.append(alloc, classified);
+            if (operation.op != .set_on_insert or existing_json == null) try reserved.append(alloc, classified);
         } else try document.append(alloc, operation);
     }
-    if (reserved.items.len == 0) return resolveDocumentTransform(alloc, existing_json, transform);
+    if (document.items.len == transform.operations.len) return resolveDocumentTransform(alloc, existing_json, transform);
+    if (existing_json == null and (!transform.upsert or document.items.len == 0)) {
+        for (reserved.items) |op| if (op.path.field == .artifacts or op.path.field == .chunks) return error.ArtifactSeedDocumentNotFound;
+    }
     const resolved = try resolveDocumentTransform(alloc, existing_json, .{ .key = transform.key, .operations = document.items, .upsert = transform.upsert }) orelse return null;
+    if (reserved.items.len == 0) return resolved;
     defer alloc.free(resolved);
     return try applyReservedProjectionOperationsAlloc(alloc, resolved, reserved.items);
 }

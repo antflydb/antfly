@@ -35,6 +35,8 @@ export {
   validateInferenceAbi,
 } from "./abi.js";
 export {
+  type ArtifactOriginCount,
+  type ArtifactOriginCounts,
   create,
   createHosted,
   createWithOptions,

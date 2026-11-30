@@ -28,45 +28,32 @@ const batch_api = @import("antfly_local_sources").api_batch;
 const db_types = @import("antfly_local_sources").storage_db_types;
 
 /// Whether a public batch body asks for validation-only planning.
-pub fn requested(body: []const u8) bool {
-    if (std.mem.indexOf(u8, body, "validate_only") == null) return false;
-    var parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, body, .{ .parse_numbers = false }) catch return false;
-    defer parsed.deinit();
-    if (parsed.value != .object) return false;
-    const flag = parsed.value.object.get("validate_only") orelse return false;
-    return flag == .bool and flag.bool;
+pub fn requested(alloc: std.mem.Allocator, body: []const u8) error{OutOfMemory}!bool {
+    if (std.mem.indexOf(u8, body, "validate_only") == null and std.mem.indexOfScalar(u8, body, '\\') == null) return false;
+    return scanRequested(alloc, body) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => false, // The public batch parser reports malformed requests.
+    };
 }
 
-fn carriesSeeds(value: []const u8) bool {
-    return std.mem.indexOf(u8, value, "_artifacts") != null or std.mem.indexOf(u8, value, "_chunks") != null;
-}
-
-fn transformSeeds(transform: anytype) bool {
-    for (transform.operations) |operation| {
-        const path = if (std.mem.startsWith(u8, operation.path, "$.")) operation.path[2..] else operation.path;
-        if (std.mem.startsWith(u8, path, "_artifacts.") or std.mem.startsWith(u8, path, "_chunks.")) return true;
+fn scanRequested(alloc: std.mem.Allocator, body: []const u8) !bool {
+    var scanner = std.json.Scanner.initCompleteInput(alloc, body);
+    defer scanner.deinit();
+    if (try scanner.next() != .object_begin) return false;
+    while (try scanner.peekNextTokenType() == .string) {
+        const token = try scanner.nextAllocMax(alloc, .alloc_if_needed, body.len);
+        const name = switch (token) {
+            .string, .allocated_string => |key| key,
+            else => return false,
+        };
+        defer if (token == .allocated_string) alloc.free(token.allocated_string);
+        if (std.mem.eql(u8, name, "validate_only")) return try scanner.next() == .true;
+        try scanner.skipValue();
     }
     return false;
 }
 
-/// One-document plan request in the `{inserts, transforms}` shape that
-/// `storage/db/artifact_seed_plan.zig` accepts.
-fn insertPlanAlloc(alloc: std.mem.Allocator, key: []const u8, value: []const u8) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const document = try std.json.parseFromSliceLeaky(std.json.Value, a, value, .{ .parse_numbers = false });
-    var inserts = std.json.ObjectMap.empty;
-    try inserts.put(a, key, document);
-    var root = std.json.ObjectMap.empty;
-    try root.put(a, "inserts", .{ .object = inserts });
-    return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = root }, .{});
-}
-
-fn transformPlanAlloc(alloc: std.mem.Allocator, transform: anytype) ![]u8 {
-    var arena = std.heap.ArenaAllocator.init(alloc);
-    defer arena.deinit();
-    const a = arena.allocator();
+fn planTransform(a: std.mem.Allocator, transform: anytype, version: ?u64) !std.json.Value {
     var operations = std.json.Array.init(a);
     for (transform.operations) |operation| {
         var op = std.json.ObjectMap.empty;
@@ -79,24 +66,36 @@ fn transformPlanAlloc(alloc: std.mem.Allocator, transform: anytype) ![]u8 {
     try item.put(a, "key", .{ .string = transform.key });
     try item.put(a, "operations", .{ .array = operations });
     try item.put(a, "upsert", .{ .bool = transform.upsert });
-    var transforms = std.json.Array.init(a);
-    try transforms.append(.{ .object = item });
-    var root = std.json.ObjectMap.empty;
-    try root.put(a, "transforms", .{ .array = transforms });
-    return try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = root }, .{});
+    if (version) |v| try item.put(a, "expected_version", .{ .string = try std.fmt.allocPrint(a, "{d}", .{v}) });
+    return .{ .object = item };
 }
 
-fn appendPlanned(a: std.mem.Allocator, out: *std.json.Array, source: anytype, table_name: []const u8, key: []const u8, plan: []const u8) !void {
-    var response = (source.lookup(a, table_name, key, .{ .seed_plan_json = plan, .include_all_fields = false }, .read_index) catch |err| {
-        // The write would fail with this error; report it per item.
+const SeedError = @import("antfly_local_sources").storage_db_artifact_seeds.Error || error{
+    VersionConflict,
+    InvalidArgument,
+    InvalidDocumentBody,
+    InvalidBatchRequest,
+    UnsupportedTransformOperation,
+};
+
+pub fn rejectionFromName(name: []const u8) ?SeedError {
+    inline for (@typeInfo(SeedError).error_set.error_names.?) |field| {
+        if (std.mem.eql(u8, name, field)) return @field(SeedError, field);
+    }
+    return null;
+}
+
+fn appendPlanned(a: std.mem.Allocator, scratch: std.mem.Allocator, out: *std.json.Array, source: anytype, table_name: []const u8, key: []const u8, plan: []const u8) !void {
+    var response = (source.lookup(scratch, table_name, key, .{ .seed_plan_json = plan, .include_all_fields = false }, .read_index) catch |err| {
+        if (rejectionFromName(@errorName(err)) == null) return err;
         var rejected = std.json.ObjectMap.empty;
         try rejected.put(a, "key", .{ .string = key });
         try rejected.put(a, "outcome", .{ .string = "rejected" });
         try rejected.put(a, "error", .{ .string = @errorName(err) });
         try out.append(.{ .object = rejected });
         return;
-    }) orelse return;
-    defer response.deinit(a);
+    }) orelse return error.TopologyChanged;
+    defer response.deinit(scratch);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, response.json, .{ .allocate = .alloc_always });
     const seeds = (if (parsed == .object) parsed.object.get("seeds") else null) orelse return error.InvalidResponse;
     if (seeds != .array) return error.InvalidResponse;
@@ -106,19 +105,61 @@ fn appendPlanned(a: std.mem.Allocator, out: *std.json.Array, source: anytype, ta
 /// Plans every seeded item of a public batch body. Returns the owned JSON
 /// response body.
 pub fn planTableBatch(alloc: std.mem.Allocator, source: anytype, table_name: []const u8, body: []const u8) ![]u8 {
-    var owned = try batch_api.parseBatchRequest(alloc, body);
+    var owned = try batch_api.parseSeedPlanRequest(alloc, body);
     defer owned.deinit(alloc);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
-    var seeds = std.json.Array.init(a);
-    for (owned.writes) |write| {
-        if (!carriesSeeds(write.value)) continue;
-        try appendPlanned(a, &seeds, source, table_name, write.key, try insertPlanAlloc(a, write.key, write.value));
-    }
+    const Item = struct {
+        write: ?[]const u8 = null,
+        deleted: bool = false,
+        transforms: std.ArrayList(db_types.DocumentTransform) = .empty,
+        version: ?u64 = null,
+    };
+    var items = std.StringArrayHashMapUnmanaged(Item).empty;
+    // Mappings live on the owner. Even a plain source edit can supply a seed.
+    for (owned.writes) |write| try items.put(a, write.key, .{ .write = write.value });
     for (owned.transforms) |transform| {
-        if (!transformSeeds(transform)) continue;
-        try appendPlanned(a, &seeds, source, table_name, transform.key, try transformPlanAlloc(a, transform));
+        const entry = try items.getOrPut(a, transform.key);
+        if (!entry.found_existing) entry.value_ptr.* = .{};
+        try entry.value_ptr.transforms.append(a, transform);
+    }
+    for (owned.deletes) |key| if (items.getPtr(key)) |item| {
+        item.deleted = true;
+    };
+    for (owned.expected_versions) |expected| {
+        const item = items.getPtr(expected.key).?;
+        if (item.version != null and item.version.? != expected.version) return error.InvalidBatchRequest;
+        item.version = expected.version;
+    }
+    const Source = switch (@typeInfo(@TypeOf(source))) {
+        .pointer => |ptr| ptr.child,
+        else => @TypeOf(source),
+    };
+    if (@hasDecl(Source, "selectKeys")) source.selectKeys(items.keys());
+    var seeds = std.json.Array.init(a);
+    for (items.keys(), items.values()) |key, item| {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const tmp = scratch.allocator();
+        var plan = std.json.ObjectMap.empty;
+        if (item.write) |value| {
+            var inserts = std.json.ObjectMap.empty;
+            try inserts.put(tmp, key, try std.json.parseFromSliceLeaky(std.json.Value, tmp, value, .{ .parse_numbers = false }));
+            try plan.put(tmp, "inserts", .{ .object = inserts });
+        }
+        if (item.deleted) {
+            var deletes = std.json.Array.init(tmp);
+            try deletes.append(.{ .string = key });
+            try plan.put(tmp, "deletes", .{ .array = deletes });
+        }
+        if (item.transforms.items.len > 0) {
+            var transforms = std.json.Array.init(tmp);
+            for (item.transforms.items) |transform| try transforms.append(try planTransform(tmp, transform, item.version));
+            try plan.put(tmp, "transforms", .{ .array = transforms });
+        }
+        const encoded = try std.json.Stringify.valueAlloc(tmp, std.json.Value{ .object = plan }, .{});
+        try appendPlanned(a, tmp, &seeds, source, table_name, key, encoded);
     }
     var root = std.json.ObjectMap.empty;
     try root.put(a, "seeds", .{ .array = seeds });
@@ -140,22 +181,30 @@ test "seed planning plans each seeded item and reports rejections per item" {
             self.calls += 1;
             try std.testing.expectEqualStrings("docs", table);
             try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, key) != null);
+            if (std.mem.eql(u8, key, "plain")) return .{ .json = try a.dupe(u8, "{\"seeds\":[]}") };
+            if (std.mem.eql(u8, key, "b")) {
+                try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, "\"expected_version\":\"2\"") != null);
+                try std.testing.expect(std.mem.indexOf(u8, opts.seed_plan_json, "\"deletes\":[\"b\"]") != null);
+            }
+            if (std.mem.eql(u8, key, "unavailable")) return error.GroupLeaderUnavailable;
             if (std.mem.eql(u8, key, "bad")) return error.UnknownArtifactSeed;
             return .{ .json = try std.fmt.allocPrint(a, "{{\"seeds\":[{{\"key\":\"{s}\",\"name\":\"v\",\"outcome\":\"accepted\"}}]}}", .{key}) };
         }
     };
     var fake = Fake{};
+    try std.testing.expectError(error.GroupLeaderUnavailable, planTableBatch(alloc, &fake, "docs", "{\"validate_only\":true,\"inserts\":{\"unavailable\":{}}}"));
+    fake.calls = 0;
     const body =
         \\{"validate_only":true,"inserts":{"a":{"t":1,"_artifacts":{"v":{"value":[1]}}},"plain":{"t":2},"bad":{"t":3,"_artifacts":{"x":{"value":"y"}}}},
-        \\ "transforms":[{"key":"b","expected_version":"2","operations":[{"op":"$set","path":"_artifacts.v","value":{"value":[2]}}]}]}
+        \\ "deletes":["b","ignored"],"transforms":[{"key":"b","expected_version":"2","operations":[{"op":"$set","path":"_artifacts.v","value":{"value":[2]}}]}]}
     ;
-    try std.testing.expect(requested(body));
-    try std.testing.expect(!requested("{\"inserts\":{}}"));
+    try std.testing.expect(try requested(alloc, body));
+    try std.testing.expect(!try requested(alloc, "{\"inserts\":{}}"));
     const response = try planTableBatch(alloc, &fake, "docs", body);
     defer alloc.free(response);
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 4), fake.calls);
     try std.testing.expect(std.mem.indexOf(u8, response, "\"key\":\"a\",\"name\":\"v\",\"outcome\":\"accepted\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, response, "\"key\":\"b\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"key\":\"b\",\"name\":\"v\",\"outcome\":\"accepted\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "\"outcome\":\"rejected\",\"error\":\"UnknownArtifactSeed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "plain") == null);
 }

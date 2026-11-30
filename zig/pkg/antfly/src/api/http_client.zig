@@ -982,13 +982,16 @@ pub const ApiHttpClient = struct {
             .method = if (key_in_body or body_control or options.seed_plan_json.len != 0) .POST else .GET,
             .uri = uri,
             .body = body orelse if (options.seed_plan_json.len != 0) options.seed_plan_json else if (body_control) relational_integrity_jobs_json else "",
-            .content_type = if (key_in_body or body_control) "application/json" else null,
+            .content_type = if (key_in_body or body_control or options.seed_plan_json.len != 0) "application/json" else null,
             .headers = headers[0..header_count],
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
             .max_response_bytes = if (options.include_json_null_fields) TypedLookup.max_response_bytes else null,
         });
         defer resp.deinit(self.alloc);
+        if (options.seed_plan_json.len != 0 and (resp.status == 400 or resp.status == 409)) {
+            if (@import("seed_planning.zig").rejectionFromName(resp.body)) |reason| return reason;
+        }
         switch (resp.status) {
             200 => try requirePrivacyAck(resp, privacy_policy_version),
             404 => {

@@ -3075,6 +3075,7 @@ test "issue-lwa-maint-cap derived worker gives up after a persistent OutcomeUnkn
     // `recoverable_retry_max_attempts`), so this never clears within the
     // test -- a permanent fault, not a transient one.
     capture.persist_fail_remaining.store(10_000, .monotonic);
+    @import("antfly_test_error_logs").expectErrorLogs(1);
     capture.persist_fail_err = error.OutcomeUnknown;
     var runtime = try DerivedRuntime.init(
         alloc,

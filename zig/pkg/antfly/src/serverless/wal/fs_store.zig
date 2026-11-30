@@ -109,8 +109,8 @@ pub const FsStore = struct {
 
     /// Appends `payloads` as one contiguous range exactly once, only while the
     /// namespace's latest LSN is `expected_latest_lsn` (`VersionConflict`
-    /// otherwise). The first record carries the operation identity; a retry
-    /// returns the range it committed.
+    /// otherwise). All records carry the same identity so a replay verifies
+    /// both the payloads and the exact extent of the committed operation.
     pub fn appendBatchIdempotentIfLatest(
         self: *FsStore,
         namespace: []const u8,
@@ -140,9 +140,23 @@ pub const FsStore = struct {
         const current = if (fileExists(log_path)) try readFileAlloc(self.alloc, log_path) else null;
         defer if (current) |raw| self.alloc.free(raw);
         if (current) |raw| if (try record_codec.findOperation(raw, operation_id)) |existing| {
-            if (existing.timestamp_ns != timestamp_ns or !std.mem.eql(u8, existing.payload, payloads[0]))
-                return error.WalIdempotencyConflict;
-            return .{ .start_lsn = existing.lsn, .end_lsn = existing.lsn + payloads.len - 1 };
+            if (existing.lsn == 0) return error.InvalidWal;
+            if (existing.lsn - 1 != expected_latest_lsn) return error.VersionConflict;
+            var record = existing;
+            for (payloads, 0..) |payload, i| {
+                if (i != 0) {
+                    if (record.next_cursor == raw.len) return error.WalIdempotencyConflict;
+                    record = try record_codec.parseRecord(raw, record.next_cursor);
+                }
+                if (record.timestamp_ns != timestamp_ns or
+                    !std.mem.eql(u8, record.operation_id orelse return error.WalIdempotencyConflict, operation_id) or
+                    !std.mem.eql(u8, record.payload, payload)) return error.WalIdempotencyConflict;
+            }
+            if (record.next_cursor < raw.len) {
+                const next = try record_codec.parseRecord(raw, record.next_cursor);
+                if (next.operation_id) |id| if (std.mem.eql(u8, id, operation_id)) return error.WalIdempotencyConflict;
+            }
+            return .{ .start_lsn = existing.lsn, .end_lsn = record.lsn };
         };
         const first = if (current) |raw|
             (try record_codec.lastLsn(raw)) + 1
@@ -154,10 +168,7 @@ pub const FsStore = struct {
         var encoded = std.ArrayListUnmanaged(u8).empty;
         defer encoded.deinit(self.alloc);
         for (payloads, 0..) |payload, i| {
-            const record = if (i == 0)
-                try record_codec.encodeIdempotentRecordAlloc(self.alloc, first, timestamp_ns, payload, operation_id)
-            else
-                try record_codec.encodeRecordAlloc(self.alloc, first + i, timestamp_ns, payload);
+            const record = try record_codec.encodeIdempotentRecordAlloc(self.alloc, first + i, timestamp_ns, payload, operation_id);
             defer self.alloc.free(record);
             try encoded.appendSlice(self.alloc, record);
         }
@@ -198,6 +209,10 @@ pub const FsStore = struct {
             if (try record_codec.findOperation(raw, operation_id)) |existing| {
                 if (existing.timestamp_ns != timestamp_ns or !std.mem.eql(u8, existing.payload, payload))
                     return error.WalIdempotencyConflict;
+                if (existing.next_cursor < raw.len) {
+                    const next = try record_codec.parseRecord(raw, existing.next_cursor);
+                    if (next.operation_id) |id| if (std.mem.eql(u8, id, operation_id)) return error.WalIdempotencyConflict;
+                }
                 try writeNextState(self.alloc, next_path, (try record_codec.lastLsn(raw)) + 1, raw.len);
                 return existing.lsn;
             }
@@ -599,6 +614,23 @@ test "serverless fs wal store idempotent append survives reopen and truncation" 
         try std.testing.expectEqualStrings("enrich/1", records[0].operation_id.?);
         try std.testing.expectEqual(@as(u64, 2), try store.appendIdempotent("docs", 200, "derived", "enrich/1"));
     }
+}
+
+test "serverless fs WAL conditional seed batch retries verify every payload and its extent" {
+    const a = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try std.fmt.allocPrint(a, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    defer a.free(root);
+    var store = try FsStore.init(a, root);
+    defer store.deinit();
+    const accepted = try store.appendBatchIdempotentIfLatest("docs", 2, &.{ "a", "b" }, "op", 0);
+    try std.testing.expectEqual(accepted, try store.appendBatchIdempotentIfLatest("docs", 2, &.{ "a", "b" }, "op", 0));
+    for ([_][]const []const u8{ &.{"a"}, &.{ "a", "changed" }, &.{ "a", "b", "c" } }) |changed|
+        try std.testing.expectError(error.WalIdempotencyConflict, store.appendBatchIdempotentIfLatest("docs", 2, changed, "op", 0));
+    try std.testing.expectEqual(@as(u64, 2), try store.latestLsn("docs"));
+    _ = try store.truncatePrefix("docs", 2);
+    try std.testing.expectError(error.VersionConflict, store.appendBatchIdempotentIfLatest("docs", 2, &.{ "a", "b" }, "op", 0));
 }
 
 test "serverless fs WAL conditional idempotent append fences a changed latest LSN" {
