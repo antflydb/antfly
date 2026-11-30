@@ -368,8 +368,15 @@ pub fn addEnrichmentToTableIndexesJson(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
 ) ![]u8 {
-    return addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    const admitted = try addEnrichmentWithProviderBinding(alloc, current_indexes_json, enrichment_name, enrichment_json, null);
+    alloc.free(admitted.enrichment_json);
+    return admitted.indexes_json;
 }
+
+pub const AdmittedEnrichment = struct {
+    indexes_json: []u8,
+    enrichment_json: []u8,
+};
 
 pub fn addEnrichmentWithProviderBinding(
     alloc: std.mem.Allocator,
@@ -377,7 +384,7 @@ pub fn addEnrichmentWithProviderBinding(
     enrichment_name: []const u8,
     enrichment_json: []const u8,
     binding: ?@import("httpx").EquivalentRoute,
-) ![]u8 {
+) !AdmittedEnrichment {
     try @import("antfly_local_sources").privacy_catalog.ensureUserMutation(alloc, current_indexes_json, enrichment_name);
     try @import("antfly_local_sources").privacy_catalog.validateUserConfiguration(alloc, enrichment_json);
     try validateEnrichmentConfigName(alloc, enrichment_name, enrichment_json);
@@ -399,6 +406,8 @@ pub fn addEnrichmentWithProviderBinding(
     if (binding) |b| try @import("enrichment_catalog_update.zig").reuseProducer(config.arena.allocator(), root, enrichment_name, &config.value, .{ .logical = b.logical, .transport = b.transport });
     _ = @import("enrichment_catalog_update.zig").replaceInline(root, enrichment_name, config.value);
 
+    const admitted_json = try std.json.Stringify.valueAlloc(alloc, config.value, .{});
+    errdefer alloc.free(admitted_json);
     var out = std.ArrayListUnmanaged(u8).empty;
     defer out.deinit(alloc);
     try out.append(alloc, '{');
@@ -414,7 +423,7 @@ pub fn addEnrichmentWithProviderBinding(
             wrote_enrichments = true;
             try appendJsonString(alloc, &out, "enrichments");
             try out.append(alloc, ':');
-            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, config.value);
+            try appendEnrichmentArrayWithReplacement(alloc, &out, entry.value_ptr.*, enrichment_name, admitted_json);
             continue;
         }
 
@@ -427,12 +436,12 @@ pub fn addEnrichmentWithProviderBinding(
         if (!first) try out.append(alloc, ',');
         try appendJsonString(alloc, &out, "enrichments");
         try out.appendSlice(alloc, ":[");
-        try appendJsonValue(alloc, &out, config.value);
+        try out.appendSlice(alloc, admitted_json);
         try out.append(alloc, ']');
     }
 
     try out.append(alloc, '}');
-    return try out.toOwnedSlice(alloc);
+    return .{ .indexes_json = try out.toOwnedSlice(alloc), .enrichment_json = admitted_json };
 }
 
 pub fn removeEnrichmentFromTableIndexesJson(
@@ -1822,7 +1831,7 @@ fn appendEnrichmentArrayWithReplacement(
     out: *std.ArrayListUnmanaged(u8),
     value: std.json.Value,
     enrichment_name: []const u8,
-    replacement: std.json.Value,
+    replacement_json: []const u8,
 ) !void {
     if (value != .array) return error.InvalidTableIndexMetadata;
     try out.append(alloc, '[');
@@ -1834,7 +1843,7 @@ fn appendEnrichmentArrayWithReplacement(
         try appendJsonValue(alloc, out, item);
     }
     if (!first) try out.append(alloc, ',');
-    try appendJsonValue(alloc, out, replacement);
+    try out.appendSlice(alloc, replacement_json);
     try out.append(alloc, ']');
 }
 
@@ -8648,8 +8657,12 @@ fn consumerTests() type {
             const replacement = try std.json.Stringify.valueAlloc(a, .{ .name = "units", .kind = "asset", .field = "url", .producer_json = new }, .{});
             defer a.free(replacement);
             const result = try addEnrichmentWithProviderBinding(a, catalog, "units", replacement, try @import("httpx").EquivalentRoute.init("https://public.test/ai/v1", "https://private.test/ai/v1"));
-            defer a.free(result);
-            var reopened = try std.json.parseFromSlice(std.json.Value, a, result, .{});
+            defer a.free(result.indexes_json);
+            defer a.free(result.enrichment_json);
+            var local = try std.json.parseFromSlice(std.json.Value, a, result.enrichment_json, .{});
+            defer local.deinit();
+            try std.testing.expectEqualStrings(old, local.value.object.get("producer_json").?.string);
+            var reopened = try std.json.parseFromSlice(std.json.Value, a, result.indexes_json, .{});
             defer reopened.deinit();
             const inline_defs = reopened.value.object.get("text").?.object.get("enrichments").?;
             for ([_]std.json.Value{ inline_defs, reopened.value.object.get("enrichments").? }) |defs| {

@@ -52,6 +52,15 @@ pub fn configured() !?Route {
     return route;
 }
 
+// Antfly adapters append /ai/v1 to a bare origin. Keep deployment prefixes
+// exact, since adapters need not normalize an arbitrary path the same way.
+fn selectsTransport(endpoint: []const u8, transport: []const u8) bool {
+    const base = std.mem.trimEnd(u8, endpoint, "/");
+    if (std.mem.eql(u8, base, transport)) return true;
+    if (!std.mem.startsWith(u8, base, "https://") or std.mem.indexOfScalarPos(u8, base, "https://".len, '/') != null) return false;
+    return std.mem.startsWith(u8, transport, base) and std.mem.eql(u8, transport[base.len..], "/ai/v1");
+}
+
 /// Admission may pin an omitted URL only when every supported default source
 /// agrees with the operator's physical deployment. Stay conservative on a
 /// linked or environment override; replicas never consult this during replay.
@@ -59,11 +68,11 @@ pub fn managedDefault(endpoint: ?[]const u8, linked: bool) !?Route {
     if (linked) return null;
     const default = endpoint orelse return null;
     const binding = (try configured()) orelse return null;
-    if (!std.mem.eql(u8, default, binding.transport)) return null;
+    if (!selectsTransport(default, binding.transport)) return null;
     if (comptime builtin.link_libc and builtin.os.tag != .wasi and builtin.os.tag != .freestanding) {
         if (std.c.getenv("ANTFLY_INFERENCE_URL")) |raw| {
             const value = std.mem.span(raw);
-            if (value.len != 0 and !std.mem.eql(u8, value, default)) return null;
+            if (value.len != 0 and !selectsTransport(value, binding.transport)) return null;
         }
     }
     return binding;
@@ -76,4 +85,10 @@ test "provider clients share the same operator route over their lifetimes" {
         try std.testing.expectEqualStrings(binding.logical, next.?.logical);
         try std.testing.expectEqualStrings(binding.transport, next.?.transport);
     } else try std.testing.expect(next == null);
+}
+
+test "only an equivalent managed default can replace an omitted API base" {
+    try std.testing.expect(selectsTransport("https://private.test/", "https://private.test/ai/v1"));
+    try std.testing.expect(!selectsTransport("https://private.test", "https://private.test/other/ai/v1"));
+    try std.testing.expect(!selectsTransport("https://private.test/tenant", "https://private.test/tenant/ai/v1"));
 }

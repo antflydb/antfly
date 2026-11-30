@@ -669,7 +669,7 @@ pub const Runtime = struct {
             .google_credentials = transcribing.CredentialManager.init(alloc, http.io),
             .execution = .{
                 .default_endpoint = options.inference_api_url,
-                .equivalent_route = @import("common/provider_transport_route.zig").configured() catch null,
+                .equivalent_route = if (http.config.request_origin == null) http.config.equivalent_route else null,
                 .capability_cache = options.remote_capability_cache,
                 .http_client = http,
                 .io = http.io,

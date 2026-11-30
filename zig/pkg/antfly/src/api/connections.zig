@@ -948,6 +948,7 @@ const ModelsJob = struct {
         const io = job.io orelse fallback_io_impl.?.io();
         var client = httpx.Client.initWithConfig(alloc, io, .{
             .keep_alive = false,
+            .equivalent_route = try common_config.provider_transport_route.configured(),
             .attempt_result_observer = if (job.attempts) |*attempts| attempts.observer() else null,
             .tls_ca_file = job.tls_ca_file,
             .address_filter = common_config.inferenceAddressFilter(job.allow_private_ips),

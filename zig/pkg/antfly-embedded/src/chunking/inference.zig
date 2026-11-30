@@ -278,6 +278,7 @@ fn chunkInputDispatch(comptime paged: bool, alloc: Allocator, cfg: chunking_type
         fallback_http = httpx.Client.initWithConfig(alloc, io, .{
             .keep_alive = false,
             .cookies_enabled = false,
+            .equivalent_route = execution.equivalent_route,
         });
         break :blk &fallback_http.?;
     };
