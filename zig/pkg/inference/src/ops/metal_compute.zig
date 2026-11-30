@@ -42581,10 +42581,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const runtime = self.provider_impl.raw_decode_runtime orelse return false;
         if (!metal_runtime.hasActiveFrame(runtime)) return false;
-        if (!self.beginActivePlannedComputeScopeIfPossible(.layer, .layer)) return false;
+        metal_runtime.beginPlannedComputeScope(runtime, @backingInt(metal_runtime.ComputeSource.layer), .layer) catch |err| switch (err) {
+            error.FrameNotActive, error.PlannedScopeActive => return false,
+            else => return err,
+        };
+        errdefer self.endActivePlannedComputeScopeIfAny();
         // The scope's encoder is serial, so dispatch order already carries
         // every hazard; skip the range scans that only place barriers.
-        metal_runtime.pushPlannedComputeBarrierSuppression(runtime) catch {};
+        try metal_runtime.pushPlannedComputeBarrierSuppression(runtime);
         return true;
     }
 

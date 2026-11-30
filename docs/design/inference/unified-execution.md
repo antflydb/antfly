@@ -4983,3 +4983,30 @@ next call reuses the projection slot. TL1 and TL2 span attention now both
 use the graph bank for the span result. With Q8 staging enabled and the
 Q4_K/Q6_K fixture reserving its workspace before opening the frame, all
 22 focused Metal checks passed.
+
+The warmed M4 Max serving comparison for operation-sized hot scratch used
+four warmups and eight measured requests per process, with 16 observations
+per revision in the mixed run. All outputs matched in the AA, ABBA and BB
+orders. The candidate also matched all 17 recent-main Metal HTTP goldens.
+
+| Workload | Before median / p95, ms | After median / p95, ms |
+| --- | ---: | ---: |
+| Gemma 4 E2B image | 555.51 / 567.40 | 555.71 / 566.38 |
+| Gemma 4 E4B audio | 286.39 / 288.92 | 281.93 / 282.99 |
+| LightOnOCR | 356.34 / 387.53 | 353.51 / 366.36 |
+
+Eight raw Metal decoder entrypoints and the prefill planner now share the
+same direct-block scratch widths. The attention result uses its projection
+width. The residual and feed-forward input use the model's hidden width.
+The optional block output is reserved by raw kernels only when consumed.
+Dense prepared frames retain the fourth slot for live outputs. Physical
+checks cover unequal widths, allocation reuse and rejection of inconsistent
+head geometry before allocation.
+
+Whisper encoder, cross-cache preparation and decoder steps use the shared
+submission owner for their planned Metal encoder. Florence uses it for
+single-step decode. The owner closes the encoder on submission, cancellation
+or transfer of a pipelined frame. A provider failure while opening an encoder
+aborts the owned frame. The M4 Max cohort passed all 36 checks, including
+released Whisper Small prefill, initial and cached decoder parity, and
+Florence cross-cache reuse.

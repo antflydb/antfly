@@ -185,7 +185,7 @@ fn encoderForwardOutput(
     defer allocator.free(pos_ids);
     const total = pos_ids.len;
 
-    var frame = try beginWhisperMetalFrame(cb, .prefill, false);
+    var frame = try beginWhisperMetalFrame(cb, .prefill, false, true);
     errdefer frame.deinit();
     const MetalCompute = @import("../ops/metal_compute.zig").MetalCompute;
     const linear_scope = if (comptime @import("build_options").enable_metal)
@@ -197,8 +197,6 @@ fn encoderForwardOutput(
     defer if (comptime @import("build_options").enable_metal) {
         if (linear_scope) |scope| scope.deinit();
     };
-    const scope_active = frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-    defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
     var profile = EncoderProfile{ .enabled = frame.owns and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
     profile.start();
     defer profile.finish();
@@ -749,12 +747,9 @@ const StepProfile = struct {
 
 const Submission = @import("../execution/submission.zig").Scope;
 
-fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool) !Submission {
+fn beginWhisperMetalFrame(cb: *const ComputeBackend, regime: ops.DecoderRuntimeFrameRegime, pipelined: bool, planned_compute: bool) !Submission {
     if (cb.kind() != .metal or !whisperMetalFramesEnabled()) return .{ .backend = cb };
-    var frame = if (pipelined) try Submission.beginPipelined(cb) else try Submission.begin(cb);
-    errdefer frame.deinit();
-    if (frame.owns) try cb.decoderRuntimeSetActiveFrameRegime(regime);
-    return frame;
+    return Submission.beginDecoder(cb, regime, pipelined, planned_compute);
 }
 
 /// Replace `tensor` with a device-resident copy when the backend can make
@@ -1673,13 +1668,11 @@ pub const DecodeCache = struct {
         if (native) |program| try PreparedSingleToken.validateCrossDestinations(cb, program.source_data, config, encoder_hidden, enc_seq, prepared, program.self_slabs);
         // The cross projections are one batched pass over the encoder
         // output; on Metal they share a single submission.
-        var frame = try beginWhisperMetalFrame(cb, .prefill, false);
+        var frame = try beginWhisperMetalFrame(cb, .prefill, false, native != null);
         errdefer frame.deinit();
         // Assigned projections share the active encoder when their Metal
         // schedule supports it. Vendor GEMM can close it before encoding on
         // the same command buffer, and the caller still owns the terminal wait.
-        const scope_active = native != null and frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-        defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
         for (0..config.decoder_layers) |layer| {
             try cb.checkExecutionControl();
             prepared.fetcher.cb = cb;
@@ -2056,17 +2049,12 @@ fn decodeBlockCached(
     // failure cancels the frame after the intermediates are released.
     // A pipelined step returns the active frame to the caller for submission.
     const pipelined = output == .pipelined;
-    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined);
+    var frame = try beginWhisperMetalFrame(cb, if (start == 0) .prefill else .decode, pipelined, true);
     errdefer frame.deinit();
     if (pipelined and (!frame.owns or n != 1)) {
         pipelineTrace("step declined: frame_active={} tokens={d}", .{ frame.owns, n });
         return error.UnsupportedOperation;
     }
-    // One compute encoder for the whole step: every runtime op joins it, so
-    // the GPU sees a single command sequence rather than an encoder per op.
-    // Submitting the frame closes it; the end call only releases the scope.
-    const scope_active = frame.owns and (cb.decoderRuntimeBeginPlannedComputeScope() catch false);
-    defer if (scope_active) cb.decoderRuntimeEndPlannedComputeScope();
     var profile = StepProfile{ .enabled = frame.owns and !pipelined and whisperMetalProfileEnabled(), .frame_active = &frame.owns };
     var attend_to_cache = start != 0;
     if (!pipelined) if (cache.native_program) |*program| {
@@ -2079,7 +2067,7 @@ fn decodeBlockCached(
             attend_to_cache = true;
         }
     };
-    profile.planned_scope = scope_active;
+    profile.planned_scope = frame.planned_compute;
     profile.start();
 
     const device_token_slot: ?usize = if (pipelined) output.pipelined.device_token_slot else null;
@@ -2146,7 +2134,7 @@ fn decodeBlockCached(
         }
         // The frame stays open; the caller submits it once the previous
         // step has been awaited (the backend keeps one frame in flight).
-        frame.owns = false;
+        try frame.handoff();
         return .encoded;
     }
     if (output == .stats) {

@@ -395,6 +395,9 @@ test "Metal shared dense prefill scratch includes exact hot intermediate banks a
     try std.testing.expectEqual(@as(usize, 7 * 2 * 32 * 4), asymmetric.kv_bytes);
     try std.testing.expectEqual(@as(usize, 7 * 256 * 4), asymmetric.direct_hidden_bytes);
     try std.testing.expectEqual(@as(usize, 68), asymmetric.tail_logits_bytes);
+    const wide_q = try prefillScratch(.{ .rows = 8, .heads = 8, .kv_heads = 2, .head_dim = 128, .hidden = 256, .intermediate = 512 });
+    const hidden = 8 * 256 * @sizeOf(f32);
+    try std.testing.expectEqualSlices(usize, &.{ 4 * hidden, hidden, hidden, hidden }, wide_q.bytes[6..10]);
     var unchanged = actual;
     try std.testing.expectEqual(@as(c_int, -3), antfly_metal_prefill_scratch_requirements(std.math.maxInt(usize), 2, 1, 128, 128, 256, 0, &unchanged));
     try std.testing.expectEqualDeep(actual, unchanged);

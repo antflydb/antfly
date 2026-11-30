@@ -436,7 +436,6 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_GENERIC_EMBEDDING_CACHE_CAPACITY 8
 #define TERMITE_METAL_A4B_RESIDENCY_ALLOCATION_CAPACITY \
     (TERMITE_METAL_LINEAR_SLOT_CAPACITY + TERMITE_METAL_GENERIC_EMBEDDING_CACHE_CAPACITY + 1u)
-#define TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT 4
 #define TERMITE_METAL_BLIT_COUNTER_COUNT 7
 #define TERMITE_METAL_COMPUTE_COUNTER_COUNT 13
 #define TERMITE_METAL_COMPUTE_REGION_COUNTER_COUNT 9
@@ -3870,10 +3869,8 @@ enum {
 static int termite_metal_ensure_hot_slots(termite_metal_decode_runtime *runtime, unsigned roles,
     size_t hidden_bytes, size_t intermediate_bytes);
 
-static int termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes
-);
+static int termite_metal_reserve_direct_block(termite_metal_decode_runtime *runtime,
+    size_t rows, size_t heads, size_t head_dim, size_t projection_width, size_t hidden, bool block_output);
 static int termite_metal_decode_runtime_ensure_direct_block_q_buffer(
     termite_metal_decode_runtime *runtime,
     size_t q_bytes
@@ -40520,22 +40517,24 @@ static int termite_metal_ensure_hot_slots(
     return 0;
 }
 
-static int termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(
-    termite_metal_decode_runtime *runtime,
-    size_t hidden_bytes
-) {
-    if (runtime == NULL) return -1;
-    if (hidden_bytes == 0) return 0;
-    size_t slots[TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT];
-    size_t bytes[TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT];
-    for (size_t i = 0; i < TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT; ++i) {
-        slots[i] = TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + i;
-        bytes[i] = hidden_bytes;
-        if ((runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) &&
-            !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], hidden_bytes)) return -5;
+static int termite_metal_reserve_direct_block(termite_metal_decode_runtime *runtime,
+    size_t rows, size_t heads, size_t head_dim, size_t projection_width, size_t hidden, bool block_output) {
+    size_t width, attention_bytes, hidden_bytes;
+    if (runtime == NULL || rows == 0 || hidden == 0 || projection_width == 0 ||
+        !termite_metal_size_mul(heads, head_dim, &width) || width != projection_width ||
+        !termite_metal_size_mul3(rows, width, sizeof(float), &attention_bytes) ||
+        !termite_metal_size_mul3(rows, hidden, sizeof(float), &hidden_bytes)) return -1;
+    const size_t base = TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE;
+    const size_t slots[] = { base, base + 1, base + 2, base + 3 };
+    size_t bytes[4];
+    antfly_workspace_direct_block_sizes(attention_bytes, hidden_bytes, block_output, bytes);
+    if (runtime->active_frame_cb != nil || runtime->submitted_frame_cb != nil) {
+        for (size_t i = 0; i < 4; ++i) {
+            if (bytes[i] && !termite_metal_decode_runtime_graph_slot_ready(runtime, slots[i], bytes[i])) return -5;
+        }
+        return 0;
     }
-    if (termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, TERMITE_METAL_DIRECT_BLOCK_HIDDEN_BUFFER_COUNT) != 0) return -4;
-    return 0;
+    return termite_metal_decode_runtime_reserve_graph_plan_slots(runtime, slots, bytes, 4);
 }
 
 
@@ -68802,9 +68801,7 @@ int termite_metal_decode_runtime_apply_attention_dense_block(
         size_t q_bytes, hidden_bytes;
         if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &q_bytes) ||
             !termite_metal_size_mul(hidden_size, sizeof(float), &hidden_bytes)) return -2;
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         termite_metal_host_staging_slice storage = { nil, 0 };
         size_t residual_offset = 0, output_offset = 0;
         if (termite_metal_stage_direct_block(runtime, q, q_bytes, residual, hidden_bytes,
@@ -68936,10 +68933,7 @@ int termite_metal_decode_runtime_apply_attention_dense_block_device_kv_device(
 ) {
     if (runtime == NULL || q_handle == NULL || k_handle == NULL || v_handle == NULL || residual_handle == NULL || output_handle == NULL) return -1;
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
@@ -69074,9 +69068,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block(
         size_t q_bytes, hidden_bytes;
         if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &q_bytes) ||
             !termite_metal_size_mul(hidden_size, sizeof(float), &hidden_bytes)) return -2;
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         termite_metal_host_staging_slice storage = { nil, 0 };
         size_t residual_offset = 0, output_offset = 0;
         if (termite_metal_stage_direct_block(runtime, q, q_bytes, residual, hidden_bytes,
@@ -69259,9 +69251,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot(
         const size_t input_bytes = hidden_size * sizeof(float);
         const size_t q_bytes = attention_input_size * sizeof(float);
         const size_t hidden_bytes = hidden_size * sizeof(float);
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -7;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -7;
         if (termite_metal_decode_runtime_ensure_direct_block_q_buffer(runtime, q_bytes) != 0) return -8;
         termite_metal_host_staging_slice storage = { nil, 0 };
         size_t residual_offset = 0, output_offset = 0;
@@ -69468,10 +69458,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_device_kv_device(
     if (layer_index >= TERMITE_METAL_LEGACY_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
     if (timing != NULL) memset(timing, 0, sizeof(*timing));
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -2;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -2;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
@@ -69653,10 +69640,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q_slot_device_kv_de
     if (hidden_size > UINT32_MAX || attention_input_size > UINT32_MAX) return -6;
     @autoreleasepool {
         const size_t q_bytes = attention_input_size * sizeof(float);
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        size_t attention_bytes;
-        if (!termite_metal_size_mul3(num_heads, head_dim, sizeof(float), &attention_bytes)) return -2;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, MAX(hidden_bytes, attention_bytes)) != 0) return -7;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -7;
         if (termite_metal_decode_runtime_ensure_direct_block_q_buffer(runtime, q_bytes) != 0) return -8;
         id<MTLBuffer> input_buffer = (__bridge id<MTLBuffer>)attention_input_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
@@ -69858,10 +69842,7 @@ int termite_metal_decode_runtime_apply_attention_gated_block_q8_0_device_kv_devi
     if (layer_index >= TERMITE_METAL_LEGACY_ATTENTION_SPAN_SLOT_CAPACITY) return -2;
     if (timing != NULL) memset(timing, 0, sizeof(*timing));
     @autoreleasepool {
-        const size_t hidden_bytes = hidden_size * sizeof(float);
-        const size_t attention_input_bytes = attention_input_size * sizeof(float);
-        const size_t scratch_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, scratch_bytes) != 0) return -3;
+        if (termite_metal_reserve_direct_block(runtime, 1, num_heads, head_dim, attention_input_size, hidden_size, false) != 0) return -3;
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> residual_buffer = (__bridge id<MTLBuffer>)residual_handle;
         id<MTLBuffer> output_buffer = (__bridge id<MTLBuffer>)output_handle;
@@ -70115,11 +70096,9 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
     if (q_len > UINT32_MAX || kv_tokens > UINT32_MAX || num_heads > UINT32_MAX || num_kv_heads > UINT32_MAX || head_dim > UINT32_MAX || query_position_offset > UINT32_MAX || kv_position_offset > UINT32_MAX || sliding_window > UINT32_MAX || total_sequence_len > UINT32_MAX) return -5;
     if (q_len != 1 && ffn_layer_norm_slot != SIZE_MAX) return -18;
     @autoreleasepool {
-        if (q_len > SIZE_MAX / hidden_size || q_len > SIZE_MAX / attention_input_size) return -6;
+        const bool has_ple = (ple_handle != NULL && ple_gate_linear_slot != SIZE_MAX && ple_proj_linear_slot != SIZE_MAX && ple_post_norm_slot != SIZE_MAX && ple_hidden_size != 0);
+        if (termite_metal_reserve_direct_block(runtime, q_len, num_heads, head_dim, attention_input_size, hidden_size, has_ple) != 0) return -6;
         const size_t hidden_bytes = q_len * hidden_size * sizeof(float);
-        const size_t attention_input_bytes = q_len * attention_input_size * sizeof(float);
-        const size_t scratch_bytes = attention_input_bytes > hidden_bytes ? attention_input_bytes : hidden_bytes;
-        if (termite_metal_decode_runtime_ensure_direct_block_hidden_buffers(runtime, scratch_bytes) != 0) return -6;
 
         id<MTLBuffer> q_buffer = (__bridge id<MTLBuffer>)q_handle;
         id<MTLBuffer> k_buffer = (__bridge id<MTLBuffer>)k_handle;
@@ -70129,7 +70108,6 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
         id<MTLBuffer> attention_output_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 0];
         id<MTLBuffer> attn_added_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 1];
         id<MTLBuffer> ffn_input_buffer = runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 2];
-        const bool has_ple = (ple_handle != NULL && ple_gate_linear_slot != SIZE_MAX && ple_proj_linear_slot != SIZE_MAX && ple_post_norm_slot != SIZE_MAX && ple_hidden_size != 0);
         const bool has_output_scale = (output_scale_present != 0);
         id<MTLBuffer> block_output_buffer = has_ple ? runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_DIRECT_HIDDEN_SLOT_BASE + 3] : output_buffer;
         size_t block_output_offset = has_ple ? 0 : output_offset;
@@ -70144,20 +70122,22 @@ int termite_metal_decode_runtime_apply_attention_f32_gated_block_quantized_devic
         }
         if (has_ple) {
             id<MTLBuffer> ple_buffer = (__bridge id<MTLBuffer>)ple_handle;
-            if (q_len > SIZE_MAX / ple_hidden_size) return -17;
-            const size_t ple_bytes = q_len * ple_hidden_size * sizeof(float);
-            if (ple_buffer == nil || ple_offset + ple_bytes > ple_buffer.length) return -17;
+            size_t ple_bytes;
+            if (!termite_metal_size_mul3(q_len, ple_hidden_size, sizeof(float), &ple_bytes) ||
+                !termite_metal_buffer_range_valid(ple_buffer, ple_offset, ple_bytes)) return -17;
             if (runtime->active_frame_cb != nil && termite_metal_decode_runtime_retain_frame_resource(runtime, ple_buffer) != 0) return -19;
         }
 
-        const size_t q_bytes = q_len * num_heads * head_dim * sizeof(float);
+        const size_t q_bytes = q_len * attention_input_size * sizeof(float);
         const size_t kv_source_tokens = use_paged_kv ? suffix_tokens : kv_tokens;
-        const size_t kv_bytes = kv_source_tokens * num_kv_heads * head_dim * sizeof(float);
-        if (q_offset + q_bytes > q_buffer.length ||
-            residual_offset + hidden_bytes > residual_buffer.length ||
-            output_offset + hidden_bytes > output_buffer.length) return -8;
-        if (kv_source_tokens != 0 &&
-            (k_offset + kv_bytes > k_buffer.length || v_offset + kv_bytes > v_buffer.length)) return -8;
+        size_t kv_width, kv_bytes;
+        if (!termite_metal_size_mul(num_kv_heads, head_dim, &kv_width) ||
+            !termite_metal_size_mul3(kv_source_tokens, kv_width, sizeof(float), &kv_bytes) ||
+            !termite_metal_buffer_range_valid(q_buffer, q_offset, q_bytes) ||
+            !termite_metal_buffer_range_valid(residual_buffer, residual_offset, hidden_bytes) ||
+            !termite_metal_buffer_range_valid(output_buffer, output_offset, hidden_bytes)) return -8;
+        if (kv_source_tokens != 0 && (!termite_metal_buffer_range_valid(k_buffer, k_offset, kv_bytes) ||
+            !termite_metal_buffer_range_valid(v_buffer, v_offset, kv_bytes))) return -8;
 
         const bool frame_owned = (runtime->active_frame_cb == nil);
         id<MTLCommandBuffer> command_buffer = frame_owned

@@ -489,11 +489,9 @@ fn selectLogitsHead(cb: *const ComputeBackend, allocator: std.mem.Allocator, log
 /// Open the shared single-step Metal decoder scope for an owning caller.
 pub fn beginStepFrame(cb: *const ComputeBackend, enabled: bool) !?Submission {
     if (!enabled or cb.kind() != .metal) return null;
-    var frame = try Submission.begin(cb);
+    var frame = try Submission.beginDecoder(cb, .decode, false, true);
     if (!frame.owns) return null;
-    errdefer frame.deinit();
-    try cb.decoderRuntimeSetActiveFrameRegime(.decode);
-    if (!try cb.decoderRuntimeBeginPlannedComputeScope()) {
+    if (!frame.planned_compute) {
         try frame.deinitChecked();
         return null;
     }

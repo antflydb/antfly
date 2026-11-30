@@ -50156,6 +50156,11 @@ test "metal host attention blocks reuse staged residuals and planned F32 FFN scr
         if (iteration == 0) warm_allocations = allocations else try std.testing.expectEqual(warm_allocations, allocations);
     }
     try std.testing.expect(antfly_metal_dense_prefill_output(runtime, 6, width * @sizeOf(f32)) != null);
+    for ([_]usize{ 7, 8 }) |slot| try std.testing.expect(antfly_metal_dense_prefill_output(runtime, slot, hidden * @sizeOf(f32)) != null);
+    try std.testing.expect(antfly_metal_dense_prefill_output(runtime, 9, 1) == null);
+    const before_invalid = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(termite_metal_decode_runtime_apply_attention_dense_block(runtime, 0, &qkv, &key, &qkv, 1, 1, 1, width, key_bytes, width, key_bytes, 0, 0, 0, 0, 0, 1, &residual, width + 1, hidden, 1e-5, disabled, disabled, 1, 3, intermediate, 0, &output) != 0);
+    try std.testing.expectEqual(before_invalid.graph_plan_allocations, runtimeMemorySnapshot(runtime).graph_plan_allocations);
 }
 
 test "metal native graph planner adopts existing eager projection storage" {
