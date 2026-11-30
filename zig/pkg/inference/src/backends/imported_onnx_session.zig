@@ -6724,7 +6724,9 @@ test "complete Imported Metal Frame encoder owns shared ingress aliases outputs 
         }) orelse return error.MissingResidentResult;
         defer result.deinit();
         const stats = stage_session.executionDiagnostics().?.execution.?;
-        try std.testing.expectEqual(@as(u64, if (offset_view) payload else 0), stats.physical_input_copy_bytes);
+        // The slice holds the allocation and reports its exact readable range.
+        // Both inputs bind directly; the sentinel first row must stay excluded.
+        try std.testing.expectEqual(@as(u64, 0), stats.physical_input_copy_bytes);
         try std.testing.expectEqual(@as(u64, 0), stats.actual_download_bytes);
         try std.testing.expectEqual(@as(?u64, 1), observation.snapshot().metal_command_submissions);
         const actual = try result.backend.toFloat32(result.outputs[0], a);
@@ -7900,7 +7902,7 @@ test "complete Imported Metal standalone dot publishes assigned output" {
     try qualifyCompleteMetalPrimitive(.dot, false);
 }
 
-test "Imported Metal dot with a downstream consumer keeps compatibility ownership" {
+test "complete Imported Metal dot and its downstream consumer publish independent assigned outputs" {
     try qualifyCompleteMetalPrimitive(.dot, true);
 }
 
@@ -7986,8 +7988,7 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
             if (active) std.debug.print("Metal fused scalar node {d}: {s} {any}\n", .{ index, @tagName(node.op), node.output_shape });
         }
     }
-    try std.testing.expectEqual(!consumed, proof.hasCompleteOwnedPayload());
-    if (consumed) return;
+    try std.testing.expect(proof.hasCompleteOwnedPayload());
     var result = (try session.runResident(inputs, a)) orelse return error.MissingResidentResult;
     defer result.deinit();
     if (kind == .fused_scalar) {
@@ -7996,7 +7997,7 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
         } else return error.MissingFusedScalar;
     }
     const stats = session.executionDiagnostics().?.execution.?;
-    try std.testing.expect(stats.assigned_kernel_dispatches >= (if (kind == .rms or kind == .layer_norm) @as(u64, 2) else 1));
+    try std.testing.expect(stats.assigned_kernel_dispatches >= (if (kind == .rms or kind == .layer_norm or consumed) @as(u64, 2) else 1));
     try std.testing.expectEqual(@as(u64, 0), stats.graph_plan_slots_reserved);
     try std.testing.expectEqual(@as(u64, 0), stats.actual_download_bytes);
     const actual = try result.backend.toFloat32(result.outputs[0], a);
@@ -8008,4 +8009,11 @@ fn qualifyCompleteMetalPrimitive(comptime kind: enum { rms, layer_norm, dot, fus
         .layer_norm => -0.25,
     };
     for (actual) |item| try std.testing.expectApproxEqAbs(expected, item, 2e-5);
+    if (consumed) {
+        try std.testing.expectEqual(@as(usize, 2), result.outputs.len);
+        const negative = try result.backend.toFloat32(result.outputs[1], a);
+        defer a.free(negative);
+        try std.testing.expectEqual(actual.len, negative.len);
+        for (negative) |item| try std.testing.expectApproxEqAbs(-expected, item, 2e-5);
+    }
 }

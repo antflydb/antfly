@@ -38,6 +38,61 @@ pub const GateUp = enum {
     }
 };
 
+/// The ordinary projection writes F32 before GELU narrows its result. The
+/// fused projection reads the narrowed input and writes GELU directly. The
+/// final biased projection, if needed, can overwrite the expired F32 plane.
+pub const GeluWorkspace = struct {
+    const buffer = @import("buffer.zig");
+    const Span = buffer.ByteSpan;
+    normalized: Span,
+    projected: Span,
+    activated: Span,
+    biased: Span,
+    bytes: usize,
+
+    pub fn init(elements: usize, wide_elements: usize, fused_up: bool, separate_bias_output: bool) !GeluWorkspace {
+        if (elements == 0 or wide_elements == 0) return error.InvalidShape;
+        const narrow = try std.math.mul(usize, elements, @sizeOf(u16));
+        const wide = try std.math.mul(usize, wide_elements, @sizeOf(u16));
+        const projection = if (fused_up) 0 else try std.math.mul(usize, wide_elements, @sizeOf(f32));
+        const bias_output = if (separate_bias_output) try std.math.mul(usize, elements, @sizeOf(f32)) else 0;
+        const banks = try buffer.WorkspaceLayout(2).init(if (fused_up)
+            .{ @max(narrow, bias_output), wide }
+        else
+            .{ @max(narrow, wide), @max(projection, bias_output) });
+        return .{
+            .normalized = .{ .offset = banks.spans[0].offset, .bytes = narrow },
+            .activated = .{ .offset = banks.spans[@intFromBool(fused_up)].offset, .bytes = wide },
+            .projected = .{ .offset = banks.spans[1].offset, .bytes = projection },
+            .biased = .{ .offset = banks.spans[@intFromBool(!fused_up)].offset, .bytes = bias_output },
+            .bytes = banks.bytes,
+        };
+    }
+};
+
+test "GELU command workspace reuses only nonoverlapping projection lifetimes" {
+    for ([_]bool{ false, true }) |fused| {
+        const plan = try GeluWorkspace.init(17, 68, fused, true);
+        try std.testing.expectEqual(@as(usize, 34), plan.normalized.bytes);
+        try std.testing.expectEqual(@as(usize, 136), plan.activated.bytes);
+        try std.testing.expectEqual(@as(usize, 68), plan.biased.bytes);
+        try std.testing.expect(plan.activated.offset != plan.biased.offset);
+        if (fused) {
+            try std.testing.expectEqual(@as(usize, 0), plan.projected.bytes);
+            try std.testing.expect(plan.normalized.offset != plan.activated.offset);
+        } else {
+            try std.testing.expectEqual(@as(usize, 272), plan.projected.bytes);
+            try std.testing.expectEqual(plan.normalized.offset, plan.activated.offset);
+            try std.testing.expectEqual(plan.projected.offset, plan.biased.offset);
+        }
+        for ([_]GeluWorkspace.Span{ plan.normalized, plan.activated, plan.projected, plan.biased }) |span| {
+            try std.testing.expect(span.offset + span.bytes <= plan.bytes);
+            try std.testing.expectEqual(@as(usize, 0), span.offset % @import("buffer.zig").DeviceBuffer.allocation_alignment);
+        }
+    }
+    try std.testing.expectError(error.Overflow, GeluWorkspace.init(std.math.maxInt(usize), 1, true, false));
+}
+
 pub const Layout = struct {
     rows: usize,
     hidden: usize,

@@ -5267,26 +5267,25 @@ pub const CudaCompute = struct {
             try ensureCount(tensor, count);
         }
         try self.lighton_vision_fused.init(&self.ctx);
-        var normalized = try allocDeviceBuffer(self, try checkedMul(try checkedMul(rows, dim), 2));
+        var normalized = try allocOperationScratch(self, try checkedMul(try checkedMul(rows, dim), 2));
         defer releaseDeviceBuffer(self, &normalized);
-        const output = (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(3 * dim) })).?;
-        errdefer cb.free(output);
-        try self.lighton_vision_fused.norm(&self.ctx, .{ normalized.ptr, input.buffer.ptr, tensors[0].buffer.ptr, tensors[1].buffer.ptr }, @intCast(rows), @intCast(dim), eps);
-        const blas = &self.cublaslt.?;
-        blas.matmulBf16WeightBiasF32Out(&self.ctx, tensorFromCt(output).buffer, normalized, tensors[2].buffer, tensors[3].buffer, cublasLtWorkspace(self), rows, dim, 3 * dim) catch |err| switch (err) {
-            error.CublasLtUnsupported => {
-                cb.free(output);
-                return null;
-            },
+        var output = try OwnedF32Output.alloc2(self, rows, 3 * dim, try checkedMul(rows, 3 * dim));
+        defer output.deinit();
+        var projection = self.cublaslt.?.preflightUntunedDense(&self.ctx, .{ .precision = .bf16, .with_bias = true, .rows = rows, .in_dim = dim, .out_dim = 3 * dim }, .{ .dst = output.buffer, .input = normalized, .weight = tensors[2].buffer, .bias = tensors[3].buffer, .workspace = cublasLtWorkspace(self) }) catch |err| switch (err) {
+            error.CublasLtUnsupported => return null,
             else => return err,
         };
+        defer projection.deinit();
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+        try self.lighton_vision_fused.norm(&self.ctx, .{ normalized.ptr, input.buffer.ptr, tensors[0].buffer.ptr, tensors[1].buffer.ptr }, @intCast(rows), @intCast(dim), eps);
+        try projection.submit(&self.ctx);
         self.stats.launch_norm += 1;
         self.stats.launch_norm_layer += 1;
         self.stats.launch_linear += 1;
         self.stats.bf16_cublaslt_linear_calls += 1;
         self.lighton_vision_norm_qkv_calls += 1;
         self.lighton_vision_bias_epilogue_calls += 1;
-        return output;
+        return output.intoTensor();
     }
 
     pub fn lightOnVisionMlp(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize, eps: f32) !?CT {
@@ -5312,43 +5311,48 @@ pub const CudaCompute = struct {
             try ensureCount(tensor, n);
         }
         try self.lighton_vision_fused.init(&self.ctx);
-        var normalized = try allocDeviceBuffer(self, count * 2);
-        defer releaseDeviceBuffer(self, &normalized);
-        var activated = try allocDeviceBuffer(self, wide * 2);
-        defer releaseDeviceBuffer(self, &activated);
-        const output = (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(dim) })).?;
-        errdefer cb.free(output);
-        const dst = tensorFromCt(output).buffer;
-        const blas = &(self.cublaslt orelse return null);
+        const epilogue = @import("projection_epilogues_bf16.zig");
+        const fused_up = epilogue.supported(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, dim, hidden);
+        const fused_down = epilogue.supportedDown(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, dim, hidden, false);
+        const layout = try @import("dense_ffn_workspace.zig").GeluWorkspace.init(count, wide, fused_up, false);
+        var scratch = try allocOperationScratch(self, layout.bytes);
+        defer releaseDeviceBuffer(self, &scratch);
+        const normalized = try layout.normalized.view(scratch);
+        const activated = try layout.activated.view(scratch);
+        const projected = try layout.projected.view(scratch);
+        var output = try OwnedF32Output.alloc2(self, rows, dim, count);
+        defer output.deinit();
+        const dst = output.buffer;
+        const blas = &self.cublaslt.?;
+        const workspace = cublasLtWorkspace(self);
+        var up = if (fused_up) null else blas.preflightUntunedDense(&self.ctx, .{ .precision = .bf16, .rows = rows, .in_dim = dim, .out_dim = hidden }, .{ .dst = projected, .input = normalized, .weight = tensors[2].buffer, .workspace = workspace }) catch |err| switch (err) {
+            error.CublasLtUnsupported => return null,
+            else => return err,
+        };
+        defer if (up) |*plan| plan.deinit();
+        var down = if (fused_down) null else blas.preflightUntunedDense(&self.ctx, .{ .precision = .bf16, .rows = rows, .in_dim = hidden, .out_dim = dim }, .{ .dst = dst, .input = activated, .weight = tensors[4].buffer, .workspace = workspace }) catch |err| switch (err) {
+            error.CublasLtUnsupported => return null,
+            else => return err,
+        };
+        defer if (down) |*plan| plan.deinit();
+        // All optional vendor selections precede submission. After norm the
+        // original arithmetic either finishes once or propagates its error.
+        errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
         try self.lighton_vision_fused.norm(&self.ctx, .{ normalized.ptr, input.buffer.ptr, tensors[0].buffer.ptr, tensors[1].buffer.ptr }, @intCast(rows), @intCast(dim), eps);
-        if (@import("projection_epilogues_bf16.zig").supported(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, dim, hidden)) {
-            try self.lighton_vision_up.run(&self.ctx, .{ .input = normalized, .weight = tensors[2].buffer, .bias = tensors[3].buffer, .output = activated, .rows = rows, .hidden = dim, .wide = hidden, .round_before_gelu = false });
-        } else {
-            var projected = try allocDeviceBuffer(self, wide * 4);
-            defer releaseDeviceBuffer(self, &projected);
-            blas.matmulBf16WeightF32Out(&self.ctx, projected, normalized, tensors[2].buffer, cublasLtWorkspace(self), rows, dim, hidden) catch |err| switch (err) {
-                error.CublasLtUnsupported => {
-                    cb.free(output);
-                    return null;
-                },
-                else => return err,
-            };
+        if (up) |*plan| {
+            try plan.submit(&self.ctx);
             try self.lighton_vision_fused.gelu(&self.ctx, .{ activated.ptr, projected.ptr, tensors[3].buffer.ptr }, @intCast(wide), @intCast(hidden));
-        }
-        if (@import("projection_epilogues_bf16.zig").supportedDown(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, dim, hidden, false)) {
-            try self.lighton_vision_down.run(&self.ctx, .{ .input = activated, .weight = tensors[4].buffer, .bias = tensors[5].buffer, .residual = input.buffer, .output = dst, .rows = rows, .hidden = dim, .wide = hidden, .bf16_io = false });
         } else {
-            blas.matmulBf16WeightF32Out(&self.ctx, dst, activated, tensors[4].buffer, cublasLtWorkspace(self), rows, hidden, dim) catch |err| switch (err) {
-                error.CublasLtUnsupported => {
-                    cb.free(output);
-                    return null;
-                },
-                else => return err,
-            };
+            try self.lighton_vision_up.run(&self.ctx, .{ .input = normalized, .weight = tensors[2].buffer, .bias = tensors[3].buffer, .output = activated, .rows = rows, .hidden = dim, .wide = hidden, .round_before_gelu = false });
+        }
+        if (down) |*plan| {
+            try plan.submit(&self.ctx);
             try self.lighton_vision_fused.residual(&self.ctx, .{ dst.ptr, dst.ptr, tensors[5].buffer.ptr, input.buffer.ptr }, @intCast(count), @intCast(dim));
+        } else {
+            try self.lighton_vision_down.run(&self.ctx, .{ .input = activated, .weight = tensors[4].buffer, .bias = tensors[5].buffer, .residual = input.buffer, .output = dst, .rows = rows, .hidden = dim, .wide = hidden, .bf16_io = false });
         }
         self.lighton_vision_fused.calls += 1;
-        return output;
+        return output.intoTensor();
     }
 
     pub fn florenceBartFfn(cb: *const ops.ComputeBackend, input_ct: CT, weights: [6]CT, rows: usize, dim: usize, hidden: usize) !?CT {
@@ -5372,30 +5376,25 @@ pub const CudaCompute = struct {
             try ensureCount(tensor, n);
         }
         try self.florence_fused.init(&self.ctx);
-        const staged = try acquireF16ActivationForCublasLt(self, input, rows, dim) orelse return null;
-        var projected = try allocDeviceBuffer(self, wide * 4);
-        defer releaseDeviceBuffer(self, &projected);
-        var activated = try allocDeviceBuffer(self, wide * 2);
-        defer releaseDeviceBuffer(self, &activated);
-        var biased = try allocDeviceBuffer(self, count * 4);
-        defer releaseDeviceBuffer(self, &biased);
-        const output = (try allocUninitF32ShapeOp(self, &.{ @intCast(rows), @intCast(dim) })).?;
-        errdefer cb.free(output);
-        const blas = &(self.cublaslt orelse return null);
+        if (!canUseF16TensorCoreWeights(self)) return null;
+        const layout = try @import("dense_ffn_workspace.zig").GeluWorkspace.init(count, wide, false, true);
+        var scratch = try allocOperationScratch(self, layout.bytes);
+        defer releaseDeviceBuffer(self, &scratch);
+        const staged = try layout.normalized.view(scratch);
+        const projected = try layout.projected.view(scratch);
+        const activated = try layout.activated.view(scratch);
+        const biased = try layout.biased.view(scratch);
+        var output = try OwnedF32Output.alloc2(self, rows, dim, count);
+        defer output.deinit();
+        const blas = &self.cublaslt.?;
         const workspace = cublasLtWorkspace(self);
         var first = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f16, .with_bias = true, .rows = rows, .in_dim = dim, .out_dim = hidden }, .{ .dst = projected, .input = staged, .weight = tensors[0].buffer, .bias = tensors[1].buffer, .workspace = workspace }) catch |err| switch (err) {
-            error.CublasLtUnsupported => {
-                cb.free(output);
-                return null;
-            },
+            error.CublasLtUnsupported => return null,
             else => return err,
         };
         defer first.deinit();
         var second = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f16, .with_bias = true, .rows = rows, .in_dim = hidden, .out_dim = dim }, .{ .dst = biased, .input = activated, .weight = tensors[2].buffer, .bias = tensors[3].buffer, .workspace = workspace }) catch |err| switch (err) {
-            error.CublasLtUnsupported => {
-                cb.free(output);
-                return null;
-            },
+            error.CublasLtUnsupported => return null,
             else => return err,
         };
         defer second.deinit();
@@ -5406,9 +5405,9 @@ pub const CudaCompute = struct {
         try first.submit(&self.ctx);
         try self.florence_fused.runGelu(&self.ctx, activated.ptr, projected.ptr, @intCast(wide));
         try second.submit(&self.ctx);
-        try self.kernels.launchAddLayerNormF32(&self.ctx, tensorFromCt(output).buffer, input.buffer, biased, tensors[4].buffer, tensors[5].buffer, rows, dim, 1e-5);
+        try self.kernels.launchAddLayerNormF32(&self.ctx, output.buffer, input.buffer, biased, tensors[4].buffer, tensors[5].buffer, rows, dim, 1e-5);
         self.florence_bart_ffn_calls += 1;
-        return output;
+        return output.intoTensor();
     }
 
     pub fn lightOnProjectionFusionEnabled(cb: *const ops.ComputeBackend) bool {
@@ -5551,12 +5550,12 @@ pub const CudaCompute = struct {
         try ensureCount(wt[3], hidden);
         try ensureCount(wt[4], try checkedMul(dim, hidden));
         try self.florence_fused.init(&self.ctx);
-        var normalized = try allocDeviceBuffer(self, try checkedMul(count, 2));
-        defer releaseDeviceBuffer(self, &normalized);
-        var projected = try allocDeviceBuffer(self, try checkedMul(wide, 4));
-        defer releaseDeviceBuffer(self, &projected);
-        var activated = try allocDeviceBuffer(self, try checkedMul(wide, 2));
-        defer releaseDeviceBuffer(self, &activated);
+        const layout = try @import("dense_ffn_workspace.zig").GeluWorkspace.init(count, wide, false, false);
+        var scratch = try allocOperationScratch(self, layout.bytes);
+        defer releaseDeviceBuffer(self, &scratch);
+        const normalized = try layout.normalized.view(scratch);
+        const projected = try layout.projected.view(scratch);
+        const activated = try layout.activated.view(scratch);
         var output = try OwnedF32Output.alloc2(self, rows, dim, count);
         defer output.deinit();
         const workspace = cublasLtWorkspace(self);
@@ -18626,14 +18625,7 @@ const ScopedBufferRole = enum { tensor, operation_scratch };
 fn allocOperationScratch(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuffer {
     if (len == 0) return .{};
     if (self.execution_scope) |scope| return allocScopedDeviceBuffer(self, scope, len, .operation_scratch);
-    if (self.gemma4_request_replay_capacity != null and self.temp_arena_planner.observing) {
-        // The enclosing operation owns this loan through its last stream use.
-        // A nested operation needs independent space until the outer release.
-        while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-        defer self.temp_buffer_mutex.unlock();
-        if (try borrowDecoderReplayScratchLocked(self, .operation, len, len)) |span| return span;
-    }
-    return allocDeviceBufferOrdinary(self, len);
+    return allocDeviceBufferWithRole(self, len, .required, .operation_scratch);
 }
 
 fn allocScopedDeviceBuffer(self: *CudaCompute, scope: *@import("../../execution/stream_workspace.zig").Scope, len: usize, comptime role: ScopedBufferRole) !buffer_mod.DeviceBuffer {
@@ -18662,11 +18654,18 @@ fn allocDeviceBufferOrdinary(self: *CudaCompute, len: usize) !buffer_mod.DeviceB
 const TempAllocPolicy = enum { required, optional, scoped };
 
 fn allocDeviceBufferOrdinaryWithPolicy(self: *CudaCompute, len: usize, policy: TempAllocPolicy) !buffer_mod.DeviceBuffer {
+    return allocDeviceBufferWithRole(self, len, policy, .tensor);
+}
+
+fn allocDeviceBufferWithRole(self: *CudaCompute, len: usize, policy: TempAllocPolicy, comptime role: ScopedBufferRole) !buffer_mod.DeviceBuffer {
     const lock_sample = self.temp_scan_profile.beginLock(0);
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
     if (self.temp_scan_profile.enabled) self.temp_scan_profile.sections[2].operations += 1;
     if (lock_sample) |sample| self.temp_scan_profile.end(2, sample, 0);
+    if (role == .operation_scratch and self.temp_arena_planner.observing) {
+        if (try borrowDecoderReplayScratchLocked(self, .operation, len, len)) |span| return span;
+    }
     const seq = self.temp_trace_seq;
     const capture_requires_pinned = self.debug_cuda_graph_capture_active and cudaEffectiveTempSlotPeriod(self) != 0;
     // Optional and scoped scratch must not shift legacy graph slot numbering.
@@ -28386,15 +28385,22 @@ fn retireDecoderReplayScratch(self: *CudaCompute) !void {
 
 // Commands on the decode stream may share a stable address once its final
 // consumer is queued. Nested loans are disjoint; no published bank grows.
+fn decoderCommandWorkspaceEnabled(self: *const CudaCompute) bool {
+    if (self.gemma4_request_replay_disabled or self.execution_scope != null or self.temp_slot_config.configured_period != 0) return false;
+    // A qualified request can reserve its declared commands during prefill.
+    // Other decoders acquire the same banks only after their own numerical
+    // loop enters a live replay boundary. Fixed ordinal plans stay exact.
+    return self.gemma4_request_replay_capacity != null or
+        (self.temp_slot_config.autoplan_enabled and self.temp_arena_planner.observing and !self.temp_arena_planner.disabled);
+}
+
 fn borrowDecoderReplayScratch(self: *CudaCompute, role: DecoderReplayScratch.Role, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
-    if (self.gemma4_request_replay_capacity == null) return null;
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
     return borrowDecoderReplayScratchLocked(self, role, bytes, reserve_bytes);
 }
 fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScratch.Role, bytes: usize, reserve_bytes: usize) !?buffer_mod.DeviceBuffer {
-    if (self.gemma4_request_replay_capacity == null or self.gemma4_request_replay_disabled or
-        self.execution_scope != null or self.temp_slot_config.configured_period != 0 or bytes == 0 or reserve_bytes < bytes) return null;
+    if (!decoderCommandWorkspaceEnabled(self) or bytes == 0 or reserve_bytes < bytes) return null;
     const storage = &self.decoder_replay_scratch;
     var best: ?usize = null;
     var fits_current: ?usize = null;
@@ -45643,7 +45649,8 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     if (comptime !cuda_enabled) return error.SkipZigTest;
     var compute = try CudaCompute.testing.init(std.testing.allocator);
     defer compute.deinit();
-    compute.gemma4_request_replay_capacity = 128;
+    compute.gemma4_request_replay_capacity = null;
+    compute.temp_slot_config.autoplan_enabled = true;
     compute.temp_arena_planner.observing = true;
     compute.temp_slot_config.configured_period = 0;
     var outer = try allocOperationScratch(&compute, 256);

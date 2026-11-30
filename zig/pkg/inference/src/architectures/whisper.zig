@@ -1012,7 +1012,10 @@ pub const CacheGeometry = struct {
 /// bank, including when a row view survives the handle that produced it.
 const CachePair = struct {
     fn request(cb: *const ComputeBackend, plane_bytes: usize) ?ops.physical_storage.Request {
-        if (cb.kind() != .metal and cb.kind() != .cuda) return null;
+        switch (cb.kind()) {
+            .native, .metal, .cuda => {},
+            else => return null,
+        }
         const kernels = cb.vtable.kernels orelse return null;
         if (!kernels.accepts(cb.vtable) or kernels.physical_storage_policy == null or kernels.physicalTensorView == null) return null;
         return ops.physical_storage.KvPair.request(plane_bytes);
@@ -1227,8 +1230,14 @@ pub const PreparedSingleToken = struct {
         schedule: *schedule_mod.Schedule,
         token_node: NodeId,
         position_node: NodeId,
-        tokens: []i64,
-        positions: []i64,
+        inputs: []i64,
+
+        fn tokens(self: Initial) []i64 {
+            return self.inputs[0 .. self.inputs.len / 2];
+        }
+        fn positions(self: Initial) []i64 {
+            return self.inputs[self.inputs.len / 2 ..];
+        }
     };
     const Authored = struct { schedule: *schedule_mod.Schedule, token_node: NodeId, position_node: NodeId };
     pub const SpecSource = struct {
@@ -1515,37 +1524,23 @@ pub const PreparedSingleToken = struct {
     pub fn initInitial(self: *PreparedSingleToken, config: Config, rows: usize, weights: *const PreparedDecoderWeights, preparation: ?*schedule_mod.Preparation, query_rows: usize, spec: *const schedule_mod.ProgramSpec, storage: ?*schedule_mod.ProgramSpecStorage) !void {
         if (self.initial != null or !supportsInitialRows(config, query_rows) or query_rows > self.position_rows) return error.UnsupportedDenseSchedule;
         if (spec.phase != .initial or spec.geometry.query_rows != query_rows) return error.DenseDefinitionChanged;
-        const tokens = try self.allocator.alloc(i64, query_rows);
-        errdefer self.allocator.free(tokens);
-        const positions = try self.allocator.alloc(i64, query_rows);
-        errdefer self.allocator.free(positions);
-        @memset(tokens, 0);
-        for (positions, 0..) |*position, i| position.* = @intCast(i);
+        const inputs = try self.allocator.alloc(i64, try cacheMul(usize, query_rows, 2));
+        errdefer self.allocator.free(inputs);
+        @memset(inputs[0..query_rows], 0);
+        for (inputs[query_rows..], 0..) |*position, i| position.* = @intCast(i);
         const phase = try authorPhase(&self.backend, self.source_data, self.allocator, config, rows, weights, self.self_slabs, preparation, spec, storage);
-        self.initial = .{ .schedule = phase.schedule, .token_node = phase.token_node, .position_node = phase.position_node, .tokens = tokens, .positions = positions };
-    }
-    fn bindInitial(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
-        const phase = if (self.initial) |*value| value else return error.UnsupportedDenseSchedule;
-        const Tensor = @import("../backends/tensor.zig").Tensor;
-        const shape = [_]i64{@intCast(phase.tokens.len)};
-        var tokens = Tensor{ .allocator = self.allocator, .name = "decoder.initial.tokens", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(phase.tokens), .owns_data = false, .owns_shape = false };
-        var positions = Tensor{ .allocator = self.allocator, .name = "decoder.initial.positions", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(phase.positions), .owns_data = false, .owns_shape = false };
-        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = phase.token_node, .value = &tokens }, .{ .node_id = phase.position_node, .value = &positions } };
-        if (enter) try phase.schedule.enter(capability, current, &inputs) else {
-            const frame = phase.schedule.frame orelse return error.DenseScheduleNotEntered;
-            for (try frame.rebindProgramHostInputs(&inputs)) |input| phase.schedule.values[input.node_id] = input.value;
-        }
+        self.initial = .{ .schedule = phase.schedule, .token_node = phase.token_node, .position_node = phase.position_node, .inputs = inputs };
     }
     fn beginInitial(self: *PreparedSingleToken, tokens: []const i64) !?*schedule_mod.Schedule {
         const phase = if (self.initial) |*value| value else return null;
         // A truthful declaration is a routing hint, never permission to change
         // token shape or replay numerical work. Mismatches keep ordinary math.
-        if (phase.tokens.len != tokens.len) return null;
+        if (phase.tokens().len != tokens.len) return null;
         for (tokens) |token| if (token < 0 or @as(u64, @intCast(token)) >= self.token_rows) return error.InvalidTensorShape;
         if (tokens.len > self.position_rows) return error.InvalidTensorShape;
         try phase.schedule.beforeHostInputReuse();
-        @memcpy(phase.tokens, tokens);
-        try self.bindInitial(null, .{}, false);
+        @memcpy(phase.tokens(), tokens);
+        try self.bindInputs(phase, null, .{}, false);
         phase.schedule.cursor = 0;
         return phase.schedule;
     }
@@ -1553,20 +1548,22 @@ pub const PreparedSingleToken = struct {
         try self.schedule.beginExecution(current);
         if (self.initial) |phase| try phase.schedule.beginExecution(current);
     }
-    fn bindInputs(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
+    fn bindInputs(self: *PreparedSingleToken, initial: ?*const Initial, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context, enter: bool) !void {
+        const phase = if (initial) |p| Authored{ .schedule = p.schedule, .token_node = p.token_node, .position_node = p.position_node } else Authored{ .schedule = self.schedule, .token_node = self.token_node, .position_node = self.position_node };
+        const ids: []i64 = if (initial) |p| p.tokens() else &self.token;
+        const offsets: []i64 = if (initial) |p| p.positions() else &self.position;
+        const shape = [_]i64{@intCast(ids.len)};
         const Tensor = @import("../backends/tensor.zig").Tensor;
-        var token = Tensor{ .allocator = self.allocator, .name = "decoder.token", .dtype = .i64, .shape = &.{1}, .data = std.mem.asBytes(&self.token), .owns_data = false, .owns_shape = false };
-        var position = Tensor{ .allocator = self.allocator, .name = "decoder.position", .dtype = .i64, .shape = &.{1}, .data = std.mem.asBytes(&self.position), .owns_data = false, .owns_shape = false };
-        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = self.token_node, .value = &token }, .{ .node_id = self.position_node, .value = &position } };
-        if (enter) try self.schedule.enter(capability, current, &inputs) else {
-            const frame = self.schedule.frame orelse return error.DenseScheduleNotEntered;
-            const bound = try frame.rebindProgramHostInputs(&inputs);
-            for (bound) |input| self.schedule.values[input.node_id] = input.value;
-        }
+        var tokens = Tensor{ .allocator = self.allocator, .name = if (initial != null) "decoder.initial.tokens" else "decoder.token", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(ids), .owns_data = false, .owns_shape = false };
+        var positions = Tensor{ .allocator = self.allocator, .name = if (initial != null) "decoder.initial.positions" else "decoder.position", .dtype = .i64, .shape = &shape, .data = std.mem.sliceAsBytes(offsets), .owns_data = false, .owns_shape = false };
+        const inputs = [_]@import("../execution/host_ingress.zig").Input{ .{ .node_id = phase.token_node, .value = &tokens }, .{ .node_id = phase.position_node, .value = &positions } };
+        if (enter) return phase.schedule.enter(capability, current, &inputs);
+        const frame = phase.schedule.frame orelse return error.DenseScheduleNotEntered;
+        for (try frame.rebindProgramHostInputs(&inputs)) |input| phase.schedule.values[input.node_id] = input.value;
     }
     pub fn prepareInto(self: *PreparedSingleToken, capability: ?@import("../execution/storage_admission.zig").Capability, current: @import("../execution/cleanup_context.zig").Context) !void {
-        try self.bindInputs(capability, current, true);
-        if (self.initial != null) try self.bindInitial(capability, current, true);
+        try self.bindInputs(null, capability, current, true);
+        if (self.initial) |*initial| try self.bindInputs(initial, capability, current, true);
     }
     fn beginStep(self: *PreparedSingleToken, token: i64, position: usize) !void {
         // Generic gather permits normalized negative indices; original embedding
@@ -1575,15 +1572,14 @@ pub const PreparedSingleToken = struct {
         try self.schedule.beforeHostInputReuse();
         self.token[0] = token;
         self.position[0] = std.math.cast(i64, position) orelse return error.SequenceTooLong;
-        try self.bindInputs(null, .{}, false);
+        try self.bindInputs(null, null, .{}, false);
         self.schedule.cursor = 0;
     }
     pub fn retireInitial(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {
         const phase = self.initial orelse return;
         self.initial = null;
         phase.schedule.deinit(current);
-        self.allocator.free(phase.tokens);
-        self.allocator.free(phase.positions);
+        self.allocator.free(phase.inputs);
     }
 
     pub fn deinit(self: *PreparedSingleToken, current: @import("../execution/cleanup_context.zig").Context) void {

@@ -1105,6 +1105,7 @@ const Buf = struct {
     whole_named_weight: bool = false,
     weight_retirement: ?*WeightRetirement = null,
     dense_storage: ?*DenseStorage = null,
+    writable_kv_plane: bool = false,
     physical_lease: ?*ops.physical_storage.Lease = null,
     retained_host_root: bool = false,
     // Private synchronous host Source fallback only. One original owning Buf
@@ -41000,10 +41001,14 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
 }
 
 fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usize, rows: usize, cols: usize) anyerror!bool {
-    _ = ctx;
     const target = toBuf(dst);
     // Never mutate immutable weight storage, strided views or shared aliases.
-    if (!target.owned or target.source_tensor != null or target.view_strides != null or target.weight_handle != null or
+    const writable_plane = if (target.physical_lease) |lease|
+        target.writable_kv_plane and lease.backend.ptr == ctx and lease.usage == .kv_state and
+            !lease.isReadOnly() and target.tensor_refs.load(.acquire) == 1
+    else
+        false;
+    if ((!target.owned and !writable_plane) or target.source_tensor != null or target.view_strides != null or target.weight_handle != null or
         (target.dense_storage != null and target.dense_storage.?.references.load(.acquire) != 1)) return error.InvalidTensorShape;
     const source = try getDataChecked(src);
     const region = kernel_geometry.RowCopy.init(target.data.len, source.len, dst_row, src_row, rows, cols) catch |err| switch (err) {
@@ -41014,6 +41019,34 @@ fn copyRows2DOp(ctx: *anyopaque, dst: CT, dst_row: usize, src: CT, src_row: usiz
     const input = source[region.source..][0..region.elements];
     if (@intFromPtr(output.ptr) > @intFromPtr(input.ptr)) std.mem.copyBackwards(f32, output, input) else std.mem.copyForwards(f32, output, input);
     return true;
+}
+
+test "Native KV pair writes disjoint original planes and retains held row views" {
+    const a = std.testing.allocator;
+    var store = WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer store.deinitOwned();
+    var compute = NativeCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const pair = (try ops.physical_storage.KvPair.allocate(a, cb, &.{ 2, 2 }, .f32, ops.physical_storage.KvPair.request(16).?)).?;
+    var key: ?CT = pair.k;
+    defer if (key) |value| cb.free(value);
+    defer cb.free(pair.v);
+    try std.testing.expectEqual(toBuf(pair.k).physical_lease, toBuf(pair.v).physical_lease);
+    try std.testing.expect((try physicalTensorViewOp(&compute, .{ .storage = toBuf(pair.k).physical_lease.?, .shape = &.{ 2, 2 }, .kv_plane = true })) == null);
+    const row = try cb.fromFloat32Shape(&.{ 7, 9 }, &.{ 1, 2 });
+    defer cb.free(row);
+    try std.testing.expect(try cb.copyRows2D(a, pair.k, 0, row, 0, 1, 2));
+    const held = try cb.sliceRows2D(a, pair.k, 0, 1, 2);
+    defer cb.free(held);
+    try std.testing.expectError(error.InvalidTensorShape, cb.copyRows2D(a, held, 0, row, 0, 1, 2));
+    try std.testing.expectError(error.InvalidTensorShape, cb.copyRows2D(a, pair.k, 0, row, 0, 1, 2));
+    cb.free(pair.k);
+    key = null;
+    try std.testing.expect(try cb.copyRows2D(a, pair.v, 1, row, 0, 1, 2));
+    const retained = try cb.toFloat32(held, a);
+    defer a.free(retained);
+    try std.testing.expectEqualSlices(f32, &.{ 7, 9 }, retained);
 }
 
 fn concatRows2DOp(ctx: *anyopaque, a: CT, b: CT, rows_a: usize, rows_b: usize, cols: usize) anyerror!CT {
@@ -53464,6 +53497,9 @@ fn denseStorageOwnership(comptime capture: bool, tensor: CT, view: *const Buf, r
 }
 
 fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) anyerror!?CT {
+    // After publication all aliases must retain the original plane, so its
+    // writer can observe them via tensor_refs before modifying any rows.
+    if (request.storage.kv_planes_published) return null;
     if (request.storage.backend.ptr != ctx or !isCanonicalVTable(request.storage.backend.vtable)) return error.ForeignPhysicalExecutionScope;
     if (request.byte_offset != 0 and (request.dtype != .f32 or request.layout_source != null)) return null;
     const self: *NativeCompute = @ptrCast(@alignCast(ctx));
@@ -53494,10 +53530,13 @@ fn physicalTensorViewOp(ctx: *anyopaque, request: ops.physical_storage.View) any
     const available = @min(source.data.len, request.storage.byte_size / @sizeOf(f32));
     const start = request.byte_offset / @sizeOf(f32);
     if (request.byte_offset % @sizeOf(f32) != 0 or start > available or count > available - start) return error.InvalidShape;
+    if (request.kv_plane and (request.storage.usage != .kv_state or request.storage.isReadOnly() or
+        available % 2 != 0 or count != available / 2 or (start != 0 and start != count))) return error.InvalidPhysicalStorageReservation;
     const view = try self.makeBuf(source.data[start..][0..count], false);
     errdefer freeTensor(self, view);
     _ = try self.withLogicalShape(view, shape[0..request.shape.len]);
     request.storage.retain();
+    toBuf(view).writable_kv_plane = request.kv_plane;
     toBuf(view).physical_lease = request.storage;
     return view;
 }

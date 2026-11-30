@@ -1014,9 +1014,11 @@ pub const MetalPartitionGraphPlan = struct {
 };
 
 /// Physical backing for compatibility output hints. The caller selects the
-/// retirement boundary and owns graph liveness. Each allocation ID owns one CT.
+/// retirement boundary. Escaping views retain the same physical lease.
 const OutputBufferPool = struct {
-    const Bank = struct { tensor: ?CT = null, bytes: u64 = 0 };
+    const Lease = ops_mod.physical_storage.Lease;
+    const Bank = struct { lease: ?*Lease = null, bytes: u64 = 0, chunk_output: NodeId = null_node };
+    allocator: std.mem.Allocator = undefined,
     banks: []Bank = &.{},
     built: bool = false,
     allocations: u64 = 0,
@@ -1029,20 +1031,20 @@ const OutputBufferPool = struct {
     fn init(allocator: std.mem.Allocator, count: usize) !OutputBufferPool {
         const banks = try allocator.alloc(Bank, count);
         @memset(banks, .{});
-        return .{ .banks = banks, .built = true };
+        return .{ .allocator = allocator, .banks = banks, .built = true };
     }
 
-    fn release(self: *OutputBufferPool, cb: *const ComputeBackend, bank: *Bank) u64 {
-        const tensor = bank.tensor orelse return 0;
+    fn release(self: *OutputBufferPool, bank: *Bank) u64 {
+        const lease = bank.lease orelse return 0;
         const bytes = bank.bytes;
-        cb.free(tensor);
+        lease.release();
         bank.* = .{};
         self.live_bytes -= bytes;
         return bytes;
     }
 
-    fn deinit(self: *OutputBufferPool, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        for (self.banks) |*bank| _ = self.release(cb, bank);
+    fn deinit(self: *OutputBufferPool, allocator: std.mem.Allocator) void {
+        for (self.banks) |*bank| _ = self.release(bank);
         allocator.free(self.banks);
         self.* = .{};
     }
@@ -1063,34 +1065,50 @@ const OutputBufferPool = struct {
         return .{ .slot = slot, .bytes = bytes, .capacity = alloc.byte_size };
     }
 
-    fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, id: buffer_plan_mod.AllocationId, bytes: u64, comptime budget: fn () u64) ?CT {
-        if (id >= self.banks.len) return null;
+    fn ensureBuffer(self: *OutputBufferPool, cb: *const ComputeBackend, id: buffer_plan_mod.AllocationId, bytes: u64, comptime budget: fn () u64) ?*Lease {
+        if (comptime !build_options.enable_metal) return null;
+        if (id >= self.banks.len or !metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) return null;
         const bank = &self.banks[id];
-        if (bank.tensor) |tensor| if (bank.bytes == bytes) {
-            self.reuse_hits += 1;
-            return tensor;
-        };
+        if (bank.lease) |existing| {
+            // An alias can outlive the partition or be held by another
+            // request. Logical slot reuse alone cannot authorize a write.
+            if (!existing.unique()) {
+                self.spill_bytes += bytes;
+                return null;
+            }
+            if (existing.byte_size == bytes) {
+                self.reuse_hits += 1;
+                return existing;
+            }
+        }
+        const bound = ops_mod.physical_storage.reservationBytes(cb.*, .{ .byte_size = bytes }) catch return null;
         const limit = budget();
-        if (limit != 0 and (bytes > limit or self.live_bytes - bank.bytes > limit - bytes)) {
+        if (limit != 0 and (bound > limit or self.live_bytes - bank.bytes > limit - bound)) {
             self.budget_declines += 1;
             self.spill_bytes += bytes;
             return null;
         }
-        _ = self.release(cb, bank);
-        const tensor = metal_compute_mod.MetalCompute.poolAllocateOutputCt(cb, @intCast(bytes)) catch {
+        _ = self.release(bank);
+        const lease = (Lease.create(self.allocator, cb.*, bytes) catch null) orelse {
             self.spill_bytes += bytes;
             return null;
         };
-        bank.* = .{ .tensor = tensor, .bytes = bytes };
+        const actual = lease.backing_byte_size orelse bound;
+        if (actual > bound) {
+            lease.release();
+            self.spill_bytes += bytes;
+            return null;
+        }
+        bank.* = .{ .lease = lease, .bytes = actual };
         self.allocations += 1;
-        self.live_bytes += bytes;
+        self.live_bytes += actual;
         self.peak_bytes = @max(self.peak_bytes, self.live_bytes);
-        return tensor;
+        return lease;
     }
 
     fn allocationCount(self: *const OutputBufferPool) usize {
         var count: usize = 0;
-        for (self.banks) |bank| if (bank.tensor != null) {
+        for (self.banks) |bank| if (bank.lease != null) {
             count += 1;
         };
         return count;
@@ -1106,30 +1124,35 @@ test "Metal compatibility output banks preserve live views through reuse budget 
     defer gpu.deinit(a);
     const cb = gpu.computeBackend();
     var pool = try OutputBufferPool.init(a, 2);
-    defer pool.deinit(a, &cb);
+    defer pool.deinit(a);
+    const unit = 64 * 1024;
     const limit = struct {
         fn bytes() u64 {
-            return 128;
+            return 2 * unit;
         }
     }.bytes;
-    const first = pool.ensureBuffer(&cb, 0, 64, limit) orelse return error.ExpectedMetalBank;
-    const view = try viewCtForShape(&cb, first, Shape.init(.f32, &.{16}));
-    defer cb.free(view);
-    _ = pool.ensureBuffer(&cb, 1, 64, limit) orelse return error.ExpectedMetalBank;
-    try std.testing.expect(pool.ensureBuffer(&cb, 0, 96, limit) == null);
-    try std.testing.expectEqual(first, pool.ensureBuffer(&cb, 0, 64, limit).?);
-    try std.testing.expectEqual(@as(u64, 64), pool.release(&cb, &pool.banks[1]));
-    _ = pool.ensureBuffer(&cb, 0, 96, limit) orelse return error.ExpectedMetalBank;
-    try std.testing.expectEqual(@as(u64, 128), pool.peak_bytes);
-    try std.testing.expectEqual(@as(u64, 96), pool.live_bytes);
-    try std.testing.expectEqual(@as(u64, 96), pool.spill_bytes);
+    const first = pool.ensureBuffer(&cb, 0, unit, limit) orelse return error.ExpectedMetalBank;
+    const view = try viewCtForShape(&cb, first, Shape.init(.f32, &.{unit / 4}));
+    var held: ?CT = view;
+    defer if (held) |value| cb.free(value);
+    _ = pool.ensureBuffer(&cb, 1, unit, limit) orelse return error.ExpectedMetalBank;
+    try std.testing.expect(pool.ensureBuffer(&cb, 0, unit, limit) == null);
+    const read = try cb.toFloat32(view, a);
+    defer a.free(read);
+    try std.testing.expectEqual(@as(usize, unit / 4), read.len);
+    cb.free(view);
+    held = null;
+    try std.testing.expectEqual(first, pool.ensureBuffer(&cb, 0, unit, limit).?);
+    try std.testing.expect(pool.ensureBuffer(&cb, 0, 2 * unit, limit) == null);
+    try std.testing.expectEqual(@as(u64, unit), pool.release(&pool.banks[1]));
+    _ = pool.ensureBuffer(&cb, 0, 2 * unit, limit) orelse return error.ExpectedMetalBank;
+    try std.testing.expectEqual(@as(u64, 2 * unit), pool.peak_bytes);
+    try std.testing.expectEqual(@as(u64, 2 * unit), pool.live_bytes);
+    try std.testing.expectEqual(@as(u64, 3 * unit), pool.spill_bytes);
     try std.testing.expectEqual(@as(u64, 1), pool.reuse_hits);
     try std.testing.expectEqual(@as(u64, 1), pool.budget_declines);
     try std.testing.expectEqual(@as(u64, 3), pool.allocations);
     try std.testing.expectEqual(@as(usize, 1), pool.allocationCount());
-    const read = try cb.toFloat32(view, a);
-    defer a.free(read);
-    try std.testing.expectEqual(@as(usize, 16), read.len);
 }
 
 /// Per-execution Metal eager arena. Unlike the persistent slot-bound pool, this
@@ -1277,7 +1300,7 @@ test "Metal output banks require dense F32 destinations and count other graph va
     }
 }
 
-fn viewCtForShape(cb: *const ComputeBackend, storage_ct: CT, shape: Shape) !CT {
+fn viewCtForShape(cb: *const ComputeBackend, lease: *OutputBufferPool.Lease, shape: Shape) !CT {
     const rank = shape.rank();
     if (rank == 0 or rank > ml.graph.shape.max_rank) return error.UnsupportedShape;
     var dims_buf: [ml.graph.shape.max_rank]i32 = undefined;
@@ -1286,7 +1309,8 @@ fn viewCtForShape(cb: *const ComputeBackend, storage_ct: CT, shape: Shape) !CT {
         if (d <= 0) return error.UnsupportedShape;
         dims_buf[ax] = @intCast(d);
     }
-    return metal_compute_mod.MetalCompute.ctFromPoolCtView(cb, storage_ct, dims_buf[0..rank]);
+    const view = cb.vtable.kernels.?.physicalTensorView.?;
+    return (try view(cb.ptr, .{ .storage = lease, .shape = dims_buf[0..rank] })) orelse error.UnsupportedShape;
 }
 
 const OutputHintSource = enum {
@@ -1302,7 +1326,6 @@ const OutputHintSource = enum {
 /// references the corresponding buffer-plan allocation.
 const ChunkLocalOutputPool = struct {
     storage: OutputBufferPool = .{},
-    borrowed_nodes: []bool = &.{},
     consumed_hints: u64 = 0,
     unconsumed_hints: u64 = 0,
     alias_conflicts: u64 = 0,
@@ -1310,19 +1333,6 @@ const ChunkLocalOutputPool = struct {
     reset_freed_bytes: u64 = 0,
     discard_freed_bytes: u64 = 0,
     reset_live_carry_values: u64 = 0,
-
-    fn init(self: *ChunkLocalOutputPool, allocator: std.mem.Allocator, allocation_count: usize, value_count: usize) !void {
-        const borrowed = try allocator.alloc(bool, value_count);
-        errdefer allocator.free(borrowed);
-        @memset(borrowed, false);
-        self.* = .{ .storage = try OutputBufferPool.init(allocator, allocation_count), .borrowed_nodes = borrowed };
-    }
-
-    fn deinit(self: *ChunkLocalOutputPool, allocator: std.mem.Allocator, cb: *const ComputeBackend) void {
-        self.storage.deinit(allocator, cb);
-        allocator.free(self.borrowed_nodes);
-        self.* = .{};
-    }
 
     fn outputHintForNode(
         self: *ChunkLocalOutputPool,
@@ -1359,8 +1369,7 @@ const ChunkLocalOutputPool = struct {
             self.storage.spill_bytes += byte_len;
             return null;
         };
-        const node_index: usize = @intCast(node_id);
-        if (node_index < self.borrowed_nodes.len) self.borrowed_nodes[node_index] = true;
+        self.storage.banks[slot.allocation].chunk_output = node_id;
         return view;
     }
 
@@ -1368,57 +1377,22 @@ const ChunkLocalOutputPool = struct {
         self.consumed_hints += 1;
     }
 
-    fn discardUnconsumedHintForNode(
-        self: *ChunkLocalOutputPool,
-        cb: *const ComputeBackend,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        node_id: NodeId,
-    ) void {
+    fn discardUnconsumedHintForNode(self: *ChunkLocalOutputPool, buffer_plan: *const buffer_plan_mod.BufferPlan, node_id: NodeId) void {
         self.unconsumed_hints += 1;
-        const node_index: usize = @intCast(node_id);
-        if (node_index < self.borrowed_nodes.len) self.borrowed_nodes[node_index] = false;
         const slot = buffer_plan.slotForNode(node_id) orelse return;
-        if (slot.allocation == buffer_plan_mod.invalid_allocation) return;
-        const idx: usize = @intCast(slot.allocation);
-        if (idx < self.storage.banks.len) self.discard_freed_bytes += self.storage.release(cb, &self.storage.banks[idx]);
+        if (slot.allocation < self.storage.banks.len) self.discard_freed_bytes += self.storage.release(&self.storage.banks[slot.allocation]);
     }
 
-    fn resetAfterChunk(
-        self: *ChunkLocalOutputPool,
-        allocator: std.mem.Allocator,
-        cb: *const ComputeBackend,
-        buffer_plan: *const buffer_plan_mod.BufferPlan,
-        values: []const ?CT,
-    ) !void {
+    fn resetAfterChunk(self: *ChunkLocalOutputPool, values: []const ?CT) void {
         if (!self.storage.built) return;
         self.reset_count += 1;
-        const live_allocations = try allocator.alloc(bool, self.storage.banks.len);
-        defer allocator.free(live_allocations);
-        @memset(live_allocations, false);
-
-        var live_carry: u64 = 0;
-        for (self.borrowed_nodes, 0..) |*borrowed, raw_id| {
-            if (!borrowed.*) continue;
-            if (raw_id >= values.len or values[raw_id] == null) {
-                borrowed.* = false;
-                continue;
+        for (self.storage.banks) |*bank| {
+            const lease = bank.lease orelse continue;
+            if (lease.unique()) {
+                self.reset_freed_bytes += self.storage.release(bank);
+            } else if (bank.chunk_output < values.len and values[bank.chunk_output] != null) {
+                self.reset_live_carry_values += 1;
             }
-            const slot = buffer_plan.slotForNode(@intCast(raw_id)) orelse {
-                borrowed.* = false;
-                continue;
-            };
-            if (slot.allocation == buffer_plan_mod.invalid_allocation) {
-                borrowed.* = false;
-                continue;
-            }
-            const alloc_index: usize = @intCast(slot.allocation);
-            if (alloc_index < live_allocations.len) live_allocations[alloc_index] = true;
-            live_carry += 1;
-        }
-        self.reset_live_carry_values += live_carry;
-
-        for (self.storage.banks, live_allocations) |*bank, live| {
-            if (!live) self.reset_freed_bytes += self.storage.release(cb, bank);
         }
     }
 
@@ -1694,18 +1668,17 @@ pub const MetalPartitionExecutor = struct {
             view.deinit(self.allocator);
             self.partition_view = null;
         }
-        self.output_pool.deinit(self.allocator, self.backend);
+        self.output_pool.deinit(self.allocator);
         if (self.owned) self.allocator.destroy(self);
     }
 
     fn ensureOutputPool(
         self: *MetalPartitionExecutor,
-        cb: *const ComputeBackend,
         buffer_plan: *const buffer_plan_mod.BufferPlan,
     ) !void {
         const allocation_count = buffer_plan.allocations.len;
         if (self.output_pool.built and self.output_pool.banks.len == allocation_count) return;
-        self.output_pool.deinit(self.allocator, cb);
+        self.output_pool.deinit(self.allocator);
         self.output_pool = try OutputBufferPool.init(self.allocator, allocation_count);
     }
 
@@ -1888,18 +1861,18 @@ pub const MetalPartitionExecutor = struct {
         // Phase-0 slot-bound output pool (persistent executor only). Binds
         // node outputs to fixed device buffers reused across steps.
         const slot_bound_outputs = compatibility_banks and self.owned and cb.kind() == .metal and slotBoundOutputsEnabled();
-        if (slot_bound_outputs) self.ensureOutputPool(cb, buffer_plan) catch {};
+        if (slot_bound_outputs) self.ensureOutputPool(buffer_plan) catch {};
         const eager_arena_outputs = compatibility_banks and self.owned and cb.kind() == .metal and metalEagerArenaEnabled();
         var eager_arena = MetalEagerArena{};
-        defer eager_arena.storage.deinit(allocator, cb);
+        defer eager_arena.storage.deinit(allocator);
         if (eager_arena_outputs) {
             eager_arena.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
         }
         const chunk_local_outputs = compatibility_banks and self.owned and cb.kind() == .metal and chunk_ops > 0 and metalChunkLocalOutputsEnabled();
         var chunk_local_pool = ChunkLocalOutputPool{};
-        defer chunk_local_pool.deinit(allocator, cb);
+        defer chunk_local_pool.storage.deinit(allocator);
         if (chunk_local_outputs) {
-            chunk_local_pool.init(allocator, buffer_plan.allocations.len, values.len) catch {};
+            chunk_local_pool.storage = OutputBufferPool.init(allocator, buffer_plan.allocations.len) catch .{};
         }
         var resident_input_cache = ResidentInputCache{};
         defer resident_input_cache.deinit(allocator, cb);
@@ -2489,7 +2462,7 @@ pub const MetalPartitionExecutor = struct {
                                         );
                                     }
                                     cb.free(hint);
-                                    chunk_local_pool.discardUnconsumedHintForNode(cb, buffer_plan, node_id);
+                                    chunk_local_pool.discardUnconsumedHintForNode(buffer_plan, node_id);
                                 }
                             },
                             .slot_bound_pool => {
@@ -2701,7 +2674,7 @@ pub const MetalPartitionExecutor = struct {
                     stats.metal_frame_chunk_swept_values += swept + if (expired) expired_free_stats.count else 0;
                 }
                 if (chunk_local_outputs) {
-                    try chunk_local_pool.resetAfterChunk(allocator, cb, buffer_plan, values);
+                    chunk_local_pool.resetAfterChunk(values);
                 }
                 try exec_ctx.check();
                 frame_active = try cb.decoderRuntimeBeginFrame();
@@ -22481,7 +22454,11 @@ test "Metal frame boundary promotes a partition export and preserves a foreign o
     try std.testing.expectEqual(@as(usize, 0), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));
     try std.testing.expectEqual(source, values[exported].?);
     // The same data in a recyclable pool has a different custody contract.
-    const view = try metal_compute_mod.MetalCompute.ctFromPoolCtView(&cb, source, &.{2});
+    var resident = (try metal_compute_mod.MetalCompute.retainDenseDeviceTensor(source)) orelse return error.ExpectedDeviceTensor;
+    defer resident.deinit();
+    var external = try metal_tensor_mod.MetalTensor.deviceBorrowedChecked(metal.provider_impl.raw_decode_runtime.?, resident.deviceHandle().?, resident.deviceByteOffset(), resident.deviceByteLen(), &.{2});
+    defer external.deinit();
+    const view = try metal.ctFromRetainedDeviceTensor(&external);
     values[exported] = view;
     defer cb.free(values[exported].?);
     try std.testing.expectEqual(@as(usize, 1), try promoteLiveValuesAcrossFrameBoundary(refs, &cb, &values, &.{ 1, 0 }, exported, 0, 0, .empty, .empty, .{}));

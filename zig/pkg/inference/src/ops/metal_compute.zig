@@ -4963,15 +4963,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.cachedZeroBiasBuf(out_dim);
     }
 
-    /// Persistent output storage for the compatibility graph executor.
-    pub fn poolAllocateOutputCt(cb: *const ops.ComputeBackend, byte_len: usize) !CT {
-        if (!isCanonicalVTable(cb.vtable)) return error.UnsupportedTensorType;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
-        const elems: i32 = @intCast(byte_len / @sizeOf(f32));
-        return self.takeTensor(try MetalTensor.deviceAllocate(runtime, byte_len, .private, &.{elems}));
-    }
-
     /// A retained reference to the dense device tensor behind `ct`, for
     /// caches that outlive request-local compute wrappers (the packed Laya
     /// trunk cache). Null for host-backed tensors, views, and quantized data.
@@ -5002,23 +4993,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// its own reference and frees the result with the compute backend.
     pub fn ctFromRetainedDeviceTensor(self: *MetalCompute, tensor: *const MetalTensor) !CT {
         return self.takeTensor(try tensor.retainedCopy());
-    }
-
-    pub fn ctFromPoolCtView(cb: *const ops.ComputeBackend, pool_ct: CT, dims: []const i32) !CT {
-        if (!isCanonicalVTable(cb.vtable)) return error.UnsupportedTensorType;
-        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const runtime = self.provider_impl.raw_decode_runtime orelse return error.MetalRuntimeUnavailable;
-        const buf = toBuf(pool_ct);
-        const mt = if (buf.metal_tensor) |*m| m else return error.MetalRuntimeUnavailable;
-        const handle = mt.deviceHandle() orelse return error.MetalRuntimeUnavailable;
-        var elem_count: usize = 1;
-        for (dims) |dim| {
-            if (dim <= 0) return error.InvalidTensorShape;
-            elem_count = std.math.mul(usize, elem_count, @intCast(dim)) catch return error.OutOfMemory;
-        }
-        const view_byte_len = std.math.mul(usize, elem_count, @sizeOf(f32)) catch return error.OutOfMemory;
-        if (view_byte_len > mt.deviceByteLen()) return error.InvalidTensorShape;
-        return self.takeTensor(try MetalTensor.deviceBorrowedChecked(runtime, handle, mt.deviceByteOffset(), view_byte_len, dims));
     }
 
     /// Elementwise `a*b` written IN PLACE into `out_ct` (a pooled view).
@@ -30062,7 +30036,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return true;
     }
 
-    fn applyPrefillHeadNormRopeScratchDeviceMt(
+    fn applyPrefillHeadNormRopeDeviceMt(
         self: *MetalCompute,
         input: MetalTensor,
         slot: usize,
@@ -30075,11 +30049,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         freq_scale: f32,
         consecutive_pairs: bool,
         value_scale: f32,
-        output_index: usize,
     ) !?MetalTensor {
         if (rows == 0 or heads == 0 or head_dim == 0 or rope_dim == 0) return null;
         if (!input.isDevice() or input.elemCount() != rows * heads * head_dim) return null;
-        return metal_runtime.decoderRuntimeApplyHeadRmsNormRopeRowsScratch(self.provider_impl, .{
+        return metal_runtime.applyHeadRmsNormRopeRows(self.provider_impl, .{
             .slot = slot,
             .input = input,
             .total_heads = rows * heads,
@@ -30091,10 +30064,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .eps = 0.0,
             .value_scale = value_scale,
             .consecutive_pairs = consecutive_pairs,
-        }, output_index, heads);
+        }, heads, 0);
     }
 
-    fn applyPrefillValueNormScratchDeviceMt(
+    fn applyPrefillValueNormDeviceMt(
         self: *MetalCompute,
         input: MetalTensor,
         rows: usize,
@@ -30102,7 +30075,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         head_dim: usize,
         kv_dim: usize,
         eps: f32,
-        output_index: usize,
     ) !?MetalTensor {
         if (rows == 0 or heads == 0 or head_dim == 0 or kv_dim != heads * head_dim) return null;
         if (!input.isDevice() or input.elemCount() != rows * kv_dim) return null;
@@ -30111,13 +30083,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.retireTemporaryWorkspaceValue(&flat);
         var ones = (try self.unitRmsWeightDeviceTensor(head_dim)) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&ones);
-        var normed = (try metal_runtime.decoderRuntimeApplyRmsNormWeightDeviceScratch(
+        var normed = (try metal_runtime.decoderRuntimeApplyRmsNormWeightDevice(
             self.provider_impl,
             flat,
             ones,
             head_dim,
             eps,
-            output_index,
         )) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&normed);
         const out_shape = [_]i32{ @intCast(rows), @intCast(kv_dim) };
@@ -30230,7 +30201,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer self.endActivePlannedComputeScope(setup_scope);
         {
             if (attention.skip_kv_write) {
-                q_projected = (try metal_runtime.tryApplyQuantizedRuntimeLinearScratch(
+                q_projected = (try metal_runtime.tryApplySingleStageQuantizedLinear(
                     self.provider_impl,
                     q_slot,
                     attention_input_mt,
@@ -30269,7 +30240,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 };
                 have_q_projected = true;
             } else {
-                const qkv = (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvScratch(
+                const qkv = (try metal_runtime.tryApplyGroupedQuantizedLinearQkv(
                     self.provider_impl,
                     q_slot,
                     k_slot,
@@ -30329,7 +30300,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.activePlannedComputeBarrier(setup_scope);
 
         const query_value_scale: f32 = @sqrt(@as(f32, @floatFromInt(request.head_dim)));
-        var q_rope_mt = (try self.applyPrefillHeadNormRopeScratchDeviceMt(
+        var q_rope_mt = (try self.applyPrefillHeadNormRopeDeviceMt(
             q_projected,
             q_norm_slot,
             rows,
@@ -30341,7 +30312,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.rope_freq_scale,
             request.rope_consecutive_pairs,
             query_value_scale,
-            3,
         )) orelse {
             if (trace_quant) std.debug.print(
                 "metal-prefill-staged-null layer={d} rows={d} reason=q-headnorm-rope slot={d} q_device={} q_ndim={d} heads={d} head_dim={d} rope_dim={d}\n",
@@ -30357,7 +30327,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var v_for_attn_mt: ?MetalTensor = null;
         defer if (v_for_attn_mt) |*tensor| tensor.deinit();
         if (!attention.skip_kv_write) {
-            k_rope_mt = (try self.applyPrefillHeadNormRopeScratchDeviceMt(
+            k_rope_mt = (try self.applyPrefillHeadNormRopeDeviceMt(
                 k_projected.?,
                 k_norm_slot,
                 rows,
@@ -30369,7 +30339,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 request.rope_freq_scale,
                 request.rope_consecutive_pairs,
                 1.0,
-                4,
             )) orelse {
                 if (trace_quant) std.debug.print(
                     "metal-prefill-staged-null layer={d} rows={d} reason=k-headnorm-rope slot={d} k_device={} k_ndim={d} heads={d} head_dim={d} rope_dim={d}\n",
@@ -30380,14 +30349,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (k_rope_mt) |k| try self.maybeDumpDecodeStageTensor("prefill-k-rope", attention.layer_index, k, kv_dim);
 
             if (request.global_head_dim != 0) {
-                v_for_attn_mt = (try self.applyPrefillValueNormScratchDeviceMt(
+                v_for_attn_mt = (try self.applyPrefillValueNormDeviceMt(
                     v_projected.?,
                     rows,
                     request.num_kv_heads,
                     request.head_dim,
                     kv_dim,
                     request.eps,
-                    5,
                 )) orelse {
                     if (trace_quant) std.debug.print(
                         "metal-prefill-staged-null layer={d} rows={d} reason=v-value-norm v_device={} v_ndim={d} heads={d} head_dim={d} kv_dim={d}\n",
@@ -34997,37 +34965,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         });
     }
 
-    fn applyDecodeHeadNormRopeScratchDeviceMt(
-        self: *MetalCompute,
-        input: MetalTensor,
-        slot: usize,
-        heads: usize,
-        head_dim: usize,
-        rope_dim: usize,
-        position: usize,
-        theta: f32,
-        freq_scale: f32,
-        consecutive_pairs: bool,
-        value_scale: f32,
-        output_index: usize,
-    ) !?MetalTensor {
-        if (heads == 0 or head_dim == 0 or rope_dim == 0) return null;
-        if (!input.isDevice() or input.elemCount() != heads * head_dim) return null;
-        return metal_runtime.decoderRuntimeApplyHeadRmsNormRopeScratch(self.provider_impl, .{
-            .slot = slot,
-            .input = input,
-            .total_heads = heads,
-            .head_dim = head_dim,
-            .rope_dim = rope_dim,
-            .position = position,
-            .theta = theta,
-            .freq_scale = freq_scale,
-            .eps = 0.0,
-            .value_scale = value_scale,
-            .consecutive_pairs = consecutive_pairs,
-        }, output_index);
-    }
-
     fn applyDecodeHeadNormRopeIntoDeviceMt(
         self: *MetalCompute,
         input: MetalTensor,
@@ -35060,23 +34997,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }, output);
     }
 
-    fn applyDecodeRmsNormScratchDeviceMt(
+    fn applyDecodeRmsNormDeviceMt(
         self: *MetalCompute,
         input: MetalTensor,
         slot: usize,
         hidden_size: usize,
         eps: f32,
-        output_index: usize,
     ) !?MetalTensor {
         if (hidden_size == 0) return null;
         if (!input.isDevice() or input.ndim() != 2) return null;
         if (@as(usize, @intCast(input.dim(0))) != 1 or @as(usize, @intCast(input.dim(1))) != hidden_size) return null;
-        return metal_runtime.decoderRuntimeApplyRmsNormScratch(self.provider_impl, .{
+        return metal_runtime.decoderRuntimeApplyRmsNorm(self.provider_impl, .{
+            .device_only = true,
             .slot = slot,
             .input = input,
             .hidden_size = hidden_size,
             .eps = eps,
-        }, output_index, &self.timing_stats);
+        }, &self.timing_stats);
     }
 
     fn prepareDecodeQueryForAttentionCt(
@@ -35217,37 +35154,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             ones,
             head_dim,
             eps,
-        )) orelse return null;
-        errdefer self.retireTemporaryWorkspaceValue(&normed);
-        const out_shape = [_]i32{ 1, @intCast(kv_dim) };
-        const reshaped = try normed.retainedView(0, kv_dim * @sizeOf(f32), &out_shape);
-        normed.deinit();
-        return reshaped;
-    }
-
-    fn applyDecodeValueNormScratchDeviceMt(
-        self: *MetalCompute,
-        input: MetalTensor,
-        heads: usize,
-        head_dim: usize,
-        kv_dim: usize,
-        eps: f32,
-        output_index: usize,
-    ) !?MetalTensor {
-        if (heads == 0 or head_dim == 0 or kv_dim != heads * head_dim) return null;
-        if (!input.isDevice() or input.elemCount() != kv_dim) return null;
-        const flat_shape = [_]i32{ @intCast(heads), @intCast(head_dim) };
-        var flat = try input.retainedView(0, kv_dim * @sizeOf(f32), &flat_shape);
-        defer self.retireTemporaryWorkspaceValue(&flat);
-        var ones = (try self.unitRmsWeightDeviceTensor(head_dim)) orelse return null;
-        defer self.retireTemporaryWorkspaceValue(&ones);
-        var normed = (try metal_runtime.decoderRuntimeApplyRmsNormWeightDeviceScratch(
-            self.provider_impl,
-            flat,
-            ones,
-            head_dim,
-            eps,
-            output_index,
         )) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&normed);
         const out_shape = [_]i32{ 1, @intCast(kv_dim) };
@@ -36287,12 +36193,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 rooflineF32Bytes(request.hidden_size, 3),
             );
             _ = attention_setup_plan.beforeNext();
-            projection_input_owned = (try self.applyDecodeRmsNormScratchDeviceMt(
+            projection_input_owned = (try self.applyDecodeRmsNormDeviceMt(
                 attention_input_mt,
                 slot,
                 request.hidden_size,
                 request.norm_eps,
-                5,
             )) orelse return null;
             self.timing_stats.active_decode_attn_norm_ops += 1;
             projection_input_mt = projection_input_owned.?;
@@ -36308,27 +36213,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 rooflineQ4LinearBytes(1, request.hidden_size, attention_input_size),
             );
             const q_planned = attention_setup_plan.beforeNext();
-            var q = if (q_planned)
-                try metal_runtime.tryApplyQuantizedRuntimeLinearScratch(
-                    self.provider_impl,
-                    layer.q_linear_slot,
-                    projection_input_mt,
-                    1,
-                    request.hidden_size,
-                    attention_input_size,
-                )
-            else
-                null;
+            var q = try metal_runtime.tryApplySingleStageQuantizedLinear(
+                self.provider_impl,
+                layer.q_linear_slot,
+                projection_input_mt,
+                1,
+                request.hidden_size,
+                attention_input_size,
+            );
             if (q == null and q_planned) attention_setup_plan.disable();
             if (q == null) {
-                q = (try metal_runtime.tryApplyQuantizedRuntimeLinearScratch(
-                    self.provider_impl,
-                    layer.q_linear_slot,
-                    projection_input_mt,
-                    1,
-                    request.hidden_size,
-                    attention_input_size,
-                )) orelse (try metal_runtime.tryApplyQuantizedRuntimeLinear(
+                q = (try metal_runtime.tryApplyQuantizedRuntimeLinear(
                     self.provider_impl,
                     layer.q_linear_slot,
                     projection_input_mt,
@@ -36427,7 +36322,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 )) orelse return null;
             } else {
                 var qkv = if (qkv_planned)
-                    try metal_runtime.tryApplyQuantizedRuntimeLinearQkvScratch(
+                    try metal_runtime.tryApplyGroupedQuantizedLinearQkv(
                         self.provider_impl,
                         layer.q_linear_slot,
                         layer.k_linear_slot,
@@ -36442,7 +36337,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     null;
                 if (qkv == null and qkv_planned) attention_setup_plan.disable();
                 if (qkv == null) {
-                    qkv = (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvScratch(
+                    qkv = (try metal_runtime.tryApplyGroupedQuantizedLinearQkv(
                         self.provider_impl,
                         layer.q_linear_slot,
                         layer.k_linear_slot,
@@ -36496,8 +36391,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             &.{ 1, @intCast(request.num_attention_heads), @intCast(head_dim) },
             rooflineF32Bytes(attention_input_size, 3),
         );
-        const q_head_planned = attention_setup_plan.beforeNext();
-        var q_for_block = (try self.applyDecodeHeadNormRopeScratchDeviceMt(
+        _ = attention_setup_plan.beforeNext();
+        var q_for_block = (try self.applyDecodeHeadNormRopeDeviceMt(
             q_projected,
             q_norm_slot,
             request.num_attention_heads,
@@ -36508,22 +36403,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.rope_freq_scale,
             request.rope_consecutive_pairs,
             query_value_scale,
-            3,
-        )) orelse q_fallback: {
-            if (q_head_planned) attention_setup_plan.disable();
-            break :q_fallback (try self.applyDecodeHeadNormRopeDeviceMt(
-                q_projected,
-                q_norm_slot,
-                request.num_attention_heads,
-                head_dim,
-                layer.rope_active_dim,
-                attention.total_sequence_len - attention.query_sequence_len,
-                layer.rope_theta,
-                request.rope_freq_scale,
-                request.rope_consecutive_pairs,
-                query_value_scale,
-            ));
-        } orelse return null;
+        )) orelse return null;
         defer self.retireTemporaryWorkspaceValue(&q_for_block);
         self.timing_stats.active_decode_head_norm_ops += 1;
         self.timing_stats.active_decode_rope_ops += 1;
@@ -36574,22 +36454,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 }
             }
             if (k_for_block == null) {
-                k_for_block = (if (layer.moe != null and !use_a4b_kv_direct_write)
-                    null
-                else
-                    try self.applyDecodeHeadNormRopeScratchDeviceMt(
-                        k_projected.?,
-                        k_norm_slot,
-                        layer.kv_heads,
-                        head_dim,
-                        layer.rope_active_dim,
-                        attention.total_sequence_len - attention.query_sequence_len,
-                        layer.rope_theta,
-                        request.rope_freq_scale,
-                        request.rope_consecutive_pairs,
-                        1.0,
-                        4,
-                    )) orelse (try self.applyDecodeHeadNormRopeDeviceMt(
+                k_for_block = (try self.applyDecodeHeadNormRopeDeviceMt(
                     k_projected.?,
                     k_norm_slot,
                     layer.kv_heads,
@@ -36636,17 +36501,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     }
                 }
                 if (v_for_block == null) {
-                    v_for_block = (if (layer.moe != null and !use_a4b_kv_direct_write)
-                        null
-                    else
-                        try self.applyDecodeValueNormScratchDeviceMt(
-                            v_projected.?,
-                            layer.kv_heads,
-                            head_dim,
-                            kv_dim,
-                            request.norm_eps,
-                            0,
-                        )) orelse (try self.applyDecodeValueNormDeviceMt(
+                    v_for_block = (try self.applyDecodeValueNormDeviceMt(
                         v_projected.?,
                         layer.kv_heads,
                         head_dim,
@@ -36879,7 +36734,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         for (0..rows) |row| {
             var view = try input.retainedView(row * in_dim * @sizeOf(f32), in_dim * @sizeOf(f32), &.{ 1, @intCast(in_dim) });
             defer self.retireTemporaryWorkspaceValue(&view);
-            var triple = (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvScratch(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, view, 1, in_dim, q_dim, kv_dim)) orelse
+            var triple = (try metal_runtime.tryApplyGroupedQuantizedLinearQkv(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, view, 1, in_dim, q_dim, kv_dim)) orelse
                 (try metal_runtime.tryApplyQuantizedRuntimeLinearQkv(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, view, 1, in_dim, q_dim, kv_dim)) orelse
                 (try metal_runtime.tryApplyDenseRuntimeLinearQkv(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, view, 1, in_dim, q_dim, kv_dim)) orelse return error.NativeBatchedDecodeUnavailable;
             defer triple.first.deinit();
@@ -37139,7 +36994,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             var paired: ?metal_runtime.RuntimeLinearTripleResult = null;
             if (canonical_qkv and !layer.shares_kv) {
                 if (getenvBool("ANTFLY_GEMMA4_METAL_OCR_BATCH_QKV"))
-                    paired = try metal_runtime.tryApplyBatchInvariantRuntimeLinearQkvScratch(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, normed, rows, request.hidden_size, q_dim, kv_dim);
+                    paired = try metal_runtime.tryApplyBatchInvariantRuntimeLinearQkv(self.provider_impl, layer.q_linear_slot, layer.k_linear_slot, layer.v_linear_slot, normed, rows, request.hidden_size, q_dim, kv_dim);
                 if (paired == null) paired = try ocrRowwiseQkv(ctx, self, normed, &layer, request.hidden_size, q_dim, kv_dim);
             }
             defer if (paired) |*triple| {
@@ -39078,7 +38933,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
 
     /// Nomic v1.5's encoder has a stable, non-overlapping live-range layout.
-    /// Direct each transient result into the active-frame projection scratch so
+    /// Bind the projections and feed-forward commands to one bank so
     /// the MPS/custom arithmetic remains unchanged while the encoder stops
     /// allocating four short-lived private buffers per layer. This function
     /// returns null only before it has encoded work; after the first projection
@@ -39091,30 +38946,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var input_mt = try self.ownedMetalTensorFromCt(request.hidden);
         defer self.retireTemporaryWorkspaceValue(&input_mt);
         if (!input_mt.isDevice()) return null;
-        const qkv_mt = (try metal_runtime.decoderRuntimeBorrowActiveLayerProjectionScratch(
-            self.provider_impl,
-            0,
-            rows,
-            request.hidden_size * 3,
-        )) orelse return null;
-        const attention_mt = (try metal_runtime.decoderRuntimeBorrowActiveLayerProjectionScratch(
-            self.provider_impl,
-            1,
-            rows,
-            request.hidden_size,
-        )) orelse return null;
-        const after_attn_mt = (try metal_runtime.decoderRuntimeBorrowActiveLayerProjectionScratch(
-            self.provider_impl,
-            2,
-            rows,
-            request.hidden_size,
-        )) orelse return null;
-        const output_mt = (try metal_runtime.decoderRuntimeBorrowNomicEncoderHiddenScratch(
-            self.provider_impl,
-            request.layer_index % 2,
-            rows,
-            request.hidden_size,
-        )) orelse return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const hidden = request.hidden_size;
+        const qkv_width = try std.math.mul(usize, 3, hidden);
+        const fused = nomicBertFfnFusionEnabled();
+        const wide = if (fused) @max(qkv_width, request.intermediate_size) else qkv_width;
+        var bank = try metal_runtime.projectionPlanes(runtime, rows, [3]usize{ wide, hidden, hidden });
+        defer for (&bank) |*plane| self.retireTemporaryWorkspaceValue(plane);
+        var qkv_mt = try bank[0].retainedTypedView(0, &.{ @intCast(rows), @intCast(qkv_width) }, .f32);
+        defer self.retireTemporaryWorkspaceValue(&qkv_mt);
+        const attention_mt = bank[1];
+        const after_attn_mt = bank[2];
+        var output_mt = try MetalTensor.deviceAllocate(runtime, bank[2].deviceByteLen(), .private, bank[2].shape());
+        defer self.retireTemporaryWorkspaceValue(&output_mt);
 
         if (!try metal_runtime.decoderRuntimeApplyDenseLinearInto(
             self.provider_impl,
@@ -39125,7 +38969,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.hidden_size * 3,
             qkv_mt,
         )) return error.NomicBertLayerExecutionFailed;
-        const qkv = try self.ctFromOwnedMetalTensor(qkv_mt);
+        const qkv = try self.ctFromRetainedDeviceTensor(&qkv_mt);
         defer freeOp(self, qkv);
         const q = try sliceLastDimOp(self, qkv, 0, request.hidden_size);
         defer freeOp(self, q);
@@ -39195,11 +39039,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             request.norm_eps,
             after_attn_mt,
         )) return error.NomicBertLayerExecutionFailed;
-        const after_attn = try self.ctFromOwnedMetalTensor(after_attn_mt);
+        const after_attn = try self.ctFromRetainedDeviceTensor(&after_attn_mt);
         defer freeOp(self, after_attn);
         self.timing_stats.metal_runtime_nomic_bert_attention_post_calls += 1;
 
-        if (!nomicBertFfnFusionEnabled()) {
+        if (!fused) {
             // Keep the attention and hidden-output scratch plan active while
             // using the established FFN composition in the measured MPS
             // crossover regime. This also makes the fusion rollback switch
@@ -39238,7 +39082,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 .eps = request.norm_eps,
             }, output_mt, &self.timing_stats)) return error.NomicBertLayerExecutionFailed;
             self.timing_stats.metal_runtime_nomic_bert_ffn_output_norm_calls += 1;
-            return self.ctFromOwnedMetalTensor(output_mt);
+            return self.ctFromRetainedDeviceTensor(&output_mt);
         }
 
         var ffn_input_mt = try self.ownedDeviceMetalTensorFromCt(after_attn);
@@ -39258,14 +39102,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer pair.second.deinit();
         self.timing_stats.metal_runtime_nomic_bert_ffn_pair_calls += 1;
 
-        // The packed pair projection owns slot three while it encodes. Borrow
-        // it only after that completed and use it for the gated activation.
-        const gated_mt = (try metal_runtime.decoderRuntimeBorrowActiveLayerProjectionScratch(
-            self.provider_impl,
-            3,
-            rows,
-            request.intermediate_size,
-        )) orelse return error.NomicBertLayerExecutionFailed;
+        // QKV has had its last reader. Its range can hold the gated FFN.
+        var gated_mt = try bank[0].retainedTypedView(0, &.{ @intCast(rows), @intCast(request.intermediate_size) }, .f32);
+        defer self.retireTemporaryWorkspaceValue(&gated_mt);
         if (!try metal_runtime.decoderRuntimeApplyActivationMultiplyInto(
             self.provider_impl,
             pair.second,
@@ -39274,14 +39113,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             gated_mt,
         )) return error.NomicBertLayerExecutionFailed;
         self.timing_stats.metal_runtime_nomic_bert_ffn_activation_calls += 1;
-        // Slot zero held QKV only until attention was encoded. Reusing it for
-        // fc2 keeps the MPS output private without extending the scratch plan.
-        const fc2_mt = (try metal_runtime.decoderRuntimeBorrowActiveLayerProjectionScratch(
-            self.provider_impl,
-            0,
-            rows,
-            request.hidden_size,
-        )) orelse return error.NomicBertLayerExecutionFailed;
+        const fc2_mt = bank[1]; // The attention projection has consumed this range.
         if (!try metal_runtime.decoderRuntimeApplyDenseLinearInto(
             self.provider_impl,
             request.layer.fc2_linear_slot,
@@ -39300,7 +39132,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }, output_mt, &self.timing_stats)) return error.NomicBertLayerExecutionFailed;
         self.timing_stats.metal_runtime_nomic_bert_ffn_fused_calls += 1;
         self.timing_stats.metal_runtime_nomic_bert_ffn_output_norm_calls += 1;
-        return self.ctFromOwnedMetalTensor(output_mt);
+        return self.ctFromRetainedDeviceTensor(&output_mt);
     }
 
     fn nomicBertEncoderLayerOp(
@@ -42602,7 +42434,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             self.provider_impl.raw_linear_slot_kinds[request.k_slot] == .dense and
             self.provider_impl.raw_linear_slot_kinds[request.v_slot] == .dense;
         if (rows > 1 and metal_runtime.hasActiveFrame(self.provider_impl.raw_decode_runtime)) {
-            if (try metal_runtime.tryApplyQuantizedRuntimeLinearQkvScratch(
+            if (try metal_runtime.tryApplyGroupedQuantizedLinearQkv(
                 self.provider_impl,
                 request.q_slot,
                 request.k_slot,
@@ -43479,12 +43311,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     // Phase-0 slot-bound output pool helpers: no-ops on the non-Metal build.
     // The executor references these unconditionally; they are only reached at
     // runtime on the Metal backend, so the native stubs just satisfy the compiler.
-    pub fn poolAllocateOutputCt(_: *const ops.ComputeBackend, _: usize) !CT {
-        return error.MetalUnsupported;
-    }
-    pub fn ctFromPoolCtView(_: *const ops.ComputeBackend, _: CT, _: []const i32) !CT {
-        return error.MetalUnsupported;
-    }
     pub fn multiplyInto(_: *const ops.ComputeBackend, _: CT, _: CT, _: CT, _: bool) !?CT {
         return null;
     }

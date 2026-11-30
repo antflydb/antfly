@@ -87,12 +87,13 @@ pub const KvPair = struct {
         if (plan.usage != .kv_state or plan.byte_size % 2 != 0 or bytes != plan.byte_size / 2) return error.InvalidShape;
         const bank = (try Lease.createAdmittedWithUsage(allocator, backend, plan.byte_size, null, .activation, null, plan.usage)) orelse return null;
         defer bank.release();
-        const k = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype })) orelse return null;
+        const k = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype, .kv_plane = true })) orelse return null;
         errdefer backend.free(k);
-        const v = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype, .byte_offset = bytes })) orelse {
+        const v = (try view(backend.ptr, .{ .storage = bank, .shape = shape, .dtype = dtype, .byte_offset = bytes, .kv_plane = true })) orelse {
             backend.free(k);
             return null;
         };
+        bank.kv_planes_published = true;
         return .{ .k = k, .v = v };
     }
 };
@@ -107,6 +108,7 @@ pub const Lease = struct {
     ledger: ?*accounting.Ledger = null,
     accounting_class: accounting.Class = .activation,
     usage: Usage = .ordinary,
+    kv_planes_published: bool = false,
     backing_byte_size: ?usize = null,
     references: std.atomic.Value(usize) = .init(1),
     slot_authority: ?@import("../execution/slot_authority.zig").Slot = null,
@@ -371,6 +373,9 @@ pub const CapturedLeases = struct {
 };
 
 pub const View = struct {
+    /// The pair constructor issues two independent, nonoverlapping writable
+    /// planes. Metadata aliases and ordinary graph views do not inherit this.
+    kv_plane: bool = false,
     storage: *Lease,
     shape: []const i32,
     byte_offset: usize = 0,

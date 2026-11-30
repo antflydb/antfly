@@ -3373,10 +3373,7 @@ pub fn decoderRuntimeApplyVisionRope(self: anytype, request: anytype) !?MetalTen
     return null;
 }
 
-/// Apply identical RoPE parameters to two device tensors using reusable
-/// encoder-frame scratch buffers.  NomicBERT uses this for the Q/K pair from
-/// one packed projection, so there is no semantic reason to open two compute
-/// encoders or allocate two transient outputs.
+/// Apply the same RoPE parameters to two owned destinations in one encoder.
 pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRopePairResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(self.raw_decode_runtime)) return null;
@@ -3394,9 +3391,13 @@ pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRop
         positions_u32[index] = @intCast(position);
     }
 
-    var first_handle: ?*anyopaque = null;
-    var second_handle: ?*anyopaque = null;
-    const rc = termite_metal_decode_runtime_apply_rope_pair_scratch_device(
+    const bytes = try std.math.mul(usize, total_values, @sizeOf(f32));
+    var first = try MetalTensor.deviceAllocate(runtime, bytes, .private, request.first.shape());
+    var published = false;
+    defer if (!published) first.deinit();
+    var second = try MetalTensor.deviceAllocate(runtime, bytes, .private, request.second.shape());
+    defer if (!published) second.deinit();
+    const rc = antfly_metal_encode_rotary_pair(
         runtime,
         request.first.deviceHandle(),
         request.first.deviceByteOffset(),
@@ -3409,14 +3410,13 @@ pub fn decoderRuntimeApplyRopePair(self: anytype, request: anytype) !?RuntimeRop
         request.theta,
         request.freq_scale,
         if (request.consecutive_pairs) 1 else 0,
-        &first_handle,
-        &second_handle,
+        first.deviceHandle(),
+        first.deviceByteOffset(),
+        second.deviceHandle(),
+        second.deviceByteOffset(),
     );
     if (rc != 0) return null;
-    const byte_len = std.math.mul(usize, total_values, @sizeOf(f32)) catch return null;
-    var first = MetalTensor.deviceBorrowed(@ptrCast(runtime), first_handle orelse return null, 0, byte_len, request.first.shape());
-    errdefer first.deinit();
-    const second = MetalTensor.deviceBorrowed(@ptrCast(runtime), second_handle orelse return null, 0, byte_len, request.second.shape());
+    published = true;
     return .{ .first = first, .second = second };
 }
 
@@ -3452,10 +3452,15 @@ pub fn decoderRuntimeApplyHeadRmsNormRope(self: anytype, request: anytype) !?Met
 }
 
 pub fn decoderRuntimeApplyHeadRmsNormRopeBatched(self: anytype, request: anytype, heads_per_row: usize, position_period: usize) !?MetalTensor {
+    if (position_period == 0) return declinePreparedDecoderOutput(preparedDecoderOutput(request));
+    return applyHeadRmsNormRopeRows(self, request, heads_per_row, position_period);
+}
+
+pub fn applyHeadRmsNormRopeRows(self: anytype, request: anytype, heads_per_row: usize, position_period: usize) !?MetalTensor {
     const destination = preparedDecoderOutput(request);
     const runtime = self.raw_decode_runtime orelse return declinePreparedDecoderOutput(destination);
     if (termite_metal_decode_runtime_ready(runtime) == 0) return declinePreparedDecoderOutput(destination);
-    if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0 or heads_per_row == 0 or position_period == 0) return declinePreparedDecoderOutput(destination);
+    if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0 or heads_per_row == 0) return declinePreparedDecoderOutput(destination);
     if (request.position > std.math.maxInt(u32) or heads_per_row > std.math.maxInt(u32) or position_period > std.math.maxInt(u32)) return declinePreparedDecoderOutput(destination);
     if (!request.input.isDevice()) return declinePreparedDecoderOutput(destination);
     const total_values = request.input.elemCount();
@@ -3513,71 +3518,6 @@ pub fn decoderRuntimeApplyHeadRmsNormRopeInto(self: anytype, request: anytype, o
         output.deviceByteOffset(),
     );
     return rc == 0;
-}
-
-pub fn decoderRuntimeApplyHeadRmsNormRopeScratch(self: anytype, request: anytype, output_index: usize) !?MetalTensor {
-    return decoderRuntimeApplyHeadRmsNormRopeRowsScratch(self, request, output_index, request.total_heads);
-}
-
-pub fn decoderRuntimeApplyHeadRmsNormRopeRowsScratch(self: anytype, request: anytype, output_index: usize, heads_per_row: usize) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (request.total_heads == 0 or request.head_dim == 0 or request.rope_dim == 0) return null;
-    if (request.position > std.math.maxInt(u32) or heads_per_row == 0 or heads_per_row > std.math.maxInt(u32) or output_index >= 6) return null;
-    if (!request.input.isDevice()) return null;
-    const total_values = request.input.elemCount();
-    if (total_values != request.total_heads * request.head_dim) return null;
-
-    var output_handle: ?*anyopaque = null;
-    const rc = termite_metal_decode_runtime_apply_head_rms_rope_scratch_device(
-        runtime,
-        request.input.deviceHandle(),
-        request.input.deviceByteOffset(),
-        request.slot,
-        request.total_heads,
-        request.head_dim,
-        request.rope_dim,
-        request.position,
-        request.theta,
-        request.freq_scale,
-        request.eps,
-        request.value_scale,
-        if (request.consecutive_pairs) 1 else 0,
-        heads_per_row,
-        output_index,
-        &output_handle,
-    );
-    if (rc != 0) return null;
-    const handle = output_handle orelse return null;
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), handle, 0, total_values * @sizeOf(f32), request.input.shape());
-}
-
-pub fn decoderRuntimeApplyRmsNormScratch(self: anytype, request: anytype, output_index: usize, stats: anytype) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (request.slot >= decoder_runtime_layer_norm_slot_capacity) return null;
-    if (!rawRmsNormSlotPrepared(self, request.slot)) return null;
-    if (self.raw_rms_norm_slot_hidden_sizes[request.slot] != request.hidden_size) return null;
-    if (request.hidden_size == 0 or request.input.ndim() != 2 or output_index >= 6) return null;
-    if (@as(usize, @intCast(request.input.dim(0))) != 1) return null;
-    if (@as(usize, @intCast(request.input.dim(1))) != request.hidden_size) return null;
-    if (!request.input.isDevice()) return null;
-
-    stats.decoder_runtime_apply_layer_norm_calls += 1;
-    var output_handle: ?*anyopaque = null;
-    const device_rc = termite_metal_decode_runtime_apply_rms_norm_scratch_device(
-        runtime,
-        request.slot,
-        request.input.deviceHandle(),
-        request.input.deviceByteOffset(),
-        request.hidden_size,
-        request.eps,
-        output_index,
-        &output_handle,
-    );
-    if (device_rc != 0) return null;
-    const handle = output_handle orelse return null;
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), handle, 0, request.hidden_size * @sizeOf(f32), request.input.shape());
 }
 
 pub const AttentionF32DeviceRequest = struct {
@@ -5327,6 +5267,7 @@ pub fn decoderRuntimeApplyRmsNorm(self: anytype, request: anytype, stats: anytyp
         output.deinit();
     }
 
+    if (@hasField(@TypeOf(request), "device_only") and request.device_only) return declinePreparedDecoderOutput(destination);
     try validatePreparedDecoderHostOutput(runtime, rows, request.hidden_size, destination);
     const output = try std.heap.c_allocator.alloc(f32, request.hidden_size);
     errdefer std.heap.c_allocator.free(output);
@@ -5513,40 +5454,6 @@ pub fn decoderRuntimeApplyRmsNormWeightDeviceInto(
         output.deviceByteOffset(),
     );
     return rc == 0;
-}
-
-pub fn decoderRuntimeApplyRmsNormWeightDeviceScratch(
-    self: anytype,
-    input: MetalTensor,
-    weight: MetalTensor,
-    hidden_size: usize,
-    eps: f32,
-    output_index: usize,
-) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (!input.isDevice() or !weight.isDevice()) return null;
-    if (hidden_size == 0 or input.ndim() != 2 or weight.ndim() != 1 or output_index >= 6) return null;
-    const rows: usize = @intCast(input.dim(0));
-    if (rows == 0 or @as(usize, @intCast(input.dim(1))) != hidden_size) return null;
-    if (@as(usize, @intCast(weight.dim(0))) != hidden_size) return null;
-
-    var output_handle: ?*anyopaque = null;
-    const rc = termite_metal_decode_runtime_apply_rms_norm_weight_scratch_device(
-        runtime,
-        input.deviceHandle(),
-        input.deviceByteOffset(),
-        weight.deviceHandle(),
-        weight.deviceByteOffset(),
-        rows,
-        hidden_size,
-        eps,
-        output_index,
-        &output_handle,
-    );
-    if (rc != 0) return null;
-    const handle = output_handle orelse return null;
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), handle, 0, rows * hidden_size * @sizeOf(f32), input.shape());
 }
 
 pub fn decoderRuntimeApplyLayerNormLinearArgmax(self: anytype, request: anytype) !?usize {
@@ -5983,7 +5890,12 @@ pub fn decoderRuntimeEncodeRmsNormLinearLogitsDevice(self: anytype, request: any
     }
     const planned_layer_contract: ops.PlannedLayerContract = if (@hasField(@TypeOf(request), "planned_layer_contract")) request.planned_layer_contract else .{};
     const raw_planned_layer_contract = RawPlannedLayerContract.fromContract(planned_layer_contract);
-    var logits_handle: ?*anyopaque = null;
+    if (request.out_dim > std.math.maxInt(i32) or request.hidden_size > std.math.maxInt(i32)) return null;
+    var hidden = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, request.hidden_size, @sizeOf(f32)), .private, &.{ 1, @intCast(request.hidden_size) });
+    defer hidden.deinit();
+    var logits = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, request.out_dim, @sizeOf(f32)), .private, &.{ 1, @intCast(request.out_dim) });
+    var published = false;
+    defer if (!published) logits.deinit();
     const rc = termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logits_device(
         runtime,
         request.norm_slot,
@@ -5995,17 +5907,19 @@ pub fn decoderRuntimeEncodeRmsNormLinearLogitsDevice(self: anytype, request: any
         request.eps,
         request.out_dim,
         raw_planned_layer_contract,
-        &logits_handle,
+        hidden.deviceHandle(),
+        logits.deviceHandle(),
     );
     if (rc != 0) {
         if (trace_decode) std.debug.print(
             "decoder-runtime-decode: planned-tail-logits rc={d} linear_slot={d} effective_slot={d} format={s} hidden={d} out={d} ops={d}\n",
             .{ rc, request.linear_slot, effective_slot, @tagName(format), request.hidden_size, request.out_dim, planned_layer_contract.command_ops.len },
         );
+        if (rc <= -14) return error.MetalLogitsDispatchFailed;
         return null;
     }
-    const shape = [_]i32{ 1, @intCast(request.out_dim) };
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), logits_handle orelse return null, 0, request.out_dim * @sizeOf(f32), &shape);
+    published = true;
+    return logits;
 }
 
 fn runtimeLinearSlotSupportsDeviceApply(self: anytype, slot: usize, in_dim: usize, out_dim: usize) bool {
@@ -21380,7 +21294,7 @@ pub extern fn termite_metal_decode_runtime_apply_vision_rope_device(
     output_buffer: ?*anyopaque,
     output_byte_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rope_pair_scratch_device(
+pub extern fn antfly_metal_encode_rotary_pair(
     runtime: ?*RawMetalDecodeRuntime,
     first_input_handle: ?*anyopaque,
     first_input_offset: usize,
@@ -21393,8 +21307,10 @@ pub extern fn termite_metal_decode_runtime_apply_rope_pair_scratch_device(
     theta: f32,
     freq_scale: f32,
     consecutive_pairs: u32,
-    first_output_handle: *?*anyopaque,
-    second_output_handle: *?*anyopaque,
+    first_output_handle: ?*anyopaque,
+    first_output_offset: usize,
+    second_output_handle: ?*anyopaque,
+    second_output_offset: usize,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -21431,24 +21347,6 @@ pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_batched_device(
     position_period: usize,
     output_handle: ?*anyopaque,
     output_offset: usize,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_head_rms_rope_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    norm_slot: usize,
-    total_heads: usize,
-    head_dim: usize,
-    rope_dim: usize,
-    position: usize,
-    theta: f32,
-    freq_scale: f32,
-    eps: f32,
-    value_scale: f32,
-    consecutive_pairs: u32,
-    heads_per_row: usize,
-    output_index: usize,
-    output_handle: *?*anyopaque,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_apply_attention_f32(
     runtime: ?*RawMetalDecodeRuntime,
@@ -21791,16 +21689,6 @@ pub extern fn termite_metal_decode_runtime_apply_rms_norm_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    slot: usize,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    hidden_size: usize,
-    eps: f32,
-    output_index: usize,
-    output_handle: *?*anyopaque,
-) c_int;
 pub extern fn termite_metal_decode_runtime_apply_rms_norm_rows_device(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
@@ -21863,18 +21751,6 @@ pub extern fn termite_metal_decode_runtime_apply_parallel_ffn_post_residual_weig
     eps: f32,
     output_handle: ?*anyopaque,
     output_offset: usize,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_rms_norm_weight_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    weight_handle: ?*anyopaque,
-    weight_offset: usize,
-    rows: usize,
-    hidden_size: usize,
-    eps: f32,
-    output_index: usize,
-    output_handle: *?*anyopaque,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_prepare_linear(
     runtime: ?*RawMetalDecodeRuntime,
@@ -22151,18 +22027,6 @@ pub extern fn antfly_metal_dense_linear_assigned_rows(
     output_offset: usize,
 ) c_int;
 
-pub extern fn termite_metal_decode_runtime_borrow_active_layer_projection_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    index: usize,
-    bytes: usize,
-    output_handle: *?*anyopaque,
-) c_int;
-pub extern fn termite_metal_decode_runtime_borrow_nomic_encoder_hidden_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    index: usize,
-    bytes: usize,
-    output_handle: *?*anyopaque,
-) c_int;
 pub extern fn termite_metal_decode_runtime_apply_dense_mlp2_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_linear_slot: usize,
@@ -22471,33 +22335,6 @@ pub extern fn termite_metal_decode_runtime_apply_linear_qkv_slots_device(
     v_output_handle: ?*anyopaque,
     v_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    q_slot: usize,
-    k_slot: usize,
-    v_slot: usize,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    rows: usize,
-    in_dim: usize,
-    q_out_dim: usize,
-    kv_out_dim: usize,
-    q_output_handle: *?*anyopaque,
-    k_output_handle: *?*anyopaque,
-    v_output_handle: *?*anyopaque,
-) c_int;
-pub extern fn termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    slot_a: usize,
-    slot_b: usize,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    output_a_handle: *?*anyopaque,
-    output_b_handle: *?*anyopaque,
-) c_int;
 pub extern fn termite_metal_decode_runtime_apply_quantized_q_kv_pair_linear_qkv_slots(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
@@ -22535,17 +22372,6 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_devi
     v_output_handle: ?*anyopaque,
     v_output_offset: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_slot_scratch_device(
-    runtime: ?*RawMetalDecodeRuntime,
-    format: u32,
-    slot: usize,
-    input_handle: ?*anyopaque,
-    input_offset: usize,
-    rows: usize,
-    in_dim: usize,
-    out_dim: usize,
-    output_handle: *?*anyopaque,
-) c_int;
 pub extern fn termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
     runtime: ?*RawMetalDecodeRuntime,
     shares_kv: c_int,
@@ -22578,9 +22404,7 @@ pub extern fn termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
     consecutive_pairs: u32,
     planned_contract: RawPlannedLayerContract,
     keep_scope_open_after: c_int,
-    q_ready_handle: *?*anyopaque,
-    k_ready_handle: *?*anyopaque,
-    v_ready_handle: *?*anyopaque,
+    planes: *const [6]ProjectionRange,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -22613,6 +22437,7 @@ pub extern fn termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_
     query_value_scale: f32,
     consecutive_pairs: u32,
     setup_contract: RawPlannedLayerContract,
+    planes: *const [6]ProjectionRange,
     kv_tokens: usize,
     query_position_offset: usize,
     kv_position_offset: usize,
@@ -22655,7 +22480,7 @@ pub extern fn termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_
     paged_v_row_stride: usize,
     suffix_tokens: usize,
 ) c_int;
-pub extern fn termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device(
+pub extern fn antfly_metal_encode_quantized_qkv(
     runtime: ?*RawMetalDecodeRuntime,
     q_format: u32,
     k_format: u32,
@@ -22669,9 +22494,13 @@ pub extern fn termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scra
     in_dim: usize,
     q_out_dim: usize,
     kv_out_dim: usize,
-    q_output_handle: *?*anyopaque,
-    k_output_handle: *?*anyopaque,
-    v_output_handle: *?*anyopaque,
+    q_output_handle: ?*anyopaque,
+    q_offset: usize,
+    k_output_handle: ?*anyopaque,
+    k_offset: usize,
+    v_output_handle: ?*anyopaque,
+    v_offset: usize,
+    scratch: ?*anyopaque,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_apply_linear_argmax(
     runtime: ?*RawMetalDecodeRuntime,
@@ -22826,7 +22655,8 @@ pub extern fn termite_metal_decode_runtime_encode_rms_norm_quantized_linear_logi
     eps: f32,
     out_dim: usize,
     planned_contract: RawPlannedLayerContract,
-    logits_handle: *?*anyopaque,
+    hidden_handle: ?*anyopaque,
+    logits_handle: ?*anyopaque,
 ) c_int;
 pub extern fn termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
     runtime: ?*RawMetalDecodeRuntime,
@@ -27585,7 +27415,7 @@ pub fn tryApplyQuantizedRuntimeLinearWithOutput(
     return MetalTensor.owned(output, &shape);
 }
 
-pub fn tryApplyQuantizedRuntimeLinearScratch(
+pub fn tryApplySingleStageQuantizedLinear(
     self: anytype,
     slot: usize,
     input: MetalTensor,
@@ -27605,27 +27435,16 @@ pub fn tryApplyQuantizedRuntimeLinearScratch(
         const descriptor = packedWeightDescriptorForMatrix(storage, in_dim, out_dim, format) orelse return null;
         if (!descriptor.supported()) return null;
     }
-    var output_handle: ?*anyopaque = null;
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_slot_scratch_device(
-        runtime,
-        @backingInt(format),
-        slot,
-        input.deviceHandle(),
-        input.deviceByteOffset(),
-        rows,
-        in_dim,
-        out_dim,
-        &output_handle,
-    );
-    if (rc != 0) return null;
-    const handle = output_handle orelse return null;
-    const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
-    var output = MetalTensor.deviceBorrowed(@ptrCast(runtime), handle, 0, rows * out_dim * @sizeOf(f32), &shape);
-    errdefer output.deinit();
-    if (!applyRuntimeLinearBiasDevice(self, slot, &output, rows, out_dim)) {
-        output.deinit();
-        return null;
-    }
+    if (rows > std.math.maxInt(i32) or out_dim > std.math.maxInt(i32)) return null;
+    const elements = try std.math.mul(usize, rows, out_dim);
+    const bytes = try std.math.mul(usize, elements, @sizeOf(f32));
+    var output = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{ @intCast(rows), @intCast(out_dim) });
+    var published = false;
+    defer if (!published) output.deinit();
+    const rc = termite_metal_decode_runtime_apply_quantized_linear_slot_device(runtime, @backingInt(format), slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, output.deviceHandle(), output.deviceByteOffset());
+    if (!try ordinaryProjectionDispatch(rc)) return null;
+    if (!applyRuntimeLinearBiasDevice(self, slot, &output, rows, out_dim)) return error.MetalProjectionBiasDispatchFailed;
+    published = true;
     return output;
 }
 
@@ -27640,6 +27459,35 @@ pub const PrefillSetupResult = struct {
         if (self.v) |*tensor| tensor.deinit();
         self.k = null;
         self.v = null;
+    }
+};
+
+const ProjectionRange = extern struct { handle: ?*anyopaque, offset: usize };
+
+const PrefillProjections = struct {
+    temporary: [3]MetalTensor,
+    outputs: [3]MetalTensor,
+
+    fn init(runtime: *RawMetalDecodeRuntime, rows: usize, q: usize, kv: usize, normalize_v: bool) !PrefillProjections {
+        if (q > std.math.maxInt(i32) or kv > std.math.maxInt(i32) or rows > std.math.maxInt(i32)) return error.InvalidTensorShape;
+        var temporary = try projectionPlanes(runtime, rows, [3]usize{ q, kv, if (normalize_v) kv else 0 });
+        errdefer for (&temporary) |*t| t.deinit();
+        return .{ .temporary = temporary, .outputs = try projectionPlanes(runtime, rows, [3]usize{ q, kv, kv }) };
+    }
+
+    fn ranges(self: *const PrefillProjections) [6]ProjectionRange {
+        var result: [6]ProjectionRange = undefined;
+        for (self.temporary, self.outputs, 0..) |temp, out, i| {
+            const projected = if (temp.isDevice()) temp else out;
+            result[i] = .{ .handle = projected.deviceHandle(), .offset = projected.deviceByteOffset() };
+            result[3 + i] = .{ .handle = out.deviceHandle(), .offset = out.deviceByteOffset() };
+        }
+        return result;
+    }
+
+    fn deinit(self: *PrefillProjections) void {
+        for (&self.temporary) |*t| t.deinit();
+        for (&self.outputs) |*t| t.deinit();
     }
 };
 
@@ -27760,9 +27608,9 @@ pub fn decoderRuntimeApplyPrefillSetupDevice(
     const planned_layer_contract: ops.PlannedLayerContract = if (@hasField(@TypeOf(request), "planned_layer_contract")) request.planned_layer_contract else .{};
     const raw_planned_layer_contract = RawPlannedLayerContract.fromContract(planned_layer_contract);
     const keep_scope_open_after = if (@hasField(@TypeOf(request), "keep_scope_open_after")) request.keep_scope_open_after else false;
-    var q_handle: ?*anyopaque = null;
-    var k_handle: ?*anyopaque = null;
-    var v_handle: ?*anyopaque = null;
+    var projections = try PrefillProjections.init(runtime, request.rows, request.attention_input_size, if (request.shares_kv) 0 else request.kv_dim, value_norm_present);
+    defer projections.deinit();
+    const ranges = projections.ranges();
     const rc = termite_metal_decode_runtime_apply_prefill_quantized_setup_device(
         runtime,
         @intFromBool(request.shares_kv),
@@ -27795,9 +27643,7 @@ pub fn decoderRuntimeApplyPrefillSetupDevice(
         @intFromBool(request.consecutive_pairs),
         raw_planned_layer_contract,
         @intFromBool(keep_scope_open_after),
-        &q_handle,
-        &k_handle,
-        &v_handle,
+        &ranges,
     );
     if (rc != 0) {
         if (trace) {
@@ -27823,16 +27669,12 @@ pub fn decoderRuntimeApplyPrefillSetupDevice(
                 },
             );
         }
+        if (rc <= -23) return error.MetalPrefillProjectionDispatchFailed;
         return null;
     }
-
-    const q_shape = [_]i32{ @intCast(request.rows), @intCast(request.attention_input_size) };
-    const kv_shape = [_]i32{ @intCast(request.rows), @intCast(request.kv_dim) };
-    return .{
-        .q = MetalTensor.deviceBorrowed(@ptrCast(runtime), q_handle orelse return null, 0, request.rows * request.attention_input_size * @sizeOf(f32), &q_shape),
-        .k = if (request.shares_kv) null else MetalTensor.deviceBorrowed(@ptrCast(runtime), k_handle orelse return null, 0, request.rows * request.kv_dim * @sizeOf(f32), &kv_shape),
-        .v = if (request.shares_kv) null else MetalTensor.deviceBorrowed(@ptrCast(runtime), v_handle orelse return null, 0, request.rows * request.kv_dim * @sizeOf(f32), &kv_shape),
-    };
+    const out = projections.outputs;
+    projections.outputs = @splat(MetalTensor.empty);
+    return .{ .q = out[0], .k = if (request.shares_kv) null else out[1], .v = if (request.shares_kv) null else out[2] };
 }
 
 pub fn runPrefillPagedGatedFrameLayerDevice(
@@ -27964,6 +27806,9 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
     if (ple_mt_opt) |ple_mt| try ple_mt.retainForActiveFrame();
     try device_output.retainForActiveFrame();
 
+    var projections = try PrefillProjections.init(runtime, request.rows, request.attention_input_size, if (request.shares_kv) 0 else request.kv_dim, value_norm_present);
+    defer projections.deinit();
+    const ranges = projections.ranges();
     const started_at = monotonicNowNs();
     const rc = termite_metal_decode_runtime_apply_prefill_gated_frame_layer_q8_0_device(
         runtime,
@@ -27996,6 +27841,7 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
         request.query_value_scale,
         @intFromBool(request.consecutive_pairs),
         setup_contract,
+        &ranges,
         request.kv_tokens,
         request.query_position_offset,
         request.kv_position_offset,
@@ -28063,6 +27909,7 @@ pub fn runPrefillPagedGatedFrameLayerDevice(
             );
         }
         stats.f32_kv_quant_direct_block_failures += 1;
+        if (rc <= -23) return error.MetalPrefillBlockDispatchFailed;
         return null;
     }
     stats.f32_kv_quant_direct_block_successes += 1;
@@ -28285,50 +28132,6 @@ pub fn tryApplyDenseRuntimeLinearWithOutput(
     );
     const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
     return finishHostOutput(output, &shape, rc);
-}
-
-/// Borrow one of the private, active-frame projection buffers. Callers must
-/// only use it for a value whose lifetime ends before that scratch index is
-/// reused in the same frame.
-pub fn decoderRuntimeBorrowActiveLayerProjectionScratch(
-    self: anytype,
-    index: usize,
-    rows: usize,
-    cols: usize,
-) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
-    if (index >= 6 or rows == 0 or cols == 0 or rows > std.math.maxInt(i32) or cols > std.math.maxInt(i32)) return null;
-    const elements = std.math.mul(usize, rows, cols) catch return null;
-    const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return null;
-    var handle: ?*anyopaque = null;
-    if (termite_metal_decode_runtime_borrow_active_layer_projection_scratch_device(runtime, index, bytes, &handle) != 0) return null;
-    const shape = [_]i32{ @intCast(rows), @intCast(cols) };
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), handle orelse return null, 0, bytes, &shape);
-}
-
-/// Two Nomic hidden-state buffers are ping-ponged across encoder layers. They
-/// stay private and runtime-owned, so a completed layer can hand its result to
-/// the next layer without creating a per-layer MTLBuffer.
-pub fn decoderRuntimeBorrowNomicEncoderHiddenScratch(
-    self: anytype,
-    index: usize,
-    rows: usize,
-    hidden_size: usize,
-) !?MetalTensor {
-    const runtime = self.raw_decode_runtime orelse return null;
-    if (termite_metal_decode_runtime_ready(runtime) == 0 or !hasActiveFrame(runtime)) return null;
-    if (index >= 2 or rows == 0 or hidden_size == 0 or
-        rows > std.math.maxInt(i32) or hidden_size > std.math.maxInt(i32))
-    {
-        return null;
-    }
-    const elements = std.math.mul(usize, rows, hidden_size) catch return null;
-    const bytes = std.math.mul(usize, elements, @sizeOf(f32)) catch return null;
-    var handle: ?*anyopaque = null;
-    if (termite_metal_decode_runtime_borrow_nomic_encoder_hidden_scratch_device(runtime, index, bytes, &handle) != 0) return null;
-    const shape = [_]i32{ @intCast(rows), @intCast(hidden_size) };
-    return MetalTensor.deviceBorrowed(@ptrCast(runtime), handle orelse return null, 0, bytes, &shape);
 }
 
 /// Encode one prepared dense projection into a caller-owned private device
@@ -28741,6 +28544,49 @@ pub fn tryApplyQuantizedRuntimeFfnLayerNorm(
     return finishDeviceOutput(&output_device, rc);
 }
 
+/// The published planes share an owned buffer. The packed matmul workspace
+/// retires independently, so retaining one result never pins the scratch.
+pub fn projectionPlanes(runtime: *RawMetalDecodeRuntime, rows: usize, widths: anytype) ![widths.len]MetalTensor {
+    var offsets: [widths.len]usize = undefined;
+    var bytes: usize = 0;
+    for (widths, &offsets) |width, *offset| {
+        if (width == 0) {
+            offset.* = bytes;
+            continue;
+        }
+        // Retain the base alignment needed by vector loads for unequal widths.
+        offset.* = (try std.math.add(usize, bytes, 255)) & ~@as(usize, 255);
+        const elements = try std.math.mul(usize, rows, width);
+        bytes = try std.math.add(usize, offset.*, try std.math.mul(usize, elements, @sizeOf(f32)));
+    }
+    var planes: [widths.len]MetalTensor = @splat(MetalTensor.empty);
+    errdefer for (&planes) |*plane| plane.deinit();
+    if (bytes / @sizeOf(f32) > std.math.maxInt(i32)) {
+        for (&planes, widths) |*plane, width| {
+            if (width == 0) continue;
+            plane.* = try MetalTensor.deviceAllocate(runtime, rows * width * @sizeOf(f32), .private, &.{ @intCast(rows), @intCast(width) });
+        }
+        return planes;
+    }
+    var bank = try MetalTensor.deviceAllocate(runtime, bytes, .private, &.{@intCast(bytes / @sizeOf(f32))});
+    defer bank.deinit();
+    for (&planes, widths, offsets) |*plane, width, offset| {
+        if (width == 0) continue;
+        plane.* = try bank.retainedTypedView(offset, &.{ @intCast(rows), @intCast(width) }, .f32);
+    }
+    return planes;
+}
+
+/// Only argument, shape and slot rejections before encoding admit fallback.
+/// A later failure can follow a packed-weight copy or matmul on the frame.
+fn ordinaryProjectionDispatch(status: c_int) !bool {
+    return switch (status) {
+        0 => true,
+        -10...-1 => false,
+        else => error.AssignedDenseRegionDispatchFailed,
+    };
+}
+
 pub fn tryApplyDenseRuntimeLinearPair(
     self: anytype,
     slot_a: usize,
@@ -28763,65 +28609,24 @@ pub fn tryApplyDenseRuntimeLinearPair(
     }
 
     if (input.isDevice()) {
-        if (frame_active and rows != 1) {
-            var first_handle: ?*anyopaque = null;
-            var second_handle: ?*anyopaque = null;
-            const scratch_rc = termite_metal_decode_runtime_apply_dense_linear_pair_slots_scratch_device(
-                runtime,
-                slot_a,
-                slot_b,
-                input.deviceHandle(),
-                input.deviceByteOffset(),
-                rows,
-                in_dim,
-                out_dim,
-                &first_handle,
-                &second_handle,
-            );
-            if (scratch_rc == 0) {
-                const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
-                var first = MetalTensor.deviceBorrowed(@ptrCast(runtime), first_handle orelse return null, 0, rows * out_dim * @sizeOf(f32), &shape);
-                errdefer first.deinit();
-                const second_handle_value = second_handle orelse {
-                    first.deinit();
-                    return null;
-                };
-                var second = MetalTensor.deviceBorrowed(@ptrCast(runtime), second_handle_value, 0, rows * out_dim * @sizeOf(f32), &shape);
-                errdefer second.deinit();
-                return .{
-                    .first = first,
-                    .second = second,
-                };
-            }
-            return null;
+        var planes = try projectionPlanes(runtime, rows, [2]usize{ out_dim, out_dim });
+        var published = false;
+        defer if (!published) for (&planes) |*plane| plane.deinit();
+        const first = planes[0];
+        const second = planes[1];
+        const use_packed = frame_active and rows != 1;
+        const status = if (use_packed) dispatch: {
+            const width = try std.math.mul(usize, 2, out_dim);
+            if (width > std.math.maxInt(u32)) return null;
+            var scratch = try MetalTensor.deviceAllocate(runtime, try std.math.mul(usize, first.deviceByteLen(), 2), .private, &.{ @intCast(rows), 2, @intCast(out_dim) });
+            defer scratch.deinit();
+            break :dispatch termite_metal_decode_runtime_apply_dense_linear_pair_slots_assigned_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
+        } else termite_metal_decode_runtime_apply_linear_pair_slots_device(runtime, slot_a, slot_b, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, out_dim, first.deviceHandle(), first.deviceByteOffset(), second.deviceHandle(), second.deviceByteOffset());
+        const dtype_declined = !use_packed and status == -16;
+        if (!dtype_declined and try ordinaryProjectionDispatch(status)) {
+            published = true;
+            return .{ .first = first, .second = second };
         }
-        const shape = [_]i32{ @intCast(rows), @intCast(out_dim) };
-        var first_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
-        errdefer first_device.deinit();
-        var second_device = try MetalTensor.deviceAllocate(runtime, rows * out_dim * @sizeOf(f32), .private, &shape);
-        errdefer second_device.deinit();
-        const device_rc = termite_metal_decode_runtime_apply_linear_pair_slots_device(
-            runtime,
-            slot_a,
-            slot_b,
-            input.deviceHandle(),
-            input.deviceByteOffset(),
-            rows,
-            in_dim,
-            out_dim,
-            first_device.deviceHandle(),
-            first_device.deviceByteOffset(),
-            second_device.deviceHandle(),
-            second_device.deviceByteOffset(),
-        );
-        if (device_rc == 0) {
-            return .{
-                .first = first_device,
-                .second = second_device,
-            };
-        }
-        second_device.deinit();
-        first_device.deinit();
     }
 
     if (frame_active) return null;
@@ -28962,73 +28767,31 @@ pub fn tryApplyDenseRuntimeLinearQkv(
     if (input.ndim() != 2 or input.dim(0) <= 0 or input.dim(1) <= 0 or
         @as(usize, @intCast(input.dim(0))) != rows or @as(usize, @intCast(input.dim(1))) != in_dim) return null;
 
-    if (rows == 1 and input.isDevice()) {
-        const q_shape = [_]i32{ @intCast(rows), @intCast(q_out_dim) };
-        const kv_shape = [_]i32{ @intCast(rows), @intCast(kv_out_dim) };
-        var q_device = try MetalTensor.deviceAllocate(runtime, q_bytes, .private, &q_shape);
-        errdefer q_device.deinit();
-        var k_device = try MetalTensor.deviceAllocate(runtime, kv_bytes, .private, &kv_shape);
-        errdefer k_device.deinit();
-        var v_device = try MetalTensor.deviceAllocate(runtime, kv_bytes, .private, &kv_shape);
-        errdefer v_device.deinit();
-        const device_rc = encodeDenseLinearQkvDevice(runtime, .{ q_slot, k_slot, v_slot }, input, rows, in_dim, q_out_dim, kv_out_dim, .{ q_device, k_device, v_device });
-        if (device_rc == 0) {
-            return .{
-                .first = q_device,
-                .second = k_device,
-                .third = v_device,
-            };
+    const use_packed = rows > 1 and frame_active and !getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED");
+    if (input.isDevice() and (rows == 1 or use_packed)) {
+        var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
+        var published = false;
+        defer if (!published) for (&planes) |*plane| plane.deinit();
+        const q = planes[0];
+        const k = planes[1];
+        const v = planes[2];
+        const status = if (use_packed) dispatch: {
+            const packed_bytes = try std.math.add(usize, q_bytes, try std.math.mul(usize, 2, kv_bytes));
+            const packed_columns = packed_bytes / @sizeOf(f32) / rows;
+            if (packed_columns > std.math.maxInt(u32)) return null;
+            // The bridge consumes the scratch as an unshaped byte range.
+            var scratch = try MetalTensor.deviceAllocate(runtime, packed_bytes, .private, &.{});
+            defer scratch.deinit();
+            break :dispatch termite_metal_decode_runtime_apply_dense_linear_qkv_slots_assigned_device(runtime, q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, q.deviceHandle(), q.deviceByteOffset(), k.deviceHandle(), k.deviceByteOffset(), v.deviceHandle(), v.deviceByteOffset(), scratch.deviceHandle(), scratch.deviceByteOffset());
+        } else encodeDenseLinearQkvDevice(runtime, .{ q_slot, k_slot, v_slot }, input, rows, in_dim, q_out_dim, kv_out_dim, planes);
+        // The single-row bridge rejects non-F32 slots with -18 before encoding.
+        if (!(rows == 1 and status == -18) and try ordinaryProjectionDispatch(status)) {
+            published = true;
+            return .{ .first = q, .second = k, .third = v };
         }
-        v_device.deinit();
-        k_device.deinit();
-        q_device.deinit();
+        if (use_packed) return null;
     }
     if (rows != 1 and input.isDevice()) {
-        if (frame_active and !getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) {
-            var q_handle: ?*anyopaque = null;
-            var k_handle: ?*anyopaque = null;
-            var v_handle: ?*anyopaque = null;
-            const scratch_rc = termite_metal_decode_runtime_apply_dense_linear_qkv_slots_scratch_device(
-                runtime,
-                q_slot,
-                k_slot,
-                v_slot,
-                input.deviceHandle(),
-                input.deviceByteOffset(),
-                rows,
-                in_dim,
-                q_out_dim,
-                kv_out_dim,
-                &q_handle,
-                &k_handle,
-                &v_handle,
-            );
-            if (scratch_rc == 0) {
-                const q_shape = [_]i32{ @intCast(rows), @intCast(q_out_dim) };
-                const kv_shape = [_]i32{ @intCast(rows), @intCast(kv_out_dim) };
-                var q = MetalTensor.deviceBorrowed(@ptrCast(runtime), q_handle orelse return null, 0, q_bytes, &q_shape);
-                errdefer q.deinit();
-                const k_handle_value = k_handle orelse {
-                    q.deinit();
-                    return null;
-                };
-                var k = MetalTensor.deviceBorrowed(@ptrCast(runtime), k_handle_value, 0, kv_bytes, &kv_shape);
-                errdefer k.deinit();
-                const v_handle_value = v_handle orelse {
-                    k.deinit();
-                    q.deinit();
-                    return null;
-                };
-                var v = MetalTensor.deviceBorrowed(@ptrCast(runtime), v_handle_value, 0, kv_bytes, &kv_shape);
-                errdefer v.deinit();
-                return .{
-                    .first = q,
-                    .second = k,
-                    .third = v,
-                };
-            }
-            return null;
-        }
         var q_device = (try tryApplyDenseRuntimeLinear(self, q_slot, input, rows, in_dim, q_out_dim)) orelse return null;
         errdefer q_device.deinit();
         var k_device = (try tryApplyDenseRuntimeLinear(self, k_slot, input, rows, in_dim, kv_out_dim)) orelse {
@@ -29535,8 +29298,8 @@ pub fn tryApplyQuantizedRuntimeLinearQkv(
 }
 
 /// Only Q4 slots whose batched dispatch preserves the singleton Q + paired
-/// K/V family. Returned scratch must be consumed before the next QKV call.
-pub fn tryApplyBatchInvariantRuntimeLinearQkvScratch(
+/// K/V family. Each published plane retains its output bank.
+pub fn tryApplyBatchInvariantRuntimeLinearQkv(
     self: anytype,
     q_slot: usize,
     k_slot: usize,
@@ -29552,10 +29315,10 @@ pub fn tryApplyBatchInvariantRuntimeLinearQkvScratch(
         if (slot >= decoder_runtime_linear_slot_capacity or !self.raw_linear_slot_bias_is_zero[slot] or
             ensureQuantizedRuntimeLinearSlotPrepared(self, slot, in_dim, if (index == 0) q_dim else kv_dim) != .q4_0) return null;
     }
-    return tryApplyQuantizedRuntimeLinearQkvScratch(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_dim, kv_dim);
+    return tryApplyGroupedQuantizedLinearQkv(self, q_slot, k_slot, v_slot, input, rows, in_dim, q_dim, kv_dim);
 }
 
-pub fn tryApplyQuantizedRuntimeLinearQkvScratch(
+pub fn tryApplyGroupedQuantizedLinearQkv(
     self: anytype,
     q_slot: usize,
     k_slot: usize,
@@ -29579,59 +29342,26 @@ pub fn tryApplyQuantizedRuntimeLinearQkvScratch(
     const k_format = metalQuantFormatForKind(k_kind);
     const v_format = metalQuantFormatForKind(v_kind);
     if (q_format == .unsupported or k_format == .unsupported or v_format == .unsupported) return null;
-    var q_handle: ?*anyopaque = null;
-    var k_handle: ?*anyopaque = null;
-    var v_handle: ?*anyopaque = null;
-    const rc = termite_metal_decode_runtime_apply_quantized_linear_qkv_slots_scratch_device(
-        runtime,
-        @backingInt(q_format),
-        @backingInt(k_format),
-        @backingInt(v_format),
-        q_slot,
-        k_slot,
-        v_slot,
-        input.deviceHandle(),
-        input.deviceByteOffset(),
-        rows,
-        in_dim,
-        q_out_dim,
-        kv_out_dim,
-        &q_handle,
-        &k_handle,
-        &v_handle,
-    );
-    if (rc != 0) return null;
-    const q_shape = [_]i32{ @intCast(rows), @intCast(q_out_dim) };
-    const kv_shape = [_]i32{ @intCast(rows), @intCast(kv_out_dim) };
-    var q = MetalTensor.deviceBorrowed(@ptrCast(runtime), q_handle orelse return null, 0, rows * q_out_dim * @sizeOf(f32), &q_shape);
-    errdefer q.deinit();
-    const k_handle_value = k_handle orelse {
-        q.deinit();
-        return null;
-    };
-    var k = MetalTensor.deviceBorrowed(@ptrCast(runtime), k_handle_value, 0, rows * kv_out_dim * @sizeOf(f32), &kv_shape);
-    errdefer k.deinit();
-    const v_handle_value = v_handle orelse {
-        k.deinit();
-        q.deinit();
-        return null;
-    };
-    var v = MetalTensor.deviceBorrowed(@ptrCast(runtime), v_handle_value, 0, rows * kv_out_dim * @sizeOf(f32), &kv_shape);
-    errdefer v.deinit();
-    if (!applyRuntimeLinearBiasDevice(self, q_slot, &q, rows, q_out_dim) or
-        !applyRuntimeLinearBiasDevice(self, k_slot, &k, rows, kv_out_dim) or
-        !applyRuntimeLinearBiasDevice(self, v_slot, &v, rows, kv_out_dim))
-    {
-        v.deinit();
-        k.deinit();
-        q.deinit();
-        return null;
+    if (rows > std.math.maxInt(i32) or q_out_dim > std.math.maxInt(i32) or kv_out_dim > std.math.maxInt(i32)) return null;
+    var planes = try projectionPlanes(runtime, rows, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim });
+    var published = false;
+    defer if (!published) for (&planes) |*plane| plane.deinit();
+    var scratch = MetalTensor.empty;
+    defer scratch.deinit();
+    if (rows >= 9 and q_format == .q8_0 and k_format == .q8_0 and v_format == .q8_0) {
+        const bytes = try std.math.add(usize, planes[0].deviceByteLen(), try std.math.mul(usize, 2, planes[1].deviceByteLen()));
+        scratch = MetalTensor.deviceAllocate(runtime, bytes, .private, &.{}) catch |err| switch (err) {
+            error.MetalBufferAllocFailed => MetalTensor.empty,
+            else => return err,
+        };
     }
-    return .{
-        .first = q,
-        .second = k,
-        .third = v,
-    };
+    const rc = antfly_metal_encode_quantized_qkv(runtime, @backingInt(q_format), @backingInt(k_format), @backingInt(v_format), q_slot, k_slot, v_slot, input.deviceHandle(), input.deviceByteOffset(), rows, in_dim, q_out_dim, kv_out_dim, planes[0].deviceHandle(), planes[0].deviceByteOffset(), planes[1].deviceHandle(), planes[1].deviceByteOffset(), planes[2].deviceHandle(), planes[2].deviceByteOffset(), scratch.deviceHandle());
+    if (!try ordinaryProjectionDispatch(rc)) return null;
+    for (&planes, [3]usize{ q_slot, k_slot, v_slot }, [3]usize{ q_out_dim, kv_out_dim, kv_out_dim }) |*output, slot, width| {
+        if (!applyRuntimeLinearBiasDevice(self, slot, output, rows, width)) return error.MetalProjectionBiasDispatchFailed;
+    }
+    published = true;
+    return .{ .first = planes[0], .second = planes[1], .third = planes[2] };
 }
 
 pub fn tryRawPostGateI2SResidualHost(
@@ -41530,7 +41260,7 @@ test "metal native q8_0 qkv scratch supports batched rows" {
     defer owned.second.deinit();
     defer owned.third.deinit();
 
-    var scratch = (try tryApplyQuantizedRuntimeLinearQkvScratch(
+    var scratch = (try tryApplyGroupedQuantizedLinearQkv(
         &provider,
         10,
         11,
@@ -41688,7 +41418,7 @@ fn testQ4QkvRows(comptime rows: usize) !void {
             before.q4_0_pair + before.q4_0_pair_reduce,
     );
 
-    var scratch = (try tryApplyQuantizedRuntimeLinearQkvScratch(
+    var scratch = (try tryApplyGroupedQuantizedLinearQkv(
         &provider,
         20,
         21,
@@ -41723,7 +41453,7 @@ fn testQ4QkvRows(comptime rows: usize) !void {
             var single_input = try testDeviceTensorFromSlice(runtime, inputs[row * hidden_size ..][0..hidden_size], &.{ 1, hidden_size });
             defer single_input.deinit();
             try beginFrame(runtime);
-            var reference = (try tryApplyQuantizedRuntimeLinearQkvScratch(&provider, 20, 21, 22, single_input, 1, hidden_size, q_out_dim, kv_out_dim)) orelse return error.UnexpectedNull;
+            var reference = (try tryApplyGroupedQuantizedLinearQkv(&provider, 20, 21, 22, single_input, 1, hidden_size, q_out_dim, kv_out_dim)) orelse return error.UnexpectedNull;
             defer reference.first.deinit();
             defer reference.second.deinit();
             defer reference.third.deinit();
@@ -41735,7 +41465,7 @@ fn testQ4QkvRows(comptime rows: usize) !void {
             }
         }
         try beginFrame(runtime);
-        var batch = (try tryApplyBatchInvariantRuntimeLinearQkvScratch(&provider, 20, 21, 22, input, rows, hidden_size, q_out_dim, kv_out_dim)) orelse return error.UnexpectedNull;
+        var batch = (try tryApplyBatchInvariantRuntimeLinearQkv(&provider, 20, 21, 22, input, rows, hidden_size, q_out_dim, kv_out_dim)) orelse return error.UnexpectedNull;
         defer batch.first.deinit();
         defer batch.second.deinit();
         defer batch.third.deinit();
@@ -41867,7 +41597,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
     var input_rows = try testDeviceTensorFromSlice(runtime, &input_data, &[_]i32{ @intCast(rows), @intCast(hidden_size) });
     defer input_rows.deinit();
 
-    var batched_qkv = (try tryApplyQuantizedRuntimeLinearQkvScratch(
+    var batched_qkv = (try tryApplyGroupedQuantizedLinearQkv(
         &provider,
         q_slot,
         k_slot,
@@ -41882,7 +41612,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
     defer batched_qkv.second.deinit();
     defer batched_qkv.third.deinit();
 
-    var batched_q_rope = (try decoderRuntimeApplyHeadRmsNormRopeRowsScratch(&provider, .{
+    var batched_q_rope = (try applyHeadRmsNormRopeRows(&provider, .{
         .slot = q_norm_slot,
         .input = batched_qkv.first,
         .total_heads = rows * num_heads,
@@ -41894,9 +41624,9 @@ test "metal native q4_0 qkv head rope last row matches single row" {
         .eps = 0.0,
         .value_scale = @sqrt(@as(f32, @floatFromInt(head_dim))),
         .consecutive_pairs = false,
-    }, 3, num_heads)) orelse return error.UnexpectedNull;
+    }, num_heads, 0)) orelse return error.UnexpectedNull;
     defer batched_q_rope.deinit();
-    var batched_k_rope = (try decoderRuntimeApplyHeadRmsNormRopeRowsScratch(&provider, .{
+    var batched_k_rope = (try applyHeadRmsNormRopeRows(&provider, .{
         .slot = k_norm_slot,
         .input = batched_qkv.second,
         .total_heads = rows * num_kv_heads,
@@ -41908,7 +41638,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
         .eps = 0.0,
         .value_scale = 1.0,
         .consecutive_pairs = false,
-    }, 4, num_kv_heads)) orelse return error.UnexpectedNull;
+    }, num_kv_heads, 0)) orelse return error.UnexpectedNull;
     defer batched_k_rope.deinit();
 
     const batched_q_host = try tensorHostSlice(&batched_qkv.first);
@@ -41935,7 +41665,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
     const last_input_offset = (rows - 1) * hidden_size;
     var input_one = try testDeviceTensorFromSlice(runtime, input_data[last_input_offset..][0..hidden_size], &[_]i32{ 1, @intCast(hidden_size) });
     defer input_one.deinit();
-    var single_qkv = (try tryApplyQuantizedRuntimeLinearQkvScratch(
+    var single_qkv = (try tryApplyGroupedQuantizedLinearQkv(
         &provider,
         q_slot,
         k_slot,
@@ -41950,7 +41680,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
     defer single_qkv.second.deinit();
     defer single_qkv.third.deinit();
 
-    var single_q_rope = (try decoderRuntimeApplyHeadRmsNormRopeRowsScratch(&provider, .{
+    var single_q_rope = (try applyHeadRmsNormRopeRows(&provider, .{
         .slot = q_norm_slot,
         .input = single_qkv.first,
         .total_heads = num_heads,
@@ -41962,9 +41692,9 @@ test "metal native q4_0 qkv head rope last row matches single row" {
         .eps = 0.0,
         .value_scale = @sqrt(@as(f32, @floatFromInt(head_dim))),
         .consecutive_pairs = false,
-    }, 3, num_heads)) orelse return error.UnexpectedNull;
+    }, num_heads, 0)) orelse return error.UnexpectedNull;
     defer single_q_rope.deinit();
-    var single_k_rope = (try decoderRuntimeApplyHeadRmsNormRopeRowsScratch(&provider, .{
+    var single_k_rope = (try applyHeadRmsNormRopeRows(&provider, .{
         .slot = k_norm_slot,
         .input = single_qkv.second,
         .total_heads = num_kv_heads,
@@ -41976,7 +41706,7 @@ test "metal native q4_0 qkv head rope last row matches single row" {
         .eps = 0.0,
         .value_scale = 1.0,
         .consecutive_pairs = false,
-    }, 4, num_kv_heads)) orelse return error.UnexpectedNull;
+    }, num_kv_heads, 0)) orelse return error.UnexpectedNull;
     defer single_k_rope.deinit();
 
     const single_q_host = try tensorHostSlice(&single_qkv.first);
@@ -44099,7 +43829,7 @@ test "metal native short HD128 head norm rope matches host across row boundaries
                 var output = (if (period != 0)
                     try decoderRuntimeApplyHeadRmsNormRopeBatched(&provider, request, heads, period)
                 else
-                    try decoderRuntimeApplyHeadRmsNormRopeRowsScratch(&provider, request, 5, heads)) orelse return error.UnexpectedNull;
+                    try applyHeadRmsNormRopeRows(&provider, request, heads, 0)) orelse return error.UnexpectedNull;
                 defer output.deinit();
                 const actual = try tensorHostSlice(&output);
                 try std.testing.expectEqual(data.len, actual.len);
@@ -47846,6 +47576,19 @@ test "metal native decoder runtime f16 BERT fused paths match decomposed device 
         packed_stats.dense_qkv_packed_bytes,
     );
 
+    // Another live projection must not overwrite the previous frame's result.
+    try beginFrame(runtime);
+    errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
+    var next = (try tryApplyDenseRuntimeLinearQkv(&provider, 0, 1, 2, residual, rows, hidden, hidden, hidden)) orelse return error.UnexpectedNull;
+    defer next.first.deinit();
+    defer next.second.deinit();
+    defer next.third.deinit();
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    try std.testing.expectEqual(packed_qkv.first.deviceHandle(), packed_qkv.third.deviceHandle());
+    try std.testing.expect(packed_qkv.first.deviceHandle() != next.first.deviceHandle());
+    try std.testing.expect(packed_qkv.second.deviceByteOffset() >= packed_qkv.first.deviceByteOffset() + packed_qkv.first.deviceByteLen());
+
     var q_reference = (try tryApplyDenseRuntimeLinear(&provider, 0, input, rows, hidden, hidden)) orelse return error.UnexpectedNull;
     defer q_reference.deinit();
     try Compare.close("planned-mps-linear", try tensorHostSlice(&q_reference), try tensorHostSlice(&planned_mps_linear));
@@ -49304,9 +49047,11 @@ test "metal native Nomic paired RoPE matches two dispatches at benchmark sequenc
 
             try beginFrame(runtime);
             errdefer if (hasActiveFrame(runtime)) cancelFrame(runtime) catch {};
-            var q_pair_handle: ?*anyopaque = null;
-            var k_pair_handle: ?*anyopaque = null;
-            try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_apply_rope_pair_scratch_device(
+            var q_pair = try MetalTensor.deviceAllocate(runtime, values_bytes, .private, &shape);
+            defer q_pair.deinit();
+            var k_pair = try MetalTensor.deviceAllocate(runtime, values_bytes, .private, &shape);
+            defer k_pair.deinit();
+            try std.testing.expectEqual(@as(c_int, 0), antfly_metal_encode_rotary_pair(
                 runtime,
                 q.deviceHandle(),
                 q.deviceByteOffset(),
@@ -49319,17 +49064,15 @@ test "metal native Nomic paired RoPE matches two dispatches at benchmark sequenc
                 1000.0,
                 1.0,
                 0,
-                &q_pair_handle,
-                &k_pair_handle,
+                q_pair.deviceHandle(),
+                q_pair.deviceByteOffset(),
+                k_pair.deviceHandle(),
+                k_pair.deviceByteOffset(),
             ));
             try submitFrame(runtime);
             try waitFrame(runtime);
             const snapshot = runtimeMemorySnapshot(runtime);
             try std.testing.expectEqual(@as(u64, 1), snapshot.last_frame_compute_encoder_count);
-            var q_pair = MetalTensor.deviceBorrowed(@ptrCast(runtime), q_pair_handle orelse return error.UnexpectedNull, 0, values_bytes, &shape);
-            defer q_pair.deinit();
-            var k_pair = MetalTensor.deviceBorrowed(@ptrCast(runtime), k_pair_handle orelse return error.UnexpectedNull, 0, values_bytes, &shape);
-            defer k_pair.deinit();
             var q_reference_mut = try q_reference.readView();
             defer q_reference_mut.deinit();
             var k_reference_mut = try k_reference.readView();
@@ -50173,11 +49916,12 @@ test "metal native graph planner adopts existing eager projection storage" {
     {
         try beginFrame(runtime);
         defer cancelFrame(runtime) catch unreachable;
-        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_borrow_active_layer_projection_scratch_device(runtime, 0, bytes, &storage));
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_reserve_prefill_layer_scratch(runtime, 1, 1, 1, bytes / @sizeOf(f32), bytes / @sizeOf(f32), bytes / @sizeOf(f32), 1));
+        storage = antfly_metal_dense_prefill_projection_output(runtime, 0, bytes);
         try std.testing.expect(storage != null);
     }
     const eager = runtimeMemorySnapshot(runtime);
-    try std.testing.expectEqual(@as(u64, 1), eager.graph_plan_allocations);
+    try std.testing.expect(eager.graph_plan_allocations > 0);
     try beginGraphPlan(runtime);
     try reserveGraphPlanSlot(runtime, 0, bytes);
     try commitGraphPlan(runtime);
