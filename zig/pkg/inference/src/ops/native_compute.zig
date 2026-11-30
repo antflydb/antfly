@@ -40931,11 +40931,20 @@ fn gatherDeviceColumnsOp(ctx: *anyopaque, columns: []const ops.KernelBackend.Dev
             const flat = [_]i64{std.math.cast(i64, buf.data.len) orelse return error.InvalidPhysicalTransferSize};
             const dims = tensorStoredShape(input) orelse &flat;
             if (dims.len > 8) return error.InvalidPhysicalTransferSize;
-            const data = assignedDenseF32Input(input, @import("ml").graph.Shape.init(.f32, dims)) orelse return error.InvalidPhysicalTransferSize;
-            if (data.len > target.data.len - written or
-                kernel_geometry.byteRangesOverlap(@intFromPtr(data.ptr), std.mem.sliceAsBytes(data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
-            @memcpy(target.data[written..][0..data.len], data);
-            written += data.len;
+            const shape = @import("ml").graph.Shape.init(.f32, dims);
+            const count = safeShapeNumel(dims) orelse return error.InvalidPhysicalTransferSize;
+            if (count > target.data.len - written) return error.InvalidPhysicalTransferSize;
+            const output = target.data[written..][0..count];
+            if (buf.view_strides) |strides| {
+                if (buf.source_tensor != null or buf.quantized_storage != null or buf.lazy_entry != null or (buf.declared_dtype orelse .f32) != .f32 or
+                    kernel_geometry.byteRangesOverlap(@intFromPtr(buf.data.ptr), std.mem.sliceAsBytes(buf.data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
+                try @import("antfly_tile").layout.copyAffineF32(.strict, buf.data, buf.view_base_offset, dims, strides, null, output);
+            } else {
+                const data = assignedDenseF32Input(input, shape) orelse return error.InvalidPhysicalTransferSize;
+                if (kernel_geometry.byteRangesOverlap(@intFromPtr(data.ptr), std.mem.sliceAsBytes(data).len, root_start, available)) return error.InvalidPhysicalTransferSize;
+                @memcpy(output, data);
+            }
+            written += count;
         }
         if (written != target.data.len) return error.InvalidPhysicalTransferSize;
     }
@@ -59055,6 +59064,16 @@ fn nativeAffineMetadataParity(a: std.mem.Allocator) !void {
     const broadcast_request = affine.Request{ .input = .{ .shape = Shape.init(.f32, &.{ 1, 1 }), .strides = Strides.init(&.{ 1, 1 }), .readable_bytes = 4 }, .output = .{ .shape = Shape.init(.f32, &.{ 2, 3 }), .strides = Strides.init(&.{ 0, 0 }), .readable_bytes = 4 } };
     const broadcast = (try createMetadataAliasOp(&compute, scalar, &broadcast_request)) orelse return error.ExpectedMetadataAlias;
     defer cb.free(broadcast);
+    // One backing contains an untouched prefix and two independently gathered views.
+    const bank = (try ops.physical_storage.Lease.create(a, cb, 14 * @sizeOf(f32))) orelse return error.MissingPhysicalStorage;
+    defer bank.release();
+    const root = toBuf(bank.tensor).data;
+    @memset(root, -11);
+    const gathered = (try physicalTensorViewOp(&compute, .{ .storage = bank, .byte_offset = 8, .shape = &.{ 6, 2 } })) orelse return error.MissingPhysicalStorage;
+    defer cb.free(gathered);
+    try std.testing.expect(try gatherDeviceColumnsOp(&compute, &.{.{ .output = gathered, .sources = &.{ alias, broadcast } }}));
+    try std.testing.expectEqualSlices(f32, &.{ -11, -11, 1, 4, 2, 5, 3, 6, 7, 7, 7, 7, 7, 7 }, root);
+    try std.testing.expect(toBuf(alias).view_strides != null and toBuf(broadcast).view_strides != null);
     const broadcast_export = (try cb.exportTensorData(broadcast, a)) orelse return error.MissingAffineExport;
     defer a.free(broadcast_export.payload.bytes);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(@as([]const f32, &.{ 7, 7, 7, 7, 7, 7 })), broadcast_export.payload.bytes);
