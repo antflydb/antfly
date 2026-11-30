@@ -200,11 +200,11 @@ pub fn acceptAlloc(
             },
             .value => |value| {
                 if (input == null and !external) return error.ArtifactSeedNotAccepted;
-                try validateSeed(a, cfg, value);
+                const same = try validateAndCompareSeed(alloc, cfg, value, if (prior_valid) prior_value else null);
                 const origin: artifact_seeds.Origin = if (external) .external else .seeded;
                 const result: artifact_seeds.Result = if (!prior_valid)
                     .{ .outcome = .accepted }
-                else if (try sameSeedOutput(a, cfg, prior_value.?, value))
+                else if (same)
                     .{ .outcome = .unchanged, .existing_origin = prior_origin }
                 else if (external or row_policy == .replace)
                     .{ .outcome = .replaced, .existing_origin = prior_origin }
@@ -622,39 +622,54 @@ fn envelopeValue(a: Allocator, value: std.json.Value) !std.json.Value {
     return .{ .object = envelope };
 }
 
-fn validateSeed(a: Allocator, cfg: EnrichmentConfig, value: std.json.Value) !void {
-    if (cfg.kind == .chunk) return artifact_seeds.validateChunkCollection(a, value);
+fn validateAndCompareSeed(alloc: Allocator, cfg: EnrichmentConfig, value: std.json.Value, prior: ?std.json.Value) !bool {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const canonical = local.storage_db_document_content_hash.canonicalJsonValueAlloc;
+    if (cfg.kind == .chunk) {
+        try artifact_seeds.validateChunkCollection(a, value);
+        return if (prior) |stored| std.mem.eql(u8, try canonical(a, stored), try canonical(a, value)) else false;
+    }
     try artifact_seeds.validateArtifactEnvelope(value);
-    // Admission has the declaration and the source, but no pinned native
-    // embedder revision with which to verify a caller's xxh64 identity.
     if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
-    if (cfg.kind != .embedding) return;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
+    const previous = if (prior) |envelope| if (envelope == .object) envelope.object.get("value") else null else null;
+    if (cfg.kind != .embedding)
+        return if (previous) |stored| std.mem.eql(u8, try canonical(a, stored), try canonical(a, inner)) else false;
+
+    // Compare the vectors consumed by the index. Numeric spelling, chunk row
+    // order and the two sparse wire encodings all admit equivalent outputs.
     switch (inner) {
-        // A document vector, or one vector per chunk.
         .array => |items| if (items.items.len != 0 and items.items[0] == .object) {
             const vectors = try artifact_seeds.decodeChunkVectorsAlloc(a, inner, cfg.expected_dims);
-            artifact_seeds.freeChunkVectors(a, vectors);
+            const stored = artifact_seeds.decodeChunkVectorsAlloc(a, previous orelse return false, cfg.expected_dims) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            if (stored.len != vectors.len) return false;
+            for (vectors, stored) |left, right| {
+                if (left.chunk_id != right.chunk_id or left.window_index != right.window_index or !std.mem.eql(f32, left.vector, right.vector)) return false;
+            }
+            return true;
         } else {
-            a.free(try artifact_seeds.decodeDenseVectorAlloc(a, inner, cfg.expected_dims));
+            const vector = try artifact_seeds.decodeDenseVectorAlloc(a, inner, cfg.expected_dims);
+            const stored = artifact_seeds.decodeDenseVectorAlloc(a, previous orelse return false, cfg.expected_dims) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            return std.mem.eql(f32, vector, stored);
         },
-        // A sparse vector.
         .object => {
-            var sparse = try artifact_seeds.decodeSparseVectorAlloc(a, inner);
-            sparse.deinit(a);
+            const vector = try artifact_seeds.decodeSparseVectorAlloc(a, inner);
+            const stored = artifact_seeds.decodeSparseVectorAlloc(a, previous orelse return false) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => return false,
+            };
+            return std.mem.eql(u32, vector.indices, stored.indices) and std.mem.eql(f32, vector.values, stored.values);
         },
         else => return error.InvalidArtifactSeed,
     }
-}
-
-fn sameSeedOutput(a: Allocator, cfg: EnrichmentConfig, prior: std.json.Value, seed: std.json.Value) !bool {
-    const canonical = local.storage_db_document_content_hash.canonicalJsonValueAlloc;
-    if (cfg.kind == .chunk) return std.mem.eql(u8, try canonical(a, prior), try canonical(a, seed));
-    // Source bindings and caller provenance describe acceptance. Only the
-    // output value participates in the keep/replace decision.
-    if (prior != .object) return false;
-    const previous = prior.object.get("value") orelse return false;
-    return std.mem.eql(u8, try canonical(a, previous), try canonical(a, seed.object.get("value").?));
 }
 
 fn sameTemplateText(a: Allocator, cfg: EnrichmentConfig, previous: std.json.Value, current: std.json.Value) !bool {
@@ -913,6 +928,28 @@ test "serverless named outputs generate chains in dependency order and leave una
     var edited = try acceptAlloc(alloc, declarations, "doc", out, "{\"body\":\"another report body\",\"title\":\"T\"}", .keep);
     defer edited.deinit(alloc);
     try std.testing.expect(try needsGeneration(alloc, declarations, edited.body));
+}
+
+test "serverless named seed conflict decisions compare the accepted embedding vectors" {
+    const alloc = std.testing.allocator;
+    var declarations = try named_enrichments.parseAlloc(alloc,
+        \\{"enrichments":[{"name":"terms","kind":"embedding","field":"body"},{"name":"dense","kind":"embedding","field":"body"},{"name":"parts","kind":"embedding","field":"body"}]}
+    );
+    defer declarations.deinit(alloc);
+    var original = try acceptAlloc(alloc, declarations, "doc", null,
+        \\{"body":"text","_artifacts":{"terms":{"value":{"indices":[1,7],"values":[0.5,2]}},"dense":{"value":[1,2]},"parts":{"value":[{"chunk_id":0,"vector":[1]},{"chunk_id":1,"vector":[2]}]}}}
+    , .keep);
+    defer original.deinit(alloc);
+    var repeated = try acceptAlloc(alloc, declarations, "doc", original.body,
+        \\{"body":"text","_artifacts":{"terms":{"value":{"7":2,"1":0.5}},"dense":{"value":[1.00000001,2]},"parts":{"value":[{"chunk_id":1,"vector":[2]},{"chunk_id":0,"vector":[1]}]}}}
+    , .replace);
+    defer repeated.deinit(alloc);
+    for ([_][]const u8{ "terms", "dense", "parts" }) |name| try expectOutcome(repeated, name, .unchanged);
+    var changed = try acceptAlloc(alloc, declarations, "doc", repeated.body,
+        \\{"body":"text","_artifacts":{"terms":{"value":{"1":2}},"dense":{"value":[1,3]},"parts":{"value":[{"chunk_id":1,"vector":[3]}]}}}
+    , .keep);
+    defer changed.deinit(alloc);
+    for ([_][]const u8{ "terms", "dense", "parts" }) |name| try expectOutcome(changed, name, .conflict);
 }
 
 test "serverless named outputs generate sparse vectors for sparse consumers" {
