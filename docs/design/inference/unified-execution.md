@@ -1572,6 +1572,8 @@ pending receipt aggregation checks passed in the same run.
 This audit reconciles the original `2f2438e67f` implementation review
 against merged main `4951ca13f9` with later evidence. Each serving
 measurement identifies the revision that ran.
+The [decoder, audio and stage handoff results](#decoder-audio-and-stage-handoff-at-47f4704ead) cover the later projection pairs, CUDA FFN fallbacks, cross-session activation custody, Metal workspace loans and portable admission wakeups.
+
 The seven remaining #1166 requirements map to the #1771 implementation,
 deletion and qualification gates. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2) cover the later Metal slot, CUDA replay and cross-session handoff migrations.
 
@@ -4617,3 +4619,57 @@ Under a configured 2 MiB temporary-arena cap, required replay and ordinary decod
 With the normal CUDA serving policy and 64 generated tokens, 12 timings per side gave a main/PR median of 1,118.46 → 1,117.41 ms and p95 of 1,141.71 → 1,141.24 ms. Main-only medians were 1,117.73 and 1,118.06 ms. PR-only medians were 1,118.16 and 1,116.86 ms. All responses matched. The memory reduction preserved measured end-to-end latency for this request on the shared GB10.
 
 The isolated CUDA audio repeat timed 24 requests per side in each phase. Gemma 4 audio main/PR median and p95 were 215.33/220.62 → 214.18/216.46 ms. Whisper was 382.60/385.50 → 383.72/385.54 ms. Its PR-only medians were 384.21 and 385.32 ms. The mixed audio increase did not recur, and Whisper's 1.12 ms median difference was comparable to its PR-only variation. No exclusive-GPU performance claim follows from this run.
+
+### Decoder, audio and stage handoff at `47f4704ead`
+
+The architecture supplies projection, attention, norm and residual semantics to an optional decoder workspace service. CUDA binds those operations to the active decode phase. The phase also declares the scratch and output for independent BF16, joined BF16 and joined F32 gate/up projections when the corresponding implementation is available. Input, temporary and published down-projection spans must be disjoint. Bounded decode now tests the declared schedule on the first warm burst and retains the learning path when the observed schedule differs.
+
+Metal can claim two parameter-weight transposes and their dense projections as one region, including independent column biases and pairs consumed inside a larger graph. The planner checks actual graph uses and output ownership before eliding the component operations. Audio clamp storage charges the physical allocation bound before retaining the buffer. Unordered audio scopes use fresh scratch unless the caller supplies an assigned range.
+
+Imported stages share one F32 transfer owner. Same-device peers copy directly. Native and GPU stages can upload or download into receiver-owned storage. A strided Native source gathers once into admitted host memory. Incompatible device contexts with the required transfer services can use host staging. The placement report records the transport, logical bytes, receiver backing and temporary host bytes. Independent Whisper decoders on Native, Metal and CUDA can retain the encoder activation under the decoder's own admission after the source model lane is released.
+
+On M4 Max at `11dd3bb642`, 35 of 37 focused tests passed, including admission wakeups, retained audio buffers, segmented audio attention and grouped projection outputs. The two skips require CUDA. On GB10, 76 of 78 passed in the final combined run at `139d165000`. The two skips covered the Metal Whisper fixture and the separately enabled released invoice. The GLiNER CUDA matrix and Multi-Decide tests ran with their real backend selector and checkpoint. Batched and serial labels and scores agreed at 0, 2, 8 and 32 windows under the original score tolerance. Each cancellation test recovered on the same CUDA session after releasing the cancelled request’s operation guard. Both GPUs ran merged T5-small at prefix lengths 1, 8, 32 and 64. The imported stage test checked a strided Native upload and copied values in logical order on both GPUs. Released Whisper-small produced “The quick brown fox jumps over the lazy dog.” on Spark in both CPU/GPU handoff directions.
+
+At `7cc73eec1a`, FFN block selection and attention projection selection are independent. The bounded graph accepts the installed fallback FFN during capture under the same owner that warmed it. On GB10, the released LightOnOCR 3 0.8B two-page invoice matched serial HTTP output for the fused FFN block, independent BF16 gate/up, joined BF16 gate/up and joined F32 gate/up. Every route reached declared replay with zero temporary events and bytes. Each fallback reported 48 actual gate/up bindings and an 8,192-byte down-projection destination. Independent and joined BF16 used 71,680 bytes of scratch, while joined F32 used 86,016 bytes. The fused block used its separate block workspace. The vendor workspace and admitted phase backing remain necessary.
+
+The initial Native CPU sweep measured DECIDE at 105.06 → 116.63 ms against merged main. An isolated run used four warmups and twelve measured calls per arm. Across 24 samples per side, main → PR median was 116.21 → 115.26 ms and p95 was 127.34 → 127.82 ms. The main-only medians were 114.20 and 116.61 ms. Candidate-only medians were 115.11 and 101.50 ms. Every response matched.
+
+Request admission now broadcasts capacity changes through each waiting caller’s I/O domain. The refund path makes no OS call when nobody is waiting. Three waiters sharing two distinct domains verified broadcast and deregistration. The portable check at `11dd3bb642` passed all 38 build steps and 133 tests, including emission of the wasm32 browser module.
+
+At `f468894112`, general Metal session execution and Qwen embedding use the same receiver to borrow an existing workspace. Before dispatch it checks the receiving operation, workspace identity and root census. On close it drains and reconciles the provider before returning any recoverable quota denial. Qwen retains its pre-dispatch retry when its receiver is reconstructed on a different endpoint. A physical Metal test rejected a foreign loan, attached a valid loan, and verified that closing it twice released the binding once. Nine selected tests passed. Four tests required pinned synthetic Qwen checkpoints that were unavailable on this host. A resident encoder that has to publish an admitted host activation now records the published bytes after the transfer succeeds.
+
+At `8004f0354a`, the released Inkling 2 Mini safetensors loader on Metal uploads sequential mapped tensor spans into shared weight buffers. Load admission now budgets the largest span together with live parser metadata, the measured parser high-water mark and the runtime metadata allowance. Preparation and construction validate the same single-shard index. If preparing the metadata estimate would exceed its budget, the loader retains its conservative estimate. The released-checkpoint test measured 993,616,802 bytes of staging in place of 4,881,504,792. Resident weight admission stayed at 19,526,019,168 bytes. Total planned construction fell from 24,407,523,960 to 20,519,635,970 bytes.
+
+With the combined budget set to 21 GiB, the previous Metal server at `f468894112` returned HTTP 400 (`MODEL_RESOURCE_LIMIT`) before the arithmetic request could run. With the same checkpoint, prompt, and budget, `8004f0354a` returned HTTP 200 for the arithmetic and both image requests. Its answers were “4”, “Red”, and “Blue”. The system’s dynamic memory headroom policy was enabled in both processes. At the new source, the wasm32 build and browser compute suite also passed all 27 build steps and 96 tests.
+
+Main through `79e8f2e73f` is merged. The paired HTTP runs below used the preceding main `7cc954afd8`. The intervening main change touched ruled-table PDF extraction. The workloads exercised text, images, audio and video.
+
+Each cell gives main → PR. The mixed cohorts used two timed calls after one warmup in each arm, in main/PR/PR/main order, plus main-only and PR-only controls. The Mac mixed sweep used `11dd3bb642`. The Spark sweep included the production receiver changes in `f468894112`. Output and usage checks passed for every CPU and Spark workload. All 168 CPU and all 204 CUDA backend selections matched. The Spark was shared.
+
+| Warm HTTP median, ms | M4 Max CPU | M4 Max Metal | Spark GB10 CUDA |
+|---|---:|---:|---:|
+| Whisper Small | 677.09 → 677.12 | 384.95 → 383.97 | 381.49 → 384.02 |
+| EmbeddingGemma 2 text | 18.32 → 18.26 | 11.45 → 11.07 | 7.89 → 7.70 |
+| LightOnOCR 3 0.8B | 6,945.87 → 7,032.05 | 365.33 → 365.29 | 324.89 → 328.39 |
+| GLiNER 2.5 | 15.78 → 15.93 | 12.07 → 12.18 | 10.48 → 10.58 |
+| GLiNER 2.5 DECIDE | 116.57 → 115.60 | 29.57 → 29.55 | 40.54 → 40.40 |
+| Qwen3 0.6B | 1,492.14 → 1,508.20 | 950.00 → 884.95 | 90.42 → 89.66 |
+| Gemma 4 E4B text | 3,180.51 → 3,077.87 | 447.33 → 447.59 | 230.21 → 230.87 |
+| Gemma 4 E4B image | 3,613.14 → 3,621.48 | 753.69 → 749.35 | 280.40 → 280.14 |
+| Gemma 4 E4B audio | 945.08 → 941.18 | 287.15 → 287.01 | 208.37 → 209.51 |
+| Gemma 4 E4B video | 3,010.35 → 3,029.78 | 718.69 → 718.63 | 249.71 → 248.81 |
+| Gemma 4 E2B text | 1,291.64 → 1,296.02 | 343.33 → 342.64 | 131.25 → 131.92 |
+| Gemma 4 E2B image | 2,534.02 → 2,554.69 | 581.81 → 568.92 | 196.43 → 192.73 |
+| Gemma 4 E2B audio | 519.84 → 521.03 | 216.81 → 216.29 | 127.68 → 129.22 |
+| Gemma 4 E2B video | 1,831.69 → 1,849.00 | 538.85 → 533.61 | 164.48 → 164.20 |
+| Inkling 2 Mini short text | Unsupported | 675.08 → 593.99 | 276.17 → 276.23 |
+| Inkling 2 Mini red image | Unsupported | 761.59 → 668.12 | 367.43 → 367.49 |
+| Inkling 2 Mini blue image | Unsupported | 760.17 → 667.09 | 366.56 → 368.38 |
+
+The Metal mixed run recorded seven retryable admission denials under memory pressure. Six affected Inkling in two main arms. One affected DECIDE in a PR arm. The table uses separate successful Metal runs for those workloads and for Whisper and EG2. DECIDE had eight timings per side. Whisper and EG2 had sixteen. The final Inkling comparison at `8004f0354a` admitted the first request in every arm, then matched the arithmetic and both image answers with eight timings per side. The safetensors Inkling CPU route returned the same unsupported-backend result on main and PR. The Qwen3 generation row varied with host load. Its earlier isolated Metal repeat measured 840.74 → 851.68 ms. Released Qwen3 Q8 embedding at `f468894112` matched every vector and all 24 Metal selections. Twelve timings per side gave 11.74 → 11.63 ms for one input and 12.91 → 12.71 ms for three.
+
+A later isolated CPU DECIDE run with 24 timings per side measured 97.26 → 113.10 ms, while p95 moved from 118.50 to 117.68 ms. To test sensitivity to host drift, two resident servers alternated the order of individual requests and repeated the comparison with the two binaries swapped. All 400 pairs including controls matched. The table pools the two mixed server orders, 200 requests per binary. The median within-pair changes were −0.78% and −0.37%. Same-binary controls were +0.65% and −0.45%.
+
+On Spark an isolated repeat with 60 samples per side measured EG2 at 7.89 → 7.70 ms and GLiNER at 10.18 → 10.39 ms. The table uses the EG2 repeat and 200 timings per binary from the interleaved GLiNER comparison. Both GLiNER server orders reproduced a small increase, with individual-arm medians 10.56 → 10.65 and 10.47 → 10.54 ms. Same-binary median within-pair changes were +1.03% and −1.12%. These are shared-device measurements. The Inkling cases use short prompts. The data above compare native serving against main. Earlier external-engine and long-window results retain their original revisions.
+
+After merging main through `79e8f2e73f`, the ReleaseFast server at `bfcd90bcd4` built in all 18 steps. Under the same 21 GiB combined budget, the merged binary returned HTTP 200 and the answers 4, Red and Blue. The requests used 28, 33 and 33 prompt tokens respectively and one completion token each. The intervening main change affected PDF table extraction.
