@@ -201,6 +201,7 @@ test {
     _ = execution.decoder_pending_step;
     _ = execution.decoder_prefill;
     _ = @import("execution/cold_metadata.zig");
+    _ = @import("execution/periodic_workspace.zig");
     _ = execution.cached_decoder;
     _ = execution.decoder_stage;
     _ = execution.speculative_activation;
