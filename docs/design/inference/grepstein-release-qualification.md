@@ -173,6 +173,12 @@ DPI exceeded the limit on every page. These are encoded-size results. Measure OC
 quality separately by sending **identical encoded bytes** to both pinned readers
 and recording the image hash, HTTP outcome, token counts and wall time.
 
+An offline lossless WebP comparison preserved the decoded RGBA SHA-256 on all
+23 automatic-sampling rasters and fit 20 under 8 MiB. This is a possible way
+to retain the original sampling and resolution on remote transport. It still
+requires an encoder, reader capability negotiation, and end-to-end qualification;
+the current remote render path uses PNG.
+
 Three paired requests at an 8,192-token ceiling illustrate the tradeoff. On
 `EFTA00003387`, both readers returned the expected identifier in 10 tokens. On
 `EFTA00000830`, the 0.8B reader exhausted the ceiling and the 4B reader returned
