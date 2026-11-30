@@ -888,11 +888,18 @@ fn needsBeforeExecution(session: Session) !bool {
     const model = session.model_lifetime orelse return false;
     if (model.owner != session.ptr) return error.ForeignManagedCacheModel;
     const self: *ImportedOnnxSession = @ptrCast(@alignCast(session.ptr));
-    // This is a call-order hint for complete fixed heads only. Dynamic roots
-    // keep their existing explicit Source/specialization preparation path.
-    const head = @import("../ops/kernel_descriptor.zig").metalProjectionHead(self.executable.graph) orelse return false;
-    if (head.linears[0].operation.linear.rows <= 1) return false;
-    return managedProjectionPackReceiver(session, &self.cb);
+    // Fixed graphs with cold packs need an opportunity to fund them before
+    // model entry. Dynamic shapes use their specialized Source preparation.
+    const graph = self.executable.graph;
+    if (@import("../ops/kernel_descriptor.zig").metalProjectionHead(graph)) |head| {
+        if (head.linears[0].operation.linear.rows > 1) return managedProjectionPackReceiver(session, &self.cb);
+    }
+    const pool = self.executable.runtime.physical_pool orelse return false;
+    for (pool.metal_dispatch_requirements) |requirement| {
+        if (requirement == .ordered_qkv and graph.node(requirement.ordered_qkv[0]).op.fused_linear_no_bias.rows > 1)
+            return managedProjectionPackReceiver(session, &self.cb);
+    }
+    return false;
 }
 
 fn acceptsPreparedInvocation(session: Session) bool {
@@ -5418,12 +5425,17 @@ fn prepareProjectionPackBeforeProfile(session: *const Session, target: *Imported
     if (comptime !build_options.enable_metal) return null;
     if (!try managedProjectionPackReceiver(session.*, &target.cb)) return null;
     if (root_pool.immutable_bindings == null) return null;
+    var cold: std.ArrayList(@import("dense_projection_pack.zig").Request) = .empty;
+    defer cold.deinit(target.allocator);
     const request = collected: {
         var metadata = try @import("../execution/backend_operation.zig").enter(target.cb, target.executable.graph, null, .metadata);
         defer metadata.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        break :collected try metal_compute_mod.MetalCompute.collectProjectionPackRequest(&target.cb, target.executable.graph, root_pool);
+        const head = try metal_compute_mod.MetalCompute.collectProjectionPackRequest(&target.cb, target.executable.graph, root_pool);
+        if (head == null) try metal_compute_mod.MetalCompute.collectColdFramePacks(&target.cb, target.executable.graph, root_pool, target.allocator, &cold);
+        break :collected head;
     };
-    if (request) |value| return try session.prepareProjectionPackBeforeExecution(&target.cb, target.executable.graph, value, cleanup, control);
+    if (request) |value| return try session.prepareProjectionPacksBeforeExecution(&target.cb, target.executable.graph, .{ .head = value }, target.allocator, cleanup, control);
+    if (cold.items.len != 0) return try session.prepareProjectionPacksBeforeExecution(&target.cb, target.executable.graph, .{ .frame = cold.items }, target.allocator, cleanup, control);
     return null;
 }
 
@@ -5479,6 +5491,12 @@ fn selectPhysicalInvocationControlled(prepared: *prepared_mod.PreparedInvocation
             if (prepared.routes == null) prepared.routes = try root_pool.prepareRoutesWithProfileAndCleanup(inputs, selection_policy, profile, cleanup);
         } else prepared.routes = null;
         const pool = if (prepared.routes) |routes| routes.pool else root_pool;
+        if (pool.requires_region_cleanup_epoch and !try managedProjectionPackReceiver(session.*, &target.cb)) {
+            prepared.releasePhysicalPreparationWithCleanup(cleanup);
+            if (selection_policy == .compatibility_regions) return error.InvalidPreparedRegionClaim;
+            selection_policy = .compatibility_regions;
+            continue;
+        }
         if (session.run_admission) |admission| prepared.frame_claim = try pool.claimWarm(.{ .controller = admission.controller, .backend_class = admission.backend_class });
         const acquisition = try pool.claimRegions(allocator, if (prepared.frame_claim) |*claim| claim else null, selected_inputs);
         switch (acquisition) {

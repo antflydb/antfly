@@ -22,6 +22,7 @@ const NodeId = ml.graph.NodeId;
 pub const DispatchRequirement = union(enum) {
     shared_region: struct { producer: NodeId, consumer: NodeId },
     standalone_linear: NodeId,
+    ordered_qkv: [3]NodeId,
 };
 const none = std.math.maxInt(usize);
 

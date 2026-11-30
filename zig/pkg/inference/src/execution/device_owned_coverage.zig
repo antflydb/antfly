@@ -261,6 +261,14 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
                 const installed = pool.regionForNode(edge.producer) orelse return .{ .compatibility = .deferred_producer };
                 if (pool.regionForNode(edge.consumer) != installed) return .{ .compatibility = .deferred_producer };
             },
+            .ordered_qkv => |nodes| {
+                const group = pool.regionAtEntry(nodes[0]) orelse return .{ .compatibility = .backend_region };
+                for (nodes[1..]) |node| if (pool.regionForNode(node) != group) return .{ .compatibility = .backend_region };
+                const immutable = pool.immutable_bindings orelse return .{ .compatibility = .input_representation };
+                if (comptime @import("build_options").enable_metal) {
+                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsOrderedQkv(target, graph, group.owner, nodes, immutable)) return .{ .compatibility = .backend_region };
+                } else return .{ .compatibility = .backend_region };
+            },
             .standalone_linear => |id| {
                 // The device node proof below also attests the prepared slot,
                 // its immutable inputs, direct dispatch and writable output.
@@ -273,7 +281,7 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
                 const binding = immutable.find(graph.node(id).inputs[1]) orelse return .{ .compatibility = .input_representation };
                 const owner = selected.routes[id] orelse return .{ .compatibility = .operation };
                 if (comptime @import("build_options").enable_metal) {
-                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsStandaloneLinear(target, &owner, binding)) return .{ .compatibility = .backend_region };
+                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .{ .compatibility = .backend_region };
                 } else return .{ .compatibility = .backend_region };
             },
         };

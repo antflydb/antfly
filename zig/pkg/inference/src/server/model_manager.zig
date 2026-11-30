@@ -13244,7 +13244,7 @@ fn checkManagedPackedProjectionHead(comptime count: usize, comptime rows: usize,
         defer sink.release();
         var guard = try sink.enter();
         defer guard.finish();
-        var claim = (try session.prepareProjectionPackBeforeExecution(&target.cb, target.executable.graph, request, .{ .boundary = &guard.epoch }, null)) orelse return error.MissingPreparedProjectionProfile;
+        var claim = (try session.prepareProjectionPacksBeforeExecution(&target.cb, target.executable.graph, .{ .head = request }, target.allocator, .{ .boundary = &guard.epoch }, null)) orelse return error.MissingPreparedProjectionProfile;
         defer claim.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
         const profile_request = @import("../execution/region_execution_profile.zig").Request{ .operation = .graph_execution, .implementation = .{ .context = target.cb.ptr, .table = target.cb.vtable }, .program = target.executable.graph };
         var other_graph_request = profile_request;

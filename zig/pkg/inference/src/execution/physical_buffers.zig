@@ -184,6 +184,7 @@ pub const Pool = struct {
     // Cold immutable installed-plan legality; the actual live operation/profile
     // is still attested at every receiving boundary before any backend hook.
     managed_terminal_eligible: bool = false,
+    requires_region_cleanup_epoch: bool = false,
     prepared_backings: std.atomic.Value(bool) = .init(false),
     allocator: std.mem.Allocator,
     accounting: ?*accounting.Ledger = null,
@@ -1727,6 +1728,10 @@ pub const Pool = struct {
         self.replay_kernel_count = 0;
         self.replay_decision = .unsupported_graph;
         self.replay_blocker = null;
+        for (self.regions) |region| if (region.owner.requirements.requires_cleanup_epoch) {
+            self.requires_region_cleanup_epoch = true;
+            break;
+        };
         self.managed_terminal_eligible = self.managedTerminalPlanEligible(graph, reachable);
     }
     fn managedTerminalPlanEligible(self: *const Pool, graph: *const Graph, reachable: []const bool) bool {

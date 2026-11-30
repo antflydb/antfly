@@ -4701,7 +4701,7 @@ test "Metal standalone attention projection uses the pinned dense slot and retai
     const projection_owner = routes.pool.selection.?.routes[program.id_map[q]] orelse return error.MissingPreparedLinear;
     const other = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&matrix, &.{ width, width }));
     defer cb.free(other);
-    try std.testing.expect(!@import("../ops/metal_compute.zig").MetalCompute.attestsStandaloneLinear(cb, &projection_owner, .{ .tensor = .{
+    try std.testing.expect(!@import("../ops/metal_compute.zig").MetalCompute.attestsOrdinaryLinearSlot(cb, &projection_owner, .{ .tensor = .{
         .value = other,
         .implementation = .{ .context = cb.ptr, .table = cb.vtable },
     } }));
@@ -4736,6 +4736,154 @@ test "Metal standalone attention projection uses the pinned dense slot and retai
     const first = try cb.toFloat32(held.?.outputs[0], a);
     defer a.free(first);
     for (first) |element| try std.testing.expectEqual(@as(f32, 1), element);
+}
+
+test "Metal interior QKV publishes three ordered projections into their frame slots" {
+    try checkInteriorQkv(1);
+    try checkInteriorQkv(128);
+}
+
+fn checkInteriorQkv(comptime rows: usize) !void {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const ml = @import("ml");
+    const route = @import("kernel_route.zig");
+    const metal = @import("../ops/metal_compute.zig").MetalCompute;
+    const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
+    defer domain.release();
+    const pin = domain.pin();
+    defer pin.release();
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const width = if (rows == 1) 64 else 128;
+    if (rows > 1) {
+        const store = context.metal_hosted.weight_store;
+        store.tier_cache = @import("../runtime/tier/cache.zig").SharedCache.init(.{});
+        const cache = &store.tier_cache.?;
+        try cache.configureManagedAdmissionOutsideExecution(pin.controller(), .gpu, .{ .combined_limit_bytes = 64 << 20 }, .{});
+        try cache.installRetirementDomainOutsideExecution(&pin);
+    }
+    var graph = ml.graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const shape = ml.graph.Shape.init(.f32, &.{ rows, width });
+    const x = try builder.parameter("x", shape);
+    const names = [_][]const u8{ "model.layers.0.self_attn.q_proj.weight", "model.layers.0.self_attn.k_proj.weight", "model.layers.0.self_attn.v_proj.weight" };
+    var bindings: [4]@import("program.zig").Binding = undefined;
+    bindings[0] = .{ .name = "x", .node_id = x, .kind = .input };
+    var weights: [3]interpreter.RuntimeInput = undefined;
+    var initialized: usize = 0;
+    defer for (weights[0..initialized]) |binding| cb.free(binding.value);
+    for (names, 0..) |name, i| {
+        const w = try builder.parameter(name, ml.graph.Shape.init(.f32, &.{ width, width }));
+        bindings[1 + i] = .{ .name = name, .node_id = w, .kind = .weight };
+        var data: [width * width]f32 = @splat(0);
+        for (0..width) |j| data[j * width + j] = @floatFromInt(i + 2);
+        const tensor = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&data, &.{ width, width }));
+        weights[i] = .{ .node_id = w, .value = tensor, .source_backend = &cb };
+        initialized += 1;
+        _ = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = tensor, .bias = null, .in_dim = width, .out_dim = width })) orelse return error.MissingPreparedLinear;
+    }
+    var nodes: [3]ml.graph.NodeId = undefined;
+    for (&nodes, weights) |*node, weight| node.* = try builder.linearNoBias(x, weight.node_id, rows, width, width);
+    for (nodes) |node| try graph.markOutput(node);
+    try graph.markOutput(try builder.add(nodes[0], nodes[2]));
+    var program = try ModelProgram.init(a, &graph, &bindings);
+    defer program.deinit();
+    var immutable: [3]route.InputBinding = undefined;
+    for (&weights, &immutable, &nodes) |*weight, *fact, *node| {
+        node.* = program.id_map[node.*];
+        weight.node_id = program.id_map[weight.node_id];
+        fact.* = .{ .node_id = weight.node_id, .value = .{ .tensor = .{ .value = weight.value, .implementation = .{ .context = cb.ptr, .table = cb.vtable } } } };
+    }
+    var executable = try prepareWithOptions(a, &program, &cb, .partitioned, .{ .input_bindings = &weights, .immutable_input_bindings = &immutable, .physical_replay = false });
+    defer executable.deinit();
+    const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+    try std.testing.expectEqual(@as(usize, 1), pool.metal_dispatch_requirements.len);
+    try std.testing.expectEqual(nodes, pool.metal_dispatch_requirements[0].ordered_qkv);
+    var cold: std.ArrayList(@import("../backends/dense_projection_pack.zig").Request) = .empty;
+    defer cold.deinit(a);
+    for (0..2) |pass| {
+        {
+            var metadata = try @import("backend_operation.zig").enter(cb, executable.graph, null, .metadata);
+            defer metadata.deinitChecked() catch unreachable;
+            try metal.collectColdFramePacks(&cb, executable.graph, pool, a, &cold);
+        }
+        try std.testing.expectEqual(@as(usize, @intFromBool(rows > 1 and pass == 0)), cold.items.len);
+        if (cold.items.len != 0) {
+            {
+                var competing = try pin.controller().tryAcquire(.gpu, .{ .combined_limit_bytes = 64 << 20 }, .{ .backend_scratch_bytes = 64 << 20 }, false);
+                defer competing.release();
+                const before = pin.controller().snapshot();
+                try std.testing.expectError(error.ResourceTemporarilyUnavailable, metal.prepareProjectionPacksOutsideExecution(&cb, executable.graph, cold.items, a, &pin, .{ .outside_execution = true }));
+                try std.testing.expectEqualDeep(before, pin.controller().snapshot());
+            }
+            try metal.prepareProjectionPacksOutsideExecution(&cb, executable.graph, cold.items, a, &pin, .{ .outside_execution = true });
+        }
+        cold.clearRetainingCapacity();
+    }
+    const input_id = program.id_map[x];
+    const facts = [_]route.InputBinding{.{ .node_id = input_id, .value = .{ .imported_host = .{ .target = .metal, .logical = shape, .owned_ingress = true } } }};
+    const routes = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
+    defer routes.release();
+    try std.testing.expect(routes.pool.completeOwnedPayload() != null);
+    const installed = routes.pool.regionAtEntry(nodes[0]) orelse return error.MissingPreparedRegion;
+    try std.testing.expect(!@import("../ops/metal_compute.zig").MetalCompute.attestsOrderedQkv(cb, executable.graph, installed.owner, .{ nodes[0], nodes[2], nodes[1] }, routes.pool.immutable_bindings.?));
+    var held: ?runtime_module.Result = null;
+    defer if (held) |*previous| previous.deinit(&executable.runtime);
+    for ([_]f32{ 0.5, -1 }) |value| {
+        const data: [rows * width]f32 = @splat(value);
+        var host = try @import("../backends/tensor.zig").Tensor.initFloat32(a, "x", &.{ rows, width }, &data);
+        defer host.deinit();
+        var claims = switch (try routes.claimRegions(a, null, &facts)) {
+            .ready => |owned| owned,
+            else => return error.MissingPreparedRegionClaims,
+        };
+        defer claims.releaseUnsubmitted();
+        var options = interpreter.ExecuteOptions{
+            .region_claims = &claims,
+            .runtime_inputs = &weights,
+            .host_inputs = &.{.{ .node_id = input_id, .value = &host }},
+            .prepared_routes = routes,
+            .output_placement = .producer,
+            .collect_partition_stats = true,
+            .activation_readbacks = .forbidden,
+        };
+        var cleanup = try @import("cleanup_owner.zig").Owner.beginOutsideCleanup();
+        defer cleanup.finishAfterUnlock();
+        var operation: @import("backend_operation.zig").Scope = .{};
+        defer operation.deinitChecked() catch unreachable;
+        if (rows > 1) {
+            try std.testing.expectError(error.BackendOperationCleanupUnavailable, executable.run(a, options));
+            try @import("backend_operation.zig").enterInto(&cb, executable.graph, null, .managed, &operation);
+            try std.testing.expect(try operation.bindCleanupEpoch(cleanup.epoch().?));
+            options.backend_operation = operation.token();
+        }
+        var result = try executable.run(a, options);
+        try operation.finish();
+        var transferred = false;
+        defer if (!transferred) result.deinit(&executable.runtime);
+        const dispatch = result.stats.assigned_regions orelse return error.MissingRegionDispatch;
+        try std.testing.expectEqual(@as(u64, 1), dispatch.accepted_callbacks);
+        try std.testing.expectEqual(@as(u64, 3), dispatch.covered_callback_nodes);
+        for (result.outputs, [_]f32{ 2, 3, 4, 6 }) |output, factor| {
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(@as(usize, rows * width), actual.len);
+            for (actual) |v| try std.testing.expectEqual(value * factor, v);
+        }
+        if (held == null) {
+            held = result;
+            transferred = true;
+        }
+    }
+    for (held.?.outputs, [_]f32{ 1, 1.5, 2, 3 }) |output, expected| {
+        const actual = try cb.toFloat32(output, a);
+        defer a.free(actual);
+        for (actual) |v| try std.testing.expectEqual(expected, v);
+    }
 }
 
 test "Metal Frame coverage refuses input rooted aliases and keeps tuned linear executor ownership" {

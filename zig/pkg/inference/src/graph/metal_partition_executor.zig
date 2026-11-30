@@ -1695,6 +1695,19 @@ pub const MetalPartitionExecutor = struct {
                 const pending = dispatch_requirements orelse return .backend_region;
                 try pending.append(.{ .standalone_linear = projection.id });
             },
+            .linear_qkv => |projection| {
+                // The grouped destination kernel issues at Q. Keep the
+                // ordinary schedule if another numerical node intervenes.
+                var next = position + 1;
+                for ([_]NodeId{ projection.k_id, projection.v_id }) |expected| {
+                    while (next < nodes.len and graph.node(nodes[next]).op == .parameter) next += 1;
+                    if (next == nodes.len or nodes[next] != expected) return .backend_region;
+                    next += 1;
+                }
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .ordered_qkv = .{ projection.q_id, projection.k_id, projection.v_id } });
+                paired_elisions += 2;
+            },
             .raw_linear_bias => |bias| {
                 const pending = dispatch_requirements orelse return .backend_region;
                 try pending.append(.{ .shared_region = .{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id } });

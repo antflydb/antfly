@@ -115,7 +115,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     }
     const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
-    if (bridge or (upload and borrowed == null)) {
+    const options = @import("build_options");
+    const mapped_gather = if (comptime options.enable_metal) upload and borrowed == null and
+        @import("../ops/metal_compute.zig").MetalCompute.isCanonicalVTable(target.vtable) else false;
+    if (bridge or (upload and borrowed == null and !mapped_gather)) {
         staging_permit = try encoder.admitRetainedMedia(bytes, 0);
         staged = try source.backend.downloadFloat32(source.outputs[0], allocator, bytes / @sizeOf(f32));
         try from.finish();
@@ -131,7 +134,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
             else => return err,
         };
         defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
+        const bank = (if (mapped_gather and comptime options.enable_metal)
+            try @import("../ops/metal_compute.zig").MetalCompute.createStageFromNative(allocator, target, source.backend, source.outputs[0], bytes, bound)
+        else
+            try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
         defer bank.release();
         if ((bank.backing_byte_size orelse break :receiver) > bound) return error.PhysicalStorageExceededReservation;
         if (download) {
@@ -152,8 +158,7 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
             to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
             from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         }
-        const options = @import("build_options");
-        const copied = if (host_source) |data| uploaded: {
+        const copied = if (mapped_gather) true else if (host_source) |data| uploaded: {
             try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
             break :uploaded true;
         } else switch (target.kind()) {

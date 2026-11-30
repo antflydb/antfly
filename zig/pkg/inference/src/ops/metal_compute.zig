@@ -9831,6 +9831,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return metal_runtime.antfly_metal_runtimes_share_device(receiver.provider_impl.raw_decode_runtime, producer.provider_impl.raw_decode_runtime);
     }
 
+    /// Gather into newly allocated shared storage before publishing its first
+    /// view. The mapped pointer stays inside the initialization of this bank.
+    pub fn createStageFromNative(allocator: std.mem.Allocator, target: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, bytes: usize, bound: usize) !?*ops.physical_storage.Lease {
+        if (!isCanonicalVTable(target.vtable) or !@import("native_compute.zig").isCanonicalVTable(source.vtable)) return null;
+        const bank = (try ops.physical_storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, .host_input)) orelse return null;
+        var published = false;
+        defer if (!published) bank.release();
+        if ((bank.backing_byte_size orelse return null) > bound) return error.PhysicalStorageExceededReservation;
+        const tensor = &toBuf(bank.tensor).metal_tensor.?;
+        const handle = tensor.deviceHandle() orelse return error.InvalidPhysicalAllocation;
+        if (tensor.dtype != .f32 or tensor.deviceByteOffset() != 0 or tensor.deviceByteLen() != bytes or
+            !metal_runtime.antfly_metal_buffer_is_shared(handle)) return error.InvalidPhysicalAllocation;
+        const raw = metal_runtime.termite_metal_buffer_contents(handle) orelse return error.InvalidPhysicalAllocation;
+        const contents: [*]f32 = @ptrCast(@alignCast(raw));
+        if (!try source.readFloat32Into(value, contents[0 .. bytes / @sizeOf(f32)])) return null;
+        @import("../execution/transfer_audit.zig").upload(bytes);
+        published = true;
+        return bank;
+    }
+
     pub fn copyPeerStageInto(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, value: CT, output: CT) !bool {
         if (!canCopyPeerStage(to, source)) return false;
         const self: *MetalCompute = @ptrCast(@alignCast(to.ptr));
@@ -12263,7 +12283,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
 
     /// Check the slot the ordinary single projection would choose. Lazy
     /// checkpoint weights can select a model cache before dynamic-slot lookup.
-    pub fn attestsStandaloneLinear(backend: ops.ComputeBackend, owned: *const @import("../execution/kernel_route.zig").Owned, binding: @import("../execution/kernel_route.zig").Binding) bool {
+    pub fn attestsOrdinaryLinearSlot(backend: ops.ComputeBackend, owned: *const @import("../execution/kernel_route.zig").Owned, binding: @import("../execution/kernel_route.zig").Binding) bool {
         if (owned.vtable != &PreparedDenseLinear.vtable or owned.implementation.context != backend.ptr or
             !acceptsPhysicalImplementation(backend.vtable) or owned.implementation.table != @as(*const anyopaque, backend.vtable) or
             owned.requirements.opaque_workspace or binding != .tensor) return false;
@@ -12273,12 +12293,34 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const compute: *MetalCompute = @ptrCast(@alignCast(backend.ptr));
         if (prepared.compute != compute or !prepared.pinValid() or prepared.descriptor.operation != .linear) return false;
         const linear = prepared.descriptor.operation.linear;
-        if (linear.bias or (compute.require_f32_linears and compute.shared_provider_lease_io != null and toBuf(source.value).lazy_entry != null)) return false;
+        if (linear.bias) return false;
         const key = assignedDenseLinearKey(linear, source.value, null) orelse return false;
         // Ordinary preparation rebuilds unversioned payloads across requests.
         // A slot pin alone cannot establish freshness for a borrowed source.
+        return compute.ordinaryProjectionSourceReusable(source.value, key) and std.meta.eql(key, prepared.key) and compute.assignedDenseLinearSlot(key) == prepared.slot;
+    }
+
+    fn ordinaryProjectionSourceReusable(self: *MetalCompute, weight: CT, key: DynamicLinearSlotKey) bool {
         return parameterCacheReusable(key.weight_value) and parameterCacheReusable(key.bias_value) and
-            std.meta.eql(key, prepared.key) and compute.assignedDenseLinearSlot(key) == prepared.slot;
+            !(self.require_f32_linears and self.shared_provider_lease_io != null and toBuf(weight).lazy_entry != null);
+    }
+
+    pub fn attestsOrderedQkv(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, nodes: [3]ml.graph.NodeId, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
+        if (owned.implementation.context != backend.ptr or owned.implementation.table != @as(*const anyopaque, backend.vtable) or
+            !acceptsPhysicalImplementation(backend.vtable) or (owned.vtable != &DenseProjectionRegion.table and owned.vtable != &DenseProjectionRegion.cache_row_table) or
+            !std.mem.eql(ml.graph.NodeId, owned.covered_nodes, &nodes)) return false;
+        const self: *const DenseProjectionRegion = @ptrCast(@alignCast(owned.context));
+        if (self.count != nodes.len or self.frame_program != graph or self.input_count != 4 or owned.entry_node != nodes[0]) return false;
+        for (nodes, self.linears[0..self.count], 0..) |node, *linear, index| {
+            const operands = graph.node(node).getInputs();
+            if (operands.len != 2 or operands[0] != self.inputs[0] or operands[1] != self.inputs[index + 1] or self.outputs[index].node != node) return false;
+            if (!attestsOrdinaryLinearSlot(backend, linear, immutable.find(operands[1]) orelse return false)) return false;
+        }
+        const first: *const PreparedDenseLinear = @ptrCast(@alignCast(self.linears[0].context));
+        return if (first.descriptor.operation.linear.rows == 1)
+            self.packed_request == null
+        else
+            self.packed_request != null and !platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED");
     }
 
     fn ownedPayloadRoute(ctx: *anyopaque, owned: *const @import("../execution/kernel_route.zig").Owned) bool {
@@ -13209,7 +13251,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             owner.scratch_bytes = try (try actual.layout()).outputBytes(rows);
         }
         transferred = true;
-        return .{ .context = owner, .implementation = request.implementation, .key = entry, .policy_key = request.policy_key, .covered_nodes = owner.nodes[0..covered_count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = entry, .requirements = .{ .outputs = owner.outputs[0..owner.count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes, .alignment = @alignOf(f32) }, .requires_execution_profile = !ordinary, .uncovered = .{} }, .vtable = owner.dispatchTable() };
+        return .{ .context = owner, .implementation = request.implementation, .key = entry, .policy_key = request.policy_key, .covered_nodes = owner.nodes[0..covered_count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = entry, .requirements = .{ .outputs = owner.outputs[0..owner.count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes, .alignment = @alignOf(f32) }, .requires_execution_profile = !ordinary, .requires_cleanup_epoch = ordinary and owner.packed_request != null, .uncovered = .{} }, .vtable = owner.dispatchTable() };
     }
 
     fn acceptsDenseRegionInput(compute: *MetalCompute, binding: @import("../execution/kernel_route.zig").Binding, implementation: @import("../execution/kernel_route.zig").Implementation, logical: ml.graph.Shape, readable_bytes: usize) bool {
@@ -13856,7 +13898,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 owner.scratch_bytes = try (try pack.layout()).outputBytes(first.operation.linear.rows);
             }
             // Slices point into their stable heap owner, never this call frame.
-            try result.append(request.allocator, .{ .context = owner, .implementation = request.implementation, .key = first_node, .policy_key = request.policy_key, .covered_nodes = owner.nodes[0..count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = first_node, .requirements = .{ .outputs = owner.outputs[0..count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes }, .requires_execution_profile = !ordinary, .uncovered = .{} }, .vtable = owner.dispatchTable() });
+            try result.append(request.allocator, .{ .context = owner, .implementation = request.implementation, .key = first_node, .policy_key = request.policy_key, .covered_nodes = owner.nodes[0..count], .input_nodes = owner.inputs[0..owner.input_count], .entry_node = first_node, .requirements = .{ .outputs = owner.outputs[0..count], .dispatch_workspace = .{ .byte_size = owner.scratch_bytes }, .requires_execution_profile = !ordinary, .requires_cleanup_epoch = ordinary and owner.packed_request != null, .uncovered = .{} }, .vtable = owner.dispatchTable() });
             transferred = true;
             cursor = member_positions[count - 1] + 1;
         }
@@ -13905,34 +13947,67 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (comptime !build_options.enable_metal) return null;
         if (!acceptsPhysicalImplementation(cb.vtable)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        if (!DenseProjectionProfile.noFrame(self) or !DenseProjectionRegion.hasProjectionHead(graph, false)) return null;
+        if (!DenseProjectionProfile.noFrame(self)) return null;
+        const semantic = ops.kernel_descriptor.metalProjectionHead(graph) orelse return null;
+        if (semantic.linears[0].operation.linear.rows <= 1) return null;
         const immutable = pool.immutable_bindings orelse return null;
         if (pool.coverage_graph != graph or pool.plan.node_positions.len != graph.nodeCount()) return null;
         for (graph.outputs.items, 0..) |node, index| {
             if (node >= pool.plan.node_positions.len or pool.plan.node_positions[node] == std.math.maxInt(u32)) return null;
             if (index != 0 and pool.plan.node_positions[graph.outputs.items[index - 1]] >= pool.plan.node_positions[node]) return null;
         }
-        const semantic = ops.kernel_descriptor.metalProjectionHead(graph) orelse return null;
         const count = semantic.count;
         if (count == 3 and platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) return null;
         var members: [3]ProjectionPackSlot = undefined;
         for (semantic.linears[0..count], 0..) |descriptor, index| {
             const linear = descriptor.operation.linear;
             if (linear.rows <= 1) return null;
-            const source = immutable.originalTensor(semantic.weights[index]) orelse return null;
-            if (source.implementation.context != cb.ptr or !acceptsPhysicalImplementation(source.implementation.table)) return null;
-            const bias: ?CT = if (linear.bias) bias: {
-                const operand = immutable.originalTensor(semantic.biases[index]) orelse return null;
-                if (operand.implementation.context != cb.ptr or !acceptsPhysicalImplementation(operand.implementation.table)) return null;
-                break :bias operand.value;
-            } else null;
-            const key = assignedDenseLinearKey(linear, source.value, bias) orelse return null;
-            const slot = self.assignedDenseLinearSlot(key) orelse return null;
-            members[index] = .{ .slot = slot, .geometry = linear };
+            members[index] = self.projectionMember(immutable, semantic.weights[index], if (linear.bias) semantic.biases[index] else null, linear, false) orelse return null;
         }
-        const request = self.projectionPackRequest(members[0..count]) orelse return null;
+        return self.availableProjectionPack(members[0..count]);
+    }
+
+    fn projectionMember(self: *MetalCompute, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings, weight: ml.graph.NodeId, bias_id: ?ml.graph.NodeId, linear: ops.kernel_descriptor.Linear, require_reusable: bool) ?ProjectionPackSlot {
+        const source = immutable.originalTensor(weight) orelse return null;
+        if (source.implementation.context != @as(*anyopaque, @ptrCast(self)) or !acceptsPhysicalImplementation(source.implementation.table)) return null;
+        const bias: ?CT = if (bias_id) |id| bias: {
+            const operand = immutable.originalTensor(id) orelse return null;
+            if (operand.implementation.context != source.implementation.context or !acceptsPhysicalImplementation(operand.implementation.table)) return null;
+            break :bias operand.value;
+        } else null;
+        const key = assignedDenseLinearKey(linear, source.value, bias) orelse return null;
+        if (require_reusable and !self.ordinaryProjectionSourceReusable(source.value, key)) return null;
+        return .{ .slot = self.assignedDenseLinearSlot(key) orelse return null, .geometry = linear };
+    }
+
+    fn availableProjectionPack(self: *MetalCompute, members: []const ProjectionPackSlot) ?ProjectionPack.Request {
+        const request = self.projectionPackRequest(members) orelse return null;
         if (metal_runtime.antfly_metal_projection_pack_available(self.provider_impl.raw_decode_runtime, request.count, &request.slots, request.width, &request.widths) == 0) return null;
         return request;
+    }
+
+    /// The canonical executor supplies the Q/K/V order. Collect under its
+    /// metadata authority, then fund only missing packs after leaving the lane.
+    pub fn collectColdFramePacks(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, pool: *const @import("../execution/physical_buffers.zig").Pool, allocator: std.mem.Allocator, cold: *std.ArrayList(ProjectionPack.Request)) !void {
+        if (!acceptsPhysicalImplementation(cb.vtable) or !pool.metal_frame_dispatch or pool.coverage_graph != graph or
+            platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) return;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        if (!self.ownsMetadataIndex() or !DenseProjectionProfile.noFrame(self)) return;
+        const immutable = pool.immutable_bindings orelse return;
+        groups: for (pool.metal_dispatch_requirements) |requirement| {
+            if (requirement != .ordered_qkv) continue;
+            var members: [3]ProjectionPackSlot = undefined;
+            for (requirement.ordered_qkv, &members) |id, *member| {
+                const descriptor = DenseProjectionRegion.candidate(graph, id) orelse continue :groups;
+                const linear = descriptor.operation.linear;
+                if (linear.rows <= 1 or linear.bias) continue :groups;
+                member.* = self.projectionMember(immutable, graph.node(id).inputs[1], null, linear, true) orelse continue :groups;
+            }
+            const request = self.availableProjectionPack(&members) orelse continue;
+            if (self.hasInstalledProjectionPack(request)) continue;
+            for (cold.items) |prior| if (std.meta.eql(prior, request)) continue :groups;
+            try cold.append(allocator, request);
+        }
     }
 
     /// Resolve the exact installed linear declarations in one metadata scope.

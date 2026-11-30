@@ -57,6 +57,7 @@ pub const Requirements = struct {
     /// provider mode and inherits the frame's exclusion/completion ownership.
     requires_execution_profile: bool = true,
     payload_claim_required: bool = false,
+    requires_cleanup_epoch: bool = false,
     /// These phases are disjoint: a planner may share their backing only
     /// after proving the cold phase finishes before numerical dispatch.
     dispatch_workspace: descriptor.WorkspaceRequirement = .{},

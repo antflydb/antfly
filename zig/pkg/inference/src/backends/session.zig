@@ -50,10 +50,31 @@ pub const ResidentInput = struct {
     /// Native CPU tensors share a host representation across providers.
     /// Device tensors require the exact provider context and table.
     pub fn backendCompatible(source: *const ops.ComputeBackend, target: *const ops.ComputeBackend) bool {
-        return (source.ptr == target.ptr and source.vtable == target.vtable) or
-            (source.kind() == .native and target.kind() == .native);
+        if (source.ptr == target.ptr and source.vtable == target.vtable) return true;
+        const native = @import("../ops/native_compute.zig");
+        return native.isCanonicalVTable(source.vtable) and native.isCanonicalVTable(target.vtable);
     }
 };
+
+test "resident input accepts independent native tensors only with their canonical representation" {
+    if (comptime !@import("build_options").enable_native) return error.SkipZigTest;
+    const Context = @import("compute_context.zig").BackendContext;
+    const a = std.testing.allocator;
+    var left = try Context.init(a, .native, null);
+    defer left.deinit(a);
+    var right = try Context.init(a, .native, null);
+    defer right.deinit(a);
+    const source = left.computeBackend();
+    const target = right.computeBackend();
+    try std.testing.expect(source.ptr != target.ptr and ResidentInput.backendCompatible(&source, &target));
+    var foreign_table = source.vtable.*;
+    foreign_table.kernels = null;
+    const foreign = ops.ComputeBackend{ .ptr = source.ptr, .vtable = &foreign_table };
+    try std.testing.expectEqual(source.kind(), foreign.kind());
+    try std.testing.expect(ResidentInput.backendCompatible(&foreign, &foreign));
+    try std.testing.expect(!ResidentInput.backendCompatible(&foreign, &source));
+    try std.testing.expect(!ResidentInput.backendCompatible(&target, &foreign));
+}
 
 /// Borrowed stage inputs ordered by the destination session signature.
 /// Host values are explicit uploads; resident values retain producer ownership.
@@ -2728,13 +2749,18 @@ pub const Session = struct {
         };
     }
 
+    pub const ProjectionPacks = union(enum) {
+        head: @import("dense_projection_pack.zig").Request,
+        frame: []const @import("dense_projection_pack.zig").Request,
+    };
+
     /// Called only by the existing BeforeExecution contract: the FIFO ready
     /// owner holds no enclosing numerical/provider/model lane. A finite request
     /// deadline is required for retries; generic/lazy preparation never waits.
     /// Explicit cold prepared-invocation phase, before acquiring Model/lane,
     /// an operation/profile, or numerical admission. The actual imported model
     /// supplies its retained cache Domain; raw receivers keep compatibility.
-    pub fn prepareProjectionPackBeforeExecution(self: *const Session, receiver: *const ops.ComputeBackend, graph: *const @import("ml").graph.Graph, request: @import("dense_projection_pack.zig").Request, cleanup: @import("../execution/cleanup_context.zig").Context, control: ?InferenceExecutionControl) !?@import("../execution/region_execution_profile.zig").Claim {
+    pub fn prepareProjectionPacksBeforeExecution(self: *const Session, receiver: *const ops.ComputeBackend, graph: *const @import("ml").graph.Graph, requests: ProjectionPacks, allocator: std.mem.Allocator, cleanup: @import("../execution/cleanup_context.zig").Context, control: ?InferenceExecutionControl) !?@import("../execution/region_execution_profile.zig").Claim {
         if (cleanup.boundary == null and !cleanup.outside_execution) return null;
         if (!try @import("imported_onnx_session.zig").managedProjectionPackReceiver(self.*, receiver)) return null;
         if (control) |active| try active.check();
@@ -2745,9 +2771,16 @@ pub const Session = struct {
         if (cleanup.operation != null or receiver.operationToken() != null) return error.ProjectionPackPreparationUnderOperation;
         if (cleanup.boundary) |epoch| if (try epoch.isSealed()) return error.RetirementEpochSealed;
         if (comptime @import("build_options").enable_metal) {
-            try @import("../ops/metal_compute.zig").MetalCompute.prepareProjectionPackOutsideExecution(receiver, graph, request, &domain, cleanup);
+            const metal = @import("../ops/metal_compute.zig").MetalCompute;
+            switch (requests) {
+                .head => |request| try metal.prepareProjectionPackOutsideExecution(receiver, graph, request, &domain, cleanup),
+                .frame => |group| metal.prepareProjectionPacksOutsideExecution(receiver, graph, group, allocator, &domain, cleanup) catch |err| switch (err) {
+                    error.MemoryBudgetExceeded, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
+                    else => return err,
+                },
+            }
             if (control) |active| try active.check();
-            return try @import("../ops/metal_compute.zig").MetalCompute.claimPreparedProjectionProfile(receiver, graph, request);
+            return if (requests == .head) try metal.claimPreparedProjectionProfile(receiver, graph, requests.head) else null;
         } else return null;
     }
 

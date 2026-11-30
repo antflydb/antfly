@@ -627,7 +627,9 @@ test "encoder decoder task shares actual resident and host route owner without c
             var handles = [_]@import("../ops/ops.zig").CT{transposed};
             const source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &handles, .backend = cpu, .allocator = a };
             const transfer_stage = @import("../execution/stage_transfer.zig");
-            var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, cpu_encoder, decoder, null)) orelse return error.TestUnexpectedResult;
+            var producer = cpu_encoder;
+            if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
+            var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
             switch (copied.values) {
                 .host => |outputs| {
                     var fallback = stage_runtime.EncoderOutputs{ .host = outputs };
@@ -636,8 +638,13 @@ test "encoder decoder task shares actual resident and host route owner without c
                 },
                 .resident => |*resident| {
                     defer resident.deinit();
-                    try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
-                    try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+                    if (kind == .metal) {
+                        try std.testing.expectEqual(.upload, copied.transfer.transport);
+                        try std.testing.expectEqual(0, copied.transfer.temporary_host_bytes);
+                    } else {
+                        try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
+                        try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+                    }
                     const values = try resident.backend.toFloat32(resident.outputs[0], a);
                     defer a.free(values);
                     try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
