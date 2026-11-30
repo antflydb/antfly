@@ -192,14 +192,19 @@ def test_undeclared_artifact_seed_is_a_client_error(tmp_path: Path) -> None:
             db.batch_json({"inserts": {"doc": {"body": "x", "_artifacts": {"undeclared": {"value": "y"}}}}})
 
 
-def test_chunk_counts_follow_the_current_source(tmp_path: Path) -> None:
+@pytest.mark.parametrize("remote_template", [False, True])
+def test_chunk_counts_follow_the_current_source(tmp_path: Path, remote_template: bool) -> None:
     with antfly_embedded.create(tmp_path / "chunk-origins.aflite", no_sync=True) as db:
-        db.add_enrichment({"kind": "chunk", "name": "pieces", "field": "body", "chunk_size": 8})
+        source = {"template": "{{remoteText url=body}}"} if remote_template else {"field": "body"}
+        first, changed = "first input", "a changed input"
+        if remote_template:
+            first, changed = "data:text/plain;base64,Zmlyc3QgaW5wdXQ=", "data:text/plain;base64,Y2hhbmdlZA=="
+        db.add_enrichment({"kind": "chunk", "name": "pieces", **source, "chunk_size": 8})
         db.add_index({"name": "text", "kind": "full_text", "config_json": '{"chunk_name":"pieces"}'})
         for document, origin in [
-            ({"body": "first input", "_chunks": {"pieces": []}}, "seeded"),
-            ({"body": "first input", "other": True}, "seeded"),
-            ({"body": "a changed input"}, "generated"),
+            ({"body": first, "_chunks": {"pieces": []}}, "seeded"),
+            ({"body": first, "other": True}, "seeded"),
+            ({"body": changed}, "generated"),
         ]:
             db.batch_json({"inserts": {"doc": document}})
             db.run_until_idle()

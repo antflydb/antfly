@@ -1192,6 +1192,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 producer.doc_key = produced.doc_key;
                 const name = if (producer.kind == .dense_embedding or producer.kind == .sparse_embedding) requestEmbeddingName(producer) else requestArtifactName(producer);
                 try allowed.put(a, preparedScope(producer.doc_key, name), {});
+                if (producer.kind == .chunk_text and @import("artifact_seed_chunks.zig").needsRenderReceipt(producer))
+                    try metadata.put(a, try @import("artifact_seed_chunks.zig").renderReceiptKey(a, producer.doc_key, name), {});
                 if (seed_documents != null) {
                     // Acceptance records of seeded chunks, unit chunks and
                     // extraction bindings (`artifact_seed_chunks.zig`).

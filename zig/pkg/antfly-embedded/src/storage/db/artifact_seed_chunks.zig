@@ -39,34 +39,71 @@ const record_name_prefix = "\x00seeded-chunks\x00";
 /// These records are inputs consumed by producers independently of the primary
 /// document. Output-only provenance markers must not invalidate their own work.
 pub fn isProducerInputKey(key: []const u8) bool {
-    if (key.len == 0 or key[0] != internal_keys.user_namespace) return false;
-    const kind = (internal_keys.findComponentTerminator(key, 1) orelse return false) + 2;
-    if (kind >= key.len or key[kind] != internal_keys.asset_state_kind) return false;
-    const name = key[kind + 1 ..];
-    if (!std.mem.startsWith(u8, name, "\x00\xff")) return false;
+    const name = seedName(key) orelse return false;
     inline for (.{ record_name_prefix, unit_record_name_prefix, vectors_record_name_prefix, partial_record_name_prefix, extraction_record_name_prefix }) |prefix| {
-        const encoded = comptime blk: {
-            var bytes: [internal_keys.encodedBodyLen(prefix)]u8 = undefined;
-            _ = internal_keys.encodeBody(&bytes, prefix);
-            break :blk bytes;
-        };
-        if (std.mem.startsWith(u8, name, &encoded)) {
-            const end = internal_keys.findComponentTerminator(name, encoded.len) orelse return false;
-            return end > encoded.len and end + 2 == name.len;
-        }
+        if (hasSeedPrefix(name, prefix)) return true;
     }
     return false;
 }
 
-pub fn keyAlloc(alloc: Allocator, doc_key: []const u8, chunk_name: []const u8) ![]u8 {
+pub fn isScalarSeedKey(key: []const u8) bool {
+    return hasSeedPrefix(seedName(key) orelse return false, record_name_prefix);
+}
+
+fn seedName(key: []const u8) ?[]const u8 {
+    if (key.len == 0 or key[0] != internal_keys.user_namespace) return null;
+    const kind = (internal_keys.findComponentTerminator(key, 1) orelse return null) + 2;
+    if (kind >= key.len or key[kind] != internal_keys.asset_state_kind) return null;
+    const name = key[kind + 1 ..];
+    if (!std.mem.startsWith(u8, name, "\x00\xff")) return null;
+    return name;
+}
+
+fn hasSeedPrefix(name: []const u8, comptime prefix: []const u8) bool {
+    const encoded = comptime blk: {
+        var bytes: [internal_keys.encodedBodyLen(prefix)]u8 = undefined;
+        _ = internal_keys.encodeBody(&bytes, prefix);
+        break :blk bytes;
+    };
+    if (std.mem.startsWith(u8, name, &encoded)) {
+        const end = internal_keys.findComponentTerminator(name, encoded.len) orelse return false;
+        return end > encoded.len and end + 2 == name.len;
+    }
+    return false;
+}
+
+fn scalarMetadataKey(alloc: Allocator, doc_key: []const u8, prefix: []const u8, chunk_name: []const u8) ![]u8 {
     var list = std.ArrayListUnmanaged(u8).empty;
     defer list.deinit(alloc);
     try internal_keys.appendDocumentPrefix(&list, alloc, doc_key);
     try list.append(alloc, internal_keys.asset_state_kind);
-    const name = try std.mem.concat(alloc, u8, &.{ record_name_prefix, chunk_name });
+    const name = try std.mem.concat(alloc, u8, &.{ prefix, chunk_name });
     defer alloc.free(name);
     try internal_keys.appendEncodedComponent(&list, alloc, name);
     return try list.toOwnedSlice(alloc);
+}
+
+pub fn keyAlloc(alloc: Allocator, doc_key: []const u8, chunk_name: []const u8) ![]u8 {
+    return scalarMetadataKey(alloc, doc_key, record_name_prefix, chunk_name);
+}
+
+pub fn renderReceiptKey(alloc: Allocator, doc_key: []const u8, name: []const u8) ![]u8 {
+    return scalarMetadataKey(alloc, doc_key, "\x00chunk-render-receipt\x00", name);
+}
+
+pub fn needsRenderReceipt(config: anytype) bool {
+    return std.mem.indexOf(u8, config.source_template, "remote") != null or std.mem.indexOf(u8, config.source_template, "transcribeAudio") != null;
+}
+
+/// A producer that actually reused the seed binds its decision to the local
+/// template inputs and recipe. Reads can then verify it without a remote call.
+pub fn renderReceipt(alloc: Allocator, document: []const u8, config: anytype) ![32]u8 {
+    const input = try @import("document_content_hash.zig").hashJson(alloc, document);
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update(&input);
+    hash.update(&configDigest(config));
+    hash.update(config.source_template);
+    return hash.finalResult();
 }
 
 /// Input identity of a chunk request: its source text and the chunker
@@ -94,13 +131,17 @@ pub fn encodeAlloc(alloc: Allocator, digest: [32]u8, items: []const std.json.Val
     return try std.mem.concat(alloc, u8, &.{ magic, &digest, json });
 }
 
-/// Returns the encoded collection if this record was accepted for the rendered
-/// input. Counts can verify the binding without decoding a large chunk array.
-pub fn payloadForInput(bytes: []const u8, text: []const u8, config: anytype) ?[]const u8 {
+pub fn scalarPayload(bytes: []const u8) ?[]const u8 {
     if (bytes.len < magic.len + 32 or !std.mem.startsWith(u8, bytes, magic)) return null;
+    return bytes[magic.len + 32 ..];
+}
+
+/// Validate the rendered input without decoding a large chunk array.
+pub fn payloadForInput(bytes: []const u8, text: []const u8, config: anytype) ?[]const u8 {
+    const payload = scalarPayload(bytes) orelse return null;
     const digest = inputDigest(text, config);
     if (!std.mem.eql(u8, bytes[magic.len..][0..32], &digest)) return null;
-    return bytes[magic.len + 32 ..];
+    return payload;
 }
 
 /// The seeded chunk fields as chunker output.

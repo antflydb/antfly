@@ -7048,6 +7048,7 @@ const media_output_counts = @import("media_output_counts.zig");
 const model_chunk_client = @import("../../../chunking/inference.zig");
 
 const WorkerChunkCacheEntry = struct {
+    render_receipt: ?[32]u8 = null,
     upstream_digest: ?[32]u8 = null,
     media_pass_scope: ?[]u8 = null,
     media_pass_input_digest: ?[32]u8 = null,
@@ -7057,6 +7058,7 @@ const WorkerChunkCacheEntry = struct {
 };
 
 const WorkerChunkSource = struct {
+    render_receipt: ?[32]u8 = null,
     seed_record_digest: ?[32]u8 = null,
     upstream_digest: ?[32]u8 = null,
     chunks: []const chunker_mod.Chunk,
@@ -8107,7 +8109,7 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
             if (!std.mem.eql(u8, &entry.source_record_digest.?, &digest)) continue;
         }
         alloc.free(cache_key);
-        return .{ .chunks = entry.chunks, .source_record_digest = entry.source_record_digest, .upstream_digest = entry.upstream_digest };
+        return .{ .chunks = entry.chunks, .source_record_digest = entry.source_record_digest, .upstream_digest = entry.upstream_digest, .render_receipt = entry.render_receipt };
     }
     if (raw == null) {
         if (mode == .worker) {
@@ -8198,8 +8200,9 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
             else
                 try alloc.alloc(chunker_mod.Chunk, 0);
             errdefer chunker_mod.freeChunks(alloc, chunks);
-            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes) });
-            return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes) };
+            const receipt = if (seeded != null and seed_chunks.needsRenderReceipt(request)) try seed_chunks.renderReceipt(alloc, document, request) else null;
+            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes), .render_receipt = receipt });
+            return .{ .chunks = chunks, .source_record_digest = source_digest, .upstream_digest = sourceRecordDigest(bytes), .render_receipt = receipt };
         }
         var asset = try std.json.parseFromSlice(struct { text: []const u8 }, alloc, bytes, .{ .ignore_unknown_fields = true });
         defer asset.deinit();
@@ -8220,8 +8223,9 @@ fn prepareRequestChunks(runtime: *EnrichmentRuntime, alloc: Allocator, request: 
     if (seed_text) |text| {
         if (try seed_chunks.chunksForInputAlloc(chunker_mod, alloc, seed_record, text, request)) |seeded| {
             errdefer chunker_mod.freeChunks(alloc, seeded);
-            try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .source_record_digest = source_digest });
-            return .{ .chunks = seeded, .source_record_digest = source_digest };
+            const receipt = if (seed_chunks.needsRenderReceipt(request)) try seed_chunks.renderReceipt(alloc, raw.?, request) else null;
+            try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .source_record_digest = source_digest, .render_receipt = receipt });
+            return .{ .chunks = seeded, .source_record_digest = source_digest, .render_receipt = receipt };
         }
     }
 
@@ -37848,6 +37852,18 @@ fn processOrderedChunkText(runtime: *EnrichmentRuntime, request: enrichment_type
     // chunk result still requires the exact logical primary sampled above.
     const source = try getOrCreateRequestChunksWithProbe(runtime, request, cache, null, prepared_sources);
     if (!std.meta.eql(source.source_record_digest, captured.source_digest)) return error.EnrichmentSourceChanged;
+    // The primary input position fences seed-only changes. Also record the
+    // seed as a causal input when it supplied a nonlocal render, so reads can
+    // distinguish a generated replacement without executing the template.
+    if (source.render_receipt != null) {
+        const seed_key = try @import("../artifact_seed_chunks.zig").keyAlloc(runtime.alloc, request.doc_key, requestArtifactName(request));
+        defer runtime.alloc.free(seed_key);
+        var read = try runtime.store.beginProbe();
+        defer read.abort();
+        const record = read.get(seed_key) catch |err| if (err == error.NotFound) return error.EnrichmentSourceChanged else return err;
+        if (!std.meta.eql(source.seed_record_digest, @as(?[32]u8, sourceRecordDigest(record)))) return error.EnrichmentSourceChanged;
+        try captured.token.observe(seed_key, record, try ordered_publication.artifactRevision(&read, captured.token.namespace, seed_key));
+    }
     const desired = if (captured.persist) source.chunks else &.{};
     const member_count = @max(captured.previous.count, desired.len);
     if (captured.has_generation or member_count >= ordered_publication.max_mutations) {
@@ -38142,6 +38158,16 @@ fn processChunkText(
         // retire their own stale artifacts only after replacements succeed.
         try appendFullTextDeleteDocumentToWindow(runtime, window, key, text_indexes);
     }
+    const seed_records = @import("../artifact_seed_chunks.zig");
+    const render_key = if (chunk_source.seed_record_digest != null and seed_records.needsRenderReceipt(request))
+        try seed_records.renderReceiptKey(runtime.alloc, request.doc_key, artifact_name)
+    else
+        null;
+    defer if (render_key) |key| runtime.alloc.free(key);
+    const receipt_write: []const KVPair = if (render_key != null and chunk_source.render_receipt != null) &.{.{ .key = render_key.?, .value = &chunk_source.render_receipt.? }} else &.{};
+    const receipt_delete: []const []const u8 = if (render_key != null and chunk_source.render_receipt == null) &.{render_key.?} else &.{};
+    if (render_key != null and (chunks.len == 0 or !persist_chunks))
+        try storePutBatchGuardedWithRetry(runtime, receipt_write, receipt_delete, guard);
     if (chunks.len == 0) {
         // A source that chunks to nothing is intentional no-output for the
         // artifact's consumers.
@@ -38170,7 +38196,8 @@ fn processChunkText(
                 try writes.append(runtime.alloc, .{ .key = key, .value = &witnesses[i] });
             }
         }
-        try storePutBatchGuardedWithRetry(runtime, writes.items, &.{}, guard);
+        try writes.appendSlice(runtime.alloc, receipt_write);
+        try storePutBatchGuardedWithRetry(runtime, writes.items, receipt_delete, guard);
         for (prepared_chunks.?.mutations) |write| {
             try appendUniqueIndexedRuntimeKey(runtime.alloc, &window.changed_artifact_keys, &window.changed_artifact_key_index, write.key);
         }

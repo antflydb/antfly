@@ -180,7 +180,7 @@ pub const Capture = struct {
             }
             return;
         }
-        const artifact = publication.guardedArtifactKey(key);
+        const artifact = publication.guardedOutputKey(key);
         if (!artifact and !keys.isStoredSourceRowKey(key) and !keys.isTtlKey(key) and !@import("db/artifact_seed_chunks.zig").isProducerInputKey(key)) return;
         if (self.staged) return error.RetainedEffectsMixedControl;
         if (!self.checked) {

@@ -2045,6 +2045,7 @@ pub const GeneratedSparseMemoJob = struct {
 };
 
 pub const ChunkCacheEntry = struct {
+    used_seed: bool = false,
     key: []u8,
     chunks: []chunker_mod.Chunk,
 };

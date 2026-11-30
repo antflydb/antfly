@@ -120,7 +120,25 @@ pub fn currentChunkSeed(a: Allocator, txn: *docstore_mod.DocStore.Txn, doc_key: 
     if (document.len == 0) return null;
     const text = if (cfg.source_template.len != 0) text: {
         const inspection = @import("../../template_inspection.zig");
-        if (!try inspection.canReplayLocally(a, cfg.source_template, document)) return null;
+        if (!try inspection.canReplayLocally(a, cfg.source_template, document)) {
+            if (try @import("artifact_publication.zig").authority(txn) != null) {
+                if (@import("artifact_chunk_publication.zig").readAcceptedRoot(a, txn, doc_key, cfg.name)) |owned| {
+                    var accepted = owned;
+                    defer accepted.deinit();
+                    for (accepted.proof.artifact_sources) |source| {
+                        if (std.mem.eql(u8, source.key, key)) return seed_records.scalarPayload(record);
+                    }
+                    return null;
+                } else |err| switch (err) {
+                    error.ArtifactPublicationPending, error.EnrichmentSourceChanged => {},
+                    else => return err,
+                }
+            }
+            const render_key = try seed_records.renderReceiptKey(a, doc_key, cfg.name);
+            const observed = txn.get(render_key) catch |err| if (err == error.NotFound) return null else return err;
+            const receipt = try seed_records.renderReceipt(a, document, cfg);
+            return if (std.mem.eql(u8, observed, &receipt)) seed_records.scalarPayload(record) else null;
+        }
         const rendered = try @import("template_stub.zig").renderDocument(a, cfg.source_template, document);
         break :text rendered;
     } else text: {

@@ -7524,7 +7524,21 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!requestHasChunking(request)) return;
 
             const artifact_name = requestArtifactName(request);
-            const chunks = try getOrCreateChunks(alloc, db, doc_value, request, cache);
+            const entry = try getOrCreateChunkEntry(alloc, db, doc_value, request, cache);
+            const chunks = entry.chunks;
+            if (artifact_seed_chunks.needsRenderReceipt(request)) {
+                const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, artifact_name);
+                defer alloc.free(key);
+                if (entry.used_seed) {
+                    const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
+                } else if (try S.ownerField(db, "core").*.getStoreValue(alloc, key)) |old| {
+                    alloc.free(old);
+                    const copy = try alloc.dupe(u8, key);
+                    errdefer alloc.free(copy);
+                    try artifact_delete_keys.append(alloc, copy);
+                }
+            }
             const desired_chunk_keys = try chunkArtifactKeysForChunksAlloc(alloc, request.doc_key, artifact_name, chunks);
             defer freeChunkArtifactKeys(alloc, desired_chunk_keys);
 
@@ -8365,6 +8379,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Too large for this write's atomic mutation: the producer reads
             // the accepted record on replay and publishes it in stages.
             if (artifact_seeds.stagedChunkCollection(chunks.len)) {
+                if (artifact_seed_chunks.needsRenderReceipt(request)) {
+                    const key = try artifact_seed_chunks.renderReceiptKey(alloc, request.doc_key, requestArtifactName(request));
+                    defer alloc.free(key);
+                    const receipt = try artifact_seed_chunks.renderReceipt(alloc, doc_value, request);
+                    try appendPreparedArtifactCopy(alloc, artifact_writes, key, &receipt);
+                }
                 chunker_mod.freeChunks(alloc, chunks);
                 return .staged;
             }
@@ -8375,9 +8395,10 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 alloc.free(cache_key);
                 chunker_mod.freeChunks(alloc, entry.chunks);
                 entry.chunks = chunks;
+                entry.used_seed = true;
                 return .installed;
             }
-            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks });
+            try cache.append(alloc, .{ .key = cache_key, .chunks = chunks, .used_seed = true });
             return .installed;
         }
 
@@ -11523,6 +11544,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 alloc.free(cache_key);
                 chunker_mod.freeChunks(alloc, entry.chunks);
                 entry.chunks = chunks;
+                entry.used_seed = false;
                 return;
             }
             try cache.append(alloc, .{ .key = cache_key, .chunks = chunks });
@@ -11535,13 +11557,23 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             request: enrichment_types.GeneratedEnrichmentRequest,
             cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
         ) ![]chunker_mod.Chunk {
+            return (try getOrCreateChunkEntry(alloc, db, doc_value, request, cache)).chunks;
+        }
+
+        fn getOrCreateChunkEntry(
+            alloc: Allocator,
+            db: anytype,
+            doc_value: []const u8,
+            request: enrichment_types.GeneratedEnrichmentRequest,
+            cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
+        ) !ChunkCacheEntry {
             const cache_key = try makeChunkCacheKey(alloc, request);
             errdefer alloc.free(cache_key);
 
             for (cache.items) |entry| {
                 if (std.mem.eql(u8, entry.key, cache_key)) {
                     alloc.free(cache_key);
-                    return entry.chunks;
+                    return entry;
                 }
             }
 
@@ -11555,11 +11587,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (source_text == null or source_text.?.len == 0) {
                 if (source_text) |s| alloc.free(s);
                 const empty = try alloc.alloc(chunker_mod.Chunk, 0);
+                errdefer alloc.free(empty);
                 try cache.append(alloc, .{
                     .key = cache_key,
                     .chunks = empty,
                 });
-                return cache.items[cache.items.len - 1].chunks;
+                return cache.items[cache.items.len - 1];
             }
             defer alloc.free(source_text.?);
 
@@ -11567,8 +11600,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // is unchanged (`artifact_seed_chunks.zig`).
             if (try storedSeededChunksAlloc(alloc, db, request, source_text.?)) |seeded| {
                 errdefer chunker_mod.freeChunks(alloc, seeded);
-                try cache.append(alloc, .{ .key = cache_key, .chunks = seeded });
-                return cache.items[cache.items.len - 1].chunks;
+                try cache.append(alloc, .{ .key = cache_key, .chunks = seeded, .used_seed = true });
+                return cache.items[cache.items.len - 1];
             }
 
             const context = if (@hasField(@TypeOf(db.*), "preparation_context")) db.preparation_context else null;
@@ -11582,7 +11615,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 .key = cache_key,
                 .chunks = chunks,
             });
-            return cache.items[cache.items.len - 1].chunks;
+            return cache.items[cache.items.len - 1];
         }
 
         pub fn graphArtifactContentType(index_manager: *const index_manager_mod.IndexManager, artifact_name: []const u8) []const u8 {
