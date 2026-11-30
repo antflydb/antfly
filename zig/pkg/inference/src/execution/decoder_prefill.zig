@@ -1741,12 +1741,13 @@ fn forwardPositionedEmbeddingBatchUnobserved(items: []const PositionedEmbeddingB
     const hidden = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, combined, .{}, items.len, seq, &owned.context, null);
     defer cb.freeWithCleanup(hidden.hidden, cleanup);
     if (hidden.total_rows != total) return error.InvalidTensorShape;
-    const last = (try cb.allocUninitF32Shape(&.{ @intCast(items.len), @intCast(cfg.hidden_size) })) orelse return error.UnsupportedBatchedPrefill;
-    defer cb.freeWithCleanup(last, cleanup);
-    for (0..items.len) |index| if (!try cb.copyRows2D(a, last, index, hidden.hidden, (index + 1) * seq - 1, 1, cfg.hidden_size)) return error.UnsupportedBatchedPrefill;
+    var indices: [decoder_routes.max_positioned_prefill_items]i64 = undefined;
+    for (indices[0..items.len], 1..) |*row, end| row.* = @intCast(end * seq - 1);
+    const last = try decoder_forward.SelectedHeadInput.select(cb, a, hidden.hidden, total, cfg.hidden_size, indices[0..items.len]);
+    defer if (last.owned) cb.freeWithCleanup(last.tensor, cleanup);
     const weight = try gpt_arch.getLmHeadWeight(cb, cfg);
     defer cb.freeWithCleanup(weight, cleanup);
-    const logits = try cb.linearNoBias(last, weight, items.len, cfg.hidden_size, cfg.vocab_size);
+    const logits = try cb.linearNoBias(last.tensor, weight, items.len, cfg.hidden_size, cfg.vocab_size);
     defer cb.freeWithCleanup(logits, cleanup);
     const host = try cb.toFloat32(logits, a);
     gpt_arch.applyFinalLogitSoftcapInPlace(cfg, host);

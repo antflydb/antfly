@@ -218,6 +218,60 @@ pub const DeviceRoute = enum {
     handoff_disabled,
 };
 
+/// The vocabulary head can consume the producer directly, a contiguous row
+/// view, or one gathered tensor for the whole packet. Keep the producer live
+/// until the head returns in all three cases.
+pub const SelectedHeadInput = struct {
+    tensor: ops.CT,
+    owned: bool,
+
+    pub fn select(cb: *const ComputeBackend, allocator: std.mem.Allocator, hidden: ops.CT, total: usize, width: usize, indices: []const i64) !SelectedHeadInput {
+        if (indices.len == 0 or width == 0) return error.InvalidTensorShape;
+        var contiguous = true;
+        for (indices, 0..) |row, i| {
+            if (row < 0 or row >= total) return error.InvalidTensorShape;
+            if (i != 0 and row - indices[i - 1] != 1) contiguous = false;
+        }
+        if (contiguous) {
+            if (indices.len == total) return .{ .tensor = hidden, .owned = false };
+            if (cb.vtable.sliceRows2D != null) return .{ .tensor = try cb.sliceRows2D(allocator, hidden, @intCast(indices[0]), indices.len, width), .owned = true };
+        }
+        return .{ .tensor = try cb.embeddingLookup(hidden, indices, indices.len, width), .owned = true };
+    }
+};
+
+fn checkSelectedHeadInput(cb: ComputeBackend, _: ComputeBackend) !void {
+    const a = std.testing.allocator;
+    const hidden = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8 }, &.{ 4, 2 });
+    defer cb.free(hidden);
+    const full = try SelectedHeadInput.select(&cb, a, hidden, 4, 2, &.{ 0, 1, 2, 3 });
+    try std.testing.expect(!full.owned and full.tensor == hidden);
+    for ([_][]const i64{ &.{ 2, 3 }, &.{ 3, 1, 3 } }, [_][]const f32{ &.{ 5, 6, 7, 8 }, &.{ 7, 8, 3, 4, 7, 8 } }) |indices, expected| {
+        const selected = try SelectedHeadInput.select(&cb, a, hidden, 4, 2, indices);
+        defer if (selected.owned) cb.free(selected.tensor);
+        try std.testing.expect(selected.owned);
+        const data = try cb.toFloat32(selected.tensor, a);
+        defer a.free(data);
+        try std.testing.expectEqualSlices(f32, expected, data);
+    }
+    try std.testing.expectError(error.InvalidTensorShape, SelectedHeadInput.select(&cb, a, hidden, 4, 2, &.{ 1, 4 }));
+}
+
+test "Native selected decoder head borrows all rows slices a span and gathers disjoint rows" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onNative(helper.noWeights, checkSelectedHeadInput);
+}
+
+test "Metal selected decoder head borrows all rows slices a span and gathers disjoint rows" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onMetal(helper.noWeights, checkSelectedHeadInput);
+}
+
+test "CUDA selected decoder head borrows all rows slices a span and gathers disjoint rows" {
+    const helper = @import("../ops/media_residency_test.zig");
+    try helper.onCuda(helper.noWeights, checkSelectedHeadInput);
+}
+
 /// A synchronous hidden-row/head binding. The source hidden value remains
 /// borrowed; only a sliced row view and the resolved head handle are owned.
 /// No pointer to the temporary Runtime adapter escapes preparation.

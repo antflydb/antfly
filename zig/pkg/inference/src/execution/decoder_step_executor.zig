@@ -1406,8 +1406,8 @@ pub const Executor = struct {
         if (head_rows.count == 0) return error.InvalidBatchDecodeState;
         var last_indices: [gpt_arch.max_packed_qwen_items]i64 = undefined;
         for (head_rows.items[0..head_rows.count], 0..) |item, row| last_indices[row] = @intCast(offsets[item] + lengths[item] - 1);
-        const last = try cb.embeddingLookup(hidden.hidden, last_indices[0..head_rows.count], head_rows.count, cfg.hidden_size);
-        defer cb.free(last);
+        const last = try @import("decoder_forward.zig").SelectedHeadInput.select(cb, a, hidden.hidden, total, cfg.hidden_size, last_indices[0..head_rows.count]);
+        defer if (last.owned) cb.free(last.tensor);
         const head = try gpt_arch.getLmHeadWeight(cb, cfg);
         defer cb.free(head);
         // Decode regime preserves the established F32 head inputs. The shared
@@ -1426,7 +1426,7 @@ pub const Executor = struct {
             }
             try cb.decoderRuntimeSetActiveFrameRegime(.decode);
         }
-        const logits = try cb.linearNoBias(last, head, head_rows.count, cfg.hidden_size, cfg.vocab_size);
+        const logits = try cb.linearNoBias(last.tensor, head, head_rows.count, cfg.hidden_size, cfg.vocab_size);
         defer cb.free(logits);
         // Gather prefix logits before argmax closes the borrowed frame. Only
         // host arrays escape this forward; all device views retire below.
