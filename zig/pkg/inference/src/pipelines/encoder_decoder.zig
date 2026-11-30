@@ -665,9 +665,9 @@ test "encoder decoder task shares actual resident and host route owner without c
                 const data = try a.alloc(f32, 2 * columns);
                 defer a.free(data);
                 for (data, 0..) |*v, i| v.* = @floatFromInt(i);
-                const base = try cpu.fromFloat32Shape(data, &.{ 2, columns });
+                const base = try cpu.fromFloat32Shape(data, &.{ 2, @intCast(columns) });
                 defer cpu.free(base);
-                const logical = try cpu.primTranspose(base, &.{ 1, 0 }, &.{ 2, columns });
+                const logical = try cpu.primTranspose(base, &.{ 1, 0 }, &.{ 2, @intCast(columns) });
                 defer cpu.free(logical);
                 var items = [_]@import("../ops/ops.zig").CT{logical};
                 const large_source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = cpu, .allocator = a };
@@ -683,11 +683,11 @@ test "encoder decoder task shares actual resident and host route owner without c
                     var audit: audit_mod.Audit = .{};
                     try audit_mod.begin(&audit);
                     defer audit_mod.end();
-                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check, .native_call_policy = .in_process }));
+                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, &large_source, &.{ @intCast(columns), 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check, .native_call_policy = .in_process }));
                     try std.testing.expect(audit.upload_bytes > 0 and audit.upload_bytes < data.len * @sizeOf(f32));
                 }
                 try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
-                var uploaded = (try transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
+                var uploaded = (try transfer_stage.copy(a, &large_source, &.{ @intCast(columns), 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
                 defer uploaded.values.deinit();
                 try std.testing.expectEqual(staging_limit, uploaded.transfer.temporary_host_bytes);
                 const measured = uploaded.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
