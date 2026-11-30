@@ -1659,9 +1659,9 @@ pub const MetalPartitionExecutor = struct {
             }
             if (shouldDeferTransposeForLinearDot(graph, id, reachable, last_use)) {
                 const pending = dispatch_requirements orelse return .deferred_producer;
-                for (graph.nodes.items, reachable, 0..) |consumer, active, consumer_id| {
-                    if (!active or std.mem.indexOfScalar(NodeId, consumer.getInputs(), id) == null) continue;
+                for (id + 1..consumerEnd(graph, id, last_use)) |consumer_id| {
                     const consumer_node: NodeId = @intCast(consumer_id);
+                    if (!reachable[consumer_id] or std.mem.indexOfScalar(NodeId, graph.node(consumer_node).getInputs(), id) == null) continue;
                     const matched = ops_mod.kernel_descriptor.TransposedRightDot.match(graph, consumer_node) orelse return .deferred_producer;
                     if (matched.transpose != id) return .deferred_producer;
                     try pending.append(.{ .shared_region = .{ .producer = id, .consumer = consumer_node } });
@@ -15326,13 +15326,18 @@ fn weightRequiresPlannedLinear(cb: *const ComputeBackend, weight: CT) bool {
     return metal_compute_mod.MetalCompute.getQuantizedStorage(cb, weight) != null;
 }
 
+// Graph nodes are topologically ordered and last_use contains graph node IDs.
+fn consumerEnd(graph: *const Graph, producer: NodeId, last_use: []const u32) usize {
+    if (producer >= last_use.len or last_use[producer] >= graph.nodeCount()) return graph.nodeCount();
+    return @as(usize, @max(last_use[producer], producer)) + 1;
+}
+
 fn shouldDeferTransposeForLinearDot(
     graph: *const Graph,
     node_id: NodeId,
     reachable: []const bool,
     last_use: []const u32,
 ) bool {
-    _ = last_use;
     const node_index: usize = @intCast(node_id);
     if (node_index >= reachable.len or !reachable[node_index]) return false;
     const node = graph.node(node_id);
@@ -15344,24 +15349,16 @@ fn shouldDeferTransposeForLinearDot(
     if (!transposeIsSimple2D(attrs, graph.node(node.inputs[0]).output_shape)) return false;
     // Publication consumes the transposed layout independently of every dot.
     if (std.mem.indexOfScalar(NodeId, graph.outputs.items, node_id) != null) return false;
-    var compatible_consumers: usize = 0;
-    var consumer_id: NodeId = 0;
-    while (consumer_id < graph.nodeCount()) : (consumer_id += 1) {
-        const consumer_index: usize = @intCast(consumer_id);
+    var found = false;
+    for (node_index + 1..consumerEnd(graph, node_id, last_use)) |consumer_index| {
+        const consumer_id: NodeId = @intCast(consumer_index);
         if (consumer_index >= reachable.len or !reachable[consumer_index]) continue;
         const consumer = graph.node(consumer_id);
-        var consumes_transpose = false;
-        for (consumer.getInputs()) |input_id| {
-            if (input_id == node_id) {
-                consumes_transpose = true;
-                break;
-            }
-        }
-        if (!consumes_transpose) continue;
+        if (std.mem.indexOfScalar(NodeId, consumer.getInputs(), node_id) == null) continue;
         if (!linearDotConsumesTranspose(graph, consumer_id, node_id)) return false;
-        compatible_consumers += 1;
+        found = true;
     }
-    return compatible_consumers > 0;
+    return found;
 }
 
 fn transposeSourceIsWeightParameter(graph: *const Graph, node_id: NodeId) bool {
@@ -15379,7 +15376,7 @@ fn linearDotConsumesTranspose(graph: *const Graph, consumer_id: NodeId, transpos
         .dot_general => |dot_general_attrs| dot_general_attrs,
         else => return false,
     };
-    if (consumer.num_inputs < 2 or consumer.inputs[1] != transpose_id) return false;
+    if (consumer.num_inputs != 2 or consumer.inputs[0] == transpose_id or consumer.inputs[1] != transpose_id) return false;
     if (dot_attrs.num_contracting != 1 or dot_attrs.num_batch != 0) return false;
     if (dot_attrs.lhs_contracting[0] != 1 or dot_attrs.rhs_contracting[0] != 0) return false;
     const transpose = graph.node(transpose_id);
@@ -18927,6 +18924,23 @@ test "metal partition executor does not defer nested same shape multiply add inp
     try std.testing.expect(deferredElementwiseMul(&g, inner, g.node(out).output_shape) != null);
     try std.testing.expect(deferredElementwiseMul(&g, outer, g.node(out).output_shape) == null);
     try std.testing.expect(!shouldDeferElementwiseMulForAdd(&g, outer, reachable, last_use, null));
+}
+
+test "Metal keeps the transpose when the same dot needs it as its left operand" {
+    const a = std.testing.allocator;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const weight = try builder.parameter("weight", Shape.init(.f32, &.{ 3, 3 }));
+    const transpose = try builder.transpose(weight, &.{ 1, 0 });
+    const dot = try builder.matmul(transpose, transpose);
+    try graph.markOutput(dot);
+    const reachable = try interpreter.computeReachable(a, &graph);
+    defer a.free(reachable);
+    const last_use = try interpreter.computeLastUse(a, &graph, reachable);
+    defer a.free(last_use);
+    try std.testing.expect(!shouldDeferTransposeForLinearDot(&graph, transpose, reachable, last_use));
+    try std.testing.expect(ops_mod.kernel_descriptor.TransposedRightDot.match(&graph, dot) == null);
 }
 
 test "metal partition executor does not defer transpose when it escapes non-linear-dot consumers" {

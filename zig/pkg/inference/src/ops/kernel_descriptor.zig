@@ -924,6 +924,7 @@ pub const TransposedRightDot = struct {
         if (attrs.num_batch != 0 or attrs.num_contracting != 1 or attrs.lhs_contracting[0] != 1 or attrs.rhs_contracting[0] != 0) return null;
         const transpose_id = node.inputs[1];
         if (transpose_id >= graph.nodeCount() or node.inputs[0] >= graph.nodeCount()) return null;
+        if (node.inputs[0] == transpose_id) return null;
         const transpose = graph.node(transpose_id);
         if (transpose.op != .transpose or transpose.num_inputs != 1 or transpose.inputs[0] >= graph.nodeCount()) return null;
         const lhs = graph.node(node.inputs[0]).output_shape;
