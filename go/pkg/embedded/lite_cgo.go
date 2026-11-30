@@ -183,6 +183,19 @@ func (s SyncLevel) wireTag() (byte, error) {
 // length-prefixed and little-endian, matching capi/batch_wire.zig exactly.
 // No JSON is produced or parsed, and the server-side decode is zero-copy.
 func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) {
+	return encodeBatchWire(writes, nil, syncLevel, 1)
+}
+
+// EncodeBatchWireWithTransforms is EncodeBatchWire in wire version 2, which
+// adds transforms: transformsJSON is the JSON batch "transforms" array (with
+// per-transform "expected_version", and artifact-seed paths), parsed by the
+// same codec as the JSON batch API. A nil or empty transformsJSON encodes no
+// transforms.
+func EncodeBatchWireWithTransforms(writes []WriteIntent, transformsJSON []byte, syncLevel SyncLevel) ([]byte, error) {
+	return encodeBatchWire(writes, transformsJSON, syncLevel, 2)
+}
+
+func encodeBatchWire(writes []WriteIntent, transformsJSON []byte, syncLevel SyncLevel, version uint16) ([]byte, error) {
 	tag, err := syncLevel.wireTag()
 	if err != nil {
 		return nil, err
@@ -209,6 +222,11 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 	}
 	writeCount, deleteCount = uint32(writeSizer.entries), uint32(deleteSizer.entries)
 
+	if version == 2 {
+		if err := sizer.addLength(len(transformsJSON)); err != nil {
+			return nil, err
+		}
+	}
 	buf := make([]byte, sizer.size)
 	cursor := 0
 	putU32 := func(v uint32) {
@@ -225,7 +243,7 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 	}
 
 	putU32(0x41464257) // "AFBW"
-	putU16(1)          // version
+	putU16(version)
 	buf[cursor] = tag
 	cursor++
 	buf[cursor] = 0 // reserved
@@ -247,6 +265,10 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 		}
 		putU32(uint32(len(w.Key)))
 		putBytes([]byte(w.Key))
+	}
+	if version == 2 {
+		putU32(uint32(len(transformsJSON)))
+		putBytes(transformsJSON)
 	}
 	return buf, nil
 }
@@ -875,6 +897,15 @@ func (db *DB) RunUntilIdleJSON() ([]byte, error) {
 func (db *DB) PendingWorkStatsJSON() ([]byte, error) {
 	return db.readBuffer(func(handle unsafe.Pointer, out *C.antfly_buffer) C.antfly_error_code {
 		return C.antfly_db_pending_work_stats_json((*C.antfly_db)(handle), out)
+	})
+}
+
+// ArtifactOriginCountsJSON returns per-enrichment output counts by origin
+// (seeded, generated, external, pending) over at most limit documents from
+// fromKey; page with the response's "next" key until it is null.
+func (db *DB) ArtifactOriginCountsJSON(fromKey string, limit uint32) ([]byte, error) {
+	return db.withStringInputOutput(fromKey, func(handle unsafe.Pointer, input C.antfly_slice, out *C.antfly_buffer) C.antfly_error_code {
+		return C.antfly_db_artifact_origin_counts_json((*C.antfly_db)(handle), input, C.uint32_t(limit), out)
 	})
 }
 

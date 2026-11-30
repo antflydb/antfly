@@ -255,9 +255,11 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const flushTransactionReplicationOutbox = commit.flushTransactionReplicationOutbox;
         pub const generatedPrecomputeModeForSyncLevel = preparation.generatedPrecomputeModeForSyncLevel;
         pub const capturePreparedEnrichments = preparation.capturePreparedEnrichments;
+        pub const captureSeedPreparation = preparation.captureSeedPreparation;
         pub const validatePreparedEnrichments = preparation.validatePreparedEnrichments;
         pub const restorePreparedEnrichments = preparation.restorePreparedEnrichments;
         pub const restorePreparedEnrichmentsForRows = preparation.restorePreparedEnrichmentsForRows;
+        pub const restoreSeedPreparation = preparation.restoreSeedPreparation;
         pub const generatedPrecomputeMode = preparation.generatedPrecomputeMode;
         pub const graphMutationIdentityEql = materialization.graphMutationIdentityEql;
         pub const hasConfiguredResolvers = materialization.hasConfiguredResolvers;
@@ -475,6 +477,15 @@ pub fn ImplementationFor(comptime D: type) type {
         pub const computeDenseMaterializedChunkRequestImpl = materialization.computeDenseMaterializedChunkRequestImpl;
         pub const computeDenseRequestDerived = materialization.computeDenseRequestDerived;
         pub const computeDenseRequestImpl = materialization.computeDenseRequestImpl;
+        pub const computeSeededAssetRequestDerived = materialization.computeSeededAssetRequestDerived;
+        pub const computeSeededDenseRequestDerived = materialization.computeSeededDenseRequestDerived;
+        pub const computeSeededDenseChunkRequestDerived = materialization.computeSeededDenseChunkRequestDerived;
+        pub const installSeededChunks = materialization.installSeededChunks;
+        pub const recordStagedSeededChunkVectors = materialization.recordStagedSeededChunkVectors;
+        pub const installGeneratedChunks = materialization.installGeneratedChunks;
+        pub const ExtractionSeed = materialization.ExtractionSeed;
+        pub const computeSeededSparseRequestDerived = materialization.computeSeededSparseRequestDerived;
+        pub const computeSeededSparseChunkRequestDerived = materialization.computeSeededSparseChunkRequestDerived;
         pub const computeDocumentExtractionAssetRequestDerived = materialization.computeDocumentExtractionAssetRequestDerived;
         pub const computeSparseMaterializedChunkRequest = materialization.computeSparseMaterializedChunkRequest;
         pub const computeSparseRequestDerived = materialization.computeSparseRequestDerived;

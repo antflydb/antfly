@@ -930,7 +930,10 @@ pub const Aggregate = struct {
     }
 
     pub fn finish(self: *const Aggregate) !Datum {
-        if (self.wide) |wide| return wide.finish(self.kind, self.input_type == .integer, self.input_element == .numeric);
+        if (self.wide) |wide| {
+            const exact = self.input_element == .numeric or integerNumericOutput(self.kind, self.input_type, self.input_element);
+            return wide.finish(self.kind, self.input_type == .integer, exact);
+        }
         if (self.kind == .count) return Datum.json(.{ .integer = std.math.cast(i64, self.count) orelse return error.SqlNumericOutOfRange });
         if (self.kind == .pattern_set) return Datum.json(.{ .array = self.patterns.?.values });
         if (self.count == 0) return .{};
@@ -955,6 +958,11 @@ pub const Aggregate = struct {
 
     pub fn integerAverage(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
         return kind == .avg and input_type == .integer and (identity == .int16 or identity == .int32 or identity == .int64);
+    }
+
+    /// Reducers whose state is the exact `integer_sum`.
+    pub fn sumsIntegers(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
+        return (kind == .sum and input_type == .integer) or integerAverage(kind, input_type, identity);
     }
 
     pub fn integerNumericOutput(kind: Kind, input_type: ?ast.ColumnType, identity: ?@import("array/value.zig").ElementType) bool {
@@ -1011,8 +1019,11 @@ pub const Aggregate = struct {
             value.* = try arrays.Value.init(element, dimensions, cells, .{});
             return Datum.typedArray(value);
         }
-        if (self.count != 0 and bigintSum(self.kind, self.input_type, self.input_element)) return integerSumOutput(result, self.integer_sum);
-        if (self.count != 0 and integerAverage(self.kind, self.input_type, self.input_element)) return integerAverageOutput(result, self.integer_sum, self.count);
+        // A promoted state's exact sum and count live in `wide`.
+        if (self.wide == null and self.count != 0) {
+            if (bigintSum(self.kind, self.input_type, self.input_element)) return integerSumOutput(result, self.integer_sum);
+            if (integerAverage(self.kind, self.input_type, self.input_element)) return integerAverageOutput(result, self.integer_sum, self.count);
+        }
         return cloneDatum(result, try self.finish());
     }
 
@@ -1218,7 +1229,7 @@ pub fn exactMergeable(spec: AggregateSpec) bool {
         else => false,
     };
     return spec.kind == .count or spec.kind == .bool_and or spec.kind == .bool_or or
-        (spec.kind == .sum and spec.input_type == .integer) or Aggregate.integerAverage(spec.kind, spec.input_type, spec.input_element) or
+        Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element) or
         ((spec.kind == .sum or spec.kind == .avg) and spec.input_type == .number and spec.input_element == .numeric);
 }
 pub const GroupBatch = struct {
@@ -2512,7 +2523,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= weight;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, weight) catch return error.SqlNumericOutOfRange;
             }
-            if (spec.kind == .sum and spec.input_type == .integer)
+            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element))
                 state.integer_sum = std.math.mul(i128, state.integer_sum, weight) catch return error.SqlNumericOutOfRange;
             state.count = weight;
         }
@@ -2540,7 +2551,7 @@ pub const Grouped = struct {
                 reducer.state.negative_infinity *= count;
                 for (reducer.state.buckets.items) |*bucket| bucket.* = std.math.mul(i128, bucket.*, count) catch return error.SqlNumericOutOfRange;
             }
-            if (spec.kind == .sum and spec.input_type == .integer) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
+            if (Aggregate.sumsIntegers(spec.kind, spec.input_type, spec.input_element)) state.integer_sum = std.math.mul(i128, state.integer_sum, count) catch return error.SqlNumericOutOfRange;
             state.count = count;
             return state;
         };

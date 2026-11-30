@@ -1325,5 +1325,5 @@ test "canonical JSON spilled traversal frames release failed allocations" {
         }
     };
     try Case.run(a, parsed.value, input.items);
-    try std.testing.checkAllAllocationFailures(a, Case.run, .{ parsed.value, input.items });
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(a, Case.run, .{ parsed.value, input.items });
 }

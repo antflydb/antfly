@@ -97,7 +97,7 @@ pub const State = struct {
         defer arena.deinit();
         var ctx: numeric.Context = .{ .alloc = arena.allocator(), .allow_wide_weight = true };
         const count = try numeric.parse(&ctx, try std.fmt.allocPrint(ctx.alloc, "{d}", .{state.count}));
-        const total = if (state.numeric) |reducer| try reducer.state.total(&ctx, false) else if (state.kind == .sum and state.input_type == .integer) try numeric.parse(&ctx, try std.fmt.allocPrint(ctx.alloc, "{d}", .{state.integer_sum})) else if (state.kind == .avg) blk: {
+        const total = if (state.numeric) |reducer| try reducer.state.total(&ctx, false) else if (operators.Aggregate.sumsIntegers(state.kind, state.input_type, state.input_element)) try numeric.parse(&ctx, try std.fmt.allocPrint(ctx.alloc, "{d}", .{state.integer_sum})) else if (state.kind == .avg) blk: {
             const mean = if (state.input_type == .number) try binaryFloat(&ctx, state.mean) else try numeric.fromFloat(&ctx, state.mean, false);
             break :blk try numeric.multiply(&ctx, mean.value, count.value);
         } else return error.InvalidSqlBackendResponse;
@@ -109,7 +109,7 @@ pub const State = struct {
         if (self.count.value.isZero()) return .{};
         var ctx: numeric.Context = .{ .alloc = self.a, .allow_wide_weight = true, .remaining = self.remaining };
         defer self.remaining = @min(self.remaining, ctx.remaining);
-        if (kind == .sum and integer) return Datum.json(.{ .integer = numeric.toInteger(i64, &ctx, self.total.value) catch |err| return if (err == error.InvalidSqlNumber) error.SqlNumericOutOfRange else err });
+        if (kind == .sum and integer and !exact) return Datum.json(.{ .integer = numeric.toInteger(i64, &ctx, self.total.value) catch |err| return if (err == error.InvalidSqlNumber) error.SqlNumericOutOfRange else err });
         if (self.result == null) {
             var total = self.total.value;
             // Keep guard digits for the final binary64 conversion, rather
@@ -194,4 +194,37 @@ test "weighted binary64 average grouped promotion preserves counts and allocatio
         }
     };
     try std.testing.checkAllAllocationFailures(std.testing.allocator, Campaign.run, .{});
+}
+
+test "weighted bigint reducers scale their exact sums and stay numeric when promoted" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const Argument = @import("cypher").statistic.Argument;
+    const specs = [_]operators.AggregateSpec{
+        .{ .kind = .avg, .input_type = .integer, .input_element = .int64 },
+        .{ .kind = .sum, .input_type = .integer, .input_element = .int64 },
+    };
+    // The same bag through both weighted inputs, below and past the native
+    // count width. The narrow first bag must survive promotion by the second.
+    for ([_]bool{ false, true }) |statistics| {
+        for ([_]Count{ Count.init(3), try Count.init(1 << 63).multiply(arena.allocator(), Count.init(2)) }) |last| {
+            const group = try operators.Grouped.create(a, &specs, .{});
+            defer group.deinit();
+            for ([_]i64{ 10, 2 }, [_]Count{ Count.init(5), last }) |value, weight| {
+                if (statistics) {
+                    try group.addStatistics(&.{}, &[_]Argument{ .{ .slot = 0, .value = value }, .{ .slot = 1, .value = value } }, weight);
+                } else try group.addCount(&.{}, &.{ Datum.json(.{ .integer = value }), Datum.json(.{ .integer = value }) }, weight);
+            }
+            const rows = try group.finish(arena.allocator());
+            try std.testing.expectEqual(@as(usize, 1), rows.len);
+            var ctx: numeric.Context = .{ .alloc = arena.allocator() };
+            const average = try numeric.format(&ctx, rows[0].aggregates[0].numeric.?.*);
+            const sum = try numeric.format(&ctx, rows[0].aggregates[1].numeric.?.*);
+            const narrow = last.exact() != null;
+            try std.testing.expectEqualStrings(if (narrow) "7.0000000000000000" else "2.0000000000000000", average[0..18]);
+            // 5 * 10 + 2 * 2^64.
+            try std.testing.expectEqualStrings(if (narrow) "56" else "36893488147419103282", sum);
+        }
+    }
 }

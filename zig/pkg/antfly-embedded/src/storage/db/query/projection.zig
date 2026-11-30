@@ -52,10 +52,19 @@ pub const SpecialFieldLoader = struct {
         alloc: Allocator,
         doc_key: []const u8,
     ) anyerror!?std.json.Value,
+    /// Seed view (`artifact_view=seed`): `{ "_artifacts", "_chunks" }` in the
+    /// write shapes. Readers without it reject the view instead of degrading.
+    load_seed_view: ?*const fn (
+        ctx: ?*anyopaque,
+        alloc: Allocator,
+        doc_key: []const u8,
+        document: []const u8,
+    ) anyerror!?std.json.Value = null,
 };
 
 pub fn buildLookupFieldSelectionPlan(opts: types.LookupOptions) FieldSelectionPlan {
     var plan = buildFieldSelectionPlan(opts.fields, opts.include_all_fields);
+    plan.projection.artifact_view = opts.artifact_view;
     plan.projection.output_exact = opts.output_exact;
     plan.projection.cypher_presence_fields = opts.cypher_presence_fields;
     plan.projection.cypher_projection_json = opts.cypher_projection_json;
@@ -169,9 +178,10 @@ fn parseSpecialFieldSelection(fields: []const []const u8) SpecialFieldSelection 
         if (field.len == 0 or field[0] == '-') continue;
         if (std.mem.eql(u8, field, "_artifacts") or std.mem.startsWith(u8, field, "_artifacts.")) {
             special.all_artifacts = true;
-        } else if (std.mem.eql(u8, field, "_chunks") or std.mem.eql(u8, field, "_chunks.*")) {
+        } else if (std.mem.eql(u8, field, "_chunks") or std.mem.startsWith(u8, field, "_chunks.")) {
+            // `_chunks.<name>` selects one collection; loading is per document.
             special.all_chunks = true;
-        } else if (std.mem.eql(u8, field, "_embeddings") or std.mem.eql(u8, field, "_embeddings.*")) {
+        } else if (std.mem.eql(u8, field, "_embeddings") or std.mem.startsWith(u8, field, "_embeddings.")) {
             special.all_embeddings = true;
         }
     }
@@ -243,8 +253,23 @@ fn projectWithSelectionAndOutput(alloc: Allocator, output: Allocator, doc_key: [
     var values: [3]?std.json.Value = @splat(null);
     defer for (&values) |*value| if (value.*) |*owned| freeJsonValue(alloc, owned);
     const names = [_][]const u8{ "_artifacts", "_chunks", "_embeddings" };
-    if (selection.special.all_artifacts) values[0] = try loader.load_artifacts(loader.ctx, alloc, doc_key);
-    if (selection.special.all_chunks) values[1] = try loader.load_chunks(loader.ctx, alloc, doc_key);
+    if (selection.projection.artifact_view == .seed and (selection.special.all_artifacts or selection.special.all_chunks)) {
+        const load_seed_view = loader.load_seed_view orelse return error.UnsupportedArtifactView;
+        if (try load_seed_view(loader.ctx, alloc, doc_key, raw)) |loaded| {
+            var view = loaded;
+            defer freeJsonValue(alloc, &view);
+            for (names[0..2], 0..) |name, i| {
+                const selected = if (i == 0) selection.special.all_artifacts else selection.special.all_chunks;
+                if (!selected) continue;
+                const member = view.object.fetchSwapRemove(name) orelse continue;
+                alloc.free(member.key);
+                values[i] = member.value;
+            }
+        }
+    } else {
+        if (selection.special.all_artifacts) values[0] = try loader.load_artifacts(loader.ctx, alloc, doc_key);
+        if (selection.special.all_chunks) values[1] = try loader.load_chunks(loader.ctx, alloc, doc_key);
+    }
     var stream: ?EmbeddingStream = null;
     defer if (stream) |*fields| fields.deinit();
     var compact: ?EmbeddingFields = null;
@@ -701,4 +726,14 @@ test "public graph metric borrowed wire streamed embeddings bound slabs and pres
     try std.testing.expectEqual(@as(usize, 1609735), body.len);
     try std.testing.expectEqual(@as(usize, 0), budget.live);
     std.debug.print("STREAMED_EMBEDDINGS output_bytes={d} scratch_peak={d}\n", .{ body.len, budget.peak });
+}
+
+test "named chunk and embedding selections load their reserved projections" {
+    const named = parseSpecialFieldSelection(&.{ "title", "_chunks.body_chunks" });
+    try std.testing.expect(named.all_chunks and !named.all_embeddings and !named.all_artifacts);
+    const vectors = parseSpecialFieldSelection(&.{"_embeddings.dense_idx"});
+    try std.testing.expect(vectors.all_embeddings and !vectors.all_chunks);
+    const excluded = parseSpecialFieldSelection(&.{"-_chunks.body_chunks"});
+    try std.testing.expect(!excluded.all_chunks);
+    try std.testing.expect(!parseSpecialFieldSelection(&.{"_chunksx"}).all_chunks);
 }

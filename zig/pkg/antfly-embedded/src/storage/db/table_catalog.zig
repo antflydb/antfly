@@ -553,7 +553,7 @@ test "graph intent reader fence is sticky and ordinary physical catalog bytes re
     const next = try restored.encodeDurable();
     try std.testing.expectEqual(@as(u8, 1), (try Catalog.decode(next.slice())).transaction_effect_format);
     var future = next;
-    future.bytes[encoded_len] = 2;
+    future.bytes[encoded_len] = maximum_transaction_effect_format + 1;
     try std.testing.expectError(error.UnsupportedTableCatalogVersion, Catalog.decode(future.slice()));
     var truncated = encoded;
     truncated.len = encoded_len;

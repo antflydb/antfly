@@ -10299,7 +10299,7 @@ fn partialPreparationAllocations(test_alloc: std.mem.Allocator) !void {
 }
 
 test "relational index system partial canonical typed identities and allocation failures" {
-    try std.testing.checkAllAllocationFailures(alloc, partialPreparationAllocations, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, partialPreparationAllocations, .{});
 }
 
 test "relational index system partial implication hashes wide operands once with bounded merge work" {

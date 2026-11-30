@@ -434,13 +434,19 @@ pub const Capture = struct {
     }
 
     pub fn touch(self: *Capture, alloc: std.mem.Allocator, physical_key: []const u8) !void {
-        if (@import("db/artifact_inventory.zig").isCatalogKey(physical_key)) {
-            if (self.staged or self.poisoned) return error.RetainedEffectsTransactionFailed;
-            self.catalog_changed = true;
-            return;
-        }
+        if (try self.touchCatalog(physical_key)) return;
         const key = keyForPhysical(physical_key) orelse return;
         try self.touchKeyed(alloc, key);
+    }
+
+    /// Catalog keys have no document, so every entry point must ask before
+    /// dropping a key without one: the refresh at `stage` is what invalidates
+    /// publications planned against the previous catalog.
+    fn touchCatalog(self: *Capture, physical_key: []const u8) !bool {
+        if (!@import("db/artifact_inventory.zig").isCatalogKey(physical_key)) return false;
+        if (self.staged or self.poisoned) return error.RetainedEffectsTransactionFailed;
+        self.catalog_changed = true;
+        return true;
     }
 
     /// Record a single already-hashed physical key once. Call sites that have
@@ -501,7 +507,7 @@ pub const Capture = struct {
     }
 
     fn touchValuePreparedKeyed(self: *Capture, alloc: std.mem.Allocator, key_opt: ?Key, physical: []const u8, value: ?[]const u8, prior: ?value_identity.Prior) !void {
-        if (key_opt) |key| try self.touchKeyed(alloc, key);
+        if (key_opt) |key| try self.touchKeyed(alloc, key) else if (try self.touchCatalog(physical)) return;
         if (!keys.isStoredDocumentRowKey(physical)) return;
         const entry = self.documents.getPtr(key_opt.?).?;
         errdefer self.poisoned = true;

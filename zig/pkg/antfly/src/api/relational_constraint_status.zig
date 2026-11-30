@@ -432,7 +432,7 @@ test "SQL relation lifetime unconstrained readiness requires actual initialized 
             try std.testing.expectEqualStrings("", key);
             try std.testing.expect(consistency == .read_index);
             try std.testing.expectEqualStrings("{\"mode\":\"sql_relation_binding\"}", opts.relational_topology_json);
-            const body = try @import("table_reads.zig").encodeStorageKernelLookupRequest(allocator, key, opts);
+            const body = try @import("antfly_local_sources").api_local_query_contract.encodeStorageKernelLookupRequest(allocator, key, opts);
             defer allocator.free(body);
             var actual = try self.db.lookupJson("rows", body);
             defer actual.deinit();

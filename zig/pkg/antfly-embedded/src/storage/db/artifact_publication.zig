@@ -825,6 +825,10 @@ pub fn stageArtifactTombstoneRevision(txn: anytype, namespace: Namespace, artifa
 }
 
 pub fn guardedArtifactKey(key_bytes: []const u8) bool {
+    return guardedOutputKey(key_bytes) or @import("artifact_seed_chunks.zig").isScalarSeedKey(key_bytes);
+}
+
+pub fn guardedOutputKey(key_bytes: []const u8) bool {
     if (@import("artifact_vector_set.zig").isKey(key_bytes)) return true;
     if (@import("group_source_identity.zig").isUnitContextEpochKey(key_bytes)) return true;
     // Head bytes are valid read-set witnesses, not generic artifact mutations.

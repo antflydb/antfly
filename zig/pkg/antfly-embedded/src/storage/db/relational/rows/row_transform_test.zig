@@ -569,7 +569,7 @@ test "relational index system rewrite retains full-root source and target valida
 }
 
 test "relational index system rewrite allocation failures release both immutable epochs and all row buffers" {
-    try std.testing.checkAllAllocationFailures(alloc, exerciseAllocations, .{});
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, exerciseAllocations, .{});
 }
 
 // Rows from BOTH layouts predate the added column. The oldest also predates
