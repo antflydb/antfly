@@ -6654,7 +6654,7 @@ pub fn storageOwnerMaintenance(
     switch (action) {
         .inspect, .inspect_best_effort => {},
         .lsm_step => {
-            out_result.progressed = @intFromBool(handle.db.runLsmMaintenanceStep() catch |err|
+            out_result.progressed = @intFromBool(handle.db.runScheduledLsmMaintenanceStep(false) catch |err|
                 return storageOwnerStatusFromError(err));
         },
         .lsm_step_best_effort => {

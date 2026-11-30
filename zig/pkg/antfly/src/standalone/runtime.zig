@@ -6575,6 +6575,7 @@ pub fn runFromIterator(
     };
     var future_awaited = false;
     defer if (!future_awaited) {
+        data_server.stopPhysicalMaintenance();
         unified_lifecycle.stop();
         _ = unified_future.await(control_io);
     };
@@ -6622,6 +6623,7 @@ pub fn runFromIterator(
     }
 
     const process_shutdown_deadline = supervisor.deadline();
+    data_server.stopPhysicalMaintenance();
     unified_lifecycle.shutdown(process_shutdown_deadline);
     _ = unified_future.await(control_io);
     future_awaited = true;

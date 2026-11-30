@@ -15048,10 +15048,7 @@ pub const ProvisionedTableWriteSource = struct {
             leased.deinit(release_alloc);
         }
         const maintenance_table_name = if (leased.entry) |entry| entry.table_name else null;
-        const progressed = if (primary_only)
-            try leased.db.runPrimaryLsmMaintenanceStep()
-        else
-            try leased.db.runLsmMaintenanceStep();
+        const progressed = try leased.db.runScheduledLsmMaintenanceStep(primary_only);
         if (maintenance_table_name) |table_name| {
             const should_invalidate_read_cache = progressed or blk: {
                 const stats = leased.db.trySnapshotLsmMaintenanceStats() orelse break :blk false;
