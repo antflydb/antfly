@@ -8444,11 +8444,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // Every vector names a chunk of the staged collection, whole.
             const fields = try artifact_seeds.decodeChunksAlloc(alloc, chunk_items, null);
             defer alloc.free(fields);
+            var field_index: usize = 0;
             for (vectors) |vector| {
                 if (vector.window_index != null) return error.ArtifactSeedNotAccepted;
-                for (fields) |field| {
-                    if (field.chunk_id == vector.chunk_id) break;
-                } else return error.InvalidArtifactSeed;
+                while (field_index < fields.len and fields[field_index].chunk_id < vector.chunk_id) field_index += 1;
+                if (field_index == fields.len or fields[field_index].chunk_id != vector.chunk_id) return error.InvalidArtifactSeed;
             }
             const chunk_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, chunk_name);
             defer alloc.free(chunk_key);
@@ -8919,12 +8919,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     try appendPreparedArtifactCopy(alloc, artifact_writes, partial_key, record);
                     // The full-seed binding and the producer state no longer
                     // describe the output: the producer runs on replay.
-                    const binding_key = try artifact_seed_chunks.extractionKeyAlloc(alloc, request.doc_key, artifact_name);
-                    errdefer alloc.free(binding_key);
-                    try artifact_delete_keys.append(alloc, binding_key);
-                    const partial_state_key = try alloc.dupe(u8, state_key);
-                    errdefer alloc.free(partial_state_key);
-                    try artifact_delete_keys.append(alloc, partial_state_key);
+                    {
+                        const binding_key = try artifact_seed_chunks.extractionKeyAlloc(alloc, request.doc_key, artifact_name);
+                        errdefer alloc.free(binding_key);
+                        try artifact_delete_keys.append(alloc, binding_key);
+                    }
+                    try appendOwnedKey(alloc, artifact_delete_keys, state_key);
                     seed.result.* = .{ .outcome = .accepted };
                     if (seed.deferred) |flag| flag.* = true;
                     return;
@@ -9165,7 +9165,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 defer alloc.free(record_key);
                 switch (chunk_entry) {
                     .delete => {
-                        try artifact_delete_keys.append(alloc, try alloc.dupe(u8, record_key));
+                        try appendOwnedKey(alloc, artifact_delete_keys, record_key);
                         entry.unit_seeds = null;
                     },
                     .artifact => return error.UnknownArtifactSeed,
@@ -11519,9 +11519,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             cache: *std.ArrayListUnmanaged(ChunkCacheEntry),
             artifact_delete_keys: anytype,
         ) !void {
-            const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
-            errdefer alloc.free(record_key);
-            try artifact_delete_keys.append(alloc, record_key);
+            {
+                const record_key = try artifact_seed_chunks.keyAlloc(alloc, request.doc_key, requestArtifactName(request));
+                errdefer alloc.free(record_key);
+                try artifact_delete_keys.append(alloc, record_key);
+            }
             const source_text = if (request.source_template.len > 0)
                 renderSourceTemplateText(alloc, db, request.source_template, doc_value) catch |err| switch (err) {
                     error.OutOfMemory, error.Canceled, error.Timeout, error.ResourceTemporarilyUnavailable, error.PermanentPromptFailure, error.TransientPromptFailure => return err,

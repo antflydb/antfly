@@ -110416,6 +110416,39 @@ test "db artifact seed view exports an accepted empty chunk collection" {
     try std.testing.expect(std.mem.indexOf(u8, view.json, "\"parts\"") == null);
 }
 
+test "db chunk seed deletion transfers keys across preparation allocation failures" {
+    const Check = struct {
+        fn run(alloc: Allocator, db: *DB) !void {
+            var deletes = execution_resources.PreparedArtifactDeletes{};
+            defer {
+                for (deletes.items) |key| alloc.free(key);
+                deletes.deinit(alloc);
+            }
+            var cache = std.ArrayListUnmanaged(ChunkCacheEntry).empty;
+            defer {
+                for (cache.items) |entry| {
+                    alloc.free(entry.key);
+                    chunker_mod.freeChunks(alloc, entry.chunks);
+                }
+                cache.deinit(alloc);
+            }
+            try local_mutation.installGeneratedChunks(alloc, db, "{}", .{
+                .kind = .chunk_text,
+                .index_name = "pieces",
+                .doc_key = "doc",
+                .source_field = "body",
+            }, &cache, &deletes);
+            try std.testing.expectEqual(@as(usize, 1), deletes.items.len);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{});
+    defer db.close();
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Check.run, .{&db});
+}
+
 test "db artifact seeded chunk collections survive unrelated edits and replays of the same input" {
     const alloc = std.testing.allocator;
     var path_tmp = try TestDirectory.init("db");

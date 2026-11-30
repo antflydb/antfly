@@ -219,12 +219,22 @@ pub fn chunkRecordDigest(record: []const u8) [32]u8 {
 
 const vectors_header_len = vectors_magic.len + 32 + 1 + 32 + 4 + 4;
 
+fn stagedVectorRecordSize(dims: u32, count: usize) ?usize {
+    const stride = std.math.cast(usize, 4 + @as(u64, dims) * 4) orelse return null;
+    const payload = std.math.mul(usize, count, stride) catch return null;
+    return std.math.add(usize, vectors_header_len, payload) catch null;
+}
+
 /// `vectors` are unsplit chunk vectors in strictly increasing chunk id
 /// order, each `dims` long.
 pub fn encodeVectorsAlloc(alloc: Allocator, chunk_record: [32]u8, revision: ?[32]u8, dims: u32, vectors: []const artifact_seeds.ChunkVector) ![]u8 {
-    const entry_len = 4 + @as(usize, dims) * 4;
-    const out = try alloc.alloc(u8, vectors_header_len + vectors.len * entry_len);
-    errdefer alloc.free(out);
+    const count = std.math.cast(u32, vectors.len) orelse return error.InvalidArtifactSeed;
+    const size = stagedVectorRecordSize(dims, count) orelse return error.InvalidArtifactSeed;
+    for (vectors, 0..) |entry, i| {
+        if (entry.window_index != null or entry.vector.len != dims) return error.InvalidArtifactSeed;
+        if (i > 0 and vectors[i - 1].chunk_id >= entry.chunk_id) return error.InvalidArtifactSeed;
+    }
+    const out = try alloc.alloc(u8, size);
     var at: usize = 0;
     @memcpy(out[at..][0..vectors_magic.len], vectors_magic);
     at += vectors_magic.len;
@@ -236,11 +246,9 @@ pub fn encodeVectorsAlloc(alloc: Allocator, chunk_record: [32]u8, revision: ?[32
     at += 32;
     std.mem.writeInt(u32, out[at..][0..4], dims, .little);
     at += 4;
-    std.mem.writeInt(u32, out[at..][0..4], @intCast(vectors.len), .little);
+    std.mem.writeInt(u32, out[at..][0..4], count, .little);
     at += 4;
-    for (vectors, 0..) |entry, i| {
-        if (entry.window_index != null or entry.vector.len != dims) return error.InvalidArtifactSeed;
-        if (i > 0 and vectors[i - 1].chunk_id >= entry.chunk_id) return error.InvalidArtifactSeed;
+    for (vectors) |entry| {
         std.mem.writeInt(u32, out[at..][0..4], entry.chunk_id, .little);
         at += 4;
         for (entry.vector) |value| {
@@ -274,7 +282,7 @@ pub const StagedVectors = struct {
         const recorded_dims = std.mem.readInt(u32, bytes[at..][0..4], .little);
         at += 4;
         const count = std.mem.readInt(u32, bytes[at..][0..4], .little);
-        if (recorded_dims != dims or bytes.len != vectors_header_len + @as(usize, count) * (4 + @as(usize, dims) * 4)) return null;
+        if (recorded_dims != dims or bytes.len != (stagedVectorRecordSize(dims, count) orelse return null)) return null;
         return .{ .bytes = bytes, .dims = dims, .count = count };
     }
 
@@ -319,6 +327,10 @@ test "staged chunk vectors bind their chunk record and embedder revision" {
     try std.testing.expect(StagedVectors.bind(record, "chunks", revision, 3) == null);
     const unordered = [_]artifact_seeds.ChunkVector{ vectors[1], vectors[0] };
     try std.testing.expectError(error.InvalidArtifactSeed, encodeVectorsAlloc(alloc, chunkRecordDigest("chunks"), revision, 2, &unordered));
+    const max = std.math.maxInt(u32);
+    std.mem.writeInt(u32, record[vectors_header_len - 8 ..][0..4], max, .little);
+    std.mem.writeInt(u32, record[vectors_header_len - 4 ..][0..4], max, .little);
+    try std.testing.expect(StagedVectors.bind(record, "chunks", revision, max) == null);
     var windowed = vectors;
     windowed[1].window_index = 1;
     try std.testing.expectError(error.InvalidArtifactSeed, encodeVectorsAlloc(alloc, chunkRecordDigest("chunks"), revision, 2, &windowed));

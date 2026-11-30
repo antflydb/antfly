@@ -2671,9 +2671,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         errdefer alloc.free(key);
                         try artifact_delete_keys.append(alloc, key);
                     }
-                    const state_key = try S.assetStateKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
-                    errdefer alloc.free(state_key);
-                    try artifact_delete_keys.append(alloc, state_key);
+                    {
+                        const state_key = try S.assetStateKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
+                        errdefer alloc.free(state_key);
+                        try artifact_delete_keys.append(alloc, state_key);
+                    }
                     // A dropped extraction also drops its seeded pages.
                     const partial_key = try @import("artifact_seed_chunks.zig").partialExtractionKeyAlloc(alloc, request.doc_key, requestArtifactName(request));
                     errdefer alloc.free(partial_key);
