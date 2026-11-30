@@ -3005,6 +3005,7 @@ fn searchProfiledRequestAttempt(
                 continue;
             }
             profile.native_leaf_scan_fallbacks += 1;
+            const prior_leaf_score_ns = profile.leaf_score_ns;
             var leaf_handle = loadNodeReadHandleProfiledWithCachePolicy(self, &txn, probe.posting_id, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64) catch |err| {
                 try handleTraversalNodeLoadError(err, coverage_policy);
                 continue;
@@ -3027,6 +3028,7 @@ fn searchProfiledRequestAttempt(
             leaf_handle.deinit(self.alloc);
             leaf_handle_active = false;
             try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             profile.leaves_explored += 1;
             flat_leaves_scored += 1;
         }
@@ -3144,6 +3146,7 @@ fn searchProfiledRequestAttempt(
                 return .{ .results = results, .profile = profile };
             }
             profile.native_leaf_scan_fallbacks += 1;
+            const prior_leaf_score_ns = profile.leaf_score_ns;
             const root_posting = try posting.PostingStore.view(root);
             const member_ids = try posting.PostingStore.copyMemberIds(self.alloc, scratch, root_posting);
             try coverage_tracker.observe(self, &txn, scratch, root_posting.id, member_ids);
@@ -3166,6 +3169,7 @@ fn searchProfiledRequestAttempt(
                 },
                 else => |unhandled| return @as(anyerror!search_types.ProfiledSearchResults, unhandled),
             };
+            profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             try validateCompleteCoverage(self, &txn, scratch, &coverage_tracker, published_snapshot.publish_generation);
             try drainGlobalSubgroups(self, &txn, scratch, req, transformed_query, &approx_results, &profile, true, now_fn_u64, elapsed_fn_u64);
             try finishCandidateScan(self, &search_admission, req, &profile, now_fn_u64, elapsed_fn_u64);
@@ -3326,6 +3330,7 @@ fn searchProfiledRequestAttempt(
                 continue;
             }
             profile.native_leaf_scan_fallbacks += 1;
+            const prior_leaf_score_ns = profile.leaf_score_ns;
             const leaf_posting = try posting.PostingStore.view(node);
             const member_ids = try posting.PostingStore.copyMemberIds(self.alloc, scratch, leaf_posting);
             try coverage_tracker.observe(self, &txn, scratch, leaf_posting.id, member_ids);
@@ -3335,6 +3340,7 @@ fn searchProfiledRequestAttempt(
             node_handle.deinit(self.alloc);
             node_handle_active = false;
             try @This().scoreLeafMemberIds(self, &txn, leaf_id, leaf_uses_nonquantized_payload, leaf_has_fresh_stored_payload, member_ids, null, null, null, transformed_query, transformed_query_measure, req.query, exact_query_measure, req, &filter_state, &approx_results, scratch, &profile, use_search_cache, now_fn_u64, elapsed_fn_u64);
+            profile.fallback_leaf_score_ns += profile.leaf_score_ns - prior_leaf_score_ns;
             search_mod.noteLeafExplored(&beam_state);
             profile.leaves_explored += 1;
         } else {
