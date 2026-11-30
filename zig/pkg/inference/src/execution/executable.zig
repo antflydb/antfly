@@ -2901,8 +2901,8 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
     pool.cuda_frame_dispatch = false;
     pool.metal_frame_dispatch = false;
     pool.metal_projection_region_candidate = false;
-    pool.allocator.free(pool.metal_required_deferrals);
-    pool.metal_required_deferrals = &.{};
+    pool.allocator.free(pool.metal_dispatch_requirements);
+    pool.metal_dispatch_requirements = &.{};
     pool.cold_coverage_decline = null;
     pool.coverage_backend = .{ .ptr = executable.runtime.default_backend.ptr, .vtable = executable.runtime.default_backend.vtable };
     if (comptime @import("build_options").enable_metal) {
@@ -2931,8 +2931,8 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
                 };
                 if (metadata.token() == null) return;
             }
-            var required_deferrals = std.array_list.Managed(@import("region_schedule.zig").DeferredProducer).init(pool.allocator);
-            defer required_deferrals.deinit();
+            var dispatch_requirements = std.array_list.Managed(@import("region_schedule.zig").DispatchRequirement).init(pool.allocator);
+            defer dispatch_requirements.deinit();
             var active_partitions: usize = 0;
             var native_partitions: usize = 0;
             for (plan.base.partitions, 0..) |part, index| {
@@ -2964,7 +2964,7 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
                 if (!owned) return;
                 if (projection_head) {
                     if (active_partitions != 1 or !Executor.ownsPartition(actual, graph, executable.runtime.default_backend)) return;
-                } else if (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &required_deferrals)) |reason| {
+                } else if (try Executor.ownedFrameDispatchDecline(actual, graph, executable.runtime.default_backend, part.node_ids, analysis.reachable, analysis.last_use, &dispatch_requirements)) |reason| {
                     pool.cold_coverage_decline = reason;
                     return;
                 }
@@ -2972,7 +2972,7 @@ fn configureOwnedCoverage(executable: *Executable, graph: *const @import("ml").g
             if (active_partitions == 0 or (pool.plan.transfers.len != 0 and native_partitions == 0)) return;
             pool.mixed_frame_dispatch = native_partitions != 0;
             pool.metal_projection_region_candidate = projection_head and active_partitions == 1;
-            pool.metal_required_deferrals = try required_deferrals.toOwnedSlice();
+            pool.metal_dispatch_requirements = try dispatch_requirements.toOwnedSlice();
             pool.metal_frame_dispatch = !projection_head;
             return;
         }
@@ -3561,7 +3561,7 @@ test "planned Metal elementwise product-add publishes into the assigned region o
         const routes = (try pool.prepareRoutes(facts[0..count])) orelse return error.MissingPreparedKernelRoute;
         defer routes.release();
         if (routes.pool.completeOwnedPayload() == null) {
-            std.debug.print("Metal product-add coverage {any}, required products {any}, regions {d}\n", .{ routes.pool.payload_coverage, pool.metal_required_deferrals, routes.pool.regions.len });
+            std.debug.print("Metal product-add coverage {any}, required products {any}, regions {d}\n", .{ routes.pool.payload_coverage, pool.metal_dispatch_requirements, routes.pool.regions.len });
             return error.MissingProductAddCoverage;
         }
         try std.testing.expectEqual(@as(usize, 1), routes.pool.regions.len);
@@ -3686,7 +3686,7 @@ test "planned Metal gather-add-bias publishes directly into its assigned output"
     defer routes.release();
     if (routes.pool.completeOwnedPayload() == null) {
         std.debug.print("Metal gather-add-bias coverage {any}, cold decline {any}, required producers {any}, regions {d}\n", .{
-            routes.pool.payload_coverage, pool.cold_coverage_decline, pool.metal_required_deferrals, routes.pool.regions.len,
+            routes.pool.payload_coverage, pool.cold_coverage_decline, pool.metal_dispatch_requirements, routes.pool.regions.len,
         });
         return error.MissingGatherAddBiasCoverage;
     }
@@ -4652,6 +4652,92 @@ test "prepared Metal F32 MPS projection uses the assigned graph output" {
     for (data, output) |expected, actual| try std.testing.expectEqual(expected + 0.25, actual);
 }
 
+test "Metal standalone attention projection uses the pinned dense slot and retains both outputs" {
+    if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const ml = @import("ml");
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    const width = 64;
+    const shape = ml.graph.Shape.init(.f32, &.{ 1, width });
+    const wshape = ml.graph.Shape.init(.f32, &.{ width, width });
+    var matrix: [width * width]f32 = @splat(0);
+    for (0..width) |i| matrix[i * width + i] = 2;
+    const weight = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&matrix, &.{ width, width }));
+    defer cb.free(weight);
+    _ = (try cb.decoderRuntimeEnsureLinearSlot(&.{ .weight = weight, .bias = null, .in_dim = width, .out_dim = width })) orelse return error.MissingPreparedLinear;
+    var graph = ml.graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const x = try builder.parameter("x", shape);
+    const name = "model.layers.0.self_attn.q_proj.weight";
+    const w = try builder.parameter(name, wshape);
+    const q = try builder.linearNoBias(x, w, 1, width, width);
+    const attention = try graph.addNode(.{
+        .op = .{ .fused_gqa_causal_attention = .{ .batch = 1, .seq_len = 1, .num_heads = 1, .num_kv_heads = 1, .head_dim = width, .functional_kv = true } },
+        .output_shape = shape,
+        .inputs = .{ q, x, x, ml.graph.null_node },
+        .num_inputs = 3,
+    });
+    try graph.markOutput(q);
+    try graph.markOutput(attention);
+    var program = try ModelProgram.init(a, &graph, &.{ .{ .name = "x", .node_id = x, .kind = .input }, .{ .name = name, .node_id = w, .kind = .weight } });
+    defer program.deinit();
+    const route = @import("kernel_route.zig");
+    const weights = [_]interpreter.RuntimeInput{.{ .node_id = program.id_map[w], .value = weight, .source_backend = &cb }};
+    const immutable = [_]route.InputBinding{.{ .node_id = program.id_map[w], .value = .{ .tensor = .{ .value = weight, .implementation = .{ .context = cb.ptr, .table = cb.vtable } } } }};
+    var executable = try prepareWithOptions(a, &program, &cb, .partitioned, .{ .input_bindings = &weights, .immutable_input_bindings = &immutable, .physical_replay = false });
+    defer executable.deinit();
+    const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+    const required = pool.metal_dispatch_requirements;
+    try std.testing.expectEqual(@as(usize, 1), required.len);
+    try std.testing.expectEqual(program.id_map[q], required[0].standalone_linear);
+    const input_id = program.id_map[x];
+    const routes = (try pool.prepareRoutes(&.{.{ .node_id = input_id, .value = .{ .imported_host = .{ .target = .metal, .logical = shape, .owned_ingress = true } } }})) orelse return error.MissingPreparedRoutes;
+    defer routes.release();
+    try std.testing.expect(routes.pool.completeOwnedPayload() != null);
+    const projection_owner = routes.pool.selection.?.routes[program.id_map[q]] orelse return error.MissingPreparedLinear;
+    const other = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&matrix, &.{ width, width }));
+    defer cb.free(other);
+    try std.testing.expect(!@import("../ops/metal_compute.zig").MetalCompute.attestsStandaloneLinear(cb, &projection_owner, .{ .tensor = .{
+        .value = other,
+        .implementation = .{ .context = cb.ptr, .table = cb.vtable },
+    } }));
+    var held: ?runtime_module.Result = null;
+    defer if (held) |*previous| previous.deinit(&executable.runtime);
+    for ([_]f32{ 0.5, -1 }) |value| {
+        const data: [width]f32 = @splat(value);
+        var host = try @import("../backends/tensor.zig").Tensor.initFloat32(a, "x", &.{ 1, width }, &data);
+        defer host.deinit();
+        var result = try executable.run(a, .{
+            .runtime_inputs = &weights,
+            .host_inputs = &.{.{ .node_id = input_id, .value = &host }},
+            .prepared_routes = routes,
+            .output_placement = .producer,
+            .collect_partition_stats = true,
+            .activation_readbacks = .forbidden,
+        });
+        var transferred = false;
+        defer if (!transferred) result.deinit(&executable.runtime);
+        try std.testing.expectEqual(@as(u64, 2), result.stats.assigned_kernel_dispatches);
+        for (result.outputs, [_]f32{ 2 * value, value }) |output, expected| {
+            const actual = try cb.toFloat32(output, a);
+            defer a.free(actual);
+            try std.testing.expectEqual(@as(usize, width), actual.len);
+            for (actual) |element| try std.testing.expectEqual(expected, element);
+        }
+        if (held == null) {
+            held = result;
+            transferred = true;
+        }
+    }
+    const first = try cb.toFloat32(held.?.outputs[0], a);
+    defer a.free(first);
+    for (first) |element| try std.testing.expectEqual(@as(f32, 1), element);
+}
+
 test "Metal Frame coverage refuses input rooted aliases and keeps tuned linear executor ownership" {
     if (comptime !@import("build_options").enable_metal) return error.SkipZigTest;
     if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
@@ -4839,7 +4925,7 @@ test "planned Metal shared transpose publishes two assigned dot outputs" {
     const routes = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedKernelRoute;
     defer routes.release();
     if (routes.pool.completeOwnedPayload() == null) {
-        std.debug.print("Metal transpose coverage {any}, cold decline {any}, required deferrals {any}, regions {d}\n", .{ routes.pool.payload_coverage, pool.cold_coverage_decline, pool.metal_required_deferrals, routes.pool.regions.len });
+        std.debug.print("Metal transpose coverage {any}, cold decline {any}, required deferrals {any}, regions {d}\n", .{ routes.pool.payload_coverage, pool.cold_coverage_decline, pool.metal_dispatch_requirements, routes.pool.regions.len });
         return error.MissingTransposeCoverage;
     }
     try std.testing.expectEqual(@as(usize, 1), routes.pool.regions.len);

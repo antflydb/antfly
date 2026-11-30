@@ -256,11 +256,27 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
         else => false,
     }) or reachable.len != graph.nodeCount() or pool.plan.node_slots.len != graph.nodeCount() or graph.outputs.items.len == 0) return .{ .compatibility = .execution_path };
     if (target.kind() == .metal) {
-        for ((pool.root_pool orelse pool).metal_required_deferrals) |required| {
-            const installed = pool.regionForNode(required.producer) orelse return .{ .compatibility = .deferred_producer };
-            if (pool.regionForNode(required.consumer) != installed)
-                return .{ .compatibility = .deferred_producer };
-        }
+        for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
+            .shared_region => |edge| {
+                const installed = pool.regionForNode(edge.producer) orelse return .{ .compatibility = .deferred_producer };
+                if (pool.regionForNode(edge.consumer) != installed) return .{ .compatibility = .deferred_producer };
+            },
+            .standalone_linear => |id| {
+                // The device node proof below also attests the prepared slot,
+                // its immutable inputs, direct dispatch and writable output.
+                const slot = pool.plan.slotForNode(id) orelse return .{ .compatibility = .operation };
+                if (pool.regionForNode(id) != null or slot.kind != .allocation) return .{ .compatibility = .backend_region };
+                if (id >= pool.kernels.len or id >= selected.routes.len) return .{ .compatibility = .operation };
+                const kernel = pool.kernels[id] orelse return .{ .compatibility = .operation };
+                if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .{ .compatibility = .operation };
+                const immutable = pool.immutable_bindings orelse return .{ .compatibility = .input_representation };
+                const binding = immutable.find(graph.node(id).inputs[1]) orelse return .{ .compatibility = .input_representation };
+                const owner = selected.routes[id] orelse return .{ .compatibility = .operation };
+                if (comptime @import("build_options").enable_metal) {
+                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsStandaloneLinear(target, &owner, binding)) return .{ .compatibility = .backend_region };
+                } else return .{ .compatibility = .backend_region };
+            },
+        };
     }
     const mixed = pool.mixed_frame_dispatch;
     if (mixed) {

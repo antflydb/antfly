@@ -19,7 +19,10 @@ const std = @import("std");
 const ml = @import("ml");
 const region = @import("region_route.zig");
 const NodeId = ml.graph.NodeId;
-pub const DeferredProducer = struct { producer: NodeId, consumer: NodeId };
+pub const DispatchRequirement = union(enum) {
+    shared_region: struct { producer: NodeId, consumer: NodeId },
+    standalone_linear: NodeId,
+};
 const none = std.math.maxInt(usize);
 
 /// Lazily compute graph-order facts once for all participating partitions.

@@ -1600,7 +1600,7 @@ pub const MetalPartitionExecutor = struct {
     /// Cold canonical-executor proof. The caller owns the actual provider's
     /// metadata operation before touching the cached region plan. This reuses
     /// the plan and reachability authority already used by real execution.
-    pub fn ownedFrameDispatchDecline(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, required_deferrals: ?*std.array_list.Managed(region_schedule.DeferredProducer)) !?@import("../execution/owned_coverage.zig").Reason {
+    pub fn ownedFrameDispatchDecline(actual: *const PartitionExecutor, graph: *const Graph, backend: *const ComputeBackend, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, dispatch_requirements: ?*std.array_list.Managed(region_schedule.DispatchRequirement)) !?@import("../execution/owned_coverage.zig").Reason {
         if (!ownsPartition(actual, graph, backend) or reachable.len != graph.nodeCount() or last_use.len != graph.nodeCount()) return .execution_path;
         const self: *MetalPartitionExecutor = @ptrCast(@alignCast(actual.ptr));
         var transposes: ?std.DynamicBitSetUnmanaged = null;
@@ -1645,8 +1645,8 @@ pub const MetalPartitionExecutor = struct {
                         // F32 indices retain the generated kernel's conversion
                         // and invalid-row behavior under an exact region owner.
                         const gather = ops_mod.kernel_descriptor.GatherAddBias.match(graph, id) orelse return .input_representation;
-                        const pending = required_deferrals orelse return .deferred_producer;
-                        try pending.append(.{ .producer = gather.producer, .consumer = id });
+                        const pending = dispatch_requirements orelse return .deferred_producer;
+                        try pending.append(.{ .shared_region = .{ .producer = gather.producer, .consumer = id } });
                     }
                 },
                 else => {},
@@ -1654,24 +1654,24 @@ pub const MetalPartitionExecutor = struct {
             // These exact heuristics run ahead of the physical branch. Even
             // a supported descriptor cannot claim a producer they defer.
             if (shouldDeferScaleMulForAdd(graph, id, reachable, last_use, null)) {
-                const pending = required_deferrals orelse return .deferred_producer;
-                try pending.append(.{ .producer = id, .consumer = last_use[id] });
+                const pending = dispatch_requirements orelse return .deferred_producer;
+                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
             }
             if (shouldDeferTransposeForLinearDot(graph, id, reachable, last_use)) {
-                const pending = required_deferrals orelse return .deferred_producer;
+                const pending = dispatch_requirements orelse return .deferred_producer;
                 for (graph.nodes.items, reachable, 0..) |consumer, active, consumer_id| {
                     if (!active or std.mem.indexOfScalar(NodeId, consumer.getInputs(), id) == null) continue;
                     const consumer_node: NodeId = @intCast(consumer_id);
                     const matched = ops_mod.kernel_descriptor.TransposedRightDot.match(graph, consumer_node) orelse return .deferred_producer;
                     if (matched.transpose != id) return .deferred_producer;
-                    try pending.append(.{ .producer = id, .consumer = consumer_node });
+                    try pending.append(.{ .shared_region = .{ .producer = id, .consumer = consumer_node } });
                 }
                 if (transposes == null) transposes = try std.DynamicBitSetUnmanaged.initEmpty(self.allocator, graph.nodeCount());
                 transposes.?.set(id);
             }
             if (shouldDeferElementwiseMulForAdd(graph, id, reachable, last_use, null)) {
-                const pending = required_deferrals orelse return .deferred_producer;
-                try pending.append(.{ .producer = id, .consumer = last_use[id] });
+                const pending = dispatch_requirements orelse return .deferred_producer;
+                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
             }
         }
         var transient: ?RuntimeRegionPlan = null;
@@ -1679,30 +1679,44 @@ pub const MetalPartitionExecutor = struct {
         const plan = try self.runtimeRegionPlan(self.allocator, graph, nodes, graph.nodeCount(), reachable, last_use, null, &transient);
         if (!plan.matches(nodes, graph.nodeCount()) or plan.pre_skipped_node_count != 0) return .backend_region;
         var paired_elisions: usize = 0;
-        for (plan.regions_by_pos) |region| switch (region) {
+        for (plan.regions_by_pos, 0..) |region, position| switch (region) {
             .none => {},
+            .q_linear => |projection| {
+                // Preserve the ordinary singleton decoder projection. Only its
+                // already prepared, direct dense slot may use the assigned output.
+                const descriptor = plan.descriptorAt(position) orelse return .operation;
+                if (descriptor.operation != .linear) return .operation;
+                const linear = descriptor.operation.linear;
+                const inputs = graph.node(projection.id).getInputs();
+                if (nodes[position] != projection.id or inputs.len != 2 or
+                    inputs[0] != projection.input_id or inputs[1] != projection.weight_id or
+                    linear.bias or linear.rows != projection.rows or linear.in_dim != projection.in_dim or
+                    linear.out_dim != projection.out_dim) return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .standalone_linear = projection.id });
+            },
             .raw_linear_bias => |bias| {
-                const pending = required_deferrals orelse return .backend_region;
-                try pending.append(.{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id });
-                try pending.append(.{ .producer = bias.dot.id, .consumer = bias.add_id });
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id } });
+                try pending.append(.{ .shared_region = .{ .producer = bias.dot.id, .consumer = bias.add_id } });
                 paired_elisions += 1;
             },
             .raw_linear_bias_pair => |pair| {
-                const pending = required_deferrals orelse return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
                 for ([_]RawLinearBiasPattern{ pair.first, pair.second }) |bias| {
-                    try pending.append(.{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id });
-                    try pending.append(.{ .producer = bias.dot.id, .consumer = bias.add_id });
+                    try pending.append(.{ .shared_region = .{ .producer = bias.dot.transpose_id, .consumer = bias.dot.id } });
+                    try pending.append(.{ .shared_region = .{ .producer = bias.dot.id, .consumer = bias.add_id } });
                 }
-                try pending.append(.{ .producer = pair.first.dot.id, .consumer = pair.second.dot.id });
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.dot.id, .consumer = pair.second.dot.id } });
                 paired_elisions += 3;
             },
             .raw_linear_pair => |pair| {
-                const pending = required_deferrals orelse return .backend_region;
-                try pending.append(.{ .producer = pair.first.transpose_id, .consumer = pair.first.id });
-                try pending.append(.{ .producer = pair.second.transpose_id, .consumer = pair.second.id });
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.transpose_id, .consumer = pair.first.id } });
+                try pending.append(.{ .shared_region = .{ .producer = pair.second.transpose_id, .consumer = pair.second.id } });
                 // The executor elides the second dot. Both outputs must be
                 // published by the very same assigned dispatch.
-                try pending.append(.{ .producer = pair.first.id, .consumer = pair.second.id });
+                try pending.append(.{ .shared_region = .{ .producer = pair.first.id, .consumer = pair.second.id } });
                 paired_elisions += 1;
             },
             .raw_linear_dot => |dot| {
@@ -1718,9 +1732,10 @@ pub const MetalPartitionExecutor = struct {
             if (plan.descriptorAt(position) != null or @import("../execution/metadata_alias.zig").Plan.lower(graph, id, .metal) != null) continue;
             // Neither the broadcast add nor the F32-index gather needs a
             // standalone route when the prepared region proves the exact edge.
-            if (required_deferrals) |pending| {
-                for (pending.items) |edge| {
-                    if (edge.producer == id or edge.consumer == id) break;
+            if (dispatch_requirements) |pending| {
+                for (pending.items) |requirement| {
+                    if (requirement == .shared_region and
+                        (requirement.shared_region.producer == id or requirement.shared_region.consumer == id)) break;
                 } else return .operation;
             } else return .operation;
         }

@@ -12261,6 +12261,23 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return result;
     }
 
+    /// Check the slot the ordinary single projection would choose. Lazy
+    /// checkpoint weights can select a model cache before dynamic-slot lookup.
+    pub fn attestsStandaloneLinear(backend: ops.ComputeBackend, owned: *const @import("../execution/kernel_route.zig").Owned, binding: @import("../execution/kernel_route.zig").Binding) bool {
+        if (owned.vtable != &PreparedDenseLinear.vtable or owned.implementation.context != backend.ptr or
+            !acceptsPhysicalImplementation(backend.vtable) or owned.implementation.table != @as(*const anyopaque, backend.vtable) or
+            owned.requirements.opaque_workspace or binding != .tensor) return false;
+        const source = binding.tensor;
+        if (source.implementation.context != backend.ptr or source.implementation.table != owned.implementation.table) return false;
+        const prepared: *const PreparedDenseLinear = @ptrCast(@alignCast(owned.context));
+        const compute: *MetalCompute = @ptrCast(@alignCast(backend.ptr));
+        if (prepared.compute != compute or !prepared.pinValid() or prepared.descriptor.operation != .linear) return false;
+        const linear = prepared.descriptor.operation.linear;
+        if (linear.bias or (compute.require_f32_linears and compute.shared_provider_lease_io != null and toBuf(source.value).lazy_entry != null)) return false;
+        const key = assignedDenseLinearKey(linear, source.value, null) orelse return false;
+        return std.meta.eql(key, prepared.key) and compute.assignedDenseLinearSlot(key) == prepared.slot;
+    }
+
     fn ownedPayloadRoute(ctx: *anyopaque, owned: *const @import("../execution/kernel_route.zig").Owned) bool {
         if (owned.implementation.context != ctx or !acceptsPhysicalImplementation(owned.implementation.table)) return false;
         const req = owned.requirements;
