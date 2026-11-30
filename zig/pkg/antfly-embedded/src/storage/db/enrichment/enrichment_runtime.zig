@@ -15,6 +15,7 @@
 
 const server_test_adapter = if (builtin.is_test) @import("antfly_server_test_sources").local_test_sources.storage_server_db_adapter else struct {};
 const std = @import("std");
+const extraction_completion = @import("document_extraction_completion.zig");
 const antfly_image = @import("antfly_image");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
@@ -2986,6 +2987,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.InferenceEndpointAccessDenied,
         error.ReadRequestFailed,
         error.ReadOutputTruncated,
+        error.RenderedPageOutputTooLarge,
         error.ExtractionInvalidRequest,
         error.ExtractionUnauthorized,
         error.ExtractionForbidden,
@@ -3288,6 +3290,10 @@ fn setRetryAfterHintFor(runtime: *EnrichmentRuntime, fingerprint: u64, hint: ?u6
         return;
     }
     setRetryAfterHint(runtime, milliseconds);
+}
+
+fn readerHasRetryAfter(err: anyerror) bool {
+    return err == error.InferenceCapacityUnavailable or err == error.InferenceUpstreamRateLimited;
 }
 
 fn noteExtractionRetry(runtime: *EnrichmentRuntime, fingerprint: u64, stage: reprocess_intent.RetryStage, err: anyerror, delay_ms: ?u64) void {
@@ -4308,8 +4314,8 @@ fn extractionRetryStage(err: anyerror) reprocess_intent.RetryStage {
         error.RemoteDocumentFetchFailed => .source_fetch,
         error.PdfPreparationTimeout => .pdf_prepare,
         error.PdfInspectionTimeout => .pdf_inspect,
-        error.PdfRenderTimeout => .pdf_render,
-        error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated => .ocr,
+        error.PdfRenderTimeout, error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.RenderedPageOutputTooLarge => .pdf_render,
+        error.ReadTransientFailure, error.ReadRateLimited, error.ReadRequestFailed, error.ReadOutputTruncated, error.InferenceUpstreamRateLimited => .ocr,
         error.ArtifactPublicationPending, error.PublicationEncoderAdmissionDenied => .publication,
         else => .enrichment,
     };
@@ -12873,7 +12879,7 @@ const SharedPdfTransform = struct {
     dpi: u16,
     resolution_policy: @FieldType(document_extraction_mod.Config, "ocr_render_resolution"),
     sampling: document_extraction_mod.ImageSamplingPolicy,
-    policy_version: u16 = (document_extraction_mod.RenderPolicy{}).version,
+    policy_version: u16,
     max_pixels: u64,
     max_dimension: u32,
     width: ?u32,
@@ -12889,6 +12895,7 @@ const SharedPdfTransform = struct {
         return .{
             .dpi = config.ocr_render_dpi,
             .resolution_policy = config.ocr_render_resolution,
+            .policy_version = document_extraction_mod.renderPolicy(config).version,
             .sampling = config.ocr_render_sampling,
             .max_pixels = @min(@min(config.ocr_max_rendered_pixels, @as(u64, config.ocr_max_rendered_dimension) * config.ocr_max_rendered_dimension), pixels),
             .max_dimension = config.ocr_max_rendered_dimension,
@@ -13874,7 +13881,7 @@ const SharedPdfWindowScheduler = struct {
         fn needsTextRecovery(self: *@This(), job: *const Job) bool {
             const text = job.text orelse return false;
             const err = job.err orelse return false;
-            if (isGroupAbort(err) or err == error.QueueFull or err == error.InferenceCapacityUnavailable or err == error.ProviderInvocationCanceled) return false;
+            if (isGroupAbort(err) or err == error.QueueFull or readerHasRetryAfter(err) or err == error.ProviderInvocationCanceled) return false;
             if (generatedTextBatchFailureIsAttributable(.ocr, err, text.requests.len)) return true;
             return text.rasters == null and (malformedGeneratedTextBatchAllowsSequentialIsolation(err) or
                 !shouldYieldRequestError(self.scheduler.runtime, err));
@@ -13946,7 +13953,7 @@ const SharedPdfWindowScheduler = struct {
             };
             if (job.err) |err| {
                 if (isGroupAbort(err)) return err;
-                if (publish and err == error.InferenceCapacityUnavailable) if (job.text) |text|
+                if (publish and readerHasRetryAfter(err)) if (job.text) |text|
                     noteExtractionRetry(runtime, requestFailureFingerprint(job.request), .ocr, err, text.retry_after_ms);
                 if (err == error.DocumentExtractionWorkingSetTooLarge or err == error.OutOfMemory) job.consumer.enabled = false else job.consumer.err = self.captureFailure(err);
             }
@@ -16440,7 +16447,7 @@ const DocumentPreparationPipeline = struct {
         capabilities: ?inference_work.InferenceCapabilities = null,
         computed: bool = false,
         // Retain a refusal independently of reclaimable page buffers.
-        admission_refusal: ?struct { source_sha: [32]u8, retry_at_ms: ?u64 } = null,
+        admission_refusal: ?struct { cause: anyerror, source_sha: [32]u8, retry_at_ms: ?u64 } = null,
         failure: ?anyerror = null,
         original_first: ?document_extraction_mod.Unit = null,
         consumed: bool = false,
@@ -16578,12 +16585,13 @@ const DocumentPreparationPipeline = struct {
             // A short diagnostic fingerprint is not a cache correctness proof.
             return cached.ptr == bytes.ptr and cached.len == bytes.len;
         }
-        fn refuseAdmission(self: *@This(), delay_ms: ?u64) anyerror {
+        fn refuseAdmission(self: *@This(), cause: anyerror, delay_ms: ?u64) anyerror {
             self.admission_refusal = .{
+                .cause = cause,
                 .source_sha = self.source.?.entry().content_sha256,
                 .retry_at_ms = if (delay_ms) |delay| self.context.active_provider_guard.clock.nowRealtimeMs() +| delay else null,
             };
-            return error.InferenceCapacityUnavailable;
+            return cause;
         }
         fn computeFirstPage(self: *@This(), producer: asset_producer_mod.Producer) !void {
             const capabilities = self.capabilities orelse return;
@@ -16628,7 +16636,7 @@ const DocumentPreparationPipeline = struct {
                 const executor = producer.withInvocationContext(execution_context);
                 var produced = (if (self.raster) executor.produceBorrowedRasterBatchReported(a, &.{request}, &rasters) else executor.produceBatchReported(a, &.{request})) catch |err| {
                     try checkCancellation(self);
-                    if (err == error.InferenceCapacityUnavailable) return self.refuseAdmission(retry_after_ms);
+                    if (readerHasRetryAfter(err)) return self.refuseAdmission(err, retry_after_ms);
                     return err;
                 };
                 defer produced.deinit(a);
@@ -16636,8 +16644,8 @@ const DocumentPreparationPipeline = struct {
                 try produced.validateForRequests(&.{request});
                 if (produced.items[0].result == .item_error) {
                     const failure = produced.items[0].result.item_error;
-                    if (failure.cause == error.InferenceCapacityUnavailable and failure.retryable)
-                        return self.refuseAdmission(failure.retry_after_ms orelse retry_after_ms);
+                    if (readerHasRetryAfter(failure.cause) and failure.retryable)
+                        return self.refuseAdmission(failure.cause, failure.retry_after_ms orelse retry_after_ms);
                     return;
                 }
                 const executed_revision = produced.executed_model_revision orelse return;
@@ -16776,8 +16784,8 @@ const DocumentPreparationPipeline = struct {
                 std.mem.eql(u8, &refusal.source_sha, &sourceRecordDigest(source_bytes)))
             {
                 try checkAssetInvocationOwner(self.runtime, self.runtime.active_provider_guard, producer.invocation_context);
-                noteExtractionRetry(self.runtime, policy.retry_fingerprint, .ocr, error.InferenceCapacityUnavailable, if (refusal.retry_at_ms) |at| at - now else null);
-                return error.InferenceCapacityUnavailable;
+                noteExtractionRetry(self.runtime, policy.retry_fingerprint, .ocr, refusal.cause, if (refusal.retry_at_ms) |at| at - now else null);
+                return refusal.cause;
             }
         }
     }
@@ -19571,8 +19579,8 @@ fn processAsset(
                 // Partial embedded text must not acknowledge failed OCR pages.
                 // Publication is durable already; use the existing per-request
                 // retry budget/backoff and repair ledger for remaining work.
-                if (coverage.retryable and try scope.shouldYield(runtime, error.ReadTransientFailure))
-                    return error.ReadTransientFailure;
+                if (coverage.retryable and try scope.shouldYield(runtime, coverage.retry_error))
+                    return coverage.retry_error;
                 const cause = try documentExtractionFailureCauseAlloc(runtime.alloc, value);
                 defer if (cause) |name| runtime.alloc.free(name);
                 try recordIsolatedRequestErrorNamed(runtime, window, request, cause orelse @errorName(error.DocumentExtractionProducedNoUsableText), scope.attemptNumber(runtime));
@@ -20271,7 +20279,7 @@ fn partitionAssetProducerBatchByTransport(a: Allocator, items: []AssetProducerBa
 
 fn flushTextAssetProducerBatchItems(
     runtime: *EnrichmentRuntime,
-    producer: asset_producer_mod.Producer,
+    base_producer: asset_producer_mod.Producer,
     items: []AssetProducerBatchItem,
     window: *GeneratedReplayWindow,
     scope: *FailureScope,
@@ -20281,8 +20289,12 @@ fn flushTextAssetProducerBatchItems(
     defer runtime.alloc.free(requests);
     for (items, 0..) |*item, idx| requests[idx] = item.asRequest();
 
+    var retry_after_ms: ?u64 = null;
+    var context = base_producer.invocation_context;
+    context.retry_after_ms = &retry_after_ms;
+    const producer = base_producer.withInvocationContext(context);
     const can_batch = assetProducerCanBatchGuarded(runtime, producer, runtime.alloc, requests) catch |err| {
-        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err);
+        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err, retry_after_ms);
         if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
         return try flushAssetProducerBatchSequential(runtime, producer, items, window, scope);
     };
@@ -20291,7 +20303,7 @@ fn flushTextAssetProducerBatchItems(
 
     var produced_batch = assetProducerProduceBatchReportedGuarded(runtime, producer, runtime.alloc, requests) catch |err| {
         if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
-        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err);
+        if (deferWholeAssetBatch(err)) return parkAssetBatch(runtime, producer, items, window, scope, err, retry_after_ms);
         // Batch execution is an optimization boundary, not a logical repair
         // identity. Fall back immediately so durable retry ownership belongs to
         // each source request and cannot oscillate between batch and singleton
@@ -20351,10 +20363,10 @@ fn noteParkedRequests(runtime: *EnrichmentRuntime, scheduler: *ScopedReplay, err
 fn deferWholeAssetBatch(err: anyerror) bool {
     // A whole invocation refused admission. Trying each item immediately
     // would repeat the same overloaded call without isolating bad input.
-    return err == error.ProviderInvocationCanceled or err == error.QueueFull or err == error.InferenceCapacityUnavailable;
+    return err == error.ProviderInvocationCanceled or err == error.QueueFull or readerHasRetryAfter(err);
 }
 
-fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Producer, items: []AssetProducerBatchItem, window: *GeneratedReplayWindow, scope: *FailureScope, cause: anyerror) !void {
+fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Producer, items: []AssetProducerBatchItem, window: *GeneratedReplayWindow, scope: *FailureScope, cause: anyerror, delay_ms: ?u64) !void {
     var outcome: AssetBatchOutcome = .{};
     var pending: std.ArrayListUnmanaged(ScopedReplay.ParkMember) = .empty;
     defer pending.deinit(runtime.alloc);
@@ -20364,6 +20376,7 @@ fn parkAssetBatch(runtime: *EnrichmentRuntime, producer: asset_producer_mod.Prod
     for (items) |*item| {
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
         scope.enterAsset(item);
+        if (readerHasRetryAfter(cause)) setRetryAfterHintFor(runtime, scope.fingerprint, delay_ms);
         if (try scope.shouldYieldWithPending(runtime, cause, &pending)) {
             outcome.deferRetry(scope, cause);
         } else try terminal.append(runtime.alloc, .{ .item = item, .attempt = scope.attemptNumber(runtime) });
@@ -20439,7 +20452,7 @@ fn flushIndexDocumentBatch(runtime: *EnrichmentRuntime, producer: asset_producer
             try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
             scope.enterAsset(item);
             const bytes = result catch |err| {
-                if (err == error.InferenceCapacityUnavailable) setRetryAfterHintFor(runtime, scope.fingerprint, task.retry_after_ms);
+                if (readerHasRetryAfter(err)) setRetryAfterHintFor(runtime, scope.fingerprint, task.retry_after_ms);
                 if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
                 if (try scope.shouldYield(runtime, err)) {
                     outcome.deferRetry(scope, err);
@@ -20475,7 +20488,11 @@ fn flushAssetProducerBatchSequential(
         try checkAssetInvocationOwner(runtime, runtime.active_provider_guard, producer.invocation_context);
         scope.enterAsset(item);
         const request = item.asRequest();
-        const produced = assetProducerProduceGuarded(runtime, producer, runtime.alloc, request) catch |err| {
+        var retry_after_ms: ?u64 = null;
+        var context = producer.invocation_context;
+        context.retry_after_ms = &retry_after_ms;
+        const produced = assetProducerProduceGuarded(runtime, producer.withInvocationContext(context), runtime.alloc, request) catch |err| {
+            if (readerHasRetryAfter(err)) setRetryAfterHintFor(runtime, scope.fingerprint, retry_after_ms);
             if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
             if (try scope.shouldYield(runtime, err)) {
                 outcome.deferRetry(scope, err);
@@ -22192,6 +22209,7 @@ fn processDocumentExtractionAsset(
         .incomplete_unit_count = collect_ctx.incomplete_unit_count,
         .retryable_incomplete_unit_count = collect_ctx.retryable_incomplete_unit_count,
         .ocr_retryable_failed_count = collect_ctx.ocr_retryable_failed_count,
+        .retryable_unit_error = if (collect_ctx.retryable_unit_error) |*code| code.slice() else null,
         .ocr_failed_page_numbers = collect_ctx.ocr_failed_page_numbers.items,
         .ocr_failure_details = ocr_failure_details,
     };
@@ -27075,7 +27093,7 @@ fn flushRuntimeGeneratedTextBatch(
         try assetProducerBatchModeGuarded(runtime, producer, working_alloc, requests);
     if (batch_mode == .none) {
         return flushRuntimeGeneratedTextBatchSequential(runtime, alloc, working_alloc, producer, requests, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, "native_batch_unsupported") catch |err| {
-            if (kind == .ocr and err == error.InferenceCapacityUnavailable) noteExtractionRetry(runtime, retry_fingerprint, .ocr, err, retry_after_ms);
+            if (kind == .ocr and readerHasRetryAfter(err)) noteExtractionRetry(runtime, retry_fingerprint, .ocr, err, retry_after_ms);
             return err;
         };
     }
@@ -27102,7 +27120,7 @@ fn flushRuntimeGeneratedTextBatch(
         logRuntimeOcrBatchProfile(runtime, source_fingerprint, units, unit_indices, requests.len, request_bytes, failure_execution, @errorName(err), started_ns);
         recoverRuntimeGeneratedTextBatch(runtime, alloc, working_alloc, producer, requests, borrowed_rasters, unit_indices, parts_values, units, method, kind, quality_config, ocr_prompt, source_fingerprint, err) catch |failure| {
             if (kind == .ocr and !isEnrichmentControlError(failure) and isRetryableEnrichmentError(failure))
-                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (failure == error.InferenceCapacityUnavailable) retry_after_ms else null);
+                noteExtractionRetry(runtime, retry_fingerprint, .ocr, failure, if (readerHasRetryAfter(failure)) retry_after_ms else null);
             return failure;
         };
         return;
@@ -27161,7 +27179,7 @@ fn recoverRuntimeGeneratedTextBatch(
 ) !void {
     if (requests.len != unit_indices.len) return error.InvalidAssetProducerResponse;
     // Replaying single pages immediately cannot resolve a whole-batch admission refusal.
-    if (err == error.ProviderInvocationCanceled or err == error.InferenceCapacityUnavailable) return err;
+    if (err == error.ProviderInvocationCanceled or readerHasRetryAfter(err)) return err;
     if (generatedTextBatchFailureIsAttributable(kind, err, requests.len)) {
         try markRuntimeGeneratedUnitFailuresTransactional(alloc, working_alloc, units, unit_indices, method, kind, err);
         clearRuntimeGeneratedTextBatchParts(working_alloc, parts_values);
@@ -27667,6 +27685,8 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
     };
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
         "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
+    else if (kind == .ocr and std.mem.eql(u8, error_name, "RenderedPageOutputTooLarge"))
+        "; rendered page exceeds the OCR output limit; inspect ocr.render sampling and resolution"
     else
         "";
     const warning = try std.fmt.allocPrint(alloc, "{s} failed: {s}{s}", .{ method, error_name, hint });
@@ -28333,6 +28353,7 @@ const RuntimeDocumentExtractionCollectContext = struct {
     incomplete_unit_count: usize = 0,
     retryable_incomplete_unit_count: usize = 0,
     ocr_retryable_failed_count: usize = 0,
+    retryable_unit_error: ?reprocess_intent.RetryErrorCode = null,
     ocr_failed_page_numbers: std.ArrayListUnmanaged(u32) = .empty,
     ocr_failure_summaries: std.ArrayListUnmanaged(RuntimeOcrFailureSummary) = .empty,
     pdf_coordinator: ?*RuntimePdfOcrCoordinator = null,
@@ -28506,7 +28527,14 @@ const RuntimeDocumentExtractionCollectContext = struct {
                 std.mem.eql(u8, status, document_extraction_mod.transcription_not_configured_status))
             {
                 self.incomplete_unit_count += 1;
-                if (unit.ocr_failure_retryable orelse false) self.retryable_incomplete_unit_count += 1;
+                if (unit.ocr_failure_retryable orelse false) {
+                    self.retryable_incomplete_unit_count += 1;
+                    if (self.retryable_unit_error == null) if (unit.extraction_warning) |warning| {
+                        const code = extraction_completion.unitFailureCode(warning);
+                        if (extraction_completion.isUnitFailureCode(code))
+                            self.retryable_unit_error = reprocess_intent.RetryErrorCode.init(code);
+                    };
+                }
             }
         }
         if (!unit.ocr_attempted) return;
@@ -36196,7 +36224,7 @@ fn pdfPageEmbeddingSourceHash(
     hasher.update(content_sha256);
     updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(page_number));
     updatePdfPageEmbeddingHashInt(&hasher, u16, render_config.ocr_render_dpi);
-    updatePdfPageEmbeddingHashInt(&hasher, u16, (document_extraction_mod.RenderPolicy{}).version);
+    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.renderPolicy(render_config).version);
     updatePdfPageEmbeddingHashInt(&hasher, u16, @backingInt(render_config.ocr_render_sampling));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @backingInt(render_config.ocr_render_resolution));
     updatePdfPageEmbeddingHashInt(&hasher, u64, render_config.ocr_max_rendered_pixels);
@@ -40036,11 +40064,14 @@ pub fn documentExtractionFailureCauseAlloc(alloc: Allocator, manifest_json: []co
     if (details != .array) return null;
     for (details.array.items) |detail| {
         if (detail != .object) continue;
+        if (detail.object.get("error_code")) |code| {
+            if (code == .string and extraction_completion.isUnitFailureCode(code.string)) return try alloc.dupe(u8, code.string);
+        }
         const message = detail.object.get("error_message") orelse continue;
         if (message != .string or message.string.len == 0) continue;
         // Unit warnings read "<method> failed: <ErrorName>".
-        const name = if (std.mem.lastIndexOf(u8, message.string, ": ")) |at| message.string[at + 2 ..] else message.string;
-        if (name.len > 0) return try alloc.dupe(u8, name);
+        const name = extraction_completion.unitFailureCode(message.string);
+        if (extraction_completion.isUnitFailureCode(name)) return try alloc.dupe(u8, name);
     }
     return null;
 }
@@ -40048,7 +40079,7 @@ pub fn documentExtractionFailureCauseAlloc(alloc: Allocator, manifest_json: []co
 test "empty document extraction reports the OCR unit failure cause" {
     const a = std.testing.allocator;
     const cause = (try documentExtractionFailureCauseAlloc(a,
-        \\{"chunk_count":0,"ocr_failed_count":1,"ocr_failure_details":[{"unit_id":"image:000001","retained_method":"ocr_pending","error_message":"ocr_text failed: ResourceLimitExceeded","retryable":false}]}
+        \\{"chunk_count":0,"ocr_failed_count":2,"ocr_failure_details":[{"error_message":"OCR failed without a recorded cause"},{"unit_id":"image:000001","retained_method":"ocr_pending","error_message":"ocr_text failed: ResourceLimitExceeded; inspect render policy","retryable":false}]}
     )).?;
     defer a.free(cause);
     try std.testing.expectEqualStrings("ResourceLimitExceeded", cause);
@@ -40125,8 +40156,8 @@ fn finalizeEmptyDocumentExtractionCoverage(
     const outcome = try documentExtractionEmptyCoverageOutcome(runtime.alloc, manifest_json);
     if (outcome == .terminal_failed) {
         const coverage = try @import("document_extraction_completion.zig").inspect(runtime.alloc, manifest_json);
-        if (coverage.retryable and shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), error.ReadTransientFailure))
-            return error.ReadTransientFailure;
+        if (coverage.retryable and shouldYieldRequestErrorFor(runtime, requestFailureFingerprint(request), coverage.retry_error))
+            return coverage.retry_error;
         // Mainline coverage transitions revalidate terminal outcomes against
         // durable repair debt. Publish that debt before queueing the guarded
         // transition so an empty OCR failure cannot look like a healthy skip.
@@ -40660,6 +40691,7 @@ fn documentExtractionManifestPayloadAlloc(
     try appendJsonFieldUsize(alloc, &out, &first, "incomplete_unit_count", extraction.incomplete_unit_count);
     try appendJsonFieldUsize(alloc, &out, &first, "retryable_incomplete_unit_count", extraction.retryable_incomplete_unit_count);
     try appendJsonFieldUsize(alloc, &out, &first, "ocr_retryable_failed_count", extraction.ocr_retryable_failed_count);
+    if (extraction.retryable_unit_error) |code| try appendJsonFieldString(alloc, &out, &first, "retryable_unit_error", code);
     try appendJsonFieldName(alloc, &out, &first, "ocr_failed_page_numbers");
     try out.append(alloc, '[');
     for (extraction.ocr_failed_page_numbers, 0..) |page, i| {
@@ -40679,6 +40711,8 @@ fn documentExtractionManifestPayloadAlloc(
         if (detail.page_number) |page| try appendJsonFieldU64(alloc, &out, &detail_first, "page_number", page);
         try appendJsonFieldString(alloc, &out, &detail_first, "unit_id", detail.unit_id);
         try appendJsonFieldString(alloc, &out, &detail_first, "retained_method", detail.retained_method);
+        const code = extraction_completion.unitFailureCode(detail.error_message);
+        if (extraction_completion.isUnitFailureCode(code)) try appendJsonFieldString(alloc, &out, &detail_first, "error_code", code);
         try appendJsonFieldString(alloc, &out, &detail_first, "error_message", detail.error_message);
         if (detail.failure_stage) |stage| try appendJsonFieldString(alloc, &out, &detail_first, "failure_stage", stage);
         try appendJsonFieldBool(alloc, &out, &detail_first, "retryable", detail.retryable);
@@ -49692,15 +49726,17 @@ test "asset batch fallback keeps the logical request retry budget" {
     try std.testing.expectEqual(@as(usize, 1), failure_capture.count);
 
     producer_impl.negotiation_error = null;
-    producer_impl.batch_error = error.InferenceCapacityUnavailable;
-    for ([_][]const u8{ "doc:4", "doc:5" }) |key| {
-        try third.append(alloc, try TestItem.make(alloc));
-        third.items[third.items.len - 1].request.doc_key = key;
+    for ([_]anyerror{ error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }, 4..) |refusal, batch_count| {
+        producer_impl.batch_error = refusal;
+        for ([_][]const u8{ "doc:4", "doc:5" }) |key| {
+            try third.append(alloc, try TestItem.make(alloc));
+            third.items[third.items.len - 1].request.doc_key = key;
+        }
+        var capacity_scope = FailureScope{};
+        try std.testing.expectError(refusal, flushAssetProducerBatch(&runtime, &third, &window, &capacity_scope));
+        try std.testing.expectEqual(batch_count, producer_impl.batch_count);
+        try std.testing.expectEqual(@as(usize, 2), producer_impl.single_count);
     }
-    var capacity_scope = FailureScope{};
-    try std.testing.expectError(error.InferenceCapacityUnavailable, flushAssetProducerBatch(&runtime, &third, &window, &capacity_scope));
-    try std.testing.expectEqual(@as(usize, 4), producer_impl.batch_count);
-    try std.testing.expectEqual(@as(usize, 2), producer_impl.single_count);
 
     producer_impl.batch_error = error.Cancelled;
     var scheduler = try ScopedReplay.load(&runtime);
@@ -50193,6 +50229,7 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
         .ocr_attempted_count = 1,
         .ocr_failed_count = 2,
         .ocr_retryable_failed_count = 1,
+        .retryable_unit_error = "ReadTransientFailure",
         .ocr_failed_page_numbers = &.{ 5, 6 },
         .ocr_failure_details = &.{
             .{
@@ -50307,6 +50344,8 @@ test "enrichment runtime document extraction manifest uses v2 range and merge sh
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"fingerprint_match\":false") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_failure_details\":[{\"page_number\":5") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"ocr_retryable_failed_count\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"retryable_unit_error\":\"ReadTransientFailure\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_code\":\"ReadTransientFailure\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"error_message\":\"pdf_ocr failed: UnsupportedStreamFilter\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"failure_stage\":\"render\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, manifest, "\"retryable\":false") != null);
@@ -54311,6 +54350,7 @@ test "OCR retryability counts failures beyond the diagnostic sample" {
     collector.incomplete_unit_count = 0;
     collector.retryable_incomplete_unit_count = 0;
     collector.ocr_retryable_failed_count = 0;
+    collector.retryable_unit_error = null;
     collector.ocr_failed_page_numbers = .empty;
     collector.ocr_failure_summaries = .empty;
     defer collector.ocr_failed_page_numbers.deinit(alloc);
@@ -54327,9 +54367,12 @@ test "OCR retryability counts failures beyond the diagnostic sample" {
         .ocr_attempted = true,
         .extraction_status = @constCast("failed_ocr"),
         .ocr_failure_retryable = page == 32,
+        .extraction_warning = @constCast("ocr_text failed: JpegDecodeFailed"),
     });
     try std.testing.expectEqual(@as(usize, 33), collector.ocr_failed_count);
     try std.testing.expectEqual(@as(usize, 1), collector.ocr_retryable_failed_count);
+    try std.testing.expectEqualStrings("JpegDecodeFailed", collector.retryable_unit_error.?.slice());
+    try std.testing.expectEqual(error.ReadTransientFailure, extraction_completion.retryErrorForName(collector.retryable_unit_error.?.slice()));
     try std.testing.expectEqual(@as(usize, 32), collector.ocr_failure_summaries.items.len);
     for (collector.ocr_failure_summaries.items) |detail| try std.testing.expect(!detail.retryable);
 }
@@ -55608,7 +55651,7 @@ test "document preparation computed reuse requires exact source policy and live 
     runtime.clock = clock.clock();
     runtime.retry_scheduler = null;
     runtime.retry_after_hint_ms = 0;
-    job.admission_refusal = .{ .source_sha = source.entry().content_sha256, .retry_at_ms = runtime.clock.nowRealtimeMs() + 120_000 };
+    job.admission_refusal = .{ .cause = error.InferenceCapacityUnavailable, .source_sha = source.entry().content_sha256, .retry_at_ms = runtime.clock.nowRealtimeMs() + 120_000 };
     var sibling = job.requested_policy;
     sibling.retry_fingerprint = 40;
     try pipeline.checkPrefetchAdmission(producer, job.config, sibling, bytes);
@@ -55617,6 +55660,8 @@ test "document preparation computed reuse requires exact source policy and live 
     clock.advanceMs(3000);
     try std.testing.expectError(error.InferenceCapacityUnavailable, pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes));
     try std.testing.expectEqual(@as(u64, 117_000), runtime.retry_after_hint_ms);
+    job.admission_refusal.?.cause = error.InferenceUpstreamRateLimited;
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes));
     clock.advanceMs(117_000);
     try pipeline.checkPrefetchAdmission(producer, job.config, job.requested_policy, bytes);
     job.admission_refusal = null;
@@ -55645,7 +55690,7 @@ test "document preparation enforces execution bytes pixels provider guards and O
     const a = std.testing.allocator;
     const Fake = struct {
         calls: usize = 0,
-        refuse: bool = false,
+        refusal: ?anyerror = null,
         executed_revision: ?[32]u8 = @splat(1),
         fn produce(_: *anyopaque, _: Allocator, _: asset_producer_mod.Request) ![]u8 {
             return error.UnexpectedSerialCall;
@@ -55656,9 +55701,9 @@ test "document preparation enforces execution bytes pixels provider guards and O
         fn rasterContext(ptr: *anyopaque, alloc: Allocator, requests: []const asset_producer_mod.Request, rasters: []const antfly_image.BorrowedRasterAttachment, context: asset_producer_mod.InvocationContext) !asset_producer_mod.ProducedBatch {
             try std.testing.expectEqual(@as(?[32]u8, @splat(1)), context.expected_model_revision);
             const self: *@This() = @ptrCast(@alignCast(ptr));
-            if (self.refuse) {
+            if (self.refusal) |err| {
                 context.retry_after_ms.?.* = 90_000;
-                return error.InferenceCapacityUnavailable;
+                return err;
             }
             return raster(ptr, alloc, requests, rasters);
         }
@@ -55733,14 +55778,17 @@ test "document preparation enforces execution bytes pixels provider guards and O
     var source = try cache.adoptOwned("https://example.test/scan.pdf", null, .{ .data = try a.dupe(u8, "scan"), .content_type = try a.dupe(u8, "application/pdf") });
     defer source.deinit();
     job.source = source;
-    fake.refuse = true;
-    const started_ms = job.context.active_provider_guard.clock.nowRealtimeMs();
-    try std.testing.expectError(error.InferenceCapacityUnavailable, job.computeFirstPage(producer));
-    try std.testing.expectEqual(source.entry().content_sha256, job.admission_refusal.?.source_sha);
-    try std.testing.expect(job.admission_refusal.?.retry_at_ms.? >= started_ms + 90_000);
-    job.original_first.?.deinit(owned);
-    job.original_first = null;
-    fake.refuse = false;
+    for ([_]anyerror{ error.InferenceCapacityUnavailable, error.InferenceUpstreamRateLimited }) |err| {
+        fake.refusal = err;
+        const started_ms = job.context.active_provider_guard.clock.nowRealtimeMs();
+        try std.testing.expectError(err, job.computeFirstPage(producer));
+        try std.testing.expectEqual(err, job.admission_refusal.?.cause);
+        try std.testing.expectEqual(source.entry().content_sha256, job.admission_refusal.?.source_sha);
+        try std.testing.expect(job.admission_refusal.?.retry_at_ms.? >= started_ms + 90_000);
+        job.original_first.?.deinit(owned);
+        job.original_first = null;
+    }
+    fake.refusal = null;
     // The provider claims pinning support, but missing or different actual
     // execution identity must never make speculative output reusable. This
     // also covers discovery A -> execution B -> discovery A rollback.
