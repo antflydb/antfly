@@ -39398,29 +39398,36 @@ fn runAttentionOutputResidualOp(ctx: *anyopaque, request: *const ops.RunAttentio
         self.stats.decoder_runtime_attention_residual_misses += 1;
         return null;
     };
-    if (residual_tensor.elem_count != rows * request.hidden_size) {
+    if (residual_tensor.elem_count != try checkedMul(rows, request.hidden_size)) {
         self.stats.decoder_runtime_attention_residual_misses += 1;
         return null;
     }
 
+    return finishAttentionResidual(self, request, false);
+}
+
+/// Both decoder entrypoints use the same projection and residual epilogue.
+/// Paged attention transfers its intermediate; standalone callers lend theirs.
+fn finishAttentionResidual(self: *CudaCompute, request: *const ops.RunAttentionOutputResidualRequest, takes_attention: bool) !?CT {
+    const ctx: *anyopaque = self;
     var current = request.attention_output;
-    var owns_current = false;
-    errdefer if (owns_current) freeTensor(ctx, current);
+    var owned = takes_attention;
+    defer if (owned) freeTensor(ctx, current);
 
-    if (try decoderRuntimeApplyBlockRmsNorm(ctx, current, request.pre_linear_rms_norm_slot, request.attention_input_size, request.eps)) |normed| {
-        if (normed != current) {
-            current = normed;
-            owns_current = true;
-        }
-    } else {
+    const normalized = (try decoderRuntimeApplyBlockRmsNorm(ctx, current, request.pre_linear_rms_norm_slot, request.attention_input_size, request.eps)) orelse {
         self.stats.decoder_runtime_attention_residual_misses += 1;
         return null;
+    };
+    if (normalized != current) {
+        if (owned) freeTensor(ctx, current);
+        current = normalized;
+        owned = true;
     }
 
-    const projected = projected_blk: {
-        var profile_scope = beginDecodeProfile(self, .attention_output, rows);
-        defer if (profile_scope) |*scope| scope.end();
-        break :projected_blk (try decoderRuntimeApplyLinearOp(ctx, &.{
+    const projected = projected: {
+        var profile = beginDecodeProfile(self, .attention_output, request.rows);
+        defer if (profile) |*scope| scope.end();
+        break :projected (try decoderRuntimeApplyLinearOp(ctx, &.{
             .slot = request.linear_slot,
             .input = current,
             .in_dim = request.attention_input_size,
@@ -39430,40 +39437,27 @@ fn runAttentionOutputResidualOp(ctx: *anyopaque, request: *const ops.RunAttentio
             return null;
         };
     };
-    if (owns_current) {
-        freeTensor(ctx, current);
-        owns_current = false;
-    }
+    if (owned) freeTensor(ctx, current);
     current = projected;
-    owns_current = true;
+    owned = true;
 
-    var post_profile_scope = beginDecodeProfile(self, .attention_norm_residual, rows);
-    defer if (post_profile_scope) |*scope| scope.end();
-    if (request.post_linear_rms_norm_slot) |slot_id| {
-        if (self.decoder_runtime_rms_norm_slots.getPtr(slot_id)) |slot| {
+    var profile = beginDecodeProfile(self, .attention_norm_residual, request.rows);
+    defer if (profile) |*scope| scope.end();
+    if (request.post_linear_rms_norm_slot) |id| {
+        if (self.decoder_runtime_rms_norm_slots.getPtr(id)) |slot| {
             if (try rmsNormAddTensor(ctx, current, &slot.weight, request.residual, request.hidden_size, request.eps)) |fused| {
-                freeTensor(ctx, current);
-                owns_current = false;
                 self.stats.decoder_runtime_attention_residual_hits += 1;
                 return fused;
             }
         }
-        const normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
-            .slot = slot_id,
-            .input = current,
-            .hidden_size = request.hidden_size,
-            .eps = request.eps,
-        })) orelse {
+        const normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{ .slot = id, .input = current, .hidden_size = request.hidden_size, .eps = request.eps })) orelse {
             self.stats.decoder_runtime_attention_residual_misses += 1;
             return null;
         };
         freeTensor(ctx, current);
         current = normed;
     }
-
     const result = try add(ctx, current, request.residual);
-    freeTensor(ctx, current);
-    owns_current = false;
     self.stats.decoder_runtime_attention_residual_hits += 1;
     return result;
 }
@@ -39475,8 +39469,8 @@ fn runAttentionResidualOp(ctx: *anyopaque, request: *const ops.RunAttentionResid
         self.stats.decoder_runtime_attention_residual_misses += 1;
         return null;
     }
-    const attention_input_size = request.num_heads * request.head_dim;
-    var current = gqa_blk: {
+    const attention_input_size = try checkedMul(request.num_heads, request.head_dim);
+    const attention = gqa_blk: {
         var profile_scope = beginDecodeProfile(self, .gqa_attention, 1);
         defer if (profile_scope) |*scope| scope.end();
         break :gqa_blk try gqaPagedAttention(
@@ -39492,63 +39486,65 @@ fn runAttentionResidualOp(ctx: *anyopaque, request: *const ops.RunAttentionResid
             request.head_dim,
         );
     };
-    errdefer freeTensor(ctx, current);
+    return finishAttentionResidual(self, &.{
+        .attention_output = attention,
+        .residual = request.residual,
+        .rows = 1,
+        .attention_input_size = attention_input_size,
+        .hidden_size = request.hidden_size,
+        .linear_slot = request.linear_slot,
+        .pre_linear_rms_norm_slot = request.pre_linear_rms_norm_slot,
+        .post_linear_rms_norm_slot = request.post_linear_rms_norm_slot,
+        .eps = request.eps,
+    }, true);
+}
 
-    if (try decoderRuntimeApplyBlockRmsNorm(ctx, current, request.pre_linear_rms_norm_slot, attention_input_size, request.eps)) |normed| {
-        if (normed != current) {
-            freeTensor(ctx, current);
-            current = normed;
-        }
-    } else {
-        self.stats.decoder_runtime_attention_residual_misses += 1;
-        return null;
-    }
-
-    const projected = projected_blk: {
-        var profile_scope = beginDecodeProfile(self, .attention_output, 1);
-        defer if (profile_scope) |*scope| scope.end();
-        break :projected_blk (try decoderRuntimeApplyLinearOp(ctx, &.{
-            .slot = request.linear_slot,
-            .input = current,
-            .in_dim = attention_input_size,
-            .out_dim = request.hidden_size,
-        })) orelse {
-            freeTensor(ctx, current);
-            self.stats.decoder_runtime_attention_residual_misses += 1;
-            return null;
-        };
+test "CUDA attention residual retires intermediates on pre-norm projection and post-norm declines" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = CudaCompute.init(a) catch |err| switch (err) {
+        error.CudaUnavailable, error.NoCudaDevices => return error.SkipZigTest,
+        else => return err,
     };
-    freeTensor(ctx, current);
-    current = projected;
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const input = try cb.fromFloat32Shape(&.{ 1, -1 }, &.{ 1, 2 });
+    defer cb.free(input);
+    const residual = try cb.fromFloat32Shape(&.{ 2, 3 }, &.{ 1, 2 });
+    defer cb.free(residual);
+    const weight = try cb.fromFloat32Shape(&.{ 1, 0, 0, 1 }, &.{ 2, 2 });
+    defer cb.free(weight);
+    try decoderRuntimePrepareLinearSlot(&compute, 7, tensorFromCt(weight), null, 2, 2);
+    defer _ = compute.decoder_runtime_linear_slots.remove(7);
+    const scale = try cb.fromFloat32(&.{ 1, 1 });
+    defer cb.free(scale);
+    try compute.decoder_runtime_rms_norm_slots.put(a, 3, .{ .weight = borrowedSlotTensor(tensorFromCt(scale)), .hidden_size = 2 });
+    defer _ = compute.decoder_runtime_rms_norm_slots.remove(3);
 
-    var post_profile_scope = beginDecodeProfile(self, .attention_norm_residual, 1);
-    defer if (post_profile_scope) |*scope| scope.end();
-    if (request.post_linear_rms_norm_slot) |slot_id| {
-        if (self.decoder_runtime_rms_norm_slots.getPtr(slot_id)) |slot| {
-            if (try rmsNormAddTensor(ctx, current, &slot.weight, request.residual, request.hidden_size, request.eps)) |fused| {
-                freeTensor(ctx, current);
-                self.stats.decoder_runtime_attention_residual_hits += 1;
-                return fused;
-            }
+    for (0..4) |pass| {
+        const pre: usize = if (pass == 0) 99 else 3;
+        const linear: usize = if (pass == 1) 99 else 7;
+        const post: usize = if (pass == 2) 99 else 3;
+        for ([_]bool{ false, true }) |with_attention| {
+            const maybe = if (with_attention)
+                try cb.runAttentionResidual(&.{ .q = input, .k = input, .v = input, .residual = residual, .attention = .{ .total_sequence_len = 1, .query_sequence_len = 1, .kv_sequence_len = 1 }, .num_heads = 1, .num_kv_heads = 1, .head_dim = 2, .linear_slot = linear, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .hidden_size = 2, .eps = 0 })
+            else
+                try cb.runAttentionOutputResidual(&.{ .attention_output = input, .residual = residual, .rows = 1, .attention_input_size = 2, .hidden_size = 2, .linear_slot = linear, .pre_linear_rms_norm_slot = pre, .post_linear_rms_norm_slot = post, .eps = 0 });
+            if (maybe) |result| {
+                defer cb.free(result);
+                try std.testing.expectEqual(@as(usize, 3), pass);
+                const values = try cb.toFloat32(result, a);
+                defer a.free(values);
+                try std.testing.expectEqualSlices(f32, &.{ 3, 2 }, values);
+            } else try std.testing.expect(pass < 3);
         }
-        const normed = (try decoderRuntimeApplyRmsNormOp(ctx, &.{
-            .slot = slot_id,
-            .input = current,
-            .hidden_size = request.hidden_size,
-            .eps = request.eps,
-        })) orelse {
-            freeTensor(ctx, current);
-            self.stats.decoder_runtime_attention_residual_misses += 1;
-            return null;
-        };
-        freeTensor(ctx, current);
-        current = normed;
     }
-
-    const result = try add(ctx, current, request.residual);
-    freeTensor(ctx, current);
-    self.stats.decoder_runtime_attention_residual_hits += 1;
-    return result;
+    const unchanged = try cb.toFloat32(input, a);
+    defer a.free(unchanged);
+    try std.testing.expectEqualSlices(f32, &.{ 1, -1 }, unchanged);
+    try std.testing.expectEqual(@as(u64, 8), compute.stats.decoder_runtime_attention_residual_attempts);
+    try std.testing.expectEqual(@as(u64, 6), compute.stats.decoder_runtime_attention_residual_misses);
+    try std.testing.expectEqual(@as(u64, 2), compute.stats.decoder_runtime_attention_residual_hits);
 }
 
 fn gqaCausalAttention(ctx: *anyopaque, q_ct: CT, k_ct: CT, v_ct: CT, attn_bias_ct: ?CT, batch: usize, seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize) anyerror!CT {
