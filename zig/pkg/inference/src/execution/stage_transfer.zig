@@ -19,6 +19,7 @@ const session_mod = @import("../backends/session.zig");
 const ops = @import("../ops/ops.zig");
 const storage = @import("../ops/physical_storage.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
+const transfer_audit = @import("transfer_audit.zig");
 const Transfer = @import("diagnostics.zig").StagePlacement.Transfer;
 pub const Result = struct { values: session_mod.ResidentOutputs, transfer: Transfer };
 /// Limit per-transfer host memory independently of the encoder sequence length.
@@ -100,6 +101,10 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     if (try source.backend.tensorShapeMatches(source.outputs[0], shape)) |matches| {
         if (!matches) return error.InvalidStageShape;
     }
+    var audit: transfer_audit.Audit = .{};
+    const observe = if (encoder.invocation_diagnostics) |binding| binding.diagnostics.isEnabled() else false;
+    if (observe) try transfer_audit.begin(&audit);
+    defer if (observe) transfer_audit.end();
     const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
     const mapped_gather = route == .mapped_bridge or (upload and borrowed == null and receiver.gatherIntoMappedStorage != null);
@@ -155,5 +160,5 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     published = true;
     errdefer result.deinit();
     if (control) |active| try active.check();
-    return .{ .values = result, .transfer = .{ .transport = if (staged or route == .mapped_bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes } };
+    return .{ .values = result, .transfer = .{ .transport = if (staged or route == .mapped_bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes, .observed_transfers = if (observe) audit.measurements() else null } };
 }

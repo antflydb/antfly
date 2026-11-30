@@ -637,11 +637,14 @@ test "encoder decoder task shares actual resident and host route owner without c
             foreign.ptr = @ptrFromInt(16);
             try std.testing.expect(!transfer_stage.supported(cpu, &foreign) and !transfer_stage.supported(&foreign, gpu));
             var producer = cpu_encoder;
+            producer.invocation_diagnostics = observed.invocation_diagnostics;
             if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
             var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
             {
                 const resident = &copied.values;
                 defer resident.deinit();
+                const movements = copied.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
+                try std.testing.expectEqual(6 * @sizeOf(f32), movements.upload_bytes);
                 if (kind == .metal) {
                     try std.testing.expectEqual(.upload, copied.transfer.transport);
                     try std.testing.expectEqual(0, copied.transfer.temporary_host_bytes);
@@ -679,13 +682,16 @@ test "encoder decoder task shares actual resident and host route owner without c
                     var audit: audit_mod.Audit = .{};
                     try audit_mod.begin(&audit);
                     defer audit_mod.end();
-                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check }));
+                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check, .native_call_policy = .in_process }));
                     try std.testing.expect(audit.upload_bytes > 0 and audit.upload_bytes < data.len * @sizeOf(f32));
                 }
                 try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
                 var uploaded = (try transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
                 defer uploaded.values.deinit();
                 try std.testing.expectEqual(transfer_stage.staging_limit_bytes, uploaded.transfer.temporary_host_bytes);
+                const measured = uploaded.transfer.observed_transfers orelse return error.MissingStageTransferObservation;
+                try std.testing.expectEqual(3, measured.upload_calls);
+                try std.testing.expectEqual(data.len * @sizeOf(f32), measured.upload_bytes);
                 try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
                 const result = try gpu.toFloat32(uploaded.values.outputs[0], a);
                 defer a.free(result);

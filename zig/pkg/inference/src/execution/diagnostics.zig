@@ -195,6 +195,8 @@ pub const StagePlacement = struct {
         receiver_backing_bytes: ?usize,
         /// Unknown when an external host dispatcher does not expose staging.
         temporary_host_bytes: ?usize,
+        /// Buffer-wrapper calls within this handoff, including both providers.
+        observed_transfers: ?@import("transfer_audit.zig").Measurements = null,
     };
     transfer: ?Transfer = null,
     source_backend: @import("../backends/backends.zig").BackendType,
