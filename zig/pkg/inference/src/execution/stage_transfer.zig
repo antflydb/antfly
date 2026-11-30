@@ -17,10 +17,12 @@
 const std = @import("std");
 const session_mod = @import("../backends/session.zig");
 const ops = @import("../ops/ops.zig");
-const Tensor = @import("../backends/tensor.zig").Tensor;
+const storage = @import("../ops/physical_storage.zig");
 const Control = @import("../execution_control.zig").InferenceExecutionControl;
 const Transfer = @import("diagnostics.zig").StagePlacement.Transfer;
-pub const Result = struct { values: union(enum) { resident: session_mod.ResidentOutputs, host: []Tensor }, transfer: Transfer };
+pub const Result = struct { values: session_mod.ResidentOutputs, transfer: Transfer };
+/// Limit per-transfer host memory independently of the encoder sequence length.
+pub const staging_limit_bytes = 1024 * 1024;
 
 const StageStorage = @import("../ops/kernel_backend.zig").StageStorage;
 const Route = enum { upload, download, peer, mapped_bridge, bridge };
@@ -48,7 +50,6 @@ pub fn supported(source: *const ops.ComputeBackend, target: *const ops.ComputeBa
 /// declines before submission, without waiting for a second provider gate.
 pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOutputs, shape: []const i64, encoder: session_mod.Session, decoder: session_mod.Session, control: ?Control) !?Result {
     const operation = @import("backend_operation.zig");
-    const storage = @import("../ops/physical_storage.zig");
     const shared = decoder.shared_compute_context orelse return null;
     const target = shared.stableBackend();
     if (source.outputs.len != 1) return error.InvalidStageShape;
@@ -86,10 +87,9 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     var guard = if (control) |active| try active.enterUninterruptible(if (bridge or route == .mapped_bridge) .uninterruptible else if (download) encoder.interruption() else decoder.interruption()) else null;
     defer if (guard) |*scope| scope.deinit();
 
+    // Release model pins and admission callbacks outside both provider gates.
     var staging_permit: ?session_mod.RunPermit = null;
     defer if (staging_permit) |*held| held.deinit();
-    var staged: ?[]f32 = null;
-    defer if (staged) |data| allocator.free(data);
     var from: operation.Scope = undefined;
     operation.enterInto(source.backend, null, source.backend.operationToken(), .managed, &from) catch |err| switch (err) {
         error.QueueFull, error.UnknownExternalOperationFrame => return null,
@@ -103,74 +103,57 @@ pub fn copy(allocator: std.mem.Allocator, source: *const session_mod.ResidentOut
     const borrowed = if (upload) try source.backend.hostFloat32Read(source.outputs[0]) else null;
     if (borrowed) |data| if (data.len != bytes / @sizeOf(f32)) return error.InvalidStageShape;
     const mapped_gather = route == .mapped_bridge or (upload and borrowed == null and receiver.gatherIntoMappedStorage != null);
-    if (bridge or (upload and borrowed == null and !mapped_gather)) {
-        staging_permit = try encoder.admitRetainedMedia(bytes, 0);
-        staged = try source.backend.downloadFloat32(source.outputs[0], allocator, bytes / @sizeOf(f32));
-        try from.finish();
-        try from.deinitChecked();
-        from = .{};
-        if (control) |active| try active.check();
+    const staged = bridge or (upload and borrowed == null and !mapped_gather);
+    var to: operation.Scope = undefined;
+    operation.enterInto(target, null, target.operationToken(), .managed, &to) catch |err| switch (err) {
+        error.QueueFull, error.UnknownExternalOperationFrame => return null,
+        else => return err,
+    };
+    defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+    const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse return null;
+    defer bank.release();
+    var view_created = false;
+    defer if (view_created and !published) target.free(handles[0]);
+    // Even an error while gathering directly into the lease can follow
+    // submission. Drain both operations before dropping either owner.
+    errdefer {
+        to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     }
-    const host_source: ?[]const f32 = borrowed orelse staged;
-    receiver: {
-        var to: operation.Scope = undefined;
-        operation.enterInto(target, null, target.operationToken(), .managed, &to) catch |err| switch (err) {
-            error.QueueFull, error.UnknownExternalOperationFrame => break :receiver,
-            else => return err,
-        };
-        defer to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        const bank = (try storage.Lease.createAdmittedWithUsage(allocator, target.*, bytes, null, .activation, null, usage)) orelse break :receiver;
-        defer bank.release();
-        var view_created = false;
-        defer if (view_created and !published) target.free(handles[0]);
-        // Even an error while gathering directly into the lease can follow
-        // submission. Drain both operations before dropping either owner.
-        errdefer {
-            to.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-            from.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
-        }
-        if ((bank.backing_byte_size orelse break :receiver) > bound) return error.PhysicalStorageExceededReservation;
-        if (mapped_gather and !try receiver.gatherIntoMappedStorage.?(bank, source.backend, source.outputs[0])) break :receiver;
-        if (download) {
-            // Fill the sole writable owner before creating a shaped alias.
-            const host = (try target.hostFloat32Write(bank.tensor)) orelse break :receiver;
-            const count = bytes / @sizeOf(f32);
-            if (host.len < count) return error.InvalidPhysicalStorageReservation;
-            if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return null;
-        }
-        handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = dimensions[0..shape.len] })) orelse {
-            if (download) return error.InvalidPhysicalStorageReservation;
-            break :receiver;
-        };
-        view_created = true;
-        const copied = if (mapped_gather) true else if (host_source) |data| uploaded: {
-            try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
-            break :uploaded true;
-        } else if (download) true else try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0]);
-        if (!copied) break :receiver;
-        try from.finish();
-        try to.finish();
-        var result = shared.ownOutputs(handles, allocator);
-        decoder.pinResident(&result);
-        result.resource_lease = permit.lease;
-        permit.lease = null;
-        result.retirement_shell = permit.output_retirement_shell;
-        permit.output_retirement_shell = null;
-        published = true;
-        errdefer result.deinit();
-        if (control) |active| try active.check();
-        return .{ .values = .{ .resident = result }, .transfer = .{ .transport = if (staged != null or route == .mapped_bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = if (staged != null) bytes else 0 } };
+    if ((bank.backing_byte_size orelse return null) > bound) return error.PhysicalStorageExceededReservation;
+    if (mapped_gather and !try receiver.gatherIntoMappedStorage.?(bank, source.backend, source.outputs[0])) return null;
+    if (download) {
+        // Fill the sole writable owner before creating a shaped alias.
+        const host = (try target.hostFloat32Write(bank.tensor)) orelse return null;
+        const count = bytes / @sizeOf(f32);
+        if (host.len < count) return error.InvalidPhysicalStorageReservation;
+        if (!try source.backend.readFloat32Into(source.outputs[0], host[0..count])) return null;
     }
-    // The read already completed. Publish the same admitted host allocation
-    // if the destination cannot accept it, without reading the source again.
-    const data = staged orelse return null;
+    const temporary_bytes = if (staged) transfer: {
+        const fill = receiver.uploadGatheredRanges orelse return null;
+        const staging_bytes = @min(bytes, staging_limit_bytes);
+        staging_permit = try encoder.admitRetainedMedia(staging_bytes, 0);
+        if (!try fill(bank, source.backend, source.outputs[0], staging_bytes, control)) return null;
+        break :transfer staging_bytes;
+    } else 0;
+    handles[0] = (try view(target.ptr, .{ .storage = bank, .shape = dimensions[0..shape.len] })) orelse {
+        if (download or staged or mapped_gather) return error.InvalidPhysicalStorageReservation;
+        return null;
+    };
+    view_created = true;
+    if (borrowed) |data| {
+        try kernels.writePhysicalFloat32.?(target.ptr, handles[0], data);
+    } else if (route == .peer and !try receiver.peer.?.copy(target, source.backend, source.outputs[0], handles[0])) return null;
+    try from.finish();
+    try to.finish();
+    var result = shared.ownOutputs(handles, allocator);
+    decoder.pinResident(&result);
+    result.resource_lease = permit.lease;
+    permit.lease = null;
+    result.retirement_shell = permit.output_retirement_shell;
+    permit.output_retirement_shell = null;
+    published = true;
+    errdefer result.deinit();
     if (control) |active| try active.check();
-    const outputs = try allocator.alloc(Tensor, 1);
-    errdefer allocator.free(outputs);
-    const info = encoder.outputInfo();
-    outputs[0] = try Tensor.initFloat32Owned(allocator, if (info.len == 1) info[0].name else "", shape, data);
-    staged = null;
-    errdefer outputs[0].deinit();
-    const owned = try staging_permit.?.attachHostOutputs(outputs, allocator);
-    return .{ .values = .{ .host = owned }, .transfer = .{ .transport = .host_publication, .logical_bytes = bytes, .receiver_backing_bytes = bytes, .temporary_host_bytes = 0 } };
+    return .{ .values = result, .transfer = .{ .transport = if (staged or route == .mapped_bridge) .host_bridge else if (download) .download else if (upload) .upload else .device_copy, .logical_bytes = bytes, .receiver_backing_bytes = bank.backing_byte_size.?, .temporary_host_bytes = temporary_bytes } };
 }

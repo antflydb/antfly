@@ -22662,6 +22662,42 @@ test "Metal public cached graph runtime rejects rebound same-shaped prepared slo
     try expectCachedPreparedParameters(true);
 }
 
+/// Validate installed routes against the ordinary frame requirements emitted
+/// by this executor. This runs under the caller's verified metadata lease.
+pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph) ?@import("../execution/owned_coverage.zig").Reason {
+    if (!ownedFramePolicyAvailable()) return .execution_path;
+    const selected = if (pool.selection) |*value| value else return .no_selected_routes;
+    for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
+        .shared_region => |edge| {
+            const installed = pool.regionForNode(edge.producer) orelse return .deferred_producer;
+            if (pool.regionForNode(edge.consumer) != installed) return .deferred_producer;
+        },
+        .qkv => |qkv| {
+            // A synchronous head is covered by its claimed profile and
+            // pinned pack. These requirements describe the ordinary frame.
+            if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
+            const group = pool.regionForNode(qkv.outputs[0]) orelse return .backend_region;
+            for (qkv.outputs[1..]) |node| if (pool.regionForNode(node) != group) return .backend_region;
+            const immutable = pool.immutable_bindings orelse return .input_representation;
+            if (!metal_compute_mod.MetalCompute.attestsFrameQkv(target, graph, group.owner, qkv, immutable)) return .backend_region;
+        },
+        .standalone_linear => |id| {
+            // The device node proof below also attests the prepared slot,
+            // its immutable inputs, direct dispatch and writable output.
+            const slot = pool.plan.slotForNode(id) orelse return .operation;
+            if (pool.regionForNode(id) != null or slot.kind != .allocation) return .backend_region;
+            if (id >= pool.kernels.len or id >= selected.routes.len) return .operation;
+            const kernel = pool.kernels[id] orelse return .operation;
+            if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .operation;
+            const immutable = pool.immutable_bindings orelse return .input_representation;
+            const binding = immutable.find(graph.node(id).inputs[1]) orelse return .input_representation;
+            const owner = selected.routes[id] orelse return .operation;
+            if (!metal_compute_mod.MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .backend_region;
+        },
+    };
+    return null;
+}
+
 /// The proof preserves current command/encoder policy. Turning a required
 /// facility off invalidates eligibility rather than silently choosing an
 /// allocating compatibility path after an exact admission has been granted.

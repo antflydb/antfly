@@ -23,6 +23,7 @@ const physical_storage = @import("physical_storage.zig");
 /// Optional complete project-payload proof, with a full-table veto before any
 /// concrete context/tensor callback. Does not bound driver-private memory.
 pub const OwnedPayloadServices = struct {
+    frameDecline: ?*const fn (*const @import("../execution/physical_buffers.zig").Pool, ops.ComputeBackend, *const @import("ml").graph.Graph) ?@import("../execution/owned_coverage.zig").Reason = null,
     accepts: *const fn (*const anyopaque) bool,
     available: *const fn (*anyopaque) bool,
     input: *const fn (*anyopaque, @import("../execution/kernel_route.zig").Binding, @import("ml").graph.Shape) anyerror!bool,
@@ -83,6 +84,9 @@ pub const StageStorage = struct {
     upload_usage: physical_storage.Usage = .ordinary,
     /// Gather logical F32 rows directly into the fresh CPU-writable receiver lease.
     gatherIntoMappedStorage: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT) anyerror!bool = null,
+    /// Fill and retire a bounded host staging allocation before returning.
+    /// Only the final device lease persists across the stage boundary.
+    uploadGatheredRanges: ?*const fn (*physical_storage.Lease, *const ops.ComputeBackend, CT, usize, ?@import("../execution_control.zig").InferenceExecutionControl) anyerror!bool = null,
     peer: ?struct {
         /// A null value checks the provider pair before encoder execution.
         /// The published value permits a metadata-only layout check.

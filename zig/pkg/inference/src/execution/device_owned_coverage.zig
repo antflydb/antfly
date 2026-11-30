@@ -246,7 +246,6 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
     const service = services(target) orelse return .{ .compatibility = .execution_path };
     const authority = metadata orelse return .{ .compatibility = .execution_path };
     authority.validate(.{ .implementation = .{ .context = target.ptr, .table = target.vtable }, .program = pool.coverage_graph, .mode = .metadata }) catch return .{ .compatibility = .execution_path };
-    if (target.kind() == .metal and !@import("../graph/metal_partition_executor.zig").ownedFramePolicyAvailable()) return .{ .compatibility = .execution_path };
     const selected = if (pool.selection) |*value| value else return .{ .compatibility = .no_selected_routes };
     const graph = pool.coverage_graph orelse return .{ .compatibility = .execution_path };
     const reachable = pool.coverage_reachable orelse return .{ .compatibility = .execution_path };
@@ -255,40 +254,7 @@ pub fn assess(pool: *const physical.Pool, target: ops.ComputeBackend, metadata: 
         .metal => pool.metal_frame_dispatch,
         else => false,
     }) or reachable.len != graph.nodeCount() or pool.plan.node_slots.len != graph.nodeCount() or graph.outputs.items.len == 0) return .{ .compatibility = .execution_path };
-    if (target.kind() == .metal) {
-        for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
-            .shared_region => |edge| {
-                const installed = pool.regionForNode(edge.producer) orelse return .{ .compatibility = .deferred_producer };
-                if (pool.regionForNode(edge.consumer) != installed) return .{ .compatibility = .deferred_producer };
-            },
-            .qkv => |qkv| {
-                // A synchronous head is covered by its claimed profile and
-                // pinned pack. These requirements describe the ordinary frame.
-                if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
-                const group = pool.regionForNode(qkv.outputs[0]) orelse return .{ .compatibility = .backend_region };
-                for (qkv.outputs[1..]) |node| if (pool.regionForNode(node) != group) return .{ .compatibility = .backend_region };
-                const immutable = pool.immutable_bindings orelse return .{ .compatibility = .input_representation };
-                if (comptime @import("build_options").enable_metal) {
-                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsFrameQkv(target, graph, group.owner, qkv, immutable)) return .{ .compatibility = .backend_region };
-                } else return .{ .compatibility = .backend_region };
-            },
-            .standalone_linear => |id| {
-                // The device node proof below also attests the prepared slot,
-                // its immutable inputs, direct dispatch and writable output.
-                const slot = pool.plan.slotForNode(id) orelse return .{ .compatibility = .operation };
-                if (pool.regionForNode(id) != null or slot.kind != .allocation) return .{ .compatibility = .backend_region };
-                if (id >= pool.kernels.len or id >= selected.routes.len) return .{ .compatibility = .operation };
-                const kernel = pool.kernels[id] orelse return .{ .compatibility = .operation };
-                if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .{ .compatibility = .operation };
-                const immutable = pool.immutable_bindings orelse return .{ .compatibility = .input_representation };
-                const binding = immutable.find(graph.node(id).inputs[1]) orelse return .{ .compatibility = .input_representation };
-                const owner = selected.routes[id] orelse return .{ .compatibility = .operation };
-                if (comptime @import("build_options").enable_metal) {
-                    if (!@import("../ops/metal_compute.zig").MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .{ .compatibility = .backend_region };
-                } else return .{ .compatibility = .backend_region };
-            },
-        };
-    }
+    if (service.frameDecline) |decline| if (decline(pool, target, graph)) |reason| return .{ .compatibility = reason };
     const mixed = pool.mixed_frame_dispatch;
     if (mixed) {
         if (!pool.attestsOwnedTransfers(reachable)) return .{ .compatibility = .transfer };

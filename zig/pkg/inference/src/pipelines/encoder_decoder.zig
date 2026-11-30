@@ -639,25 +639,60 @@ test "encoder decoder task shares actual resident and host route owner without c
             var producer = cpu_encoder;
             if (kind == .metal) producer.run_admission = .{ .controller = &controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = 1 }, .static_workspace_bytes = 0, .check_live_memory = false };
             var copied = (try transfer_stage.copy(a, &source, &.{ 3, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
-            switch (copied.values) {
-                .host => |outputs| {
-                    var fallback = stage_runtime.EncoderOutputs{ .host = outputs };
-                    fallback.deinit(a);
-                    return error.TestUnexpectedResult;
-                },
-                .resident => |*resident| {
-                    defer resident.deinit();
-                    if (kind == .metal) {
-                        try std.testing.expectEqual(.upload, copied.transfer.transport);
-                        try std.testing.expectEqual(0, copied.transfer.temporary_host_bytes);
-                    } else {
-                        try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
-                        try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+            {
+                const resident = &copied.values;
+                defer resident.deinit();
+                if (kind == .metal) {
+                    try std.testing.expectEqual(.upload, copied.transfer.transport);
+                    try std.testing.expectEqual(0, copied.transfer.temporary_host_bytes);
+                } else {
+                    try std.testing.expectEqual(.host_bridge, copied.transfer.transport);
+                    try std.testing.expectEqual(6 * @sizeOf(f32), copied.transfer.temporary_host_bytes);
+                }
+                const values = try resident.backend.toFloat32(resident.outputs[0], a);
+                defer a.free(values);
+                try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
+            }
+            if (kind == .cuda) {
+                // Three DMA ranges cross the staging wrap. Cancellation after
+                // the first range must drain its event before refund and retry.
+                const audit_mod = @import("../execution/transfer_audit.zig");
+                const columns = transfer_stage.staging_limit_bytes / (2 * @sizeOf(f32)) + 3;
+                const data = try a.alloc(f32, 2 * columns);
+                defer a.free(data);
+                for (data, 0..) |*v, i| v.* = @floatFromInt(i);
+                const base = try cpu.fromFloat32Shape(data, &.{ 2, columns });
+                defer cpu.free(base);
+                const logical = try cpu.primTranspose(base, &.{ 1, 0 }, &.{ 2, columns });
+                defer cpu.free(logical);
+                var items = [_]@import("../ops/ops.zig").CT{logical};
+                const large_source = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = cpu, .allocator = a };
+                var staging_controller: @import("../runtime/tier/memory.zig").AdmissionController = .{};
+                producer.run_admission = .{ .controller = &staging_controller, .backend_class = .cpu, .limits = .{ .host_limit_bytes = transfer_stage.staging_limit_bytes }, .static_workspace_bytes = 0, .check_live_memory = false };
+                const CancelAfterUpload = struct {
+                    fn check(raw: ?*anyopaque) !void {
+                        const audit: *audit_mod.Audit = @ptrCast(@alignCast(raw.?));
+                        if (audit.upload_calls != 0) return error.Cancelled;
                     }
-                    const values = try resident.backend.toFloat32(resident.outputs[0], a);
-                    defer a.free(values);
-                    try std.testing.expectEqualSlices(f32, &.{ 1, 4, 2, 5, 3, 6 }, values);
-                },
+                };
+                {
+                    var audit: audit_mod.Audit = .{};
+                    try audit_mod.begin(&audit);
+                    defer audit_mod.end();
+                    try std.testing.expectError(error.Cancelled, transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, .{ .ptr = &audit, .check_fn = CancelAfterUpload.check }));
+                    try std.testing.expect(audit.upload_bytes > 0 and audit.upload_bytes < data.len * @sizeOf(f32));
+                }
+                try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
+                var uploaded = (try transfer_stage.copy(a, &large_source, &.{ columns, 2 }, producer, decoder, null)) orelse return error.TestUnexpectedResult;
+                defer uploaded.values.deinit();
+                try std.testing.expectEqual(transfer_stage.staging_limit_bytes, uploaded.transfer.temporary_host_bytes);
+                try std.testing.expectEqual(0, staging_controller.snapshot().host_scratch_bytes);
+                const result = try gpu.toFloat32(uploaded.values.outputs[0], a);
+                defer a.free(result);
+                for (0..columns) |i| {
+                    try std.testing.expectEqual(data[i], result[2 * i]);
+                    try std.testing.expectEqual(data[columns + i], result[2 * i + 1]);
+                }
             }
             if (kind == .metal) {
                 const metal = encoder.shared_compute_context.?.stableBackend();
@@ -673,14 +708,7 @@ test "encoder decoder task shares actual resident and host route owner without c
                         const logical = @import("../backends/session.zig").ResidentOutputs{ .outputs = &items, .backend = metal, .allocator = a };
                         break :copied_view (try transfer_stage.copy(a, &logical, &.{ 2, 3 }, encoder, receiver, null)) orelse return error.MissingResidentResult;
                     };
-                    var retained = switch (handoff.values) {
-                        .resident => |value| value,
-                        .host => |host| {
-                            var fallback = stage_runtime.EncoderOutputs{ .host = host };
-                            fallback.deinit(a);
-                            return error.MissingResidentResult;
-                        },
-                    };
+                    var retained = handoff.values;
                     defer retained.deinit();
                     if (receiver.backend() == .native)
                         try std.testing.expectEqual(.download, handoff.transfer.transport)

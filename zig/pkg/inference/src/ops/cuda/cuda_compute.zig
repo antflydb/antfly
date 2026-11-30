@@ -1951,6 +1951,7 @@ const CudaGraphReplaySlot = struct {
     captured_temp_slot_start: ?usize = null,
     captured_temp_period: usize = 0,
     captured_banks: DecoderBankSet = .{},
+    command_banks: DecoderReplayScratch.Mask = .empty,
 
     fn bankStorage(bank: ?*ops.physical_storage.Lease) buffer_mod.DeviceBuffer {
         return if (bank) |lease| tensorFromCt(lease.tensor).buffer else .{};
@@ -6702,6 +6703,7 @@ pub const CudaCompute = struct {
     debug_cuda_graph_decode_kv_seq_len: usize = 0,
     debug_cuda_graph_capture_workspace: CaptureWorkspace = .{},
     capturing_decoder_banks: DecoderBankSet = .{},
+    capturing_command_banks: DecoderReplayScratch.Mask = .empty,
     debug_cuda_graph_capture_used_ordinary_scratch: bool = false,
     generated_gqa_score_prework_templates: std.ArrayListUnmanaged(kernels_mod.GeneratedGqaScorePreworkRequest) = .empty,
     debug_cuda_graph_prepared_attention_topology: [3]u8 = .{ 0, 0, 0 },
@@ -15727,6 +15729,9 @@ fn copyToHostTrackedAndSync(self: *CudaCompute, device: buffer_mod.DeviceBuffer,
     // Admission precedes every optional staging allocation and driver call.
     try @import("../../execution/transfer_audit.zig").checkDeviceHostAccess();
     if (self.execution_scope) |scope| if (scope.isBound()) return error.CudaGraphCaptureUnsafeHostCopy;
+    // A failed event or stream wait can follow an accepted DMA into caller
+    // memory. Its owner may free the destination as soon as this call returns.
+    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     const tried_pinned_scalar_download = pinnedScalarDownloadEligible(self, bytes);
     if (try copyToPinnedScalarDownloadAndSync(self, device, bytes)) return;
     if (tried_pinned_scalar_download) self.stats.pinned_scalar_download_fallbacks += 1;
@@ -19786,6 +19791,7 @@ fn debugCudaGraphCaptureBegin(ctx: *anyopaque, label: []const u8) !bool {
     self.debug_cuda_graph_capture_active = true;
     self.debug_cuda_graph_capture_workspace = CaptureWorkspace.snapshot(self);
     self.capturing_decoder_banks = .{};
+    self.capturing_command_banks = .empty;
     self.debug_cuda_graph_capture_used_ordinary_scratch = false;
     self.debug_cuda_graph_active_slot = active_slot_idx;
     self.debug_cuda_graph_slots[active_slot_idx].decode_scalars_auto_advance = false;
@@ -19986,6 +19992,7 @@ fn resetCudaGraphReplaySlotMetadataWithCleanup(self: *CudaCompute, slot: *CudaGr
     slot.captured_temp_slot_start = null;
     slot.captured_temp_period = 0;
     slot.captured_banks = .{};
+    slot.command_banks = .empty;
 }
 
 fn resetCudaGraphReplaySlotMetadataKeepExec(self: *CudaCompute, slot: *CudaGraphReplaySlot) void {
@@ -20948,7 +20955,7 @@ fn decodeGraphScratchGenerationMatches(self: *const CudaCompute, slot: *const Cu
 }
 
 fn cudaGraphReplayArenaStatusUnlocked(self: *CudaCompute, slot: *const CudaGraphReplaySlot, comptime check_trace: bool) ReplayArenaStatus {
-    if (self.decoder_replay_scratch.busy()) return .borrowed;
+    if (self.decoder_replay_scratch.busy(slot.command_banks)) return .borrowed;
     if (!decodeGraphScratchGenerationMatches(self, slot)) return .stale;
 
     // Matching lengths do not imply matching addresses. Check the captured
@@ -21439,6 +21446,7 @@ fn debugCudaGraphCaptureEnd(ctx: *anyopaque, replay: bool) !void {
                 slot.captured_temp_allocation_count = captured_temp_allocation_count;
                 slot.captured_temp_slot_start = captured_temp_slot_start;
                 slot.captured_temp_period = capture_workspace.period;
+                slot.command_banks = self.capturing_command_banks;
                 if (captured_temp_allocation_count != 0) slot.captured_banks = self.capturing_decoder_banks else slot.captured_banks.end = 0;
                 try replayCapturedDebugGraphWithUpdate(self, slot_idx, graph);
                 // Updating an exec may replace all of its addresses. Retire
@@ -22929,6 +22937,46 @@ fn tensorCopySpan(tensor: *const CudaTensor) !buffer_mod.DeviceBuffer {
 /// Copy into the receiver's pre-admitted physical stage output. All device
 /// ordering, including recovery after a failed return fence, is shared with
 /// the ordinary allocating peer transfer.
+/// This receiver owns the final device buffer. Copy events protect a bounded
+/// pair of host ranges while the producer gathers the next logical rows.
+fn uploadGatheredStageRanges(bank: *ops.physical_storage.Lease, source: *const ops.ComputeBackend, value: CT, staging_bytes: usize, control: ?InferenceExecutionControl) !bool {
+    if (!acceptsPhysicalImplementation(bank.backend.vtable) or bank.references.load(.acquire) != 1 or bank.isReadOnly()) return false;
+    const self: *CudaCompute = @ptrCast(@alignCast(bank.backend.ptr));
+    const target = tensorFromCt(bank.tensor);
+    if (target.dtype != .f32 or self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    if (bank.byte_size == 0 or bank.byte_size % @sizeOf(f32) != 0 or staging_bytes < @sizeOf(f32) or staging_bytes > bank.byte_size) return error.InvalidPhysicalTransferSize;
+    var arena: @import("pinned_input_arena.zig").Arena = .{};
+    arena.host = buffer_mod.HostBuffer.alloc(&self.ctx, staging_bytes) catch |err| switch (err) {
+        error.CudaHostAllocationFailed, error.CudaSymbolMissing => return false,
+        else => return err,
+    };
+    defer arena.clearPayloadChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+    arena.event = try self.ctx.createStreamEvent();
+    const Gather = struct {
+        backend: *const ops.ComputeBackend,
+        value: CT,
+        start: usize,
+        pub fn fill(input: @This(), slot: []u8) !bool {
+            const samples: []f32 = std.mem.bytesAsSlice(f32, @as([]align(@alignOf(f32)) u8, @alignCast(slot)));
+            return input.backend.readFloat32RangeInto(input.value, input.start / @sizeOf(f32), samples);
+        }
+    };
+    const step = if (staging_bytes == bank.byte_size) staging_bytes else @max(@sizeOf(f32), std.mem.alignBackward(usize, staging_bytes / 2, 256));
+    var offset: usize = 0;
+    while (offset < bank.byte_size) {
+        if (control) |active| try active.check();
+        const len = @min(step, bank.byte_size - offset);
+        const dst = try target.buffer.borrowRange(offset, len);
+        if (!try arena.fillAndUpload(&self.ctx, dst, len, Gather{ .backend = source, .value = value, .start = offset })) {
+            if (offset == 0) return false;
+            return error.IncompleteStageTransfer;
+        }
+        self.stats.h2d_bytes += len;
+        offset += len;
+    }
+    return true;
+}
+
 fn canCopyPeerStage(to: *const ops.ComputeBackend, source: *const ops.ComputeBackend, _: ?CT) bool {
     const target = foreignTensorCopyTarget(to) orelse return false;
     return target.matches(foreignTensorCopyTarget(source) orelse return false);
@@ -28323,6 +28371,7 @@ fn decoderReplayScratchBudgetAvailable(self: *const CudaCompute, required: usize
 const DecoderReplayScratch = struct {
     const Role = enum { projection_argmax, split_attention, quantized_input, operation };
     const count = @typeInfo(Role).@"enum".field_names.len;
+    const Mask = std.StaticBitSet(count);
     const Bank = struct { buffer: buffer_mod.DeviceBuffer = .{}, ticket: u32 = 0, role: Role = .operation };
 
     banks: [count]Bank = @splat(.{}),
@@ -28336,8 +28385,9 @@ const DecoderReplayScratch = struct {
         for (self.banks) |bank| bytes +|= pinnedWorkspaceBytes(bank.buffer);
         return bytes;
     }
-    fn busy(self: *const DecoderReplayScratch) bool {
-        for (self.banks) |bank| if (bank.ticket != 0) return true;
+    fn busy(self: *const DecoderReplayScratch, mask: Mask) bool {
+        var banks = mask.iterator(.{});
+        while (banks.next()) |i| if (self.banks[i].ticket != 0) return true;
         return false;
     }
     fn release(self: *DecoderReplayScratch, buffer: *buffer_mod.DeviceBuffer) bool {
@@ -28354,7 +28404,7 @@ const DecoderReplayScratch = struct {
 fn retireDecoderReplayScratch(self: *CudaCompute) !void {
     while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
     defer self.temp_buffer_mutex.unlock();
-    if (self.decoder_replay_scratch.busy()) return error.InvalidCudaState;
+    if (self.decoder_replay_scratch.busy(.full)) return error.InvalidCudaState;
     for (&self.decoder_replay_scratch.banks) |*bank| {
         if (try bank.buffer.freeChecked(&self.ctx) != 0) self.stats.device_free_calls += 1;
     }
@@ -28406,6 +28456,7 @@ fn borrowDecoderReplayScratchLocked(self: *CudaCompute, role: DecoderReplayScrat
     loan.periodic_ticket = self.periodic_ticket;
     bank.ticket = loan.periodic_ticket;
     bank.role = role;
+    if (self.debug_cuda_graph_capture_active) self.capturing_command_banks.set(index);
     storage.last.set(role, @intCast(index));
     return loan;
 }
@@ -39792,7 +39843,7 @@ const decoder_workspace = ops.DecoderWorkspace{
     .packedAttentionInto = tryCapturedPackedAttentionInto,
 };
 const kernel_backend_impl: ops.KernelBackend = .{
-    .stage_storage = &.{ .domain = .device, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
+    .stage_storage = &.{ .domain = .device, .uploadGatheredRanges = uploadGatheredStageRanges, .peer = .{ .accepts = canCopyPeerStage, .copy = copyPeerStageInto } },
     .decoderWorkspace = &decoder_workspace,
     .regionRoutesInOrdinaryFrame = true,
     .gatherDeviceColumns = gatherDeviceColumnsOp,
@@ -45627,7 +45678,11 @@ test "CUDA decoder operation scratch survives actual capture and nested loans re
     releaseDeviceBuffer(&compute, &outer);
     try compute.ctx.beginStreamCapture(driver_mod.CU_STREAM_CAPTURE_MODE_RELAXED);
     errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
+    compute.debug_cuda_graph_capture_active = true;
+    defer compute.debug_cuda_graph_capture_active = false;
     var loan = try allocOperationScratch(&compute, 64);
+    compute.debug_cuda_graph_capture_active = false;
+    try std.testing.expect(compute.capturing_command_banks.isSet(loan.periodic_slot - max_temp_pinned_slots));
     try std.testing.expectEqual(address, loan.ptr);
     releaseDeviceBuffer(&compute, &stale);
     try std.testing.expectEqual(loan.periodic_ticket, compute.decoder_replay_scratch.banks[loan.periodic_slot - max_temp_pinned_slots].ticket);
@@ -45657,6 +45712,10 @@ test "CUDA decoder replay loans share storage across sequential roles and isolat
     var split = (try borrowDecoderReplayScratch(&compute, .split_attention, 128, 128)).?;
     defer releaseDeviceBuffer(&compute, &split);
     try std.testing.expectEqual(first_address, split.ptr);
+    var graph_slot: CudaGraphReplaySlot = .{};
+    try std.testing.expectEqual(.ready, cudaGraphReplayArenaStatusUnlocked(&compute, &graph_slot, false));
+    graph_slot.command_banks.set(split.periodic_slot - max_temp_pinned_slots);
+    try std.testing.expectEqual(.borrowed, cudaGraphReplayArenaStatusUnlocked(&compute, &graph_slot, false));
     releaseDeviceBuffer(&compute, &stale);
     try std.testing.expect((try borrowDecoderReplayScratch(&compute, .split_attention, 64, 64)) == null);
     var quantized = (try borrowDecoderReplayScratch(&compute, .quantized_input, 64, 64)).?;

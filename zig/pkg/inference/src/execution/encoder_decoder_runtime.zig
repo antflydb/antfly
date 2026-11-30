@@ -225,11 +225,8 @@ pub fn encodeWithIntent(allocator: std.mem.Allocator, encoder: backends.Session,
             if (!session_mod.ResidentInput.backendCompatible(values.backend, target.stableBackend())) {
                 if (try @import("stage_transfer.zig").copy(allocator, &values, &shape, encoder, decoder, control)) |copy| {
                     values.deinit();
-                    observePlacement(encoder, decoder, if (copy.values == .host) .foreign_context else selected.placement, copy.transfer);
-                    return switch (copy.values) {
-                        .resident => |owned| .{ .resident = .{ .values = owned, .shape = shape } },
-                        .host => |host| .{ .host = host },
-                    };
+                    observePlacement(encoder, decoder, selected.placement, copy.transfer);
+                    return .{ .resident = .{ .values = copy.values, .shape = shape } };
                 }
                 return materializeEncoder(allocator, encoder, decoder, &values, shape, control);
             }

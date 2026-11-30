@@ -11958,7 +11958,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return .{ .context = ctx, .implementation = request.implementation, .requirements = request.requirements, .slot = request.slot, .index_bounds = request.index_bounds, .vtable = &host_input_table };
     }
 
-    const owned_payload_services: @import("kernel_backend.zig").OwnedPayloadServices = .{ .accepts = acceptsPhysicalImplementation, .available = ownedPayloadAvailable, .input = ownedPayloadInput, .route = ownedPayloadRoute, .region = ownedPayloadRegion };
+    const owned_payload_services: @import("kernel_backend.zig").OwnedPayloadServices = .{ .frameDecline = if (build_options.enable_metal) @import("../graph/metal_partition_executor.zig").preparedFrameDecline else null, .accepts = acceptsPhysicalImplementation, .available = ownedPayloadAvailable, .input = ownedPayloadInput, .route = ownedPayloadRoute, .region = ownedPayloadRegion };
     fn ownedPayloadRegion(ctx: *anyopaque, owned: *const @import("../execution/region_route.zig").Owned) bool {
         if (owned.implementation.context != ctx or !acceptsPhysicalImplementation(owned.implementation.table)) return false;
         if (owned.vtable == &DenseFusedRegion.table) return DenseFusedRegion.attests(ctx, owned);
