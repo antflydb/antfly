@@ -28,7 +28,6 @@ import "C"
 import (
 	"encoding/binary"
 	"fmt"
-	"math"
 	"runtime"
 	"strings"
 	"sync"
@@ -184,6 +183,19 @@ func (s SyncLevel) wireTag() (byte, error) {
 // length-prefixed and little-endian, matching capi/batch_wire.zig exactly.
 // No JSON is produced or parsed, and the server-side decode is zero-copy.
 func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) {
+	return encodeBatchWire(writes, nil, syncLevel, 1)
+}
+
+// EncodeBatchWireWithTransforms is EncodeBatchWire in wire version 2, which
+// adds transforms: transformsJSON is the JSON batch "transforms" array (with
+// per-transform "expected_version", and artifact-seed paths), parsed by the
+// same codec as the JSON batch API. A nil or empty transformsJSON encodes no
+// transforms.
+func EncodeBatchWireWithTransforms(writes []WriteIntent, transformsJSON []byte, syncLevel SyncLevel) ([]byte, error) {
+	return encodeBatchWire(writes, transformsJSON, syncLevel, 2)
+}
+
+func encodeBatchWire(writes []WriteIntent, transformsJSON []byte, syncLevel SyncLevel, version uint16) ([]byte, error) {
 	tag, err := syncLevel.wireTag()
 	if err != nil {
 		return nil, err
@@ -210,6 +222,11 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 	}
 	writeCount, deleteCount = uint32(writeSizer.entries), uint32(deleteSizer.entries)
 
+	if version == 2 {
+		if err := sizer.addLength(len(transformsJSON)); err != nil {
+			return nil, err
+		}
+	}
 	buf := make([]byte, sizer.size)
 	cursor := 0
 	putU32 := func(v uint32) {
@@ -226,7 +243,7 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 	}
 
 	putU32(0x41464257) // "AFBW"
-	putU16(1)          // version
+	putU16(version)
 	buf[cursor] = tag
 	cursor++
 	buf[cursor] = 0 // reserved
@@ -249,27 +266,10 @@ func EncodeBatchWire(writes []WriteIntent, syncLevel SyncLevel) ([]byte, error) 
 		putU32(uint32(len(w.Key)))
 		putBytes([]byte(w.Key))
 	}
-	return buf, nil
-}
-
-// EncodeBatchWireWithTransforms is EncodeBatchWire in wire version 2, which
-// adds transforms: transformsJSON is the JSON batch "transforms" array (with
-// per-transform "expected_version", and artifact-seed paths), parsed by the
-// same codec as the JSON batch API. A nil or empty transformsJSON encodes no
-// transforms.
-func EncodeBatchWireWithTransforms(writes []WriteIntent, transformsJSON []byte, syncLevel SyncLevel) ([]byte, error) {
-	base, err := EncodeBatchWire(writes, syncLevel)
-	if err != nil {
-		return nil, err
+	if version == 2 {
+		putU32(uint32(len(transformsJSON)))
+		putBytes(transformsJSON)
 	}
-	if uint64(len(transformsJSON)) > math.MaxUint32 {
-		return nil, fmt.Errorf("embedded: transforms exceed the wire length limit")
-	}
-	buf := make([]byte, len(base)+4+len(transformsJSON))
-	copy(buf, base)
-	binary.LittleEndian.PutUint16(buf[4:], 2) // version 2: transforms section
-	binary.LittleEndian.PutUint32(buf[len(base):], uint32(len(transformsJSON)))
-	copy(buf[len(base)+4:], transformsJSON)
 	return buf, nil
 }
 
