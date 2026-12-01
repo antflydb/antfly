@@ -138,6 +138,53 @@ class ZigValidationScopeTests(unittest.TestCase):
         self.assertIn("vopr-test", workflow)
         self.assertIn("vopr-build", workflow)
 
+    def test_e2e_debug_build_honors_strip_policy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / "scripts/ci/zig-build-e2e-binaries.sh"
+            script.parent.mkdir(parents=True)
+            script.write_bytes((ROOT / script.relative_to(root)).read_bytes())
+            zig = root / "bin/zig"
+            zig.parent.mkdir()
+            zig.write_text("#!/bin/sh\nexit 0\n")
+            zig.chmod(0o755)
+            runner = root / "zig/tools/run_bounded_zig_build.py"
+            runner.parent.mkdir(parents=True)
+            runner.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
+            binary = root / "zig/zig-out/bin/antfly"
+            binary.parent.mkdir(parents=True)
+            binary.touch()
+            for ci, override, expected in (
+                ("true", "", "true"),
+                ("true", "false", "false"),
+                ("false", "", "false"),
+                ("false", "true", "true"),
+            ):
+                with self.subTest(ci=ci, override=override):
+                    result = subprocess.run(
+                        ["bash", str(script)],
+                        check=True,
+                        capture_output=True,
+                        text=True,
+                        env={
+                            **os.environ,
+                            "CI": ci,
+                            "ANTFLY_CI_ZIG_STRIP": override,
+                            "ANTFLY_CI_BUILD_CAPI": "false",
+                            "ANTFLY_CI_ZIG_CUDA": "false",
+                            "ANTFLY_CI_ZIG_OPTIMIZE": "debug",
+                            "PATH": str(zig.parent) + os.pathsep + os.environ["PATH"],
+                            "ZIG_LOCAL_CACHE_DIR": str(root / ".zig-cache"),
+                            "ZIG_GLOBAL_CACHE_DIR": str(root / ".zig-cache/global"),
+                        },
+                    )
+                    args = json.loads(result.stdout.splitlines()[-1])
+                    self.assertIn("-Doptimize=debug", args)
+                    self.assertEqual(
+                        [a for a in args if a.startswith("-Dstrip=")],
+                        [f"-Dstrip={expected}"],
+                    )
+
     def test_e2e_archives_package_the_selected_executables(self):
         workflow = (ROOT / ".github/workflows/zig-tests.yml").read_text()
         jobs = dict(
@@ -149,6 +196,7 @@ class ZigValidationScopeTests(unittest.TestCase):
             ("e2e-full-build", "full", True),
         ):
             with self.subTest(job=job, full=full), tempfile.TemporaryDirectory() as tmp:
+                self.assertIn('ANTFLY_CI_ZIG_STRIP: "true"', jobs[job])
                 step = re.search(
                     r"^      - name: Package E2E executable\n(.*?)(?=^      - |\Z)",
                     jobs[job],

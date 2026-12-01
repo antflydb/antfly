@@ -373,6 +373,12 @@ Explicit side effects force test execution on every invocation; inventories
 remain cacheable and server-protocol runners retain Zig's execution policy.
 Existing memory reservations still bound concurrent tests. A two-process
 barrier regression verifies overlap, repeated execution, and retained output.
+Functional E2E CI builds the API and storage with `-Doptimize=debug -Dstrip=true`.
+Debug assertions remain enabled. For file and line information in a local panic,
+run `ANTFLY_CI_ZIG_STRIP=false ANTFLY_CI_BUILD_CAPI=true scripts/ci/zig-build-e2e-binaries.sh`
+on the same revision and target. The production archive ownership audit uses `-Dstrip=false` to read
+private codec, PDF, and lake implementation names from every archive.
+
 CI requests `--summary all` for unit and E2E builds to report each compilation
 and run step's duration and available peak-memory measurements.
 
