@@ -16414,29 +16414,29 @@ pub const DataServer = struct {
         var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
         const source = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, cancellation) orelse return;
         var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
-        var start: usize = 0;
+        var change_start: usize = 0;
         for (authorities) |authority_route| {
-            if (start == source.changes.len) break;
+            if (change_start == source.changes.len) break;
             const vote = authority_route.vote;
-            switch (std.mem.order(u8, &vote.domain, &source.changes[start].domain)) {
+            switch (std.mem.order(u8, &vote.domain, &source.changes[change_start].domain)) {
                 .lt => continue,
                 .gt => return error.GraphConstraintNotReady,
                 .eq => {},
             }
             try authority_route.route.validate();
             if (!std.mem.eql(u8, &vote.attempt.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
-            var end = start + 1;
-            while (end < source.changes.len and std.mem.eql(u8, &source.changes[end].domain, &vote.domain)) : (end += 1) {}
+            var change_end = change_start + 1;
+            while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &vote.domain)) : (change_end += 1) {}
             var selected = source;
-            selected.changes = source.changes[start..end];
+            selected.changes = source.changes[change_start..change_end];
             const acceptance: antfly.db.types.DagSourceAcceptance = if (std.mem.eql(u8, &authority_route.route.namespace, &source_route.namespace))
                 .{ .vote = vote }
             else
                 try self.verifyDagSourceAuthority(scratch, table_name, authority_route.route, selected, vote, cancellation);
             try acceptances.append(scratch, acceptance);
-            start = end;
+            change_start = change_end;
         }
-        if (start != source.changes.len) return error.GraphConstraintNotReady;
+        if (change_start != source.changes.len) return error.GraphConstraintNotReady;
         try localRaftBatchGroupRoutedWithCancellation(self, scratch, source_route.fence, table_name, .{
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,

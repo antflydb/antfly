@@ -3334,6 +3334,34 @@ pub const DocStore = struct {
         return self.putBatchWithReplayOnceAndParticipant(writes, deletes, replay, options, null, 0);
     }
 
+    /// Derive a source packet from the graph artifacts in the exact physical
+    /// mutation plan. The caller holds the apply fence through intent prepare.
+    /// Preview uses the native writer's preimage capture and discards all writes.
+    pub fn previewDagSourceImage(
+        self: *DocStore,
+        scratch: Allocator,
+        transaction: [16]u8,
+        writes: []const KVPair,
+        deletes: []const []const u8,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        var batch = try self.beginWriteBatchWithOptions(.{});
+        defer batch.abort();
+        var txn = batch.asTxn();
+        for (deletes) |key| {
+            try budget.checkpoint();
+            if (internal_keys.isGraphEdgeArtifactKey(key))
+                txn.delete(key) catch |err| if (err != error.NotFound) return err;
+        }
+        for (writes) |write| {
+            try budget.checkpoint();
+            if (!internal_keys.isGraphEdgeArtifactKey(write.key)) continue;
+            try budget.consume(.bytes, write.value.len);
+            try txn.put(write.key, write.value);
+        }
+        return batch.artifact_inputs.prepareDagSource(scratch, &txn, transaction, budget);
+    }
+
     /// Shared preparation for `putBatchWithReplayOnceAndParticipant` and its
     /// staged twin (WS3): builds and populates a `Batch`, stopping just
     /// short of committing it so the caller can choose `commit` (wait

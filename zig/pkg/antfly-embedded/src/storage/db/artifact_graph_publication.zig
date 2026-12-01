@@ -378,13 +378,7 @@ test "ordered artifact inventory graph publication validates guards generations 
             defer arena.deinit();
             const scratch = arena.allocator();
             var budget: validation.Budget = .{ .clock = .{ .context = &txn_manager, .now = Clock.now } };
-            const prepared = blk: {
-                var writer = try store.beginWriteTxn();
-                defer writer.abort();
-                try writer.delete(reverse);
-                try writer.put(edge_key, edge);
-                break :blk try writer.artifact_inputs.prepareDagSource(scratch, &writer, id, &budget);
-            };
+            const prepared = try store.previewDagSourceImage(scratch, id, &.{.{ .key = edge_key, .value = edge }}, &.{reverse}, &budget);
             const merged = try effects.mergePreparedSources(scratch, request.domain, id, &.{prepared});
             const vote = transactions.DagDomainPrepare.fromSourceEffects(request.domain, 1, 2, id, merged.versions, merged.replacements);
             var witness: validation.Witness = .{};
