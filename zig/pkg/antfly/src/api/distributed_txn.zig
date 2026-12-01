@@ -1300,8 +1300,7 @@ pub const DagSourceSealer = struct {
 
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
-    contains: *const fn (*anyopaque, []const u8, metadata_api.CatalogRouteFence) anyerror!bool,
-    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) anyerror!void,
 };
 
 pub const ExecuteOptions = struct {
@@ -1844,10 +1843,9 @@ const ExternalFanoutTask = struct {
             .resolve, .visibility => {
                 if (operation == .resolve and record.decision.?.status == .committed) {
                     const durable_source = if (p.dag) |dag| dag.role == .source else false;
-                    if (durable_source and resolver == null) return error.GraphConstraintNotReady;
-                    if (resolver) |port| {
-                        if (durable_source or try port.contains(port.ptr, p.table_name, p.route))
-                            return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version);
+                    if (durable_source) {
+                        const port = resolver orelse return error.GraphConstraintNotReady;
+                        return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants);
                     }
                 }
                 const request: TxnResolveRequest = .{
@@ -1892,10 +1890,7 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
             if (record.decision.?.status == .committed) {
                 var sources: u64 = 0;
                 for (record.participants, 0..) |participant, i| {
-                    const source = if (participant.dag) |dag| dag.role == .source else if (options.dag_source_resolver) |port|
-                        try port.contains(port.ptr, participant.table_name, participant.route)
-                    else
-                        false;
+                    const source = if (participant.dag) |dag| dag.role == .source else false;
                     if (source) sources |= @as(u64, 1) << @intCast(i);
                 }
                 // Finish all authorities before any source consumes a receipt.

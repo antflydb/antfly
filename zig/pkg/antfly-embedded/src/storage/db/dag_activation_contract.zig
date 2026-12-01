@@ -33,8 +33,15 @@ pub fn isLookupControl(json: []const u8) bool {
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_pending_jobs\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_revision\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_prepared_source\"") or
-        std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_receipt\"");
+        std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_receipt\"") or
+        std.mem.startsWith(u8, json, "{\"mode\":\"dag_accepted_vote\"");
 }
+
+pub const AcceptedVoteRequest = struct {
+    namespace: [24]u8,
+    domain: authority.Digest,
+    transaction: authority.TransactionId,
+};
 
 pub const AuthorityReceiptRequest = struct {
     namespace: [24]u8,
