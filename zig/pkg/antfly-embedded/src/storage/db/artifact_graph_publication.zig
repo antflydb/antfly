@@ -512,6 +512,9 @@ test "ordered artifact inventory graph publication validates guards generations 
             var budget: validation.Budget = .{ .clock = .{ .context = &txn_manager, .now = Clock.now } };
             const prepared = try store.previewDagSourceImage(scratch, id, &.{.{ .key = edge_key, .value = edge }}, &.{reverse}, &budget);
             const merged = try effects.mergePreparedSources(scratch, request.domain, id, &.{prepared});
+            const merged_batch = try effects.mergePreparedSourcesForDomains(scratch, &.{request.domain}, id, &.{prepared});
+            try std.testing.expectEqualDeep(merged, merged_batch[0]);
+            try std.testing.expectError(error.InvalidDagMutation, effects.mergePreparedSourcesForDomains(scratch, &.{ request.domain, request.domain }, id, &.{prepared}));
             const vote = transactions.DagDomainPrepare.fromSourceEffects(request.domain, 1, 2, id, merged.versions, merged.replacements);
             var witness: validation.Witness = .{};
             try txn_manager.writeIntentsExtraBatch(id, &.{}, &.{}, .{

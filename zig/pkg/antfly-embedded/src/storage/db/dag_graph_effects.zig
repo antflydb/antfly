@@ -520,19 +520,39 @@ fn preparedSourceDigest(transaction: authority.TransactionId, namespace: [24]u8,
     return hash.finalResult();
 }
 
-/// Combine complete, authenticated source effects into one authority vote.
-/// The coordinator supplies sources in namespace order and keeps their
-/// replacement payloads alive until the vote is encoded.
-pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: authority.TransactionId, sources: []const PreparedSource) !struct {
+pub const MergedSourceEffects = struct {
     versions: authority.Digest,
     replacements: []Replacement,
-} {
-    var versions = std.crypto.hash.sha2.Sha256.init(.{});
-    versions.update("antfly/dag-prepared-domain-sources/v1");
-    versions.update(&domain);
-    versions.update(&transaction);
-    var replacements: std.ArrayList(Replacement) = .empty;
-    errdefer replacements.deinit(alloc);
+};
+
+/// Combine complete, authenticated source effects into one authority vote.
+/// The coordinator retains the source buffers through vote encoding.
+pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: authority.TransactionId, sources: []const PreparedSource) !MergedSourceEffects {
+    try validatePreparedSourceCohort(transaction, sources);
+    return mergeValidatedSourceDomain(alloc, domain, transaction, sources);
+}
+
+/// Authenticate each source packet once, even when an authority owns many
+/// domains. Results follow the caller's durable domain order.
+pub fn mergePreparedSourcesForDomains(alloc: A, domains: []const authority.Digest, transaction: authority.TransactionId, sources: []const PreparedSource) ![]MergedSourceEffects {
+    if (domains.len > 64) return error.GraphConstraintCapacity;
+    for (domains, 0..) |domain, index| {
+        if (index != 0 and std.mem.order(u8, &domains[index - 1], &domain) != .lt)
+            return error.InvalidDagMutation;
+    }
+    try validatePreparedSourceCohort(transaction, sources);
+    const results = try alloc.alloc(MergedSourceEffects, domains.len);
+    errdefer alloc.free(results);
+    var initialized: usize = 0;
+    errdefer for (results[0..initialized]) |effect| alloc.free(effect.replacements);
+    for (domains, results) |domain, *result| {
+        result.* = try mergeValidatedSourceDomain(alloc, domain, transaction, sources);
+        initialized += 1;
+    }
+    return results;
+}
+
+fn validatePreparedSourceCohort(transaction: authority.TransactionId, sources: []const PreparedSource) !void {
     const limits: validation.Limits = .{};
     if (sources.len == 0) return error.InvalidDagMutation;
     if (sources.len > PreparedSource.max_sources) return error.GraphConstraintCapacity;
@@ -559,9 +579,28 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
             }
         }
         try source.requireDigest();
+    }
+}
+
+fn mergeValidatedSourceDomain(alloc: A, domain: authority.Digest, transaction: authority.TransactionId, sources: []const PreparedSource) !MergedSourceEffects {
+    var versions = std.crypto.hash.sha2.Sha256.init(.{});
+    versions.update("antfly/dag-prepared-domain-sources/v1");
+    versions.update(&domain);
+    versions.update(&transaction);
+    var replacements: std.ArrayList(Replacement) = .empty;
+    errdefer replacements.deinit(alloc);
+    for (sources) |source| {
         versions.update(&source.digest);
-        for (source.changes) |change| {
-            if (!std.mem.eql(u8, &change.domain, &domain)) continue;
+        var start: usize = 0;
+        var end = source.changes.len;
+        while (start < end) {
+            const middle = start + (end - start) / 2;
+            if (std.mem.order(u8, &source.changes[middle].domain, &domain) == .lt) {
+                start = middle + 1;
+            } else end = middle;
+        }
+        for (source.changes[start..]) |change| {
+            if (!std.mem.eql(u8, &change.domain, &domain)) break;
             try replacements.append(alloc, change.replacement);
         }
     }

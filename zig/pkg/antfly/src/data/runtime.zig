@@ -16596,15 +16596,15 @@ pub const DataServer = struct {
         // Capture all selected revisions at one read-index cut on this owner.
         const current = (self.discoverDagAuthorityPlan(scratch, participant.table_name, authority_route, transaction, budget.token()) catch |err|
             return classifyDagEvidenceError(&budget, err)) orelse return error.GraphConstraintNotReady;
+        const effects_by_domain = try DagSourceEffects.mergePreparedSourcesForDomains(scratch, domains, transaction, sources);
         const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
         var next: usize = 0;
-        for (domains, votes) |domain, *vote| {
+        for (domains, votes, effects_by_domain) |domain, *vote, effects| {
             try budget.token().check();
             while (next < current.domains.len and std.mem.order(u8, &current.domains[next].domain, &domain) == .lt) : (next += 1) {}
             if (next == current.domains.len or !std.mem.eql(u8, &current.domains[next].domain, &domain))
                 return error.GraphConstraintNotReady;
             const revision = current.domains[next];
-            const effects = try DagSourceEffects.mergePreparedSources(scratch, domain, transaction, sources);
             vote.* = antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.epoch, revision.revision, transaction, effects.versions, effects.replacements);
             next += 1;
         }
