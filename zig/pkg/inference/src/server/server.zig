@@ -9168,7 +9168,7 @@ pub const Node = struct {
 
     const Qwen3VlReadResult = struct {
         truncated: bool = false,
-        text: []u8,
+        text: []const u8,
         prompt_tokens: usize,
         completion_tokens: usize,
         native_execution_id: u64 = 0,
@@ -9210,7 +9210,7 @@ pub const Node = struct {
 
     fn qwen3VlEncodedReadBatchResult(
         allocator: std.mem.Allocator,
-        results: []const Qwen3VlReadResult,
+        results: []Qwen3VlReadResult,
         images: []const readers_api.EncodedImage,
     ) !readers_api.BatchResult {
         if (results.len != images.len) return error.InvalidReadResultCount;
@@ -9221,7 +9221,7 @@ pub const Node = struct {
             allocator.free(out);
         }
         for (results, images, out, 0..) |result, image, *item, i| {
-            item.* = .{ .text = try allocator.dupe(u8, result.text), .completion = if (result.truncated) .length else .complete, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.completion_tokens };
+            item.* = .{ .text = "", .completion = if (result.truncated) .length else .complete, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.completion_tokens };
             initialized += 1;
             item.item_id = if (image.item_id.len > 0) try allocator.dupe(u8, image.item_id) else "";
             item.source_fingerprint = if (image.source_fingerprint) |value| try allocator.dupe(u8, value) else null;
@@ -9230,6 +9230,12 @@ pub const Node = struct {
         }
         const usage = try readers_api.measuredUsage(out);
         const execution = try qwenReadExecution(allocator, results);
+        // Move the transcripts only after every fallible operation. On error
+        // the caller still owns each page and can release the whole batch.
+        for (results, out) |*result, *item| {
+            item.text = result.text;
+            result.text = "";
+        }
         return .{ .items = out, .execution = execution, .usage = usage };
     }
 
@@ -10416,7 +10422,8 @@ pub const Node = struct {
         defer if (binding) |*held| held.deinit();
         var estimate = try prepareDirectPrompt(&preparation, model_path, model, cfg, &messages, max_tokens, null, false, control, null);
         defer estimate.deinit();
-        try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(max_tokens));
+        const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
+        try validateMeasuredReadPrompt(contract, estimate.token_count, @intCast(max_tokens));
         const prompt_host_bytes = try preparation.ownedHostBytesFor(self.model_manager.resource_domain.?.admission);
         const tokenizer_host_bytes = blk: {
             const tokenizer = model.hf_tok orelse break :blk 0;
@@ -10447,9 +10454,15 @@ pub const Node = struct {
         // Keep host/history/output reservations additive;
         // the epoch owns the bounded transient GPU workspace for that batch.
         const share_vision_peak = !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_SHARED_VISION_PEAK");
-        const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
         var physical_rows = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities);
         const inspected_image = if (estimate.media_admission.prompt_images) |*prepared| prepared else return error.InvalidVisionLimits;
+        if (inspected_image.count != 1) return error.InvalidVisionLimits;
+        if (image.len > @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes))
+            return error.MicrobatchResourceLimitExceeded;
+        const mime = image_pipeline.mimeEssenceForEncoded(image) orelse return error.InvalidInferenceMedia;
+        if (!manifestAcceptsExecutorMime(&model.manifest, mime)) return error.UnsupportedInferenceMimeType;
+        if (try inspected_image.dimensions[0].pixels() > (contract.batch.max_decoded_pixels orelse std.math.maxInt(u64)))
+            return error.MicrobatchResourceLimitExceeded;
         var vision_limits = inspected_image.limits;
         vision_limits.metal_frame_blocks = features.vision_frame_blocks;
         vision_limits.metal_frame_pipeline = features.pipeline_vision;
@@ -10509,9 +10522,6 @@ pub const Node = struct {
             .host_scratch_bytes = try memory.visionFrameHostPeak(retained_blocks, 1),
         });
         const decoder_workspace: ?@import("reader_workspace.zig").Decoder = if (backend == .cuda and features.shared_decoder_scratch) memory.decoder_workspace else null;
-        if (image.len > @min(readInlineSourceByteCap(self), contract.batch.max_encoded_media_bytes) or
-            (try measureExecutorDecodedImages(&model.manifest, &.{image})) > (contract.batch.max_decoded_pixels orelse std.math.maxInt(u64)))
-            return error.MicrobatchResourceLimitExceeded;
         const extended_epoch = metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_EXTENDED_EPOCH");
         // Refill completed slots in the same resident epoch. The simultaneous
         // window and every GPU forward retain their existing independent caps.
@@ -10737,7 +10747,8 @@ pub const Node = struct {
         defer result.deinit();
         try control.check();
         if (std.mem.eql(u8, result.finish_reason, "length")) return error.ReadOutputTruncated;
-        const text = try a.dupe(u8, result.text);
+        const text = result.text;
+        result.text = "";
         cuda_profile_complete = true;
         return .{ .text = text, .prompt_tokens = result.prompt_tokens, .completion_tokens = result.tokens_used, .native_execution_id = if (state.batched_decode_steps > 0) ctx.execution_id else 0, .max_native_step_items = state.max_native_step_items };
     }
@@ -10826,7 +10837,8 @@ pub const Node = struct {
         defer for (threads[0..spawned]) |thread| thread.join();
         for (0..count) |i| {
             tasks[i] = .{ .node = self, .model = model, .model_path = model_path, .images = images, .prompt = prompt, .max_tokens = max_tokens, .control = control, .values = values, .failures = &failures, .offset = i, .stride = count, .next_image = &next_image, .capacity_refused = &capacity_refused, .static_assignment = platform.env.getenvBool("ANTFLY_LIGHTONOCR3_STATIC_PAGE_ASSIGNMENT") };
-            if (count == 1) {
+            // The request thread owns one worker, including the singleton case.
+            if (i + 1 == count) {
                 tasks[i].run();
             } else {
                 threads[spawned] = try std.Thread.spawn(.{}, Task.run, .{&tasks[i]});
@@ -11527,10 +11539,11 @@ pub const Node = struct {
                 for (out[0..initialized]) |*result| readers_api.deinitResult(allocator, result);
                 allocator.free(out);
             }
-            for (qwen_results, 0..) |result, i| {
-                out[i] = .{ .text = try allocator.dupe(u8, result.text), .completion = if (result.truncated) .length else .complete };
+            for (qwen_results, 0..) |*result, i| {
+                out[i] = .{ .text = result.text, .completion = if (result.truncated) .length else .complete };
+                result.text = "";
                 initialized += 1;
-                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, result.text, i);
+                if (!result.truncated) out[i].document_json = try @import("antfly_documents").tabular.reportAlloc(allocator, out[i].text, i);
             }
             return out;
         }
@@ -25434,7 +25447,7 @@ pub const Node = struct {
             for (qwen_results, 0..) |result, i| {
                 prompt_tokens = std.math.add(usize, prompt_tokens, result.prompt_tokens) catch std.math.maxInt(usize);
                 completion_tokens = std.math.add(usize, completion_tokens, result.completion_tokens) catch std.math.maxInt(usize);
-                results_out[i] = try toApiReadObject(alloc, .{
+                results_out[i] = try borrowApiReadObject(alloc, .{
                     .allocator = alloc,
                     .text = result.text,
                     .completion = if (result.truncated) .length else .complete,
@@ -25520,7 +25533,7 @@ pub const Node = struct {
         var completion_tokens: usize = 0;
         for (results, 0..) |result, i| {
             completion_tokens += estimateTextTokens(result.text);
-            results_out[i] = try toApiReadObject(alloc, result, i);
+            results_out[i] = try borrowApiReadObject(alloc, result, i);
             filled = i + 1;
         }
 
@@ -25636,39 +25649,32 @@ pub const Node = struct {
         result.findings = findings;
     }
 
-    fn toApiReadObject(alloc: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
-        const text_copy = try alloc.dupe(u8, result.text);
-
+    // Both HTTP routes retain the reader results through synchronous JSON serialization.
+    fn borrowApiReadObject(alloc: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
         var fields_map: ?std.json.ArrayHashMap([]const u8) = null;
         if (result.fields.len > 0) {
             var m: std.json.ArrayHashMap([]const u8) = .{};
             try m.map.ensureTotalCapacity(alloc, result.fields.len);
-            for (result.fields) |field| {
-                const name = try alloc.dupe(u8, field.name);
-                const value = try alloc.dupe(u8, field.value);
-                m.map.putAssumeCapacity(name, value);
-            }
+            for (result.fields) |field| m.map.putAssumeCapacity(field.name, field.value);
             fields_map = m;
         }
 
         var regions: ?[]const api.TextRegion = null;
         if (result.regions.len > 0) {
             const out = try alloc.alloc(api.TextRegion, result.regions.len);
-            for (result.regions, 0..) |region, i| {
-                const bbox = try alloc.alloc(f64, region.bbox.len);
-                for (region.bbox, 0..) |c, j| bbox[j] = c;
-                out[i] = .{
-                    .text = try alloc.dupe(u8, region.text),
-                    .bbox = bbox,
+            for (result.regions, out) |*region, *target| {
+                target.* = .{
+                    .text = region.text,
+                    .bbox = &region.bbox,
                     .confidence = if (region.confidence) |c| @floatCast(c) else null,
-                    .label = if (region.label) |l| try alloc.dupe(u8, l) else null,
+                    .label = region.label,
                 };
             }
             regions = out;
         }
 
         var item: api.ReadObject = .{
-            .text = text_copy,
+            .text = result.text,
             .status = switch (result.completion) {
                 .complete => "complete",
                 .length => "truncated",
@@ -38788,16 +38794,24 @@ test "Qwen3-VL encoded read results own page identities and report serial execut
             var text = [_]u8{ 'p', 'a', 'g', 'e' };
             var item_id = [_]u8{ 'p', '2' };
             var fingerprint = [_]u8{ 'd', 'o', 'c' };
-            const results = [_]Node.Qwen3VlReadResult{
-                .{ .text = &text, .prompt_tokens = 10, .completion_tokens = 2 },
-                .{ .text = &text, .prompt_tokens = 11, .completion_tokens = 2, .truncated = true },
+            var results = [_]Node.Qwen3VlReadResult{
+                .{ .text = "", .prompt_tokens = 10, .completion_tokens = 2 },
+                .{ .text = "", .prompt_tokens = 11, .completion_tokens = 2, .truncated = true },
             };
+            defer for (&results) |*result| result.deinit(allocator);
+            for (&results) |*result| result.text = try allocator.dupe(u8, &text);
+            const first_text = results[0].text.ptr;
             const images = [_]readers_api.EncodedImage{
                 .{ .bytes = "image", .mime_type = "image/png", .item_id = &item_id, .source_fingerprint = &fingerprint, .page_number = 2 },
                 .{ .bytes = "image", .mime_type = "image/png", .page_number = 1 },
             };
-            var batch = try Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images);
+            var batch = Node.qwen3VlEncodedReadBatchResult(allocator, &results, &images) catch |err| {
+                for (results) |result| try std.testing.expectEqualStrings("page", result.text);
+                return err;
+            };
             defer batch.deinit(allocator);
+            for (results) |result| try std.testing.expectEqual(@as(usize, 0), result.text.len);
+            try std.testing.expectEqual(first_text, batch.items[0].text.ptr);
             try std.testing.expectEqual(@as(i64, 21), batch.usage.?.prompt_tokens);
             try std.testing.expectEqual(@as(i64, 4), batch.usage.?.completion_tokens);
             try std.testing.expectEqual(@as(i64, 25), batch.usage.?.total_tokens);
@@ -56966,9 +56980,14 @@ test "reader batching node honors explicit environment rollback in canonical mod
 test "reader batching API reports measured completion without inferring it from text" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
+    var regions = [_]readers_mod.Region{.{ .text = "cell", .bbox = .{ 1, 2, 3, 4 }, .label = "table" }};
     const completions = [_]readers_api.Completion{ .complete, .length, .unresolved };
     for (completions, [_][]const u8{ "complete", "truncated", "unresolved" }) |completion, expected| {
-        const result = try Node.toApiReadObject(arena.allocator(), .{ .allocator = arena.allocator(), .text = "same text", .completion = completion }, 0);
+        const source: readers_mod.Result = .{ .allocator = arena.allocator(), .text = "same text", .regions = &regions, .completion = completion };
+        const result = try Node.borrowApiReadObject(arena.allocator(), source, 0);
+        try std.testing.expectEqual(source.text.ptr, result.text.ptr);
+        try std.testing.expectEqual(regions[0].text.ptr, result.regions.?[0].text.ptr);
+        try std.testing.expectEqual(@intFromPtr(&regions[0].bbox), @intFromPtr(result.regions.?[0].bbox.?.ptr));
         try std.testing.expectEqualStrings(expected, result.status.?);
     }
 }
