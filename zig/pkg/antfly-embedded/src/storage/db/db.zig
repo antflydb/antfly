@@ -174410,12 +174410,6 @@ test "db ordered DAG source fence persists with the apply receipt" {
         }),
     }, .{ .emit_strings_as_arrays = true });
     defer a.free(source_query);
-    const capped_query = try std.json.Stringify.valueAlloc(a, .{
-        .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
-        .dag_prepared = contract.PreparedSourceRequest{ .namespace = namespace, .transaction = source_id, .max_packet_bytes = 1 },
-    }, .{ .emit_strings_as_arrays = true });
-    defer a.free(capped_query);
-    try std.testing.expectError(error.GraphConstraintCapacity, db.lookup(a, "", .{ .relational_topology_json = capped_query }));
     try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = source_query }));
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);
@@ -174629,6 +174623,12 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
         .dag_prepared = contract.PreparedSourceRequest{ .namespace = namespace, .transaction = source_id },
     }, .{ .emit_strings_as_arrays = true });
     defer a.free(source_query);
+    const capped_query = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+        .dag_prepared = contract.PreparedSourceRequest{ .namespace = namespace, .transaction = source_id, .max_packet_bytes = 1 },
+    }, .{ .emit_strings_as_arrays = true });
+    defer a.free(capped_query);
+    try std.testing.expectError(error.GraphConstraintCapacity, db.lookup(a, "", .{ .relational_topology_json = capped_query }));
     var source_response = (try db.lookup(a, "", .{ .relational_topology_json = source_query })).?;
     defer source_response.deinit(a);
     var arena = std.heap.ArenaAllocator.init(a);
