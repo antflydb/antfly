@@ -64766,11 +64766,11 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     entry.host_loaded.?.deinit();
     entry.host_loaded = null;
     value_live = false;
-    const result = try cb.toFloat32(positioned, a);
-    defer a.free(result);
+    const grid_values = try cb.toFloat32(positioned, a);
+    defer a.free(grid_values);
     const old = try cb.toFloat32(fallback, a);
     defer a.free(old);
-    try std.testing.expectEqualSlices(f32, old, result);
+    try std.testing.expectEqualSlices(f32, old, grid_values);
     // The 16x16 position grid stores an identity row for each coordinate.
     // The centre of a 3x3 output is the mean of four adjacent table rows.
     for (0..3) |y| for (0..3) |xpos| {
@@ -64778,7 +64778,7 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
         const x0: usize = xpos * 15 / 2;
         const ny: usize = if (y == 1) 2 else 1;
         const nx: usize = if (xpos == 1) 2 else 1;
-        for (result[(y * 3 + xpos) * dim ..][0..dim], 0..) |value, col| {
+        for (grid_values[(y * 3 + xpos) * dim ..][0..dim], 0..) |value, col| {
             const ry = col / 16;
             const rx = col % 16;
             const offset: f32 = if (ry >= y0 and ry < y0 + ny and rx >= x0 and rx < x0 + nx)

@@ -1433,7 +1433,7 @@ pub const Executor = struct {
             var funded: usize = 0;
             for (mixed[0..claimed.len], claimed) |row, item| {
                 const credit = row.state.packed_host_credit orelse break :covered false;
-                if (!credit.covers(policy.controller, model, .{ .context = cb.ptr, .table = cb.vtable }, row.state, item.request_id, self.access.mutex, item.query_sequence_len, cfg.vocab_size))
+                if (!credit.covers(policy.controller, model, .{ .context = cb.ptr, .table = cb.vtable }, row.state, item.request_id orelse break :covered false, self.access.mutex, item.query_sequence_len, cfg.vocab_size))
                     break :covered false;
                 funded = try std.math.add(usize, funded, credit.plan.bytes);
             }
