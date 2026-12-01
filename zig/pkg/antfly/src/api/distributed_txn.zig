@@ -1292,9 +1292,18 @@ pub const DagVotePlanner = struct {
     plan: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, db_mod.types.DagDomainPrepare) anyerror!db_mod.types.DagDomainPrepare,
 };
 
+// The data runtime and API kernel compile separately. Encode errors in the
+// owning component before returning across a configured callback.
+const dag_port_abi = @import("kernel_abi.zig");
+const DagPortStatus = dag_port_abi.Status;
+
+fn checkDagPort(status: DagPortStatus) !void {
+    if (!status.isOk()) return dag_port_abi.errorFromStatus(status);
+}
+
 pub const DagOwnerDiscovery = struct {
     ptr: *anyopaque,
-    discover: *const fn (*anyopaque, std.mem.Allocator, []const u8, table_catalog.AuthoritativeTableRoutingSnapshot, []const u64, db_mod.types.TxnId, db_mod.types.CancellationToken) anyerror![]const contract.DagOwnerPrepare,
+    discover: *const fn (*anyopaque, std.mem.Allocator, []const u8, table_catalog.AuthoritativeTableRoutingSnapshot, []const u64, db_mod.types.TxnId, db_mod.types.CancellationToken, *[]const contract.DagOwnerPrepare) DagPortStatus,
 
     pub const Request = struct {
         port: ?DagOwnerDiscovery,
@@ -1306,14 +1315,14 @@ pub const DagOwnerDiscovery = struct {
 pub const ExternalDagPreparation = struct {
     ptr: *anyopaque,
     discover: ?DagOwnerDiscovery = null,
-    seal: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void,
-    plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant) anyerror![]const db_mod.types.DagDomainPrepare,
+    seal: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) DagPortStatus,
+    plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant, *[]const db_mod.types.DagDomainPrepare) DagPortStatus,
 };
 
 pub const DagSourceResolver = struct {
     ptr: *anyopaque,
-    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) anyerror!void,
-    abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) anyerror!void = null,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, []const ExternalParticipant) DagPortStatus,
+    abort_generated: ?*const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64, bool) DagPortStatus = null,
 };
 
 pub const ExecuteOptions = struct {
@@ -1906,7 +1915,7 @@ const ExternalFanoutTask = struct {
                         intent = .{ .external_decision_owner = owner, .schema_version = intent.schema_version };
                     }
                     const domains = dag.domains;
-                    intent.dag_domains = try port.plan(port.ptr, a, p, record.identity.txn_id, record.participants);
+                    try checkDagPort(port.plan(port.ptr, a, p, record.identity.txn_id, record.participants, &intent.dag_domains));
                     if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
                     for (intent.dag_domains, domains) |vote, domain| {
                         if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
@@ -1919,7 +1928,7 @@ const ExternalFanoutTask = struct {
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
                 if (intent.dag_source_provisional) {
                     const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
-                    try port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp);
+                    try checkDagPort(port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp));
                 }
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{
@@ -1933,14 +1942,14 @@ const ExternalFanoutTask = struct {
                     if (p.dag) |dag| if (dag.publication_upload != null) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
                         const abort = port.abort_generated orelse return error.GraphConstraintNotReady;
-                        return abort(port.ptr, a, p, record.identity.txn_id, owner, record.decision.?.version, record.decision.?.graph_cycle);
+                        return checkDagPort(abort(port.ptr, a, p, record.identity.txn_id, owner, record.decision.?.version, record.decision.?.graph_cycle));
                     };
                 }
                 if (operation == .resolve and record.decision.?.status == .committed) {
                     const durable_source = if (p.dag) |dag| dag.capturesSource() else false;
                     if (durable_source) {
                         const port = resolver orelse return error.GraphConstraintNotReady;
-                        return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants);
+                        return checkDagPort(port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version, record.participants));
                     }
                 }
                 const request: TxnResolveRequest = .{
@@ -2621,7 +2630,8 @@ fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_ca
             if (source_groups.items.len == 0) break :owners &.{};
             const request = discovery orelse return error.GraphConstraintNotReady;
             const port = request.port orelse return error.GraphConstraintNotReady;
-            const discovered = try port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, request.cancellation);
+            var discovered: []const contract.DagOwnerPrepare = undefined;
+            try checkDagPort(port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, request.cancellation, &discovered));
             if (discovered.len == 0) return error.GraphConstraintNotReady;
             break :owners discovered;
         };

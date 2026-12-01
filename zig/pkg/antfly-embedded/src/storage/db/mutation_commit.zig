@@ -1110,6 +1110,8 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             // serialized section. These buffers are request-owned and contain no
             // mutable store state; allocating them while holding apply only extends
             // tail latency for every writer queued behind this batch.
+            var artifact_only: std.ArrayList([]const u8) = .empty;
+            defer artifact_only.deinit(preparation_alloc);
             const extracted = try preparation_alloc.alloc(mapper.ExtractedWrite, effective_req.writes.len);
             var extracted_initialized: usize = 0;
             defer {
@@ -2259,6 +2261,11 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         }
                         if (profile) |active_profile| recordProfileNs(profile, &active_profile.extract_timestamp_ns, timestamp_start_ns);
                     }
+                } else if (opts.transaction_resolution != null and relationalColumns(self) == null) {
+                    // The mapper has materialized only artifacts. Replaying the
+                    // literal intent would overwrite the existing primary row
+                    // and invalidate the graph image sealed at prepare.
+                    try artifact_only.append(preparation_alloc, write.key);
                 }
             }
             if (profile) |active_profile| {
@@ -4787,6 +4794,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .prepared_graph_effects_checked = resolution.prepared_graph_effects_checked,
                         .known_intent_keys = resolution.intent_keys,
                         .skip_all_intent_application = relationalColumns(self) != null,
+                        .skip_intent_keys = artifact_only.items,
                         .completion_writes = if (ordered_apply_receipt_write) |write| if (resolution.legacy_outcome_write) |outcome| &.{ write, outcome } else &.{write} else &.{},
                         .resolved_participant = resolution.resolved_participant,
                     },

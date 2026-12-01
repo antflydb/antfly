@@ -2857,7 +2857,9 @@ pub const TxnManager = struct {
             break :blk try document_revision_reservation.load(&read, txn_id);
         } else null;
         if (reservation) |held| {
-            if (status == .committed and (extra_batch.skip_all_intent_application or extra_batch.skip_intent_keys.len != 0)) return error.PreparedIntentRequiresMaterialization;
+            if (status == .committed and (extra_batch.skip_all_intent_application or
+                (extra_batch.skip_intent_keys.len != 0 and !extra_batch.prepared_graph_effects_checked)))
+                return error.PreparedIntentRequiresMaterialization;
             if (record.external_decision_owner) |owner| {
                 if (!(held.owner orelse return error.ExternalTransactionDecisionRequired).eql(owner)) return error.InvalidTxnRecord;
             } else if (held.owner != null or status != .aborted or record.prepared or record.intent_revision != 0) return error.ExternalTransactionDecisionRequired;
@@ -2884,7 +2886,13 @@ pub const TxnManager = struct {
             if (status == .committed) for (intent_entries) |entry| {
                 const key = entry.key[intents_prefix.len + 17 ..];
                 if (isRawMetadataIntentKey(key)) continue;
-                const assigned = (try IntentValue.decode(entry.value)).document_revision orelse return error.InvalidTxnRecord;
+                const intent = try IntentValue.decode(entry.value);
+                if (skipped_intent_keys.contains(key)) {
+                    const bytes = intent.value orelse return error.PreparedIntentRequiresMaterialization;
+                    const logical = try std.json.parseFromSliceLeaky(std.json.Value, revision_alloc, bytes, .{});
+                    if (!@import("db/document_mapper.zig").isArtifactOnlyUpdate(logical)) return error.PreparedIntentRequiresMaterialization;
+                }
+                const assigned = intent.document_revision orelse return error.InvalidTxnRecord;
                 const receipt_key = try document_revision_reservation.rowKey(revision_alloc, txn_id, key);
                 const receipt = try read.get(receipt_key);
                 if (!try document_revision_reservation.rowUsed(receipt) or try document_revision_reservation.rowVersion(receipt) != assigned) return error.InvalidTxnRecord;

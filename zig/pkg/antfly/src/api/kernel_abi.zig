@@ -52,7 +52,8 @@ pub const StatusDetail = error_abi.Detail;
 // Version 46 combines CDC capabilities with SQL native relation and shutdown contracts.
 // Version 47 adds request-forward lane reservations, peer configuration and controlled session-store routing access.
 // Version 48 adds an explicitly admitted custom SQL peer executor.
-pub const abi_version: u32 = 48;
+// Version 49 uses stable runtime statuses for DAG participant callbacks.
+pub const abi_version: u32 = 49;
 pub const statusFromError = error_abi.statusFromError;
 pub const errorFromStatus = error_abi.errorFromStatus;
 

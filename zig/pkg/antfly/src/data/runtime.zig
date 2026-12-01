@@ -16448,6 +16448,30 @@ pub const DataServer = struct {
         return self.readDagActivationControlBounded(allocator, table, cancellation, T, route, control, null);
     }
 
+    // Evidence lookups never propose a mutation. Losing the read-index owner
+    // invalidates this proof and lets the caller discover the new leader.
+    fn dagLookupError(err: anyerror) anyerror {
+        return switch (err) {
+            error.NotLeader,
+            error.LeaderUnavailable,
+            error.GroupLeaderUnavailable,
+            error.StorageReadTemporarilyUnavailable,
+            error.GenerationTransitionActive,
+            error.ConnectionRefused,
+            error.ConnectionResetByPeer,
+            error.BrokenPipe,
+            error.EndOfStream,
+            error.HttpConnectionClosing,
+            error.NetworkUnreachable,
+            error.ReadIndexTimeout,
+            error.CatalogRoutingSnapshotTimeout,
+            error.TopologyChanged,
+            => error.GraphConstraintNotReady,
+            error.ResponseTooLarge => error.GraphConstraintCapacity,
+            else => err,
+        };
+    }
+
     fn readDagActivationControlBounded(
         self: *DataServer,
         allocator: std.mem.Allocator,
@@ -16469,7 +16493,7 @@ pub const DataServer = struct {
             const group_id = route.fence.route.group_id;
             var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
             budget.cancellation = cancellation;
-            var target = (try antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader)) orelse return error.GraphConstraintNotReady;
+            var target = (antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
             defer target.deinit(allocator);
             if (target == .remote) {
                 var lane = try self.acquireDataRaftForwardLane();
@@ -16483,10 +16507,7 @@ pub const DataServer = struct {
                     .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
                     .catalog_route_fence = route.fence,
                     .relational_topology_json = json,
-                }) catch |err| switch (err) {
-                    error.ResponseTooLarge => return error.GraphConstraintCapacity,
-                    else => return err,
-                };
+                }) catch |err| return dagLookupError(err);
                 defer response.deinit(allocator);
                 try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
                 return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
@@ -16494,10 +16515,10 @@ pub const DataServer = struct {
         }
         var reads = self.read_source.source();
         reads.route_fence = route.fence;
-        var response = (try reads.lookupGroupLocal(allocator, route.fence.route.group_id, table, "", .{
+        var response = (reads.lookupGroupLocal(allocator, route.fence.route.group_id, table, "", .{
             .relational_topology_json = json,
             .cancellation = cancellation,
-        }, .read_index)) orelse return error.GraphConstraintNotReady;
+        }, .read_index) catch |err| return dagLookupError(err)) orelse return error.GraphConstraintNotReady;
         defer response.deinit(allocator);
         try chargeDagEvidenceBytes(remaining_bytes, response.json.len);
         return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
@@ -16638,9 +16659,12 @@ pub const DataServer = struct {
         return owners.toOwnedSlice(scratch);
     }
 
-    fn discoverExternalDagOwners(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cut: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot, groups: []const u64, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken) ![]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+    const DagKernelAbi = @import("../api/kernel_abi.zig");
+
+    fn discoverExternalDagOwners(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cut: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot, groups: []const u64, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken, out: *[]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare) DagKernelAbi.Status {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        return self.discoverDagOwnersForWrite(a, table, cut, groups, transaction, cancellation);
+        out.* = self.discoverDagOwnersForWrite(a, table, cut, groups, transaction, cancellation) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
     }
 
     pub fn readAcceptedDagVote(
@@ -16714,7 +16738,12 @@ pub const DataServer = struct {
 
     const DagParticipant = @import("../system_catalog/prepared_transactions.zig").Participant;
 
-    fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
+    fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) DagKernelAbi.Status {
+        sealExternalDagSourceImpl(ptr, alloc, participant, transaction, owner, version) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn sealExternalDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         const dag = participant.dag orelse return error.InvalidDagDomain;
@@ -16722,7 +16751,12 @@ pub const DataServer = struct {
             return classifyDagEvidenceError(&budget, err);
     }
 
-    fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant) ![]const antfly.db.types.DagDomainPrepare {
+    fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant, out: *[]const antfly.db.types.DagDomainPrepare) DagKernelAbi.Status {
+        out.* = planExternalDagVotesImpl(ptr, scratch, participant, transaction, participants) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn planExternalDagVotesImpl(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant) ![]const antfly.db.types.DagDomainPrepare {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         var routes: std.ArrayList(DagActivationRoute) = .empty;
         for (participants) |member| {
@@ -16772,7 +16806,12 @@ pub const DataServer = struct {
         };
     }
 
-    fn abortDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) !void {
+    fn abortDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) DagKernelAbi.Status {
+        abortDurableDagPublicationImpl(ptr, a, member, transaction, owner, version, graph_cycle) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn abortDurableDagPublicationImpl(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
@@ -16807,7 +16846,12 @@ pub const DataServer = struct {
         return .{ .ptr = self, .resolve = resolveDurableDagSource, .abort_generated = abortDurableDagPublication };
     }
 
-    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
+    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) DagKernelAbi.Status {
+        resolveDurableDagSourceImpl(ptr, alloc, table, fence, transaction, owner, commit_version, participants) catch |err| return DagKernelAbi.statusFromError(err);
+        return .ok;
+    }
+
+    fn resolveDurableDagSourceImpl(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
         if (commit_version == 0) return error.InvalidBatchRequest;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const source_route = activationRouteForFence(fence);
