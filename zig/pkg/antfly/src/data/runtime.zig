@@ -16668,6 +16668,11 @@ pub const DataServer = struct {
             const route = routes.get(domain) orelse return error.GraphConstraintNotReady;
             var change_end = change_start + 1;
             while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
+            for (source.changes[change_start..change_end]) |change| {
+                if (change.authority_namespace) |expected| {
+                    if (!std.mem.eql(u8, &expected, &route.namespace)) return error.GraphConstraintOwnerChanged;
+                }
+            }
             const saved = self.readAcceptedDagVote(scratch, table, route, transaction, domain, &remaining_bytes, budget.token()) catch |err|
                 return classifyDagEvidenceError(&budget, err);
             const vote: antfly.db.types.DagDomainPrepare = .{

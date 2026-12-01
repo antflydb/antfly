@@ -283,8 +283,13 @@ pub const PreparedSource = struct {
         const packet = try self.encode(alloc);
         defer alloc.free(packet);
         if (txn.get(&key)) |stored| {
-            if (!std.mem.eql(u8, stored, packet)) return error.GraphConstraintAttemptConflict;
-            return;
+            if (std.mem.eql(u8, stored, packet)) return;
+            if (self.hasAuthorityBindings() and std.mem.startsWith(u8, stored, legacy_magic)) {
+                const legacy = try self.encodeVersion(alloc, false, try self.encodedSizeVersion(false));
+                defer alloc.free(legacy);
+                if (std.mem.eql(u8, stored, legacy)) return;
+            }
+            return error.GraphConstraintAttemptConflict;
         } else |err| if (err != error.NotFound) return err;
         try txn.put(&key, packet);
     }
@@ -343,7 +348,9 @@ pub const PreparedSource = struct {
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
             try prepared.requireAcceptanceCoverage(txn, acceptances);
-            break :blk prepared.image();
+            var image = prepared.image();
+            if (prepared.hasAuthorityBindings()) image.authority_binding_digest = try prepared.authorityBindingDigest();
+            break :blk image;
         } else null;
         try txn.delete(&key);
         return expected;
@@ -432,7 +439,12 @@ pub const PreparedSource = struct {
         return prepared;
     }
 
-    const magic = "DAGS\x01";
+    const legacy_magic = "DAGS\x01";
+    const bound_magic = "DAGS\x02";
+
+    fn hasAuthorityBindings(self: PreparedSource) bool {
+        return self.changes.len != 0 and self.changes[0].authority_namespace != null;
+    }
     const limits: validation.Limits = .{};
     pub const max_packet_bytes = limits.bytes;
     pub const max_sources = limits.requests;
@@ -440,12 +452,22 @@ pub const PreparedSource = struct {
     /// The packet is an immutable prepare image. Its digest binds both the
     /// transaction and source namespace to the complete replacement sequence.
     pub fn encodedSize(self: PreparedSource) !usize {
-        var size: usize = magic.len + self.transaction.len + self.namespace.len + self.digest.len + 4;
+        const bound = self.hasAuthorityBindings();
+        for (self.changes) |change| {
+            if ((change.authority_namespace != null) != bound) return error.InvalidDagMutation;
+        }
+        return self.encodedSizeVersion(bound);
+    }
+
+    fn encodedSizeVersion(self: PreparedSource, bound: bool) !usize {
+        var size: usize = legacy_magic.len + self.transaction.len + self.namespace.len + self.digest.len + 4;
+        if (bound) size += self.digest.len;
         if (self.changes.len > limits.requests) return error.GraphConstraintCapacity;
         var targets_left = limits.edges;
         for (self.changes) |change| {
             const replacement = change.replacement;
             size +|= 72 +| replacement.source.len;
+            if (bound) size +|= 24;
             if (replacement.targets.len > targets_left) return error.GraphConstraintCapacity;
             targets_left -= replacement.targets.len;
             for (replacement.targets) |target| size +|= 4 +| target.len;
@@ -455,19 +477,25 @@ pub const PreparedSource = struct {
     }
 
     pub fn encode(self: PreparedSource, alloc: A) ![]u8 {
-        const size = try self.encodedSize();
+        return self.encodeVersion(alloc, self.hasAuthorityBindings(), try self.encodedSize());
+    }
+
+    fn encodeVersion(self: PreparedSource, alloc: A, bound: bool, size: usize) ![]u8 {
         try self.requireDigest();
+        const binding_digest = if (bound) try self.authorityBindingDigest() else null;
 
         const bytes = try alloc.alloc(u8, size);
         var cursor = bytes;
-        write(&cursor, magic);
+        write(&cursor, if (bound) bound_magic else legacy_magic);
         write(&cursor, &self.transaction);
         write(&cursor, &self.namespace);
         write(&cursor, &self.digest);
+        if (binding_digest) |digest| write(&cursor, &digest);
         writeCount(&cursor, self.changes.len);
         for (self.changes) |change| {
             const replacement = change.replacement;
             write(&cursor, &change.domain);
+            if (bound) write(&cursor, &change.authority_namespace.?);
             write(&cursor, &replacement.owner);
             writeCount(&cursor, replacement.source.len);
             write(&cursor, replacement.source);
@@ -494,17 +522,23 @@ pub const PreparedSource = struct {
 
     /// Arrays belong to the caller's arena. Strings borrow the pinned packet.
     pub fn decode(scratch: A, bytes: []const u8) !PreparedSource {
-        if (bytes.len > limits.bytes or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidDagAuthority;
-        var cursor = bytes[magic.len..];
+        if (bytes.len > limits.bytes) return error.InvalidDagAuthority;
+        const bound = std.mem.startsWith(u8, bytes, bound_magic);
+        if (!bound and !std.mem.startsWith(u8, bytes, legacy_magic)) return error.InvalidDagAuthority;
+        var cursor = bytes[legacy_magic.len..];
         const transaction = (try take(&cursor, 16))[0..16].*;
         const namespace = (try take(&cursor, 24))[0..24].*;
         const digest = (try take(&cursor, 32))[0..32].*;
+        const binding_digest = if (bound) (try take(&cursor, 32))[0..32].* else null;
         const count = try readCount(&cursor);
-        if (count > limits.requests or count > cursor.len / 72) return error.InvalidDagAuthority;
+        const item_minimum: usize = if (bound) 96 else 72;
+        if ((bound and count == 0) or count > limits.requests or count > cursor.len / item_minimum)
+            return error.InvalidDagAuthority;
         const changes = try scratch.alloc(BoundReplacement, count);
         var targets_left = limits.edges;
         for (changes) |*change| {
             const domain = (try take(&cursor, 32))[0..32].*;
+            const authority_namespace = if (bound) (try take(&cursor, 24))[0..24].* else null;
             const owner_id = (try take(&cursor, 32))[0..32].*;
             const source = try take(&cursor, try readCount(&cursor));
             const target_count = try readCount(&cursor);
@@ -512,11 +546,15 @@ pub const PreparedSource = struct {
             targets_left -= target_count;
             const targets = try scratch.alloc([]const u8, target_count);
             for (targets) |*target| target.* = try take(&cursor, try readCount(&cursor));
-            change.* = .{ .domain = domain, .replacement = .{ .owner = owner_id, .source = source, .targets = targets } };
+            change.* = .{ .domain = domain, .replacement = .{ .owner = owner_id, .source = source, .targets = targets }, .authority_namespace = authority_namespace };
         }
         if (cursor.len != 0) return error.InvalidDagAuthority;
         const prepared = try init(transaction, namespace, changes);
         if (!std.mem.eql(u8, &digest, &prepared.digest)) return error.GraphConstraintAttemptConflict;
+        if (binding_digest) |expected| {
+            const actual = try prepared.authorityBindingDigest();
+            if (!std.mem.eql(u8, &expected, &actual)) return error.GraphConstraintAttemptConflict;
+        }
         return prepared;
     }
 
@@ -747,4 +785,27 @@ test "DAG final graph effects retain relationship identity across publication an
     try std.testing.expectEqualStrings(installed.source, retired.source);
     try std.testing.expectEqual(@as(usize, 0), retired.targets.len);
     try std.testing.expect((try artifactReplacement(alloc, "g", "R", 8, physical, value, true)) == null);
+}
+
+test "DAG source packet retains and authenticates authority bindings" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const source = try PreparedSource.init(@splat(1), @splat(2), &.{.{
+        .domain = @splat(3),
+        .replacement = .{ .owner = @splat(4), .source = "parent", .targets = &.{"child"} },
+        .authority_namespace = @splat(5),
+    }});
+    const legacy = try source.encodeVersion(alloc, false, try source.encodedSizeVersion(false));
+    const decoded_legacy = try PreparedSource.decode(alloc, legacy);
+    try std.testing.expect(decoded_legacy.changes[0].authority_namespace == null);
+    try std.testing.expectEqual(source.digest, decoded_legacy.digest);
+
+    const packet = try source.encode(alloc);
+    const decoded = try PreparedSource.decode(alloc, packet);
+    try std.testing.expectEqualDeep(source.changes, decoded.changes);
+    try std.testing.expectEqual(try source.authorityBindingDigest(), try decoded.authorityBindingDigest());
+    // Skip the fixed header, item count, and the first domain ID.
+    packet[PreparedSource.bound_magic.len + 16 + 24 + 32 + 32 + 4 + 32] ^= 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, PreparedSource.decode(alloc, packet));
 }

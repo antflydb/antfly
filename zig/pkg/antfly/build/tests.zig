@@ -8647,6 +8647,7 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "change journal graph indexed record",
         "ordered artifact inventory graph publication",
         "db DAG staged publication preview fences upload incarnations",
+        "DAG source packet retains and authenticates authority bindings",
         "db graph projected endpoint retirement",
         "graph replay node clears",
 
