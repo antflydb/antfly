@@ -1325,6 +1325,7 @@ typedef enum termite_metal_frame_env_key {
     TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_PREFILL_FFN,
     TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_PREFILL_FFN,
     TERMITE_METAL_FRAME_DISABLE_SINGLETON_GATE_PAIR,
+    TERMITE_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE,
     TERMITE_METAL_FRAME_ENV_COUNT
 } termite_metal_frame_env_key;
 
@@ -1380,6 +1381,7 @@ static const char *const termite_metal_frame_env_names[TERMITE_METAL_FRAME_ENV_C
     "TERMITE_METAL_ENABLE_LIGHTONOCR3_PREFILL_FFN",
     "TERMITE_METAL_DISABLE_LIGHTONOCR3_PREFILL_FFN",
     "TERMITE_METAL_DISABLE_SINGLETON_GATE_PAIR",
+    "ANTFLY_INFERENCE_METAL_DISABLE_PAGED_ATTENTION_ENCODER_REUSE",
 };
 _Static_assert(TERMITE_METAL_FRAME_ENV_COUNT <= 64, "Frame policy bitset capacity");
 
@@ -1955,6 +1957,7 @@ typedef struct termite_metal_decode_runtime {
     uint64_t gated_delta_strict_columns4_calls;
     bool sum_rms_rows_seen;
     bool batched_long_paged_attention_seen;
+    uint64_t batched_paged_attention_serial_encoder_calls;
     bool strided_mrope_seen;
     BOOL lightonocr3_projections_enabled;
     BOOL lightonocr3_local_initialization_attempted;
@@ -30153,14 +30156,37 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   }
   if (table && termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
     return -1;
-  // Ending the producer encoder orders all KV seeds and Q writes before the
-  // two dispatches. Their indirect buffers are explicitly declared resident.
-  termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(
-      runtime);
-  id<MTLComputeCommandEncoder> encoder = [runtime->active_frame_cb
-      computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
-  if (encoder == nil)
-    return -1;
+  id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+  const bool borrowed = runtime->active_frame_cb.retainedReferences && encoder && encoder.dispatchType == MTLDispatchTypeSerial &&
+      !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_PAGED_ATTENTION_ENCODER_REUSE);
+  if (borrowed) {
+    // The serial encoder orders the K/V seed and Q producers, both dispatches
+    // and the downstream reader. Publish the indirect accesses to the same
+    // hazard tracker used by their direct consumers. K/V may span shuffled pages.
+    termite_metal_planned_encoder_range accesses[TERMITE_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
+    size_t n = 0;
+    if (termite_metal_planned_range_make(batch->scratch, 0, batch->scratch_bytes,
+        TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1)) return -1;
+    if (table && termite_metal_planned_range_make(table, 0, table.length,
+        TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1)) return -1;
+    for (size_t i = 0; i < batch->count; ++i) {
+      const termite_metal_lighton_attention_record *r = &batch->rows[i];
+      const size_t row_bytes = (size_t)r->params.num_heads * r->params.head_dim * sizeof(float);
+      if (termite_metal_planned_range_make(r->q, r->q_offset, row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->k, 0, r->k.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->v, 0, r->v.length, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1) ||
+          termite_metal_planned_range_make(r->output, r->output_offset, row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[n++], -1) ||
+          (r->separate_table && termite_metal_planned_range_make(r->separate_table, 0, r->separate_table.length,
+              TERMITE_METAL_PLANNED_RANGE_READ, &accesses[n++], -1))) return -1;
+    }
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, n, -1)) return -1;
+  } else {
+    // Concurrent callers retain the producer boundary before the indirect
+    // reads. Without an active scope this packet owns its encoder.
+    termite_metal_decode_runtime_close_planned_compute_encoder_for_transition(runtime);
+    encoder = [runtime->active_frame_cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
+    if (!encoder) return -1;
+  }
   [encoder useResources:resources
                   count:resource_count
                   usage:MTLResourceUsageRead | MTLResourceUsageWrite];
@@ -30173,13 +30199,14 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_reduce_pipeline));
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, heads, 1), MTLSizeMake(256, 1, 1));
-  [encoder endEncoding];
+  if (borrowed) runtime->batched_paged_attention_serial_encoder_calls += 1;
+  else [encoder endEncoding];
   const termite_metal_paged_attention_params *p = &batch->rows[longest].params;
   if (!runtime->batched_long_paged_attention_seen && p->block_count > 256u && batch->count >= 2) {
     runtime->batched_long_paged_attention_seen = true;
     if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
-      fprintf(stderr, "LIGHTONOCR3 long_paged_attention_batch=1 rows=%zu kv_tokens=%u pages=%u page_size=%u contiguous=%u\n",
-              batch->count, p->kv_tokens, p->block_count, p->page_size, p->contiguous_blocks);
+      fprintf(stderr, "LIGHTONOCR3 long_paged_attention_batch=1 rows=%zu kv_tokens=%u pages=%u page_size=%u contiguous=%u serial_encoder=%d\n",
+              batch->count, p->kv_tokens, p->block_count, p->page_size, p->contiguous_blocks, (int)borrowed);
   }
   for (size_t i = 0; i < batch->count; i++)
     batch->rows[i].owner->lightonocr3_gqa_split_calls += 1;
