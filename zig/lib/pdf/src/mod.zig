@@ -5352,6 +5352,32 @@ test "bounded render batch downsizes pages before retaining outputs" {
     try std.testing.expect(rendered.width < baseline.width or rendered.height < baseline.height);
 }
 
+test "negotiated WebP preserves the original page pixels with and without a wire ceiling" {
+    const alloc = std.testing.allocator;
+    var parsed = try reader.Reader.init(alloc, @embedFile("../testdata/two_page_text_fixture.pdf"));
+    defer parsed.deinit();
+    var baseline = try renderParsedPagePngAdaptiveWithProfileAlloc(alloc, &parsed, 1, 150, 40_000_000, 2048, .ocr);
+    defer baseline.deinit(alloc);
+    const expected = try image.png.decodeRgba(alloc, baseline.png);
+    defer alloc.free(expected.rgba);
+    for ([_]?usize{ null, 1024 * 1024 }) |limit| {
+        var batch = try renderParsedPagesBatchAlloc(alloc, &parsed, &.{.{
+            .codecs = .webp,
+            .page_number = 1,
+            .requested_dpi = 150,
+            .max_dimension = 2048,
+            .max_output_bytes = limit,
+        }}, .{ .profile = .ocr });
+        defer batch.deinit(alloc);
+        const page = batch.results[0].rendered orelse return batch.results[0].failure.?;
+        try std.testing.expectEqualStrings("image/webp", page.mime());
+        try std.testing.expectEqual(baseline.effective_dpi, page.effective_dpi);
+        const decoded = try image.webp.decodeRgba(alloc, page.encoded);
+        defer alloc.free(decoded.rgba);
+        try std.testing.expectEqualSlices(u8, expected.rgba, decoded.rgba);
+    }
+}
+
 test "bounded render batch separates requested output overflow from scratch and adapts only when permitted" {
     const alloc = std.testing.allocator;
     var parsed = try reader.Reader.init(alloc, @embedFile("../testdata/two_page_text_fixture.pdf"));
