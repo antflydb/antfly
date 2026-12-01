@@ -1292,10 +1292,10 @@ pub const DagVotePlanner = struct {
     plan: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, db_mod.types.DagDomainPrepare) anyerror!db_mod.types.DagDomainPrepare,
 };
 
-pub const DagSourceSealer = struct {
+pub const ExternalDagPreparation = struct {
     ptr: *anyopaque,
-    contains: *const fn (*anyopaque, []const u8, metadata_api.CatalogRouteFence) anyerror!bool,
-    seal: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner) anyerror!void,
+    seal: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void,
+    plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant) anyerror![]const db_mod.types.DagDomainPrepare,
 };
 
 pub const DagSourceResolver = struct {
@@ -1305,7 +1305,6 @@ pub const DagSourceResolver = struct {
 
 pub const ExecuteOptions = struct {
     dag_vote_planner: ?DagVotePlanner = null,
-    dag_source_sealer: ?DagSourceSealer = null,
     dag_source_resolver: ?DagSourceResolver = null,
     external_deadline_ns: ?u64 = null,
     completion: ?@import("completion_admission.zig").Coordinator = null,
@@ -1343,6 +1342,7 @@ const history_completion = completion_admission.Prepared;
 
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
+    dag_preparation: ?ExternalDagPreparation = null,
     dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
     admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
@@ -1659,22 +1659,11 @@ pub const ExternalPreparation = struct {
             if (Diagnostics.reported.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
-        if ((options.dag_source_sealer != null or options.dag_vote_planner != null) and identity.history_completion != null) return error.InvalidTxnRequest;
-        for (self.manifest, self.participants.items) |member, participant| {
-            if (member.dag) |dag| {
-                if (dag.role == .source) {
-                    const sealer = options.dag_source_sealer orelse return error.GraphConstraintNotReady;
-                    if (!try sealer.contains(sealer.ptr, member.table_name, member.route)) return error.TopologyChanged;
-                } else {
-                    if (options.dag_vote_planner == null or participant.dag_domains.len != dag.domains.len) return error.GraphConstraintNotReady;
-                    for (participant.dag_domains, dag.domains) |vote, domain| {
-                        if (!std.mem.eql(u8, &vote.domain, &domain)) return error.GraphConstraintAttemptConflict;
-                    }
-                }
-            } else if (options.dag_source_sealer) |sealer| {
-                if (try sealer.contains(sealer.ptr, member.table_name, member.route)) return error.GraphConstraintNotReady;
-            }
-        }
+        const has_dag_participants = for (self.manifest) |member| {
+            if (member.dag != null) break true;
+        } else false;
+        if (has_dag_participants and (identity.history_completion != null or authority.dag_preparation == null))
+            return error.GraphConstraintNotReady;
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1700,7 +1689,7 @@ pub const ExternalPreparation = struct {
             }
         } else for (record.participants) |part| if (part.sql_locks != null) return error.UnsupportedOperation;
         phase = .vote;
-        if (options.dag_vote_planner != null or options.dag_source_sealer != null) {
+        if (has_dag_participants) {
             if (record.publicationCaptureMask() != 0) return error.InvalidTxnRequest;
             try runExternalFanout(a, worker, authority, record, self, .vote_dag_source, &slots, options);
             try runExternalFanout(a, worker, authority, record, self, .vote_dag_authority, &slots, options);
@@ -1754,10 +1743,10 @@ const ExternalFanoutTask = struct {
         }
     }
 
-    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, resolver: ?DagSourceResolver, slot: *Slot) void {
+    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver, slot: *Slot) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, sealer, planner, resolver) catch |err| {
+        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, resolver) catch |err| {
             if (err == error.ExternalTransactionDecisionChanged) diagnoseDecisionFailure(operation);
             if (operation == .visibility and isTerminalVisibilityRepair(err)) {
                 slot.repair = true;
@@ -1768,7 +1757,7 @@ const ExternalFanoutTask = struct {
         slot.completed = true;
     }
 
-    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, resolver: ?DagSourceResolver) !void {
+    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, resolver: ?DagSourceResolver) !void {
         if (deadline) |limit| try ensureDecisionRecoveryDeadline(limit);
         // Explicit metadata retirement substitutes no native execution. Its
         // canonical lost-image proof was durably joined to this exact manifest.
@@ -1847,15 +1836,21 @@ const ExternalFanoutTask = struct {
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
                 if (operation == .vote_dag_authority) {
-                    const port = planner orelse return error.GraphConstraintNotReady;
-                    intent.dag_domains = try PrepareFanoutTask.planVotes(a, port, &preparation.?.participants.items[index], record.identity.txn_id);
-                } else if (sealer) |port| {
-                    intent.dag_source_provisional = try port.contains(port.ptr, p.table_name, p.route);
+                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+                    const domains = p.dag.?.domains;
+                    intent.dag_domains = try port.plan(port.ptr, a, p, record.identity.txn_id, record.participants);
+                    if (intent.dag_domains.len != domains.len) return error.GraphConstraintAttemptConflict;
+                    for (intent.dag_domains, domains) |vote, domain| {
+                        if (!std.mem.eql(u8, &vote.domain, &domain) or !std.mem.eql(u8, &vote.attempt.transaction, &record.identity.txn_id))
+                            return error.GraphConstraintAttemptConflict;
+                    }
+                } else if (p.dag) |dag| {
+                    intent.dag_source_provisional = dag.role == .source;
                 }
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
                 if (intent.dag_source_provisional) {
-                    const port = sealer.?;
-                    try port.seal(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner);
+                    const port = authority.dag_preparation orelse return error.GraphConstraintNotReady;
+                    try port.seal(port.ptr, a, p, record.identity.txn_id, owner, record.identity.begin_timestamp);
                 }
             },
             .activate => try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{
@@ -1901,8 +1896,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .vote => record.votes,
         .vote_dag_source, .vote_dag_authority => mask: {
             var mask = record.votes;
-            for (preparation.?.participants.items, 0..) |participant, i| {
-                const is_authority = participant.dag_domains.len != 0;
+            for (record.participants, 0..) |participant, i| {
+                const is_authority = if (participant.dag) |dag| dag.role == .authority else false;
                 if (is_authority != (operation == .vote_dag_authority)) mask |= @as(u64, 1) << @intCast(i);
             }
             break :mask mask;
@@ -1935,8 +1930,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         for (start..end) |i| {
             if (skip & (@as(u64, 1) << @intCast(i)) != 0) continue;
             if (options.fanout_io) |io| {
-                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i]);
-            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i]);
+                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
+            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
     }

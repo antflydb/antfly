@@ -9227,6 +9227,7 @@ pub const DataServer = struct {
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
         // Reuse the Raft host's transport unless the caller supplied one.
+        if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
         if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
@@ -16392,38 +16393,34 @@ pub const DataServer = struct {
         }, cancellation);
     }
 
-    pub const DagSourceSealing = struct {
-        server: *DataServer,
-        table: []const u8,
-        source_routes: []const DagActivationRoute,
-        commit_version: u64,
-        cancellation: antfly.db.types.CancellationToken = .none,
+    const DagParticipant = @import("../system_catalog/prepared_transactions.zig").Participant;
 
-        pub fn sealer(self_seal: *@This()) @import("../api/distributed_txn.zig").DagSourceSealer {
-            return .{ .ptr = self_seal, .contains = contains, .seal = seal };
+    fn sealExternalDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        try self.sealDagSourceOnRoute(alloc, participant.table_name, activationRouteForFence(participant.route), transaction, owner, version, .none);
+    }
+
+    fn planExternalDagVotes(ptr: *anyopaque, scratch: std.mem.Allocator, participant: DagParticipant, transaction: antfly.db.types.TxnId, participants: []const DagParticipant) ![]const antfly.db.types.DagDomainPrepare {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var routes: std.ArrayList(DagActivationRoute) = .empty;
+        for (participants) |member| {
+            const dag = member.dag orelse continue;
+            if (dag.role == .source and member.route.table_id == participant.route.table_id)
+                try routes.append(scratch, activationRouteForFence(member.route));
         }
-
-        fn find(self_seal: *@This(), table: []const u8, fence: antfly.metadata_api.CatalogRouteFence) !?DagActivationRoute {
-            if (!std.mem.eql(u8, table, self_seal.table)) return null;
-            for (self_seal.source_routes) |route| {
-                if (route.fence.route.group_id != fence.route.group_id) continue;
-                if (!std.meta.eql(route.fence.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
-                return route;
+        std.mem.sort(DagActivationRoute, routes.items, {}, struct {
+            fn less(_: void, left: DagActivationRoute, right: DagActivationRoute) bool {
+                return std.mem.order(u8, &left.namespace, &right.namespace) == .lt;
             }
-            return null;
-        }
-
-        fn contains(ptr: *anyopaque, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence) !bool {
-            const self_seal: *@This() = @ptrCast(@alignCast(ptr));
-            return (try self_seal.find(table, fence)) != null;
-        }
-
-        fn seal(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner")) !void {
-            const self_seal: *@This() = @ptrCast(@alignCast(ptr));
-            const route = (try self_seal.find(table, fence)) orelse return error.TopologyChanged;
-            return self_seal.server.sealDagSourceOnRoute(alloc, table, route, transaction, owner, self_seal.commit_version, self_seal.cancellation);
-        }
-    };
+        }.less);
+        const authority_route = activationRouteForFence(participant.route);
+        const domains = (participant.dag orelse return error.InvalidDagDomain).domains;
+        const sources = try self.readDagVoteSources(scratch, participant.table_name, transaction, routes.items, .none);
+        const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
+        for (domains, votes) |domain, *vote|
+            vote.* = try self.planDagAuthorityVoteFromSources(scratch, participant.table_name, authority_route, domain, transaction, sources, .none);
+        return votes;
+    }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
         return .{ .ptr = self, .resolve = resolveDurableDagSource };
@@ -16560,10 +16557,14 @@ pub const DataServer = struct {
         source_routes: []const DagActivationRoute,
         cancellation: antfly.db.types.CancellationToken,
     ) !antfly.db.types.DagDomainPrepare {
+        const sources = try self.readDagVoteSources(scratch, table_name, transaction, source_routes, cancellation);
+        return self.planDagAuthorityVoteFromSources(scratch, table_name, route, domain, transaction, sources, cancellation);
+    }
+
+    fn readDagVoteSources(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, transaction: antfly.db.types.TxnId, source_routes: []const DagActivationRoute, cancellation: antfly.db.types.CancellationToken) ![]DagSourceEffects.PreparedSource {
         const Source = DagSourceEffects.PreparedSource;
         if (source_routes.len == 0) return error.InvalidDagMutation;
         if (source_routes.len > Source.max_sources) return error.GraphConstraintCapacity;
-        try route.validate();
         var previous: ?[24]u8 = null;
         for (source_routes) |source_route| {
             try source_route.validate();
@@ -16578,6 +16579,10 @@ pub const DataServer = struct {
         for (sources, source_routes) |*source, source_route| {
             source.* = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, null, &remaining_bytes, cancellation) orelse return error.GraphConstraintNotReady;
         }
+        return sources;
+    }
+
+    fn planDagAuthorityVoteFromSources(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, route: DagActivationRoute, domain: DagAuthority.Digest, transaction: antfly.db.types.TxnId, sources: []const DagSourceEffects.PreparedSource, cancellation: antfly.db.types.CancellationToken) !antfly.db.types.DagDomainPrepare {
         const effects = try DagSourceEffects.mergePreparedSources(scratch, domain, transaction, sources);
         const revision = try self.readDagAuthorityRevision(scratch, table_name, route, domain, cancellation);
         return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, effects.versions, effects.replacements);

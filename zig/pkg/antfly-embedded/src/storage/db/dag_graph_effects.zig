@@ -516,6 +516,7 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
     var replacements: std.ArrayList(Replacement) = .empty;
     errdefer replacements.deinit(alloc);
     const limits: validation.Limits = .{};
+    if (sources.len == 0) return error.InvalidDagMutation;
     if (sources.len > PreparedSource.max_sources) return error.GraphConstraintCapacity;
     var remaining_changes = limits.requests;
     var remaining_targets = limits.edges;
@@ -547,10 +548,9 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
             try replacements.append(alloc, change.replacement);
         }
     }
-    if (replacements.items.len == 0) return error.InvalidDagMutation;
     std.mem.sort(Replacement, replacements.items, {}, lessThan);
-    for (replacements.items[1..], replacements.items[0 .. replacements.items.len - 1]) |next, prior| {
-        if (!lessThan({}, prior, next)) return error.InvalidDagMutation;
+    for (replacements.items, 0..) |next, index| {
+        if (index != 0 and !lessThan({}, replacements.items[index - 1], next)) return error.InvalidDagMutation;
     }
     return .{ .versions = versions.finalResult(), .replacements = try replacements.toOwnedSlice(alloc) };
 }
