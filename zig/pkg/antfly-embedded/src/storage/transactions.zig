@@ -759,6 +759,7 @@ pub const MutationExtraBatch = struct {
     publication_prepare_sink: ?@import("publication_prepare_sink.zig").Sink = null,
     dag_source: ?DagPreparedSource = null,
     dag_source_provisional: bool = false,
+    dag_source_input_digest: ?dag.Digest = null,
     document_revision_scope: ?document_revision_reservation.Scope = null,
     document_revision_references: []const document_revision_reservation.Reference = &.{},
     external_decision_owner: ?ExternalDecisionOwner = null,
@@ -1732,13 +1733,22 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
+        const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
         if (extra_batch.dag_source_provisional) {
-            if (!first_prepare or record.external_decision_owner == null or record.native_pin != null or
+            const digest = extra_batch.dag_source_input_digest orelse return error.InvalidTxnRecord;
+            if (record.external_decision_owner == null or record.native_pin != null or
                 extra_batch.dag_source != null or extra_batch.dag_prepare != null or extra_batch.publication_capture != null or
                 extra_batch.replication_prepare != null or extra_batch.completion_owner != null)
                 return error.InvalidTxnRecord;
+            if (record.dag_source_required) {
+                const actual = try self.getAlloc(self.alloc, &source_input_key);
+                defer self.alloc.free(actual);
+                if (!std.mem.eql(u8, actual, &digest)) return error.GraphConstraintAttemptConflict;
+                return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, null, null);
+            }
+            if (!first_prepare) return error.GraphConstraintAttemptConflict;
             record.dag_source_required = true;
-        } else if (record.dag_source_required) return error.GraphConstraintAttemptConflict;
+        } else if (record.dag_source_required or extra_batch.dag_source_input_digest != null) return error.GraphConstraintAttemptConflict;
         if (extra_batch.dag_source) |source| {
             if (!first_prepare or !std.mem.eql(u8, &source.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
         }
@@ -2050,6 +2060,8 @@ pub const TxnManager = struct {
         try appendOwnedBytes(self.alloc, &write_vals, record_value);
         try writes.append(self.alloc, .{ .key = &record_key, .value = record_value });
 
+        if (extra_batch.dag_source_input_digest != null)
+            try writes.append(self.alloc, .{ .key = &source_input_key, .value = &extra_batch.dag_source_input_digest.? });
         const intent_keys_key = makeSidecarKey(intent_admission_prefix, txn_id);
         const intent_keys_value = try self.alloc.alloc(u8, 32);
         std.mem.writeInt(u64, intent_keys_value[0..8], admission.count, .little);
@@ -5568,6 +5580,7 @@ pub const TxnManager = struct {
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
+            if (resolve.required) try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
             if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image|
                 try raw_batch.setDagSourceImage(image);
         };
@@ -5631,9 +5644,11 @@ pub const TxnManager = struct {
 };
 
 const DagPreparedSource = @import("db/dag_graph_effects.zig").PreparedSource;
+const dag_source_input_prefix = "\x00\x00__txn_dag_source_input__:";
 const dag_domains_prefix = "\x00\x00__txn_dag_domains__:";
 pub fn isDagAuthorityKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, dag_domains_prefix) or
+    return std.mem.startsWith(u8, key, dag_source_input_prefix) or
+        std.mem.startsWith(u8, key, dag_domains_prefix) or
         std.mem.startsWith(u8, key, DagPreparedSource.storage_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:dag-");
 }
@@ -10650,7 +10665,9 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     const provisional_id: TxnId = @splat(10);
     const owner: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
     try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(provisional_id, 400, 410, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
-    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true });
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(2) }));
     try std.testing.expectError(error.GraphConstraintNotReady, manager.activateExternalDecision(provisional_id, owner, .{}));
     const source = try DagPreparedSource.init(provisional_id, namespace, &.{});
     const revision = (try manager.loadTransactionRecord(provisional_id)).intent_revision;
