@@ -86,6 +86,7 @@ pub fn validatePublicConfig(alloc: Allocator, cfg: types.EnrichmentConfig) !void
     if (cfg.field.len == 0 and cfg.template.len == 0 and !consumes_asset_artifact)
         return error.InvalidEnrichmentConfig;
     if (cfg.execution) |execution| {
+        if (execution.max_encoded_bytes_per_attachment == 0) return error.InvalidEnrichmentExecutionConfig;
         if (execution.batch_items) |items| if (items == 0)
             return error.InvalidEnrichmentExecutionConfig;
         if (execution.batch_bytes) |bytes| if (bytes == 0)

@@ -46333,6 +46333,15 @@ components:
           minimum: 1
           format: uint64
           description: Approximate maximum source bytes to process in one batch for this operation.
+        max_encoded_bytes_per_attachment:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          format: uint64
+          minimum: 1
+          description: Maximum encoded bytes in one inline media attachment before wire framing or base64.
+            Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
+            adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
+            retain their own budgets. Changing this setting preserves accepted artifacts.
         max_document_pages:
           x-go-type-skip-optional-pointer: true
           type: integer
