@@ -1693,6 +1693,52 @@ pub const TransactionParticipant = struct {
     const magic = "DAGP\x02";
     const max_packet_bytes = 64 * 1024 * 1024;
 
+    pub const accepted_prefix = "\x00\x00__metadata__:dag-accepted-vote:";
+
+    fn acceptedKey(transaction: TransactionId, domain_id: Digest) [accepted_prefix.len + 16 + 32]u8 {
+        return accepted_prefix.* ++ transaction ++ domain_id;
+    }
+
+    pub const AcceptedVote = struct {
+        receipt: Receipt,
+        epoch: u64,
+        base_revision: u64,
+        versions: Digest,
+        replacements: []const Contributions.Replacement,
+    };
+
+    /// Recover the original candidate and replacements after authority
+    /// resolution has retired the temporary reservation.
+    pub fn readAcceptedVote(scratch: A, txn: anytype, transaction: TransactionId, domain_id: Digest) !?AcceptedVote {
+        const raw = txn.get(&acceptedKey(transaction, domain_id)) catch |err| if (err == error.NotFound) return null else return err;
+        if (raw.len > max_packet_bytes + 80) return error.InvalidDagAuthority;
+        var packet: Packet = .{ .remaining = try scratch.dupe(u8, raw) };
+        const epoch = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);
+        const revision = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);
+        const attempt: Attempt = .{
+            .transaction = transaction,
+            .id = (try packet.take(32))[0..32].*,
+            .candidate = (try packet.take(32))[0..32].*,
+        };
+        const versions = (try packet.take(32))[0..32].*;
+        const replacements = try packet.decode(scratch);
+        if (packet.remaining.len != 0 or epoch == 0) return error.InvalidDagAuthority;
+        try Contributions.requireCandidate(.{ .domain = domain_id, .owner_epoch = epoch, .revision = revision, .attempt = attempt }, versions, replacements);
+        const receipt = try Storage.requireAccepted(txn, domain_id, revision, attempt);
+        return .{ .receipt = receipt, .epoch = epoch, .base_revision = revision, .versions = versions, .replacements = replacements };
+    }
+
+    fn stageAcceptedVote(alloc: A, txn: anytype, token: Token, payload: []const u8) !void {
+        var header: [80]u8 = undefined;
+        std.mem.writeInt(u64, header[0..8], token.owner_epoch, .big);
+        std.mem.writeInt(u64, header[8..16], token.revision, .big);
+        header[16..48].* = token.attempt.id;
+        header[48..80].* = token.attempt.candidate;
+        const record = try std.mem.concat(alloc, u8, &.{ &header, payload });
+        defer alloc.free(record);
+        try txn.put(&acceptedKey(token.attempt.transaction, token.domain), record);
+    }
+
     fn key(domain_id: Digest) [prefix.len + 32]u8 {
         return prefix.* ++ domain_id;
     }
@@ -1720,6 +1766,14 @@ pub const TransactionParticipant = struct {
     /// its acknowledgement to the same write transaction. An unknown decision
     /// must leave the reservation untouched.
     pub fn resolve(alloc: A, txn: anytype, domain_id: Digest, epoch: u64, attempt: Attempt, outcome: Outcome) !Receipt {
+        return resolveInternal(alloc, txn, domain_id, epoch, attempt, outcome, false);
+    }
+
+    pub fn resolveRetainingVote(alloc: A, txn: anytype, domain_id: Digest, epoch: u64, attempt: Attempt, outcome: Outcome) !Receipt {
+        return resolveInternal(alloc, txn, domain_id, epoch, attempt, outcome, true);
+    }
+
+    fn resolveInternal(alloc: A, txn: anytype, domain_id: Digest, epoch: u64, attempt: Attempt, outcome: Outcome, retain_vote: bool) !Receipt {
         const state = try Storage.load(txn, domain_id);
         if (state.owner_epoch != epoch) return error.GraphConstraintOwnerChanged;
         if (try Storage.readReceipt(txn, domain_id, attempt)) |receipt| {
@@ -1739,12 +1793,15 @@ pub const TransactionParticipant = struct {
                 var arena = std.heap.ArenaAllocator.init(alloc);
                 defer arena.deinit();
                 const scratch = arena.allocator();
-                var packet: Packet = .{ .remaining = try scratch.dupe(u8, raw) };
+                const owned_raw = try scratch.dupe(u8, raw);
+                var packet: Packet = .{ .remaining = owned_raw };
                 const header = try packet.take(magic.len);
                 const legacy = std.mem.eql(u8, header, legacy_magic);
                 if (!legacy and !std.mem.eql(u8, header, magic)) return error.InvalidDagAuthority;
                 const versions = (try packet.take(32))[0..32].*;
                 const replacements = try packet.decode(scratch);
+                const vote_payload = owned_raw[magic.len .. owned_raw.len - packet.remaining.len];
+                if (retain_vote) try stageAcceptedVote(scratch, txn, token, vote_payload);
                 if (legacy) {
                     if (packet.remaining.len != 0) return error.InvalidDagAuthority;
                     break :blk try Contributions.accept(scratch, txn, token, versions, replacements);

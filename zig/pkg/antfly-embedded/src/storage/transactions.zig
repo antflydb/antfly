@@ -2636,7 +2636,7 @@ pub const TxnManager = struct {
             }, .ticket = ticket };
         }
 
-        const dag_batch: ?DagBatch = if (record.dag_prepared) .{ .resolve = .{ .id = txn_id, .status = status } } else null;
+        const dag_batch: ?DagBatch = if (record.dag_prepared) .{ .resolve = .{ .id = txn_id, .status = status, .retain_vote = record.external_decision_owner != null } } else null;
         record.dag_prepared = false;
 
         // Scan all intents for this txn
@@ -5119,6 +5119,23 @@ pub const TxnManager = struct {
         try deletes.append(self.alloc, &completion_admission_key);
         try deletes.appendSlice(self.alloc, &.{ &record_key, &participant_key, &resolved_key, &hot_standby_batch_key, &hot_standby_replay_key, &intent_keys_key, &schema_lease_key });
         try deletes.appendSlice(self.alloc, extra_batch.deletes);
+        const accepted_prefix = dag.TransactionParticipant.accepted_prefix.* ++ txn_id;
+        var accepted_keys: [max_dag_domains_per_participant][accepted_prefix.len + 32]u8 = undefined;
+        if (record.external_decision_owner != null and record.status == .committed) {
+            var scan = try self.store.beginCurrentScan();
+            defer scan.abort();
+            var cursor = try scan.openCursor();
+            defer cursor.close();
+            var entry = try cursor.seekAtOrAfter(&accepted_prefix);
+            var count: usize = 0;
+            while (entry) |row| : (entry = try cursor.next()) {
+                if (!std.mem.startsWith(u8, row.key, &accepted_prefix)) break;
+                if (row.key.len != accepted_keys[0].len or count == accepted_keys.len) return error.InvalidTxnRecord;
+                @memcpy(&accepted_keys[count], row.key);
+                try deletes.append(self.alloc, &accepted_keys[count]);
+                count += 1;
+            }
+        }
         const member_prefix = makeSidecarKey(participant_index_prefix, txn_id);
         const resolution_prefix = makeSidecarKey(resolved_index_prefix, txn_id);
         const members = try self.scanPrefix(self.alloc, &member_prefix);
@@ -5548,7 +5565,7 @@ pub const TxnManager = struct {
                 if (prepare.payload) |payload| try stageDagPrepare(self.alloc, batch, prepare.id, payload);
             },
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
-            .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
+            .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
             if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image|
@@ -5625,7 +5642,7 @@ const max_dag_domains_per_participant = 64;
 const DagBatch = union(enum) {
     prepare: struct { id: TxnId, payload: ?DagPrepare, source: ?DagPreparedSource, changes_sources: bool, first_prepare: bool, source_provisional: bool },
     repeat_vote: struct { id: TxnId, payload: DagPrepare },
-    resolve: struct { id: TxnId, status: TxnStatus },
+    resolve: struct { id: TxnId, status: TxnStatus, retain_vote: bool },
 };
 
 const dag_vote_magic = "DAGV\x01";
@@ -5678,7 +5695,7 @@ fn requireSameDagVote(batch: *backend_erased.Batch, id: TxnId, prepare: DagPrepa
     }
 }
 
-fn stageDagResolution(alloc: Allocator, batch: *backend_erased.Batch, id: TxnId, status: TxnStatus) !void {
+fn stageDagResolution(alloc: Allocator, batch: *backend_erased.Batch, id: TxnId, status: TxnStatus, retain_vote: bool) !void {
     const key = makeSidecarKey(dag_domains_prefix, id);
     const raw = batch.get(&key) catch |err| {
         if (err == error.NotFound) return error.InvalidTxnRecord;
@@ -5709,7 +5726,10 @@ fn stageDagResolution(alloc: Allocator, batch: *backend_erased.Batch, id: TxnId,
         if (!legacy and (!std.mem.eql(u8, row[32..64], &token.attempt.id) or
             !std.mem.eql(u8, row[64..96], &token.attempt.candidate) or
             std.mem.readInt(u64, row[96..104], .big) != token.revision)) return error.GraphConstraintAttemptConflict;
-        _ = try dag.TransactionParticipant.resolve(alloc, batch, domain, state.owner_epoch, token.attempt, outcome);
+        _ = if (retain_vote)
+            try dag.TransactionParticipant.resolveRetainingVote(alloc, batch, domain, state.owner_epoch, token.attempt, outcome)
+        else
+            try dag.TransactionParticipant.resolve(alloc, batch, domain, state.owner_epoch, token.attempt, outcome);
     }
     try batch.delete(&key);
 }
@@ -11247,6 +11267,12 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
                 var read = try store.beginReadTxn();
                 defer read.abort();
                 if (status == .committed) {
+                    var archive = std.heap.ArenaAllocator.init(a);
+                    defer archive.deinit();
+                    const recovered = (try dag.TransactionParticipant.readAcceptedVote(archive.allocator(), &read, id, domain)).?;
+                    try std.testing.expectEqual(vote.attempt, recovered.receipt.attempt);
+                    try std.testing.expectEqual(vote.producer_versions, recovered.versions);
+                    try std.testing.expectEqual(vote.revision, recovered.base_revision);
                     try std.testing.expect(try TxnManager.isResolvedDagSource(&read, id, owner, 50));
                     try std.testing.expectError(TxnError.DecisionConflict, TxnManager.isResolvedDagSource(&read, id, owner, 51));
                     var stale_owner = owner;
