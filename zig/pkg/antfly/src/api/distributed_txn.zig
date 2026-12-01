@@ -2939,7 +2939,12 @@ fn executeMultiTableCommitOnce(
             if (@import("dag_errors.zig").classify(err)) |reason| {
                 abort_on_error = false;
                 try abortParticipantsWithOptions(alloc, worker, txn_id, commit_version, participants.items, participant_ids, participants.items.len, fanout_slots, options);
-                return reason;
+                return switch (reason) {
+                    error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
+                    error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
+                    error.GraphConstraintNotReady, error.GraphConstraintBusy => error.TransactionPrepareAbortedGraphUnavailable,
+                    else => reason,
+                };
             }
             switch (err) {
                 error.IntentConflict, error.VersionConflict, error.UniqueConstraintViolation, error.ForeignKeyParentMissing, error.ForeignKeyReferenced => {
@@ -8843,7 +8848,13 @@ fn consumerTests() type {
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;
                 recorder.resolves.clearRetainingCapacity();
-                const expected = if (failure == error.RowPolicyDenied) error.TransactionPrepareAbortedRowPolicyDenied else failure;
+                const expected = switch (failure) {
+                    error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
+                    error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
+                    error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
+                    error.GraphConstraintNotReady => error.TransactionPrepareAbortedGraphUnavailable,
+                    else => failure,
+                };
                 try std.testing.expectError(expected, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
