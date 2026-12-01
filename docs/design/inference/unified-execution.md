@@ -3476,3 +3476,38 @@ The [closure audit](#issue-closure-audit) distinguishes declared execution
 from observation of dynamic CUDA recipes, specialized regions outside
 whole-frame Metal coverage, and opaque provider imports. Each physical
 qualification result above applies to the revision named with it.
+
+### Production cutover at `ce67da2d3c`
+
+| Serving path | What the numerical implementation now consumes | Boundary |
+| --- | --- | --- |
+| LightOnOCR and Qwen vision preparation | The Pillow resampler emits RGB8 and normalization writes directly into merge-major patch rows. The intermediate raster uses three bytes per pixel instead of twelve. CUDA prompt admission computes feature publication and the maximum pinned patch upload from the same resized geometry. | Each image keeps its own size, pixel and prompt limits. The model loader still consumes its tokenizer. Unmanaged reader admission rereads current task and MIME metadata. |
+| CUDA vision and recurrent decode | Ordinary vision attention shares a three-plane QKV split and the available output projection epilogue. Grouped vision writes pages into one batch allocation. A private unit-scale F32 prompt receives visual spans directly. Unbatched recurrent convolution and its live core share one scratch layout. | Unit-scale, shape, provider and storage ownership checks precede writes. Cached gates with overlapping lifetimes retain a separate core range. Reduced-precision vision and the optional external BF16 prefill library are separate numerical choices. |
+| Metal stateful attention | Eligible ordinary paged decode and prefill write directly into final batch rows. The graph executor can also supply an actual output range while the original K/V owner writes its pages and advances its layer cursor. | The destination must belong to the right runtime and be disjoint from live inputs and K/V. A foreign result can still require copying. Private MPS scratch has no published address contract. |
+| Imported encoder and decoder | A GPU full-prefix decoder can keep logits resident even when the encoder returns host memory. The task reads a selected row or a token. T5's strict greedy selection reads the winner and first logit with one completion wait. Shape-only lexical captures can release the encoder payload on the cached branch. | Payload captures retain the encoder. Host-only decoder ABIs still return host rows. A CUDA reduction whose sentinel cannot distinguish a real winner falls back to the existing resident row without rerunning the decoder. |
+
+The earlier latency tables describe the pre-cutover executable. A subsequent
+fixed-affinity native CUDA repeat on that executable passed both same-build
+controls for Inkling short text and the two image requests. Control/candidate
+medians were 280.57/279.61, 374.74/372.88 and 374.07/373.39 ms, respectively.
+
+The next cutover passes the admitted prompt text and token IDs into direct,
+cohort, continuous and PJRT generation. A request borrows them while its
+preparation owner is alive. A changed grammar suffix or token limit triggers
+a fresh encode. CUDA uploads spatial image patches once and expands the
+temporal plane on-device for the original Conv3D weights. The GB10 16/16-head
+prefill uses the parallel F32 recurrence prefix. Other device profiles retain
+their existing selection.
+
+Singleton EmbeddingGemma 2 CUDA audio can now admit hidden rows and validity
+without a segment-start input. The declared and observed schedules preserve
+unsegmented attention and convolution. Metal reports actual destination
+offers, uses and declines separately for chunk-local, eager and slot-bound
+outputs in completed partitions.
+
+On GB10 at `8e26624ad7`, the released LightOnOCR invoice passed, along with
+220 other focused checks. Fifteen selected checks skipped and one imported
+encoder/decoder test failed because its fixture supplied a raw admission
+controller to a bank requiring a retained domain. The follow-up fixture
+binds the physical sessions to the same kind of domain as the serving manager
+and checks for a zero balance after retirement.

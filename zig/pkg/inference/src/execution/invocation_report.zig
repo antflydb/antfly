@@ -115,6 +115,7 @@ pub const Report = struct {
     /// A compatibility reason is not a numerical fallback or a quota grant.
     payload_admission_coverage: ?PayloadAdmissionCoverage = null,
     metal_region_policy: ?MetalRegionPolicy = null,
+    metal_command_destinations: ?@import("stats.zig").MetalCommandDestinations = null,
     metal_serial_workspace: ?@import("runtime_observation.zig").SerialWorkspaceObservation = null,
     cuda_audio_workspace: ?@import("runtime_observation.zig").CudaAudioWorkspace = null,
     cuda_vendor_convolution: ?@import("runtime_observation.zig").CudaVendorConvolution = null,
@@ -206,6 +207,9 @@ pub const Report = struct {
             };
             if (program.prepared_payload_coverage) |coverage| report.payload_admission_coverage = .{ .scope = .corresponding_program_last_finished_frame_prepared_metadata, .value = coverage };
             if (program.metal_region_policy_observed) report.metal_region_policy = MetalRegionPolicy.init(program);
+            const destinations = program.metal_command_destinations;
+            if (destinations.chunk_local != null or destinations.eager_arena != null or destinations.slot_bound_pool != null)
+                report.metal_command_destinations = destinations;
             report.assigned_regions = program.assigned_regions;
             report.owned_program_fallbacks = ProgramFallbacks.init(program);
             report.program_output_copies = .{ .total_owned = program.graph_output_owned_copies, .planned_literal = program.planned_literal_output_copies, .opaque_metal_graph_output = program.opaque_graph_output_copies };

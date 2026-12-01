@@ -1090,16 +1090,15 @@ pub fn openGemma4FinalChannelForGrammar(
     allocator: std.mem.Allocator,
     prompt: []const u8,
 ) ![]u8 {
+    return std.mem.concat(allocator, u8, &.{ prompt, try gemma4GrammarSuffix(prompt) });
+}
+
+fn gemma4GrammarSuffix(prompt: []const u8) ![]const u8 {
     const trimmed = std.mem.trimEnd(u8, prompt, &std.ascii.whitespace);
-    if (canonicalGemma4Prompt(prompt)) |private| {
-        if (std.mem.endsWith(u8, trimmed, gemma4_thought_channel_prompt_suffix)) return allocator.dupe(u8, prompt);
-        // Close an empty thought block before the grammar's first public token.
-        return std.mem.concat(allocator, u8, &.{ prompt, if (private) "<channel|>" else "<|channel>thought\n<channel|>" });
-    }
-    if (std.mem.endsWith(u8, trimmed, gemma4_final_channel_prompt_suffix)) {
-        return allocator.dupe(u8, prompt);
-    }
-    return error.GrammarRequiresGemma4ChannelPrompt;
+    if (std.mem.endsWith(u8, trimmed, gemma4_thought_channel_prompt_suffix) or
+        std.mem.endsWith(u8, trimmed, gemma4_final_channel_prompt_suffix)) return "";
+    const private = canonicalGemma4Prompt(trimmed) orelse return error.GrammarRequiresGemma4ChannelPrompt;
+    return if (private) "<channel|>" else gemma4_thought_channel_prompt_suffix;
 }
 
 fn finalChannelContentStart(token_ids: []const i64, marker_id: ?i32) ?usize {
@@ -3044,8 +3043,9 @@ pub const NativeGenerationPipeline = struct {
             prompt = try formatMessages(allocator, messages);
         }
         defer if (!prompt_borrowed) allocator.free(prompt);
-        if (grammar_opens_public_final_channel) {
-            const public_prompt = try openGemma4FinalChannelForGrammar(allocator, prompt);
+        const grammar_suffix = if (grammar_opens_public_final_channel) try gemma4GrammarSuffix(prompt) else "";
+        if (grammar_suffix.len != 0) {
+            const public_prompt = try std.mem.concat(allocator, u8, &.{ prompt, grammar_suffix });
             if (!prompt_borrowed) allocator.free(prompt);
             prompt = public_prompt;
             prompt_borrowed = false;
@@ -3151,7 +3151,7 @@ pub const NativeGenerationPipeline = struct {
         // Reuse the caller's pre-encode only when it tokenized these exact
         // prompt bytes under this exact truncation limit; the grammar channel
         // rewrite above changes the prompt and invalidates both.
-        const reusable_pre_encoded: ?PreEncodedPrompt = if (use_preformatted_prompt and !grammar_opens_public_final_channel)
+        const reusable_pre_encoded: ?PreEncodedPrompt = if (use_preformatted_prompt and grammar_suffix.len == 0)
             if (self.pre_encoded_prompt) |pre|
                 (if (pre.prompt_token_limit == text_prompt_token_limit) pre else null)
             else
@@ -14983,9 +14983,7 @@ test "LightOn cold pinned patch hint matches actual prompt limited temporal arra
     limits.max_merged_tokens = @min(limits.max_merged_tokens, (1024 - 128) / 2);
     var actual = try qwen3vl_projector.prepareProjectedImageResident(a, cfg, image, limits, .{});
     defer actual.deinit();
-    const temporal = try actual.cudaTemporalPatchRows(a);
-    defer a.free(temporal);
-    try std.testing.expectEqual(std.mem.sliceAsBytes(temporal).len, bytes); // two images never sum their upload spans
+    try std.testing.expectEqual(std.mem.sliceAsBytes(actual.patch_rows).len, bytes); // two images never sum their upload spans
     try std.testing.expect(bytes > 1024 * 1024);
     try std.testing.expectEqual(bytes, try actual.cudaPatchUploadBytes(cfg, limits));
     // Two real request policies can select different exact spans. A larger

@@ -323,7 +323,8 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     // positioned embedding mirror, and two generations of accumulated final
     // and DeepStack outputs during repack/prompt ownership transfer.
     const decoded_rgb = try admissionMul(max_source_pixels, 3);
-    const normalized_and_patches = try admissionMul(try admissionF32Bytes(max_resized_pixels, 3), 2);
+    const spatial_patch_bytes = try admissionF32Bytes(max_resized_pixels, 3);
+    const normalized_and_patches = try admissionMul(spatial_patch_bytes, 2);
     const positioned_embedding = try admissionF32Bytes(max_patch_tokens, vision_hidden);
     const projected_outputs = try admissionMul(try admissionF32Bytes(total_visual_tokens, text_hidden), 2);
     const deepstack_outputs = try admissionMul(
@@ -348,6 +349,13 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
         try admissionF32Bytes(max_visual_tokens, text_hidden),
     );
     var backend_scratch = try admissionAdd(qkv_rows, rope_and_outputs);
+    if (backend == .cuda) {
+        // The upload and its two temporal copies can overlap a deferred
+        // release. Projection can also stage the expanded input in BF16 and
+        // produce one hidden row. The flattened reshape retains its owner.
+        const patch_projection = try admissionAdd(try admissionMul(spatial_patch_bytes, 4), hidden_rows);
+        backend_scratch = @max(backend_scratch, patch_projection);
+    }
     // Resident blocks reject every host fallback for norm, copies, linear,
     // activation, residual and SDPA. No S-by-S score tensor can be allocated.
     // Keep a deliberately loose linear bound even without pool reuse: all
@@ -906,7 +914,7 @@ fn encodeProjectedImagesFromStoreQualified(
 /// reside on the model compute backend. This is the BF16 counterpart of the
 /// split GGUF projector path and deliberately shares the exact preprocessing,
 /// M-RoPE, DeepStack, and decoder-injection graph.
-fn embedSpatialPatchRows(cb: *const ComputeBackend, allocator: std.mem.Allocator, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
+fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
     const patches = prepared.patch_rows;
     const geometry = prepared.geometry;
     const bias = try weights.weight("v.patch_embd.bias");
@@ -916,9 +924,7 @@ fn embedSpatialPatchRows(cb: *const ComputeBackend, allocator: std.mem.Allocator
     else
         null;
     if (full) |weight| {
-        const temporal = try prepared.cudaTemporalPatchRows(allocator);
-        defer allocator.free(temporal);
-        const input = try cb.fromFloat32Shape(temporal, &.{ @intCast(geometry.patchCount()), @intCast(patch_dim * 2) });
+        const input = try prepared.uploadCudaPatchRows(cb);
         defer cb.free(input);
         return cb.linear(input, weight, bias, geometry.patchCount(), patch_dim * 2, cfg.vision_hidden);
     }
@@ -1100,7 +1106,7 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
     defer if (destination) |value| cb.free(value);
     for (prepared_images, 0..) |prepared, index| {
         try cb.checkExecutionControl();
-        const embedded = try embedSpatialPatchRows(cb, allocator, &weights, cfg, prepared);
+        const embedded = try embedSpatialPatchRows(cb, &weights, cfg, prepared);
         defer cb.free(embedded);
         const positioned = try addInterpolatedPositionsTensor(cb, allocator, &weights, embedded, cfg, geometry);
         const resident = try cb.ensureDeviceResidentOwned(positioned);
@@ -1532,18 +1538,20 @@ pub const PreparedImage = struct {
     preprocess_ns: u64,
     patchify_ns: u64,
 
-    /// Actual integrated CUDA producer always uses the full resident temporal
-    /// patch weight and uploads C,T=2,H,W rows. No aggregate image/token bytes.
+    /// Only spatial rows cross the host boundary. The device expands the
+    /// temporal dimension for the original full Conv3D weights.
     pub fn cudaPatchUploadBytes(self: *const PreparedImage, config: gpt_config.Config, limits: Limits) !usize {
         const cfg = try configFromResidentModel(config);
         try self.validateFor(cfg, limits);
         return cudaPatchUploadBytesForGeometry(cfg, self.geometry);
     }
 
-    /// Same C,T=2,H,W duplication consumed by the actual resident CUDA patch
-    /// embedding. No resize/normalization or alternate numerical body here.
-    pub fn cudaTemporalPatchRows(self: *const PreparedImage, allocator: std.mem.Allocator) ![]f32 {
-        return duplicateStillImageTemporalPatches(allocator, self.patch_rows, self.geometry.patchCount(), self.cfg.patch_size);
+    pub fn uploadCudaPatchRows(self: *const PreparedImage, cb: *const ComputeBackend) !CT {
+        const count = self.geometry.patchCount();
+        const area = self.cfg.patch_size * self.cfg.patch_size;
+        const spatial = try cb.fromFloat32Shape(self.patch_rows, &.{ @intCast(count), 3, 1, @intCast(area) });
+        defer cb.free(spatial);
+        return expandStillImageTemporalPatches(cb, spatial, count, area);
     }
 
     pub fn deinit(self: *PreparedImage) void {
@@ -1564,7 +1572,7 @@ pub const PreparedImage = struct {
 
 fn cudaPatchUploadBytesForGeometry(cfg: Config, geometry: Geometry) !usize {
     const patch_dim = try admissionMul(try admissionMul(cfg.patch_size, cfg.patch_size), 3);
-    return admissionMul(try admissionMul(geometry.patchCount(), patch_dim), 2 * @sizeOf(f32));
+    return admissionF32Bytes(geometry.patchCount(), patch_dim);
 }
 
 /// Exact maximum SINGLE upload selected by embedSpatialPatchRows for resident
@@ -1786,9 +1794,7 @@ pub fn encodeNamedPatchTensorResident(cb: *const ComputeBackend, a: std.mem.Allo
     const area = cfg.patch_size * cfg.patch_size;
     const shaped = try cb.primReshape(patches, &.{ @intCast(count), 3, 1, @intCast(area) });
     defer cb.free(shaped);
-    const duplicate = try cb.primConcatPrim(shaped, shaped, 2, &.{ @intCast(count), 3, 1, @intCast(area) }, &.{ @intCast(count), 3, 1, @intCast(area) });
-    defer cb.free(duplicate);
-    const temporal = try cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
+    const temporal = try expandStillImageTemporalPatches(cb, shaped, count, area);
     defer cb.free(temporal);
     const raw = (try weights.fullResidentPatch()) orelse return error.MissingWeight;
     const matrix = try cb.primReshape(raw, &.{ @intCast(cfg.vision_hidden), @intCast(6 * area) });
@@ -1905,7 +1911,7 @@ fn encodePreparedSingleImage(
         null;
     errdefer if (preprocess_spatial_patches) |patches| allocator.free(patches);
     failed_stage = "patch_embedding";
-    const embedded = embedSpatialPatchRows(cb, allocator, weights, cfg, prepared) catch |err| {
+    const embedded = embedSpatialPatchRows(cb, weights, cfg, prepared) catch |err| {
         zig017_return_error = err;
         return err;
     };
@@ -2640,28 +2646,13 @@ fn extractPatchesMergeMajor(
     return out;
 }
 
-fn duplicateStillImageTemporalPatches(
-    allocator: std.mem.Allocator,
-    patches: []const f32,
-    patch_count: usize,
-    patch_size: usize,
-) ![]f32 {
-    const patch_area = try std.math.mul(usize, patch_size, patch_size);
-    const spatial_dim = try std.math.mul(usize, 3, patch_area);
-    if (patches.len != try std.math.mul(usize, patch_count, spatial_dim)) return error.InvalidPatchEmbeddingShape;
-    const temporal_dim = try std.math.mul(usize, spatial_dim, 2);
-    const out = try allocator.alloc(f32, try std.math.mul(usize, patch_count, temporal_dim));
-    for (0..patch_count) |token| {
-        const src_row = patches[token * spatial_dim ..][0..spatial_dim];
-        const dst_row = out[token * temporal_dim ..][0..temporal_dim];
-        for (0..3) |channel| {
-            const source = src_row[channel * patch_area ..][0..patch_area];
-            const channel_base = channel * 2 * patch_area;
-            @memcpy(dst_row[channel_base..][0..patch_area], source);
-            @memcpy(dst_row[channel_base + patch_area ..][0..patch_area], source);
-        }
-    }
-    return out;
+/// The Conv3D weight's flattened K dimension is C,T,H,W. Repeat each
+/// channel's entire spatial plane on the receiving provider before projection.
+fn expandStillImageTemporalPatches(cb: *const ComputeBackend, spatial: CT, count: usize, area: usize) !CT {
+    const shape = [_]i64{ @intCast(count), 3, 1, @intCast(area) };
+    const duplicate = try cb.primConcatPrim(spatial, spatial, 2, &shape, &shape);
+    defer cb.free(duplicate);
+    return cb.primReshape(duplicate, &.{ @intCast(count), @intCast(6 * area) });
 }
 
 fn visionPositions(allocator: std.mem.Allocator, geometry: Geometry, merge: usize) ![]u32 {
@@ -3113,6 +3104,20 @@ test "Qwen3-VL admission uses exact projector geometry and reserves transient pe
     try std.testing.expectEqual(first.tokenCount() + second.tokenCount(), estimate.visual_tokens);
     try std.testing.expect(estimate.host_scratch_bytes > 0);
     try std.testing.expect(estimate.backend_scratch_bytes > estimate.host_scratch_bytes / 4);
+
+    // A narrow tower with a large patch can peak in the temporal projection
+    // before its first attention block. Each byte count is a physical plane.
+    var wide_patch = config;
+    wide_patch.vision_patch_size = 32;
+    wide_patch.vision_hidden_size = 8;
+    wide_patch.vision_num_attention_heads = 1;
+    wide_patch.vision_intermediate_size = 32;
+    wide_patch.hidden_size = 8;
+    const limits = Limits{ .min_merged_tokens = 4, .max_merged_tokens = 4 };
+    const cuda = try estimateAdmissionForImageDimensionsWithBackend(&.{.{ .width = 128, .height = 128 }}, wide_patch, limits, .cuda);
+    const spatial = 128 * 128 * 3 * @sizeOf(f32);
+    const projected = 16 * 8 * @sizeOf(f32);
+    try std.testing.expect(cuda.backend_scratch_bytes >= spatial + spatial * 2 + spatial + projected);
 }
 
 test "LightOnOCR3 admission charges packed vision storage beyond FFN and score peaks" {
@@ -3207,10 +3212,19 @@ test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
 }
 
 test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
-    const spatial = [_]f32{ 1, 2, 3, 4, 5, 6 };
-    const actual = try duplicateStillImageTemporalPatches(std.testing.allocator, &spatial, 2, 1);
-    defer std.testing.allocator.free(actual);
-    try std.testing.expectEqualSlices(f32, &.{ 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6 }, actual);
+    const native_compute = @import("../ops/native_compute.zig");
+    const a = std.testing.allocator;
+    var store = native_compute.WeightStore{ .allocator = a, .resident_weights = .{}, .lazy_weights = .{} };
+    defer native_compute.deinitPrefetchQueue(&store);
+    var compute = native_compute.NativeCompute.init(a, &store, null);
+    const cb = ComputeBackend{ .ptr = &compute, .vtable = &native_compute.vtable_impl };
+    const spatial = try cb.fromFloat32Shape(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12 }, &.{ 2, 3, 1, 2 });
+    defer cb.free(spatial);
+    const expanded = try expandStillImageTemporalPatches(&cb, spatial, 2, 2);
+    defer cb.free(expanded);
+    const actual = try cb.toFloat32(expanded, a);
+    defer a.free(actual);
+    try std.testing.expectEqualSlices(f32, &.{ 1, 2, 1, 2, 3, 4, 3, 4, 5, 6, 5, 6, 7, 8, 7, 8, 9, 10, 9, 10, 11, 12, 11, 12 }, actual);
 }
 
 test "Qwen3-VL projector cancellation unwinds live vision intermediates with cached weights" {
@@ -3398,9 +3412,7 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
     };
     try std.testing.expect(prepared.patch_rows.len > 0 and prepared.geometry.tokenCount() > 0);
     const planned = try planResidentCudaPatchUploadBytes(model, &.{ bytes, bytes }, .{});
-    const actual_upload = try prepared.cudaTemporalPatchRows(a);
-    defer a.free(actual_upload);
-    try std.testing.expectEqual(std.mem.sliceAsBytes(actual_upload).len, planned); // max single, never image sum
+    try std.testing.expectEqual(std.mem.sliceAsBytes(prepared.patch_rows).len, planned); // max single, never image sum
     try std.testing.expectEqual(planned, try prepared.cudaPatchUploadBytes(model, .{}));
     const feature_bytes = prepared.geometry.tokenCount() * prepared.cfg.text_hidden * @sizeOf(f32);
     try std.testing.expectEqual(feature_bytes, try planResidentFeaturePublicationBytes(model, &.{bytes}, .{}));

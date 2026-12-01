@@ -6712,12 +6712,13 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         try std.fmt.parseUnsigned(usize, value, 10)
     else
         2;
-    if (width < 2 or width > 4) return error.InvalidTestAudioWidth;
+    if (width < 1 or width > 4) return error.InvalidTestAudioWidth;
     const Clip = @import("audio_preparation.zig").Clip;
     var initial: [4]Clip = undefined;
     var changed: [4]Clip = undefined;
     for (0..width) |index| {
-        const length = decoded.samples.len - decoded.samples.len / 24 * index;
+        // A singleton shape should start cold after the mixed-media calls above.
+        const length = decoded.samples.len - decoded.samples.len / 24 * (if (width == 1) 2 else index);
         initial[index] = .{ .pcm = .{ .samples = decoded.samples[0..length], .sample_rate = decoded.sample_rate } };
         changed[index] = .{ .pcm = .{ .samples = reversed[0..length], .sample_rate = decoded.sample_rate } };
     }
@@ -6803,7 +6804,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
     var audio_observation = @import("../execution/runtime_observation.zig").Scope.init();
     defer audio_observation.deinit();
     const audio_before = try AudioWitness.read(session, control);
-    const qualify_source_grouped = audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
+    const qualify_source_grouped = width > 1 and audio_before.source_bf16 and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_SOURCE_GROUPED_GEMM");
     stage = "prepare first audio cohort";
     const first_audio = try embedAudios(a, session, hf.tokenizer(), clips, options, session.execution_gate, control, null);
     defer {
@@ -6812,7 +6813,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
         a.free(first_audio.input_tokens);
     }
     try std.testing.expectEqual(width, first_audio.vectors.len);
-    try std.testing.expectEqual(BatchExecution.Execution.native_batch, first_audio.execution);
+    try std.testing.expectEqual(if (width == 1) BatchExecution.Execution.serial else BatchExecution.Execution.native_batch, first_audio.execution);
     if (audio_optin and !observed_workspace and audio_before.source_bf16) {
         stage = "verify cold declared audio ownership";
         const cold = try AudioWitness.read(session, control);
@@ -6893,7 +6894,7 @@ test "embeddinggemma2 CUDA original grouped Stage output escrow preserves instru
             try std.testing.expectEqualSlices(f32, expected, actual);
         }
     }
-    if (qualify_source_grouped or !audio_before.source_bf16) {
+    if (width > 1 and (qualify_source_grouped or !audio_before.source_bf16)) {
         stage = "compare ragged audio projections with singleton execution";
         try expectCudaAudioProjectionParity(a, session, control, clips);
     }

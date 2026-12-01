@@ -1160,6 +1160,7 @@ test "Metal compatibility output banks preserve live views through reuse budget 
 /// step-local working set: local reusable outputs borrow storage from physical
 /// buffer-plan allocation ids, while escaping values keep ordinary ownership.
 const MetalEagerArena = struct {
+    hints: OutputHintCounts = .{},
     storage: OutputBufferPool = .{},
     hazard_declines: u64 = 0,
     alias_conflicts: u64 = 0,
@@ -1254,6 +1255,7 @@ const MetalEagerArena = struct {
 
     fn recordStats(self: *const MetalEagerArena, stats: ?*PartitionExecutor.ExecutionStats) void {
         if (stats) |s| {
+            self.hints.accumulate(&s.metal_command_destinations.eager_arena);
             s.metal_eager_arena_peak_bytes = @max(s.metal_eager_arena_peak_bytes, self.storage.peak_bytes);
             s.metal_eager_arena_live_bytes = @max(s.metal_eager_arena_live_bytes, self.storage.live_bytes);
             s.metal_eager_arena_reuse_hits += self.storage.reuse_hits;
@@ -1266,6 +1268,34 @@ const MetalEagerArena = struct {
         }
     }
 };
+
+test "Metal compatibility output banks publish completed command offers by owner" {
+    var stats: PartitionExecutor.ExecutionStats = .{};
+    var chunk: ChunkLocalOutputPool = .{};
+    var eager: MetalEagerArena = .{};
+    var diagnostics = @import("../execution/diagnostics.zig").Diagnostics{};
+    diagnostics.configure(true);
+    defer diagnostics.configure(false);
+
+    diagnostics.publish(.{ .execution = stats });
+    try std.testing.expect(diagnostics.snapshot().?.report.?.metal_command_destinations == null);
+
+    chunk.hints.record(true);
+    chunk.hints.record(false);
+    chunk.recordStats(&stats);
+    chunk.hints = .{};
+    chunk.hints.record(true);
+    chunk.recordStats(&stats);
+    eager.recordStats(&stats);
+
+    diagnostics.publish(.{ .execution = stats });
+    const result = diagnostics.snapshot().?.report.?.metal_command_destinations.?;
+    try std.testing.expectEqualDeep(OutputHintCounts{ .offered = 3, .consumed = 2, .declined = 1 }, result.chunk_local.?);
+    try std.testing.expectEqual(result.chunk_local.?.consumed, stats.metal_chunk_local_output_consumed_hints);
+    try std.testing.expectEqual(result.chunk_local.?.declined, stats.metal_chunk_local_output_unconsumed_hints);
+    try std.testing.expectEqualDeep(OutputHintCounts{}, result.eager_arena.?);
+    try std.testing.expect(result.slot_bound_pool == null);
+}
 
 fn outputByteLen(shape: Shape) ?u64 {
     const rank = shape.rank();
@@ -1313,6 +1343,8 @@ fn viewCtForShape(cb: *const ComputeBackend, lease: *OutputBufferPool.Lease, sha
     return (try view(cb.ptr, .{ .storage = lease, .shape = dims_buf[0..rank] })) orelse error.UnsupportedShape;
 }
 
+const OutputHintCounts = @import("../execution/stats.zig").MetalOutputHintCounts;
+
 const OutputHintSource = enum {
     chunk_local,
     eager_arena,
@@ -1326,8 +1358,7 @@ const OutputHintSource = enum {
 /// references the corresponding buffer-plan allocation.
 const ChunkLocalOutputPool = struct {
     storage: OutputBufferPool = .{},
-    consumed_hints: u64 = 0,
-    unconsumed_hints: u64 = 0,
+    hints: OutputHintCounts = .{},
     alias_conflicts: u64 = 0,
     reset_count: u64 = 0,
     reset_freed_bytes: u64 = 0,
@@ -1373,12 +1404,7 @@ const ChunkLocalOutputPool = struct {
         return view;
     }
 
-    fn recordConsumedHint(self: *ChunkLocalOutputPool) void {
-        self.consumed_hints += 1;
-    }
-
     fn discardUnconsumedHintForNode(self: *ChunkLocalOutputPool, buffer_plan: *const buffer_plan_mod.BufferPlan, node_id: NodeId) void {
-        self.unconsumed_hints += 1;
         const slot = buffer_plan.slotForNode(node_id) orelse return;
         if (slot.allocation < self.storage.banks.len) self.discard_freed_bytes += self.storage.release(&self.storage.banks[slot.allocation]);
     }
@@ -1402,8 +1428,9 @@ const ChunkLocalOutputPool = struct {
             s.metal_chunk_local_output_live_bytes = @max(s.metal_chunk_local_output_live_bytes, self.storage.live_bytes);
             s.metal_chunk_local_output_allocations += self.storage.allocations;
             s.metal_chunk_local_output_reuse_hits += self.storage.reuse_hits;
-            s.metal_chunk_local_output_consumed_hints += self.consumed_hints;
-            s.metal_chunk_local_output_unconsumed_hints += self.unconsumed_hints;
+            self.hints.accumulate(&s.metal_command_destinations.chunk_local);
+            s.metal_chunk_local_output_consumed_hints += self.hints.consumed;
+            s.metal_chunk_local_output_unconsumed_hints += self.hints.declined;
             s.metal_chunk_local_output_spill_bytes += self.storage.spill_bytes;
             s.metal_chunk_local_output_alias_conflicts += self.alias_conflicts;
             s.metal_chunk_local_output_resets += self.reset_count;
@@ -1961,7 +1988,9 @@ pub const MetalPartitionExecutor = struct {
         // Phase-0 slot-bound output pool (persistent executor only). Binds
         // node outputs to fixed device buffers reused across steps.
         const slot_bound_outputs = compatibility_banks and self.owned and cb.kind() == .metal and slotBoundOutputsEnabled();
+        var slot_bound_hints: OutputHintCounts = .{};
         if (slot_bound_outputs) self.ensureOutputPool(buffer_plan) catch {};
+        const runtime_commands_enabled = !metalPartitionRuntimeCommandsDisabled();
         const eager_arena_outputs = compatibility_banks and self.owned and cb.kind() == .metal and metalEagerArenaEnabled();
         var eager_arena = MetalEagerArena{};
         defer eager_arena.storage.deinit(allocator);
@@ -2474,7 +2503,7 @@ pub const MetalPartitionExecutor = struct {
                         // A caller-owned frame can remain unsubmitted beyond
                         // that lifetime; keep its existing allocation path.
                         if (!frame_active) break :physical null;
-                        if (metalPartitionRuntimeCommandsDisabled()) break :physical null;
+                        if (!runtime_commands_enabled) break :physical null;
                         const frame = options.physical_frame orelse break :physical null;
                         // Complete frames use the descriptor already bound to their
                         // selected route. Compatibility still requires a legacy hint.
@@ -2491,7 +2520,7 @@ pub const MetalPartitionExecutor = struct {
                     };
                     if (owned_frame and physical_output == null) return error.PreparedMetalFrameDispatchChanged;
                     var output_hint_source: ?OutputHintSource = null;
-                    const output_hint: ?CT = if (physical_output != null) null else blk: {
+                    const output_hint: ?CT = if (physical_output != null or !runtime_commands_enabled) null else blk: {
                         if (chunk_local_outputs) {
                             if (currentFrameChunkBoundaryPos(node_ids.len, node_pos, chunk_ops, chunk_executed)) |chunk_boundary_pos| {
                                 if (chunk_local_pool.outputHintForNode(cb, graph, buffer_plan, values, node_ids, node_pos, chunk_boundary_pos, references, node_id)) |hint| {
@@ -2536,7 +2565,7 @@ pub const MetalPartitionExecutor = struct {
                         // Frame statistics account this dispatch once at the
                         // shared runtime boundary, including actual backing.
                         if (physical_output) |output| break :command output;
-                        if (metalPartitionRuntimeCommandsDisabled()) break :command null;
+                        if (!runtime_commands_enabled) break :command null;
                         errdefer if (output_hint) |hint| cb.free(hint);
                         if (runtime_region_plan.descriptorAt(node_pos)) |descriptor| {
                             if (try tryExecuteAssignedMetal(cb, descriptor, graph.node(node_id).getInputs(), values, output_hint, if (descriptor.operation == .rope) (try interpreter.ropePositionOverride(exec_state.options.attention)) else null)) |output| {
@@ -2549,33 +2578,22 @@ pub const MetalPartitionExecutor = struct {
                     // Free an unconsumed pooled-output view (op didn't take the hint).
                     if (output_hint) |hint| {
                         const consumed = if (command_output_opt) |co| co == hint else false;
-                        switch (output_hint_source orelse .slot_bound_pool) {
-                            .chunk_local => {
-                                if (consumed) {
-                                    chunk_local_pool.recordConsumedHint();
-                                } else {
-                                    if (traceChunkLocalOutputHintsEnabled()) {
-                                        const hinted_node = graph.node(node_id);
-                                        std.debug.print(
-                                            "metal_chunk_local_output_hint: unconsumed node={d} op={s} source=chunk_local\n",
-                                            .{ node_id, @tagName(hinted_node.op) },
-                                        );
-                                    }
-                                    cb.free(hint);
-                                    chunk_local_pool.discardUnconsumedHintForNode(buffer_plan, node_id);
-                                }
-                            },
-                            .slot_bound_pool => {
-                                if (consumed) {
-                                    slot_bound_consumed_total += 1;
-                                } else {
-                                    slot_bound_fallback_total += 1;
-                                    cb.free(hint);
-                                }
-                            },
-                            .eager_arena => {
-                                if (!consumed) cb.free(hint);
-                            },
+                        const source = output_hint_source.?;
+                        const counts = switch (source) {
+                            .chunk_local => &chunk_local_pool.hints,
+                            .slot_bound_pool => &slot_bound_hints,
+                            .eager_arena => &eager_arena.hints,
+                        };
+                        counts.record(consumed);
+                        if (!consumed) {
+                            cb.free(hint);
+                            if (source == .chunk_local) {
+                                if (traceChunkLocalOutputHintsEnabled()) std.debug.print(
+                                    "metal_chunk_local_output_hint: unconsumed node={d} op={s} source=chunk_local\n",
+                                    .{ node_id, @tagName(graph.node(node_id).op) },
+                                );
+                                chunk_local_pool.discardUnconsumedHintForNode(buffer_plan, node_id);
+                            }
                         }
                     }
                     if (command_output_opt) |command_output| {
@@ -2863,11 +2881,12 @@ pub const MetalPartitionExecutor = struct {
         }
         if (collect_loop_profile) loop_profile.print("metal_partition_loop_profile");
         if (slot_bound_outputs) {
+            if (exec_ctx.stats) |stats| slot_bound_hints.accumulate(&stats.metal_command_destinations.slot_bound_pool);
             std.debug.print(
                 "metal_slot_bound_outputs: consumed={d} fallback={d} pool_allocs={d} pool_reuses={d} pool_budget_declines={d} pool_live_bytes={d} pool_peak_bytes={d}\n",
                 .{
-                    slot_bound_consumed_total,
-                    slot_bound_fallback_total,
+                    slot_bound_hints.consumed,
+                    slot_bound_hints.declined,
                     self.output_pool.allocationCount(),
                     self.output_pool.reuse_hits,
                     self.output_pool.budget_declines,
@@ -2902,8 +2921,8 @@ pub const MetalPartitionExecutor = struct {
                     chunk_local_pool.storage.live_bytes,
                     chunk_local_pool.storage.allocations,
                     chunk_local_pool.storage.reuse_hits,
-                    chunk_local_pool.consumed_hints,
-                    chunk_local_pool.unconsumed_hints,
+                    chunk_local_pool.hints.consumed,
+                    chunk_local_pool.hints.declined,
                     chunk_local_pool.storage.spill_bytes,
                     chunk_local_pool.alias_conflicts,
                     chunk_local_pool.reset_count,
@@ -3986,10 +4005,6 @@ fn ctStillReferenced(values: []const ?CT, ct: CT) bool {
     }
     return false;
 }
-
-// Phase-0 coverage counters (process-wide; executor runs single-threaded).
-var slot_bound_consumed_total: usize = 0;
-var slot_bound_fallback_total: usize = 0;
 
 /// Ops whose device path can write into a caller-provided output buffer
 /// through a `*Into` runtime command. The allocation-backed pool only enables

@@ -6622,72 +6622,6 @@ pub const Node = struct {
         silent_audio: bool = false,
     };
 
-    const NativePromptTokenCount = struct {
-        token_count: usize,
-        media_admission: generation.NativeGenerationMediaAdmission,
-    };
-
-    fn countPromptTokens(
-        allocator: std.mem.Allocator,
-        model_dir: []const u8,
-        model: *model_manager_mod.LoadedModel,
-        gpt_config: gpt_model_mod.Config,
-        messages: []const generation.Message,
-        max_tokens: i32,
-        enable_thinking: ?bool,
-        has_grammar: bool,
-        control: InferenceExecutionControl,
-        inspection: ?*@import("../pipelines/embedding_gemma2_video.zig").InspectionScope,
-    ) !NativePromptTokenCount {
-        var prompt = if (model.chat_tmpl) |ct|
-            try ct.applyWithOptions(allocator, messages, .{ .enable_thinking = enable_thinking })
-        else
-            try generation.formatMessages(allocator, messages);
-        defer allocator.free(prompt);
-        if (has_grammar and gpt_config.usesGemma4Channels()) {
-            const expanded = try generation.openGemma4FinalChannelForGrammar(allocator, prompt);
-            allocator.free(prompt);
-            prompt = expanded;
-        }
-
-        const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
-            allocator,
-            model_dir,
-            messages,
-            gpt_config,
-            if (model.session.backend() == .cuda) .cuda else .generic,
-            if (audio_projector) |store| &store.gguf.parsed else null,
-            control,
-            inspection,
-        );
-        const preliminary_media_allowance = generation.nativeGenerationPreliminaryMediaTokenAllowance(messages, gpt_config);
-        const prompt_token_limit = try generation.nativeGenerationPromptTokenLimit(
-            gpt_config,
-            null,
-            @intCast(@max(max_tokens, 1)),
-            0,
-            preliminary_media_allowance,
-        );
-        var encoded = try generation.encodeNativeGenerationPrompt(
-            model.getTokenizer(),
-            allocator,
-            prompt,
-            prompt_token_limit,
-            model.manifest.add_bos_token,
-            model.manifest.bos_token,
-        );
-        defer encoded.deinit();
-
-        var prompt_tokens: usize = 0;
-        while (prompt_tokens < encoded.attention_mask.len and encoded.attention_mask[prompt_tokens] != 0) : (prompt_tokens += 1) {}
-        if (prompt_tokens == 0) return error.EmptyPrompt;
-        return .{
-            .token_count = try generation.estimateNativeGenerationPromptTokenCount(prompt_tokens, media_admission.token_allowance, gpt_config, null, @intCast(@max(max_tokens, 1)), 0),
-            .media_admission = media_admission,
-        };
-    }
-
     fn generateMessagesDirectMaxTokens(
         self: *Node,
         allocator: std.mem.Allocator,
@@ -6766,15 +6700,13 @@ pub const Node = struct {
         return try preparation.requireResidency(admission.controller, admission.requiredResidency());
     }
 
-    /// Planning runs before the execution lease, including on independent
-    /// cohort/continuous workers. Its temporary allocations need their own owner.
-    fn countAdmittedPromptTokens(self: *Node, model_dir: []const u8, model: *model_manager_mod.LoadedModel, cfg: gpt_model_mod.Config, messages: []const generation.Message, max_tokens: i32, control: InferenceExecutionControl) !NativePromptTokenCount {
-        var preparation = try self.inferencePreparation();
-        defer preparation.deinit();
-        var binding = try bindPreparationModelResidency(&preparation, model);
-        defer if (binding) |*held| held.deinit();
-        return countPromptTokens(preparation.allocator(), model_dir, model, cfg, messages, max_tokens, false, false, control, null) catch |err|
-            if (err == error.OutOfMemory) preparation.admission_error orelse err else err;
+    fn prepareDirectPrompt(preparation: *@import("../backends/admitted_allocator.zig").AdmittedAllocator, model_dir: []const u8, model: *model_manager_mod.LoadedModel, cfg: gpt_model_mod.Config, messages: []const generation.Message, max_tokens: i32, enable_thinking: ?bool, has_grammar: bool, control: InferenceExecutionControl, inspection: ?*@import("../pipelines/embedding_gemma2_video.zig").InspectionScope) !NativePromptEstimate {
+        var prepared = prepareNativePrompt(preparation.allocator(), model_dir, model, cfg, messages, max_tokens, 0, enable_thinking, has_grammar, control, inspection) catch |err|
+            return if (err == error.OutOfMemory) preparation.admission_error orelse err else err;
+        errdefer prepared.deinit();
+        if (prepared.encoded.attention_mask.len == 0 or prepared.encoded.attention_mask[0] == 0) return error.EmptyPrompt;
+        try preparation.trim();
+        return prepared;
     }
 
     fn inferencePreparation(self: *Node) !@import("../backends/admitted_allocator.zig").AdmittedAllocator {
@@ -6924,11 +6856,11 @@ pub const Node = struct {
             if (a4b_request != null or prompt_cache_key != null) return error.UnsupportedGeneratorProvider;
             const slot = try model.generation_admission.acquire(execution_control, true, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null));
             defer slot.release();
-            var estimate: ?NativePromptEstimate = null;
-            defer if (estimate) |*value| value.deinit();
-            const prompt_tokens = try self.estimateNativePromptTokens(preparation_allocator, model_path, model, gpt_config, messages, max_tokens, 0, false, false, &estimate, execution_control);
+            var estimate = try prepareNativePrompt(preparation_allocator, model_path, model, gpt_config, messages, max_tokens, 0, false, false, execution_control, null);
+            defer estimate.deinit();
+            const prompt_tokens = estimate.token_count;
             if (executor_contract.batch.max_input_tokens_per_item) |limit| if (prompt_tokens > limit) return error.InferenceInputTokensExceeded;
-            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.?.media_admission);
+            const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
             var media_lease = try model.session.withAdmissionControl(execution_control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes);
             defer media_lease.deinit();
             const execution = try @import("../pipelines/pjrt_generation_request.zig").Request.create(allocator, io, model, model_path, .{
@@ -6937,6 +6869,8 @@ pub const Node = struct {
                 .decoder_cache = self.config.pjrt_decoder_cache,
             }, execution_control);
             defer execution.destroy();
+            execution.pipeline.preformatted_prompt = estimate.prompt;
+            execution.pipeline.pre_encoded_prompt = estimate.encoding();
             if (stream) |sink| {
                 execution.pipeline.continue_ctx = sink.ctx;
                 execution.pipeline.continue_fn = sink.continue_fn;
@@ -7005,8 +6939,8 @@ pub const Node = struct {
         var run_budget = runtime.tier.memory.RunBudget.init(budget_limits);
         var transport_inspection = @import("../pipelines/gemma4_video.zig").transportInspection(preparation_allocator);
         defer transport_inspection.deinit();
-        const prompt_estimate = countPromptTokens(preparation_allocator, model_path, model, gpt_config, messages, max_tokens, preflight.enable_thinking, preflight.grammar != null, execution_control, &transport_inspection) catch |err|
-            return if (err == error.OutOfMemory) preparation.admission_error orelse err else err;
+        var prompt_estimate = try prepareDirectPrompt(&preparation, model_path, model, gpt_config, messages, max_tokens, preflight.enable_thinking, preflight.grammar != null, execution_control, &transport_inspection);
+        defer prompt_estimate.deinit();
         const prompt_tokens = prompt_estimate.token_count;
         try validateGenerateExecutorInvocation(executor_contract, .{
             .item_count = 1,
@@ -7238,6 +7172,8 @@ pub const Node = struct {
             .session = model.session,
             .media_run_budget = &run_budget,
             .transport_inspection = &transport_inspection,
+            .preformatted_prompt = prompt_estimate.prompt,
+            .pre_encoded_prompt = prompt_estimate.encoding(),
             .executor_prompt_limit = executor_contract.batch.max_input_tokens_per_item,
             .media_prepaid = .{ .process_bytes = prompt_estimate.media_admission.host_scratch_bytes, .budget_bytes = media_budget_credit.bytes },
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
@@ -10274,7 +10210,12 @@ pub const Node = struct {
             qwen3vl_projector.supportsResidentVisionBudget(cfg) and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET");
         const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         const messages = [_]generation.Message{.{ .role = "user", .content = prompt, .image_bytes = &.{image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } } }};
-        const estimate = try self.countAdmittedPromptTokens(model_path, model, cfg, &messages, max_tokens, control);
+        var preparation = try self.inferencePreparation();
+        defer preparation.deinit();
+        var binding = try bindPreparationModelResidency(&preparation, model);
+        defer if (binding) |*held| held.deinit();
+        var estimate = try prepareDirectPrompt(&preparation, model_path, model, cfg, &messages, max_tokens, null, false, control, null);
+        defer estimate.deinit();
         try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(max_tokens));
         const limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, self.defaultGenerationLimits(.gpu), self.config.generation_budget_overrides.limits());
         var local_budget = runtime.tier.memory.RunBudget.init(limits);
@@ -10530,6 +10471,8 @@ pub const Node = struct {
             .io = page_io,
             .cb = ctx.cb.?,
             .session = model.session,
+            .preformatted_prompt = estimate.prompt,
+            .pre_encoded_prompt = estimate.encoding(),
             .memory_trace_plan = if (trace_memory) page_amounts else null,
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = cfg,
@@ -10743,6 +10686,7 @@ pub const Node = struct {
     }
 
     const LightOnReadTask = struct {
+        prompt: NativePromptEstimate,
         pipeline: generation.NativeGenerationPipeline,
         payload: *const LightOnReadPayload,
         item: executor_microbatch.ExecuteItem,
@@ -10868,16 +10812,24 @@ pub const Node = struct {
         defer coordinator.deinit();
         coordinator.setPolicy(self.lightOnOcrPolicy(items.len));
         coordinator.max_decode_streak_before_prefill = 0;
+        var preparation = try self.inferencePreparation();
+        defer preparation.deinit();
+        var binding = try bindPreparationModelResidency(&preparation, model);
+        defer if (binding) |*held| held.deinit();
         const tasks = try allocator.alloc(LightOnReadTask, items.len);
         defer allocator.free(tasks);
         var initialized: usize = 0;
-        defer for (tasks[0..initialized]) |*task| if (task.lease.request_id != 0) coordinator.release(task.lease);
+        defer for (tasks[0..initialized]) |*task| {
+            if (task.lease.request_id != 0) coordinator.release(task.lease);
+            task.prompt.deinit();
+        };
+        const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
         for (items, tasks) |item, *task| {
             const payload = item.payloadAs(LightOnReadPayload);
             const messages = [_]generation.Message{.{ .role = "user", .content = payload.prompt, .image_bytes = &.{payload.image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = payload.prompt } } }};
-            const estimate = try self.countAdmittedPromptTokens(payload.model_path, model, cfg, &messages, payload.max_tokens, control);
-            try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(payload.max_tokens));
-            // countPromptTokens owns no retained encode; it only returns shape.
+            var estimate = try prepareDirectPrompt(&preparation, payload.model_path, model, cfg, &messages, payload.max_tokens, null, false, control, null);
+            errdefer estimate.deinit();
+            try validateMeasuredReadPrompt(contract, estimate.token_count, @intCast(payload.max_tokens));
             const components = [_]runtime.tier.memory.GptGenerationBudgetComponent{.{ .backend = backend, .kv_dtype = kv_dtype, .config = cfg, .workspace_capacity = model.session.generationWorkspaceCapacity() }};
             // One execution lock owns CUDA decoder scratch. Choose each
             // prefix against a fresh planning budget; admit the aggregate
@@ -10886,7 +10838,7 @@ pub const Node = struct {
             const chunk = try runtime.tier.memory.reserveGptGenerationAtLargestChunk(if (backend == .cuda) &page_budget else &budget, &components, estimate.token_count, @intCast(payload.max_tokens), @min(estimate.token_count, 2048));
             const resource = try runtime.tier.memory.estimateGptGeneration(backend, kv_dtype, cfg, estimate.token_count, @intCast(payload.max_tokens), chunk);
             try memory.add(cfg, estimate.token_count, @intCast(payload.max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission));
-            task.* = .{ .pipeline = undefined, .payload = payload, .item = item, .lease = try coordinator.acquire(.{ .requested_units = 1, .prompt_bytes = payload.prompt.len, .prompt_tokens = estimate.token_count, .prefill_chunk_limit = chunk, .max_tokens = payload.max_tokens }), .image = .{payload.image}, .parts = .{ .{ .image = 0 }, .{ .text = payload.prompt } }, .start = undefined };
+            task.* = .{ .pipeline = undefined, .prompt = estimate, .payload = payload, .item = item, .lease = try coordinator.acquire(.{ .requested_units = 1, .prompt_bytes = payload.prompt.len, .prompt_tokens = estimate.token_count, .prefill_chunk_limit = chunk, .max_tokens = payload.max_tokens }), .image = .{payload.image}, .parts = .{ .{ .image = 0 }, .{ .text = payload.prompt } }, .start = undefined };
             initialized += 1;
         }
         // Shared admission accounts all live page state. Capacity subdivision
@@ -10956,7 +10908,7 @@ pub const Node = struct {
             state.kv_storage = &storage;
             state.kv_lock = &kv_mutex;
             task.start = &start;
-            task.pipeline = .{ .allocator = allocator, .io = io, .cb = cb, .session = model.session, .gpt_config = cfg, .kv_dtype = kv_dtype, .tokenizer = model.getTokenizer(), .add_bos_token = model.manifest.add_bos_token, .bos_token = model.manifest.bos_token, .chat_template = model.chat_tmpl, .model_dir = first.model_path, .decode_state = state, .scheduler = &coordinator, .scheduler_lease = &task.lease, .execution_lock = &step_mutex, .execution_gate = if (backend == .cuda) &cuda_step_gate else null, .execution_control = control };
+            task.pipeline = .{ .preformatted_prompt = task.prompt.prompt, .pre_encoded_prompt = task.prompt.encoding(), .allocator = allocator, .io = io, .cb = cb, .session = model.session, .gpt_config = cfg, .kv_dtype = kv_dtype, .tokenizer = model.getTokenizer(), .add_bos_token = model.manifest.add_bos_token, .bos_token = model.manifest.bos_token, .chat_template = model.chat_tmpl, .model_dir = first.model_path, .decode_state = state, .scheduler = &coordinator, .scheduler_lease = &task.lease, .execution_lock = &step_mutex, .execution_gate = if (backend == .cuda) &cuda_step_gate else null, .execution_control = control };
         }
         // Start together only after all workers exist. A failed spawn cannot
         // leave an admitted page waiting forever for an unstarted peer.
@@ -11052,7 +11004,7 @@ pub const Node = struct {
         if (resident_model_handle.get().manifest.isLightOnOcr3() and (resident_model_handle.get().session.backend() == .metal or
             (resident_model_handle.get().session.backend() == .cuda and self.lightOnCudaBatchEnabled())) and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_BATCH", true) and
-            (try resolvedInferenceExecutorContract(self, "read", &resident_model_handle.get().manifest)).batch.mode == .native)
+            contract.batch.mode == .native)
             return self.readLightOnImagesViaBroker(allocator, resident_model_handle.get(), model_path, image_datas, prompt, max_tokens, control);
         const out = try allocator.alloc(Qwen3VlReadResult, image_datas.len);
         var filled: usize = 0;
@@ -15309,11 +15261,16 @@ pub const Node = struct {
     /// the generation pipeline can skip re-rendering and re-encoding. Owns its
     /// memory; must stay alive until generation for the request completes.
     const NativePromptEstimate = struct {
+        token_count: usize,
         allocator: std.mem.Allocator,
         prompt: []const u8,
         encoded: @import("inference_tokenizer").EncodeResult,
         prompt_token_limit: usize,
         media_admission: generation.NativeGenerationMediaAdmission,
+
+        fn encoding(self: *const NativePromptEstimate) generation.PreEncodedPrompt {
+            return .{ .ids = self.encoded.ids, .attention_mask = self.encoded.attention_mask, .prompt_token_limit = self.prompt_token_limit };
+        }
 
         pub fn deinit(self: *NativePromptEstimate) void {
             self.allocator.free(self.prompt);
@@ -15321,8 +15278,7 @@ pub const Node = struct {
         }
     };
 
-    fn estimateNativePromptTokens(
-        self: *Node,
+    fn prepareNativePrompt(
         allocator: std.mem.Allocator,
         model_dir: []const u8,
         model: *model_manager_mod.LoadedModel,
@@ -15332,23 +15288,21 @@ pub const Node = struct {
         speculative_bonus_tokens: usize,
         enable_thinking: ?bool,
         has_grammar: bool,
-        out_estimate: ?*?NativePromptEstimate,
         control: InferenceExecutionControl,
-    ) !usize {
-        _ = self;
+        inspection: ?*@import("../pipelines/embedding_gemma2_video.zig").InspectionScope,
+    ) !NativePromptEstimate {
         var prompt = if (model.chat_tmpl) |ct|
             try ct.applyWithOptions(allocator, messages, .{ .enable_thinking = enable_thinking })
         else
             try generation.formatMessages(allocator, messages);
-        var prompt_owned = true;
-        defer if (prompt_owned) allocator.free(prompt);
+        errdefer allocator.free(prompt);
         if (has_grammar and gpt_config.usesGemma4Channels()) {
             const expanded = try generation.openGemma4FinalChannelForGrammar(allocator, prompt);
             allocator.free(prompt);
             prompt = expanded;
         }
         const audio_projector = if (generation.needsAudioProjectorMetadata(messages)) try model.ensureProjectorStoreWithControl(control) else null;
-        const media_admission = try generation.nativeGenerationMediaAdmissionControlled(
+        const media_admission = try generation.nativeGenerationMediaAdmissionWithInspection(
             allocator,
             model_dir,
             messages,
@@ -15356,6 +15310,7 @@ pub const Node = struct {
             if (model.session.backend() == .cuda) .cuda else .generic,
             if (audio_projector) |store| &store.gguf.parsed else null,
             control,
+            inspection,
         );
         const preliminary_media_allowance = generation.nativeGenerationPreliminaryMediaTokenAllowance(messages, gpt_config);
         const prompt_token_limit = try generation.nativeGenerationPromptTokenLimit(
@@ -15373,23 +15328,18 @@ pub const Node = struct {
             model.manifest.add_bos_token,
             model.manifest.bos_token,
         );
-        var encoded_owned = true;
-        defer if (encoded_owned) encoded.deinit();
+        errdefer encoded.deinit();
         var count: usize = 0;
         while (count < encoded.attention_mask.len and encoded.attention_mask[count] != 0) : (count += 1) {}
         const total = try generation.estimateNativeGenerationPromptTokenCount(count, media_admission.token_allowance, gpt_config, null, @intCast(@max(max_tokens, 1)), speculative_bonus_tokens);
-        if (out_estimate) |out| {
-            out.* = .{
-                .allocator = allocator,
-                .prompt = prompt,
-                .encoded = encoded,
-                .prompt_token_limit = prompt_token_limit,
-                .media_admission = media_admission,
-            };
-            prompt_owned = false;
-            encoded_owned = false;
-        }
-        return total;
+        return .{
+            .allocator = allocator,
+            .token_count = total,
+            .prompt = prompt,
+            .encoded = encoded,
+            .prompt_token_limit = prompt_token_limit,
+            .media_admission = media_admission,
+        };
     }
 
     pub fn generateEmbeddings(self: *Node, ctx: *httpx.Context) !httpx.Response {
@@ -18225,10 +18175,8 @@ pub const Node = struct {
         };
         // Kept alive for the whole request so the pipeline can reuse the
         // estimate's rendered prompt and token ids instead of redoing both.
-        var prompt_estimate: ?NativePromptEstimate = null;
-        defer if (prompt_estimate) |*estimate| estimate.deinit();
         const tokenize_started: ?i96 = if (admission_started != null) std.Io.Clock.awake.now(ctx.io).nanoseconds else null;
-        const prompt_tokens = self.estimateNativePromptTokens(
+        var prompt_estimate = prepareNativePrompt(
             ctx.allocator,
             model_path,
             model,
@@ -18238,8 +18186,8 @@ pub const Node = struct {
             if (config.speculation_requested and config.speculation_policy != .off and config.speculative_k > 0) 1 else 0,
             config.enable_thinking,
             config.grammar != null,
-            &prompt_estimate,
             execution_control,
+            null,
         ) catch |err| {
             if (err == error.Cancelled or err == error.Canceled or err == error.Timeout or err == error.DeadlineExceeded) return inferenceFailureResponse(ctx, err);
             if (err == error.PromptTooLong) {
@@ -18250,6 +18198,8 @@ pub const Node = struct {
             }
             return ctx.status(500).json(.{ .@"error" = "TOKENIZE_FAILED", .message = internalErrorMessage("TOKENIZE_FAILED", err) });
         };
+        defer prompt_estimate.deinit();
+        const prompt_tokens = prompt_estimate.token_count;
         if (tokenize_started) |started| {
             std.debug.print("native_request_timing_ms: template_tokenize={d}\n", .{@divTrunc(std.Io.Clock.awake.now(ctx.io).nanoseconds - started, std.time.ns_per_ms)});
         }
@@ -18300,8 +18250,8 @@ pub const Node = struct {
         const native_isolated = native_transfer == null and canIsolateGeneration(backend_kind, effective_compiled_partition_backend != null, effective_draft_model_name != null or auto_draft_sibling != null, config.prompt_cache_enabled, want_stream);
         // Queued callers own neither scheduler work nor device KV/scratch.
         // Exclusive requests fence the shared backend's cache/graph lifetime.
-        const queued_cached_tokens = if (config.prompt_cache_enabled and prompt_estimate != null and config.prompt_cache_key != null and !generateMessagesHaveMedia(effective_messages) and prompt_tokens <= prompt_estimate.?.encoded.ids.len)
-            model.prompt_prefix_cache.peekLongestPrefixForPool(config.prompt_cache_key.?, prompt_estimate.?.encoded.ids[0..prompt_tokens], prompt_tokens -| 16, decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
+        const queued_cached_tokens = if (config.prompt_cache_enabled and config.prompt_cache_key != null and !generateMessagesHaveMedia(effective_messages) and prompt_tokens <= prompt_estimate.encoded.ids.len)
+            model.prompt_prefix_cache.peekLongestPrefixForPool(config.prompt_cache_key.?, prompt_estimate.encoded.ids[0..prompt_tokens], prompt_tokens -| 16, decoder_storage.poolPlan(backend_kind, kv_dtype, &gpt_config, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
         else
             0;
         const generation_slot = model.generation_admission.acquireWithWork(
@@ -18632,7 +18582,7 @@ pub const Node = struct {
             }
         }
 
-        var media_budget_credit = @import("../pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_estimate.?.media_admission)) catch |err| {
+        var media_budget_credit = @import("../pipelines/preprocessing_memory.zig").BudgetCredit.reserve(&run_budget, generation.fallbackImagePreparationBytes(gpt_config, model.manifest.gguf_projector_path, prompt_estimate.media_admission)) catch |err| {
             if (err == error.MemoryBudgetExceeded) return generationMemoryBudgetResponse(ctx, model.session, &run_budget);
             return contextRequestFailure(ctx, err);
         };
@@ -18765,7 +18715,7 @@ pub const Node = struct {
             admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(.{ .host_scratch_bytes = native_host_reservation });
         }
         const projector_amounts = if (generateMessagesHaveMedia(effective_messages))
-            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend_kind, prompt_estimate.?.media_admission)
+            try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend_kind, prompt_estimate.media_admission)
         else
             runtime.tier.memory.AdmissionAmounts{};
         admission_requests[0].resources.amounts = try admission_requests[0].resources.amounts.merge(projector_amounts);
@@ -19200,7 +19150,7 @@ pub const Node = struct {
             .cb = cb,
             .session = model.session,
             .media_run_budget = &run_budget,
-            .media_prepaid = .{ .process_bytes = prompt_estimate.?.media_admission.host_scratch_bytes, .budget_bytes = media_budget_credit.bytes },
+            .media_prepaid = .{ .process_bytes = prompt_estimate.media_admission.host_scratch_bytes, .budget_bytes = media_budget_credit.bytes },
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = gpt_config,
             .kv_dtype = kv_dtype,
@@ -19216,12 +19166,8 @@ pub const Node = struct {
             // template, messages, and enable_thinking (after the final
             // tool-prompt prepend), so the pipeline may reuse both. The
             // pipeline revalidates the encode's token limit itself.
-            .preformatted_prompt = if (prompt_estimate) |estimate| estimate.prompt else null,
-            .pre_encoded_prompt = if (prompt_estimate) |estimate| .{
-                .ids = estimate.encoded.ids,
-                .attention_mask = estimate.encoded.attention_mask,
-                .prompt_token_limit = estimate.prompt_token_limit,
-            } else null,
+            .preformatted_prompt = prompt_estimate.prompt,
+            .pre_encoded_prompt = prompt_estimate.encoding(),
             .print_timing = request_generate_timing,
             .model_dir = model_path,
             .gguf_projector_path = model.manifest.gguf_projector_path,
@@ -19257,11 +19203,10 @@ pub const Node = struct {
 
         if (native_transfer) |transfer| {
             if (transfer.resume_request) |request| {
-                const estimate = prompt_estimate orelse return nativeCheckpointErrorResponse(ctx, error.InvalidNativeCheckpointRequest);
-                if (prompt_tokens > estimate.encoded.ids.len) return nativeCheckpointErrorResponse(ctx, error.InvalidNativeCheckpointRequest);
+                if (prompt_tokens > prompt_estimate.encoded.ids.len) return nativeCheckpointErrorResponse(ctx, error.InvalidNativeCheckpointRequest);
                 const ids = try ctx.allocator.alloc(u32, prompt_tokens);
                 defer ctx.allocator.free(ids);
-                for (estimate.encoded.ids[0..prompt_tokens], ids) |token, *id| id.* = std.math.cast(u32, token) orelse return nativeCheckpointErrorResponse(ctx, error.InvalidNativeCheckpointRequest);
+                for (prompt_estimate.encoded.ids[0..prompt_tokens], ids) |token, *id| id.* = std.math.cast(u32, token) orelse return nativeCheckpointErrorResponse(ctx, error.InvalidNativeCheckpointRequest);
                 pipeline.validateAttentionMatchResume(request.checkpoint.?.state, ids, @intCast(config.max_tokens)) catch |err|
                     return nativeCheckpointErrorResponse(ctx, err);
             }
@@ -19349,10 +19294,10 @@ pub const Node = struct {
             return modelLoadFailureResponse(ctx, error.GenerationBackendSelectionMismatch);
         const gpt_config = session_factory.getGptConfig(model.session) orelse
             return modelLoadFailureResponse(ctx, error.MissingDecoderConfig);
-        var estimate: ?NativePromptEstimate = null;
-        defer if (estimate) |*value| value.deinit();
-        const tokens = self.estimateNativePromptTokens(ctx.allocator, model_path, model, gpt_config, messages, config.max_tokens, 0, config.enable_thinking, config.grammar != null, &estimate, control) catch |err|
+        var estimate = prepareNativePrompt(ctx.allocator, model_path, model, gpt_config, messages, config.max_tokens, 0, config.enable_thinking, config.grammar != null, control, null) catch |err|
             return generationErrorResponse(ctx, err);
+        defer estimate.deinit();
+        const tokens = estimate.token_count;
         if (input_limit) |limit| if (tokens > limit)
             return inferenceExecutorContractFailureResponse(ctx, error.InferenceInputTokensExceeded);
         const slot = model.generation_admission.acquire(control, true, runtime.scheduler.generation_admission.Limits.forRequests(self.config.max_concurrent_requests, null)) catch |err| {
@@ -19362,7 +19307,7 @@ pub const Node = struct {
         defer slot.release();
         // Pay the host preprocessing envelope before provider work. Compiled
         // stage calls separately admit their device work and returned buffers.
-        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.?.media_admission);
+        const media = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, .native, estimate.media_admission);
         var preparation = model.session.withAdmissionControl(control).admitRetainedMedia(media.host_scratch_bytes, media.backend_scratch_bytes) catch |err|
             return inferenceFailureResponse(ctx, err);
         defer preparation.deinit();
@@ -19372,6 +19317,8 @@ pub const Node = struct {
             .decoder_cache = self.config.pjrt_decoder_cache,
         }, control) catch |err| return inferenceFailureResponse(ctx, err);
         defer execution.destroy();
+        execution.pipeline.preformatted_prompt = estimate.prompt;
+        execution.pipeline.pre_encoded_prompt = estimate.encoding();
         const pipeline = &execution.pipeline;
         if (stream) return self.streamGenerate(ctx, body.model, pipeline, null, messages, config, parser, include_usage, null, completion);
         var result = pipeline.generate(messages, config) catch |err| return generationErrorResponse(ctx, err);
@@ -21014,7 +20961,7 @@ pub const Node = struct {
                         pending[idx] = false;
                         continue;
                     };
-                    const item_prompt_estimate = self.estimateNativePromptTokens(
+                    prompt_estimates[idx] = prepareNativePrompt(
                         ctx.allocator,
                         model_path,
                         model,
@@ -21024,8 +20971,8 @@ pub const Node = struct {
                         if (configs[pos].speculation_requested and configs[pos].speculation_policy != .off and configs[pos].speculative_k > 0) 1 else 0,
                         configs[pos].enable_thinking,
                         configs[pos].grammar != null,
-                        &prompt_estimates[idx],
                         execution_control,
+                        null,
                     ) catch |err| {
                         if (err == error.Cancelled or err == error.Canceled or err == error.Timeout or err == error.DeadlineExceeded) return inferenceFailureResponse(ctx, err);
                         results[idx].@"error" = if (err == error.PromptTooLong)
@@ -21039,7 +20986,7 @@ pub const Node = struct {
                         pending[idx] = false;
                         continue;
                     };
-                    prompt_tokens[pos] = item_prompt_estimate;
+                    prompt_tokens[pos] = prompt_estimates[idx].?.token_count;
                     if (executor_contract.batch.max_input_tokens_per_item) |limit| {
                         if (prompt_tokens[pos] > limit) {
                             results[idx].@"error" = generateExecutorContractError(error.InferenceInputTokensExceeded).batch;
@@ -21517,11 +21464,7 @@ pub const Node = struct {
                             .bos_token = model.manifest.bos_token,
                             .chat_template = model.chat_tmpl,
                             .preformatted_prompt = if (prompt_estimates[idx]) |estimate| estimate.prompt else null,
-                            .pre_encoded_prompt = if (prompt_estimates[idx]) |estimate| .{
-                                .ids = estimate.encoded.ids,
-                                .attention_mask = estimate.encoded.attention_mask,
-                                .prompt_token_limit = estimate.prompt_token_limit,
-                            } else null,
+                            .pre_encoded_prompt = if (prompt_estimates[idx]) |estimate| estimate.encoding() else null,
                             .print_timing = serverGenerateTimingEnabled(),
                             .model_dir = model_path,
                             .gguf_projector_path = model.manifest.gguf_projector_path,
@@ -28515,13 +28458,13 @@ pub const Node = struct {
         const numeric = parseGenerateNumericOptions(body.max_tokens, null) catch |err| return contextRequestFailure(ctx, err);
         var owned = self.parseGenerateMessages(ctx.allocator, body) catch |err| return contextRequestFailure(ctx, err);
         defer owned.deinit();
-        var estimate: ?NativePromptEstimate = null;
-        defer if (estimate) |*value| value.deinit();
-        const tokens = try self.estimateNativePromptTokens(ctx.allocator, path, model, cfg, owned.messages, numeric.max_tokens, 0, if (body.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null, false, &estimate, control);
+        var estimate = try prepareNativePrompt(ctx.allocator, path, model, cfg, owned.messages, numeric.max_tokens, 0, if (body.chat_template_kwargs) |kwargs| kwargs.enable_thinking else null, false, control, null);
+        defer estimate.deinit();
+        const tokens = estimate.token_count;
         try control.check();
         const dtype = if (body.cache_dtype) |name| runtime.kv.pool.parseKvDType(name) orelse return ctx.status(422).json(.{ .@"error" = "PLACEMENT_UNAVAILABLE" }) else session_factory.recommendedKvDTypeForSession(model.session, .cuda);
         const cached = if (self.config.prompt_cache.enabled and (body.prompt_cache orelse true) and body.prompt_cache_key != null and body.prompt_cache_key.?.len > 0)
-            model.prompt_prefix_cache.peekLongestPrefixForPool(body.prompt_cache_key.?, estimate.?.encoded.ids[0..tokens], tokens -| 16, decoder_storage.poolPlan(.cuda, dtype, &cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
+            model.prompt_prefix_cache.peekLongestPrefixForPool(body.prompt_cache_key.?, estimate.encoded.ids[0..tokens], tokens -| 16, decoder_storage.poolPlan(.cuda, dtype, &cfg, .{ .force_sliding_trim = decoder_storage.slidingTrimForced() }))
         else
             0;
         const admission = model.generation_admission.snapshot();
@@ -57367,20 +57310,26 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         const old_reentries = probe.numerical_reentries;
         try ctx.preparePinnedInputUpload(bytes, factory.control);
         try std.testing.expect(probe.calls > cold_calls and probe.numerical_reentries > old_reentries);
-        const temporal = try prepared.cudaTemporalPatchRows(a);
-        defer a.free(temporal);
-        try std.testing.expectEqual(bytes, std.mem.sliceAsBytes(temporal).len);
+        try std.testing.expectEqual(bytes, std.mem.sliceAsBytes(prepared.patch_rows).len);
         const ready_calls = probe.calls;
         const uploads = compute.ocr_pinned_input_uploads;
         for (0..2) |_| {
             try ctx.preparePinnedInputUpload(bytes, factory.control); // warm metadata no supplier
             try ctx.lockStep(factory.control, .foreground_step);
             defer ctx.unlockStep();
-            const actual_input = try cb.fromFloat32(temporal);
+            const uploaded_before = compute.stats.h2d_bytes;
+            const actual_input = try prepared.uploadCudaPatchRows(cb);
             defer cb.free(actual_input);
+            try std.testing.expectEqual(uploaded_before + bytes, compute.stats.h2d_bytes);
             const copied = try cb.toFloat32(actual_input, a);
             defer a.free(copied);
-            try std.testing.expectEqualSlices(f32, temporal, copied);
+            try std.testing.expectEqual(prepared.patch_rows.len * 2, copied.len);
+            const area = prepared.cfg.patch_size * prepared.cfg.patch_size;
+            for (0..prepared.patch_rows.len / area) |plane| {
+                const expected = prepared.patch_rows[plane * area ..][0..area];
+                try std.testing.expectEqualSlices(f32, expected, copied[2 * plane * area ..][0..area]);
+                try std.testing.expectEqualSlices(f32, expected, copied[(2 * plane + 1) * area ..][0..area]);
+            }
         }
         try std.testing.expectEqual(uploads + 2, compute.ocr_pinned_input_uploads);
         try std.testing.expectEqual(ready_calls, probe.calls);
@@ -60627,7 +60576,13 @@ test "reader worker prompt planning admits before execution and refunds denials"
     var model: model_manager_mod.LoadedModel = undefined;
     model.chat_tmpl = null;
     model.session = .{ .ptr = undefined, .vtable = undefined };
-    try std.testing.expectError(error.ResourceLimitExceeded, node.countAdmittedPromptTokens("unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, .{}));
+    {
+        var preparation = try node.inferencePreparation();
+        defer preparation.deinit();
+        var binding = try Node.bindPreparationModelResidency(&preparation, &model);
+        defer if (binding) |*held| held.deinit();
+        try std.testing.expectError(error.ResourceLimitExceeded, Node.prepareDirectPrompt(&preparation, "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, false, false, .{}, null));
+    }
     try std.testing.expectEqual(@as(usize, 0), node.model_manager.resource_domain.?.admission.snapshot().hostTotalBytes());
 }
 
@@ -60701,7 +60656,13 @@ test "reader prompt planning includes pinned model residency before formatting" 
         const content = try a.alloc(u8, 16 * 1024);
         defer a.free(content);
         @memset(content, 'x');
-        try std.testing.expectError(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, node.countAdmittedPromptTokens("unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, .{}));
+        {
+            var preparation = try node.inferencePreparation();
+            defer preparation.deinit();
+            var binding = try Node.bindPreparationModelResidency(&preparation, &model);
+            defer if (binding) |*held| held.deinit();
+            try std.testing.expectError(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, Node.prepareDirectPrompt(&preparation, "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, false, false, .{}, null));
+        }
     }
 }
 
@@ -60729,7 +60690,7 @@ test "reader direct prompt preparation includes metadata and pinned model in rej
         const content = try a.alloc(u8, 16 * 1024);
         defer a.free(content);
         @memset(content, 'x');
-        try std.testing.expectError(error.OutOfMemory, Node.countPromptTokens(preparation.allocator(), "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, false, false, .{}, null));
+        try std.testing.expectError(error.OutOfMemory, Node.prepareNativePrompt(preparation.allocator(), "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, 0, false, false, .{}, null));
         try std.testing.expectEqual(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, preparation.admission_error.?);
     }
 }
@@ -60772,6 +60733,23 @@ test "reader direct generation entry point preserves pinned residency and cleans
     const domain = node.model_manager.resource_domain.?;
     const resident = (try model.session.run_admission.?.requiredResidency().total()).hostTotalBytes();
     try std.testing.expect(resident >= 128 * 1024);
+    // The execution view borrows the admitted tokenizer result through the
+    // lifetime of its owner. Releasing the prompt refunds the preparation.
+    const before_prompt = domain.admission.snapshot();
+    {
+        var preparation = try node.inferencePreparation();
+        defer preparation.deinit();
+        var binding = try Node.bindPreparationModelResidency(&preparation, model);
+        defer if (binding) |*held| held.deinit();
+        var prepared = try Node.prepareDirectPrompt(&preparation, path, model, session_factory.getGptConfig(model.session).?, &.{.{ .role = "user", .content = "x" }}, 1, null, false, .{ .io = io }, null);
+        defer prepared.deinit();
+        const view = prepared.encoding();
+        try std.testing.expect(prepared.token_count > 0 and prepared.token_count <= view.ids.len);
+        try std.testing.expectEqual(prepared.encoded.ids.ptr, view.ids.ptr);
+        try std.testing.expectEqual(prepared.encoded.attention_mask.ptr, view.attention_mask.ptr);
+        try std.testing.expect(preparation.live_bytes >= prepared.prompt.len + view.ids.len * @sizeOf(i32));
+    }
+    try std.testing.expectEqualDeep(before_prompt, domain.admission.snapshot());
     const content = try a.alloc(u8, 16 * 1024);
     defer a.free(content);
     @memset(content, 'x');

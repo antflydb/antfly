@@ -1432,11 +1432,11 @@ test "audio cache recipe shares exact execution key and original HF packed names
     var right_context = cfg;
     right_context.attention_context_right = 1;
     try std.testing.expect(recipe.key(&segments, start, end) != audioCacheConfig(right_context).key(&segments, start, end));
-    try std.testing.expect(audio_schedule.supportsCudaGroupedGraph(2, cfg.attention_context_right));
-    try std.testing.expect(audio_schedule.supportsCudaGroupedGraph(4, cfg.attention_context_right));
-    try std.testing.expect(!audio_schedule.supportsCudaGroupedGraph(1, cfg.attention_context_right));
-    try std.testing.expect(!audio_schedule.supportsCudaGroupedGraph(5, cfg.attention_context_right));
-    try std.testing.expect(!audio_schedule.supportsCudaGroupedGraph(2, right_context.attention_context_right));
+    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(2, cfg.attention_context_right));
+    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(4, cfg.attention_context_right));
+    try std.testing.expect(audio_schedule.supportsCudaAudioGraph(1, cfg.attention_context_right));
+    try std.testing.expect(!audio_schedule.supportsCudaAudioGraph(5, cfg.attention_context_right));
+    try std.testing.expect(!audio_schedule.supportsCudaAudioGraph(2, right_context.attention_context_right));
     // Cold workspace admission describes exactly the tensor geometry of the
     // segmented producer, including odd frame counts and rank-one masks.
     var batch = recipe;
@@ -1457,16 +1457,25 @@ test "audio cache recipe shares exact execution key and original HF packed names
     try std.testing.expectEqualSlices(usize, &segments, &measured);
     try std.testing.expectEqual(@as(usize, 33), rows);
     const full_key = batch.key(&segments, 0, batch.blocks);
-    try std.testing.expect(!try batch.matchesGroupedDispatch(full_key, &segments, rows, 0, batch.blocks));
+    try std.testing.expect(!try batch.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
     batch.graph_allowed = true;
     batch.host_ops_empty = true;
-    try std.testing.expect(try batch.matchesGroupedDispatch(full_key, &segments, rows, 0, batch.blocks));
+    try std.testing.expect(try batch.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
+    var single = batch;
+    single.count = 1;
+    single.frames = .{ 41, 0, 0, 0 };
+    const single_rows = try single.rows();
+    const single_key = single.key(&.{}, 0, single.blocks);
+    try std.testing.expectEqual(@as(usize, 2), audio_schedule.ExecutionInputs.cudaCount(single.count));
+    try std.testing.expect(try single.matchesCudaDispatch(single_key, &.{}, single_rows, 0, single.blocks));
+    try std.testing.expect(!try single.matchesCudaDispatch(single_key, &.{single_rows}, single_rows, 0, single.blocks));
+    try std.testing.expect(!try single.matchesCudaDispatch(single_key, &.{}, single_rows + 1, 0, single.blocks));
     var declared = batch;
     declared.workspace = audio_schedule.WorkspaceDeclaration.init(&.{.{ .allocate = rows * batch.hidden * @sizeOf(f32) }}, 0);
-    try std.testing.expect(try declared.matchesGroupedDispatch(full_key, &segments, rows, 0, batch.blocks));
-    try std.testing.expect(!try declared.matchesGroupedDispatch(batch.key(&segments, 1, batch.blocks), &segments, rows, 1, batch.blocks));
-    try std.testing.expect(!try declared.matchesGroupedDispatch(full_key, &segments, rows + 1, 0, batch.blocks));
-    try std.testing.expect(!try declared.matchesGroupedDispatch(full_key, &.{ 17, 11, 5 }, rows, 0, batch.blocks));
+    try std.testing.expect(try declared.matchesCudaDispatch(full_key, &segments, rows, 0, batch.blocks));
+    try std.testing.expect(!try declared.matchesCudaDispatch(batch.key(&segments, 1, batch.blocks), &segments, rows, 1, batch.blocks));
+    try std.testing.expect(!try declared.matchesCudaDispatch(full_key, &segments, rows + 1, 0, batch.blocks));
+    try std.testing.expect(!try declared.matchesCudaDispatch(full_key, &.{ 17, 11, 5 }, rows, 0, batch.blocks));
     const grouping = try audio_schedule.GroupedRows.resolve(batch.frames[0..batch.count]);
     try std.testing.expectEqual(rows, grouping.total);
     try std.testing.expectEqualSlices(usize, &.{ 0, 11, 28 }, grouping.offsets[0..batch.count]);
@@ -1537,7 +1546,22 @@ fn audioCacheRecipe(cb: *const ComputeBackend, cfg: AudioConfig, prepared: []con
     return recipe;
 }
 
-fn beginAudioCache(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: AudioConfig, prepared: []const *const PreparedAudio, admitted_recipe: ?*?AudioCacheRecipe) !ops.EmbeddingCacheScope {
+const AudioCacheLease = struct {
+    scope: ops.EmbeddingCacheScope = .{},
+    recipe: ?AudioCacheRecipe = null,
+
+    fn close(self: *AudioCacheLease, allocator: std.mem.Allocator) void {
+        self.scope.close();
+        if (self.recipe) |recipe| if (recipe.workspace) |workspace| allocator.free(workspace.events);
+        self.* = .{};
+    }
+
+    fn admitted(self: *const AudioCacheLease) ?*const AudioCacheRecipe {
+        return if (self.recipe) |*recipe| recipe else null;
+    }
+};
+
+fn beginAudioCache(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg: AudioConfig, prepared: []const *const PreparedAudio) !AudioCacheLease {
     if (cb.kind() != .cuda) return .{};
     const stage = cb.embedding_stage orelse return .{}; // explicit legacy/nonStage route
     if (stage.audio_cache_fn == null) return .{};
@@ -1545,7 +1569,7 @@ fn beginAudioCache(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg:
     // creates no cache payload. Supported actual prepared inputs have rows.
     for (prepared) |value| if (value.frames == 0) return .{};
     var recipe = try audioCacheRecipe(cb, cfg, prepared);
-    if (admitted_recipe != null and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_AUDIO_OBSERVE_WORKSPACE")) {
+    if (!platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_AUDIO_OBSERVE_WORKSPACE")) {
         recipe.workspace = GroupedAudioDeclaration.compile(cb, allocator, recipe) catch |err| switch (err) {
             error.UnsupportedGroupedAudioWorkspace => null,
             else => return err,
@@ -1553,8 +1577,7 @@ fn beginAudioCache(cb: *const ComputeBackend, allocator: std.mem.Allocator, cfg:
     }
     errdefer if (recipe.workspace) |workspace| allocator.free(workspace.events);
     const scope = try stage.audioCache(cb, recipe, &.{});
-    if (admitted_recipe) |out| out.* = recipe;
-    return scope;
+    return .{ .scope = scope, .recipe = recipe };
 }
 
 fn audioConfigForBackend(cb: *const ComputeBackend, declared: AudioConfig) !AudioConfig {
@@ -1746,12 +1769,8 @@ pub const ResidentEncodedAudio = struct {
 };
 pub fn encodePreparedEmbeddingGemma2AudioBatchResident(cb: *const ComputeBackend, a: std.mem.Allocator, prepared: []const *const PreparedAudio) !ResidentProjectedImages {
     if (prepared.len == 0 or prepared.len > audio_schedule.GroupedRows.max_clips) return error.InvalidInputShape;
-    var admitted_recipe: ?AudioCacheRecipe = null;
-    defer if (admitted_recipe) |recipe| {
-        if (recipe.workspace) |workspace| a.free(workspace.events);
-    };
-    var cache_scope = try beginAudioCache(cb, a, embeddingGemma2AudioConfig(), prepared, &admitted_recipe);
-    defer cache_scope.close();
+    var cache = try beginAudioCache(cb, a, embeddingGemma2AudioConfig(), prepared);
+    defer cache.close(a);
     var storage = try ops.AudioStorageScope.begin(cb);
     errdefer storage.close();
     const lengths = try a.alloc(usize, prepared.len);
@@ -1766,7 +1785,7 @@ pub fn encodePreparedEmbeddingGemma2AudioBatchResident(cb: *const ComputeBackend
         count = try audioFeatureCohort(cb, a, prepared, &features);
         for (pointers[0..count], 0..) |*pointer, i| pointer.* = &features[i];
         // The outer storage lease also covers feature preparation; the cohort borrows it.
-        break :encode try encodeAudioFeatureCohortResidentWithinStorage(cb, a, &weights, try audioConfigForBackend(cb, embeddingGemma2AudioConfig()), pointers[0..count], lengths, &storage, if (admitted_recipe) |*recipe| recipe else null);
+        break :encode try encodeAudioFeatureCohortResidentWithinStorage(cb, a, &weights, try audioConfigForBackend(cb, embeddingGemma2AudioConfig()), pointers[0..count], lengths, &storage, cache.admitted());
     };
     errdefer cb.free(result.embeddings);
     try storage.finish();
@@ -1788,13 +1807,13 @@ fn audioFeatureCohort(cb: *const ComputeBackend, a: std.mem.Allocator, prepared:
 }
 
 pub fn encodePreparedEmbeddingGemma2AudioResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, prepared: *const PreparedAudio) !ResidentEncodedAudio {
-    var cache_scope = try beginAudioCache(cb, allocator, embeddingGemma2AudioConfig(), &.{prepared}, null);
-    defer cache_scope.close();
+    var cache = try beginAudioCache(cb, allocator, embeddingGemma2AudioConfig(), &.{prepared});
+    defer cache.close(allocator);
     var weights = ProjectorWeights.initHuggingFace(cb, allocator);
     defer weights.deinit();
     var features = try audioFeaturesFromPrepared(cb, allocator, prepared);
     defer features.deinit();
-    return encodeAudioFeaturesResident(cb, allocator, &weights, embeddingGemma2AudioConfig(), &features);
+    return encodeAudioFeatureCohortResident(cb, allocator, &weights, embeddingGemma2AudioConfig(), &.{&features}, null, cache.admitted());
 }
 
 const ClampSpec = struct {
@@ -2201,30 +2220,30 @@ pub fn encodeEmbeddingGemma2AudioResidentBounded(cb: *const ComputeBackend, allo
 }
 
 fn encodeSingleAudioResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, audio_bytes: []const u8) !ResidentEncodedAudio {
-    var cache_scope = ops.EmbeddingCacheScope{};
-    defer cache_scope.close();
+    var cache = AudioCacheLease{};
+    defer cache.close(allocator);
     var features = if (store.huggingface and cb.kind() == .cuda) bounded: {
         var prepared = try prepareAudioCpuBounded(allocator, audio_bytes, cfg.audio_decode_options, cfg.mel_bins, cfg.reject_audio_truncation, !audioHostOps().features and supportsGemma4LogMel(cb), cfg.max_audio_samples, cfg.max_audio_decode_working_bytes, true);
         defer prepared.deinit();
-        cache_scope = try beginAudioCache(cb, allocator, cfg, &.{&prepared}, null);
+        cache = try beginAudioCache(cb, allocator, cfg, &.{&prepared});
         break :bounded try audioFeaturesFromPrepared(cb, allocator, &prepared);
     } else try prepareGemma4AudioFeatures(cb, allocator, audio_bytes, cfg);
     defer features.deinit();
-    return encodeAudioFeaturesResident(cb, allocator, store, cfg, &features);
+    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{&features}, null, cache.admitted());
 }
 
 /// Each conformer sees one clip's mask/context. Only its compact projected rows
 /// escape, still resident for a subsequent multi-row embedding encoder call.
 fn encodeAudioFeaturesResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, features: *AudioFeatures) !ResidentEncodedAudio {
-    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{features}, null);
+    return encodeAudioFeatureCohortResident(cb, allocator, store, cfg, &.{features}, null, null);
 }
 
-fn encodeAudioFeatureCohortResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, declared_cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize) !ResidentEncodedAudio {
+fn encodeAudioFeatureCohortResident(cb: *const ComputeBackend, allocator: std.mem.Allocator, store: *ProjectorWeights, declared_cfg: AudioConfig, features_list: []const *AudioFeatures, lengths: ?[]usize, admitted_recipe: ?*const AudioCacheRecipe) !ResidentEncodedAudio {
     const cfg = try audioConfigForBackend(cb, declared_cfg);
     if (features_list.len == 0 or features_list.len > 4 or (lengths != null and lengths.?.len != features_list.len)) return error.InvalidInputShape;
     var storage = try ops.AudioStorageScope.begin(cb);
     errdefer storage.close();
-    const resident = try encodeAudioFeatureCohortResidentWithinStorage(cb, allocator, store, cfg, features_list, lengths, &storage, null);
+    const resident = try encodeAudioFeatureCohortResidentWithinStorage(cb, allocator, store, cfg, features_list, lengths, &storage, admitted_recipe);
     errdefer cb.free(resident.embeddings);
     try storage.finish();
     return resident;
@@ -5128,7 +5147,13 @@ const GroupedAudioDeclaration = struct {
     }
 
     fn compile(cb: *const ComputeBackend, a: std.mem.Allocator, recipe: AudioCacheRecipe) !?audio_schedule.WorkspaceDeclaration {
-        if (!recipe.depthwise_cached or !recipe.allowsCudaGroupedGraph()) return null;
+        if (!recipe.depthwise_cached or !recipe.allowsCudaAudioGraph()) return null;
+        // F32 declarations describe split Q/K/V, separate clipping, SiLU,
+        // RMS and residual outputs. A provider with another epilogue can
+        // learn its own recipe without changing the numerical program.
+        if (!recipe.source_bf16 and
+            (cb.vtable.clampSilu != null or cb.vtable.rmsNormClamped != null or cb.vtable.rmsNormResidual != null or
+                cb.vtable.regions.audio_attention.packedLocalRelative != null or (recipe.count == 1 and cb.vtable.clippedLinear != null))) return null;
         const query = cb.vtable.regions.audio_execution.workspaceBytes orelse return null;
         if (try query(cb.ptr, .{ .admit = .{ .source_bf16 = recipe.source_bf16 } }) == null) return null;
         if (cb.vtable.regions.audio_execution.workspaceChoice) |lookup| switch (try lookup(cb.ptr, recipe)) {
@@ -5418,10 +5443,11 @@ fn runAudioLayers(cb: *const ComputeBackend, a: std.mem.Allocator, store: *Proje
 }
 fn tryAudioExecutionRange(cb: *const ComputeBackend, a: std.mem.Allocator, store: *ProjectorWeights, cfg: AudioConfig, hidden: CT, inputs: *AudioLayerInputs, start: usize, end: usize, defer_arena: bool, admitted_recipe: ?*const AudioCacheRecipe) !?CT {
     if (!audioExecutionEligible(cb, store, cfg, inputs)) return null;
+    if (cb.kind() == .cuda and inputs.segments.len == 0 and admitted_recipe == null) return null;
     const local_recipe = audioCacheConfig(cfg);
     const key = local_recipe.key(inputs.segments, start, end);
     const recipe = if (admitted_recipe) |candidate| recipe: {
-        if (!(try candidate.matchesGroupedDispatch(key, inputs.segments, inputs.valid_mask.len, start, end))) return null;
+        if (!(try candidate.matchesCudaDispatch(key, inputs.segments, inputs.valid_mask.len, start, end))) return null;
         break :recipe candidate;
     } else &local_recipe;
     var relative_keys: [audio_schedule.ExecutionInputs.scale_count]CT = undefined;
@@ -5472,14 +5498,14 @@ fn tryAudioExecutionRange(cb: *const ComputeBackend, a: std.mem.Allocator, store
     };
     var run = Run{ .cb = cb, .a = a, .store = store, .cfg = cfg, .inputs = inputs, .relative_keys = relative_keys[0..relative_count], .start = start, .end = end };
     const values = audioExecutionInputs(hidden, inputs);
-    const input_count = if (cb.kind() == .cuda) audio_schedule.ExecutionInputs.cuda_count else values.len;
+    const input_count = if (cb.kind() == .cuda) audio_schedule.ExecutionInputs.cudaCount(@max(inputs.segments.len, 1)) else values.len;
     return cb.audioExecutionWithArenaFunding(key, values[0..input_count], &run, Run.call, defer_arena, .{ .recipe = recipe, .segments = inputs.segments, .rows = inputs.valid_mask.len });
 }
 
 fn audioExecutionEligible(cb: *const ComputeBackend, store: *const ProjectorWeights, cfg: AudioConfig, inputs: *const AudioLayerInputs) bool {
     switch (cb.kind()) {
-        .cuda => if (!audio_schedule.supportsCudaGroupedGraph(inputs.segments.len, cfg.attention_context_right) or
-            !inputs.scales_cached or inputs.segment_starts == null) return false,
+        .cuda => if (!audio_schedule.supportsCudaAudioGraph(@max(inputs.segments.len, 1), cfg.attention_context_right) or
+            !inputs.scales_cached or (inputs.segments.len != 0 and inputs.segment_starts == null)) return false,
         .metal => {},
         else => return false,
     }
@@ -10191,7 +10217,7 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
     var lengths: [2]usize = undefined;
     const transfers = @import("../ops/media_residency_test.zig").Transfers.snapshot(cb);
     const submits_before = cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
-    const combined = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths);
+    const combined = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
     defer cb.free(combined.embeddings);
     try transfers.expectUnchanged(cb);
     if (cb.kind() == .metal and !platform.env.getenvBool("ANTFLY_EMBEDDINGGEMMA2_DISABLE_PIPELINED_AUDIO") and !gemma4AudioMetalProfileEnabled() and platform.env.getenv("ANTFLY_EMBEDDINGGEMMA2_STAGES") == null) {
@@ -10209,7 +10235,7 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
         interrupted.execution_control = .{ .ptr = @constCast(&cb), .check_fn = Pending.check };
         var interrupted_weights = ProjectorWeights.initHuggingFace(&interrupted, a);
         defer interrupted_weights.deinit();
-        try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&interrupted, a, &interrupted_weights, cfg, &.{ &first, &second }, &lengths));
+        try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&interrupted, a, &interrupted_weights, cfg, &.{ &first, &second }, &lengths, null));
         try std.testing.expect(!cb.decoderRuntimeHasActiveFrame() and !cb.decoderRuntimeHasSubmittedFrame());
     }
 
@@ -10238,9 +10264,9 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
     var canceled_weights = ProjectorWeights.initHuggingFace(&canceled, a);
     defer canceled_weights.deinit();
     Cancel.calls = 0;
-    try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&canceled, a, &canceled_weights, cfg, &.{ &first, &second }, &lengths));
+    try std.testing.expectError(error.Cancelled, encodeAudioFeatureCohortResident(&canceled, a, &canceled_weights, cfg, &.{ &first, &second }, &lengths, null));
     try std.testing.expect(!cb.decoderRuntimeHasActiveFrame());
-    const retry = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths);
+    const retry = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
     defer cb.free(retry.embeddings);
     const retried = try cb.toFloat32(retry.embeddings, a);
     defer a.free(retried);
@@ -10259,7 +10285,7 @@ fn checkAudioCohort(cb: ComputeBackend, reference: ComputeBackend) !void {
         var external_active = try cb.decoderRuntimeBeginFrame();
         try std.testing.expect(external_active);
         defer if (external_active) cb.decoderRuntimeCancelFrame() catch {};
-        const external = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths);
+        const external = try encodeAudioFeatureCohortResident(&cb, a, &weights, cfg, &.{ &first, &second }, &lengths, null);
         defer cb.free(external.embeddings);
         try std.testing.expect(cb.decoderRuntimeHasActiveFrame());
         try std.testing.expect(cb.decoderRuntimeHasSubmittedFrame());

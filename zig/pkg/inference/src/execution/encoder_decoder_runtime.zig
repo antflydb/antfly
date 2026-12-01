@@ -688,12 +688,11 @@ test "encoder decoder resident stages retain hidden state and materialize only t
             if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) continue;
         }
         if (kind == .cuda and comptime !build.enable_cuda) continue;
-        var controller = @import("../runtime/tier/memory.zig").AdmissionController{};
-        // A rejected activation can retire while its imported Metal frame still
-        // owns the backing. This fixture owns a raw controller through model close.
+        const domain = try @import("../runtime/tier/admission_domain.zig").Domain.create();
+        defer domain.release();
         defer {
-            _ = @import("resource_retirement.zig").pollRawController(&controller);
-            std.debug.assert(std.meta.eql(controller.snapshot(), @import("../runtime/tier/memory.zig").AdmissionAmounts{}));
+            _ = @import("resource_retirement.zig").poll();
+            std.testing.expectEqualDeep(@import("../runtime/tier/memory.zig").AdmissionAmounts{}, domain.controller.snapshot()) catch @panic("stage storage outlived model teardown");
         }
         var encoder = imported.createSessionWithOptions(a, encoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred }) catch |err| switch (err) {
             error.CudaUnavailable, error.NoCudaDevices => continue,
@@ -703,7 +702,11 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         defer if (encoder_open) encoder.close();
         var decoder = try imported.createSessionWithOptions(a, decoder_path, kind, .{ .graph_runtime_strategy = .compiled_preferred, .shared_backend_ctx = encoder.shared_compute_context });
         defer decoder.close();
-        encoder.run_admission = .{ .controller = &controller, .backend_class = if (kind == .native) .cpu else .gpu, .limits = .{}, .static_workspace_bytes = 1, .check_live_memory = false };
+        // Managed serving binds every physical model to the controller's
+        // independently retained domain. Receiver storage can outlive the encoder.
+        encoder.model_lifetime.?.admission_domain = domain.pin();
+        decoder.model_lifetime.?.admission_domain = domain.pin();
+        encoder.run_admission = .{ .controller = &domain.controller, .backend_class = if (kind == .native) .cpu else .gpu, .limits = .{}, .static_workspace_bytes = 1, .check_live_memory = false };
         const control = Control{ .native_call_policy = .in_process };
         try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(encoder, decoder, true));
         if (kind != .native) {
@@ -821,6 +824,7 @@ test "encoder decoder resident stages retain hidden state and materialize only t
         {
             var dynamic_encoder = try imported.createSessionWithOptions(a, dynamic_path, kind, .{ .graph_runtime_strategy = .compiled_preferred, .shared_backend_ctx = encoder.shared_compute_context });
             defer dynamic_encoder.close();
+            dynamic_encoder.model_lifetime.?.admission_domain = domain.pin();
             dynamic_encoder.run_admission = encoder.run_admission;
             try std.testing.expectEqual(PlacementReason.resident_pair, residentPairPlacement(dynamic_encoder, bad_decoder, true));
             try std.testing.expectError(error.InvalidEncoderOutput, encode(a, dynamic_encoder, bad_decoder, &.{input}, null, control));

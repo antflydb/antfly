@@ -6367,7 +6367,13 @@ pub const CudaCompute = struct {
             });
             try self.lighton_recurrent.finishGlide(&self.ctx, pointers, n, vh, request.eps);
         } else {
-            try self.lighton_recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton_cached_recurrent_gates, self.capability_profile == .lightonocr3 and (self.lighton_parallel_prefix or self.glide_cuda));
+            // The released GB10 16/16-head prefix uses one block per token
+            // and head. Its convolution, normalization tree and gate rounding
+            // are identical to the serial schedule; singleton decode stays on
+            // its existing policy in Module.run.
+            const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
+            const parallel_prefix = self.capability_profile == .lightonocr3 and (self.glide_cuda or (self.lighton_parallel_prefix orelse measured_prefix));
+            try self.lighton_recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton_cached_recurrent_gates, parallel_prefix);
         }
         std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
         state.initialized = true;
@@ -6583,7 +6589,7 @@ pub const CudaCompute = struct {
     lighton_packed_state_calls: usize = 0,
     lighton_state_pool_releases: std.atomic.Value(usize) = .init(0),
     lighton_shared_recurrent_weight_borrows: usize = 0,
-    lighton_parallel_prefix: bool = false,
+    lighton_parallel_prefix: ?bool = null,
     lighton_cached_recurrent_gates: bool = false,
     lighton_recurrent_batch_enabled: bool = false,
     lighton_ragged_recurrent_enabled: bool = false,
@@ -8271,7 +8277,8 @@ pub const CudaCompute = struct {
         if (segments.len > schedule.GroupedRows.max_clips) return error.InvalidPreparedAudioRecipe;
         var clips: [schedule.GroupedRows.max_clips]Source.Plan = undefined;
         const context = try schedule.attentionContextRows(recipe.chunk, recipe.context_left, recipe.context_right);
-        const group = Source.planGroup(clips[0..segments.len], segments, rows, recipe.heads, recipe.hidden / recipe.heads, recipe.chunk, context, recipe.context_left) catch return false;
+        const spans = if (segments.len == 0) &[_]usize{rows} else segments;
+        const group = Source.planGroup(clips[0..spans.len], spans, rows, recipe.heads, recipe.hidden / recipe.heads, recipe.chunk, context, recipe.context_left) catch return false;
         // Q, K and V are owning BF16-rounded F32 projections. All three
         // stay live while attention writes its fourth matrix into the region.
         const matrices = std.math.mul(usize, 4, base.output_bytes) catch return false;
@@ -8309,16 +8316,16 @@ pub const CudaCompute = struct {
             }
         }
         const audio_schedule = @import("../../execution/audio_schedule.zig");
-        if (!recipe.allowsCudaGroupedGraph() or !self.embedding_gemma2_policy.audio_graph) return;
+        if (!recipe.allowsCudaAudioGraph() or !self.embedding_gemma2_policy.audio_graph) return;
         const grouping = try recipe.groupedRows();
         const segments = grouping.spans[0..recipe.count];
         const rows = grouping.total;
         const Inputs = audio_schedule.ExecutionInputs;
         var shapes: [Inputs.count][2]i64 = undefined;
         const inputs = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-        const execution_key = recipe.key(segments, 0, recipe.blocks);
+        const execution_key = recipe.key(recipe.dispatchSegments(&grouping), 0, recipe.blocks);
         const plan_key = if (recipe.workspace) |workspace| workspace.cacheKey(execution_key) else execution_key;
-        const base = try self.audioCacheBase(plan_key, inputs[0..Inputs.cuda_count], null);
+        const base = try self.audioCacheBase(plan_key, inputs[0..Inputs.cudaCount(recipe.count)], null);
         const existing = self.audioPlanFor(base);
         if (existing) |entry| if (entry.executableFor(base)) |plan| {
             if (!entry.owner.?.managed) try builder.add(.{ .audio_learning = .{ .key = base.key } });
@@ -9164,7 +9171,7 @@ pub const CudaCompute = struct {
             .lighton_prefix_shared_qk_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_PREFIX_SHARED_QK"),
             .lighton_state_pool_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_STATE_POOL", lighton_auto),
             .lighton_shared_recurrent_weights_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_SHARED_RECURRENT_WEIGHTS", lighton_auto),
-            .lighton_parallel_prefix = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_PARALLEL_PREFIX"),
+            .lighton_parallel_prefix = if (platform.env.getenv("ANTFLY_CUDA_ENABLE_LIGHTON_PARALLEL_PREFIX")) |value| platform.env.truthy(value) else null,
             .lighton_cached_recurrent_gates = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_CACHED_RECURRENT_GATES", lighton_auto),
             .lighton_recurrent_batch_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_RECURRENT", lighton_auto),
             .lighton_ragged_recurrent_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_RAGGED_RECURRENT", lighton_auto),
@@ -22020,12 +22027,12 @@ fn groupedAudioWorkspaceChoice(ctx: *anyopaque, recipe: CudaCompute.CacheFunding
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     const schedule = @import("../../execution/audio_schedule.zig");
     const grouping = try recipe.groupedRows();
-    const partition = grouping.spans[0..recipe.count];
+    const partition = recipe.dispatchSegments(&grouping);
     const rows = grouping.total;
     const Inputs = schedule.ExecutionInputs;
     var shapes: [Inputs.count][2]i64 = undefined;
     const metadata = try Inputs.describe(&shapes, rows, recipe.hidden, recipe.context_left, recipe.heads);
-    const inputs = metadata[0..Inputs.cuda_count];
+    const inputs = metadata[0..Inputs.cudaCount(recipe.count)];
     const key = recipe.key(partition, 0, recipe.blocks);
     for (&self.audio_plans.entries) |*entry| {
         const snapshot = entry.declaration orelse continue;
@@ -49278,11 +49285,19 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
                 const bb = try cb.sliceRows2D(a, dab, page * seq, seq, vh);
                 defer cb.free(bb);
                 const request = .{ .mixed = xx, .z = zz, .beta = bb, .a = bb, .conv_weight = dcw, .a_log = dal, .dt_bias = ddt, .norm_weight = dnw, .seq_len = seq, .key_heads = kh, .value_heads = vh, .dim = @as(usize, 128), .value_dim = @as(usize, 128), .conv_kernel = @as(usize, 4), .eps = @as(f32, 1e-6), .destination = @as(?CT, null), .device_state_admitted = true };
+                compute.lighton_cached_recurrent_gates = true;
+                compute.lighton_parallel_prefix = false;
                 expected[page] = (try CudaCompute.qwen35LinearCore(&cb, &serial_states[page], request)).?;
                 filled += 1;
                 if (step == 0) {
+                    compute.lighton_parallel_prefix = true;
                     const r = (try CudaCompute.qwen35LinearCore(&cb, &batch_states[page], request)).?;
-                    cb.free(r);
+                    defer cb.free(r);
+                    const serial = try cb.toFloat32(expected[page], a);
+                    defer a.free(serial);
+                    const parallel = try cb.toFloat32(r, a);
+                    defer a.free(parallel);
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(serial), std.mem.sliceAsBytes(parallel));
                 }
             }
             if (step == 0) continue;
@@ -49316,8 +49331,7 @@ fn checkCudaRecurrentBatch(fused_decode: bool) !void {
         }
     }
     try std.testing.expectEqual(@as(usize, if (fused_decode) 4 else 0), compute.lighton_recurrent.fused_decode_calls);
-    if (compute.lighton_parallel_prefix and compute.lighton_cached_recurrent_gates)
-        try std.testing.expect(compute.lighton_recurrent.parallel_prefix_calls > 0);
+    try std.testing.expectEqual(@as(usize, 6), compute.lighton_recurrent.parallel_prefix_calls);
 }
 
 test "LightOnOCR3 CUDA optional BF16 prefill scratch preserves admission across reuse and denial" {

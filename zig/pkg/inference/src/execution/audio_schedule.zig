@@ -57,9 +57,9 @@ pub fn attentionContextRows(chunk: usize, left: usize, right: usize) !usize {
     return std.math.add(usize, left_and_chunk, right) catch error.InvalidPreparedAudioRecipe;
 }
 
-/// Grouped CUDA attention needs per-clip validity and its left-context kernel.
-pub fn supportsCudaGroupedGraph(clips: usize, right_context: usize) bool {
-    return clips >= 2 and clips <= GroupedRows.max_clips and right_context == 0;
+/// CUDA attention can retain the unsegmented kernel or its left-context grouped variant.
+pub fn supportsCudaAudioGraph(clips: usize, right_context: usize) bool {
+    return clips >= 1 and clips <= GroupedRows.max_clips and right_context == 0;
 }
 
 /// Ordered inputs shared by audio projection and workspace admission.
@@ -75,6 +75,10 @@ pub const ExecutionInputs = struct {
 
     /// CUDA borrows model constants and uses starts for depthwise convolution.
     pub const cuda_count = segment_valid;
+
+    pub fn cudaCount(clips: usize) usize {
+        return if (clips == 1) valid + 1 else cuda_count;
+    }
 
     pub const Metadata = struct {
         shape: []const i64,
@@ -196,8 +200,12 @@ pub const AudioRecipe = struct {
         if (segments) |output| @memcpy(output, grouping.spans[0..self.count]);
         return grouping.total;
     }
-    /// Identical to the actual execution key; singleton subsampling has no
-    /// segments and therefore does not enter the CUDA learned execution route.
+    /// A singleton executes without segment metadata, even when admission
+    /// computed its one span to size operation scratch.
+    pub fn dispatchSegments(self: AudioRecipe, grouping: *const GroupedRows) []const usize {
+        return if (self.count == 1) &.{} else grouping.spans[0..self.count];
+    }
+
     pub fn key(self: AudioRecipe, segments: []const usize, start: usize, end: usize) u64 {
         var hash = std.hash.Wyhash.init(0x616e74666c796175);
         hash.update(std.mem.sliceAsBytes(segments));
@@ -213,15 +221,15 @@ pub const AudioRecipe = struct {
         }
         return hash.final();
     }
-    pub fn allowsCudaGroupedGraph(self: AudioRecipe) bool {
-        return self.graph_allowed and self.host_ops_empty and supportsCudaGroupedGraph(self.count, self.context_right);
+    pub fn allowsCudaAudioGraph(self: AudioRecipe) bool {
+        return self.graph_allowed and self.host_ops_empty and supportsCudaAudioGraph(self.count, self.context_right);
     }
 
     /// Observed and declared plans both bind the full grouped encoder.
-    pub fn matchesGroupedDispatch(self: AudioRecipe, dispatch_key: u64, segments: []const usize, row_count: usize, start: usize, end: usize) !bool {
-        if (!self.allowsCudaGroupedGraph() or start != 0 or end != self.blocks or self.count != segments.len) return false;
+    pub fn matchesCudaDispatch(self: AudioRecipe, dispatch_key: u64, segments: []const usize, row_count: usize, start: usize, end: usize) !bool {
+        if (!self.allowsCudaAudioGraph() or start != 0 or end != self.blocks) return false;
         const grouping = try self.groupedRows();
-        const spans = grouping.spans[0..self.count];
+        const spans = self.dispatchSegments(&grouping);
         return grouping.total == row_count and
             std.mem.eql(usize, spans, segments) and self.key(spans, start, end) == dispatch_key;
     }
