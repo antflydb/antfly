@@ -105,6 +105,9 @@ pub const Ops = struct {
     pub fn plainText(doc: *c.Document) ![]u8 {
         return reader(doc).value.extractPlainTextAlloc();
     }
+    pub fn emptyRuledGrid(doc: *c.Document, page: usize) !?c.pdf.EmptyRuledGrid {
+        return reader(doc).value.emptyRuledGrid(page);
+    }
     pub fn analysis(doc: *c.Document, page: usize, limit: usize) !pdf.reader.PageTextAnalysis {
         return reader(doc).value.extractPageTextAnalysisWithRunLimitAlloc(page, limit);
     }

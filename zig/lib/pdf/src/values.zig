@@ -376,6 +376,21 @@ pub const PatternRun = struct {
     }
 };
 
+pub const RuledGridShape = struct {
+    rows: usize,
+    columns: usize,
+    // Bounds of the rule pixels, normalized to PDF's bottom-left coordinate system.
+    bounds: PageBox,
+
+    pub fn placedBounds(self: RuledGridShape, image: PageBox) PageBox {
+        const w = image.max_x - image.min_x;
+        const h = image.max_y - image.min_y;
+        return .{ .min_x = image.min_x + self.bounds.min_x * w, .max_x = image.min_x + self.bounds.max_x * w, .min_y = image.min_y + self.bounds.min_y * h, .max_y = image.min_y + self.bounds.max_y * h };
+    }
+};
+
+pub const EmptyRuledGrid = struct { shape: RuledGridShape, image_box: PageBox, text_chars: usize };
+
 pub const PageBox = struct {
     min_x: f64,
     min_y: f64,

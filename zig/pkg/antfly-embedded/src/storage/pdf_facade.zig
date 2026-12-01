@@ -145,6 +145,9 @@ pub const reader = struct {
         pub fn extractPlainTextAlloc(self: *Reader) ![]u8 {
             return c.call("plainText", .{self.handle});
         }
+        pub fn emptyRuledGrid(self: *Reader, page: usize) !?pdf_values.EmptyRuledGrid {
+            return c.call("emptyRuledGrid", .{ self.handle, page });
+        }
         pub fn extractPageTextAnalysisAlloc(self: *Reader, page: usize) !PageTextAnalysis {
             return self.extractPageTextAnalysisWithRunLimitAlloc(page, std.math.maxInt(usize));
         }
