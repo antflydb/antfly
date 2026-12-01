@@ -14749,7 +14749,7 @@ pub const Node = struct {
     fn resolveModelSelectionWithOrigin(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8, common_directory: ?*bool) !ResolvedModel {
         if (task_type) |task| if (selection_mod.firstScopeWins(task)) {
             for (selection_mod.scopes(task)) |physical| {
-                if (self.resolveModelSelection(io, name, physical)) |selected| return selected else |err| switch (requestModelResolutionErrorKind(err)) {
+                if (self.resolveModelSelectionWithOrigin(io, name, physical, common_directory)) |selected| return selected else |err| switch (requestModelResolutionErrorKind(err)) {
                     .missing => continue,
                     else => return err,
                 }
