@@ -35123,6 +35123,18 @@ pub const DB = struct {
 
     pub const RelationalTopologyIdentity = @import("relational/integrity/topology_contract.zig").Identity;
 
+    fn stagedDagPublicationBytes(
+        txn: anytype,
+        query: @import("dag_activation_contract.zig").StagedPublicationPreviewRequest,
+    ) !u32 {
+        const transport = @import("artifact_publication_transport.zig");
+        return transport.readyIncarnationBytes(txn, query.namespace, query.publication_digest, query.manifest_root, query.created_index) catch |err| switch (err) {
+            error.ArtifactPublicationUploadIncomplete, error.ArtifactPublicationUploadMissing => return error.GraphConstraintNotReady,
+            error.ArtifactPublicationUploadChanged => return error.GraphConstraintRevisionChanged,
+            else => return err,
+        };
+    }
+
     fn previewStagedDagPublication(
         self: *DB,
         scratch: Allocator,
@@ -35152,29 +35164,15 @@ pub const DB = struct {
             .deadline_ns = deadline,
             .cancellation = opts.cancellation orelse .none,
         };
-        self.lockApplyForPortableRuntimeWithin(self.backend_runtime.controlIo() orelse self.backend_runtime.io(), wait) catch |err| switch (err) {
-            error.EnrichmentWaitTimeout => return error.GraphConstraintCapacity,
-            error.EnrichmentWaitCanceled => return error.Cancelled,
-            else => return err,
-        };
-        defer self.core.unlockApply();
-        if (!std.mem.eql(u8, &query.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
-            return error.GraphConstraintOwnerChanged;
-
         var reservation: ?resource_manager_mod.Reservation = null;
         defer if (reservation) |*value| value.release();
         var decoded = assembly: {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
-            const raw = read.get(&transport.manifestKey(query.namespace, query.publication_digest)) catch |err| switch (err) {
-                error.NotFound => return error.GraphConstraintNotReady,
-                else => return err,
-            };
-            const manifest = try transport.decodeManifest(raw);
-            if (query.created_index != manifest.created_index) return error.GraphConstraintRevisionChanged;
-            if (manifest.encoded_len > budget.limits.bytes) return error.GraphConstraintCapacity;
+            const bytes = try stagedDagPublicationBytes(&read, query);
+            if (bytes > budget.limits.bytes) return error.GraphConstraintCapacity;
             if (self.core.index_manager.resource_manager) |manager| {
-                reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, @as(u64, manifest.encoded_len) * 2 + 4 * 1024 * 1024);
+                reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, @as(u64, bytes) * 2 + 4 * 1024 * 1024);
             }
             break :assembly transport.assembleAlloc(self.alloc, &read, query.namespace, query.publication_digest, query.manifest_root) catch |err| switch (err) {
                 error.ArtifactPublicationUploadIncomplete, error.ArtifactPublicationUploadMissing, error.ArtifactPublicationAlreadyDecided => return error.GraphConstraintNotReady,
@@ -35184,7 +35182,25 @@ pub const DB = struct {
         };
         defer decoded.deinit();
         try checkLookupOptionsActive(opts);
-        const image = try self.core.store.previewDagPublicationImage(scratch, decoded.command, &budget);
+        const image = preview: {
+            self.lockApplyForPortableRuntimeWithin(self.backend_runtime.controlIo() orelse self.backend_runtime.io(), wait) catch |err| switch (err) {
+                error.EnrichmentWaitTimeout => return error.GraphConstraintCapacity,
+                error.EnrichmentWaitCanceled => return error.Cancelled,
+                else => return err,
+            };
+            defer self.core.unlockApply();
+            if (!std.mem.eql(u8, &query.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+                return error.GraphConstraintOwnerChanged;
+
+            // Assembly may race with pruning. Under the apply lock, certify that
+            // the same complete incarnation still exists before previewing it.
+            {
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                _ = try stagedDagPublicationBytes(&read, query);
+            }
+            break :preview try self.core.store.previewDagPublicationImage(scratch, decoded.command, &budget);
+        };
         try checkLookupOptionsActive(opts);
         if (try image.encodedSize() > @min(query.max_packet_bytes, effects.PreparedSource.max_packet_bytes))
             return error.GraphConstraintCapacity;

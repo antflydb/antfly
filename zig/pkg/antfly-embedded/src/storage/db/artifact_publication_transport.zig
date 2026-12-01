@@ -642,6 +642,21 @@ pub fn isReady(txn: anytype, namespace: Namespace, digest: Digest) !bool {
     return progress.received == Progress.mask(manifest);
 }
 
+/// Certify an exact, complete upload using only durable metadata. The
+/// returned size can be charged before assembling the command.
+pub fn readyIncarnationBytes(txn: anytype, namespace: Namespace, digest: Digest, root: Digest, created_index: u64) !u32 {
+    if (created_index == 0) return error.InvalidBatchRequest;
+    const raw = (try optionalGet(txn, &manifestKey(namespace, digest))) orelse return error.ArtifactPublicationUploadMissing;
+    const manifest = try decodeManifest(raw);
+    if (!std.mem.eql(u8, &namespace, &manifest.namespace) or
+        !std.mem.eql(u8, &digest, &manifest.publication_digest)) return error.ArtifactCatalogCorrupt;
+    if (manifest.created_index != created_index or !std.mem.eql(u8, &manifest.root(), &root))
+        return error.ArtifactPublicationUploadChanged;
+    if ((try Progress.load(txn, manifest)).received != Progress.mask(manifest))
+        return error.ArtifactPublicationUploadIncomplete;
+    return manifest.encoded_len;
+}
+
 /// At most eight manifest/progress pairs, no payload reads or allocations.
 /// Wrap the ordered begin-index cursor for fairness when a ready upload is
 /// temporarily blocked on coverage. The cursor is local scheduling state,
@@ -952,8 +967,11 @@ test "artifact publication upload stages exact retries and atomically retires qu
     const stored = try decodeManifest(try txn.get(&stored_key));
     try std.testing.expectEqual(@as(u64, 7), stored.created_index);
     try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
+    try std.testing.expectError(error.ArtifactPublicationUploadIncomplete, readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
     try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     txn.deny_payload_reads = true;
+    try std.testing.expectEqual(@as(u32, 5), try readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
+    try std.testing.expectError(error.ArtifactPublicationUploadChanged, readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 8));
     const recovery = (try nextRecovery(&txn, proposal.namespace, 0)).?;
     txn.deny_payload_reads = false;
     try std.testing.expectEqual(@as(u64, 7), recovery.created_index);
