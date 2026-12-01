@@ -146,20 +146,23 @@ static void qualify_split_projection_pair(id<MTLDevice> device, id<MTLCommandQue
                 ((uint16_t *)weights[plane].contents)[i] = bits >> 16;
             }
         }
-        for (unsigned rows = 2; rows <= 8; ++rows) @autoreleasepool {
+        for (unsigned rows = 1; rows <= 8; ++rows) @autoreleasepool {
             const uint32_t dims[4] = {rows, width, out, 0};
             NSString *single_name = [NSString stringWithFormat:@"termite_lightonocr3_recurrent_gate_%u_%u_32_1", rows, splits];
             id<MTLComputePipelineState> single = [device newComputePipelineStateWithFunction:[original newFunctionWithName:single_name] error:nil];
             require_family(single != nil, "original split-K pipeline");
-            id<MTLBuffer> x = floats(device, width * rows, rows % 2 ? 0.9f : -0.7f);
             id<MTLBuffer> actual[2] = {floats(device, rows * out + 8, 13), floats(device, rows * out + 8, 17)};
-            dispatch_family(queue, pair, @[x, weights[0], weights[1], bias[0], bias[1], actual[0], actual[1]],
-                            dims, sizeof(dims), 7, MTLSizeMake(out, 2, 1), splits * 32, 1, splits * 8 * sizeof(float));
-            for (unsigned plane = 0; plane < 2; ++plane) {
-                id<MTLBuffer> expected = floats(device, rows * out + 8, plane ? 17 : 13);
-                dispatch_family(queue, single, @[x, weights[plane], bias[plane], expected], dims, sizeof(dims), 4,
-                                MTLSizeMake(out, 1, 1), splits * 32, 1, splits * 8 * sizeof(float));
-                require_family(!memcmp(expected.contents, actual[plane].contents, expected.length), "paired split-K rows and canaries");
+            for (unsigned step = 0; step < (rows == 1 ? 2 : 1); ++step) {
+                id<MTLBuffer> x = floats(device, width * rows, (rows + step) % 2 ? 0.9f : -0.7f);
+                dispatch_family(queue, pair, @[x, weights[0], weights[1], bias[0], bias[1], actual[0], actual[1]],
+                                dims, sizeof(dims), 7, MTLSizeMake(out, 2, 1), splits * 32, 1, splits * 8 * sizeof(float));
+                for (unsigned plane = 0; plane < 2; ++plane) {
+                    id<MTLBuffer> expected = floats(device, rows * out + 8, plane ? 17 : 13);
+                    dispatch_family(queue, single, @[x, weights[plane], bias[plane], expected], dims, sizeof(dims), 4,
+                                    MTLSizeMake(out, 1, 1), splits * 32, 1, splits * 8 * sizeof(float));
+                    require_family(!memcmp(expected.contents, actual[plane].contents, expected.length), "paired split-K rows and canaries");
+                    if (rows == 1) projection_reference(@[x, weights[plane], bias[plane], expected], actual[plane], width, out, false);
+                }
             }
         }
         printf("{\"kind\":\"correctness\",\"case\":\"paired_split_k_bf16\",\"mode\":%u,\"input_width\":%u,\"pass\":true}\n", mode, width);

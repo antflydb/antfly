@@ -2597,6 +2597,59 @@ static int time_dense_recurrence(termite_metal_decode_runtime *r, id<MTLBuffer> 
     return b < a ? 0 : 4;
 }
 
+static int retained_sum_rms_check(termite_metal_decode_runtime *r, size_t rows, size_t width) {
+    @autoreleasepool {
+        const size_t n = rows * width, off = 16;
+        id<MTLBuffer> b[7];
+        for (size_t j = 0; j < 7; ++j) {
+            const size_t count = j == 2 ? width : n;
+            b[j] = [r->device newBufferWithLength:(count + 8) * sizeof(float) options:MTLResourceStorageModeShared];
+            if (!b[j]) return 1;
+            uint32_t *words = b[j].contents;
+            for (size_t k = 0; k < count + 8; ++k) words[k] = 0xdeadbeef;
+            float *x = (float *)(words + 4);
+            if (j < 3) for (size_t k = 0; k < count; ++k) {
+                float a = sinf((float)k * 0.023f) * (float)(1 + (k % 9));
+                x[k] = j == 0 ? a : j == 1 ? -a + cosf((float)k * 0.0031f) * 0.031f : 0.8f + a * 0.04f;
+            }
+        }
+        enum { pairs = 8, repetitions = 24 };
+        uint64_t ns[2][pairs] = {0};
+        for (size_t trial = 0; trial <= pairs; ++trial) for (size_t order = 0; order < 2; ++order) {
+            const size_t mode = order ^ (trial & 1);
+            if (termite_metal_decode_runtime_begin_frame(r) ||
+                termite_metal_decode_runtime_begin_planned_compute_scope(r, TERMITE_METAL_COMPUTE_SOURCE_LAYER, TERMITE_METAL_COMPUTE_REGION_FFN_NORM)) return 2;
+            void *lhs = (__bridge void *)b[0], *rhs = (__bridge void *)b[1], *weight = (__bridge void *)b[2];
+            void *sum = (__bridge void *)b[3 + 2 * mode], *norm = (__bridge void *)b[4 + 2 * mode];
+            if (trial == 0 && mode && (
+                antfly_metal_try_sum_rms_rows(r, lhs, off, rhs, off, weight, off, sum, off, sum, off, rows, width, 1e-6f) != 0 ||
+                antfly_metal_try_sum_rms_rows(r, lhs, 4u, rhs, off, weight, off, sum, off, norm, off, rows, width, 1e-6f) != 0)) return 3;
+            for (size_t repeat = 0; repeat < repetitions; ++repeat) {
+                if (mode) {
+                    if (antfly_metal_try_sum_rms_rows(r, lhs, off, rhs, off, weight, off, sum, off, norm, off, rows, width, 1e-6f) != 1) return 4;
+                } else if (termite_metal_decode_runtime_apply_add_device(r, lhs, off, rhs, off, n, sum, off) ||
+                           termite_metal_decode_runtime_apply_rms_norm_weight_device(r, sum, off, weight, off, rows, width, 1e-6f, norm, off)) return 5;
+            }
+            if (termite_metal_decode_runtime_end_planned_compute_scope(r) || termite_metal_decode_runtime_submit_frame(r) ||
+                termite_metal_decode_runtime_wait_frame(r) || !r->last_frame_gpu_nanos) return 6;
+            if (trial) ns[mode][trial - 1] = r->last_frame_gpu_nanos;
+        }
+        for (size_t j = 3; j < 7; ++j) {
+            uint32_t *words = b[j].contents;
+            for (size_t k = 0; k < 4; ++k) if (words[k] != 0xdeadbeef || words[n+4+k] != 0xdeadbeef) return 7;
+            float *x = (float *)(words + 4);
+            for (size_t k = 0; k < n; ++k) if (!isfinite(x[k])) return 8;
+            if (j < 5 && memcmp(x, (float *)b[j+2].contents + 4, n * sizeof(float))) return 9;
+        }
+        for (size_t mode = 0; mode < 2; ++mode) qsort(ns[mode], pairs, sizeof(uint64_t), compare_gpu_duration);
+        const double baseline = ((double)ns[0][3] + (double)ns[0][4]) / (2000.0 * repetitions);
+        const double fused = ((double)ns[1][3] + (double)ns[1][4]) / (2000.0 * repetitions);
+        fprintf(stderr, "retained_sum_rms rows=%zu width=%zu bitwise_both_outputs=pass baseline_gpu_us=%.3f fused_gpu_us=%.3f speedup=%.3f\n",
+                rows, width, baseline, fused, baseline / fused);
+        return fused < baseline ? 0 : 10;
+    }
+}
+
 static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, size_t vh) {
     @autoreleasepool {
         size_t channels = (32 + vh) * 128;
@@ -4448,6 +4501,8 @@ int main(int argc, const char **argv) {
         if (argc == 2 && strcmp(argv[1], "--check-partial-runtime-ownership") == 0) return 0;
         if (argc == 2 && strcmp(argv[1], "--check-device-policy") == 0) return device_policy_check();
         if (argc == 2 && strcmp(argv[1], "--check-frame-staging-lifetime") == 0) return frame_staging_lifetime_check();
+        const bool sum_rms = argc == 2 && strcmp(argv[1], "--check-retained-sum-rms") == 0;
+        if (sum_rms) setenv("ANTFLY_INFERENCE_METAL_RETAINED_SUM_RMS", "1", 1);
         const bool dense_recurrence = argc == 2 && strcmp(argv[1], "--check-dense-prefill-columns") == 0;
         if (dense_recurrence) setenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4", "1", 1);
         termite_metal_decode_runtime *r = termite_metal_decode_runtime_create();
@@ -4463,6 +4518,17 @@ int main(int argc, const char **argv) {
             return 2;
         }
         termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(r, 1);
+        if (sum_rms) {
+            const size_t widths[] = {1024, 2560}, rows[] = {1, 2, 8, 9, 16, 32, 33, 64};
+            int status = 0;
+            for (size_t h = 0; h < sizeof(widths)/sizeof(widths[0]); ++h)
+                for (size_t i = 0; i < sizeof(rows)/sizeof(rows[0]); ++i) {
+                    const int rc = retained_sum_rms_check(r, rows[i], widths[h]);
+                    if (rc) { fprintf(stderr, "retained_sum_rms failed rows=%zu width=%zu rc=%d\n", rows[i], widths[h], rc); status = rc; }
+                }
+            termite_metal_decode_runtime_destroy(r);
+            return status;
+        }
         if (dense_recurrence) {
             int rc = 0;
             for (size_t heads = 16; heads <= 32; heads *= 2) {

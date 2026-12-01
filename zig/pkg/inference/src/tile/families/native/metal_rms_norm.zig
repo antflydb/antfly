@@ -130,3 +130,29 @@ pub const source_4 =
         \\}
         \\
     );
+
+pub const source_5 = program.metal(
+    \\kernel void antfly_sum_rms_rows_f32(device const float *left [[buffer(0)]], device const float *right [[buffer(1)]],
+    \\    device const float *weight [[buffer(2)]], device float *sum [[buffer(3)]], device float *normalized [[buffer(4)]],
+    \\    constant termite_metal_apply_row_norm_params &p [[buffer(5)]], threadgroup float *partial [[threadgroup(0)]],
+    \\    uint tid [[thread_index_in_threadgroup]], uint threads [[threads_per_threadgroup]],
+    \\    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {
+    \\    if (row >= p.rows) return;
+    \\    uint base = row * p.hidden_size;
+    \\    // Publish exactly the original F32 add before either norm schedule uses its result.
+    \\    device volatile float *rounded = sum;
+    \\    for (uint i = tid; i < p.hidden_size; i += threads) rounded[base+i] = left[base+i] + right[base+i];
+    \\    threadgroup_barrier(mem_flags::mem_device);
+    \\    if (threads == 128u) {
+    \\        device const float4 *x = (device const float4 *)sum;
+    \\        device const float4 *w = (device const float4 *)weight;
+    \\        device float4 *y = (device float4 *)normalized;
+    \\        if (p.hidden_size == 1024u) termite_lightonocr3_norm_cached_body<1024u>(x, w, y, p, partial, tid, sg, lane, row);
+    \\        else termite_lightonocr3_norm_cached_body<2560u>(x, w, y, p, partial, tid, sg, lane, row);
+    \\    } else {
+    \\        termite_rms_norm_simd4_impl<false>(sum, weight, normalized, p.rows, p.hidden_size, p.eps,
+    \\                                           0u, 0.0f, 0.0f, partial, tid, threads, sg, lane, row);
+    \\    }
+    \\}
+    \\
+);
