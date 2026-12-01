@@ -1310,7 +1310,13 @@ pub fn commitGraphMutation(
         const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
         if (pending.phase != .preparing) return error.CommitDecisionUnknown;
         _ = Registry.advance(&source, scratch, pending, .{ .abort = try distributed.commitVersion(now) }) catch return error.CommitDecisionUnknown;
-        return err;
+        // Release every provisional row intent before replying. A durable
+        // abort alone leaves an immediately following reparent blocked until
+        // the next recovery sweep. Failed deliveries remain in the registry.
+        _ = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch |delivery_err| {
+            std.log.warn("DAG abort delivery deferred err={s}", .{@errorName(delivery_err)});
+        };
+        return if (err == error.IntentConflict) error.GraphConstraintBusy else err;
     };
     const record = distributed.recoverExternalTransaction(scratch, worker, authority, id, now, options) catch {
         const pending = (Registry.read(&source, scratch, id) catch return error.CommitDecisionUnknown) orelse return error.CommitDecisionUnknown;
@@ -1418,13 +1424,18 @@ pub fn commitGeneratedGraphPublication(
                 const version = try distributed.commitVersion(now);
                 const abort: registry.Action = if (err == error.GraphCycle) .{ .reject_graph_cycle = version } else .{ .abort = version };
                 _ = try Registry.advance(&source, a, pending, abort);
+                _ = distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options) catch |delivery_err| {
+                    std.log.warn("DAG publication abort delivery deferred err={s}", .{@errorName(delivery_err)});
+                };
             }
             return err;
         };
     }
     const record = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
     if (record.phase != .retired) return error.CommitPropagationIncomplete;
-    if (record.decision == null or record.decision.?.status != .committed) return error.GraphConstraintNotReady;
+    const decision = record.decision orelse return error.GraphConstraintNotReady;
+    if (decision.graph_cycle) return error.GraphCycle;
+    if (decision.status != .committed) return error.GraphConstraintNotReady;
 }
 
 /// Empty cohorts still have a durable decision and scope-release barrier.

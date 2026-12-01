@@ -9525,7 +9525,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !void {
+    fn resolveArtifactPublicationTable(job: *ArtifactPublicationJob, cancellation: *const antfly.raft.transport.http_common.RequestCancellation) !bool {
         const self = job.server;
         const catalog = self.write_source.catalog;
         var budget = catalog.budget(null);
@@ -9558,7 +9558,7 @@ pub const DataServer = struct {
                 }
                 try budget.checkpoint();
                 if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
-                return;
+                return table.routing_has_dag;
             }
             return error.IdentityNamespaceMismatch;
         }
@@ -9583,6 +9583,7 @@ pub const DataServer = struct {
         }
         try budget.checkpoint();
         if (job.table_name == null) job.table_name = try self.alloc.dupe(u8, table.name);
+        return antfly.metadata.table_manager.tableRoutingHasDag(self.alloc, table);
     }
 
     fn runArtifactPublicationJobInner(ptr: *anyopaque) !void {
@@ -9596,7 +9597,7 @@ pub const DataServer = struct {
         const codec = @import("antfly_local_sources").storage_db_artifact_publication_transport_codec;
         const transport = @import("antfly_local_sources").storage_db_artifact_publication_transport;
         const cancellation: antfly.raft.transport.http_common.RequestCancellation = .{ .borrowed = &self.background_jobs_shutdown };
-        try resolveArtifactPublicationTable(job, &cancellation);
+        const table_has_dag = try resolveArtifactPublicationTable(job, &cancellation);
         const table_name = job.table_name.?;
         const control_route = artifactPublicationRoute(&cancellation, false);
         // Until the native publication apply path is installed, do not
@@ -9620,7 +9621,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if (hint.action != .abandon and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
+            if ((hint.action == .resume_dag or (hint.action == .finalize and table_has_dag)) and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -9648,7 +9649,9 @@ pub const DataServer = struct {
             // publication_digest against all command bytes. Reuse that digest
             // instead of hashing a maximum-size payload two more times here.
             if (!std.mem.eql(u8, &command.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            job.graph_publication = command.mode == .publish and command.producer_kind == .graph;
+            // The compact routing observation selects transport only. The
+            // ordered writer still checks any binding installed since this cut.
+            job.graph_publication = table_has_dag and command.mode == .publish and command.producer_kind == .graph;
             if (job.proposal.command.len <= codec.chunk_bytes and !job.graph_publication) {
                 var route = local_route;
                 route.local_proposal = &job.observed;
@@ -9743,7 +9746,9 @@ pub const DataServer = struct {
             if (!try bridge.driveGeneratedGraphPublication(active, input)) return error.GraphConstraintNotReady;
             return true;
         }
-        var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, self.write_source.catalog, table, timeout)) orelse return error.TopologyChanged;
+        const routes = self.write_source.catalog;
+        const deadline = routes.deadlineFrom(.{ .deadline_ns = timeout });
+        var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, routes, table, deadline)) orelse return error.TopologyChanged;
         defer snapshot.deinit(a);
         if (!snapshot.has_dag) return false;
         if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return error.GraphConstraintNotReady;

@@ -199,6 +199,74 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     ]
     assert (second if first.ok else first).json()["code"] == "graph_cycle"
 
+    if api.supports_restart:
+        api.restart_server()
+        assert wait_until(queryable, timeout_s=120, interval_s=0.5, retry_not_found=True)
+        rejected = api._request("POST", path, {"inserts": {root: explicit}})
+        assert rejected.status_code == 409, rejected.text
+        assert rejected.json()["code"] == "graph_cycle"
+
+    api.delete_index(table, "taxonomy")
+
+    def retired():
+        response = api._request("POST", path, {"inserts": {root: {"parents": remote}}})
+        if response.ok:
+            return response.json()
+        # Metadata deletion and retirement of both source catalogs can occur
+        # on different maintenance passes. The old domain enforces until then.
+        assert response.status_code in (409, 503), response.text
+        return None
+
+    assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
+
+
+def test_stateful_dag_generated_candidate_against_existing_field_edge(stateful_api):
+    api = stateful_api
+    table = f"dag_publication_{time.time_ns()}"
+    _create_stateful_table(api, table, num_shards=2)
+    root, leaf, fact = "00-root", "f0-leaf", "f1-fact"
+    _batch_write_stateful(api, table, inserts={root: {"parents": leaf, "relations": []}})
+    _create_index(api, table, "taxonomy", {
+        "type": "graph",
+        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        "source": {
+            "artifact": "relations",
+            "path": "$",
+            "nodes": {"source": "{{ _item.source }}", "target": "{{ _item.target }}"},
+            "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+        },
+        "artifact": {
+            "name": "relations",
+            "kind": "asset",
+            "source": {"type": "field", "value": "relations"},
+            "content_type": "application/json",
+        },
+    })
+
+    def ready():
+        response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        return ready_index_status(response.json(), until="queryable")
+
+    assert wait_until(ready, timeout_s=120, interval_s=0.5), api.get_index(table, "taxonomy")
+    # The fact's source row can commit. Only its generated publication cycles.
+    fact_value = {"relations": [{"source": leaf, "target": root}]}
+    assert api.batch_write(table, inserts={fact: fact_value})["inserted"] == 1
+    path = f"/tables/{table}/documents/{fact}/artifacts/taxonomy"
+
+    def rejected():
+        response = api._request("GET", path)
+        if response.status_code in (404, 503):
+            return None
+        response.raise_for_status()
+        manifest = response.json()
+        return manifest if manifest.get("last_error_code") == "graph_cycle" else None
+
+    assert wait_until(rejected, timeout_s=120, interval_s=0.5)
+    assert api.lookup_key(table, fact)["relations"] == fact_value["relations"]
+
 
 def test_stateful_dag_activation_reports_preexisting_cycle(stateful_api):
     api = stateful_api
