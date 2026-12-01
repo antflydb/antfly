@@ -37,3 +37,67 @@ test "CCITT Group 3 rejects short or unterminated end markers" {
     try std.testing.expectError(error.MissingCcittEol, antfly_image.ccitt.decodeGrayAlloc(alloc, &.{0x01}, .msb, .group3, 8, 1, .{}));
     try std.testing.expectError(error.EndOfStream, antfly_image.ccitt.decodeGrayAlloc(alloc, &.{ 0, 0, 0 }, .msb, .group3, 8, 1, .{}));
 }
+
+test "adaptive OCR retains full resolution at the exact WebP cap and remembers only a routing hint" {
+    const alloc = std.testing.allocator;
+    const width = 256;
+    const raw = try alloc.alloc(u8, width * width * 4);
+    defer alloc.free(raw);
+    var rng = std.Random.DefaultPrng.init(42);
+    for (0..width * width) |i| {
+        const v = rng.random().int(u8);
+        raw[i * 4 ..][0..4].* = .{ v, v, v, 255 };
+    }
+    const lossless = try antfly_image.ocr_transport.encode(.webp, null, alloc, alloc, width, width, raw, raw.len, .{});
+    defer alloc.free(lossless.bytes);
+    const cap = lossless.bytes.len;
+    try std.testing.expectError(error.ImageTooLarge, antfly_image.ocr_transport.encode(.png, null, alloc, alloc, width, width, raw, cap, .{}));
+    var slot: u32 = 0;
+    for (0..2) |_| {
+        const page = try antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap, .{});
+        defer alloc.free(page.bytes);
+        try std.testing.expect(page.webp);
+        try std.testing.expectEqualSlices(u8, lossless.bytes, page.bytes);
+        try std.testing.expect(slot & 1 != 0);
+    }
+    // A stale or colliding cache entry may prefer PNG. Its real overflow must
+    // retry the advertised lossless representation at the original resolution.
+    slot &= ~@as(u32, 1);
+    const fallback = try antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap, .{});
+    defer alloc.free(fallback.bytes);
+    try std.testing.expect(fallback.webp);
+    try std.testing.expectEqualSlices(u8, lossless.bytes, fallback.bytes);
+    try std.testing.expect(slot & 1 != 0);
+    try std.testing.expectError(error.ImageTooLarge, antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap - 1, .{}));
+    const cheap = try antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, raw.len, .{});
+    defer alloc.free(cheap.bytes);
+    try std.testing.expect(!cheap.webp);
+    const canceled = struct {
+        fn check(_: ?*const anyopaque) bool {
+            return true;
+        }
+    };
+    try std.testing.expectError(error.Canceled, antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap, .{ .is_cancelled_fn = canceled.check }));
+}
+
+test "bounded lossless WebP preserves every RGBA byte across borders, prefix alphabets and long copies" {
+    const a = std.testing.allocator;
+    const width = 513;
+    const height = 11;
+    const raw = try a.alloc(u8, width * height * 4);
+    defer a.free(raw);
+    @memset(raw, 0x80);
+    var random = std.Random.DefaultPrng.init(12);
+    random.random().bytes(raw[0 .. width * 4 + 4]);
+    raw[3] = 0;
+    raw[raw.len - 4 ..][0..4].* = .{ 1, 2, 3, 0 };
+    const encoded = try antfly_image.webp_encode.encodeRgba(a, width, height, raw, raw.len, .{});
+    defer a.free(encoded);
+    const decoded = try antfly_image.webp.decodeRgba(a, encoded);
+    defer a.free(decoded.rgba);
+    try std.testing.expectEqualSlices(u8, raw, decoded.rgba);
+    try std.testing.expectError(error.ImageTooLarge, antfly_image.webp_encode.encodeRgba(std.testing.failing_allocator, width, height, raw, encoded.len - 1, .{}));
+    const exact = try antfly_image.webp_encode.encodeRgba(a, width, height, raw, encoded.len, .{});
+    defer a.free(exact);
+    try std.testing.expectEqualSlices(u8, encoded, exact);
+}
