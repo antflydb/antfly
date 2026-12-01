@@ -55,6 +55,7 @@ pub const Capture = struct {
     replay_next: ?u64 = null,
     replay_ambiguous: bool = false,
     dag_bindings: ?bool = null,
+    dag_publication_fenced: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
@@ -130,6 +131,7 @@ pub const Capture = struct {
         self.replay_meta_previous_hint = null;
         errdefer self.poisoned = true;
         if (self.participant) |participant| if (participant.charge) |charge| try charge(participant.ptr, key, value);
+        try @import("db/dag_publication_fence.zig").checkMutation(txn, key, &self.dag_publication_fenced);
         if (self.staging) return;
         if (std.mem.eql(u8, key, DagSourceFence.key)) self.dag_fence_changed = true;
         if (self.participant) |participant| participant.observe(participant.ptr, key, value);

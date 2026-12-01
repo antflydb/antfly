@@ -3104,7 +3104,7 @@ pub const TxnManager = struct {
     /// Seal a preview while the DB apply fence still pins its physical
     /// preimages. Check the revision again in the accepting writer.
     pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair, owner: ?ExternalDecisionOwner) !void {
-        return self.sealDagSourceWithCustody(source, expected_revision, marker, owner, null);
+        return self.sealDagSourceWithCustody(source, expected_revision, marker, owner, null, &.{});
     }
 
     pub fn sealDagSourceWithCustody(
@@ -3114,7 +3114,9 @@ pub const TxnManager = struct {
         marker: ?docstore.KVPair,
         owner: ?ExternalDecisionOwner,
         custody: ?@import("db/artifact_publication_transport.zig").DagCustody,
+        fenced_inputs: []const dag.Digest,
     ) !void {
+        if ((custody != null) != (fenced_inputs.len != 0)) return error.InvalidBatchRequest;
         if (custody) |upload| {
             if (owner == null or !std.mem.eql(u8, &source.namespace, &upload.namespace))
                 return error.GraphConstraintAttemptConflict;
@@ -3135,7 +3137,10 @@ pub const TxnManager = struct {
             const sealed = try @import("db/artifact_publication_transport.zig").DagCustody.read(&writer, source.transaction);
             if (!std.meta.eql(sealed, custody)) return error.GraphConstraintAttemptConflict;
         }
-        if (custody) |upload| try upload.stage(&writer, source.transaction);
+        if (custody) |upload| {
+            try upload.stage(&writer, source.transaction);
+            try @import("db/dag_publication_fence.zig").stage(&writer, source.transaction, fenced_inputs);
+        }
         try source.stage(self.alloc, &writer);
         if (marker) |entry| try writer.put(entry.key, entry.value);
         if (already_sealed) {
@@ -5434,6 +5439,15 @@ pub const TxnManager = struct {
             .maximum = capture.sink.max_bytes,
         } else {};
         const batch = if (recording) &recorder else &raw_batch;
+        if (reservation) |change| if (change.dag_source_resolution) |resolve| if (resolve.upload_completion) |generated| {
+            const transport = @import("db/artifact_publication_transport.zig");
+            const held = (try transport.DagCustody.read(batch, resolve.id)) orelse return error.GraphConstraintNotReady;
+            if (!std.meta.eql(held, generated.upload)) return error.GraphConstraintAttemptConflict;
+            // Release only inside the writer that applies the verified
+            // postimage and completes this exact upload.
+            try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
+        };
+
         if (recording) try stagePrepareRoster(arena.allocator(), batch, capture.id);
         var directory = try topology_debt.load(batch);
         const CommitGuard = struct {
@@ -5694,7 +5708,10 @@ pub const TxnManager = struct {
                 if (resolve.status == .committed) {
                     if (resolve.upload_completion == null and try custody.read(batch, resolve.id) != null)
                         return error.GraphConstraintNotReady;
-                } else try custody.release(batch, resolve.id);
+                } else {
+                    try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
+                    try custody.release(batch, resolve.id);
+                }
                 try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
             }
             if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image| {
@@ -10865,8 +10882,18 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(generated_id, 600, 610, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
     try manager.writeIntentsExtraBatch(generated_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
     const generated_revision = (try manager.loadTransactionRecord(generated_id)).intent_revision;
-    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody);
-    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody);
+    const fence = @import("db/dag_publication_fence.zig");
+    const guarded = try @import("internal_keys.zig").documentKeyAlloc(arena.allocator(), "guarded");
+    const unrelated = try @import("internal_keys.zig").documentKeyAlloc(arena.allocator(), "unrelated");
+    const inputs = &.{fence.digest(guarded)};
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody, inputs);
+    {
+        var update = try store.beginWriteTxn();
+        defer update.abort();
+        try update.put(unrelated, "{}");
+        try std.testing.expectError(error.GraphConstraintBusy, update.put(guarded, "{}"));
+    }
     {
         var upload = try store.beginWriteTxn();
         defer upload.abort();
@@ -10878,6 +10905,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     {
         var upload = try store.beginWriteTxn();
         defer upload.abort();
+        try upload.put(guarded, "{}");
         try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) == null);
         try std.testing.expect(try transport.pruneOneExpired(&upload, 7 + transport.max_upload_age_entries));
     }
