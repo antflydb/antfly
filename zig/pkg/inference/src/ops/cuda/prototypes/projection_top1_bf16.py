@@ -21,6 +21,44 @@ import triton
 import triton.language as tl
 
 
+@triton.jit
+def _projection_top1_partial(
+    x, w, partial, indices, suppress, rows, suppress_count, K,
+    N: tl.constexpr, BM: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, MASK_K: tl.constexpr,
+):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.full((BM, BN), 0, tl.float32)
+    # The fixed ABI keeps its qualified masked tile schedule. The runtime
+    # ABI admits only full K tiles and carries the divisibility in its signature.
+    for block in range(tl.cdiv(K, BK) if MASK_K else K // BK):
+        k = block * BK + kk
+        a = tl.load(
+            w + m[:, None] * K + k[None, :],
+            (m[:, None] < N) & (k[None, :] < K) if MASK_K else m[:, None] < N,
+            other=0,
+        )
+        b = tl.load(
+            x + n[None, :] * K + k[:, None],
+            (n[None, :] < rows) & (k[:, None] < K) if MASK_K else n[None, :] < rows,
+            other=0,
+        ).to(tl.bfloat16, fp_downcast_rounding="rtne")
+        acc = tl.dot(a, b, acc)
+    valid = m < N
+    for i in range(suppress_count):
+        valid = valid & (m != tl.load(suppress + i))
+    # Production starts with -FLT_MAX and index0 and ignores NaNs.
+    value = tl.where(
+        valid[:, None] & (acc == acc) & (acc >= -3.402823466e38), acc, float("-inf")
+    )
+    maximum = tl.max(value, axis=0)
+    index = tl.min(tl.where(value == maximum[None, :], m[:, None], 2147483647), axis=0)
+    tiles = tl.cdiv(N, BM)
+    tl.store(partial + n * tiles + tl.program_id(0), maximum, n < rows)
+    tl.store(indices + n * tiles + tl.program_id(0), index, n < rows)
+
+
 @triton.jit(
     do_not_specialize=["rows", "suppress_count"],
     do_not_specialize_on_alignment=["rows", "suppress_count", "suppress", "x"],
@@ -39,35 +77,9 @@ def lighton_head_top1_partial(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    m = tl.program_id(0) * BM + tl.arange(0, BM)
-    n = tl.program_id(1) * BN + tl.arange(0, BN)
-    kk = tl.arange(0, BK)
-    acc = tl.full((BM, BN), 0, tl.float32)
-    for block in range(tl.cdiv(K, BK)):
-        k = block * BK + kk
-        a = tl.load(
-            w + m[:, None] * K + k[None, :],
-            (m[:, None] < N) & (k[None, :] < K),
-            other=0,
-        )
-        b = tl.load(
-            x + n[None, :] * K + k[:, None],
-            (n[None, :] < rows) & (k[:, None] < K),
-            other=0,
-        ).to(tl.bfloat16, fp_downcast_rounding="rtne")
-        acc = tl.dot(a, b, acc)
-    valid = m < N
-    for i in range(suppress_count):
-        valid = valid & (m != tl.load(suppress + i))
-    # Production starts with -FLT_MAX and index0 and ignores NaNs.
-    value = tl.where(
-        valid[:, None] & (acc == acc) & (acc >= -3.402823466e38), acc, float("-inf")
+    _projection_top1_partial(
+        x, w, partial, indices, suppress, rows, suppress_count, K, N, BM, BN, BK, True
     )
-    maximum = tl.max(value, axis=0)
-    index = tl.min(tl.where(value == maximum[None, :], m[:, None], 2147483647), axis=0)
-    tiles = tl.cdiv(N, BM)
-    tl.store(partial + n * tiles + tl.program_id(0), maximum, n < rows)
-    tl.store(indices + n * tiles + tl.program_id(0), index, n < rows)
 
 
 @triton.jit(
@@ -88,37 +100,9 @@ def projection_top1_bf16_partial_runtime_k(
     BN: tl.constexpr,
     BK: tl.constexpr,
 ):
-    m = tl.program_id(0) * BM + tl.arange(0, BM)
-    n = tl.program_id(1) * BN + tl.arange(0, BN)
-    kk = tl.arange(0, BK)
-    acc = tl.full((BM, BN), 0, tl.float32)
-    # Both admitted physical widths are positive multiples of BK. Describe
-    # divisibility to the compiler while keeping the loop bound a launch input.
-    for block in range(K // BK):
-        k = block * BK + kk
-        a = tl.load(
-            w + m[:, None] * K + k[None, :],
-            m[:, None] < N,
-            other=0,
-        )
-        b = tl.load(
-            x + n[None, :] * K + k[:, None],
-            n[None, :] < rows,
-            other=0,
-        ).to(tl.bfloat16, fp_downcast_rounding="rtne")
-        acc = tl.dot(a, b, acc)
-    valid = m < N
-    for i in range(suppress_count):
-        valid = valid & (m != tl.load(suppress + i))
-    # Production starts with -FLT_MAX and index0 and ignores NaNs.
-    value = tl.where(
-        valid[:, None] & (acc == acc) & (acc >= -3.402823466e38), acc, float("-inf")
+    _projection_top1_partial(
+        x, w, partial, indices, suppress, rows, suppress_count, K, N, BM, BN, BK, False
     )
-    maximum = tl.max(value, axis=0)
-    index = tl.min(tl.where(value == maximum[None, :], m[:, None], 2147483647), axis=0)
-    tiles = tl.cdiv(N, BM)
-    tl.store(partial + n * tiles + tl.program_id(0), maximum, n < rows)
-    tl.store(indices + n * tiles + tl.program_id(0), index, n < rows)
 
 
 @triton.jit(do_not_specialize_on_alignment=["output"])
