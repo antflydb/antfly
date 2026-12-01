@@ -16468,7 +16468,20 @@ pub const ApiHttpServer = struct {
         var arena_state = std.heap.ArenaAllocator.init(alloc);
         defer arena_state.deinit();
         const signed = self.signRowPolicyMutationParticipants(arena_state.allocator(), tables, catalog_tables, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.sign, err);
-        return source.commitBatchWithCancellation(alloc, signed, sync_level, request.cancellation) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+        return self.commitPreparedPublicBatch(alloc, source, signed, sync_level, request) catch |err| return @import("sql/triggers/raw.zig").captureFailure(.commit, err);
+    }
+
+    fn commitPreparedPublicBatch(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        source: table_writes.TableWriteSource,
+        tables: []const distributed_txn.TableCommitRequest,
+        sync_level: db_mod.types.SyncLevel,
+        request: api_operation.RequestContext,
+    ) !?distributed_txn.CommitOutcome {
+        const identity: ?*const ?AuthenticatedIdentity = if (request.row_policy_credential) |ptr| @ptrCast(@alignCast(ptr)) else null;
+        if (try @import("sql/session/prepared_coordinator.zig").commitGraphMutation(self, alloc, if (identity) |value| value.* else null, request, tables, sync_level)) |outcome| return outcome;
+        return source.commitBatchWithCancellation(alloc, tables, sync_level, request.cancellation);
     }
 
     /// Only use at read-only preparation boundaries, never around commit.
@@ -16519,9 +16532,9 @@ pub const ApiHttpServer = struct {
             if (raw != null) {
                 retained_preparation.* = .{ .arena = std.heap.ArenaAllocator.init(alloc), .tables = incoming };
                 raw_api.finishPreparation(&raw, &retained_preparation.*.?) catch |err| return raw_api.captureFailure(.finish, err);
-                return source.commitBatchWithCancellation(alloc, retained_preparation.*.?.tables, sync_level, request.cancellation);
+                return self.commitPreparedPublicBatch(alloc, source, retained_preparation.*.?.tables, sync_level, request);
             }
-            return source.commitBatchWithCancellation(alloc, incoming, sync_level, request.cancellation);
+            return self.commitPreparedPublicBatch(alloc, source, incoming, sync_level, request);
         };
         var snapshot = selected.snapshot;
         defer self.source.freeAdminSnapshot(&snapshot);
@@ -16688,6 +16701,9 @@ pub const ApiHttpServer = struct {
         var retained_preparation: ?@import("antfly_local_sources").api_relational_integrity_commit.Prepared = null;
         defer if (retained_preparation) |*prepared| prepared.deinit();
         const outcome = (self.commitPublicTableBatchWithIntegrity(alloc, source, &tables, req.sync_level, request, &retained_preparation) catch |err| switch (err) {
+            error.GraphCycle, error.TransactionPrepareAbortedGraphCycle => return error.GraphCycle,
+            error.GraphConstraintCapacity, error.TransactionPrepareAbortedGraphCapacity => return error.GraphConstraintCapacity,
+            error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged, error.TransactionPrepareAbortedGraphUnavailable => return error.GraphConstraintNotReady,
             error.ChangefeedCapabilityUnsupported => return error.Unavailable,
             error.UnsupportedCommitRequirement => return error.UnsupportedCommitRequirement,
             error.CommitRequirementUnavailable => return error.WriteUnavailable,

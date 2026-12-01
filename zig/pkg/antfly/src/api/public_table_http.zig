@@ -111,6 +111,9 @@ pub const TableApi = struct {
         Forbidden,
         UnsupportedSyncLevel,
         UnsupportedCommitRequirement,
+        GraphCycle,
+        GraphConstraintCapacity,
+        GraphConstraintNotReady,
         GraphMetricFeatureNotEnabled,
         GraphMetricMaterializationRejected,
         NotFound,
@@ -1887,6 +1890,18 @@ fn executeOwnedTableBatch(alloc: std.mem.Allocator, table_name: []const u8, batc
         error.InvalidBatchRequest => return .{ .status = 400, .body = try alloc.dupe(u8, "invalid batch request") },
         error.UnsupportedCommitRequirement => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported commit_requires on this mutation surface") },
         error.UnsupportedSyncLevel => return .{ .status = 400, .body = try alloc.dupe(u8, "unsupported sync_level") },
+        error.GraphCycle, error.GraphConstraintCapacity, error.GraphConstraintNotReady => return .{
+            .status = if (err == error.GraphCycle) 409 else 503,
+            .json = true,
+            .body = try std.json.Stringify.valueAlloc(alloc, .{
+                .code = switch (err) {
+                    error.GraphCycle => "graph_cycle",
+                    error.GraphConstraintCapacity => "graph_constraint_capacity",
+                    else => "graph_constraint_not_ready",
+                },
+                .retryable = err != error.GraphCycle,
+            }, .{}),
+        },
         error.GraphMetricFeatureNotEnabled => return .{
             .status = 422,
             .body = try graphMetricFeatureNotEnabledBody(alloc),
