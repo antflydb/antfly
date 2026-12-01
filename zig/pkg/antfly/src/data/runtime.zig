@@ -16436,7 +16436,7 @@ pub const DataServer = struct {
             if ((try visited.getOrPut(scratch, group_id)).found_existing) continue;
             if (visited.count() > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
             const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
-            const bindings = try self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
+            const bindings = self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
                 return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err);
             for (bindings) |binding| {
                 const domain = try requested.getOrPut(scratch, binding.id);
@@ -16457,7 +16457,7 @@ pub const DataServer = struct {
             try cancellation.check();
             const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
             if (!authorities.remove(route.namespace)) continue;
-            const plan = (try self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
+            const plan = (self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
                 return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err)) orelse return error.GraphConstraintNotReady;
             var votes: std.ArrayList(antfly.db.types.DagDomainPrepare) = .empty;
             for (plan.domains) |vote| {
