@@ -158,6 +158,17 @@ test "distributed txn private control wire carries only an isolated DAG source f
     var job_parsed = try parseInternalBatchRequest(alloc, job_encoded);
     defer job_parsed.deinit(alloc);
     try std.testing.expectEqualDeep(job.dag_source_fence, job_parsed.req.dag_source_fence);
+    var release = request;
+    release.dag_source_fence.?.action = .release;
+    release.dag_source_fence.?.bindings = .{
+        .authority_namespace = @splat(7),
+        .producers = &.{.{ .name = "g", .generation = 1, .table_identity = @splat(8), .edge_types = &.{"R"} }},
+    };
+    const release_wire = try encodeBatchRequest(alloc, release);
+    defer alloc.free(release_wire);
+    var release_parsed = try parseInternalBatchRequest(alloc, release_wire);
+    defer release_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(release.dag_source_fence, release_parsed.req.dag_source_fence);
 }
 
 test "internal isolated controls preserve neutral document versions across owner and forwarded codecs" {

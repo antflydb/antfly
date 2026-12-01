@@ -300,6 +300,20 @@ pub const SourceFenceCommand = struct {
     scan: ?Scan = null,
     activation_job: ?ActivationJobUpdate = null,
 
+    bindings: ?RemoteBindings = null,
+
+    pub const RemoteBindings = struct {
+        authority_namespace: [24]u8,
+        producers: []const Producer,
+    };
+
+    pub const Producer = struct {
+        name: []const u8,
+        generation: u64,
+        table_identity: [16]u8,
+        edge_types: []const []const u8,
+    };
+
     pub const Scan = struct {
         domain: Digest,
         owner_epoch: u64,
@@ -369,12 +383,16 @@ pub const SourceFenceCommand = struct {
         } else |err| if (err != error.NotFound) return err;
     }
 
-    pub fn stageRelease(self: SourceFenceCommand, txn: anytype) !void {
+    pub fn alreadyReleased(self: SourceFenceCommand, txn: anytype) !bool {
         const key = completed_prefix.* ++ self.fence.activation;
-        if (txn.get(&key)) |snapshot| {
-            if (!std.mem.eql(u8, snapshot, &self.fence.snapshot)) return error.GraphConstraintAttemptConflict;
-            return;
-        } else |err| if (err != error.NotFound) return err;
+        const snapshot = txn.get(&key) catch |err| if (err == error.NotFound) return false else return err;
+        if (!std.mem.eql(u8, snapshot, &self.fence.snapshot)) return error.GraphConstraintAttemptConflict;
+        return true;
+    }
+
+    pub fn stageRelease(self: SourceFenceCommand, txn: anytype) !void {
+        if (try self.alreadyReleased(txn)) return;
+        const key = completed_prefix.* ++ self.fence.activation;
         if (try SourceFence.read(txn)) |current| {
             if (std.mem.eql(u8, &current.activation, &self.fence.activation)) {
                 if (!std.meta.eql(current, self.fence)) return error.GraphConstraintAttemptConflict;
@@ -390,6 +408,11 @@ pub const SourceFenceCommand = struct {
         const command = req.dag_source_fence orelse return;
         if ((command.action == .scan) != (command.scan != null) or
             (command.action == .activation_job) != (command.activation_job != null)) return error.InvalidBatchRequest;
+        if (command.bindings) |bindings| {
+            if (command.action != .release or bindings.producers.len == 0 or bindings.producers.len > 64 or
+                std.mem.eql(u8, &command.namespace, &bindings.authority_namespace))
+                return error.InvalidBatchRequest;
+        }
         if (command.scan) |scan| {
             if (scan.owner_epoch == 0) return error.InvalidBatchRequest;
             const initializing = scan.page == null and scan.previous_owner_epoch == null;

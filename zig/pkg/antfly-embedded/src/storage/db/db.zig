@@ -37440,7 +37440,30 @@ pub const DB = struct {
                 try command.requireIncomplete(&txn);
                 try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
             },
-            .release => try command.stageRelease(&txn),
+            .release => {
+                if (command.bindings) |bindings| {
+                    if (!try command.alreadyReleased(&txn)) {
+                        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                        defer scratch.deinit();
+                        const inventory = (try @import("artifact_inventory.zig").load(scratch.allocator(), &txn)) orelse return error.GraphConstraintNotReady;
+                        defer inventory.deinit();
+                        if (!std.mem.eql(u8, &inventory.value.command.namespace, &command.namespace)) return error.GraphConstraintRevisionChanged;
+                        for (bindings.producers) |producer| {
+                            var indexes = try @import("artifact_catalog_view.zig").Iterator.init(inventory.value.command.catalogs.indexes);
+                            while (try indexes.next()) |index| {
+                                if (index.kind == 3 and index.generation == producer.generation and std.mem.eql(u8, index.name, producer.name)) break;
+                            } else return error.GraphConstraintRevisionChanged;
+                            const binding: @import("artifact_publication.zig").LocalDagBinding = .{
+                                .table_identity = producer.table_identity,
+                                .edge_types = producer.edge_types,
+                                .authority_namespace = bindings.authority_namespace,
+                            };
+                            try binding.stageRemoteSource(self.alloc, &txn, command.namespace, producer.name, producer.generation, command.fence);
+                        }
+                    }
+                }
+                try command.stageRelease(&txn);
+            },
             .scan => try command.stageScan(self.alloc, &txn),
             .activation_job => try command.activation_job.?.stage(self.alloc, &txn, command.fence),
         }

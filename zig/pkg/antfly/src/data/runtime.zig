@@ -16223,7 +16223,7 @@ pub const DataServer = struct {
         source_routes: []const DagActivationRoute,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
-        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .acquire, cancellation);
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .acquire, null, cancellation);
     }
 
     /// Release source cuts after the caller records publication or abandonment.
@@ -16238,7 +16238,7 @@ pub const DataServer = struct {
         source_routes: []const DagActivationRoute,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
-        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .release, cancellation);
+        return self.setDagActivationFencesOnRoutes(alloc, table_name, manifest, authority_route, source_routes, .release, null, cancellation);
     }
 
     fn setDagActivationFencesOnRoutes(
@@ -16249,6 +16249,7 @@ pub const DataServer = struct {
         authority_route: DagActivationRoute,
         source_routes: []const DagActivationRoute,
         action: enum { acquire, release },
+        bindings: ?DagAuthority.SourceFenceCommand.RemoteBindings,
         cancellation: antfly.db.types.CancellationToken,
     ) !void {
         try cancellation.check();
@@ -16258,7 +16259,12 @@ pub const DataServer = struct {
             const route = ordered[if (action == .acquire) index else ordered.len - 1 - index];
             try cancellation.check();
             try localRaftBatchGroupRoutedWithCancellation(self, alloc, route.fence, table_name, .{
-                .dag_source_fence = .{ .namespace = route.namespace, .action = if (action == .acquire) .acquire else .release, .fence = manifest.fence },
+                .dag_source_fence = .{
+                    .namespace = route.namespace,
+                    .action = if (action == .acquire) .acquire else .release,
+                    .fence = manifest.fence,
+                    .bindings = if (std.mem.eql(u8, &route.namespace, &authority_route.namespace)) null else bindings,
+                },
             }, cancellation);
         }
     }
@@ -16791,6 +16797,7 @@ pub const DataServer = struct {
             sources: []const DagActivationRoute,
             catalog: DagInventory.Command,
             targets: []const DagInventory.DagActivationTarget,
+            published: bool,
             cancellation: antfly.db.types.CancellationToken,
 
             pub fn acquire(p: @This()) !void {
@@ -16806,7 +16813,27 @@ pub const DataServer = struct {
             }
 
             pub fn release(p: @This()) !void {
-                try p.server.releaseDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+                if (!p.published) {
+                    try p.server.releaseDagActivationOnRoutes(p.allocator, p.table, p.manifest, p.route, p.sources, p.cancellation);
+                    return;
+                }
+                var scratch = std.heap.ArenaAllocator.init(p.allocator);
+                defer scratch.deinit();
+                const a = scratch.allocator();
+                const producers = try a.alloc(DagAuthority.SourceFenceCommand.Producer, p.targets.len);
+                for (p.targets, producers) |target, *producer| {
+                    const generation = for (p.manifest.domains) |domain| {
+                        if (std.mem.eql(u8, domain.roots[0].index_name, target.index_name)) break domain.roots[0].generation;
+                    } else return error.InvalidDagDomain;
+                    const types = try a.dupe([]const u8, target.edge_types);
+                    std.mem.sort([]const u8, types, {}, struct {
+                        fn less(_: void, left: []const u8, right: []const u8) bool {
+                            return std.mem.lessThan(u8, left, right);
+                        }
+                    }.less);
+                    producer.* = .{ .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types };
+                }
+                try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.cancellation);
             }
         };
         if (!std.mem.eql(u8, &manifest.authority_namespace, &route.namespace) or
@@ -16863,6 +16890,7 @@ pub const DataServer = struct {
                 .sources = source_routes,
                 .catalog = catalog,
                 .targets = targets,
+                .published = previous.phase == .release,
                 .cancellation = cancellation,
             })
         else
