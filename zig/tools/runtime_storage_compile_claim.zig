@@ -15,10 +15,11 @@
 
 //! Evaluate the production reservation rather than parsing its source layout.
 const std = @import("std");
-const memory = @import("runtime_memory");
+const memory = @import("profiles").runtime;
+const embedded = @import("profiles").embedded;
 
-pub fn main() !void {
-    const linux = try std.zig.system.resolveTargetQuery(std.Io.Threaded.global_single_threaded.io(), .{
+pub fn main(init: std.process.Init) !void {
+    const linux = try std.zig.system.resolveTargetQuery(init.io, .{
         .cpu_arch = .x86_64,
         .cpu_model = .baseline,
         .os_tag = .linux,
@@ -26,7 +27,7 @@ pub fn main() !void {
     });
     var required: usize = 0;
     // CI builds both measured CPU releases and conservative test profiles.
-    for ([_]std.builtin.OptimizeMode{ .Debug, .ReleaseFast, .ReleaseSafe }) |optimize| {
+    for ([_]std.lang.Optimize{ .debug, .fast, .safe }) |optimize| {
         for ([_]bool{ false, true }) |cpu_inference| {
             required = @max(required, memory.runtimeCompileMaxRss(.storage_kernel, .{
                 .host = linux,
@@ -37,5 +38,17 @@ pub fn main() !void {
             }));
         }
     }
-    std.debug.print("{d}\n", .{required});
+    var target = linux;
+    target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    const adapter = memory.runtimeCompileMaxRss(.storage_kernel, .{
+        .host = linux,
+        .target = target,
+        .optimize = .debug,
+        .strip = true,
+        .cpu_inference = true,
+        .linux_cpu_debug_archives = true,
+    });
+    const fallback = embedded.storageCompileMaxRss(.linux, false, false, false);
+    const engine = embedded.nativeStorageCompileMaxRss(linux, target, .debug, true, fallback);
+    std.debug.print("{d} {d}\n", .{ required, @max(adapter, engine) });
 }

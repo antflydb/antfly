@@ -57,12 +57,29 @@ pub fn build(b: *std.Build) void {
                 openapi.dependOn(&run.step);
         }
         const artifact = entry.*.cast(std.Build.Step.Compile) orelse continue;
+        inline for (.{
+            .{ "antfly-storage-engine-bitcode", "storage/read_session_source.zig" },
+            .{ "antfly-storage-kernel-bitcode", "storage/read_session_client.zig" },
+        }) |expected| {
+            if (std.mem.eql(u8, artifact.name, expected[0])) {
+                const backend = artifact.root_module.import_table.get("read_session_backend").?.root_source_file.?;
+                const types = artifact.root_module.import_table.get("read_session_types").?;
+                if (backend != .src_path or !std.mem.endsWith(u8, backend.src_path.sub_path, expected[1]) or
+                    !types.import_table.contains("read_session_types_root"))
+                    std.debug.panic("{s} has an unbound or incorrect read-session implementation", .{artifact.name});
+            }
+        }
         // Shared native owners keep their real imports, options and native
         // objects. The cache fixture replaces expensive bodies for these
         // providers just as it does for the eight runtime archives below.
         if (std.mem.eql(u8, artifact.name, "antfly-storage-engine") or
+            std.mem.eql(u8, artifact.name, "antfly-storage-engine-bitcode") or
             std.mem.eql(u8, artifact.name, "antfly-inference-core"))
-            artifact.root_module.root_source_file = sources.add(b.fmt("{s}-cache-body.zig", .{artifact.name}), "comptime {}\n");
+        {
+            if (!artifact.root_module.import_table.contains("antfly_archive_source"))
+                artifact.root_module.root_source_file = sources.add(b.fmt("{s}-cache-body.zig", .{artifact.name}), "comptime {}\n");
+            artifact.step.max_rss = 0;
+        }
         profiles.check(artifact);
         profiles.addInferenceWasmProbe(b, artifact);
         profiles.addBenchmarkProbe(b, artifact);
@@ -187,7 +204,7 @@ pub fn build(b: *std.Build) void {
     }
     inline for (std.meta.tags(runtime.RuntimeLibraryUnit)) |unit| {
         const archive = artifacts.runtime.runtime_library_artifacts[@backingInt(unit)].?;
-        const artifact = if (unit == .api_kernel) artifacts.runtime.api_kernel_bitcode orelse archive else archive;
+        const artifact = artifacts.runtime.runtime_bitcode[@backingInt(unit)] orelse archive;
         if (artifact.root_module.resolved_target.?.result.ofmt == .elf and artifact.use_llvm != true)
             std.debug.panic("{s} runtime archive differs from its provider callback backend", .{@tagName(unit)});
         var seen = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);

@@ -26,7 +26,7 @@ if [[ -z "${HOME:-}" || ! -w "${HOME:-/}" ]]; then
   export HOME=/tmp/antfly-ci-home
 fi
 export ZIG_LOCAL_CACHE_DIR="${ZIG_LOCAL_CACHE_DIR:-$repo_root/zig/.zig-cache}"
-export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-/tmp/antfly-ci-zig-global}"
+export ZIG_GLOBAL_CACHE_DIR="${ZIG_GLOBAL_CACHE_DIR:-$ZIG_LOCAL_CACHE_DIR/global}"
 mkdir -p "$HOME" "$ZIG_LOCAL_CACHE_DIR" "$ZIG_GLOBAL_CACHE_DIR"
 
 cpu="${ANTFLY_CI_ZIG_CPU:-baseline}"

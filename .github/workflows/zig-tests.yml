@@ -1905,9 +1905,8 @@ jobs:
     runs-on: arc-antfly-heavy
     timeout-minutes: 90
     env:
-      # Match ARC's 20 GiB compiler budget and leave 4 GiB in the 24 GiB pod
-      # for the runner, build driver and runtime fixture pages.
-      ANTFLY_ZIG_MAX_RSS: "21474836480"
+      # The stripped physical storage engine reserves 18 GiB on native Linux.
+      ANTFLY_ZIG_MAX_RSS: "19327352832"
       ANTFLY_CI_TRACE: "1"
       # The PR E2E artifact is also the release-packaging smoke artifact. Build
       # the partitioned graph once, test that exact binary, and reuse its
@@ -2747,7 +2746,8 @@ jobs:
     runs-on: arc-antfly-heavy
     timeout-minutes: 90
     env:
-      ANTFLY_ZIG_MAX_RSS: "21474836480"
+      # The stripped physical storage engine reserves 18 GiB on native Linux.
+      ANTFLY_ZIG_MAX_RSS: "19327352832"
       # Match the PR functional artifact: preserve runtime safety and assertions
       # without recompiling every storage/SQL owner through LLVM optimization.
       # Release, scale, and GPU workflows qualify their optimized builds.

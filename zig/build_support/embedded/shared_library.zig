@@ -68,15 +68,31 @@ fn nativeLinuxX86Debug(host: std.Target, target: std.Target, optimize: std.lang.
         optimize == .debug;
 }
 
+pub const linux_storage_bitcode_rss: u64 = 14 * 1024 * 1024 * 1024;
+pub const linux_engine_archive_rss: u64 = 18 * 1024 * 1024 * 1024;
+
+test "staged Linux storage owners reserve headroom for bitcode and physical codegen" {
+    const bitcode_peaks = [_]u64{ 13_560_905_728, 13_395_902_464 };
+    const archive_peak: u64 = 17_075_957_760;
+    for (bitcode_peaks) |peak| try std.testing.expect(linux_storage_bitcode_rss >= peak + peak / 10);
+    try std.testing.expect(linux_engine_archive_rss >= archive_peak + archive_peak / 10);
+    try std.testing.expect(linux_engine_archive_rss < 19 * 1024 * 1024 * 1024);
+}
+
+pub fn linuxBaselineCx16(target: std.Target) bool {
+    if (target.os.tag != .linux or target.cpu.arch != .x86_64 or target.abi != .gnu) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
     if (!nativeLinuxX86Debug(host, target, optimize)) return fallback;
     const gib: u64 = 1024 * 1024 * 1024;
     if (strip) return @max(fallback, 18 * gib);
     // Production baseline + CX16 peaked at 19,831,230,464 bytes.
-    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
-    var features = baseline.features;
-    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-    const claim = if (target.cpu.model == baseline.model and target.cpu.features.eql(features))
+    const claim = if (linuxBaselineCx16(target))
         19 * gib + 768 * 1024 * 1024
     else
         20 * gib;
@@ -118,6 +134,36 @@ test "cross Darwin provider claims retain peak margins and admit storage with in
     try std.testing.expect(native_inference <= 28 * gib);
     try std.testing.expectEqual(12 * gib, inferenceCompileMaxRss(.linux, true, false, true));
     try std.testing.expectEqual(16 * gib, storageCompileMaxRss(.linux, false, false, true));
+}
+
+/// Finish semantic analysis in one process and emit native code in another.
+/// Consumers still link the same archive, including its transitive C inputs.
+pub fn stageArchive(b: *std.Build, archive: *std.Build.Step.Compile, bitcode_name: []const u8, bitcode_max_rss: u64) *std.Build.Step.Compile {
+    const source = archive.root_module;
+    const bitcode = b.addLibrary(.{
+        .name = bitcode_name,
+        .root_module = source,
+        .linkage = .static,
+        .use_llvm = true,
+        .max_rss = bitcode_max_rss,
+    });
+    bitcode.link_function_sections = archive.link_function_sections;
+    bitcode.link_data_sections = archive.link_data_sections;
+    archive.root_module = b.createModule(.{
+        // With no explicit root Zig would compile the first imported provider again.
+        .root_source_file = b.addWriteFiles().add("archive.zig", ""),
+        .target = source.resolved_target,
+        .optimize = source.optimize,
+        .pic = source.pic,
+        .link_libc = source.link_libc,
+    });
+    archive.root_module.addImport("antfly_archive_source", source);
+    archive.root_module.addObjectFile(bitcode.getEmittedLlvmBc());
+    // Read-session binding walks compiler steps before Zig materializes lazy
+    // object-file edges. The frontend owns the real storage module graph.
+    archive.step.dependOn(&bitcode.step);
+    archive.use_llvm = true;
+    return bitcode;
 }
 
 /// Provider archives borrow std.Io executors from the C API and Lite CLI. Internal Zig

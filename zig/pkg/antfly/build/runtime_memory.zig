@@ -40,7 +40,8 @@ pub const CompileMemoryProfile = struct {
     strip: bool,
     cpu_inference: bool,
     sanitize_thread: bool = false,
-    // Opt-in only after the builder verifies SDK and all backend settings.
+    // The builder verifies target, backend settings and any required SDK.
+    linux_cpu_debug_archives: bool = false,
     macos_metal_blas_release: bool = false,
     macos_shared_storage_sdk27: bool = false,
     linux_macos_sdk26_release: bool = false,
@@ -50,9 +51,13 @@ pub const api_bitcode_max_rss: usize = 17 * 1024 * 1024 * 1024;
 
 /// Emit the unstripped ELF API in two compiler processes on this production target.
 pub fn separateApiCodegen(profile: CompileMemoryProfile) bool {
+    return !profile.strip and baselineLinuxDebug(profile);
+}
+
+fn baselineLinuxDebug(profile: CompileMemoryProfile) bool {
     const target = profile.target;
     if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or
-        profile.optimize != .debug or profile.strip or !profile.cpu_inference or profile.sanitize_thread or
+        profile.optimize != .debug or !profile.cpu_inference or profile.sanitize_thread or
         !std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return false;
     const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
     var features = baseline.features;
@@ -66,6 +71,15 @@ pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProf
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
+    if (profile.linux_cpu_debug_archives and baselineLinuxDebug(profile)) {
+        // The stripped adapter peaked at 10.80 GiB across both CI graphs.
+        if (unit == .storage_kernel) {
+            if (profile.strip) return 13 * 1024 * 1024 * 1024;
+            return (17 * 1024 + 512) * 1024 * 1024;
+        }
+        // Shared-lake unstripped API machine code peaked at 17.02 GiB.
+        if (unit == .api_kernel and !profile.strip) return 19 * 1024 * 1024 * 1024;
+    }
     if (separateApiCodegen(profile)) {
         if (unit == .api_kernel) return (19 * 1024 + 512) * 1024 * 1024;
         // Zig reported 19G (below 20 billion bytes) for the adapter in run 46516018421.
@@ -726,6 +740,23 @@ test "production x86_64 baseline with cx16 stages unstripped API codegen below 2
     try std.testing.expect(adapter >= 20_000_000_000 + gib);
     try std.testing.expect(adapter < 20 * gib);
     try std.testing.expect(runtimeCompileMaxRss(.distributed, profile) >= 14_297_915_392 + gib);
+    var shared = profile;
+    shared.linux_cpu_debug_archives = true;
+    const shared_api_peak: usize = 17 * gib + 32 * 1024 * 1024; // Upper bound for 17.02 GiB.
+    const shared_adapter_peak: usize = 16_293_109_760;
+    const shared_api = runtimeCompileMaxRss(.api_kernel, shared);
+    const shared_adapter = runtimeCompileMaxRss(.storage_kernel, shared);
+    try std.testing.expect(shared_api >= shared_api_peak + shared_api_peak / 10);
+    try std.testing.expect(shared_adapter >= shared_adapter_peak + shared_adapter_peak / 10);
+    try std.testing.expect(shared_api <= 19 * gib);
+    try std.testing.expect(shared_adapter <= 18 * gib);
+    shared.strip = true;
+    const stripped_adapter = runtimeCompileMaxRss(.storage_kernel, shared);
+    const stripped_adapter_peak: usize = 11_592_916_992;
+    try std.testing.expect(stripped_adapter >= stripped_adapter_peak + stripped_adapter_peak / 5);
+    try std.testing.expect(stripped_adapter < shared_adapter);
+    shared.linux_cpu_debug_archives = false;
+    try std.testing.expectEqual(20 * gib, runtimeCompileMaxRss(.storage_kernel, shared));
     profile.strip = true;
     try std.testing.expect(!separateApiCodegen(profile));
     profile.strip = false;

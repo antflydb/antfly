@@ -317,9 +317,13 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         owner_options.addOption(bool, "storage_engine_owner", true);
         capi_mod.addOptions("storage_engine_options", owner_options);
         const storage_compile_rss = shared_library.storageCompileMaxRss(target.result.os.tag, antfly_imports.darwin_shared_storage_sdk27, antfly_imports.darwin_release_memory, antfly_imports.darwin_cross_release_memory);
-        const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss));
+        const stage_storage = options.server_integration_tests and antfly_imports.linux_cpu_debug_archives and !strip;
+        const archive_rss = if (stage_storage) shared_library.linux_engine_archive_rss else shared_library.nativeStorageCompileMaxRss(b.graph.host.result, target.result, optimize, strip, storage_compile_rss);
+        const owner = shared_library.addProviderArchive(b, capi_mod, "antfly-storage-engine", archive_rss);
         owner.link_function_sections = true;
         owner.link_data_sections = true;
+        if (stage_storage)
+            _ = shared_library.stageArchive(b, owner, "antfly-storage-engine-bitcode", shared_library.linux_storage_bitcode_rss);
         @import("source_owner.zig").registerStorageProvider(owner, b.allocator.dupe(*std.Build.Step.Compile, &.{ native_inference, native_enrichment }) catch @panic("OOM"));
         break :blk owner;
     } else null;

@@ -87,18 +87,36 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
-On x86_64 GNU/Linux, the unstripped Debug CPU API owner exceeded 20 GiB in
-a single Zig invocation. The baseline target with CX16 now emits LLVM bitcode
-first. A second compiler invocation turns that bitcode into machine code
-and packages it with the platform C objects in `libantfly-runtime-api_kernel.a`.
-Both steps use the same target and preserve DWARF. The serial production
-archive job admits 19.75 GiB on its 24 GiB runner. The physical storage
-owner and adapter set that budget. The API reserves 17 GiB for bitcode and
-19.5 GiB for machine code. Both the production shared-lake and default
-inline-lake profiles completed with the pinned Linux compiler in a local
-emulated x86_64 container limited to 19 GiB with swap disabled. Machine-code
-generation peaked at 17.02 GiB compiler RSS for shared lake and 17.63 GiB
-for inline lake.
+On baseline x86_64 GNU/Linux with CX16, the unstripped Debug API and the
+production physical storage engine and server adapter each emit LLVM bitcode
+and then package machine code and native C inputs in a second process. The
+archive audit uses shared image and lake operations. Stripped functional CI
+uses ordinary single-pass compilation. Local unstripped inline-lake API builds
+retain their existing 17 GiB bitcode and 19.5 GiB machine-code reservations.
+
+The storage comparison used the pinned x86_64 Linux Zig 0.17.0 compiler under
+local emulation, four CPUs and disabled swap. Each owner started with cold
+compiler outputs and the same generated inputs. Single-pass compiles had a
+22 GiB container limit, and each staged compile had a 19 GiB limit. Times
+below sum serial compiler processes for one archive.
+
+| Unstripped shared owner | Single-pass compiler peak | Bitcode peak | Machine-code peak | Single-pass time | Staged time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Physical storage engine | 18.97 GiB | 12.63 GiB | 15.90 GiB | 4m 56s | 6m 07s |
+| Server storage adapter | 18.75 GiB | 12.48 GiB | 15.17 GiB | 3m 56s | 4m 33s |
+
+Both archives preserved their external symbol inventories, function-section
+counts and DWARF, and linked and ran their C consumers. The shared-lake API
+previously peaked at 17.02 GiB for machine code and the inline API at 17.63 GiB.
+The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
+engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
+machine code. The serial production archive job admits 19 GiB.
+
+On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
+10.76 GiB and passed the same C consumer check. In the stripped functional
+CI configuration, compiler RSS peaked at 11.01 GiB for the physical engine,
+10.80 GiB for the adapter and 12.28 GiB for the API. That build reserves
+13 GiB for the adapter and uses an 18 GiB CI compiler budget.
 
 Local equivalents, run from the repository/worktree root:
 

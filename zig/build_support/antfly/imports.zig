@@ -54,6 +54,7 @@ pub const AntflyRootImports = struct {
     inference_engine: *std.Build.Module,
     shared_inference_core: bool = false,
     darwin_release_memory: bool = false,
+    linux_cpu_debug_archives: bool = false,
     darwin_shared_storage_sdk27: bool = false,
     darwin_cross_release_memory: bool = false,
     sanitize_thread: bool = false,
