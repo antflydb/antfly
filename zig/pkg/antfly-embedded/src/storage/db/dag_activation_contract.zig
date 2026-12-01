@@ -30,8 +30,19 @@ pub fn isLookupControl(json: []const u8) bool {
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_source_page\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_job_status\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_job_plan\"") or
-        std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_pending_jobs\"");
+        std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_pending_jobs\"") or
+        std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_revision\"");
 }
+
+pub const AuthorityRevisionRequest = struct {
+    namespace: [24]u8,
+    domain: [32]u8,
+};
+
+pub const AuthorityRevision = struct {
+    owner_epoch: u64,
+    revision: u64,
+};
 
 pub const ScanRequest = struct {
     namespace: [24]u8,
