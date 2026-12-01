@@ -7053,7 +7053,7 @@ pub const Node = struct {
         defer if (comptime build_options.enable_cuda) if (prepared_ocr) |prepared| prepared.deinit();
         var publication_cleanup: ?@import("../execution/cleanup_owner.zig").Owner = if (prepared_ocr == null and vision_publication != null) try @import("../execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
         defer if (publication_cleanup) |*owner| owner.finishAfterUnlock();
-        const prepared_cleanup: ?*@import("../execution/cleanup_owner.zig").Owner = if (comptime build_options.enable_cuda) (if (prepared_ocr) |prepared| prepared.cleanupOwner() else null) else null;
+        const prepared_cleanup: ?*const @import("../execution/cleanup_owner.zig").Owner = if (comptime build_options.enable_cuda) (if (prepared_ocr) |prepared| prepared.cleanupOwner() else null) else null;
         const feature_cleanup = prepared_cleanup orelse if (publication_cleanup) |*owner| owner else null;
         var model_lock: ?BatchModelLock = null;
         if (prepared_ocr == null) model_lock = try BatchModelLock.initWithControl(execution_mode, model.nativeGenerationMutex(), io, execution_control);
@@ -18911,7 +18911,7 @@ pub const Node = struct {
         defer if (comptime build_options.enable_cuda) if (prepared_generation) |prepared| prepared.deinit();
         var publication_cleanup: ?@import("../execution/cleanup_owner.zig").Owner = if (prepared_generation == null and vision_publication != null) try @import("../execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
         defer if (publication_cleanup) |*owner| owner.finishAfterUnlock();
-        const prepared_cleanup: ?*@import("../execution/cleanup_owner.zig").Owner = if (comptime build_options.enable_cuda) (if (prepared_generation) |prepared| prepared.cleanupOwner(0) else null) else null;
+        const prepared_cleanup: ?*const @import("../execution/cleanup_owner.zig").Owner = if (comptime build_options.enable_cuda) (if (prepared_generation) |prepared| prepared.cleanupOwner(0) else null) else null;
         const feature_cleanup = prepared_cleanup orelse if (publication_cleanup) |*owner| owner else null;
         // Existing raw draft cleanup is declared earlier. An adopted pair
         // closes its wrapper under CURRENT B before dropping either lane.
