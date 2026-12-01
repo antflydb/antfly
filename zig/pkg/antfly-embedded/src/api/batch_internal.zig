@@ -2015,7 +2015,8 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
         const dag_seal = std.mem.eql(u8, phase_value.string, "external_prepare_dag_seal_v1");
         if (dag_seal != object.contains("dag_source_seal_version")) return error.InvalidBatchRequest;
         const dag_provisional = std.mem.eql(u8, phase_value.string, "external_prepare_dag_source_v1");
-        const external_prepare = dag_provisional or dag_seal or external_history_prepare or std.mem.eql(u8, phase_value.string, "external_prepare_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1");
+        const external_dag_authority = std.mem.eql(u8, phase_value.string, "external_prepare_dag_authority_v1");
+        const external_prepare = external_dag_authority or dag_provisional or dag_seal or external_history_prepare or std.mem.eql(u8, phase_value.string, "external_prepare_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1");
         const dag_resolve = std.mem.eql(u8, phase_value.string, "external_resolve_dag_v1");
         if (dag_resolve != object.contains("dag_source_acceptances")) return error.InvalidBatchRequest;
         const external_resolve = dag_resolve or external_history_resolve or std.mem.eql(u8, phase_value.string, "external_resolve_v1");
@@ -2199,7 +2200,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
                 .source_checkpoint_receipts = receipts_begin,
             } };
         }
-        const dag_prepare = std.mem.eql(u8, phase_value.string, "prepare_dag_v1");
+        const dag_prepare = external_dag_authority or std.mem.eql(u8, phase_value.string, "prepare_dag_v1");
         if (dag_prepare) {
             const domains = object.get("domains") orelse return error.InvalidBatchRequest;
             if (domains != .array or domains.array.items.len == 0 or domains.array.items.len > 64) return error.InvalidBatchRequest;
@@ -2215,7 +2216,7 @@ noinline fn parseBatchTransitions(alloc: std.mem.Allocator, root: std.json.Objec
             try completion_owner.?.validate();
             if (completion_owner.?.topology_epoch != try parseInternalU64(object.get("topology_epoch") orelse return error.InvalidBatchRequest)) return error.InvalidBatchRequest;
         }
-        const guarded_prepare = std.mem.eql(u8, phase_value.string, "prepare_ranges_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1") or ((completion_prepare or ordinary_plain_prepare or legacy_plain_prepare) and out.range_guards != null and out.range_guards.?.value.len != 0);
+        const guarded_prepare = std.mem.eql(u8, phase_value.string, "prepare_ranges_v1") or std.mem.eql(u8, phase_value.string, "external_prepare_ranges_v1") or ((dag_provisional or completion_prepare or ordinary_plain_prepare or legacy_plain_prepare) and out.range_guards != null and out.range_guards.?.value.len != 0);
         if (!dag_prepare and guarded_prepare != (out.range_guards != null and out.range_guards.?.value.len != 0)) return error.InvalidBatchRequest;
         if (std.mem.eql(u8, phase_value.string, "prepare") or guarded_prepare or ordinary_plain_prepare or legacy_plain_prepare or completion_prepare or external_prepare or dag_prepare) break :transaction .{ .prepare = .{
             .external_decision_owner = external_owner,
@@ -3310,7 +3311,7 @@ fn encodeBatchRequestOwned(alloc: std.mem.Allocator, req: db_types.BatchRequest,
                     if (owner.topology_epoch != prepare.topology_epoch) return error.InvalidBatchRequest;
                 }
                 const txn_hex = std.fmt.bytesToHex(prepare.txn_id, .lower);
-                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"topology_epoch\":\"{d}\"", .{ if (prepare.dag_source_seal_version != null) "external_prepare_dag_seal_v1" else if (prepare.dag_source_provisional) "external_prepare_dag_source_v1" else if (prepare.dag_domains.len != 0) "prepare_dag_v1" else if (prepare.external_decision_owner != null) (if (prepare.completion_owner != null) "external_prepare_completion_v1" else if (req.range_guards.len != 0) "external_prepare_ranges_v1" else "external_prepare_v1") else if (prepare.legacy_producer) (if (prepare.completion_owner != null) "prepare_legacy_completion_v1" else "prepare_legacy_v1") else if (prepare.ordinary_producer) (if (prepare.completion_owner != null) "prepare_ordinary_completion_v1" else "prepare_ordinary_v1") else if (prepare.source_scope != null) "prepare_source_scope_v1" else if (prepare.source_checkpoint != null and prepare.source_checkpoint.?.receipt_window != 0) "prepare_source_checkpoint_v2" else if (prepare.source_checkpoint != null) "prepare_source_checkpoint_v1" else if (prepare.source_purpose != null) "prepare_source_completion_v1" else if (prepare.completion_owner != null) "prepare_completion_v1" else if (req.range_guards.len != 0) "prepare_ranges_v1" else "prepare", &txn_hex, prepare.topology_epoch });
+                try writer.print("\"phase\":\"{s}\",\"txn_id\":\"{s}\",\"topology_epoch\":\"{d}\"", .{ if (prepare.dag_source_seal_version != null) "external_prepare_dag_seal_v1" else if (prepare.dag_source_provisional) "external_prepare_dag_source_v1" else if (prepare.dag_domains.len != 0) (if (prepare.external_decision_owner != null) "external_prepare_dag_authority_v1" else "prepare_dag_v1") else if (prepare.external_decision_owner != null) (if (prepare.completion_owner != null) "external_prepare_completion_v1" else if (req.range_guards.len != 0) "external_prepare_ranges_v1" else "external_prepare_v1") else if (prepare.legacy_producer) (if (prepare.completion_owner != null) "prepare_legacy_completion_v1" else "prepare_legacy_v1") else if (prepare.ordinary_producer) (if (prepare.completion_owner != null) "prepare_ordinary_completion_v1" else "prepare_ordinary_v1") else if (prepare.source_scope != null) "prepare_source_scope_v1" else if (prepare.source_checkpoint != null and prepare.source_checkpoint.?.receipt_window != 0) "prepare_source_checkpoint_v2" else if (prepare.source_checkpoint != null) "prepare_source_checkpoint_v1" else if (prepare.source_purpose != null) "prepare_source_completion_v1" else if (prepare.completion_owner != null) "prepare_completion_v1" else if (req.range_guards.len != 0) "prepare_ranges_v1" else "prepare", &txn_hex, prepare.topology_epoch });
                 if (prepare.ordinary_producer) try writer.writeAll(",\"ordinary_producer\":true");
                 if (prepare.legacy_producer) try writer.writeAll(",\"legacy_producer\":true");
                 if (prepare.completion_owner) |owner| try writer.print(",\"completion_owner\":{f}", .{std.json.fmt(owner, .{})});

@@ -1613,7 +1613,7 @@ pub const ExternalPreparation = struct {
             if (Diagnostics.reported.fetchOr(bit, .monotonic) & bit == 0)
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
-        if (options.dag_source_sealer != null and identity.history_completion != null) return error.InvalidTxnRequest;
+        if ((options.dag_source_sealer != null or options.dag_vote_planner != null) and identity.history_completion != null) return error.InvalidTxnRequest;
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1639,7 +1639,11 @@ pub const ExternalPreparation = struct {
             }
         } else for (record.participants) |part| if (part.sql_locks != null) return error.UnsupportedOperation;
         phase = .vote;
-        if (record.publicationCaptureMask() == 0) {
+        if (options.dag_vote_planner != null or options.dag_source_sealer != null) {
+            if (record.publicationCaptureMask() != 0) return error.InvalidTxnRequest;
+            try runExternalFanout(a, worker, authority, record, self, .vote_dag_source, &slots, options);
+            try runExternalFanout(a, worker, authority, record, self, .vote_dag_authority, &slots, options);
+        } else if (record.publicationCaptureMask() == 0) {
             try runExternalFanout(a, worker, authority, record, self, .vote, &slots, options);
         } else {
             // Persist the ordinary votes before sending captured prepares.
@@ -1676,7 +1680,7 @@ pub const ExternalPreparation = struct {
 };
 
 const ExternalFanoutTask = struct {
-    const Operation = enum { begin, vote, vote_ordinary, vote_capture, activate, resolve, visibility };
+    const Operation = enum { begin, vote, vote_ordinary, vote_capture, vote_dag_source, vote_dag_authority, activate, resolve, visibility };
     const Slot = struct { err: ?anyerror = null, completed: bool = false, repair: bool = false };
 
     fn diagnoseDecisionFailure(operation: Operation) void {
@@ -1689,10 +1693,10 @@ const ExternalFanoutTask = struct {
         }
     }
 
-    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, slot: *Slot) void {
+    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, slot: *Slot) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, sealer) catch |err| {
+        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, sealer, planner) catch |err| {
             if (err == error.ExternalTransactionDecisionChanged) diagnoseDecisionFailure(operation);
             if (operation == .visibility and isTerminalVisibilityRepair(err)) {
                 slot.repair = true;
@@ -1703,7 +1707,7 @@ const ExternalFanoutTask = struct {
         slot.completed = true;
     }
 
-    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer) !void {
+    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner) !void {
         if (deadline) |limit| try ensureDecisionRecoveryDeadline(limit);
         // Explicit metadata retirement substitutes no native execution. Its
         // canonical lost-image proof was durably joined to this exact manifest.
@@ -1739,7 +1743,7 @@ const ExternalFanoutTask = struct {
                         batch.transaction.?.begin.document_revision_scope = if (preparation.?.participants.items[index].document_revision_handoff) |handoff| handoff.scope else null;
                         break :blk batch;
                     },
-                    .vote, .vote_ordinary, .vote_capture => blk: {
+                    .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => blk: {
                         const plan = &preparation.?.history.?.plan;
                         prepared_input = try plan.prepare(a, plan_index);
                         var batch = prepared_input.?.req;
@@ -1777,11 +1781,16 @@ const ExternalFanoutTask = struct {
                 .sql_locks = try p.lockReference(record.identity, a),
                 .document_revision_scope = if (preparation.?.participants.items[index].document_revision_handoff) |handoff| handoff.scope else null,
             }),
-            .vote, .vote_ordinary, .vote_capture => {
+            .vote, .vote_ordinary, .vote_capture, .vote_dag_source, .vote_dag_authority => {
                 var intent = preparation.?.participants.items[index].intentRequest();
                 intent.external_decision_owner = owner;
                 intent.publication_capture = try preparation.?.captureDemand(a, record, owner, index);
-                if (sealer) |port| intent.dag_source_provisional = try port.contains(port.ptr, p.table_name, p.route);
+                if (operation == .vote_dag_authority) {
+                    const port = planner orelse return error.GraphConstraintNotReady;
+                    intent.dag_domains = try PrepareFanoutTask.planVotes(a, port, &preparation.?.participants.items[index], record.identity.txn_id);
+                } else if (sealer) |port| {
+                    intent.dag_source_provisional = try port.contains(port.ptr, p.table_name, p.route);
+                }
                 try worker.prepareGroup(a, p.route.route.group_id, p.table_name, .{ .txn_id = record.identity.txn_id, .topology_epoch = p.route.topology_epoch, .route_fence = p.route, .req = intent });
                 if (intent.dag_source_provisional) {
                     const port = sealer.?;
@@ -1821,6 +1830,14 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
     for (slots) |*slot| slot.* = .{};
     const skip = switch (operation) {
         .vote => record.votes,
+        .vote_dag_source, .vote_dag_authority => mask: {
+            var mask = record.votes;
+            for (preparation.?.participants.items, 0..) |participant, i| {
+                const is_authority = participant.dag_domains.len != 0;
+                if (is_authority != (operation == .vote_dag_authority)) mask |= @as(u64, 1) << @intCast(i);
+            }
+            break :mask mask;
+        },
         .vote_ordinary => record.votes | record.publicationCaptureMask(),
         .vote_capture => record.votes | (record.mask() & ~record.publicationCaptureMask()),
         .activate => record.activations,
@@ -1837,8 +1854,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         for (start..end) |i| {
             if (skip & (@as(u64, 1) << @intCast(i)) != 0) continue;
             if (options.fanout_io) |io| {
-                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, &slots[i]);
-            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, &slots[i]);
+                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i]);
+            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
     }
@@ -4344,7 +4361,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
         return error.InvalidTxnRequest;
     const dag = req.req.dag_domains.len != 0;
     if (dag and (req.req.dag_domains.len > 64 or req.route_fence == null or
-        req.req.restore_staging_scope != null or req.req.external_decision_owner != null or
+        req.req.restore_staging_scope != null or req.req.external_activation or req.req.dag_source_provisional or
         req.req.publication_capture != null or req.req.document_revision_handoff != null or
         req.req.trigger_receipts.len != 0)) return error.InvalidTxnRequest;
     if (req.req.completion_owner != null or req.req.completion_input_digest != null or req.req.completion_source_purpose != null or req.req.completion_source_scope != null or req.req.completion_source_checkpoint != null or req.req.source_admission != null) return error.InvalidTxnRequest;
@@ -4373,7 +4390,7 @@ pub fn encodeTxnPrepareRequest(alloc: std.mem.Allocator, req: TxnPrepareRequest)
     const handoff = @import("antfly_local_sources").api_internal_batch.DomainHandoff;
     const domains = handoff.present(req.req.writes);
     try handoff.requireUniqueKeys(alloc, req.req.writes);
-    if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
+    if (req.req.dag_source_provisional) try out.appendSlice(alloc, "[\"external-dag-source-prepare-v1\",") else if (dag) try out.appendSlice(alloc, if (req.req.external_decision_owner != null) "[\"external-dag-authority-prepare-v1\"," else "[\"dag-prepare-v1\",") else if (gated) try out.appendSlice(alloc, "[\"prepared-enrichments-prepare-v1\",") else if (req.req.external_decision_owner != null) try out.appendSlice(alloc, "[\"external-prepare-v1\",") else if (domains and policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v2\",") else if (domains) try out.appendSlice(alloc, "[\"row-semantics-prepare-v2\",") else if (policy) try out.appendSlice(alloc, "[\"row-policy-prepare-v1\",") else if (row_semantics) try out.appendSlice(alloc, "[\"row-semantics-prepare-v1\",") else if (guarded) try out.appendSlice(alloc, "[\"range-prepare-v1\",");
     try out.appendSlice(alloc, "{\"txn_id\":\"");
     try out.appendSlice(alloc, &txn_hex);
     try out.appendSlice(alloc, "\",\"topology_epoch\":");
@@ -4889,9 +4906,10 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
         const entries = envelope.root.array.items;
         if (entries.len != 2 or entries[0] != .string) return error.InvalidTxnRequest;
         gated = std.mem.eql(u8, entries[0].string, "prepared-enrichments-prepare-v1");
-        dag = std.mem.eql(u8, entries[0].string, "dag-prepare-v1");
+        const external_dag = std.mem.eql(u8, entries[0].string, "external-dag-authority-prepare-v1");
+        dag = external_dag or std.mem.eql(u8, entries[0].string, "dag-prepare-v1");
         dag_provisional = std.mem.eql(u8, entries[0].string, "external-dag-source-prepare-v1");
-        external = dag_provisional or std.mem.eql(u8, entries[0].string, "external-prepare-v1");
+        external = external_dag or dag_provisional or std.mem.eql(u8, entries[0].string, "external-prepare-v1");
         domains = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2") or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v2");
         policy = std.mem.eql(u8, entries[0].string, "row-policy-prepare-v1") or std.mem.eql(u8, entries[0].string, "row-policy-prepare-v2");
         row_semantics = gated or domains or policy or std.mem.eql(u8, entries[0].string, "row-semantics-prepare-v1");
@@ -5013,7 +5031,7 @@ pub fn parseTxnPrepareRequest(alloc: std.mem.Allocator, body: []const u8) !TxnPr
     if (range_guards_owner != null and range_guards_owner.?.value.len != 0 and route_fence == null) return error.InvalidTxnRequest;
     const has_guards = range_guards_owner != null and range_guards_owner.?.value.len != 0;
     if (has_guards and !wrapped) return error.InvalidTxnRequest;
-    if ((dag or dag_provisional) and (restore_staging_scope != null or route_fence == null or (dag_provisional and external_activation))) return error.InvalidTxnRequest;
+    if ((dag or dag_provisional) and (restore_staging_scope != null or route_fence == null or external_activation)) return error.InvalidTxnRequest;
     if (wrapped and !dag and !external and !row_semantics and !has_guards) return error.InvalidTxnRequest;
     if (@import("antfly_local_sources").api_internal_batch.requiresRowSemanticsEnvelope(writes, predicates) and !row_semantics) return error.InvalidTxnRequest;
     return .{
@@ -10750,6 +10768,20 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     var provisional_parsed = try batch.parseInternalBatchRequest(alloc, provisional_wire);
     defer provisional_parsed.deinit(alloc);
     try std.testing.expect((try db_mod.types.TransactionIntentRequest.fromBatch(provisional_parsed.req)).dag_source_provisional);
+    const external_vote = db_mod.types.TransactionIntentRequest{
+        .external_decision_owner = provisional.external_decision_owner,
+        .dag_domains = domains,
+    };
+    const vote_rpc = try encodeTxnPrepareRequest(alloc, .{ .txn_id = id, .topology_epoch = 9, .route_fence = fence, .req = external_vote });
+    defer alloc.free(vote_rpc);
+    var prepared_vote = try parseTxnPrepareRequest(alloc, vote_rpc);
+    defer freeTxnPrepareRequest(alloc, &prepared_vote);
+    const vote_wire = try batch.encodeBatchRequest(alloc, prepared_vote.req.asBatch(id, 9));
+    defer alloc.free(vote_wire);
+    var parsed_vote = try batch.parseInternalBatchRequest(alloc, vote_wire);
+    defer parsed_vote.deinit(alloc);
+    try std.testing.expectEqualDeep(domains, parsed_vote.req.transaction.?.prepare.dag_domains);
+    try std.testing.expectEqualDeep(external_vote.external_decision_owner, parsed_vote.req.transaction.?.prepare.external_decision_owner);
 }
 
 test "distributed txn document revision begin preserves routed adoption and refuses downgrade" {
