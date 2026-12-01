@@ -4763,7 +4763,7 @@ pub const CudaCompute = struct {
         if (self.captured_cache_roots) |roots| try roots.beginGeneration(self, current);
         try self.lighton_attention.init(&self.ctx);
         if (owner.phase == .warm and owner.storage_layout.?.fused_head_workspace != null)
-            try self.lighton_head.init(&self.ctx);
+            try self.lighton_head.init(&self.ctx, owner.rows);
         if (rebind) try self.rebindBoundedGraphInputs(graph_phase) else if (owner.phase != .replay) try self.resetBoundedGraphInputs(descriptor);
 
         // Ensure the owned cohort can retain its warmed plans. Prefill shape
@@ -9393,6 +9393,7 @@ pub const CudaCompute = struct {
             .lighton_batched_kv_write_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_KV_WRITE", profile == .lightonocr3 and @import("paged_attention_bf16.zig").packetSupported(ctx.info.compute_major, ctx.info.driver_version)),
             .lighton_gemm_bucket_rows = @import("recurrent_device_policy.zig").EagerGemmRows.enabled(),
             .lighton_fused_head_disabled = platform.env.getenvBool("ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD"),
+            .lighton_head = .{ .rows16_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_ROWS16") },
             .lighton_bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .lighton_bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
             .lighton_bf16_prefill_ffn = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PREFILL_FFN"),
@@ -9607,7 +9608,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton_decode_graph_enabled), @intFromBool(self.lighton_state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d}\n", .{self.lighton_head.calls});
+            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_rows16_calls={d}\n", .{ self.lighton_head.calls, self.lighton_head.rows16_calls });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_vision_down_gemm_calls={d}\n", .{self.lighton_vision_down.calls + self.lighton_vision_bf16.down.calls});
         self.clearCapturedGraphWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -35254,6 +35255,8 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
         if (views.len > owner.sequence_count - first) return error.InvalidExecutionPlan;
         break :row first;
     } else null;
+    var sequences: [module.max_packet_rows]*const kv_storage_runtime.SequenceState = undefined;
+    var private_tails = true;
     var max_tokens: usize = 0;
     for (views, 0..) |view, i| {
         if (view.kv_storage != storage or (view.kv_cache.kv_storage != null and view.kv_cache.kv_storage != storage)) return null;
@@ -35262,21 +35265,31 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
         const tokens = view.per_item_kv_len orelse attention.kv_sequence_len;
         const total = view.per_item_total_len orelse attention.total_sequence_len;
         if (tokens == 0 or tokens != total) return null;
-        // The manager view and the physical storage allocator need not issue
-        // the same block IDs. Read the authoritative table used by KV writes;
-        // copy it now because the storage helper reuses one scratch array.
-        const blocks = try storage.logicalBlocksWithReservations(view.kv_cache.sequence_id);
+        // The physical storage allocator may issue different IDs from the
+        // manager. Its admitted sequence is stable until the first KV write.
+        const sequence = try storage.sequenceMut(view.kv_cache.sequence_id);
+        const available = try checkedAdd(sequence.block_table.len(), sequence.reserved_tail_blocks.items.len);
         const count = if (capture_row) |first| bound: {
             if (owner.sequences[first + i] != view.kv_cache.sequence_id) return error.InvalidExecutionPlan;
             break :bound owner.capture_block_counts[first + i];
         } else if (owner.active)
-            blocks.len
+            available
         else
             std.math.divCeil(usize, tokens, params.page_size) catch return error.InvalidPagedKvState;
-        if (blocks.len < count) return null;
+        if (available < count) return null;
         for (views[0..i]) |prior| if (prior.kv_cache.sequence_id == view.kv_cache.sequence_id) return error.InvalidPagedKvBatch;
-        if (!params.appendPage(i, tokens, total - 1, blocks[0..count])) return null;
+        if (!params.reservePage(i, tokens, total - 1, count)) return null;
+        sequences[i] = sequence;
+        private_tails = private_tails and (tokens - 1) / params.page_size >= sequence.block_table.shared_prefix_blocks;
         max_tokens = @max(max_tokens, tokens);
+    }
+    // Copy only the requested prefix, once. In eager decode this omits
+    // potentially large future reservations; capture includes its exact horizon.
+    for (sequences[0..views.len], params.pages[0..views.len]) |sequence, page| {
+        const ids = params.blocks[page.block_offset..][0..page.block_count];
+        const active = @min(ids.len, sequence.block_table.len());
+        @memcpy(ids[0..active], sequence.block_table.blocks.items[0..active]);
+        @memcpy(ids[active..], sequence.reserved_tail_blocks.items[0 .. ids.len - active]);
     }
     const captured = self.bounded_decode_graph.active;
     const scratch_layout = if (captured) bound: {
@@ -35324,15 +35337,11 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
     // An existing physical allocation covers most decode steps. Retain the
     // general storage path for growth, first writes, or shared-prefix tails.
     const direct_suffix = direct: {
-        if (!self.lighton_batched_kv_write_enabled) break :direct false;
+        if (!self.lighton_batched_kv_write_enabled or !private_tails) break :direct false;
         const existing = device_storage.layers.getPtr(shared_key) orelse break :direct false;
         if (existing.compressed_format != cuda_kv_format_f16 or existing.value_format != cuda_kv_value_format_f16 or
             existing.key_row_bytes != kv_width * 2 or existing.value_row_bytes != kv_width * 2 or
             existing.page_size_tokens != params.page_size or existing.capacity_tokens > std.math.maxInt(u32) / kv_width) break :direct false;
-        for (views, params.pages[0..views.len]) |view, page| {
-            const table = storage.blockTable(view.kv_cache.sequence_id) orelse return error.InvalidPagedKvState;
-            if ((page.tokens - 1) / params.page_size < table.shared_prefix_blocks) break :direct false;
-        }
         if (!params.suffixWritesDisjoint(existing.capacity_tokens)) break :direct false;
         const regions = [5]buffer_mod.DeviceBuffer{ qt.buffer, kt.buffer, vt.buffer, existing.k, existing.v };
         const lengths = [5]usize{ qt.buffer.len, kt.buffer.len, vt.buffer.len, existing.k.len, existing.v.len };
@@ -35366,14 +35375,17 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
     }
     // Growing a later page can relocate the shared layer. Resolve its physical
     // buffers only after all suffix writes have established final capacity.
-    const key = try device_storage.layerKey(views[0].kv_cache.sequence_id, attention.layer_index);
-    const layer = device_storage.layers.getPtr(key) orelse return error.InvalidPagedKvState;
+    const layer = device_storage.layers.getPtr(shared_key) orelse return error.InvalidPagedKvState;
     if (layer.compressed_format != cuda_kv_format_f16 or layer.value_format != cuda_kv_value_format_f16 or
         layer.key_row_bytes != kv_width * 2 or layer.value_row_bytes != kv_width * 2 or
         layer.capacity_tokens > std.math.maxInt(u32) / kv_width) return error.InvalidPagedKvState;
-    for (params.pages[0..views.len]) |page| for (params.blockIds(page)) |block_id| {
-        if ((@as(usize, block_id) + 1) * params.page_size > layer.capacity_tokens) return error.InvalidPagedKvState;
-    };
+    // The direct suffix already validated every block against this same
+    // allocation. General writes may grow it and need the final bounds check.
+    if (!direct_suffix) {
+        for (params.pages[0..views.len]) |page| for (params.blockIds(page)) |block_id| {
+            if ((@as(usize, block_id) + 1) * params.page_size > layer.capacity_tokens) return error.InvalidPagedKvState;
+        };
+    }
     params.k = layer.k.ptr;
     params.v = layer.v.ptr;
     params.capacity = @intCast(layer.capacity_tokens);
@@ -45954,8 +45966,14 @@ test "CUDA eager paged attention splits an oversubscribed block table and update
         defer cb.free(v);
         compute.lighton_attention_enabled = true;
         const before = compute.lighton_attention.calls;
+        // The first pass can grow the physical layer. Once its suffixes
+        // fit, a split packet must leave storage's shared scratch untouched.
+        const sentinel = [_]u32{ 0xfedcba98, 0x76543210 };
+        storage.logical_blocks_with_reservations.clearRetainingCapacity();
+        try storage.logical_blocks_with_reservations.appendSlice(a, &sentinel);
         const actual = try cb.gqaPagedAttention(q, k, v, null, attention, rows, 8, 2, 256);
         defer cb.free(actual);
+        if (scale < 0) try std.testing.expectEqualSlices(u32, &sentinel, storage.logical_blocks_with_reservations.items);
         try std.testing.expectEqual(before + 2, compute.lighton_attention.calls);
         const got = try cb.toFloat32(actual, a);
         defer a.free(got);
@@ -51704,7 +51722,8 @@ test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties 
     try compute.ctx.synchronize();
     const weight = try cb.getWeight(tensor.name);
     defer cb.free(weight);
-    for ([_]usize{ 7, 65, 128 }) |rows| {
+    compute.lighton_head.rows16_enabled = true;
+    for ([_]usize{ 1, 8, 16, 17, 64, 128 }) |rows| {
         const values = try a.alloc(f32, rows * hidden);
         defer a.free(values);
         @memset(values, 0);
@@ -51738,7 +51757,8 @@ test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties 
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, 12), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.rows16_calls);
 }
 
 test "CUDA encoder precision profile preserves model-facing compatibility labels" {

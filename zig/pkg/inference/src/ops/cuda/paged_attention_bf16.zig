@@ -248,18 +248,22 @@ pub const Params = extern struct {
     graph_step: u32 = 0,
     page_table_offset: u32 = 0,
 
-    /// Snapshot the authoritative physical table before another sequence can
-    /// reuse storage's host scratch. The packet has one shared capacity rather
-    /// than an artificial 64-block limit for every page.
-    pub fn appendPage(self: *Params, index: usize, tokens: usize, query: usize, ids: []const u32) bool {
-        if (self.items > self.pages.len or self.page_size == 0 or index >= self.items or index >= self.pages.len or ids.len == 0 or
+    /// Reserve a row in packet order. Oversized cohorts can be partitioned
+    /// before copying any block IDs into a packet that cannot launch.
+    pub fn reservePage(self: *Params, index: usize, tokens: usize, query: usize, block_count: usize) bool {
+        if (self.items > self.pages.len or self.page_size == 0 or index >= self.items or index >= self.pages.len or block_count == 0 or
             tokens == 0 or tokens > std.math.maxInt(u32) or query >= tokens) return false;
-        const capacity = std.math.mul(usize, ids.len, self.page_size) catch return false;
+        const capacity = std.math.mul(usize, block_count, self.page_size) catch return false;
         if (tokens > capacity or (index != 0 and self.pages[index - 1].block_count == 0)) return false;
         const offset: usize = if (index == 0) 0 else @as(usize, self.pages[index - 1].block_offset) + self.pages[index - 1].block_count;
-        if (offset > max_blocks or ids.len > max_blocks - offset) return false;
-        self.pages[index] = .{ .tokens = @intCast(tokens), .query_position = @intCast(query), .block_count = @intCast(ids.len), .block_offset = @intCast(offset) };
-        @memcpy(self.blocks[offset..][0..ids.len], ids);
+        if (offset > max_blocks or block_count > max_blocks - offset) return false;
+        self.pages[index] = .{ .tokens = @intCast(tokens), .query_position = @intCast(query), .block_count = @intCast(block_count), .block_offset = @intCast(offset) };
+        return true;
+    }
+
+    pub fn appendPage(self: *Params, index: usize, tokens: usize, query: usize, ids: []const u32) bool {
+        if (!self.reservePage(index, tokens, query, ids.len)) return false;
+        @memcpy(self.blocks[self.pages[index].block_offset..][0..ids.len], ids);
         return true;
     }
 
