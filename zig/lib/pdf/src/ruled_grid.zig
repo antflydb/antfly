@@ -18,18 +18,7 @@ const syntax = @import("pdf_syntax");
 const values = @import("pdf_values");
 const Box = values.PageBox;
 
-pub const Shape = struct {
-    rows: usize,
-    columns: usize,
-    // Bounds of the rule pixels, normalized to PDF's bottom-left coordinate system.
-    bounds: Box,
-
-    pub fn placedBounds(self: Shape, image: Box) Box {
-        const w = image.max_x - image.min_x;
-        const h = image.max_y - image.min_y;
-        return .{ .min_x = image.min_x + self.bounds.min_x * w, .max_x = image.min_x + self.bounds.max_x * w, .min_y = image.min_y + self.bounds.min_y * h, .max_y = image.min_y + self.bounds.max_y * h };
-    }
-};
+pub const Shape = values.RuledGridShape;
 
 pub const max_samples = 2 * 1024 * 1024;
 

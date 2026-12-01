@@ -387,7 +387,7 @@ pub const Source = struct {
                     fitted.matrix[row * 3 + 1] *= y_scale;
                 }
                 batch.results[0].rendered = null;
-                return .{ .raster_to_source = fitted, .bytes = rendered.png, .mime_type = "image/png", .width = rendered.width, .height = rendered.height, .effective_dpi = rendered.effective_dpi };
+                return .{ .raster_to_source = fitted, .bytes = rendered.encoded, .mime_type = rendered.mime(), .width = rendered.width, .height = rendered.height, .effective_dpi = rendered.effective_dpi };
             },
             .image => {
                 const info = try image.inspectEncoded(self.bytes);

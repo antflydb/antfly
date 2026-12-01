@@ -129,6 +129,8 @@ organized as:
 - `gif.zig`: pure Zig animated GIF decode and frame composition
 - `bmp.zig`: pure Zig BMP decode
 - `webp.zig`: pure Zig WebP decode (see WebP Scope below)
+- `webp_encode.zig`: bounded lossless VP8L encoding of RGBA rasters, including RGB under transparent pixels. Fixed predictor and prefix tables avoid a full-image match workspace. The first pass computes the exact encoded size before allocating output.
+- `ocr_transport.zig`: capability-selected, byte-capped PNG and lossless WebP for rendered OCR pages. [Qualification and reproduction](../../../docs/design/pdf/history/ocr-transport-codecs.md)
 - `processing.zig`: shared resize / normalize / CHW routines
 - `ccitt.zig`: PDF-oriented CCITT support
 

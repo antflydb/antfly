@@ -265,19 +265,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const PageRenderExecutor = @import("antfly_pdf").PageRenderExecutor;
         pub const RenderResolutionPolicy = @import("antfly_pdf").RenderResolutionPolicy;
         pub const RenderScratchGrowth = @import("antfly_pdf").RenderScratchGrowth;
-        pub const PageRenderRequest = struct {
-            page_number: usize,
-            sampling: @import("antfly_pdf").ImageSamplingPolicy = .auto,
-            requested_dpi: u16 = 150,
-            resolution_policy: RenderResolutionPolicy = .requested_dpi,
-            max_pixels: u64 = 40_000_000,
-            max_dimension: u32 = 4096,
-            preferred_width: ?u32 = null,
-            preferred_height: ?u32 = null,
-            max_output_bytes: ?usize = null,
-            min_output_dimension: u32 = 1,
-            max_output_attempts: u8 = 8,
-        };
+        pub const PageRenderRequest = @import("antfly_pdf").PageRenderRequest;
         pub const PageRenderGeometry = struct {
             effective_dpi: u16,
             width: u32,
@@ -323,7 +311,8 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const default_render_bytes_per_pixel_reserve: usize = 12;
         pub const PageRenderResult = struct {
             page_number: usize,
-            rendered: ?RenderedPagePng = null,
+            max_output_bytes: ?usize = null,
+            rendered: ?@import("antfly_pdf").RenderedPageImage = null,
             failure: ?anyerror = null,
             render_elapsed_ns: u64 = 0,
             pub fn deinit(self: *@This(), alloc: Allocator) void {
@@ -343,7 +332,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
 
             pub fn deinit(self: *RenderedPageBatch, alloc: Allocator) void {
                 for (self.results) |result| {
-                    if (result.rendered) |rendered| alloc.free(rendered.png);
+                    if (result.rendered) |rendered| alloc.free(rendered.encoded);
                 }
                 alloc.free(self.results);
                 self.* = undefined;
@@ -1526,7 +1515,8 @@ test "document extraction parses explicit render resolution policy" {
     var adaptive = try parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"model_input\"}}}");
     defer adaptive.deinit(std.testing.allocator);
     try std.testing.expectEqual(pdf.RenderResolutionPolicy.model_input, adaptive.ocr_render_resolution);
-    try std.testing.expectEqual(@as(u16, 2), renderPolicy(adaptive).version);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(adaptive).version);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(default_config).version);
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"automatic\"}}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":123}}}"));
 }
@@ -2943,11 +2933,16 @@ pub fn verifyChecksumDigestHex(config: Config, digest_hex: []const u8) !void {
     }
 }
 
+/// Version of the PNG-only pixel preparation used by page embeddings.
+pub fn pngRenderPolicyVersion(config: Config) u16 {
+    return if (config.ocr_render_resolution == .model_input) 2 else 1;
+}
+
 pub fn renderPolicy(config: Config) pdf.RenderPolicy {
     return .{
-        // Fixed-DPI pages retain the original pixels. Adaptive PNG candidates
-        // now use bounded encoding and may select different output geometry.
-        .version = if (config.ocr_render_resolution == .model_input) 2 else 1,
+        // Either codec can now rescue a previously failed fixed-DPI page or
+        // preserve a larger model-input raster under the same wire cap.
+        .version = 3,
         .sampling = config.ocr_render_sampling,
         .resolved_profile = config.ocr_render_sampling.profile(),
         .resolution = config.ocr_render_resolution,
@@ -7387,7 +7382,7 @@ test "execution budgets preserve extraction fingerprints while model changes inv
     defer config.deinit(a);
     const before = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
     defer a.free(before);
-    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}" }) |policy| {
+    inline for (.{ "{\"max_output_tokens_per_item\":8192}", "{\"max_output_tokens_per_item\":64}", "{\"max_encoded_bytes_per_attachment\":1024}", "{\"max_encoded_bytes_per_attachment\":16777216}" }) |policy| {
         try applyExecutionPolicy(a, &config, policy);
         const after = (try metadataFingerprintAlloc(a, "https://example.test/source.pdf", recipe, config)).?;
         defer a.free(after);
