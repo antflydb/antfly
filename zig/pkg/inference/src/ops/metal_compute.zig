@@ -3681,7 +3681,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// invocation owns scratch; only history and small weights survive it.
     pub fn qwen35LinearCore(cb: *const ops.ComputeBackend, state: *Qwen35LinearState, request: anytype) !?CT {
         if (cb.kind() != .metal or request.dim != 128 or request.value_dim != 128 or request.conv_kernel != 4 or request.eps != 1e-6) return null;
-        if (request.seq_len == 0 or request.key_heads == 0 or request.value_heads == 0 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
+        if (request.seq_len == 0 or request.seq_len > std.math.maxInt(i32) or request.key_heads == 0 or request.key_heads > 64 or request.value_heads == 0 or request.value_heads > 64 or request.value_heads % request.key_heads != 0) return error.InvalidTensorShape;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         const raw = self.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
         if (metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_available(raw) == 0) return null;
@@ -3689,6 +3689,15 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const channels = (request.key_heads * 2 + request.value_heads) * request.dim;
         const value_width = request.value_heads * request.dim;
         if (state.key_heads != 0 and (state.key_heads != request.key_heads or state.value_heads != request.value_heads)) return error.InvalidTensorShape;
+        // A decode continuation already owns its converted side weights. An
+        // invocation without checkpoint handles may only borrow a complete
+        // history on this runtime, before any allocation or state mutation.
+        if (!@hasField(@TypeOf(request), "conv_weight")) {
+            if (request.seq_len != 1 or !state.initialized or state.recurrent == null or
+                state.conv[0] == null or state.conv[1] == null) return null;
+            if (state.recurrent.?.device.?.ref.runtime != runtime) return error.InvalidTensorShape;
+            for (state.weights) |weight| if (weight == null) return null;
+        }
         state.key_heads = request.key_heads;
         state.value_heads = request.value_heads;
         // These buffers survive prefill and every subsequent decode frame.
@@ -3698,10 +3707,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (tensor.* == null) tensor.* = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, channels * request.conv_kernel * 4, .private, &.{ @intCast(channels), @intCast(request.conv_kernel) });
         }
         if (state.recurrent == null) state.recurrent = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, runtime, request.value_heads * request.dim * request.dim * 4, .private, &.{ @intCast(request.value_heads), @intCast(request.dim), @intCast(request.dim) });
-        const weight_inputs = [_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight };
-        for (weight_inputs, &state.weights) |input, *tensor| {
-            if (tensor.* == null) {
-                tensor.* = try self.qwen35SideWeight(cb, input);
+        if (@hasField(@TypeOf(request), "conv_weight")) {
+            const weight_inputs = [_]CT{ request.conv_weight, request.a_log, request.dt_bias, request.norm_weight };
+            for (weight_inputs, &state.weights) |input, *tensor| {
+                if (tensor.* == null) tensor.* = try self.qwen35SideWeight(cb, input);
             }
         }
         var mixed = try self.ownedDeviceMetalTensorFromCt(request.mixed);
@@ -3712,12 +3721,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer beta.deinit();
         var a = try self.ownedDeviceMetalTensorFromCt(request.a);
         defer a.deinit();
-        var conv = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.seq_len * channels * 4, .private, &.{ @intCast(request.seq_len), @intCast(channels) });
-        defer conv.deinit();
-        var gates = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.seq_len * request.value_heads * 2 * 4, .private, &.{ @intCast(request.seq_len), @intCast(request.value_heads * 2) });
-        defer gates.deinit();
-        var core = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, request.seq_len * value_width * 4, .private, &.{ @intCast(request.seq_len), @intCast(value_width) });
-        defer core.deinit();
+        // The three stage intermediates die together. Give them disjoint
+        // 16-byte-aligned ranges in one frame allocation, as in packed decode.
+        const gate_offset = request.seq_len * channels * @sizeOf(f32);
+        const gate_width = std.mem.alignForward(usize, request.value_heads * 2, 4);
+        const core_offset = gate_offset + request.seq_len * gate_width * @sizeOf(f32);
+        const scratch_bytes = core_offset + request.seq_len * value_width * @sizeOf(f32);
+        var scratch = try MetalTensor.deviceAllocateWithAllocator(self.allocator, runtime, scratch_bytes, .private, &.{ @intCast(request.seq_len), @intCast(channels + gate_width + value_width) });
+        defer scratch.deinit();
         const destination = if (@hasField(@TypeOf(request), "destination")) request.destination else @as(?CT, null);
         var output = if (destination) |tensor| blk: {
             const buf = toBuf(tensor);
@@ -3729,7 +3740,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer output.deinit();
         state.conv[1].?.invalidateHostMirror();
         state.recurrent.?.invalidateHostMirror();
-        const tensors = [_]*const MetalTensor{ &mixed, &state.weights[0].?, &beta, &a, &state.weights[1].?, &state.weights[2].?, &state.conv[0].?, &state.conv[1].?, &state.recurrent.?, &conv, &gates, &core, &z, &state.weights[3].?, &output };
+        const tensors = [_]*const MetalTensor{ &mixed, &state.weights[0].?, &beta, &a, &state.weights[1].?, &state.weights[2].?, &state.conv[0].?, &state.conv[1].?, &state.recurrent.?, &scratch, &scratch, &scratch, &z, &state.weights[3].?, &output };
         var handles: [15]?*anyopaque = undefined;
         var offsets: [15]usize = undefined;
         for (tensors, &handles, &offsets) |tensor, *handle, *offset| {
@@ -3737,6 +3748,8 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             handle.* = tensor.deviceHandle();
             offset.* = tensor.deviceByteOffset();
         }
+        offsets[10] += gate_offset;
+        offsets[11] += core_offset;
         const rc = metal_runtime_mod.termite_metal_decode_runtime_qwen35_core_device(raw, &handles, &offsets, request.seq_len, request.key_heads, request.value_heads, request.dim, request.conv_kernel, @intFromBool(state.initialized));
         if (rc != 0) return error.Qwen35MetalCoreFailed;
         std.mem.swap(?MetalTensor, &state.conv[0], &state.conv[1]);
@@ -4074,13 +4087,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (status != 0) return error.MetalKernelDispatchFailed;
         return true;
     }
+    fn gridUnavailable(comptime reason: []const u8) ?CT {
+        if (getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("metal_grid_add: device_interpolation=false reason={s}\n", .{reason});
+        return null;
+    }
+
     /// Align-corners coordinate generation uses the caller's CPU reference.
     /// Metal's inline parameter bank holds both axes, irrespective of channels.
     pub fn addInterpolatedGrid(cb: *const ops.ComputeBackend, input: CT, table_ct: CT, grid_x: usize, grid_y: usize, merge: usize, side: usize, dim: usize, comptime coordinate: fn (usize, usize, usize) f32) !?CT {
-        if (!acceptsEmbeddingStage(cb)) return null;
+        if (!acceptsEmbeddingStage(cb)) return gridUnavailable("foreign_backend");
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
-        const x = denseDeviceF32(input) orelse return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return gridUnavailable("no_runtime");
         if (merge == 0 or grid_x == 0 or grid_y == 0 or side == 0 or dim == 0 or grid_x % merge != 0 or grid_y % merge != 0) return error.InvalidTensorShape;
         var params: [1024]u32 = undefined;
         if (grid_x > params.len - 6 or grid_y > params.len - 6 - grid_x) return null;
@@ -4089,28 +4107,55 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const table_rows = try std.math.mul(usize, side, side);
         const table_count = try std.math.mul(usize, table_rows, dim);
         if (count > std.math.maxInt(i32) or table_count > std.math.maxInt(i32)) return null;
-        if (!(try cb.tensorShapeMatches(input, &.{ @intCast(rows), @intCast(dim) }) orelse return null) or
-            !(try cb.tensorShapeMatches(table_ct, &.{ @intCast(table_rows), @intCast(dim) }) orelse return null)) return error.InvalidTensorShape;
+        if (!(try cb.tensorShapeMatches(input, &.{ @intCast(rows), @intCast(dim) }) orelse return gridUnavailable("unknown_input_shape")) or
+            !(try cb.tensorShapeMatches(table_ct, &.{ @intCast(table_rows), @intCast(dim) }) orelse return gridUnavailable("unknown_table_shape"))) return error.InvalidTensorShape;
         const t = toBuf(table_ct);
-        if (hasHostView(t) or t.view_base_offset != 0 or t.lazy_multiply != null or bufHasAnyQuantizedStorage(t)) return null;
+        if (hasHostView(t) or t.view_base_offset != 0 or t.lazy_multiply != null or bufHasAnyQuantizedStorage(t)) return gridUnavailable("table_layout");
         var table_handle: ?*anyopaque = null;
         var table_offset: usize = 0;
-        var mapping: ?[*]const u8 = null;
-        var mapping_bytes: usize = 0;
-        const bf16 = if (t.metal_tensor) |device| device_table: {
-            if (!device.isDevice() or device.dtype != .f32) return null;
-            table_handle = device.deviceHandle();
-            table_offset = device.deviceByteOffset();
-            break :device_table false;
-        } else mapped: {
-            if (t.native_dense_dtype != .bf16 or t.native_dense_bytes_owned) return null;
-            const payload = t.native_dense_bytes orelse return null;
-            const map = self.modelEmbeddingMap(t.native_dense_mmap_source_bytes) orelse return null;
-            const span = metal_runtime_mod.mappedDenseRawSpan(payload, map, table_count * @sizeOf(u16), @alignOf(u16), .canonical_file_mapping) orelse return null;
-            table_offset = span.weight_offset;
-            mapping = span.base_ptr;
-            mapping_bytes = span.base_len;
-            break :mapped true;
+        var key = metal_runtime_mod.EmbeddingTableIdentity{ .value = 0, .revision = 0 };
+        var staged_table: ?MetalTensor = null;
+        defer if (staged_table) |*value| self.retireTemporaryWorkspaceValue(value);
+        const bf16 = table: {
+            if (denseDeviceF32(table_ct)) |device| {
+                table_handle = device.deviceHandle();
+                table_offset = device.deviceByteOffset();
+                break :table false;
+            }
+            key = embeddingTableIdentity(t) orelse {
+                // Borrowed tables have no persistent cache identity. A scoped
+                // device copy is safe even if the next request changes bytes.
+                if (t.integer_storage or (t.native_dense_bytes != null and t.native_dense_dtype != .bf16) or bufElemCount(t) != table_count) return gridUnavailable("table_storage");
+                staged_table = try self.ownedDeviceMetalTensorFromCt(table_ct);
+                if (!staged_table.?.isDevice() or staged_table.?.dtype != .f32) return gridUnavailable("table_upload");
+                table_handle = staged_table.?.deviceHandle();
+                table_offset = staged_table.?.deviceByteOffset();
+                break :table false;
+            };
+            if (t.native_dense_bytes) |bytes| {
+                if (t.native_dense_dtype != .bf16 or bytes.len != table_count * @sizeOf(u16)) return gridUnavailable("compact_table_layout");
+                const map = if (t.native_dense_bytes_owned) null else self.modelEmbeddingMap(t.native_dense_mmap_source_bytes);
+                if (!metal_runtime_mod.prepareNative16Table(true, runtime, bytes, map, bytes.len, table_rows, dim, key, .canonical_file_mapping)) return gridUnavailable("compact_table_preparation");
+                break :table true;
+            }
+            // Eager checkpoint loaders may expose an immutable F32 host table.
+            const data = if (t.metal_tensor) |mt| blk: {
+                if (mt.isDevice() or mt.dtype != .f32 or mt.elemCount() != table_count) return gridUnavailable("host_table_layout");
+                break :blk mt.data;
+            } else if (t.data.len == table_count) t.data.ptr else return gridUnavailable("host_table_length");
+            if (metal_runtime_mod.termite_metal_decode_runtime_prepare_embedding_table_value(runtime, data, table_rows, dim, key.value, key.revision) != 0) return gridUnavailable("f32_table_preparation");
+            break :table false;
+        };
+        // A host-backed dense patch projection has the same F32 numerical
+        // boundary as a device projection. Upload it once for the grid add.
+        var uploaded: ?MetalTensor = null;
+        defer if (uploaded) |*value| self.retireTemporaryWorkspaceValue(value);
+        const x = denseDeviceF32(input) orelse input_tensor: {
+            const source = toBuf(input);
+            if (source.integer_storage or bufHasAnyQuantizedStorage(source) or hasHostView(source) or source.view_base_offset != 0) return gridUnavailable("input_layout");
+            uploaded = try self.ownedDeviceMetalTensorFromCt(input);
+            if (!uploaded.?.isDevice() or uploaded.?.dtype != .f32 or uploaded.?.elemCount() != count) return gridUnavailable("input_storage");
+            break :input_tensor uploaded.?;
         };
         params[0..6].* = .{ @intCast(count), @intCast(dim), @intCast(grid_x), @intCast(merge), @intCast(side), @intFromBool(bf16) };
         for (0..grid_x) |i| params[6 + i] = @bitCast(coordinate(i, grid_x, side));
@@ -4119,10 +4164,10 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(dim) })) orelse return null;
         errdefer cb.free(output);
         const target = denseDeviceF32(output).?;
-        const rc = metal_runtime_mod.antfly_metal_add_interpolated_grid(runtime, x.deviceHandle(), x.deviceByteOffset(), table_handle, table_offset, mapping, mapping_bytes, target.deviceHandle(), target.deviceByteOffset(), &params, 6 + grid_x + grid_y);
+        const rc = metal_runtime_mod.antfly_metal_add_interpolated_grid(runtime, x.deviceHandle(), x.deviceByteOffset(), table_handle, table_offset, key.value, key.revision, target.deviceHandle(), target.deviceByteOffset(), &params, 6 + grid_x + grid_y);
         if (rc == 0) {
             cb.free(output);
-            return null;
+            return gridUnavailable("precise_pipeline_or_table");
         }
         if (rc != 1) return error.MetalKernelDispatchFailed;
         return output;

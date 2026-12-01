@@ -3836,6 +3836,12 @@ pub const CudaCompute = struct {
             try self.stageBoundedAttentionPages(descriptor, descriptor.attention_page_size);
             owner.attention_page_tables_staged = true;
         }
+        if (owner.scalarProgress()) |bank| {
+            const n = descriptor.attention_tokens[0];
+            owner.next_scalar_tokens = n;
+            const words = [_]u32{ descriptor.positions[0], n - 1, n, n, 0 };
+            try copyFromHostTracked(self, bank, std.mem.sliceAsBytes(&words));
+        }
         const positions = descriptor.positions;
         try copyFromHostTracked(self, owner.positions(), std.mem.sliceAsBytes(positions));
         const zero = [_]u32{0};
@@ -3876,6 +3882,48 @@ pub const CudaCompute = struct {
 
     pub fn lightOnGraphKvBackingAvailable(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime) bool {
         return lightOnGraphKvBacking(cb, storage) != null;
+    }
+
+    /// Admit only the actual resident GB10 scalar split/GDN schedule. Other
+    /// devices or overridden attention programs keep their normal eager route.
+    pub fn lightOnScalarGraphPartition(cb: *const ops.ComputeBackend, heads: usize, kv_heads: usize, dim: usize, tokens: usize) ?@import("runtime_policy.zig").SplitAttention {
+        if (!platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_SINGLETON_GRAPH") or !acceptsPhysicalImplementation(cb.vtable) or
+            !lightOnDecodeGraphEnabled(cb)) return null;
+        const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or heads != 8 or kv_heads != 2 or dim != 256 or
+            !self.lighton_cached_recurrent_gates or !self.lighton_fused_gdn_decode_enabled or self.gemma4_native_plan != null or
+            self.gemma4_request_replay_capacity != null or (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
+            self.kernels.gqa_decode_profile != .off or self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
+            !self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major) or
+            self.kernels.decode_scalars_advance == null or self.kernels.kv_write_suffix_turboquant_f32 == null or
+            self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null or cudaDebugGraphPersistentReplayEnabled(self)) return null;
+        const warp = self.kernels.f16WarpSplitSelected(heads, kv_heads, dim, cuda_kv_format_f16, cuda_kv_value_format_f16);
+        if (!warp and self.kernels.gqa_attention_decode_turboquant_split_stage1_f32 == null) return null;
+        return @import("runtime_policy.zig").SplitAttention.select(tokens, self.runtime_policy.splitAttentionChunk(true), warp, false);
+    }
+
+    /// Scalar writes address the actual layer's mutable full device block
+    /// table. Packet capture's private attention table never aliases it.
+    /// Check the whole uploaded sequence mapping after each park/restore.
+    pub fn lightOnScalarKvWords(cb: *const ops.ComputeBackend, storage: *kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, first: usize, last: usize, indices: []const usize, words: []u64) !?usize {
+        const device = lightOnGraphKvBacking(cb, storage) orelse return null;
+        if (device.match_binding != null or device.revision > std.math.maxInt(u64) - 2 * indices.len or first == 0 or last < first or indices.len > words.len / 5) return null;
+        const state = try storage.sequenceMut(sequence);
+        const blocks = try storage.logicalBlocksWithReservations(sequence);
+        const page = storage.storage.config.page_size_tokens;
+        const count = try CudaKvDeviceStorage.plannedBlockTableUploadCount(@max(last, state.device_capacity_limit_tokens), page, blocks, cudaDebugGraphForcedKvReplayCapacityTokens(device.compute));
+        const physical = try CudaKvDeviceStorage.plannedBlockTableUploadCount(@max(last, state.initial_device_capacity_tokens), page, blocks, cudaDebugGraphForcedKvReplayCapacityTokens(device.compute));
+        const capacity = try CudaKvDeviceStorage.physicalCapacityTokens(blocks, physical, page);
+        const signature = CudaKvDeviceStorage.blockTableSignature(blocks, count, page);
+        const identity = CudaKvDeviceStorage.blockTableIsIdentity(blocks, count);
+        for (indices, 0..) |index, i| {
+            const layer = device.layers.getPtr(try device.layerKey(sequence, index)) orelse return null;
+            if (layer.token_count < first - 1 or layer.capacity_tokens < capacity or layer.position_offset != 0 or layer.row_width != 512 or
+                layer.block_table.ptr == 0 or !layer.block_table_valid or layer.block_table_len != count or layer.page_size_tokens != page or
+                layer.block_table_signature != signature or layer.block_table_identity != identity) return null;
+            words[i * 5 ..][0..5].* = .{ layer.block_table.ptr, layer.block_table_capacity, count, signature, @intFromBool(identity) };
+        }
+        return indices.len * 5;
     }
 
     pub fn lightOnGraphKvWords(cb: *const ops.ComputeBackend, storage: *const kv_storage_runtime.KvStorageRuntime, sequence: kv_storage_runtime.SequenceId, future_tokens: usize, physical_tokens: usize, layer_indices: []const usize, words: []u64) !?usize {
@@ -4020,6 +4068,8 @@ pub const CudaCompute = struct {
             const owner = &self.compute.bounded_decode_graph;
             if (owner.recurrentPageTable() != null and owner.recurrent_page_layer != owner.recurrent_layers) return error.InvalidExecutionPlan;
             if (owner.attentionPageTables() != null and owner.attention_page_packet != owner.expected_attention_calls / 2) return error.InvalidExecutionPlan;
+            if (owner.scalarProgress()) |bank|
+                try self.compute.kernels.launchDecodeScalarsAdvance(&self.compute.ctx, bank, 1, 1, 1, 1, 0);
             try self.compute.lighton_attention.advanceGraph(&self.compute.ctx, owner.positions().ptr, owner.counter().ptr, @intCast(owner.rows * 3));
         }
         pub fn run(self: *@This(), context: *anyopaque, callback: *const fn (*anyopaque, *@This()) anyerror!void) !void {
@@ -4085,6 +4135,10 @@ pub const CudaCompute = struct {
             const h2d = compute.stats.h2d_bytes;
             const d2h = compute.stats.d2h_bytes;
             const attention_calls = compute.lighton_attention.calls;
+            const scalar_writes = compute.stats.device_kv_writes;
+            const scalar_splits = compute.stats.launch_attention_gqa_decode_fast;
+            const scalar_recurrent = compute.lighton_recurrent.fused_decode_pages;
+            const top_tokens = compute.stats.launch_argmax;
             const ragged_calls = compute.lighton_recurrent.ragged_batch_calls;
             if (scope) |*active_scope| compute.execution_scope = active_scope;
             owner.bound_recurrent_scratch_bytes = 0;
@@ -4104,7 +4158,11 @@ pub const CudaCompute = struct {
             if (owner.expected_ragged_packets != 0 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
                 std.debug.print("LIGHTONOCR3 cuda_model_graph_recorded_ragged_packets={d} rows={d}\n", .{ owner.expected_ragged_packets, owner.rows });
             const matched_dispatch = compute.stats.h2d_bytes == h2d and compute.stats.d2h_bytes == d2h and
-                compute.lighton_attention.calls - attention_calls == owner.expected_attention_calls;
+                compute.lighton_attention.calls - attention_calls == owner.expected_attention_calls and
+                (owner.scalar_partition == null or (compute.stats.device_kv_writes - scalar_writes == 2 * owner.attention_layers and
+                    compute.stats.launch_attention_gqa_decode_fast - scalar_splits == 2 * owner.attention_layers and
+                    compute.lighton_recurrent.fused_decode_pages - scalar_recurrent == 2 * owner.recurrent_layers and
+                    compute.stats.launch_argmax - top_tokens == 2));
             if (phase == .learn) {
                 if (!plan.finishNoOutput() or !matched_dispatch) {
                     std.log.warn("LightOn decoder graph plan declined: allocations={d} events={d} peak={d} h2d={d} d2h={d}", .{ plan.count, plan.event_count, plan.peak, compute.stats.h2d_bytes - h2d, compute.stats.d2h_bytes - d2h });
@@ -4131,7 +4189,7 @@ pub const CudaCompute = struct {
             } else {
                 const declared = check_declared_warmup and @import("bounded_decode_graph.zig").Module.finishDeclaredWarmup(
                     plan,
-                    scope.?.valid and matched_dispatch and owner.attention_gates_in_place == owner.expected_attention_gates,
+                    scope.?.valid and matched_dispatch and (owner.scalar_partition != null or owner.attention_gates_in_place == owner.expected_attention_gates),
                 );
                 owner.phase = if (declared) .capture else .learn;
                 self.launch_route = .warmed;
@@ -4179,7 +4237,9 @@ pub const CudaCompute = struct {
                 return err;
             };
             burst_value.drained = true;
-            try layout.publishReadback(readback_words, owner.next_positions[0 .. owner.rows * 3], &owner.progress, first, second);
+            if (owner.scalar_partition != null) {
+                try layout.publishScalarReadback(readback_words, owner.next_positions[0..3], &owner.progress, &owner.next_scalar_tokens, first, second);
+            } else try layout.publishReadback(readback_words, owner.next_positions[0 .. owner.rows * 3], &owner.progress, first, second);
             const readback_host_ns = if (self.profile) platform.time.monotonicNs() -| readback_start else 0;
             const rebound = self.inputs_rebound and self.launch_route == .replayed;
             if (rebound and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -4254,6 +4314,21 @@ pub const CudaCompute = struct {
             if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return;
             const device: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
             if (device.compute != self.compute) return;
+            const owner = &self.compute.bounded_decode_graph;
+            if (owner.scalar_partition != null) {
+                // Record the same physical mutation versions as the ordinary
+                // suffix hook when replay bypasses its two host invocations.
+                if (self.launch_route != .replayed) return;
+                device.revision += 2 * owner.attention_layers;
+                // F16 storage uses compact, shared layer IDs; only prepared
+                // full-attention layers were written by this one-page graph.
+                for (0..owner.attention_layers) |index| {
+                    const key = CudaKvDeviceStorage.key(0, index) catch unreachable;
+                    const layer = device.layers.getPtr(key) orelse unreachable;
+                    layer.token_count = @max(layer.token_count, max_tokens);
+                }
+                return;
+            }
             var it = device.layers.iterator();
             while (it.next()) |entry| entry.value_ptr.token_count = @max(entry.value_ptr.token_count, max_tokens);
         }
@@ -4465,6 +4540,14 @@ pub const CudaCompute = struct {
         return @import("bounded_decode_graph.zig").supportsRows(rows, platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128"));
     }
 
+    fn scalarGraphDescriptorMatches(cb: *const ops.ComputeBackend, descriptor: @import("bounded_decode_graph.zig").Descriptor) bool {
+        if (descriptor.rows != 1 or descriptor.attention_tokens.len != 1) return false;
+        const geometry = descriptor.attention_geometry orelse return false;
+        const first = lightOnScalarGraphPartition(cb, geometry.heads, geometry.kv_heads, geometry.dim, descriptor.attention_tokens[0]) orelse return false;
+        const last = lightOnScalarGraphPartition(cb, geometry.heads, geometry.kv_heads, geometry.dim, descriptor.future_tokens) orelse return false;
+        return std.meta.eql(first, last) and std.meta.eql(first, descriptor.scalar_partition.?);
+    }
+
     fn decoderGateUpMode(self: *const CudaCompute) ?@import("dense_ffn_workspace.zig").GateUp {
         if ((!self.lighton_fused_ffn and !self.lighton_ffn_bf16_inputs) or self.lazy_host_store != null or
             !lightOnDevice(self).portableKernels() or !cudaCublasLtEnabled() or self.cublaslt == null) return null;
@@ -4478,7 +4561,7 @@ pub const CudaCompute = struct {
         const descriptor = phase.descriptor;
         if (phase.cold != null or phase.bound) return error.InvalidPreparedCacheState;
         if (current.outside_execution or current.boundary == null or try current.boundary.?.isSealed()) return error.MissingCurrentCleanupEpoch;
-        if (!lightOnDecodeGraphEnabled(cb) or !supportsBoundedDecodeGraphRows(descriptor.rows) or
+        if (!lightOnDecodeGraphEnabled(cb) or (if (descriptor.scalar_partition != null) !scalarGraphDescriptorMatches(cb, descriptor) else !supportsBoundedDecodeGraphRows(descriptor.rows)) or
             descriptor.future_tokens == 0 or descriptor.future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or
             (descriptor.hidden != 1024 and descriptor.hidden != 2560) or (descriptor.rows > @import("gated_delta.zig").max_packet_rows and !self.lighton_ragged_recurrent_enabled)) return .unsupported;
         if (self.execution_scope != null) return .unsupported;
@@ -4623,14 +4706,14 @@ pub const CudaCompute = struct {
         const hidden = expected.hidden;
         const vocab = expected.vocab;
         const future_tokens = expected.future_tokens;
-        if (!lightOnDecodeGraphEnabled(cb) or epoch == 0 or !supportsBoundedDecodeGraphRows(rows) or vocab == 0 or future_tokens == 0 or future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or positions.len != rows * 3 or (hidden != 1024 and hidden != 2560)) return null;
+        if (!lightOnDecodeGraphEnabled(cb) or epoch == 0 or (if (expected.scalar_partition != null) !scalarGraphDescriptorMatches(cb, expected) else !supportsBoundedDecodeGraphRows(rows)) or vocab == 0 or future_tokens == 0 or future_tokens > @import("paged_attention_bf16.zig").max_native_context_tokens or positions.len != rows * 3 or (hidden != 1024 and hidden != 2560)) return null;
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (rows > @import("gated_delta.zig").max_packet_rows and !self.lighton_ragged_recurrent_enabled) return null;
         if (self.execution_scope != null or try self.ctx.streamCaptureActive()) return null;
         const vendor = self.currentGraphVendorWorkspace() orelse return error.PreparedCachePlanChanged;
         if (!std.meta.eql(vendor, graph_phase.vendor_workspace)) return error.PreparedCachePlanChanged;
         const descriptor = graph_phase.descriptor;
-        if (graph_phase.expected_compute != @intFromPtr(self) or descriptor.epoch != epoch or descriptor.rows != rows or descriptor.hidden != hidden or descriptor.vocab != vocab or descriptor.future_tokens != future_tokens or descriptor.minimum_remaining_tokens != expected.minimum_remaining_tokens or descriptor.attention_first_rows != expected.attention_first_rows or descriptor.recurrent_page_key_start != expected.recurrent_page_key_start or descriptor.attention_page_key_start != expected.attention_page_key_start or descriptor.reserve_rebind_key != expected.reserve_rebind_key or descriptor.attention_page_size != expected.attention_page_size or !std.mem.eql(u32, descriptor.attention_tokens, expected.attention_tokens) or !std.meta.eql(descriptor.attention_geometry, expected.attention_geometry) or !std.meta.eql(descriptor.recurrent_heads, expected.recurrent_heads) or !std.meta.eql(descriptor.recurrent_projection_widths, expected.recurrent_projection_widths) or descriptor.attention_layers != expected.attention_layers or descriptor.recurrent_layers != expected.recurrent_layers or descriptor.ffn_intermediate != expected.ffn_intermediate or descriptor.attention_q_gate != expected.attention_q_gate or descriptor.norm_weight_offset != expected.norm_weight_offset or !std.meta.eql(descriptor.head_storage, expected.head_storage) or !std.mem.eql(u64, descriptor.key, key) or !std.mem.eql(u32, descriptor.positions, positions) or !std.mem.eql(u64, descriptor.sequences, expected.sequences)) return error.PreparedCachePlanChanged;
+        if (graph_phase.expected_compute != @intFromPtr(self) or descriptor.epoch != epoch or descriptor.rows != rows or descriptor.hidden != hidden or descriptor.vocab != vocab or descriptor.future_tokens != future_tokens or descriptor.minimum_remaining_tokens != expected.minimum_remaining_tokens or !std.meta.eql(descriptor.scalar_partition, expected.scalar_partition) or descriptor.attention_first_rows != expected.attention_first_rows or descriptor.recurrent_page_key_start != expected.recurrent_page_key_start or descriptor.attention_page_key_start != expected.attention_page_key_start or descriptor.reserve_rebind_key != expected.reserve_rebind_key or descriptor.attention_page_size != expected.attention_page_size or !std.mem.eql(u32, descriptor.attention_tokens, expected.attention_tokens) or !std.meta.eql(descriptor.attention_geometry, expected.attention_geometry) or !std.meta.eql(descriptor.recurrent_heads, expected.recurrent_heads) or !std.meta.eql(descriptor.recurrent_projection_widths, expected.recurrent_projection_widths) or descriptor.attention_layers != expected.attention_layers or descriptor.recurrent_layers != expected.recurrent_layers or descriptor.ffn_intermediate != expected.ffn_intermediate or descriptor.attention_q_gate != expected.attention_q_gate or descriptor.norm_weight_offset != expected.norm_weight_offset or !std.meta.eql(descriptor.head_storage, expected.head_storage) or !std.mem.eql(u64, descriptor.key, key) or !std.mem.eql(u32, descriptor.positions, positions) or !std.mem.eql(u64, descriptor.sequences, expected.sequences)) return error.PreparedCachePlanChanged;
         const owner = &self.bounded_decode_graph;
         while (!owner.mutex.tryLock()) std.atomic.spinLoopHint();
         var claimed = false;
@@ -5113,7 +5196,7 @@ pub const CudaCompute = struct {
             if (!acceptsPhysicalImplementation(cb.vtable) or cb.ptr != self.backend.ptr) return error.ForeignDenseFfnReceiver;
             const compute: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
             if (!self.layout.matches(request.rows, request.hidden, request.intermediate, compute.runtime_policy.workspace_bytes)) return null;
-            if (compute.shared_operation_owner != null or compute.execution_scope != null or compute.debug_cuda_graph_capture_active or compute.ctx.debug_graph_capture_active or compute.lighton_bf16_decode_outputs or compute.lighton_bf16_projection_outputs or compute.cublaslt_bf16_tuning_profile != .off) return null;
+            if (compute.shared_operation_owner != null or compute.execution_scope != null or compute.bounded_decode_graph.active or compute.debug_cuda_graph_capture_active or compute.ctx.debug_graph_capture_active or compute.lighton_bf16_decode_outputs or compute.lighton_bf16_projection_outputs or compute.cublaslt_bf16_tuning_profile != .off) return null;
             try self.validateReceiver();
             try self.validateCleanup(current);
             if (current.operation != null) _ = try current.operationFor(cb);
@@ -5469,7 +5552,7 @@ pub const CudaCompute = struct {
     }
 
     /// Immutable BF16 checkpoint-row concatenation, one input cast/GEMM and
-    /// one exact FP32 split. Mutable recurrent/KV state is outside this path.
+    /// four FP32 outputs. A singleton directly retains its contiguous GEMM slices.
     pub fn lightOnInputProjections(cb: *const ops.ComputeBackend, input_ct: CT, weights: [4]CT, rows: usize, hidden: usize, mixed_dim: usize, z_dim: usize, heads: usize) !?[4]CT {
         if (comptime !cuda_enabled) return null;
         if (!lightOnProjectionFusionEnabled(cb)) return null;
@@ -5553,6 +5636,33 @@ pub const CudaCompute = struct {
         if (!try runCublasLtBf16Matmul(self, joined, staged, combined, cublasLtWorkspace(self), rows, hidden, total_width)) return null;
         self.stats.bf16_cublaslt_linear_calls += 1;
         errdefer self.ctx.synchronize() catch {};
+        // The one-row GEMM already writes four contiguous output planes.
+        // Each view keeps the joined device allocation alive independently.
+        if (rows == 1 and !owner.active) {
+            const parent_ct = parent: {
+                const shape = try allocShape2(self.allocator, 1, total_width);
+                errdefer self.allocator.free(shape);
+                break :parent try createTensor(self, joined, shape, count);
+            };
+            joined = .{}; // ownership moved to the parent
+            defer cb.free(parent_ct);
+            const parent = tensorFromCt(parent_ct);
+            var views: [4]CT = undefined;
+            var ready: usize = 0;
+            errdefer for (views[0..ready]) |view| cb.free(view);
+            var offset: usize = 0;
+            for (widths, &views) |width, *view| {
+                const bytes = try checkedMul(width, @sizeOf(f32));
+                const span = try parent.buffer.borrowRange(offset, bytes);
+                const shape = try allocShape2(self.allocator, 1, width);
+                errdefer self.allocator.free(shape);
+                view.* = try makeRetainedTensorView(self, parent, span, shape, width);
+                ready += 1;
+                offset += bytes;
+            }
+            self.lighton_fused_projection_calls += 1;
+            return views;
+        }
         var outputs: [4]CT = undefined;
         var created: usize = 0;
         errdefer for (outputs[0..created]) |output| cb.free(output);
@@ -5800,7 +5910,7 @@ pub const CudaCompute = struct {
         };
         // A one-page packet replaces only the scalar cached-gate schedule.
         // Warm/capture/replay have their own minimum attention packet width.
-        if (states.len == 1 and (!fused_decode or !self.lighton_cached_recurrent_gates or self.bounded_decode_graph.active)) return null;
+        if (states.len == 1 and (!fused_decode or !self.lighton_cached_recurrent_gates or (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition == null))) return null;
         try self.lighton_recurrent.init(&self.ctx);
         const output = try recurrentLayerOutput(self, states.len, width, inputs);
         errdefer cb.free(output);
@@ -6327,9 +6437,8 @@ pub const CudaCompute = struct {
             return null;
         }
         const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
-        // This candidate does not yet publish graph parameter patch records.
-        // Reject capture before allocating or changing recurrent history.
-        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return error.CudaGraphCaptureUnsafeTempAlloc;
+        const scalar_graph = self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null;
+        if ((self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) and !(scalar_graph and lightOnOwnedDecodeCapture(self))) return error.CudaGraphCaptureUnsafeTempAlloc;
         const n = request.seq_len;
         const kh = request.key_heads;
         const vh = request.value_heads;
@@ -6345,6 +6454,7 @@ pub const CudaCompute = struct {
         {
             if (try qwen35LinearCoreBatch(cb, &.{state}, request)) |core| return core;
         }
+        if (scalar_graph) return error.InvalidExecutionPlan;
         const channels = (2 * kh + vh) * 128;
         const width = vh * 128;
         const inputs = [_]CT{ request.mixed, request.z, request.beta, request.a };
@@ -12442,10 +12552,7 @@ const CudaKvDeviceStorage = struct {
         const k_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.k.ptr), @intCast(@intFromPtr(k_ref.handle) + k_ref.byte_offset)), .len = suffix_bytes };
         const v_src = buffer_mod.DeviceBuffer{ .ptr = @as(@TypeOf(layer.v.ptr), @intCast(@intFromPtr(v_ref.handle) + v_ref.byte_offset)), .len = suffix_bytes };
         if (layer.compressed_format) |format| {
-            const decode_scalars = if (cudaDebugDecodeScalarsReady(self.compute))
-                self.compute.debug_cuda_decode_scalars
-            else
-                buffer_mod.DeviceBuffer{};
+            const decode_scalars = scalarKvProgress(self.compute);
             try self.compute.kernels.launchKvWriteSuffixTurboquantF32(
                 &self.compute.ctx,
                 layer.k,
@@ -18275,6 +18382,11 @@ fn cudaDebugGraphCaptureProbeTraceEnabled() bool {
 
 fn cudaDebugGraphCaptureTensorTraceLimit() usize {
     return platform.env.getenvUsize("ANTFLY_INFERENCE_CUDA_CAPTURE_TENSOR_TRACE_LIMIT") orelse 64;
+}
+
+fn scalarKvProgress(self: *const CudaCompute) buffer_mod.DeviceBuffer {
+    if (self.bounded_decode_graph.active) if (self.bounded_decode_graph.scalarProgress()) |bank| return bank;
+    return if (cudaDebugDecodeScalarsReady(self)) self.debug_cuda_decode_scalars else .{};
 }
 
 fn cudaDebugDecodeScalarsReady(self: *const CudaCompute) bool {
@@ -34347,6 +34459,7 @@ fn gqaPagedAttentionWithHostKv(
         else => return err,
     }
 
+    if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
     self.stats.host_attention_fallbacks += 1;
     self.stats.paged_attention_host_fallbacks += 1;
     if (batch != 1 or attention.kv_batch != null) return error.CudaPagedKvBatchUnsupported;
@@ -34465,7 +34578,12 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     const kv_end = try checkedAdd(attention.kv_position_offset, attention.kv_sequence_len);
     const mask_sequence_len = @max(query_end, kv_end);
 
-    var output = try OwnedF32Output.alloc(self, q_tensor.shape, q_count);
+    const scalar_graph = self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null;
+    const destination = if (scalar_graph) try self.bounded_decode_graph.bindLayerOutput(.attention, 1, q_hidden) else null;
+    if (destination) |assigned| for ([_]buffer_mod.DeviceBuffer{ q_tensor.buffer, layer.k, layer.v, layer.block_table }) |source| {
+        if (CudaCompute.stageBufferOverlap(assigned, source)) return error.InvalidAssignedAlias;
+    };
+    var output = try OwnedF32Output.fromOwnedShapeDestination(self, try dupeShape(self.allocator, q_tensor.shape), q_count, q_count * @sizeOf(f32), destination);
     defer output.deinit();
 
     const attention_block_table = if (layer.block_table_identity) buffer_mod.DeviceBuffer{} else layer.block_table;
@@ -34473,10 +34591,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     if (layer.block_table_identity) {
         self.stats.device_kv_paged_identity_attention_reads += 1;
     }
-    const decode_scalars = if (cudaDebugDecodeScalarsReady(self))
-        self.debug_cuda_decode_scalars
-    else
-        buffer_mod.DeviceBuffer{};
+    const decode_scalars = scalarKvProgress(self);
 
     var profile_scope = beginDecodeProfile(self, .gqa_attention, attention.query_sequence_len);
     defer if (profile_scope) |*scope| scope.end();
@@ -34540,7 +34655,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             self.runtime_policy.splitAttentionChunk(self.capability_profile == .lightonocr3);
         if (configured_chunk_size == 0) break :split_attention_blk;
         const warp_f16 = self.kernels.f16WarpSplitSelected(num_heads, num_kv_heads, head_dim, paged.format, layer.value_format);
-        const full_capacity = cudaSplitAttentionCapacity(
+        const full_capacity = if (scalar_graph) attention.kv_sequence_len else cudaSplitAttentionCapacity(
             attention.kv_sequence_len,
             layer.capacity_tokens,
             decode_scalars.ptr != 0 or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active,
@@ -34558,12 +34673,13 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
         // a multi-x cliff for long-generation runs with large forced KV
         // capacities.
         const partition = @import("runtime_policy.zig").SplitAttention.select(split_capacity, configured_chunk_size, warp_f16, attention.sliding_window != 0) orelse break :split_attention_blk;
+        if (scalar_graph and !std.meta.eql(partition, self.bounded_decode_graph.scalar_partition.?)) return error.InvalidExecutionPlan;
         const chunk_size = partition.chunk_size;
         const chunk_count = partition.chunk_count;
         const scratch_layout = SplitDecodeScratch.init(partition.chunk_count, num_heads, head_dim) catch break :split_attention_blk;
         // Both regions live through stage two. Give eager and captured
         // execution the same single operation scratch reservation.
-        const replay_scratch = if (self.gemma4_request_replay_capacity) |request_capacity| span: {
+        const replay_scratch = if (scalar_graph) try self.bounded_decode_graph.bindScalarAttentionScratch(scratch_layout.bytes) else if (self.gemma4_request_replay_capacity) |request_capacity| span: {
             // Windowed and global layers share a bank. Reserve for capture's
             // physical extent even when ordinary compressed attention splits
             // only its current logical prefix.
@@ -34580,7 +34696,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             error.CudaGraphCaptureUnsafeTempAlloc => break :split_attention_blk,
             else => return err,
         };
-        defer releaseDeviceBuffer(self, &scratch);
+        defer if (!scalar_graph) releaseDeviceBuffer(self, &scratch);
         const partials = try scratch_layout.bind(scratch, 0);
         const split_launched = self.kernels.launchGqaAttentionDecodeTurboquantSplitF32(
             &self.ctx,
@@ -34625,6 +34741,7 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
             return output.intoTensor();
         }
     }
+    if (self.bounded_decode_graph.active and self.bounded_decode_graph.scalar_partition != null) return error.InvalidExecutionPlan;
     // Optional mixed-precision library only. Retain the original default,
     // decode kernels, and unsupported storage/layout routes. KV suffixes have
     // already been appended exactly once; failures here fail the claim.
@@ -48011,6 +48128,18 @@ test "LightOnOCR3 CUDA fused recurrent input projections preserve four BF16 GEMM
             try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
             const outputs = (try CudaCompute.lightOnInputProjections(&cb, input, weights, rows, hidden, widths[0], widths[1], widths[2])).?;
             defer for (outputs) |output| cb.free(output);
+            if (rows == 1) {
+                const root = tensorFromCt(outputs[0]).resident_parent orelse return error.MissingRecurrentProjectionOwner;
+                var offset: usize = 0;
+                for (outputs, widths) |output, width| {
+                    const view = tensorFromCt(output);
+                    try std.testing.expectEqual(root, view.resident_parent.?);
+                    try std.testing.expect(!view.owns_buffer and view.buffer.borrowed);
+                    try std.testing.expectEqual(root.buffer.ptr + offset, view.buffer.ptr);
+                    try std.testing.expectEqual(width * @sizeOf(f32), view.buffer.len);
+                    offset += view.buffer.len;
+                }
+            }
             for (outputs, weights, widths) |output, weight, width| {
                 const original = try cb.linearNoBias(input, weight, rows, hidden, width);
                 defer cb.free(original);
@@ -48039,7 +48168,8 @@ test "LightOnOCR3 CUDA fused recurrent input projections preserve four BF16 GEMM
                 prepared.close(&compute);
                 try prepared.derived(&compute, domain, .input_projection, &changed_weights, widths, hidden);
                 const changed = (try CudaCompute.lightOnInputProjections(&cb, input, changed_weights, rows, hidden, widths[0], widths[1], widths[2])).?;
-                defer for (changed) |output| cb.free(output);
+                for (changed[0..3]) |output| cb.free(output);
+                defer cb.free(changed[3]);
                 try std.testing.expectEqual(before + 1, compute.lighton_projection_cache.count());
                 const replacement = try cb.linearNoBias(input, changed_weights[3], rows, hidden, widths[3]);
                 defer cb.free(replacement);

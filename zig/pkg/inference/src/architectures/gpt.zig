@@ -9113,53 +9113,35 @@ fn qwen35LinearAttentionWithResidual(
     const mixed_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_qkv.weight", .{layer}) catch return error.NameTooLong;
     const mixed_w = try getModelWeight(cb, config, mixed_w_name);
     defer cb.free(mixed_w);
-    const fused_projections: ?[4]CT = fused: {
-        if (comptime @import("build_options").enable_cuda) {
-            const CudaCompute = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-            if (CudaCompute.lightOnProjectionFusionEnabled(cb)) {
-                const z_weight = try getModelWeight(cb, config, std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_z.weight", .{layer}) catch return error.NameTooLong);
-                defer cb.free(z_weight);
-                const b_weight = try getModelWeight(cb, config, std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_b.weight", .{layer}) catch return error.NameTooLong);
-                defer cb.free(b_weight);
-                const a_weight = try getModelWeight(cb, config, std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_a.weight", .{layer}) catch return error.NameTooLong);
-                defer cb.free(a_weight);
-                break :fused try CudaCompute.lightOnInputProjections(cb, input, .{ mixed_w, z_weight, b_weight, a_weight }, total, hidden_size, conv_dim, value_dim, value_heads);
-            }
-        }
-        break :fused null;
-    };
+    const z_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_z.weight", .{layer}) catch return error.NameTooLong;
+    const z_w = try getModelWeight(cb, config, z_w_name);
+    defer cb.free(z_w);
+    const b_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_b.weight", .{layer}) catch return error.NameTooLong;
+    const b_w = try getModelWeight(cb, config, b_w_name);
+    defer cb.free(b_w);
+    const a_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_a.weight", .{layer}) catch return error.NameTooLong;
+    const a_w = try getModelWeight(cb, config, a_w_name);
+    defer cb.free(a_w);
+    const fused_projections: ?[4]CT = if (comptime @import("build_options").enable_cuda)
+        try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnInputProjections(cb, input, .{ mixed_w, z_w, b_w, a_w }, total, hidden_size, conv_dim, value_dim, value_heads)
+    else
+        null;
     defer if (fused_projections) |projections| for (projections) |projection| cb.free(projection);
     const mixed = if (fused_projections) |projections| projections[0] else try recurrentInputProjection(cb, input, mixed_w, total, hidden_size, conv_dim, .mixed);
     defer if (fused_projections == null) cb.free(mixed);
 
-    const z_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_z.weight", .{layer}) catch return error.NameTooLong;
-    const z_w = try getModelWeight(cb, config, z_w_name);
-    defer cb.free(z_w);
     const z = if (fused_projections) |projections| projections[1] else try recurrentInputProjection(cb, input, z_w, total, hidden_size, value_dim, .gate);
     defer if (fused_projections == null) cb.free(z);
 
-    const b_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_b.weight", .{layer}) catch return error.NameTooLong;
-    const b_w = try getModelWeight(cb, config, b_w_name);
-    defer cb.free(b_w);
     const beta_proj = if (fused_projections) |projections| projections[2] else try recurrentInputProjection(cb, input, b_w, total, hidden_size, value_heads, .beta);
     defer if (fused_projections == null) cb.free(beta_proj);
 
-    const a_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.in_proj_a.weight", .{layer}) catch return error.NameTooLong;
-    const a_w = try getModelWeight(cb, config, a_w_name);
-    defer cb.free(a_w);
     const a_proj = if (fused_projections) |projections| projections[3] else try recurrentInputProjection(cb, input, a_w, total, hidden_size, value_heads, .decay);
     defer if (fused_projections == null) cb.free(a_proj);
 
     if (comptime build_options.enable_metal) {
-        if (packed_lengths == null and seq_len == 1 and batch > 1 and batch <= 16 and metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) {
-            var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
-            var count: usize = 0;
-            for (decode_context.?.qwen35_linear_batch.?) |cache| {
-                const state = cache.?.layerState(layer) orelse break;
-                states[count] = &state.device;
-                count += 1;
-            }
-            if (count == batch) if (try metal_compute_mod.MetalCompute.lightOnPackedCore(cb, states[0..count], .{
+        if (packed_lengths == null and seq_len == 1 and cb.kind() == .metal) {
+            const request = .{
                 .mixed = mixed,
                 .z = z,
                 .beta = beta_proj,
@@ -9169,14 +9151,32 @@ fn qwen35LinearAttentionWithResidual(
                 .dim = key_head_dim,
                 .value_dim = value_head_dim,
                 .conv_kernel = config.qwen35_linear_conv_kernel_dim,
+                .seq_len = seq_len,
                 .eps = config.norm_eps,
-            })) |core| {
+            };
+            const resident_core = core: {
+                if (batch == 1) {
+                    if (getenvBool("TERMITE_METAL_DISABLE_QWEN35_RECURRENT_CORE")) break :core null;
+                    const dc = decode_context orelse break :core null;
+                    const cache = dc.qwen35_linear_cache orelse break :core null;
+                    const state = cache.layerState(layer) orelse break :core null;
+                    break :core try metal_compute_mod.MetalCompute.qwen35LinearCore(cb, &state.device, request);
+                }
+                if (batch > 16 or !metal_compute_mod.MetalCompute.lightOnDirectCoreOutputEnabled(cb)) break :core null;
+                var states: [16]*metal_compute_mod.Qwen35LinearState = undefined;
+                for (decode_context.?.qwen35_linear_batch.?, 0..) |cache, row| {
+                    const state = cache.?.layerState(layer) orelse break :core null;
+                    states[row] = &state.device;
+                }
+                break :core try metal_compute_mod.MetalCompute.lightOnPackedCore(cb, states[0..batch], request);
+            };
+            if (resident_core) |core| {
                 defer cb.free(core);
                 const out_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.out_proj.weight", .{layer}) catch return error.NameTooLong;
                 const out_weight = try getModelWeight(cb, config, out_name);
                 defer cb.free(out_weight);
                 return qwen35OutputProjection(cb, core, out_weight, residual, total, value_dim, hidden_size);
-            };
+            }
         }
     }
     const conv_w_name = std.fmt.bufPrint(name_buf, "model.layers.{d}.linear_attn.conv1d.weight", .{layer}) catch return error.NameTooLong;
@@ -9981,7 +9981,30 @@ test "LightOnOCR3 Metal recurrent core matches CPU prefill continuation and rese
                     .conv_kernel = @as(usize, 4),
                     .eps = @as(f32, 1e-6),
                 };
-                const first = (try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
+                // The serving continuation omits all four checkpoint lookups.
+                // A cold request must decline without creating a state. Compare
+                // a warm call to a peer supplying the checkpoint tensors.
+                const resident_request = .{
+                    .mixed = x,
+                    .z = gate,
+                    .beta = b,
+                    .a = p,
+                    .seq_len = @as(usize, 1),
+                    .key_heads = @as(usize, key_heads),
+                    .value_heads = @as(usize, value_heads),
+                    .dim = @as(usize, dim),
+                    .value_dim = @as(usize, dim),
+                    .conv_kernel = @as(usize, 4),
+                    .eps = @as(f32, 1e-6),
+                };
+                if (offset == 0) {
+                    try std.testing.expect((try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)) == null);
+                    try std.testing.expect(!state.initialized);
+                }
+                const first = (if (count == 1)
+                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, resident_request)
+                else
+                    try metal_compute_mod.MetalCompute.qwen35LinearCore(&cb, &state, request)) orelse return error.UnexpectedNull;
                 errdefer cb.free(first);
                 if (check_storage) {
                     for (state.conv) |tensor| try std.testing.expect(std.mem.indexOfScalar(?*anyopaque, &oversized, tensor.?.deviceHandle()) == null);

@@ -59,6 +59,26 @@ pub fn supportsRows(rows: usize, wide: bool) bool {
     return rows >= 2 and rows <= limit and (rows <= packet_rows or rows % packet_rows != 1);
 }
 
+/// The five scalar inputs can advance inside a graph. Neither the number of
+/// configured split-K reductions nor the active physical page may change.
+pub fn scalarLastToken(first: usize, remaining: usize, page_size: usize, split: @import("runtime_policy.zig").SplitAttention) ?usize {
+    if (first == 0 or remaining < 2 or page_size == 0 or split.chunk_count < 2 or split.chunk_size == 0) return null;
+    const page_end = std.math.add(usize, first, page_size - 1 - (first - 1) % page_size) catch return null;
+    const split_end = std.math.mul(usize, split.chunk_count, split.chunk_size) catch return null;
+    const limit = @min(page_end, split_end, std.math.add(usize, first, remaining - 1) catch return null);
+    return if (first < limit) limit else null;
+}
+
+test "scalar CUDA replay window keeps eager split and page stable for both emissions" {
+    const split = @import("runtime_policy.zig").SplitAttention{ .chunk_size = 32, .chunk_count = 3 };
+    try std.testing.expectEqual(@as(?usize, 80), scalarLastToken(65, 200, 16, split));
+    try std.testing.expectEqual(@as(?usize, 80), scalarLastToken(67, 198, 16, split));
+    try std.testing.expectEqual(@as(?usize, null), scalarLastToken(80, 10, 16, split));
+    try std.testing.expectEqual(@as(?usize, 84), scalarLastToken(81, 4, 16, split));
+    try std.testing.expectEqual(@as(?usize, 96), scalarLastToken(95, 5, 64, split));
+    try std.testing.expectEqual(@as(?usize, null), scalarLastToken(96, 2, 64, split));
+}
+
 test "bounded CUDA decoder row eligibility follows attention packet boundaries" {
     const packet_rows = paged_attention.max_packet_rows;
     try std.testing.expect(!supportsRows(1, true));
@@ -104,6 +124,7 @@ pub const StorageLayout = struct {
     tokens: Span,
     positions: Span,
     counter: Span,
+    scalar_progress: ?Span = null,
     recurrent_page_table: ?Span = null,
     attention_page_tables: ?Span = null,
     attention_workspace: ?Span = null,
@@ -154,7 +175,8 @@ pub const StorageLayout = struct {
     };
 
     pub fn readback(self: StorageLayout, backing: buffer.DeviceBuffer) buffer.DeviceBuffer {
-        return (Span{ .offset = self.tokens.offset, .bytes = self.counter.offset + self.counter.bytes - self.tokens.offset }).bind(backing);
+        const end = self.scalar_progress orelse self.counter;
+        return (Span{ .offset = self.tokens.offset, .bytes = end.offset + end.bytes - self.tokens.offset }).bind(backing);
     }
 
     pub fn readbackPositionIndex(self: StorageLayout) usize {
@@ -166,6 +188,20 @@ pub const StorageLayout = struct {
     }
 
     /// Check the device receipt before any tokens or position changes escape.
+    /// Scalar KV progress is independent of multimodal RoPE. Verify its
+    /// five words in the same completed copy as the top tokens, atomically
+    /// with respect to the externally published receipt.
+    pub fn publishScalarReadback(self: StorageLayout, host: []const u32, previous_positions: []u32, progress: *u32, next_tokens: *u32, first: []u32, second: []u32) !void {
+        if (self.scalar_progress == null or previous_positions.len != 3 or next_tokens.* == 0) return error.InvalidExecutionPlan;
+        const start = self.readbackProgressIndex() + 1;
+        if (host.len != start + 5) return error.InvalidExecutionPlan;
+        const n = try std.math.add(u32, next_tokens.*, 2);
+        const expected = [_]u32{ try std.math.add(u32, previous_positions[0], 2), n - 1, n, n, 0 };
+        if (!std.mem.eql(u32, host[start..], &expected)) return error.InvalidExecutionPlan;
+        try self.publishReadback(host[0..start], previous_positions, progress, first, second);
+        next_tokens.* = n;
+    }
+
     pub fn publishReadback(self: StorageLayout, host: []const u32, previous_positions: []u32, progress: *u32, first: []u32, second: []u32) !void {
         const counter_word = self.readbackProgressIndex();
         const position_word = self.readbackPositionIndex();
@@ -184,11 +220,11 @@ pub const StorageLayout = struct {
     }
 
     pub fn init(rows: usize, hidden: usize, vocab: usize, key_words: usize) !StorageLayout {
-        return initWithHeadLimit(rows, hidden, vocab, key_words, rows);
+        return initWithHeadLimit(rows, hidden, vocab, key_words, rows, false);
     }
 
-    fn initWithHeadLimit(rows: usize, hidden: usize, vocab: usize, key_words: usize, max_head_rows: usize) !StorageLayout {
-        if (rows < 2 or rows > max_rows or hidden == 0 or vocab == 0 or key_words == 0 or max_head_rows == 0) return error.InvalidShape;
+    fn initWithHeadLimit(rows: usize, hidden: usize, vocab: usize, key_words: usize, max_head_rows: usize, scalar: bool) !StorageLayout {
+        if (rows == 0 or ((rows == 1) != scalar) or rows > max_rows or hidden == 0 or vocab == 0 or key_words == 0 or max_head_rows == 0) return error.InvalidShape;
         const input_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, hidden), @sizeOf(f32));
         const bank_offset = try aligned(input_bytes);
         const token_bytes = rows * 2 * @sizeOf(u32);
@@ -197,7 +233,8 @@ pub const StorageLayout = struct {
         // position plane only needs vector alignment and progress is scalar.
         const positions_offset = try std.math.add(usize, bank_offset, std.mem.alignForward(usize, token_bytes, 16));
         const progress_offset = try std.math.add(usize, positions_offset, position_bytes);
-        const metadata_bytes = try aligned(try std.math.add(usize, progress_offset, @sizeOf(u32)));
+        const progress_end = try std.math.add(usize, progress_offset, @sizeOf(u32));
+        const metadata_bytes = try aligned(try std.math.add(usize, progress_end, if (scalar) 5 * @sizeOf(u32) else 0));
         const host_bytes = try std.math.add(usize, @sizeOf(plan_mod.Plan), try std.math.mul(usize, key_words, @sizeOf(u64)));
         const head_bytes = if (rows > 64) try std.math.mul(usize, try std.math.mul(usize, @min(rows, max_head_rows), vocab), @sizeOf(f32)) else 0;
         if (head_bytes > plan_mod.limit) return error.InvalidShape;
@@ -206,6 +243,7 @@ pub const StorageLayout = struct {
             .tokens = .{ .offset = bank_offset, .bytes = token_bytes },
             .positions = .{ .offset = positions_offset, .bytes = position_bytes },
             .counter = .{ .offset = progress_offset, .bytes = @sizeOf(u32) },
+            .scalar_progress = if (scalar) .{ .offset = progress_end, .bytes = 5 * @sizeOf(u32) } else null,
             .metadata_bytes = metadata_bytes,
             .host_bytes = host_bytes,
             .head_bytes = head_bytes,
@@ -259,7 +297,7 @@ pub const StorageLayout = struct {
     }
 
     fn layerWorkspaceOffset(self: StorageLayout) !usize {
-        const final = self.attention_page_tables orelse self.recurrent_page_table orelse self.counter;
+        const final = self.attention_page_tables orelse self.recurrent_page_table orelse self.scalar_progress orelse self.counter;
         return aligned(try std.math.add(usize, final.offset, final.bytes));
     }
 
@@ -401,6 +439,9 @@ pub const Descriptor = struct {
     head_storage: HeadStorage = .full_bank,
     attention_geometry: ?DecodeScratch.Geometry = null,
     attention_first_rows: ?usize = null,
+    // The one-row eager attention reads the sequence's populated F16 table
+    // and uses this exact partition. It never enters the batched packet ABI.
+    scalar_partition: ?@import("runtime_policy.zig").SplitAttention = null,
     attention_q_gate: bool = false,
     norm_weight_offset: f32 = 0,
     recurrent_heads: ?struct { key: usize, value: usize } = null,
@@ -446,7 +487,11 @@ pub const Descriptor = struct {
             .full_bank, .fused_top1 => self.rows,
             .adaptive_bank, .shared_layer_packets => |rows| rows,
         };
-        var storage = try StorageLayout.initWithHeadLimit(self.rows, self.hidden, self.vocab, try self.keyCapacity(), packet_rows);
+        const scalar = self.scalar_partition != null;
+        if (scalar and (self.rows != 1 or self.attention_page_key_start != null or self.reserve_rebind_key or
+            self.attention_tokens.len != 1 or self.attention_tokens[0] == 0 or self.attention_layers == 0 or
+            self.recurrent_page_key_start == null or self.scalar_partition.?.chunk_count < 2 or self.scalar_partition.?.chunk_count > 128 or self.scalar_partition.?.chunk_size == 0)) return error.InvalidShape;
+        var storage = try StorageLayout.initWithHeadLimit(self.rows, self.hidden, self.vocab, try self.keyCapacity(), packet_rows, scalar);
         if (self.recurrent_page_key_start) |start| {
             _ = try RecurrentPageKey.init(self.key, start, self.rows, self.recurrent_layers);
             const count = try std.math.mul(usize, self.rows, self.recurrent_layers);
@@ -482,6 +527,10 @@ pub const Descriptor = struct {
     pub const DispatchCounts = struct { attention: usize, attention_gates: usize, ragged_recurrent: usize };
 
     pub fn dispatchCounts(self: Descriptor) !DispatchCounts {
+        if (self.scalar_partition != null) {
+            if (self.rows != 1) return error.InvalidShape;
+            return .{ .attention = 0, .attention_gates = 0, .ragged_recurrent = 0 };
+        }
         if (self.rows < 2 or self.rows > max_rows) return error.InvalidShape;
         const attention_packets = (try self.attentionPackets()).count();
         const recurrent_packets = (self.rows - 1) / recurrent_packet_rows + 1;
@@ -498,6 +547,54 @@ pub const Descriptor = struct {
         return .{ .captured_storage = .{ .epoch = self.epoch, .key_hash = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(self.key)), .key_words = self.key.len, .rows = self.rows, .hidden = self.hidden, .vocab = self.vocab, .metadata_bytes = value.metadata_bytes, .host_bytes = value.host_bytes, .head_bytes = value.head_bytes } };
     }
 };
+
+test "one-row scalar descriptor and readback prove independent KV progress before publishing tokens" {
+    const key = [_]u64{ 1, 2, 3, 4, 5, 6, 7 };
+    var descriptor = Descriptor{
+        .epoch = 1,
+        .key = &key,
+        .positions = &.{ 20, 20, 20 },
+        .sequences = &.{7},
+        .rows = 1,
+        .hidden = 1024,
+        .vocab = 32,
+        .future_tokens = 144,
+        .attention_geometry = .{ .heads = 8, .kv_heads = 2, .dim = 256 },
+        .attention_layers = 1,
+        .recurrent_layers = 1,
+        .recurrent_page_key_start = 0,
+        .attention_tokens = &.{130},
+        .scalar_partition = .{ .chunk_size = 128, .chunk_count = 2 },
+    };
+    const layout = try descriptor.layout();
+    try std.testing.expect(layout.scalar_progress != null and layout.attention_page_tables == null);
+    try std.testing.expect(layout.scalar_progress.?.offset + 20 <= layout.recurrent_page_table.?.offset);
+    try std.testing.expectEqual(@as(usize, 0), (try descriptor.dispatchCounts()).attention);
+    const start = layout.readbackProgressIndex() + 1;
+    var receipt: [32]u32 = @splat(0);
+    receipt[0..2].* = .{ 31, 17 };
+    @memset(receipt[layout.readbackPositionIndex()..][0..3], 22);
+    receipt[start - 1] = 2;
+    receipt[start..][0..5].* = .{ 22, 131, 132, 132, 0 };
+    var positions = [_]u32{ 20, 20, 20 };
+    var next: u32 = 130;
+    var progress: u32 = 0;
+    var first = [_]u32{0};
+    var second = [_]u32{0};
+    for (0..5) |index| {
+        receipt[start + index] += 1;
+        try std.testing.expectError(error.InvalidExecutionPlan, layout.publishScalarReadback(receipt[0 .. start + 5], &positions, &progress, &next, &first, &second));
+        receipt[start + index] -= 1;
+        try std.testing.expect(first[0] == 0 and second[0] == 0 and next == 130 and progress == 0);
+    }
+    try layout.publishScalarReadback(receipt[0 .. start + 5], &positions, &progress, &next, &first, &second);
+    try std.testing.expect(first[0] == 31 and second[0] == 17 and next == 132 and progress == 2 and positions[2] == 22);
+    descriptor.attention_page_key_start = 0;
+    try std.testing.expectError(error.InvalidShape, descriptor.layout());
+    descriptor.attention_page_key_start = null;
+    descriptor.scalar_partition = null;
+    try std.testing.expectError(error.InvalidShape, descriptor.layout());
+}
 
 pub const Snapshot = struct {
     rebind_required: bool,
@@ -688,6 +785,11 @@ pub const GraphPhase = struct {
         const descriptor = self.descriptor;
         if (descriptor.attention_layers == 0) return;
         const geometry = descriptor.attention_geometry orelse return error.InvalidShape;
+        if (descriptor.scalar_partition) |partition| {
+            const bytes = try std.math.mul(usize, try std.math.mul(usize, geometry.heads, partition.chunk_count), try std.math.mul(usize, try std.math.add(usize, geometry.dim, 2), @sizeOf(f32)));
+            self.storage_layout.attention_workspace = try self.storage_layout.declareLayerWorkspace(bytes);
+            return;
+        }
         const scratch = try DecodeScratch.initPackets(try descriptor.attentionPackets(), descriptor.future_tokens, geometry, paged_attention.useChunk128(chunk128_override, geometry.heads));
         try self.storage_layout.declareAttentionWorkspace(scratch);
         self.attention_scratch = scratch;
@@ -917,6 +1019,8 @@ pub const Module = struct {
     attention_scratch: ?DecodeScratch = null,
     attention_layers: usize = 0,
     recurrent_layers: usize = 0,
+    scalar_partition: ?@import("runtime_policy.zig").SplitAttention = null,
+    next_scalar_tokens: u32 = 0,
     expected_attention_calls: usize = 0,
     expected_attention_gates: usize = 0,
     expected_ragged_packets: usize = 0,
@@ -997,6 +1101,8 @@ pub const Module = struct {
         try self.metadata_quota.releaseAfterSdkDeath(current);
         self.captured_roots_identity = 0;
         self.storage_layout = null;
+        self.scalar_partition = null;
+        self.next_scalar_tokens = 0;
         self.attention_scratch = null;
         self.vendor_workspace = .{};
         self.bound_recurrent_scratch_bytes = 0;
@@ -1169,7 +1275,8 @@ pub const Module = struct {
     pub fn matches(self: *const Module, descriptor: Descriptor) bool {
         return !self.rebind_required and self.epoch_id == descriptor.epoch and self.rows == descriptor.rows and
             self.hidden == descriptor.hidden and self.vocab == descriptor.vocab and
-            self.attention_layers == descriptor.attention_layers and self.recurrent_layers == descriptor.recurrent_layers and
+            std.meta.eql(self.scalar_partition, descriptor.scalar_partition) and
+            (self.scalar_partition == null or (descriptor.attention_tokens.len == 1 and descriptor.attention_tokens[0] == self.next_scalar_tokens)) and self.attention_layers == descriptor.attention_layers and self.recurrent_layers == descriptor.recurrent_layers and
             self.key.len != 0 and std.mem.eql(u64, self.key, descriptor.key) and
             std.mem.eql(u64, self.sequences[0..self.sequence_count], descriptor.sequences) and
             descriptor.positions.len == 3 * self.rows and
@@ -1237,6 +1344,7 @@ pub const Module = struct {
         self.recurrent_page_key_start = descriptor.recurrent_page_key_start;
         self.attention_page_size = descriptor.attention_page_size;
         self.attention_scratch = phase.attention_scratch;
+        self.scalar_partition = descriptor.scalar_partition;
         self.vendor_workspace = phase.vendor_workspace;
         self.expected_attention_calls = dispatch.attention;
         self.expected_attention_gates = dispatch.attention_gates;
@@ -1489,6 +1597,18 @@ pub const Module = struct {
     pub fn bank(self: *const Module) buffer.DeviceBuffer {
         return self.storage_layout.?.tokens.bind(self.metadata);
     }
+    pub fn scalarProgress(self: *const Module) ?buffer.DeviceBuffer {
+        const layout = self.storage_layout orelse return null;
+        return if (layout.scalar_progress) |span| span.bind(self.metadata) else null;
+    }
+
+    pub fn bindScalarAttentionScratch(self: *const Module, bytes: usize) !buffer.DeviceBuffer {
+        const layout = self.storage_layout orelse return error.InvalidExecutionPlan;
+        const span = layout.attention_workspace orelse return error.InvalidExecutionPlan;
+        if (self.scalar_partition == null or span.bytes != bytes) return error.InvalidExecutionPlan;
+        return self.bindLayerWorkspace(layout, span, bytes);
+    }
+
     pub fn positions(self: *const Module) buffer.DeviceBuffer {
         return self.storage_layout.?.positions.bind(self.metadata);
     }

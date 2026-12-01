@@ -857,7 +857,7 @@ pub const Executor = struct {
                 key.len += 1;
             }
         };
-        const Info = struct { attention_first_rows: usize, block_counts: [128]usize, max_future: usize, minimum_remaining_tokens: usize, attention_count: usize, recurrent_page_key_start: usize, attention_page_key_start: usize };
+        const Info = struct { scalar_partition: ?@import("../ops/cuda/runtime_policy.zig").SplitAttention = null, attention_first_rows: usize, block_counts: [128]usize, max_future: usize, minimum_remaining_tokens: usize, attention_count: usize, recurrent_page_key_start: usize, attention_page_key_start: usize };
         fn decline(code: *CudaGraphDecline, value: CudaGraphDecline) ?Info {
             code.* = value;
             return null;
@@ -908,8 +908,22 @@ pub const Executor = struct {
             }
             // Keep the full stable key for requests that already fit. Only
             // oversubscribed packets need to rebind at bounded intervals.
-            var packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
-            const bounded = packets == null or packets.?.first != @min(items.len, attention.max_packet_rows);
+            const scalar = items.len == 1;
+            var scalar_partition: ?@import("../ops/cuda/runtime_policy.zig").SplitAttention = null;
+            var packets: ?attention.PacketRows = null;
+            if (scalar) {
+                const config = self.context.gpt_config;
+                const row = items[0];
+                if (row.state.selection_capture_enabled or config.sliding_window != 0 or !config.qwen35_device_only_state)
+                    return decline(decline_code, .unsupported_lane_state);
+                const partition = C.lightOnScalarGraphPartition(self.context.cb, config.num_attention_heads, config.effectiveKVHeads(), config.headDim(), row.kv_sequence_len) orelse return decline(decline_code, .unsupported_geometry);
+                const last = graph.scalarLastToken(row.kv_sequence_len, minimum_remaining_tokens, page_size, partition) orelse return decline(decline_code, .context_or_page_capacity);
+                future[0] = last;
+                minimum_remaining_tokens = last - row.kv_sequence_len + 1;
+                scalar_partition = partition;
+                block_counts[0] = try std.math.divCeil(usize, last, page_size);
+            } else packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
+            const bounded = !scalar and (packets == null or packets.?.first != @min(items.len, attention.max_packet_rows));
             if (bounded) {
                 minimum_remaining_tokens = graph.replayHorizon(minimum_remaining_tokens);
                 for (claimed, 0..) |item, i| future[i] = try std.math.add(usize, item.total_sequence_len, minimum_remaining_tokens);
@@ -923,7 +937,19 @@ pub const Executor = struct {
                 const owned = pageBindings(manager, storage, sequence, decline_code) orelse return null;
                 if (owned.device_capacity_limit_tokens != 0 and future[i] > owned.device_capacity_limit_tokens)
                     return decline(decline_code, .context_or_page_capacity);
-                if (!reserve and try manager.reservedTokenCapacity(sequence) < future[i])
+                if (scalar) {
+                    const managed = try manager.sequenceMut(sequence);
+                    const pool = manager.getPoolMut(managed.pool_id) orelse return decline(decline_code, .missing_kv_binding);
+                    // Stay on the populated page and require exclusive write
+                    // ownership on both managers before an unsupervised append.
+                    const current = (mixed.kv_sequence_len - 1) / page_size;
+                    if (current >= owned.block_table.blocks.items.len or current >= managed.block_table.blocks.items.len)
+                        return decline(decline_code, .context_or_page_capacity);
+                    const owned_page = storage.storage.blockInfo(owned.block_table.blocks.items[current]) orelse return decline(decline_code, .missing_kv_binding);
+                    const managed_page = pool.blockInfo(managed.block_table.blocks.items[current]) orelse return decline(decline_code, .missing_kv_binding);
+                    if (owned_page.refcount != 1 or managed_page.refcount != 1) return decline(decline_code, .context_or_page_capacity);
+                }
+                if ((!reserve or scalar) and try manager.reservedTokenCapacity(sequence) < future[i])
                     return decline(decline_code, .context_or_page_capacity);
                 max_future = @max(max_future, future[i]);
             }
@@ -937,12 +963,17 @@ pub const Executor = struct {
             const head_pointer = C.lightOnGraphWeightPointer(self.context.cb, head) orelse return decline(decline_code, .unstable_weight_or_workspace);
             try key.add(self.lighton_cuda_execution_id);
             try key.add(claimed.len);
-            try key.add(packets.?.first);
+            const first_rows = if (scalar) 1 else packets.?.first;
+            try key.add(first_rows);
+            if (scalar_partition) |partition| {
+                try key.add(partition.chunk_count);
+                try key.add(partition.chunk_size);
+            }
             try key.add(self.context.gpt_config.hidden_size);
             try key.add(self.context.gpt_config.vocab_size);
             try key.add(embedding_pointer);
             try key.add(head_pointer);
-            const vendor_workspace = C.lightOnGraphVendorWorkspace(self.context.cb, reserve) orelse return decline(decline_code, .unstable_weight_or_workspace);
+            const vendor_workspace = C.lightOnGraphVendorWorkspace(self.context.cb, reserve and !scalar) orelse return decline(decline_code, .unstable_weight_or_workspace);
             try key.add(vendor_workspace.ptr);
             try key.add(vendor_workspace.len);
             var attention_layers: [128]usize = undefined;
@@ -955,13 +986,16 @@ pub const Executor = struct {
                     // Native attention addresses the compact full-attention KV
                     // layers; recurrent decoder layers have no KV storage slot.
                     attention_layers[attention_count] = self.context.gpt_config.compactQwen35KvStorageLayerIndex(layer_index) orelse return decline(decline_code, .incompatible_layer_state);
+                    if (scalar and attention_layers[attention_count] != attention_count) return decline(decline_code, .incompatible_layer_state);
                     attention_count += 1;
                     continue;
                 }
                 for (items, 0..) |item, row| {
                     const cache = &item.state.qwen35_linear_cache.?;
                     if (cache.layers.len != first_cache.layers.len) return decline(decline_code, .incompatible_layer_state);
-                    const state = &cache.layers[layer_index].cuda_device;
+                    const cache_layer = &cache.layers[layer_index];
+                    const state = &cache_layer.cuda_device;
+                    if (scalar and (!cache_layer.device_only or state.temporary_budget != null)) return decline(decline_code, .unstable_recurrent_state);
                     if (!C.lightOnGraphStateOwned(self.context.cb, state)) return decline(decline_code, .incompatible_layer_state);
                     if (row % @import("../ops/cuda/gated_delta.zig").max_packet_rows == 0) for (state.weights) |weight| try key.add(weight.ptr);
                     // BF16 convolution filters are widened into independently
@@ -978,6 +1012,7 @@ pub const Executor = struct {
             // Reserve only the graph-visible prefix, independent of longer
             // user-authorized storage. Eager fallback must still be able to
             // append past this particular replay horizon.
+            if (scalar and (attention_count == 0 or attention_count == first_cache.layers.len)) return decline(decline_code, .incompatible_layer_state);
             const physical_key_words = try std.math.add(usize, try std.math.mul(usize, attention_count, 3), 1);
             var required_words = physical_key_words;
             for (block_counts[0..items.len]) |count| required_words = try std.math.add(usize, required_words, 3 + count);
@@ -987,7 +1022,7 @@ pub const Executor = struct {
             for (items, 0..) |item, i| {
                 const sequence = item.state.sequence_id.?;
                 const owned_sequence = try storage.sequenceMut(sequence);
-                if (reserve) {
+                if (reserve and !scalar) {
                     try manager.reserveTokenCapacity(sequence, future[i]);
                     if (!bounded and owned_sequence.device_capacity_limit_tokens == 0)
                         try storage.reserveDeviceTokenCapacity(sequence, future[i], future[i])
@@ -1016,7 +1051,12 @@ pub const Executor = struct {
             const kv_count = (try C.lightOnGraphKvWords(self.context.cb, storage, items[0].state.sequence_id.?, max_future, physical_tokens, attention_layers[0..attention_count], &kv_words)) orelse
                 return decline(decline_code, .unbacked_kv_pages);
             for (kv_words[0..kv_count]) |word| try key.add(word);
-            return .{ .attention_first_rows = packets.?.first, .block_counts = block_counts, .max_future = max_future, .minimum_remaining_tokens = minimum_remaining_tokens, .attention_count = attention_count, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start };
+            if (scalar) {
+                var block_words: [128 * 5]u64 = undefined;
+                const count = (try C.lightOnScalarKvWords(self.context.cb, storage, items[0].state.sequence_id.?, items[0].kv_sequence_len, max_future, attention_layers[0..attention_count], &block_words)) orelse return decline(decline_code, .unbacked_kv_pages);
+                for (block_words[0..count]) |word| try key.add(word);
+            }
+            return .{ .scalar_partition = scalar_partition, .attention_first_rows = first_rows, .block_counts = block_counts, .max_future = max_future, .minimum_remaining_tokens = minimum_remaining_tokens, .attention_count = attention_count, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start };
         }
     };
 
@@ -1030,8 +1070,12 @@ pub const Executor = struct {
         const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         self.lighton_graph_attempts += 1;
         if (self.lighton_cuda_execution_id == 0 or self.access.mutex == null) return self.declineLightOnGraph(.unsupported_lane_state);
+        const scalar = claimed.len == 1;
+        const scalar_enabled = scalar and first_context.attention_mode == .paged_decode and
+            first_context.kv_cache != null and first_context.kv_batch == null and first_context.selection_query_capture == null and
+            self.gpu_token_burst_lighton_decode and C.lightOnScalarGraphPartition(self.context.cb, self.context.gpt_config.num_attention_heads, self.context.gpt_config.effectiveKVHeads(), self.context.gpt_config.headDim(), first_context.kv_sequence_len) != null;
         if (!C.lightOnDecodeGraphEnabled(self.context.cb) or
-            !C.supportsBoundedDecodeGraphRows(claimed.len) or self.context.gpt_config.suppressTokenIds().len != 0) return self.declineLightOnGraph(.unsupported_geometry);
+            (!scalar_enabled and !C.supportsBoundedDecodeGraphRows(claimed.len)) or self.context.gpt_config.suppressTokenIds().len != 0) return self.declineLightOnGraph(.unsupported_geometry);
         // The graph requires the same concrete packet route as its numerical
         // attention calls. Generic shapes must decline before weight lookup,
         // KV reservations, admission, graph creation or warm execution.
@@ -1068,7 +1112,7 @@ pub const Executor = struct {
         var sequence_snapshot: [128]u64 = undefined;
         for (items, sequence_snapshot[0..items.len]) |item, *sequence| sequence.* = item.state.sequence_id.?;
         const graph_owner = @import("../ops/cuda/bounded_decode_graph.zig");
-        const head_storage: graph_owner.Descriptor.HeadStorage = if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_FUSED_HEAD") and
+        const head_storage: graph_owner.Descriptor.HeadStorage = if ((scalar or platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_FUSED_HEAD")) and
             C.boundedFusedHeadAvailable(self.context.cb, head, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size))
             .fused_top1
         else if (platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_SHARE_HEAD_ARENA"))
@@ -1084,14 +1128,14 @@ pub const Executor = struct {
         const recurrent_key_width = @as(usize, config.qwen35_linear_num_key_heads) * config.qwen35_linear_key_head_dim;
         const recurrent_value_width = @as(usize, config.qwen35_linear_num_value_heads) * config.qwen35_linear_value_head_dim;
         const recurrent_page_key_start = if (attention_count < config.num_hidden_layers and
-            C.lightOnDeviceRecurrentPagesEnabled(self.context.cb)) recipe.recurrent_page_key_start else null;
-        const attention_page_key_start = if (attention_count != 0 and
+            (scalar or C.lightOnDeviceRecurrentPagesEnabled(self.context.cb))) recipe.recurrent_page_key_start else null;
+        const attention_page_key_start = if (!scalar and attention_count != 0 and
             C.lightOnDeviceAttentionPagesEnabled(self.context.cb)) recipe.attention_page_key_start else null;
         var attention_tokens: [128]u32 = undefined;
-        if (attention_page_key_start != null) {
+        if (scalar or attention_page_key_start != null) {
             for (items, attention_tokens[0..items.len]) |item, *tokens| tokens.* = @intCast(item.kv_sequence_len);
         }
-        const descriptor = graph_owner.Descriptor{ .epoch = self.lighton_cuda_execution_id, .key = key.words[0..key.len], .positions = position_snapshot[0..positions.len], .sequences = sequence_snapshot[0..items.len], .rows = claimed.len, .hidden = self.context.gpt_config.hidden_size, .vocab = self.context.gpt_config.vocab_size, .future_tokens = max_future, .attention_first_rows = recipe.attention_first_rows, .minimum_remaining_tokens = recipe.minimum_remaining_tokens, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start, .reserve_rebind_key = attention_page_key_start != null and recurrent_page_key_start != null and platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND"), .attention_page_size = storage.storage.config.page_size_tokens, .attention_tokens = if (attention_page_key_start != null) attention_tokens[0..items.len] else &.{}, .head_storage = head_storage, .attention_q_gate = config.qwen35_attn_output_gate, .norm_weight_offset = config.norm_weight_offset, .attention_geometry = .{ .heads = self.context.gpt_config.num_attention_heads, .kv_heads = self.context.gpt_config.effectiveKVHeads(), .dim = self.context.gpt_config.headDim() }, .recurrent_heads = .{ .key = self.context.gpt_config.qwen35_linear_num_key_heads, .value = self.context.gpt_config.qwen35_linear_num_value_heads }, .recurrent_projection_widths = .{ 2 * recurrent_key_width + recurrent_value_width, recurrent_value_width, config.qwen35_linear_num_value_heads, config.qwen35_linear_num_value_heads }, .attention_layers = attention_count, .recurrent_layers = self.context.gpt_config.num_hidden_layers - attention_count, .ffn_intermediate = ffn_intermediate };
+        const descriptor = graph_owner.Descriptor{ .epoch = self.lighton_cuda_execution_id, .key = key.words[0..key.len], .positions = position_snapshot[0..positions.len], .sequences = sequence_snapshot[0..items.len], .rows = claimed.len, .hidden = self.context.gpt_config.hidden_size, .vocab = self.context.gpt_config.vocab_size, .future_tokens = max_future, .attention_first_rows = recipe.attention_first_rows, .scalar_partition = recipe.scalar_partition, .minimum_remaining_tokens = recipe.minimum_remaining_tokens, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start, .reserve_rebind_key = attention_page_key_start != null and recurrent_page_key_start != null and platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND"), .attention_page_size = storage.storage.config.page_size_tokens, .attention_tokens = if (scalar or attention_page_key_start != null) attention_tokens[0..items.len] else &.{}, .head_storage = head_storage, .attention_q_gate = config.qwen35_attn_output_gate, .norm_weight_offset = config.norm_weight_offset, .attention_geometry = .{ .heads = self.context.gpt_config.num_attention_heads, .kv_heads = self.context.gpt_config.effectiveKVHeads(), .dim = self.context.gpt_config.headDim() }, .recurrent_heads = .{ .key = self.context.gpt_config.qwen35_linear_num_key_heads, .value = self.context.gpt_config.qwen35_linear_num_value_heads }, .recurrent_projection_widths = .{ 2 * recurrent_key_width + recurrent_value_width, recurrent_value_width, config.qwen35_linear_num_value_heads, config.qwen35_linear_num_value_heads }, .attention_layers = attention_count, .recurrent_layers = self.context.gpt_config.num_hidden_layers - attention_count, .ffn_intermediate = ffn_intermediate };
         var funding_phase: graph_owner.GraphPhase = undefined;
         try funding_phase.initInto(descriptor);
         defer funding_phase.close(.{ .boundary = self.context.cleanupEpoch() }) catch platform.inference_process_supervisor.restartWorker();
@@ -1116,7 +1160,7 @@ pub const Executor = struct {
             var verified_key = CapturedGraphRecipe.Key{ .words = key.words, .verification_len = key.len };
             const verified = (try CapturedGraphRecipe.build(self, &verified_key, claimed, items, manager, storage, &embedding_out, &head_out, false, &decline_code)) orelse return self.declineLightOnGraph(decline_code);
             const current_positions = first_context.mrope_positions orelse return self.declineLightOnGraph(.admission_or_revalidation);
-            if (attention_page_key_start != null) {
+            if (scalar or attention_page_key_start != null) {
                 for (items, attention_tokens[0..items.len]) |item, tokens| {
                     if (item.kv_sequence_len != tokens) return self.declineLightOnGraph(.admission_or_revalidation);
                 }

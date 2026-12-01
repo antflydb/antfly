@@ -1824,24 +1824,26 @@ pub fn prepareQwenWorkspaceProviderOutsideExecution(session: Session, permit: *c
         .metal => true,
         else => error.UnsupportedWorkspaceTarget,
     };
-    const effective = control orelse InferenceExecutionControl{};
-    try effective.check();
-    var guard = try effective.enterUninterruptible(session.interruption());
-    defer guard.deinit();
-    const metadata = platform.allocator.processAllocator(platform.allocator.concurrentFallback());
-    {
-        var cb = try makeMetalHostedComputeBackend(arch, metadata, null);
-        // Explicit outside authority applies only to this constructor-only
-        // local owner. Close its actual provider lease BEFORE recapturing the
-        // cold target (which takes that SAME non-reentrant mutex).
-        defer cb.deinitWithCleanup(.{ .outside_execution = true });
-        try effective.check();
-    }
+    try publishMetalProviderOutsideExecution(session, arch, control);
     const target = (try session.coldComputeTarget(control)) orelse return error.WorkspaceTargetChanged;
     return switch (target) {
         .metal => true,
         else => error.UnsupportedWorkspaceTarget,
     };
+}
+
+/// Construct only the shared provider, under the caller's managed model pin
+/// and admission. Release its non-reentrant store lease before a cold snapshot.
+fn publishMetalProviderOutsideExecution(session: Session, arch: *ArchSession, control: ?InferenceExecutionControl) !void {
+    if (comptime !build_options.enable_metal) return error.MetalNotEnabled;
+    const effective = control orelse InferenceExecutionControl{};
+    try effective.check();
+    var guard = try effective.enterUninterruptible(session.interruption());
+    defer guard.deinit();
+    const metadata = platform.allocator.processAllocator(platform.allocator.concurrentFallback());
+    var cb = try makeMetalHostedComputeBackend(arch, metadata, null);
+    defer cb.deinitWithCleanup(.{ .outside_execution = true });
+    try effective.check();
 }
 
 fn makeMetalHostedComputeBackend(self: *ArchSession, allocator: std.mem.Allocator, run_budget: ?*runtime.tier.memory.RunBudget) !ops.ComputeBackend {
@@ -16610,7 +16612,11 @@ pub const VisionPublicationStorage = struct {
     pub fn prepareVisionPublication(session: Session, primary: *runtime.tier.memory.AdmissionLease, bytes: usize, copies: usize, limits: runtime.tier.memory.Limits, control: InferenceExecutionControl) !?@This() {
         if (bytes == 0 or copies == 0 or copies > 2) return null;
         const selected = requestSession(session, limits);
-        var target = (try retainTarget(selected, control)) orelse return null;
+        const trace = platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3");
+        var target = (try retainTarget(selected, control, primary)) orelse {
+            if (trace) std.debug.print("LIGHTONOCR3 vision_publication_admission=no_target backend={s} bytes={d} copies={d}\n", .{ @tagName(session.backend()), bytes, copies });
+            return null;
+        };
         defer target.deinit();
         var requirements: [2]Requirement = undefined;
         const requirement: Requirement = switch (target.target) {
@@ -16627,22 +16633,45 @@ pub const VisionPublicationStorage = struct {
             .cuda => if (comptime build_options.enable_cuda) @sizeOf(ops.physical_storage.Lease) + 2 * @sizeOf(cuda_compute_mod.CudaTensor) + 3 * @sizeOf(i64) else return null,
             .metal => if (comptime build_options.enable_metal) metal_compute_mod.MetalCompute.publicationMetadataBytes() else return null,
         };
-        return fund(selected, &target, primary, requirements[0..copies], .{ .consumer_metadata_bytes = try std.math.mul(usize, copies, per_copy) }, control);
+        const publication = try fund(selected, &target, primary, requirements[0..copies], .{ .consumer_metadata_bytes = try std.math.mul(usize, copies, per_copy) }, control);
+        if (trace) std.debug.print("LIGHTONOCR3 vision_publication_admission={s} backend={s} bytes={d} reserved_bytes_per_copy={d} copies={d}\n", .{ if (publication != null) "funded" else "quota", @tagName(session.backend()), bytes, requirement.bytes, copies });
+        return publication;
     }
 
     /// Decoder workspaces supply their concrete requirements and metadata.
     pub fn prepare(session: Session, primary: *runtime.tier.memory.AdmissionLease, requirements: []const Requirement, options: Prepared.AdditionalOptions, control: InferenceExecutionControl) !?@This() {
         if (requirements.len == 0 or session.backend() != .cuda) return null;
-        var target = (try retainTarget(session, control)) orelse return null;
+        var target = (try retainTarget(session, control, null)) orelse return null;
         defer target.deinit();
         return fund(session, &target, primary, requirements, options, control);
     }
 
-    fn retainTarget(session: Session, control: InferenceExecutionControl) !?Cold.Retained {
+    fn acquireTarget(session: Session, control: InferenceExecutionControl, primary: ?*const runtime.tier.memory.AdmissionLease) !?Cold.Retained {
+        if (try Cold.Retained.acquire(session, control)) |target| return target;
+        // The very first image PAGE admits its destination before execution
+        // constructs the shared provider. Its actual primary pays for that
+        // request. Publish the provider once, outside all numerical lanes.
+        if (comptime !build_options.enable_metal) return null;
+        const admitted = primary orelse return null;
+        if (!acceptsMetalWorkspaceSession(session)) return null;
+        const arch: *ArchSession = @ptrCast(@alignCast(session.compute_backend_provider.?.ptr));
+        if (arch.io == null or arch.arch_config != .gpt or !arch.arch_config.gpt.hasQwen35VisionArchitectureContract()) return null;
+        const policy = session.run_admission orelse return error.MissingRunAdmission;
+        if (policy.backend_class != .gpu or admitted.controller != policy.controller or admitted.retain_backend_class != .gpu) return error.ForeignAdmissionDomain;
+        const model = session.model_lifetime.?;
+        const domain = model.retainAdmissionDomain(policy.controller) orelse return error.ForeignAdmissionDomain;
+        defer domain.release();
+        _ = model.retain();
+        defer model.release();
+        try publishMetalProviderOutsideExecution(session, arch, control);
+        return Cold.Retained.acquire(session, control);
+    }
+
+    fn retainTarget(session: Session, control: InferenceExecutionControl, primary: ?*const runtime.tier.memory.AdmissionLease) !?Cold.Retained {
         const backend = session.backend();
         if ((backend != .metal or !build_options.enable_metal) and (backend != .cuda or !build_options.enable_cuda)) return null;
         try control.check();
-        var target = (Cold.Retained.acquire(session, control) catch |err| switch (err) {
+        var target = (acquireTarget(session, control, primary) catch |err| switch (err) {
             error.OutOfMemory, error.ResourceLimitExceeded, error.ResourceTemporarilyUnavailable => return null,
             error.QueueFull => if (backend == .metal) return null else return err,
             else => return err,
@@ -16722,6 +16751,43 @@ pub const VisionPublicationStorage = struct {
         self.target.deinit();
     }
 };
+
+test "first Metal vision publication constructs its receiver outside execution under the genuine page admission" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var session = try incrementalMetalFixtureSession(a);
+    defer session.close();
+    const arch: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    arch.io = std.testing.io;
+    const original = arch.arch_config;
+    defer arch.arch_config = original;
+    arch.arch_config = .{ .gpt = try gpt_mod.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json")) };
+    const domain = try runtime.tier.admission_domain.Domain.create();
+    defer domain.release();
+    session.model_lifetime.?.admission_domain = domain.pin();
+    const limits = runtime.tier.memory.Limits{ .host_limit_bytes = 4 * mib, .backend_limit_bytes = 4 * mib, .scratch_limit_bytes = 4 * mib };
+    session.run_admission = .{ .controller = &domain.controller, .backend_class = .gpu, .limits = limits, .static_workspace_bytes = 0, .check_live_memory = false };
+    const control = InferenceExecutionControl{ .native_call_policy = .in_process };
+    try std.testing.expect((try session.coldComputeTarget(control)) == null);
+    const foreign = try runtime.tier.admission_domain.Domain.create();
+    defer foreign.release();
+    var wrong_page = try foreign.controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = 4096 }, false);
+    defer wrong_page.release();
+    try std.testing.expectError(error.ForeignAdmissionDomain, VisionPublicationStorage.prepareVisionPublication(session, &wrong_page, 4096, 1, limits, control));
+    try std.testing.expect((try session.coldComputeTarget(control)) == null);
+
+    var page = try domain.controller.tryAcquire(.gpu, limits, .{ .backend_scratch_bytes = 4096 }, false);
+    defer page.release();
+    const before = domain.controller.snapshot();
+    {
+        var first = (try VisionPublicationStorage.prepareVisionPublication(session, &page, 4096, 1, limits, control)) orelse return error.MissingQualifiedPublicationFunding;
+        defer first.deinit();
+        const ready = (try session.coldComputeTarget(control)) orelse return error.WorkspaceTargetChanged;
+        try std.testing.expectEqual(first.target.target.metal.runtime, ready.metal.runtime);
+        try std.testing.expect(domain.controller.snapshot().backend_scratch_bytes > before.backend_scratch_bytes);
+    }
+    try std.testing.expectEqualDeep(before, domain.controller.snapshot());
+}
 
 /// Cold optional OCR cache admission shared by reader and ordinary request owners.
 /// Caller owns actual run/page admission before prepare, actual execution lanes

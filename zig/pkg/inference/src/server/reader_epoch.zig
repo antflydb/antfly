@@ -1352,28 +1352,31 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             if (comptime build_options.enable_cuda) return NormPreparation.pinned_upload_capacity;
             return 0;
         }
-        pub fn preparePinnedInputUpload(ctx: *LightOnStreamContext, max_upload_bytes: usize, control: InferenceExecutionControl) !void {
-            if (comptime !build_options.enable_cuda) return;
+        /// Acquire the numerical step once for the sealed group's upload and
+        /// vision work. Only a cold optional arena needs to leave/reenter it.
+        pub fn lockVisionStep(ctx: *LightOnStreamContext, control: InferenceExecutionControl, upload_bytes: usize) !void {
+            try ctx.pageAccess(control, true).acquire();
+            errdefer ctx.unlockStep();
+            if (comptime build_options.enable_cuda) if (upload_bytes != 0 and upload_bytes <= pinnedInputUploadCapacity())
+                try ctx.preparePinnedUploadWithStep(upload_bytes, control);
+            ctx.invalidateCudaDecodeGraph(.foreground_vision);
+        }
+
+        fn preparePinnedUploadWithStep(ctx: *LightOnStreamContext, upload_bytes: usize, control: InferenceExecutionControl) !void {
             const norms = ctx.norm_preparation orelse return;
-            try ctx.pageAccess(control, true).acquire(); // admission access never invalidates a live graph
-            var step_owned = true;
-            defer if (step_owned) ctx.unlockStep();
-            if (!try norms.needsPinnedInputUpload(max_upload_bytes)) return;
+            if (!try norms.needsPinnedInputUpload(upload_bytes)) return;
             var parked = ctx.parkWithOwnedStep(control) catch |err| switch (err) {
-                // Busy reservation is pre-transfer: original step/custody stay
-                // owned and ordinary upload remains safe before any SDK copy.
-                error.ResourceTemporarilyUnavailable => return,
+                // The original step stays held on a pre-transfer decline.
+                error.ResourceTemporarilyUnavailable => return control.check(),
                 else => return err,
             };
-            step_owned = false;
-            defer if (parked.active) {
-                parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
-                step_owned = true;
-            };
-            try norms.includePinnedInputUploadOutside(max_upload_bytes);
+            // Every exit restores the caller's step, including cancellation
+            // during outside funding. It remains held for numerical dispatch.
+            defer if (parked.active) parked.restoreKeepingStep() catch platform.inference_process_supervisor.restartWorker();
+            try norms.includePinnedInputUploadOutside(upload_bytes);
             try ctx.refreshNormFundingOutside(control);
             try parked.restoreKeepingStep();
-            step_owned = true;
+            try control.check();
         }
 
         /// Synchronous pre-graph hook. Executor owns the actual step/FIFO;

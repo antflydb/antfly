@@ -3710,3 +3710,24 @@ and visible tokens, lower native median and p95 overall and for each
 fixture, and higher pages/s at every measured concurrency. For isolated
 dense throughput, generate the maintained table with `make_corpus.py
 --dense` and select `--cases dense-table`.
+
+The next 0.8B serving comparisons used the same image bytes, complete
+transcriptions and matched token work. The Spark ran the funded 128-client
+three-document schedule. The M4 Max rows below use the ordinary Metal
+configuration and the first native/vLLM pair from the width-one run.
+
+| Hardware and native revision | Workload | Native pages/s | vLLM pages/s | Native p50 / p95 | vLLM p50 / p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Spark GB10, `3fbe0b1aaf` | 1,024 measured pages per engine, 128 clients | 9.10 | 15.83 | 10.60 / 29.13 s | 5.68 / 14.74 s |
+| M4 Max, `62b5a97945` | 20 ordinary pages per engine, one client | 1.215 | 1.350 | 664 / 1,639 ms | 585 / 1,523 ms |
+| M4 Max, `62b5a97945` | 3 dense pages per engine, one client | 0.0496 | 0.0601 | 20.19 / 20.25 s | 16.64 / 16.67 s |
+
+Spark native rounds ranged from 6.81 to 12.43 pages/s under shared load.
+On Metal the initial concurrent run hit the HTTP work-unit admission limit.
+Its width-16 ordinary and width-eight dense samples fail the completion
+gate. A successful dense page contained all 128 ordered cells, with 4,029
+prompt tokens and 2,039 visible tokens. On both hosts vLLM retained the
+lead in each complete comparison above. The Metal first-request trace also
+reported host publication for the dense table, even though the funded
+physical-storage fixture passed. Later changes need both a normal HTTP
+routing receipt and an end-to-end comparison.

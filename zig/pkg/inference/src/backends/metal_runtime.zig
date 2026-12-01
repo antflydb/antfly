@@ -2878,6 +2878,27 @@ pub fn decoderRuntimeModelNative16EmbeddingLookup(comptime bf16: bool, self: any
     return decoderRuntimeNative16EmbeddingLookupImpl(bf16, self, bytes, model_map, ids, total, dim, rows, null, identity);
 }
 
+/// A copied compact table and a no-copy mapping use the same immutable
+/// cache key. Only the model owner may pass the page extent of a whole mmap.
+pub fn prepareNative16Table(comptime bf16: bool, runtime: *RawMetalDecodeRuntime, bytes: []const u8, mmap_source_bytes: ?[]const u8, expected_bytes: usize, rows: usize, dim: usize, identity: ?EmbeddingTableIdentity, extent: MappingExtent) bool {
+    if (mmap_source_bytes) |mapped| {
+        if (mappedDenseRawSpan(bytes, mapped, expected_bytes, @alignOf(u16), extent)) |span| {
+            // The shared prepared-table store is representation-agnostic: it
+            // owns the raw 16-bit rows while the selected kernel performs the
+            // BF16 or F16 conversion.
+            const mapped_rc = if (identity) |key|
+                antfly_metal_prepare_embedding_raw16_mapped_value(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
+            else
+                termite_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim);
+            if (mapped_rc == 0) return true;
+        }
+    }
+    return (if (identity) |key|
+        antfly_metal_prepare_embedding_raw16_value(runtime, bytes.ptr, bytes.len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
+    else
+        termite_metal_decode_runtime_prepare_embedding_table_bf16(runtime, bytes.ptr, bytes.len, rows, dim)) == 0;
+}
+
 fn decoderRuntimeNative16EmbeddingLookupImpl(
     comptime bf16: bool,
     self: anytype,
@@ -2931,28 +2952,9 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
         if (staged_rc == 0) return output;
     }
 
-    var prepared = false;
-    if (mmap_source_bytes) |mapped| {
-        if (mappedDenseRawSpan(bytes, mapped, expected_bytes, @alignOf(u16), .supplied_bytes)) |span| {
-            // The shared prepared-table store is representation-agnostic: it
-            // owns the raw 16-bit rows while the selected kernel performs the
-            // BF16 or F16 conversion.
-            const mapped_rc = if (identity) |key|
-                antfly_metal_prepare_embedding_raw16_mapped_value(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
-            else
-                termite_metal_decode_runtime_prepare_embedding_table_bf16_no_copy_region(runtime, span.base_ptr, span.base_len, span.weight_offset, span.weight_len, rows, dim);
-            if (mapped_rc == 0) prepared = true;
-        }
-    }
-    if (!prepared) {
-        const prep_rc = if (identity) |key|
-            antfly_metal_prepare_embedding_raw16_value(runtime, bytes.ptr, bytes.len, rows, dim, key.value, key.revision, if (bf16) 3 else 2)
-        else
-            termite_metal_decode_runtime_prepare_embedding_table_bf16(runtime, bytes.ptr, bytes.len, rows, dim);
-        if (prep_rc != 0) {
-            output.deinit();
-            return null;
-        }
+    if (!prepareNative16Table(bf16, runtime, bytes, mmap_source_bytes, expected_bytes, rows, dim, identity, .supplied_bytes)) {
+        output.deinit();
+        return null;
     }
 
     const lookup = if (bf16) termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device else termite_metal_decode_runtime_embedding_lookup_f16_prepared_device;
@@ -25666,7 +25668,9 @@ const MappedQuantWeightSpan = struct {
 /// Only a complete, live file mapping obtained from a canonical TensorStore
 /// extends to the OS page boundary after EOF. Always validate tensor bytes
 /// against the logical file length; only the Metal binding may include padding.
-pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize, extent: enum { supplied_bytes, canonical_file_mapping }) ?MappedQuantWeightSpan {
+const MappingExtent = enum { supplied_bytes, canonical_file_mapping };
+
+pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize, extent: MappingExtent) ?MappedQuantWeightSpan {
     if (expected_bytes == 0 or bytes.len < expected_bytes or mapped.len == 0) return null;
 
     const mapped_base = @intFromPtr(mapped.ptr);
@@ -50910,7 +50914,7 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
 
 pub extern fn antfly_metal_rotary_table(runtime: ?*RawMetalDecodeRuntime, output: ?*anyopaque, offset: usize, dim: u32, x: u32, y: u32, theta: f32, vision: u32) c_int;
 
-pub extern fn antfly_metal_add_interpolated_grid(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, table: ?*anyopaque, table_offset: usize, mapping: ?[*]const u8, mapping_bytes: usize, output: ?*anyopaque, output_offset: usize, params: [*]const u32, words: usize) c_int;
+pub extern fn antfly_metal_add_interpolated_grid(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, table: ?*anyopaque, table_offset: usize, table_identity: u64, table_revision: u64, output: ?*anyopaque, output_offset: usize, params: [*]const u32, words: usize) c_int;
 pub extern fn antfly_metal_video_position(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, rows: u32, grid_x: u32, grid_y: u32, axis: u32) c_int;
 
 test "compressed Metal formats preserve native tags odd rows and enum storage" {

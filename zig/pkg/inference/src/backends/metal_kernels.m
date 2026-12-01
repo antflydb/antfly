@@ -75935,14 +75935,14 @@ int antfly_metal_video_position(termite_metal_decode_runtime *r, void *input, si
         b, 3, params, sizeof(params), rows * 768u, 1, 256, __func__);
 }
 
-// The caller supplies a device table or a page-contained span of its canonical
-// model mapping. Only the Metal wrapper is frame-retained for a mapped table.
+// Bind the exact immutable checkpoint cache entry selected by the caller, or
+// the supplied F32 device view. A later cache selection cannot retarget this frame.
 int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *input, size_t io,
-    void *table, size_t to, const uint8_t *mapped, size_t mapped_bytes,
+    void *table, size_t to, uint64_t identity, uint64_t revision,
     void *output, size_t oo, const uint32_t *p, size_t words) {
     if (!r || !r->interpolated_grid_pipeline || !r->precise_library_safe) return 0;
     if (!p || words < 8 || words > 1024 || !input || !output || input == output ||
-        (table != NULL) == (mapped != NULL) || (table && table == output)) return -1;
+        (table != NULL) == (identity != 0) || (table && table == output)) return -1;
     const size_t count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];
     if (!dim || !width || !merge || !side || p[5] > 1 || words <= 6 + width) return -1;
     const size_t height = words - 6 - width;
@@ -75959,12 +75959,12 @@ int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *in
     @autoreleasepool {
         id<MTLBuffer> x = (__bridge id<MTLBuffer>)input, y = (__bridge id<MTLBuffer>)output;
         id<MTLBuffer> t = (__bridge id<MTLBuffer>)table;
-        if (mapped) {
-            if (to > mapped_bytes || table_bytes > mapped_bytes - to) return -1;
-            if (!termite_metal_can_make_no_copy_buffer(mapped, mapped_bytes)) return 0;
-            t = antfly_observe_metal_buffer([r->device newBufferWithBytesNoCopy:(void *)mapped length:mapped_bytes
-                    options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
-            if (!t) return 0;
+        if (!t) {
+            const termite_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
+                r, 0, 0, side * side, dim, table_bytes, identity, revision, p[5] ? 3 : 1);
+            if (!entry || !entry->buffer) return 0;
+            t = entry->buffer;
+            to = entry->buffer_offset;
         }
         if (!termite_metal_buffer_range_valid(x, io, count * sizeof(float)) ||
             !termite_metal_buffer_range_valid(t, to, table_bytes) ||

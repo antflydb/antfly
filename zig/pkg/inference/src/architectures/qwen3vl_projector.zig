@@ -1240,6 +1240,8 @@ fn encodePreparedProjectedImagesResidentBatchedPolicy(
         value.* = .{ .allocator = allocator, .embeddings = embeddings, .device_embeddings = device, .device_backend = if (device != null) DeviceFeatureOwner.init(cb) else null, .tokens_per_image = counts, .grids = grids, .deepstack_embeddings = &.{}, .preprocess_evidence = &.{}, .preprocess_spatial_patches = &.{}, .hidden_size = cfg.text_hidden, .deepstack_layer_count = 0 };
         if (device != null) device_count += 1;
         completed += 1;
+        if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+            std.debug.print("LIGHTONOCR3 feature_publication={s} batch={d} page={d} rows={d}\n", .{ if (page != null and device != null) "device_admitted" else if (device != null) "device_unbound" else "host", prepared_images.len, index, visual_rows });
         if (qwen3VlProfileEnabled()) {
             const prepared = prepared_images[index];
             std.debug.print("qwen3vl-projector-profile: producer=prepared_batch image_index={d} batch_images={d} patches={d} merged_tokens={d} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} weight_compute_dtype=unavailable\n", .{
@@ -2134,6 +2136,8 @@ fn encodePreparedSingleImage(
         return zig017_err;
     });
     errdefer allocator.free(owned_deepstack);
+    if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 feature_publication={s} batch=1 rows={d}\n", .{ if (device_output != null) "device_admitted" else "host", geometry.tokenCount() });
     if (profile) {
         std.debug.print(
             "qwen3vl-projector-profile: patches={d} merged_tokens={d} decode_ms={d:.3} preprocess_ms={d:.3} patchify_ms={d:.3} patch_embed_ms={d:.3} positions_ms={d:.3} blocks_ms={d:.3} deepstack_ms={d:.3} final_merge_ms={d:.3} feature_publication={s} grid_t=1 grid_h={d} grid_w={d} patch_size={d} spatial_merge={d} host_patch_rows={d} host_patch_columns={d} host_source_f32_values={d} host_source_f32le_sha256={s} source_temporal_slices=1 resident_model_temporal_patch={d} pixel_source_storage=f32 resize_policy=pillow_bicubic_rgb8 source_rescale_f32_bits={x} source_mean={any} source_std={any} weight_compute_dtype=unavailable\n",
@@ -2817,7 +2821,7 @@ fn addInterpolatedPositionsTensor(cb: *const ComputeBackend, allocator: std.mem.
         if (cb.kind() == .metal and cfg.is_qwen35 and weights.source == .resident) {
             const table = try weights.weight("v.position_embd.weight");
             if (try metal_compute_mod.MetalCompute.addInterpolatedGrid(cb, input, table, geometry.grid_x, geometry.grid_y, cfg.spatial_merge, cfg.image_size / cfg.patch_size, cfg.vision_hidden, interpolationCoordinate)) |positioned| {
-                if (qwen3VlProfileEnabled()) std.debug.print("qwen3vl-vision-position: backend=metal device_interpolation=true rows={d} dim={d}\n", .{ geometry.patchCount(), cfg.vision_hidden });
+                if (qwen3VlProfileEnabled() or platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) std.debug.print("qwen3vl-vision-position: backend=metal device_interpolation=true rows={d} dim={d}\n", .{ geometry.patchCount(), cfg.vision_hidden });
                 return positioned;
             }
         }
@@ -3536,6 +3540,18 @@ test "LightOnOCR3 Metal resident grid positions match the projector reference bi
                 const actual = try cb.toFloat32(output, allocator);
                 defer allocator.free(actual);
                 try std.testing.expectEqualSlices(f32, values, actual);
+                // A host-backed checkpoint table can arrive before the
+                // projection backend has installed a device alias.
+                var borrowed = WeightCache.initResident(allocator, &cb, cfg);
+                defer borrowed.deinit();
+                const host_table = try cb.fromBorrowedFloat32Shape(table, &.{ 48 * 48, @intCast(dim) });
+                _ = try borrowed.insert("weight:v.position_embd.weight", host_table);
+                const first = try addInterpolatedPositionsTensor(&cb, allocator, &borrowed, input, cfg, geometry);
+                defer cb.free(first);
+                try std.testing.expect(borrowed.position_f32 == null);
+                const copied = try cb.toFloat32(first, allocator);
+                defer allocator.free(copied);
+                try std.testing.expectEqualSlices(f32, actual, copied);
             }
         }
     };
