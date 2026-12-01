@@ -1505,6 +1505,10 @@ pub const MetalPartitionExecutor = struct {
             // the route separately verifies its exact specialized pipeline.
             // Projection selection likewise pins the concrete slot and
             // validates its schedule before assigning any destination.
+            if (node.op == .fused_layer_norm_backward) {
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .shared_region = .{ .producer = id, .consumer = id } });
+            }
             const descriptor = ops_mod.kernel_descriptor.lower(graph, id);
             if (node.output_shape.dtype != .f32) {
                 const value = descriptor orelse return .operation;
@@ -1546,7 +1550,9 @@ pub const MetalPartitionExecutor = struct {
             const pending = dispatch_requirements orelse return .deferred_producer;
             try pending.append(.{ .shared_region = .{ .producer = id, .consumer = last_use[id] } });
         }
-        if (plan.pre_skipped_node_count != 0) return .backend_region;
+        // Every omitted producer must be supplied by a selected region. The
+        // installation proof below also checks its exact external outputs.
+        var owned_pre_skips: usize = 0;
         var paired_elisions: usize = 0;
         for (plan.regions_by_pos, 0..) |region, position| switch (region) {
             .none => {},
@@ -1581,22 +1587,71 @@ pub const MetalPartitionExecutor = struct {
                 } });
                 paired_elisions += 2;
             },
-            .grouped_linear_qkv_slice => |projection| {
-                const head = ops_mod.kernel_descriptor.groupedProjectionForOutputs(graph, projection.linear_id, .{ projection.q_slice_id, projection.k_slice_id, projection.v_slice_id }) orelse return .backend_region;
-                if (!head.hasDistinctF32Sources() or head.input != projection.input_id or head.covered_count != 6 or
-                    !std.mem.eql(NodeId, &head.weights, &.{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id })) return .backend_region;
-                var intermediates: [3]NodeId = undefined;
-                var used: usize = 0;
-                for (head.covered[0..head.covered_count]) |id| {
-                    if (std.mem.indexOfScalar(NodeId, &head.outputs, id) != null) continue;
-                    if (used == intermediates.len) return .backend_region;
-                    intermediates[used] = id;
-                    used += 1;
-                }
-                if (used != intermediates.len) return .backend_region;
+            .grouped_linear_qkv_slice, .rms_norm_grouped_linear_qkv_slice => {
                 const pending = dispatch_requirements orelse return .backend_region;
-                try pending.append(.{ .qkv = .{ .input = head.input, .weights = head.weights, .outputs = head.outputs, .intermediates = intermediates } });
-                paired_elisions += projection.elidedNodeCount();
+                try pending.append(.{ .qkv = frameGroupedQkv(graph, region) orelse return .backend_region });
+                paired_elisions += switch (region) {
+                    .grouped_linear_qkv_slice => |value| @as(usize, @intCast(value.elidedNodeCount())),
+                    .rms_norm_grouped_linear_qkv_slice => |value| @as(usize, @intCast(value.elidedNodeCount())),
+                    else => unreachable,
+                };
+            },
+            .attention_output_residual => |p| {
+                // A functional graph owns its complete K/V operands. Mutable
+                // paged K/V and layer advancement belong to the incoming
+                // AttentionContext and use its original execution path.
+                if (!frameFunctionalAttention(graph, p)) return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .functional_attention = p.attention_id });
+                // The fused quantized projection is a separate program. A
+                // pinned dense projection proves the ordinary F32 fallback
+                // schedule (attention, optional norms, projection and add).
+                try pending.append(.{ .standalone_linear = p.linear_id });
+                for ([_]?NodeId{ p.pre_linear_norm_id, p.post_linear_norm_id }, [_]usize{ p.attention_input_size, p.hidden_size }) |node, dim| if (node) |norm| {
+                    const inputs = graph.node(norm).getInputs();
+                    if (inputs.len != 2) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = norm, .input = inputs[0], .weight = inputs[1], .rows = p.rows, .dim = dim, .eps = p.eps } });
+                };
+                paired_elisions += @intCast(p.elidedNodeCount());
+            },
+            .rms_norm_gated_ffn_residual, .gated_ffn_residual => {
+                const pending = dispatch_requirements orelse return .backend_region;
+                const ffn = if (region == .rms_norm_gated_ffn_residual) region.rms_norm_gated_ffn_residual.ffn else region.gated_ffn_residual;
+                const head = ops_mod.kernel_descriptor.pairedProjection(graph, ffn.pair_id, ffn.pair_second_id) orelse return .backend_region;
+                if (!head.hasDistinctF32Sources() or ffn.rows == 0) return .backend_region;
+                if (region == .rms_norm_gated_ffn_residual) {
+                    const rms = region.rms_norm_gated_ffn_residual;
+                    if (ffn.rows <= 1 or head.input != rms.norm_id) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = rms.norm_id, .input = rms.norm_input_id, .weight = rms.norm_weight_id, .dim = rms.norm_dim, .eps = rms.norm_eps, .rows = ffn.rows } });
+                }
+                try pending.append(.{ .dense_pair = .{ .input = head.input, .weights = head.weights[0..2].*, .outputs = head.outputs[0..2].* } });
+                try pending.append(.{ .standalone_linear = ffn.down_id });
+                if (ffn.post_down_norm_id) |id| {
+                    const norm = graph.node(id).getInputs();
+                    if (norm.len != 2 or norm[0] != ffn.down_id) return .backend_region;
+                    try pending.append(.{ .standalone_rms = .{ .node = id, .input = norm[0], .weight = norm[1], .dim = ffn.hidden_size, .eps = ffn.eps, .rows = ffn.rows } });
+                }
+                // The ordinary matcher pre-elides second, activation, product,
+                // down and add (and the post-down norm when present).
+                paired_elisions += 5 + @as(usize, @intFromBool(ffn.post_down_norm_id != null));
+            },
+            .ple_residual => |p| {
+                // Dense PLE issues two slot-backed projections, activation,
+                // product, and one fused RMS/residual. Quantized PLE has a
+                // different single-call schedule and must keep that owner.
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .ple_residual = p });
+                paired_elisions += @intCast(p.elidedNodeCount());
+            },
+            .lora_linear => |pattern| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                const adapter = physicalAdapter(graph, pattern) orelse return .backend_region;
+                try pending.append(.{ .adapter = adapter });
+                paired_elisions += 3 + @as(usize, @intFromBool(pattern.dropout_mul_id != null));
+            },
+            .lora_linear_qkv => |qkv| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                paired_elisions += (try appendQkvAdapters(graph, qkv, pending)) orelse return .backend_region;
             },
             .raw_linear_bias => |bias| {
                 const pending = dispatch_requirements orelse return .backend_region;
@@ -1622,6 +1677,45 @@ pub const MetalPartitionExecutor = struct {
                 try pending.append(.{ .shared_region = .{ .producer = pair.first.id, .consumer = pair.second.id } });
                 paired_elisions += 1;
             },
+            inline .lora_backward, .low_rank_lora_backward, .rank_adapter_backward => |pattern| {
+                const adapter = comptime @hasField(@TypeOf(pattern), "rhs_source_id");
+                const rhs = if (adapter) pattern.rhs_transpose_id else pattern.b_transpose_id;
+                const original = if (adapter) pattern.rhs_source_id else pattern.lora_b_id;
+                const inner = graph.node(rhs).inputs[0];
+                const private_rhs = !graphOutputContains(graph, rhs) and onlyReachableConsumerIs(graph, rhs, pattern.d_after_a_id, reachable, &.{});
+                const private_inner = inner != original and !graphOutputContains(graph, inner) and onlyReachableConsumerIs(graph, inner, rhs, reachable, &.{});
+                const recipe = @import("../execution/metal_adapter_gradient.zig").Plan.fromPattern(graph, pattern, plan.pre_skipped_by_region, private_rhs, private_inner) orelse return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .adapter_gradient = recipe });
+                paired_elisions += recipe.elided;
+                for (recipe.covered[0..recipe.count]) |id| if (plan.pre_skipped_by_region[id]) {
+                    owned_pre_skips += 1;
+                };
+            },
+            .ffn_gelu_backward => |ffn| {
+                const recipe = @import("../execution/metal_training_ffn.zig").Plan.backward(graph, ffn) orelse return .backend_region;
+                const pending = dispatch_requirements orelse return .backend_region;
+                try pending.append(.{ .training_ffn = recipe });
+                paired_elisions += 4;
+            },
+            .deberta_ffn_forward => |ffn| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                if (ffn.first_lora != null or ffn.second_lora != null) {
+                    paired_elisions += (try appendAdapterFfn(graph, ffn, pending)) orelse return .backend_region;
+                } else {
+                    const recipe = @import("../execution/metal_training_ffn.zig").Plan.forward(graph, ffn) orelse return .backend_region;
+                    try pending.append(.{ .training_ffn = recipe });
+                    paired_elisions += 4;
+                }
+            },
+            .deberta_encoder_lora_layer => |layer| {
+                const pending = dispatch_requirements orelse return .backend_region;
+                paired_elisions += (try appendAdapterFfn(graph, layer.ffn, pending)) orelse return .backend_region;
+                if (layer.layer_norm_id == null_node) continue;
+                if (layer.norm_decomposition == null and graph.node(layer.layer_norm_id).op != .fused_layer_norm) return .backend_region;
+                try pending.append(.{ .adapter_norm = .{ .operands = .{ layer.ffn.output_add_id, layer.ffn.input_id, layer.layer_norm_weight_id, layer.layer_norm_bias_id }, .sum = layer.residual_add_id, .output = layer.layer_norm_id, .rows = layer.ffn.rows, .dim = layer.ffn.hidden_size, .eps = layer.norm_eps, .decomposition = layer.norm_decomposition } });
+                paired_elisions += 2;
+            },
             .raw_linear_dot => |dot| {
                 // A planned transpose group must replace this exact edge.
                 const needed = transposes orelse return .backend_region;
@@ -1629,6 +1723,7 @@ pub const MetalPartitionExecutor = struct {
             },
             else => return .backend_region,
         };
+        if (plan.pre_skipped_node_count != owned_pre_skips) return .backend_region;
         if (plan.elided_node_count != paired_elisions) return .backend_region;
         for (nodes, 0..) |id, position| {
             if (!reachable[id] or graph.node(id).op == .parameter or graph.node(id).op == .constant) continue;
@@ -1637,7 +1732,12 @@ pub const MetalPartitionExecutor = struct {
             // standalone route when the prepared region proves the exact edge.
             if (dispatch_requirements) |pending| {
                 for (pending.items) |requirement| {
+                    if (requirement == .adapter_gradient and requirement.adapter_gradient.covers(id)) break;
+                    if (requirement == .training_ffn and requirement.training_ffn.covers(id)) break;
                     if (requirement == .qkv and requirement.qkv.covers(id)) break;
+                    if (requirement == .dense_pair and std.mem.indexOfScalar(NodeId, &requirement.dense_pair.outputs, id) != null) break;
+                    if (requirement == .adapter and requirement.adapter.covers(id)) break;
+                    if (requirement == .adapter_norm and requirement.adapter_norm.covers(id)) break;
                     if (requirement == .shared_region and
                         (requirement.shared_region.producer == id or requirement.shared_region.consumer == id)) break;
                 } else return .operation;
@@ -6690,6 +6790,14 @@ const AttentionOutputResidualPattern = struct {
     }
 };
 
+fn frameFunctionalAttention(graph: *const Graph, pattern: AttentionOutputResidualPattern) bool {
+    const descriptor = ops_mod.kernel_descriptor.lower(graph, pattern.attention_id) orelse return false;
+    if (descriptor.operation != .dense_attention_rows or descriptor.operation.dense_attention_rows.kind != .causal) return false;
+    const attention = descriptor.operation.dense_attention_rows;
+    return attention.query_rows == pattern.rows and
+        @as(usize, attention.num_heads) * attention.head_dim == pattern.attention_input_size;
+}
+
 fn tryExecuteAttentionOutputResidualPattern(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -7254,28 +7362,7 @@ fn executeGatedFfnResidualPattern(
     return output;
 }
 
-const PleResidualPattern = struct {
-    gate_id: NodeId,
-    activation_id: NodeId,
-    multiply_id: NodeId,
-    projection_id: NodeId,
-    post_norm_id: NodeId,
-    add_id: NodeId,
-    hidden_id: NodeId,
-    ple_id: NodeId,
-    gate_weight_id: NodeId,
-    projection_weight_id: NodeId,
-    post_norm_weight_id: NodeId,
-    rows: usize,
-    hidden_size: usize,
-    ple_hidden_size: usize,
-    eps: f32,
-    activation: ops_mod.DecoderRuntimeActivationKind,
-
-    fn elidedNodeCount(_: PleResidualPattern) u64 {
-        return 5;
-    }
-};
+const PleResidualPattern = region_schedule.DispatchRequirement.Ple;
 
 fn tryExecutePleResidualPattern(
     graph: *const Graph,
@@ -8045,6 +8132,62 @@ const LoraLinearPattern = struct {
     rank: usize,
 };
 
+fn appendQkvAdapters(graph: *const Graph, qkv: LoraLinearQkvPattern, pending: *std.array_list.Managed(region_schedule.DispatchRequirement)) !?usize {
+    var paired_elisions: usize = 0;
+    const branches = [_]LoraLinearPattern{ qkv.q, qkv.k, qkv.v };
+    for (branches, 0..) |pattern, i| {
+        var adapter = physicalAdapter(graph, pattern) orelse return null;
+        if (pattern.dropout_mul_id) |masked| {
+            var first = true;
+            for (branches, 0..) |peer, j| {
+                if (i == j or peer.dropout_mul_id != masked) continue;
+                // Shared dropout remains a single assigned multiply.
+                // Each branch reads that same raw mask product.
+                adapter.input = masked;
+                adapter.mask = null;
+                adapter.masked = null;
+                if (j < i) first = false;
+            }
+            paired_elisions += @intFromBool(first);
+        }
+        try pending.append(.{ .adapter = adapter });
+        paired_elisions += 3;
+    }
+    return paired_elisions + 2;
+}
+
+fn appendAdapterFfn(graph: *const Graph, ffn: DebertaFfnForwardPattern, pending: *std.array_list.Managed(region_schedule.DispatchRequirement)) !?usize {
+    // Preserve the two prepared biased projections and the ordinary activation.
+    // An adapter publishes its private result before the next consumer runs.
+    if (ffn.activation_aux_id != null_node or graph.node(ffn.gelu_id).op != .fused_gelu_exact) return null;
+    const Plan = @import("../execution/metal_training_ffn.zig").Plan;
+    const first = Plan.projection(graph, ffn.first_dot_id, ffn.first_base_add_id, ffn.input_id, ffn.first_weight_id, ffn.first_bias_id) orelse return null;
+    const second = Plan.projection(graph, ffn.output_dot_id, ffn.output_base_add_id, ffn.gelu_id, ffn.second_weight_id, ffn.second_bias_id) orelse return null;
+    try pending.append(.{ .training_ffn = first });
+    try pending.append(.{ .training_ffn = second });
+    var elided: usize = 4;
+    for ([_]?LoraLinearPattern{ ffn.first_lora, ffn.second_lora }) |maybe| if (maybe) |pattern| {
+        const adapter = physicalAdapter(graph, pattern) orelse return null;
+        try pending.append(.{ .adapter = adapter });
+        elided += 4 + @as(usize, @intFromBool(pattern.dropout_mul_id != null));
+    };
+    return elided;
+}
+
+fn physicalAdapter(graph: *const Graph, pattern: LoraLinearPattern) ?@import("../execution/region_schedule.zig").DispatchRequirement.Adapter {
+    const scale = scalarConstantF32(graph, pattern.scale_id) orelse return null;
+    if (!std.math.isFinite(scale)) return null;
+    var transposes: [2]?NodeId = .{ null, null };
+    for ([_]NodeId{ pattern.after_a_id, pattern.after_b_id }, [_]NodeId{ pattern.lora_a_id, pattern.lora_b_id }, &transposes) |id, weight, *transpose| {
+        const product = graph.node(id);
+        if (product.op == .dot_general) {
+            if (sourceParameterFromSimpleTranspose(graph, product.inputs[1]) != weight) return null;
+            transpose.* = product.inputs[1];
+        }
+    }
+    return .{ .input = pattern.input_id, .base = pattern.base_linear_id, .weights = .{ pattern.lora_a_id, pattern.lora_b_id }, .transposes = transposes, .mask = pattern.dropout_mask_id, .masked = pattern.dropout_mul_id, .after_a = pattern.after_a_id, .after_b = pattern.after_b_id, .scaled = pattern.scaled_id, .literal = pattern.scale_id, .coefficient = scale, .output = pattern.add_id, .rows = pattern.rows, .width = pattern.in_dim, .rank = pattern.rank, .columns = pattern.out_dim };
+}
+
 const LoraLinearQkvPattern = struct {
     q: LoraLinearPattern,
     k: LoraLinearPattern,
@@ -8115,6 +8258,7 @@ const DebertaEncoderLoraLayerPattern = struct {
     layer_index: usize,
     norm_eps: f32,
     residual_layer_norm_internal_only: bool = false,
+    norm_decomposition: ?region_schedule.DispatchRequirement.ResidualNorm.Decomposition = null,
 };
 
 const LayerNormForwardPattern = struct {
@@ -8123,8 +8267,7 @@ const LayerNormForwardPattern = struct {
     bias_id: NodeId,
     dim: usize,
     eps: f32,
-    internal_node_ids: [16]NodeId = @as([16]NodeId, @splat(null_node)),
-    internal_node_count: usize = 0,
+    decomposition: ?region_schedule.DispatchRequirement.ResidualNorm.Decomposition = null,
 };
 
 const LoraBackwardPattern = struct {
@@ -8833,7 +8976,12 @@ fn executeLoraBackwardPattern(
 ) !bool {
     const input = valueFor(values, pattern.input_id) orelse return false;
     const after_a = valueFor(values, pattern.after_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    // A single transpose of a square adapter changes its coefficients even
+    // though the source and RHS dimensions coincide. A double transpose cancels.
+    const lora_b = if (graph.node(pattern.b_transpose_id).inputs[0] == pattern.lora_b_id)
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.lora_b_id, pattern.b_transpose_id)) orelse return false
+    else
+        valueFor(values, pattern.lora_b_id) orelse return false;
     const output_grad = valueFor(values, pattern.output_grad_id) orelse return false;
     const fused = (try cb.loraLinearBackward(&.{
         .input = input,
@@ -8883,7 +9031,12 @@ fn executeLowRankLoraBackwardPattern(
     skipped_nodes: []bool,
 ) !bool {
     const after_a = valueFor(values, pattern.after_a_id) orelse return false;
-    const lora_b = valueFor(values, pattern.lora_b_id) orelse return false;
+    // A single transpose of a square adapter changes its coefficients even
+    // though the source and RHS dimensions coincide. A double transpose cancels.
+    const lora_b = if (graph.node(pattern.b_transpose_id).inputs[0] == pattern.lora_b_id)
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.lora_b_id, pattern.b_transpose_id)) orelse return false
+    else
+        valueFor(values, pattern.lora_b_id) orelse return false;
     const output_grad = valueFor(values, pattern.output_grad_id) orelse return false;
     const fused = (try cb.loraLinearBackwardB(&.{
         .after_a = after_a,
@@ -8937,7 +9090,7 @@ fn executeRankAdapterBackwardPattern(
         return false;
     };
     const rhs_source = if (pattern.rhs_uses_transpose_value)
-        (try rankAdapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern)) orelse {
+        (try adapterBackwardTransposeValue(graph, cb, values, value_device, device_id, pattern.rhs_source_id, pattern.rhs_transpose_id)) orelse {
             traceRankAdapterBackwardExecutionDecline("missing_rhs_transpose", pattern);
             return false;
         }
@@ -8990,32 +9143,33 @@ fn executeRankAdapterBackwardPattern(
     return true;
 }
 
-fn rankAdapterBackwardTransposeValue(
+fn adapterBackwardTransposeValue(
     graph: *const Graph,
     cb: *const ComputeBackend,
     values: []?CT,
     value_device: []DeviceId,
     device_id: DeviceId,
-    pattern: RankAdapterBackwardPattern,
+    source_id: NodeId,
+    transpose_id: NodeId,
 ) !?CT {
-    if (valueFor(values, pattern.rhs_transpose_id)) |value| return value;
-    const transpose_node = graph.node(pattern.rhs_transpose_id);
+    if (valueFor(values, transpose_id)) |value| return value;
+    const transpose_node = graph.node(transpose_id);
     const attrs = switch (transpose_node.op) {
         .transpose => |transpose_attrs| transpose_attrs,
         else => return null,
     };
-    if (transpose_node.num_inputs < 1 or transpose_node.inputs[0] != pattern.rhs_source_id) return null;
-    const input = valueFor(values, pattern.rhs_source_id) orelse return null;
+    if (transpose_node.num_inputs < 1 or transpose_node.inputs[0] != source_id) return null;
+    const input = valueFor(values, source_id) orelse return null;
     var in_shape_buf: [ml.graph.shape.max_rank]i64 = undefined;
-    const in_shape = try fillShapeDims(graph.node(pattern.rhs_source_id).output_shape, &in_shape_buf);
+    const in_shape = try fillShapeDims(graph.node(source_id).output_shape, &in_shape_buf);
     var perm_buf: [ml.graph.shape.max_rank]u8 = undefined;
-    const perm = transpose_utils.effectivePerm(attrs, graph.node(pattern.rhs_source_id).output_shape.rank(), &perm_buf);
+    const perm = transpose_utils.effectivePerm(attrs, graph.node(source_id).output_shape.rank(), &perm_buf);
     const value = cb.primTranspose(input, perm, in_shape) catch |err| switch (err) {
         error.UnsupportedPrimitiveOp, error.UnsupportedShape, error.ShapeMismatch => return null,
         else => return err,
     };
-    values[@intCast(pattern.rhs_transpose_id)] = value;
-    value_device[@intCast(pattern.rhs_transpose_id)] = device_id;
+    values[@intCast(transpose_id)] = value;
+    value_device[@intCast(transpose_id)] = device_id;
     return value;
 }
 
@@ -9601,7 +9755,7 @@ fn matchDebertaEncoderLoraLayerPattern(
     if (layerIndexForWeight(graph, layer_norm.weight_id) != layer_index) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_layer", layer_norm.output_id, layer_norm.weight_id);
     if (!isDebertaOutputLayerNormName(graph.parameterName(graph.node(layer_norm.weight_id)))) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_weight_name", layer_norm.output_id, layer_norm.weight_id);
     if (!isDebertaOutputLayerNormName(graph.parameterName(graph.node(layer_norm.bias_id)))) return traceDebertaEncoderLoraLayerMatchDecline("layer_norm_bias_name", layer_norm.output_id, layer_norm.bias_id);
-    const residual_layer_norm_internal_only = layer_norm.internal_node_count == 0 and
+    const residual_layer_norm_internal_only = layer_norm.decomposition == null and
         !graphOutputContains(graph, residual_add_id) and
         hasOnlyExpectedUses(graph, reachable, skipped_nodes, residual_add_id, &.{layer_norm.output_id});
 
@@ -9614,6 +9768,7 @@ fn matchDebertaEncoderLoraLayerPattern(
         .layer_index = layer_index,
         .norm_eps = layer_norm.eps,
         .residual_layer_norm_internal_only = residual_layer_norm_internal_only,
+        .norm_decomposition = layer_norm.decomposition,
     };
 }
 
@@ -9721,17 +9876,10 @@ fn matchDecomposedLayerNormFromInput(
                                 continue;
                             }
 
-                            var internal_nodes = @as([16]NodeId, @splat(null_node));
-                            const internal_count: usize = 9;
-                            internal_nodes[0] = mean_id;
-                            internal_nodes[1] = mean_broadcast_id;
-                            internal_nodes[2] = centered_id;
-                            internal_nodes[3] = square_id;
-                            internal_nodes[4] = variance_id;
-                            internal_nodes[5] = variance_eps_id;
-                            internal_nodes[6] = norm_scale.scale_id;
-                            internal_nodes[7] = norm_scale.broadcast_id;
-                            internal_nodes[8] = normalized.normalized_id;
+                            if (!isRowLayerNormReduction(graph, mean_id, mean_broadcast_id) or
+                                !isRowLayerNormReduction(graph, variance_id, norm_scale.broadcast_id)) continue;
+                            const epsilon_op = graph.node(variance_eps_id);
+                            const epsilon = if (epsilon_op.inputs[0] == variance_id) epsilon_op.inputs[1] else epsilon_op.inputs[0];
 
                             return .{
                                 .output_id = normalized.output.consumer_id,
@@ -9739,8 +9887,10 @@ fn matchDecomposedLayerNormFromInput(
                                 .bias_id = normalized.output.param_id,
                                 .dim = hidden_size,
                                 .eps = eps,
-                                .internal_node_ids = internal_nodes,
-                                .internal_node_count = internal_count,
+                                .decomposition = .{
+                                    .nodes = .{ mean_id, mean_broadcast_id, centered_id, square_id, variance_id, variance_eps_id, norm_scale.scale_id, norm_scale.broadcast_id, normalized.normalized_id, normalized.scaled.consumer_id },
+                                    .epsilon = epsilon,
+                                },
                             };
                         }
                     }
@@ -9825,6 +9975,16 @@ fn matchLayerNormScale(
         }
     }
     return null;
+}
+
+fn isRowLayerNormReduction(graph: *const Graph, mean: NodeId, broadcast: NodeId) bool {
+    const reduction = graph.node(mean).op.reduce_mean;
+    if (reduction.num_axes != 1 or reduction.axes[0] != 1) return false;
+    const mapping = graph.node(broadcast).op.broadcast_in_dim;
+    const rank = graph.node(graph.node(broadcast).inputs[0]).output_shape.rank();
+    if (mapping.num_axes != rank or (rank != 1 and rank != 2)) return false;
+    for (mapping.broadcast_axes[0..rank], 0..) |axis, i| if (axis != i) return false;
+    return true;
 }
 
 fn isUnaryConsumerByTag(
@@ -12740,6 +12900,36 @@ const GroupedLinearQkvSlicePattern = struct {
         return 3;
     }
 };
+
+fn frameGroupedQkv(graph: *const Graph, region: RuntimeRegion) ?region_schedule.DispatchRequirement.Qkv {
+    const projection = switch (region) {
+        .grouped_linear_qkv_slice => |value| value,
+        .rms_norm_grouped_linear_qkv_slice => |value| value.qkv,
+        else => return null,
+    };
+    const head = ops_mod.kernel_descriptor.groupedProjectionForOutputs(graph, projection.linear_id, .{ projection.q_slice_id, projection.k_slice_id, projection.v_slice_id }) orelse return null;
+    if (!head.hasDistinctF32Sources() or head.input != projection.input_id or head.covered_count != 6 or
+        !std.mem.eql(NodeId, &head.weights, &.{ projection.q_weight_id, projection.k_weight_id, projection.v_weight_id })) return null;
+    var intermediates: [3]NodeId = undefined;
+    var used: usize = 0;
+    for (head.covered[0..head.covered_count]) |id| {
+        if (std.mem.indexOfScalar(NodeId, &head.outputs, id) != null) continue;
+        if (used == intermediates.len) return null;
+        intermediates[used] = id;
+        used += 1;
+    }
+    if (used != intermediates.len) return null;
+    var result = region_schedule.DispatchRequirement.Qkv{ .input = head.input, .weights = head.weights, .outputs = head.outputs, .intermediates = intermediates };
+    if (region == .rms_norm_grouped_linear_qkv_slice) {
+        const p = region.rms_norm_grouped_linear_qkv_slice;
+        // Single-row prepared RMS uses a different Metal pipeline.
+        if (p.norm_id != head.input or p.norm_dim != projection.in_dim or projection.rows <= 1) return null;
+        const weight = graph.node(p.norm_weight_id).output_shape;
+        if (weight.dtype != .f32 or weight.rank() != 1 or weight.dim(0) != p.norm_dim) return null;
+        result.normalization = .{ .node = p.norm_id, .input = p.norm_input_id, .weight = p.norm_weight_id, .rows = projection.rows, .dim = p.norm_dim, .eps = p.norm_eps };
+    }
+    return result;
+}
 
 const PackedLinearQkvSlicePattern = struct {
     linear_id: NodeId,
@@ -17238,6 +17428,29 @@ test "metal partition executor fuses sibling no-bias linears into one pair comma
     try std.testing.expectEqual(@as(u64, 0), exec_stats.interpreter_fallbacks);
 }
 
+// Exercise the same cold structural proof and elision accounting used to
+// install routes. No Metal runtime is needed until immutable weights bind.
+fn expectDecoderDispatchRequirements(graph: *const Graph, nodes: []const NodeId, reachable: []const bool, last_use: []const u32, expected: []const std.meta.Tag(region_schedule.DispatchRequirement)) !void {
+    if (!ownedFramePolicyAvailable()) return;
+    const Stub = struct {
+        fn kind(_: *anyopaque) ops_mod.BackendKind {
+            return .metal;
+        }
+    };
+    var table = native_compute.vtable_impl;
+    table.backendKind = Stub.kind;
+    var marker: u8 = 0;
+    const backend: ComputeBackend = .{ .ptr = &marker, .vtable = &table };
+    const executor = try MetalPartitionExecutor.create(std.testing.allocator, graph, &backend);
+    const pe = executor.partitionExecutor();
+    defer pe.deinitExecutor();
+    var requirements = std.array_list.Managed(region_schedule.DispatchRequirement).init(std.testing.allocator);
+    defer requirements.deinit();
+    try std.testing.expectEqual(@as(?@import("../execution/owned_coverage.zig").Reason, null), try MetalPartitionExecutor.ownedFrameDispatchDecline(pe, graph, &backend, nodes, reachable, last_use, &requirements));
+    try std.testing.expectEqual(expected.len, requirements.items.len);
+    for (expected, requirements.items) |want, got| try std.testing.expectEqual(want, std.meta.activeTag(got));
+}
+
 test "metal partition executor recognizes pre-norm gated ffn residual graph pattern" {
     const allocator = std.testing.allocator;
     var g = Graph.init(allocator);
@@ -17369,6 +17582,10 @@ test "metal partition executor recognizes attention output residual graph patter
             try std.testing.expectEqual(attention, planned.attention_id);
             try std.testing.expectEqual(projected, planned.linear_id);
             try std.testing.expectEqual(out, planned.add_id);
+            try std.testing.expect(!frameFunctionalAttention(&g, planned));
+            g.nodeMut(attention).op.fused_gqa_causal_attention.functional_kv = true;
+            try std.testing.expect(frameFunctionalAttention(&g, planned));
+            try expectDecoderDispatchRequirements(&g, node_ids, reachable, last_use, &.{ .functional_attention, .standalone_linear, .standalone_rms, .standalone_rms });
         },
         else => return error.ExpectedPlannedAttentionOutputResidualRegion,
     }
@@ -17429,6 +17646,46 @@ test "metal partition executor recognizes deberta ffn forward graph region with 
     try std.testing.expectEqual(@as(usize, hidden), pattern.output_size);
     try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.gelu_exact, pattern.activation);
     try std.testing.expect(!pattern.is_head_mlp);
+}
+
+test "Metal QKV adapter requirements share dropout once and preserve all three projections" {
+    const a = std.testing.allocator;
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var b = ml.graph.Builder.init(&graph);
+    const x = try b.parameter("hidden", ml.graph.Shape.init(.f32, &.{ 2, 4 }));
+    const mask = try b.parameter("encoder.layer.0.lora_dropout_mask", graph.node(x).output_shape);
+    const masked = try b.mul(x, mask);
+    const scale = try b.scalarConst(.f32, 2);
+    var outputs: [3]NodeId = undefined;
+    inline for (.{ "query", "key", "value" }, &outputs, [_]u32{ 4, 2, 2 }) |name, *out, width| {
+        const prefix = "encoder.layer.0.attention.self." ++ name ++ "_proj";
+        const weight = try b.parameter(prefix ++ ".weight", ml.graph.Shape.init(.f32, &.{ width, 4 }));
+        const down = try b.parameter(prefix ++ ".lora_A.weight", ml.graph.Shape.init(.f32, &.{ 1, 4 }));
+        const up = try b.parameter(prefix ++ ".lora_B.weight", ml.graph.Shape.init(.f32, &.{ width, 1 }));
+        const base = try b.linearNoBias(x, weight, 2, 4, width);
+        const low = try b.linearNoBias(masked, down, 2, 4, 1);
+        out.* = try b.add(base, try b.mul(try b.linearNoBias(low, up, 2, 1, width), scale));
+        try graph.markOutput(out.*);
+    }
+    const live = try interpreter.computeReachable(a, &graph);
+    defer a.free(live);
+    const nodes = try a.alloc(NodeId, live.len);
+    defer a.free(nodes);
+    for (nodes, 0..) |*id, index| id.* = @intCast(index);
+    const skipped = try a.alloc(bool, live.len);
+    defer a.free(skipped);
+    @memset(skipped, false);
+    const qkv = matchLoraLinearQkvPattern(&graph, nodes, outputs[0], live, skipped) orelse return error.MissingLoraQkv;
+    var pending = std.array_list.Managed(region_schedule.DispatchRequirement).init(a);
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 12), (try appendQkvAdapters(&graph, qkv, &pending)).?);
+    for (outputs, pending.items) |out, req| {
+        try std.testing.expectEqual(out, req.adapter.output);
+        try std.testing.expectEqual(masked, req.adapter.input);
+        try std.testing.expect(req.adapter.masked == null);
+        try std.testing.expect(req.adapter.mask == null);
+    }
 }
 
 test "metal partition executor recognizes lora-wrapped deberta ffn forward graph region" {
@@ -17498,6 +17755,21 @@ test "metal partition executor recognizes lora-wrapped deberta ffn forward graph
     try std.testing.expectEqual(@as(usize, hidden), pattern.output_size);
     try std.testing.expectEqual(ops_mod.DecoderRuntimeActivationKind.gelu_exact, pattern.activation);
     try std.testing.expect(!pattern.is_head_mlp);
+    var pending = std.array_list.Managed(region_schedule.DispatchRequirement).init(allocator);
+    defer pending.deinit();
+    try std.testing.expectEqual(@as(usize, 12), (try appendAdapterFfn(&g, pattern, &pending)).?);
+    try std.testing.expectEqual(@as(usize, 4), pending.items.len);
+    try std.testing.expectEqual(first_base, pending.items[0].training_ffn.planes[0]);
+    try std.testing.expectEqual(output_base, pending.items[1].training_ffn.planes[0]);
+    const first_adapter = pending.items[2].adapter;
+    try std.testing.expectEqual(first_add, first_adapter.output);
+    try std.testing.expectEqual(first_after_a, first_adapter.after_a);
+    try std.testing.expectEqual(first_scaled, first_adapter.scaled);
+    try std.testing.expectEqual(w1_lora_a_t, first_adapter.transposes[0].?);
+    const second_adapter = pending.items[3].adapter;
+    try std.testing.expectEqual(out, second_adapter.output);
+    try std.testing.expectEqual(w2_lora_b_t, second_adapter.transposes[1].?);
+    try std.testing.expectEqual(@as(f32, 2), second_adapter.coefficient);
 }
 
 test "metal partition executor recognizes gliner head relu mlp forward graph region" {
@@ -19174,6 +19446,13 @@ test "metal partition executor recognizes rms norm grouped qkv graph region" {
             try std.testing.expectEqual(normed, planned.norm_id);
             try std.testing.expectEqual(qkv, planned.qkv.linear_id);
             try std.testing.expectEqual(k, planned.qkv.k_slice_id);
+            const proof = frameGroupedQkv(&g, .{ .rms_norm_grouped_linear_qkv_slice = planned }) orelse return error.MissingNormalizedProjectionRoute;
+            try std.testing.expectEqual(normed, proof.input);
+            try std.testing.expectEqual(norm_w, proof.normalization.?.weight);
+            try std.testing.expectEqualSlices(NodeId, &.{ q, k, v }, &proof.outputs);
+            var singleton = planned;
+            singleton.qkv.rows = 1;
+            try std.testing.expect(frameGroupedQkv(&g, .{ .rms_norm_grouped_linear_qkv_slice = singleton }) == null);
         },
         else => return error.ExpectedPlannedRmsGroupedQkvRegion,
     }
@@ -19248,6 +19527,7 @@ test "metal partition executor recognizes rms norm gated ffn graph region" {
             try std.testing.expectEqual(normed, planned.norm_id);
             try std.testing.expectEqual(pair, planned.ffn.pair_id);
             try std.testing.expectEqual(out, planned.ffn.add_id);
+            try expectDecoderDispatchRequirements(&g, node_ids, reachable, last_use, &.{ .standalone_rms, .dense_pair, .standalone_linear });
         },
         else => return error.ExpectedPlannedRmsNormGatedFfnRegion,
     }
@@ -22511,36 +22791,100 @@ test "Metal public cached graph runtime rejects rebound same-shaped prepared slo
 
 /// Validate installed routes against the ordinary frame requirements emitted
 /// by this executor. This runs under the caller's verified metadata lease.
-pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph) ?@import("../execution/owned_coverage.zig").Reason {
-    if (!ownedFramePolicyAvailable()) return .execution_path;
+fn preparedFrameLinearDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph, id: NodeId) ?@import("../execution/owned_coverage.zig").Reason {
     const selected = if (pool.selection) |*value| value else return .no_selected_routes;
+    const slot = pool.plan.slotForNode(id) orelse return .operation;
+    if (pool.regionForNode(id) != null or slot.kind != .allocation) return .backend_region;
+    if (id >= pool.kernels.len or id >= selected.routes.len) return .operation;
+    const kernel = pool.kernels[id] orelse return .operation;
+    if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .operation;
+    const immutable = pool.immutable_bindings orelse return .input_representation;
+    const binding = immutable.find(graph.node(id).inputs[1]) orelse return .input_representation;
+    const owner = selected.routes[id] orelse return .operation;
+    if (!metal_compute_mod.MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .backend_region;
+    return null;
+}
+
+fn preparedFrameRmsDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph, norm: region_schedule.DispatchRequirement.Rms) ?@import("../execution/owned_coverage.zig").Reason {
+    const selected = if (pool.selection) |*value| value else return .no_selected_routes;
+    if (norm.node >= pool.kernels.len or norm.node >= selected.routes.len or pool.regionForNode(norm.node) != null) return .backend_region;
+    const slot = pool.plan.slotForNode(norm.node) orelse return .operation;
+    const kernel = pool.kernels[norm.node] orelse return .operation;
+    const rms = kernel.descriptor;
+    if (slot.kind != .allocation or rms.operation != .norm or rms.operation.norm.kind != .rms or
+        rms.operation.norm.dim != norm.dim or rms.operation.norm.eps != norm.eps or rms.input_count != 2 or
+        rms.output_shape.dtype != .f32 or rms.output_shape.rank() != 2 or rms.output_shape.dim(0) != norm.rows or
+        rms.output_shape.dim(1) != norm.dim or !std.mem.eql(NodeId, graph.node(norm.node).getInputs(), &.{ norm.input, norm.weight })) return .backend_region;
+    const immutable = pool.immutable_bindings orelse return .input_representation;
+    _ = immutable.find(norm.weight) orelse return .input_representation;
+    const owner = selected.routes[norm.node] orelse return .operation;
+    const services = (target.vtable.kernels orelse return .operation).ownedPayloadServices orelse return .operation;
+    if (!services.route(target.ptr, &owner)) return .backend_region;
+    return null;
+}
+
+pub fn preparedFrameDecline(pool: *const @import("../execution/physical_buffers.zig").Pool, target: ComputeBackend, graph: *const Graph) ?@import("../execution/owned_coverage.zig").Reason {
+    if (comptime !build_options.enable_metal) return .execution_path;
+    if (!ownedFramePolicyAvailable()) return .execution_path;
+    if (pool.selection == null) return .no_selected_routes;
     for ((pool.root_pool orelse pool).metal_dispatch_requirements) |requirement| switch (requirement) {
+        .adapter_gradient => |recipe| {
+            const region = pool.regionForNode(recipe.entry) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsAdapterGradient(target, region.owner, recipe)) return .backend_region;
+        },
+        .training_ffn => |recipe| {
+            const region = pool.regionForNode(recipe.entry) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsTrainingFfn(target, region.owner, recipe)) return .backend_region;
+        },
         .shared_region => |edge| {
             const installed = pool.regionForNode(edge.producer) orelse return .deferred_producer;
             if (pool.regionForNode(edge.consumer) != installed) return .deferred_producer;
         },
+        .functional_attention => |id| {
+            const selection = &pool.selection.?;
+            if (id >= pool.kernels.len or id >= selection.routes.len or pool.regionForNode(id) != null) return .backend_region;
+            const kernel = pool.kernels[id] orelse return .operation;
+            const owner = selection.routes[id] orelse return .operation;
+            const slot = pool.plan.slotForNode(id) orelse return .operation;
+            if (slot.kind != .allocation or kernel.descriptor.operation != .dense_attention_rows or
+                kernel.descriptor.operation.dense_attention_rows.kind != .causal or
+                kernel.workspace_bytes != owner.requirements.workspace.byte_size) return .backend_region;
+            const services = (target.vtable.kernels orelse return .operation).ownedPayloadServices orelse return .operation;
+            if (!services.route(target.ptr, &owner)) return .backend_region;
+        },
+        .standalone_rms => |norm| if (preparedFrameRmsDecline(pool, target, graph, norm)) |reason| return reason,
+        .dense_pair => |pair| {
+            const owner = pool.regionForNode(pair.outputs[0]) orelse return .backend_region;
+            const immutable = pool.immutable_bindings orelse return .input_representation;
+            if (pool.regionForNode(pair.outputs[1]) != owner or !metal_compute_mod.MetalCompute.attestsFramePair(target, graph, owner.owner, pair, immutable)) return .backend_region;
+        },
+        .ple_residual => |ple| {
+            const installed = pool.regionForNode(ple.add_id) orelse return .backend_region;
+            if (metal_compute_mod.MetalCompute.attestsQuantizedPle(target, installed.owner, ple)) continue;
+            if (preparedFrameLinearDecline(pool, target, graph, ple.gate_id)) |reason| return reason;
+            if (preparedFrameLinearDecline(pool, target, graph, ple.projection_id)) |reason| return reason;
+            if (!metal_compute_mod.MetalCompute.attestsFrameRmsResidual(target, installed.owner, ple.norm())) return .backend_region;
+        },
+        .adapter_norm => |spec| {
+            const installed = pool.regionForNode(spec.output) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsFrameAdapterNorm(target, installed.owner, spec)) return .backend_region;
+        },
+        .adapter => |spec| {
+            const installed = pool.regionForNode(spec.output) orelse return .backend_region;
+            if (!metal_compute_mod.MetalCompute.attestsFrameAdapter(target, installed.owner, spec)) return .backend_region;
+        },
         .qkv => |qkv| {
             // A synchronous head is covered by its claimed profile and
             // pinned pack. These requirements describe the ordinary frame.
-            if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
+            if (qkv.normalization) |norm| {
+                if (preparedFrameRmsDecline(pool, target, graph, norm)) |reason| return reason;
+            } else if (pool.metal_projection_region_candidate and pool.region_execution_profile == .synchronous and qkv.intermediates != null) continue;
             const group = pool.regionForNode(qkv.outputs[0]) orelse return .backend_region;
             for (qkv.outputs[1..]) |node| if (pool.regionForNode(node) != group) return .backend_region;
             const immutable = pool.immutable_bindings orelse return .input_representation;
             if (!metal_compute_mod.MetalCompute.attestsFrameQkv(target, graph, group.owner, qkv, immutable)) return .backend_region;
         },
-        .standalone_linear => |id| {
-            // The device node proof below also attests the prepared slot,
-            // its immutable inputs, direct dispatch and writable output.
-            const slot = pool.plan.slotForNode(id) orelse return .operation;
-            if (pool.regionForNode(id) != null or slot.kind != .allocation) return .backend_region;
-            if (id >= pool.kernels.len or id >= selected.routes.len) return .operation;
-            const kernel = pool.kernels[id] orelse return .operation;
-            if (kernel.descriptor.operation != .linear or kernel.descriptor.input_count != 2) return .operation;
-            const immutable = pool.immutable_bindings orelse return .input_representation;
-            const binding = immutable.find(graph.node(id).inputs[1]) orelse return .input_representation;
-            const owner = selected.routes[id] orelse return .operation;
-            if (!metal_compute_mod.MetalCompute.attestsOrdinaryLinearSlot(target, &owner, binding)) return .backend_region;
-        },
+        .standalone_linear => |id| if (preparedFrameLinearDecline(pool, target, graph, id)) |reason| return reason,
     };
     return null;
 }

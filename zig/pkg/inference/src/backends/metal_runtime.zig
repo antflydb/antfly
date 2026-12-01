@@ -4689,6 +4689,7 @@ pub fn decoderRuntimePrepareRmsNorm(self: anytype, request: anytype) !bool {
         return true;
     }
 
+    if (comptime @hasDecl(@TypeOf(self.*), "privateDeclarationPinned")) if (self.privateDeclarationPinned(.rms_norm, request.slot)) return false;
     if (request.weight.ndim() != 1) return false;
     if (@as(usize, @intCast(request.weight.dim(0))) != request.hidden_size) return false;
 
@@ -4773,7 +4774,7 @@ pub fn decoderRuntimeAddLayerNormSumBuffersInto(
 ) !void {
     const runtime = self.raw_decode_runtime orelse return error.UnsupportedOperation;
     if (dim == 0 or a.elemCount() == 0 or a.elemCount() % dim != 0) return error.InvalidTensorShape;
-    const rc = antfly_metal_add_layer_norm_sum_buffers(
+    const rc = antfly_metal_residual_layer_norm_buffers(
         runtime,
         a.deviceHandle(),
         a.deviceByteOffset(),
@@ -6603,6 +6604,15 @@ pub fn decoderRuntimeFfnGeluBackwardChainF32Device(
     request: anytype,
     stats: anytype,
 ) !?DecoderRuntimeFfnGeluBackwardChainResult {
+    return decoderRuntimeFfnGeluBackwardChainInto(self, request, stats, null);
+}
+
+pub fn decoderRuntimeFfnGeluBackwardChainInto(
+    self: anytype,
+    request: anytype,
+    stats: anytype,
+    assigned: ?[5]MetalTensor,
+) !?DecoderRuntimeFfnGeluBackwardChainResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
@@ -6618,9 +6628,9 @@ pub fn decoderRuntimeFfnGeluBackwardChainF32Device(
     if (request.gelu_input.elemCount() != request.rows * request.intermediate_size) return null;
     if (request.output_rhs.elemCount() != request.hidden_size * request.intermediate_size) return null;
 
-    var planes = try projectionPlanes(runtime, request.rows, [5]usize{ request.intermediate_size, request.intermediate_size, request.intermediate_size, request.intermediate_size, request.hidden_size });
+    var planes = assigned orelse try projectionPlanes(runtime, request.rows, [5]usize{ request.intermediate_size, request.intermediate_size, request.intermediate_size, request.intermediate_size, request.hidden_size });
     var published = false;
-    defer if (!published) for (&planes) |*plane| plane.deinit();
+    defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const first, const second_branch, const upstream, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
     const rc = termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
@@ -6686,6 +6696,15 @@ pub fn decoderRuntimeFfnGeluBackwardOutputF32Device(
     request: anytype,
     stats: anytype,
 ) !?DecoderRuntimeFfnGeluBackwardOutputResult {
+    return decoderRuntimeFfnGeluBackwardOutputInto(self, request, stats, null);
+}
+
+pub fn decoderRuntimeFfnGeluBackwardOutputInto(
+    self: anytype,
+    request: anytype,
+    stats: anytype,
+    assigned: ?[3]MetalTensor,
+) !?DecoderRuntimeFfnGeluBackwardOutputResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (request.rows == 0 or request.hidden_size == 0 or request.intermediate_size == 0) return null;
@@ -6699,9 +6718,9 @@ pub fn decoderRuntimeFfnGeluBackwardOutputF32Device(
     if (request.gelu_input.elemCount() != request.rows * request.intermediate_size) return null;
     if (request.output_rhs.elemCount() != request.hidden_size * request.intermediate_size) return null;
 
-    var planes = try projectionPlanes(runtime, request.rows, [3]usize{ request.intermediate_size, request.intermediate_size, request.hidden_size });
+    var planes = assigned orelse try projectionPlanes(runtime, request.rows, [3]usize{ request.intermediate_size, request.intermediate_size, request.hidden_size });
     var published = false;
-    defer if (!published) for (&planes) |*plane| plane.deinit();
+    defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const first, const gelu, const output = planes;
     stats.decoder_runtime_apply_activation_calls += 1;
     const rc = termite_metal_decode_runtime_ffn_gelu_backward_output_f32_device(
@@ -9265,15 +9284,31 @@ pub fn decoderRuntimeLoraLinearBackwardF32Device(
     out_dim: usize,
     scale: f32,
 ) !?LoraLinearBackwardF32DeviceResult {
+    return decoderRuntimeLoraLinearBackwardF32DeviceInto(self, input, after_a, lora_b, output_grad, rows, in_dim, rank, out_dim, scale, null);
+}
+
+pub fn decoderRuntimeLoraLinearBackwardF32DeviceInto(
+    self: anytype,
+    input: MetalTensor,
+    after_a: MetalTensor,
+    lora_b: MetalTensor,
+    output_grad: MetalTensor,
+    rows: usize,
+    in_dim: usize,
+    rank: usize,
+    out_dim: usize,
+    scale: f32,
+    assigned: ?[3]MetalTensor,
+) !?LoraLinearBackwardF32DeviceResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!input.isDevice() or !after_a.isDevice() or !lora_b.isDevice() or !output_grad.isDevice()) return null;
     if (rows == 0 or in_dim == 0 or rank == 0 or out_dim == 0) return null;
     if (input.elemCount() != rows * in_dim or after_a.elemCount() != rows * rank) return null;
     if (lora_b.elemCount() != out_dim * rank or output_grad.elemCount() != rows * out_dim) return null;
-    var planes = try matrixOutputPlanes(runtime, 3, .{ .{ rows, rank }, .{ rank, in_dim }, .{ out_dim, rank } });
+    var planes = assigned orelse try matrixOutputPlanes(runtime, 3, .{ .{ rows, rank }, .{ rank, in_dim }, .{ out_dim, rank } });
     var published = false;
-    defer if (!published) for (&planes) |*plane| plane.deinit();
+    defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const grad_after_a, const grad_a, const grad_b = planes;
     const rc = if (rank == 1 and !getenvBool("TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED"))
         termite_metal_decode_runtime_lora_backward_rank1_f32_device(
@@ -9340,15 +9375,29 @@ pub fn decoderRuntimeLoraLinearBackwardBF32Device(
     out_dim: usize,
     scale: f32,
 ) !?LoraLinearBackwardBF32DeviceResult {
+    return decoderRuntimeLoraLinearBackwardBF32DeviceInto(self, after_a, lora_b, output_grad, rows, rank, out_dim, scale, null);
+}
+
+pub fn decoderRuntimeLoraLinearBackwardBF32DeviceInto(
+    self: anytype,
+    after_a: MetalTensor,
+    lora_b: MetalTensor,
+    output_grad: MetalTensor,
+    rows: usize,
+    rank: usize,
+    out_dim: usize,
+    scale: f32,
+    assigned: ?[2]MetalTensor,
+) !?LoraLinearBackwardBF32DeviceResult {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (!after_a.isDevice() or !lora_b.isDevice() or !output_grad.isDevice()) return null;
     if (rows == 0 or rank == 0 or out_dim == 0) return null;
     if (after_a.elemCount() != rows * rank) return null;
     if (lora_b.elemCount() != out_dim * rank or output_grad.elemCount() != rows * out_dim) return null;
-    var planes = try matrixOutputPlanes(runtime, 2, .{ .{ rows, rank }, .{ rank, out_dim } });
+    var planes = assigned orelse try matrixOutputPlanes(runtime, 2, .{ .{ rows, rank }, .{ rank, out_dim } });
     var published = false;
-    defer if (!published) for (&planes) |*plane| plane.deinit();
+    defer if (assigned == null and !published) for (&planes) |*plane| plane.deinit();
     const grad_after_a, const grad_b_transposed = planes;
     const rc = termite_metal_decode_runtime_lora_backward_b_f32_device(
         runtime,
@@ -21503,7 +21552,7 @@ pub extern fn termite_metal_decode_runtime_apply_layer_norm(
     output: [*c]f32,
 ) c_int;
 pub extern fn antfly_metal_layer_norm_buffers_ready(runtime: ?*RawMetalDecodeRuntime) c_int;
-extern fn antfly_metal_add_layer_norm_sum_buffers(
+pub extern fn antfly_metal_residual_layer_norm_buffers(
     runtime: ?*RawMetalDecodeRuntime,
     a: ?*anyopaque,
     a_offset: usize,
@@ -22657,6 +22706,28 @@ pub extern fn termite_metal_decode_runtime_apply_ple_residual_q8_0_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_quantized_ple_ready(runtime: ?*RawMetalDecodeRuntime, format: u32, gate: usize, projection: usize, norm: usize, rows: usize, hidden: usize, wide: usize) bool;
+pub extern fn antfly_metal_apply_quantized_ple_into(
+    runtime: ?*RawMetalDecodeRuntime,
+    format: u32,
+    hidden_handle: ?*anyopaque,
+    hidden_offset: usize,
+    ple_handle: ?*anyopaque,
+    ple_offset: usize,
+    gate_linear_slot: usize,
+    proj_linear_slot: usize,
+    post_norm_slot: usize,
+    rows: usize,
+    hidden_size: usize,
+    ple_hidden_size: usize,
+    eps: f32,
+    activation_kind: u32,
+    output_handle: ?*anyopaque,
+    output_offset: usize,
+    scratch_handle: ?*anyopaque,
+    scratch_offset: usize,
+    scratch_bytes: usize,
+) c_int;
 pub extern fn termite_metal_decode_runtime_apply_ple_residual_quantized_device(
     runtime: ?*RawMetalDecodeRuntime,
     format: u32,
@@ -22837,6 +22908,7 @@ pub extern fn termite_metal_decode_runtime_apply_gelu_backward_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_training_ffn_ready(runtime: ?*RawMetalDecodeRuntime, forward: bool, first_k: usize, second_k: usize, compact: bool) bool;
 pub extern fn termite_metal_decode_runtime_ffn_gelu_backward_chain_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     first_lhs_handle: ?*anyopaque,
@@ -23403,6 +23475,10 @@ pub extern fn termite_metal_decode_runtime_dot_general_rank1_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub extern fn antfly_metal_residual_layer_norm_available(runtime: ?*RawMetalDecodeRuntime, publish_sum: bool) bool;
+
+pub extern fn antfly_metal_lora_branch_available(runtime: ?*RawMetalDecodeRuntime, mask: bool, scale: bool) bool;
+
 pub extern fn termite_metal_decode_runtime_lora_linear_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
@@ -23425,6 +23501,11 @@ pub extern fn termite_metal_decode_runtime_lora_linear_f32_device(
     output_handle: ?*anyopaque,
     output_offset: usize,
 ) c_int;
+pub fn loraGradientReady(self: anytype, rank: usize, b_only: bool, transpose: bool) bool {
+    const fused = rank == 1 and !getenvBool("TERMITE_METAL_DISABLE_LORA_BACKWARD_RANK1_FUSED");
+    return antfly_metal_lora_gradient_ready(self.raw_decode_runtime, fused, b_only, transpose);
+}
+extern fn antfly_metal_lora_gradient_ready(runtime: ?*RawMetalDecodeRuntime, rank1: bool, b_only: bool, transpose: bool) bool;
 pub extern fn termite_metal_decode_runtime_lora_backward_f32_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
@@ -23733,6 +23814,8 @@ pub extern fn termite_metal_decode_runtime_layer_norm_backward_f32(
     hidden_size: usize,
     eps: f32,
 ) c_int;
+pub extern fn antfly_metal_rms_residual_available(runtime: ?*RawMetalDecodeRuntime, rows: usize) bool;
+pub extern fn antfly_metal_rms_residual_buffers(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, weight: ?*anyopaque, weight_offset: usize, residual: ?*anyopaque, residual_offset: usize, rows: usize, dim: usize, eps: f32, output: ?*anyopaque, output_offset: usize) c_int;
 pub extern fn termite_metal_decode_runtime_apply_rms_norm_add_device(
     runtime: ?*RawMetalDecodeRuntime,
     input_handle: ?*anyopaque,
@@ -26379,6 +26462,7 @@ pub fn clearRawLayerNormSlot(self: anytype, slot: usize) void {
 }
 
 pub fn releaseRawRmsNormSlot(self: anytype, slot: usize) void {
+    if (comptime @hasDecl(@TypeOf(self.*), "privateDeclarationPinned")) if (self.privateDeclarationPinned(.rms_norm, slot)) return;
     if (comptime @hasDecl(@TypeOf(self.*), "replacePrivateSlotDeclaration")) self.replacePrivateSlotDeclaration(.rms_norm, slot);
     if (self.raw_decode_runtime) |runtime| {
         _ = termite_metal_decode_runtime_clear_rms_norm_slot(runtime, slot);
@@ -26387,6 +26471,7 @@ pub fn releaseRawRmsNormSlot(self: anytype, slot: usize) void {
 }
 
 pub fn clearRawRmsNormSlot(self: anytype, slot: usize) void {
+    if (comptime @hasDecl(@TypeOf(self.*), "privateDeclarationPinned")) if (self.privateDeclarationPinned(.rms_norm, slot)) return;
     releaseRawRmsNormSlot(self, slot);
     self.raw_rms_norm_slot_weights[slot] = null;
     self.raw_rms_norm_slot_hidden_sizes[slot] = 0;
@@ -40225,6 +40310,36 @@ test "metal native PLE residual q4_0 single row matches batched last row" {
     try std.testing.expect(ensureQuantizedRuntimeLinearSlotPrepared(&provider, 0, hidden_size, ple_hidden_size) == .q4_0);
     try std.testing.expect(ensureQuantizedRuntimeLinearSlotPrepared(&provider, 1, ple_hidden_size, hidden_size) == .q4_0);
 
+    const guard = 16;
+    const scratch_words = 2 * rows * @max(hidden_size, ple_hidden_size);
+    const sentinels: [scratch_words + 2 * guard]f32 = @splat(-91);
+    var arena = try testDeviceTensorFromSlice(runtime, &sentinels, &.{sentinels.len});
+    defer arena.deinit();
+    const output_words = rows * hidden_size;
+    const destination: [output_words + 2 * guard]f32 = @splat(-37);
+    var assigned = try testDeviceTensorFromSlice(runtime, &destination, &.{destination.len});
+    defer assigned.deinit();
+    const before_assigned = runtimeMemorySnapshot(runtime);
+    try std.testing.expect(antfly_metal_quantized_ple_ready(runtime, @backingInt(MetalQuantFormat.q4_0), 0, 1, 0, rows, hidden_size, ple_hidden_size));
+    const norm_epoch = provider.privateSlotDeclaration(.rms_norm, 0);
+    {
+        const pin = try provider.pinPrivateRmsNormDeclaration(0, norm_epoch);
+        defer pin.release();
+        clearRawRmsNormSlot(&provider, 0);
+        try std.testing.expect(pin.valid());
+        try std.testing.expect(rawRmsNormSlotPrepared(&provider, 0));
+        try std.testing.expectEqual(@as(c_int, -13), antfly_metal_apply_quantized_ple_into(runtime, @backingInt(MetalQuantFormat.q4_0), hidden.deviceHandle(), hidden.deviceByteOffset(), ple.deviceHandle(), ple.deviceByteOffset(), 0, 1, 0, rows, hidden_size, ple_hidden_size, 1e-5, @backingInt(ops.DecoderRuntimeActivationKind.gelu), assigned.deviceHandle(), guard * 4, arena.deviceHandle(), guard * 4, scratch_words * 4 - 1));
+        try std.testing.expectEqual(@as(c_int, 0), antfly_metal_apply_quantized_ple_into(runtime, @backingInt(MetalQuantFormat.q4_0), hidden.deviceHandle(), hidden.deviceByteOffset(), ple.deviceHandle(), ple.deviceByteOffset(), 0, 1, 0, rows, hidden_size, ple_hidden_size, 1e-5, @backingInt(ops.DecoderRuntimeActivationKind.gelu), assigned.deviceHandle(), guard * 4, arena.deviceHandle(), guard * 4, scratch_words * 4));
+    }
+    const after_assigned = runtimeMemorySnapshot(runtime);
+    try std.testing.expectEqual(before_assigned.graph_plan_slots, after_assigned.graph_plan_slots);
+    try std.testing.expectEqual(before_assigned.graph_plan_bytes, after_assigned.graph_plan_bytes);
+    var arena_read = try arena.readView();
+    defer arena_read.deinit();
+    const scratch_values = try tensorHostSlice(&arena_read);
+    try std.testing.expectEqualSlices(f32, sentinels[0..guard], scratch_values[0..guard]);
+    try std.testing.expectEqualSlices(f32, sentinels[0..guard], scratch_values[guard + scratch_words ..]);
+
     const before_default = runtimeMemorySnapshot(runtime);
     var batched = (try decoderRuntimeApplyPleResidualDevice(&provider, .{
         .hidden = hidden,
@@ -40239,6 +40354,14 @@ test "metal native PLE residual q4_0 single row matches batched last row" {
     })) orelse return error.UnexpectedNull;
     defer batched.deinit();
     try std.testing.expect(batched.isDevice());
+    var assigned_read = try assigned.readView();
+    defer assigned_read.deinit();
+    const written = try tensorHostSlice(&assigned_read);
+    var original_read = try batched.readView();
+    defer original_read.deinit();
+    try std.testing.expectEqualSlices(f32, destination[0..guard], written[0..guard]);
+    try std.testing.expectEqualSlices(f32, destination[0..guard], written[guard + output_words ..]);
+    try std.testing.expectEqualSlices(f32, try tensorHostSlice(&original_read), written[guard..][0..output_words]);
     var single = (try decoderRuntimeApplyPleResidualDevice(&provider, .{
         .hidden = hidden_single,
         .ple = ple_single,

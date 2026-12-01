@@ -9548,6 +9548,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (prior) |entry| if ((parameterCacheReusable(key.weight_value)) or (preparation_scope != 0 and entry.preparation_scope == preparation_scope)) return entry.slot;
         const slot = if (prior) |entry| entry.slot else self.nextFreeDynamicRmsNormSlot() orelse return null;
         if (prior != null) {
+            if (self.provider_impl.privateDeclarationPinned(.rms_norm, slot)) return null;
             try self.prepareSlotMutation();
             metal_runtime.clearRawRmsNormSlot(self.provider_impl, slot);
         }
@@ -11920,6 +11921,12 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     const owned_payload_services: @import("kernel_backend.zig").OwnedPayloadServices = .{ .frameDecline = if (build_options.enable_metal) @import("../graph/metal_partition_executor.zig").preparedFrameDecline else null, .accepts = acceptsPhysicalImplementation, .available = ownedPayloadAvailable, .input = ownedPayloadInput, .route = ownedPayloadRoute, .region = ownedPayloadRegion };
     fn ownedPayloadRegion(ctx: *anyopaque, owned: *const @import("../execution/region_route.zig").Owned) bool {
         if (owned.implementation.context != ctx or !acceptsPhysicalImplementation(owned.implementation.table)) return false;
+        if (owned.vtable == &RmsResidualRegion.table) return RmsResidualRegion.attests(ctx, owned);
+        if (owned.vtable == &QuantizedPleRegion.table) return QuantizedPleRegion.attests(ctx, owned, null);
+        if (owned.vtable == &AdapterNormRegion.table) return AdapterNormRegion.attests(ctx, owned);
+        if (owned.vtable == &AdapterRegion.table) return AdapterRegion.attests(ctx, owned);
+        if (owned.vtable == &AdapterGradientRegion.table) return AdapterGradientRegion.attests(ctx, owned);
+        if (owned.vtable == &TrainingFfnRegion.table) return TrainingFfnRegion.attests(ctx, owned);
         if (owned.vtable == &DenseFusedRegion.table) return DenseFusedRegion.attests(ctx, owned);
         if (owned.vtable == &TransposedRightDotRegion.table) return TransposedRightDotRegion.attests(ctx, owned);
         if (owned.vtable != &DenseProjectionRegion.table and owned.vtable != &DenseProjectionRegion.cache_row_table) return false;
@@ -12117,12 +12124,27 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return tensor.physicalLease();
     }
 
+    /// A retained named GGUF source certifies the packed slot's input identity.
+    /// It is never exposed as an activation or as a dense host plane.
+    fn namedQuantizedSource(self: *MetalCompute, value: CT) bool {
+        const buf = toBuf(value);
+        const name = buf.weight_handle_name orelse return false;
+        if (self.weight_handles.get(name) != value or buf.weight_handle_refs == 0 or buf.mutable_state or !buf.owns_lazy_pin) return false;
+        const entry = buf.lazy_entry orelse return false;
+        self.data.prefetch.lock();
+        defer self.data.prefetch.unlock();
+        const storage = if (entry.quantized_storage) |*quant| quant else return false;
+        return entry.pin_count != 0 and buf.quantized_storage == storage and parameterCacheReusable(parameterIdentity(buf));
+    }
+
     fn retainImmutableTensorOp(ctx: *anyopaque, value: CT) !?CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const source = toBuf(value);
         if (source.metal_tensor == null) {
             // Retain the actual named model pin without uploading a copy.
-            _ = denseDecoderHeldWeight(ctx, self.data, value, null) catch return null;
+            if (!self.namedQuantizedSource(value)) {
+                _ = denseDecoderHeldWeight(ctx, self.data, value, null) catch return null;
+            }
             source.weight_handle_refs = try std.math.add(usize, source.weight_handle_refs, 1);
             return value;
         }
@@ -12171,6 +12193,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     fn ordinaryProjectionSourceReusable(self: *MetalCompute, weight: CT, key: DynamicLinearSlotKey) bool {
         return parameterCacheReusable(key.weight_value) and parameterCacheReusable(key.bias_value) and
             !(self.require_f32_linears and self.shared_provider_lease_io != null and toBuf(weight).lazy_entry != null);
+    }
+
+    pub fn attestsFramePair(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, pair: @import("../execution/region_schedule.zig").DispatchRequirement.Pair, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
+        if (owned.implementation.context != backend.ptr or owned.implementation.table != backend.vtable or !acceptsPhysicalImplementation(backend.vtable) or
+            owned.vtable != &DenseProjectionRegion.table or !std.mem.eql(ml.graph.NodeId, owned.covered_nodes, &pair.outputs)) return false;
+        const self: *const DenseProjectionRegion = @ptrCast(@alignCast(owned.context));
+        if (self.count != 2 or self.frame_program != graph or self.input_count != 3 or self.inputs[0] != pair.input) return false;
+        for (pair.outputs, pair.weights, self.linears[0..2], 0..) |output, weight, *linear, i| {
+            if (self.outputs[i].node != output or self.inputs[i + 1] != weight or
+                !attestsOrdinaryLinearSlot(backend, linear, immutable.find(weight) orelse return false)) return false;
+        }
+        const first: *const PreparedDenseLinear = @ptrCast(@alignCast(self.linears[0].context));
+        return (self.packed_request != null) == (first.descriptor.operation.linear.rows > 1);
     }
 
     pub fn attestsFrameQkv(backend: ops.ComputeBackend, graph: *const ml.graph.Graph, owned: *const @import("../execution/region_route.zig").Owned, qkv: @import("../execution/region_schedule.zig").DispatchRequirement.Qkv, immutable: *const @import("../execution/prepared_routes.zig").ImmutableBindings) bool {
@@ -12988,6 +13023,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         compute: *MetalCompute,
         entries: []Entry,
         packs: []Pack,
+        ple: []PleReadiness,
         fn matches(raw: *anyopaque) bool {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (!self.compute.projectionScopeValid()) return false;
@@ -12996,6 +13032,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 if (slot != entry.slot) return false;
                 if (slot) |value| if (self.compute.provider_impl.privateSlotDeclaration(.linear, value) != entry.declaration) return false;
             }
+            for (self.ple) |*watch| if (!std.meta.eql(watch.state, watch.current(self.compute))) return false;
             for (self.packs) |pack| if (self.compute.hasInstalledProjectionPack(pack.request) != pack.available) return false;
             return true;
         }
@@ -13006,6 +13043,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.allocator.free(self.entries);
             self.allocator.free(self.packs);
+            self.allocator.free(self.ple);
             self.allocator.destroy(self);
         }
         const table: region.SelectionDependency.VTable = .{ .matches = matches, .validate = validate, .deinit = @This().deinit };
@@ -13150,6 +13188,182 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             },
             .unknown => return false,
         }
+    }
+
+    const TrainingRegionBackend = struct {
+        pub const Compute = MetalCompute;
+        pub const accepts = acceptsDenseRegionInput;
+        pub const tensor = denseDeviceF32;
+        pub const overlap = projectionRangesOverlap;
+        pub const validateOutput = validateProjectionOutput;
+        pub const validateWorkspace = validateRegionWorkspace;
+        pub const prepareLinear = PreparedDenseLinear.prepareRegion;
+        const route = @import("../execution/kernel_route.zig");
+        pub fn slot(owned: route.Owned) usize {
+            const linear: *PreparedDenseLinear = @ptrCast(@alignCast(owned.context));
+            return linear.slot;
+        }
+        pub fn ready(compute: *MetalCompute, owned: *const route.Owned) bool {
+            const linear: *PreparedDenseLinear = @ptrCast(@alignCast(owned.context));
+            return linear.pinValid() and PreparedDenseLinear.belongs(compute, owned);
+        }
+        pub fn matchesLinear(compute: *MetalCompute, owned: route.Owned, inputs: []const route.Binding) bool {
+            const linear: *PreparedDenseLinear = @ptrCast(@alignCast(owned.context));
+            const key = PreparedDenseLinear.bindingKey(compute, &linear.descriptor, inputs) orelse return false;
+            return std.meta.eql(key, linear.key);
+        }
+    };
+    const TrainingFfnRegion = @import("metal_training_ffn_region.zig").Owner(TrainingRegionBackend, @import("../execution/metal_training_ffn.zig").Plan);
+    const AdapterGradientRegion = @import("metal_training_ffn_region.zig").Owner(TrainingRegionBackend, @import("../execution/metal_adapter_gradient.zig").Plan);
+
+    pub fn attestsAdapterGradient(backend: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, plan: @import("../execution/metal_adapter_gradient.zig").Plan) bool {
+        if (!AdapterGradientRegion.attests(backend.ptr, owned)) return false;
+        const owner: *const AdapterGradientRegion = @ptrCast(@alignCast(owned.context));
+        return std.meta.eql(owner.plan, plan);
+    }
+
+    pub fn attestsTrainingFfn(backend: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, plan: @import("../execution/metal_training_ffn.zig").Plan) bool {
+        if (!TrainingFfnRegion.attests(backend.ptr, owned)) return false;
+        const owner: *const TrainingFfnRegion = @ptrCast(@alignCast(owned.context));
+        return std.meta.eql(owner.plan, plan);
+    }
+
+    const PleReadiness = struct {
+        gates: [2]DynamicLinearSlotKey,
+        norm: DynamicRmsNormSlotKey,
+        state: State,
+        const State = struct {
+            declarations: [3]?CachedPreparedSlot = @splat(null),
+            formats: [2]?metal_command_planner.QuantMatmulFormat = @splat(null),
+        };
+        fn current(self: *const @This(), compute: *MetalCompute) State {
+            var result = State{};
+            for (self.gates, 0..) |key, i| {
+                const entry = compute.dynamic_linear_slots.get(key) orelse continue;
+                if (!entry.live(compute.provider_impl, .linear)) continue;
+                result.declarations[i] = entry;
+                result.formats[i] = compute.publishedLinearMatmulFormatForLinearSlot(entry.slot, key.in_dim, key.out_dim);
+            }
+            if (compute.dynamic_rms_norm_slots.get(self.norm)) |entry| {
+                if (entry.live(compute.provider_impl, .rms_norm)) result.declarations[2] = entry;
+            }
+            return result;
+        }
+        pub fn fromSources(compute: *MetalCompute, sources: [3]CT, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Ple) ?@This() {
+            var result: @This() = .{ .gates = undefined, .norm = dynamicRmsNormSlotKey(sources[2], spec.hidden_size), .state = .{} };
+            if (!parameterCacheReusable(result.norm.weight_value)) return null;
+            for (sources[0..2], [_]usize{ spec.hidden_size, spec.ple_hidden_size }, [_]usize{ spec.ple_hidden_size, spec.hidden_size }, &result.gates) |source, in_dim, out_dim, *key| {
+                const storage = toBuf(source).quantized_storage orelse return null;
+                if (!compute.namedQuantizedSource(source) or storage.shape.len != 2 or storage.shape[0] != out_dim or storage.shape[1] != in_dim) return null;
+                key.* = quantizedStorageLinearSlotKey(source, in_dim, out_dim);
+                key.bias_value = .{ .value = 0, .version = 0 };
+            }
+            result.state = result.current(compute);
+            return result;
+        }
+    };
+    const QuantizedPlePins = struct {
+        sources: [3]CT,
+        versions: [3]ParameterIdentity,
+        declarations: [3]MetalNativeProvider.PrivateDeclarationPin,
+        payloads: [2]?@import("../backends/prepared_slot_owner.zig").Owner.Pin,
+        format: metal_runtime.MetalQuantFormat,
+
+        pub fn matchesSource(self: *const @This(), index: usize, actual: CT) bool {
+            if (!std.meta.eql(parameterIdentity(toBuf(actual)) orelse return false, self.versions[index])) return false;
+            return if (index < 2) actual == self.sources[index] else dynamicLinearDenseBufferKey(toBuf(actual)) == dynamicLinearDenseBufferKey(toBuf(self.sources[index]));
+        }
+        pub fn valid(self: *const @This()) bool {
+            for (self.sources, self.versions, self.declarations) |source, expected, declaration| {
+                if (!declaration.valid() or !std.meta.eql(parameterIdentity(toBuf(source)) orelse return false, expected)) return false;
+            }
+            for (self.payloads) |maybe| if (maybe) |payload| if (!payload.valid()) return false;
+            return true;
+        }
+        pub fn release(self: *const @This()) void {
+            for (self.declarations) |declaration| declaration.release();
+            for (self.payloads) |maybe| if (maybe) |payload| payload.release();
+        }
+        pub fn prepare(compute: *MetalCompute, sources: [3]CT, watch: PleReadiness, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Ple) !?@This() {
+            if (!compute.ownsMetadataIndex()) return null;
+            var pins: @This() = undefined;
+            pins.sources = sources;
+            pins.payloads = @splat(null);
+            for (sources, &pins.versions) |source, *version| {
+                version.* = parameterIdentity(toBuf(source)) orelse return null;
+                if (!parameterCacheReusable(version.*)) return null;
+            }
+            var count: usize = 0;
+            var installed = false;
+            defer if (!installed) {
+                for (pins.declarations[0..count]) |decl| decl.release();
+                for (pins.payloads) |maybe| if (maybe) |payload| payload.release();
+            };
+            const provider = compute.provider_impl;
+            for (watch.state.declarations[0..2], watch.state.formats, 0..) |entry, published, i| {
+                const declared = entry orelse return null;
+                const format: metal_runtime.MetalQuantFormat = switch (published orelse return null) {
+                    .q4_0 => .q4_0,
+                    .q4_k => .q4_k,
+                    .q8_0 => .q8_0,
+                    else => return null,
+                };
+                if (i == 0) pins.format = format else if (pins.format != format) return null;
+                pins.payloads[i] = provider.pinLinearSlotForPersistentUseWithIndexHeld(declared.slot) catch return null;
+                pins.declarations[i] = (if (pins.payloads[i]) |payload|
+                    provider.pinCachedLinearDeclarationWithIndexHeld(declared.slot, declared.declaration_id, payload)
+                else
+                    provider.pinPrivateLinearDeclaration(declared.slot, declared.declaration_id)) catch return null;
+                count += 1;
+            }
+            const norm = watch.state.declarations[2] orelse return null;
+            pins.declarations[2] = provider.pinPrivateRmsNormDeclaration(norm.slot, norm.declaration_id) catch return null;
+            count += 1;
+            if (!metal_runtime.antfly_metal_quantized_ple_ready(provider.raw_decode_runtime, @backingInt(pins.format), pins.declarations[0].slot, pins.declarations[1].slot, norm.slot, spec.rows, spec.hidden_size, spec.ple_hidden_size)) return null;
+            installed = true;
+            return pins;
+        }
+    };
+    const QuantizedPleRegion = @import("metal_quantized_ple_region.zig").Owner(struct {
+        pub const Compute = MetalCompute;
+        pub const Pins = QuantizedPlePins;
+        pub const Watch = PleReadiness;
+        pub const accepts = acceptsDenseRegionInput;
+        pub const dense = denseDeviceF32;
+        pub const validateOutput = validateProjectionOutput;
+        pub const validateWorkspace = validateRegionWorkspace;
+        pub const overlap = projectionRangesOverlap;
+    });
+    pub fn attestsQuantizedPle(backend: ops.ComputeBackend, owner: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Ple) bool {
+        return owner.implementation.table == backend.vtable and owner.implementation.context == backend.ptr and QuantizedPleRegion.attests(backend.ptr, owner, spec);
+    }
+
+    const AdapterBackend = struct {
+        pub const Compute = MetalCompute;
+        pub const dense = MetalCompute.denseDeviceF32;
+        pub const accepts = MetalCompute.acceptsDenseRegionInput;
+        pub const validateOutput = MetalCompute.validateProjectionOutput;
+        pub const validateScratch = MetalCompute.validateRegionWorkspace;
+        pub const overlap = MetalCompute.projectionRangesOverlap;
+    };
+
+    const AdapterRegion = @import("metal_adapter_region.zig").Owner(AdapterBackend);
+    const RmsResidualRegion = @import("metal_rms_residual_region.zig").Owner(AdapterBackend);
+    pub fn attestsFrameRmsResidual(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.RmsResidual) bool {
+        if (owned.implementation.context != target.ptr or owned.implementation.table != target.vtable or !RmsResidualRegion.attests(target.ptr, owned)) return false;
+        const selected: *const RmsResidualRegion = @ptrCast(@alignCast(owned.context));
+        return std.meta.eql(selected.spec, spec);
+    }
+    const AdapterNormRegion = @import("metal_adapter_region.zig").ResidualNormOwner(AdapterBackend);
+
+    pub fn attestsFrameAdapterNorm(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.ResidualNorm) bool {
+        return owned.implementation.context == target.ptr and owned.implementation.table == target.vtable and AdapterNormRegion.attests(target.ptr, owned) and
+            std.meta.eql(AdapterNormRegion.fromOwner(owned).spec, spec);
+    }
+
+    pub fn attestsFrameAdapter(target: ops.ComputeBackend, owned: *const @import("../execution/region_route.zig").Owned, spec: @import("../execution/region_schedule.zig").DispatchRequirement.Adapter) bool {
+        return owned.implementation.context == target.ptr and owned.implementation.table == target.vtable and AdapterRegion.attests(target.ptr, owned) and
+            std.meta.eql(AdapterRegion.fromOwner(owned).spec, spec);
     }
 
     const DenseFusedRegion = struct {
@@ -13700,6 +13914,18 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var local: ?schedule.DeferralAnalysis = null;
         defer if (local) |analysis| analysis.deinit(request.allocator);
         groups: for (request.dispatch_requirements) |requirement| {
+            if (requirement == .dense_pair) {
+                const pair = requirement.dense_pair;
+                if (!schedule.isPartitionMember(pair.outputs[0], request.partition_nodes, positions) or !schedule.isPartitionMember(pair.outputs[1], request.partition_nodes, positions)) continue;
+                const head = ops.kernel_descriptor.pairedProjection(request.graph, pair.outputs[0], pair.outputs[1]) orelse continue;
+                if (head.input != pair.input or !std.mem.eql(ml.graph.NodeId, head.weights[0..2], &pair.weights)) continue;
+                if (try prepareProjectionOwner(self, request, &head, &pair.outputs, positions, null, watches)) |owner| {
+                    var owned = owner;
+                    errdefer owned.deinit();
+                    try result.append(request.allocator, owned);
+                }
+                continue;
+            }
             if (requirement != .qkv or requirement.qkv.intermediates == null) continue;
             const qkv = requirement.qkv;
             const slice = request.graph.node(qkv.outputs[0]);
@@ -13757,6 +13983,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var result: std.ArrayList(region.Owned) = .empty;
         defer result.deinit(request.allocator);
         errdefer for (result.items) |*owner| owner.deinit();
+        var ple_watches: std.ArrayList(PleReadiness) = .empty;
+        defer ple_watches.deinit(request.allocator);
+        if (ordinary) {
+            try AdapterRegion.append(self, request, positions, &result);
+            try QuantizedPleRegion.append(self, request, positions, &result, &ple_watches);
+            try RmsResidualRegion.append(self, request, positions, &result);
+            try AdapterNormRegion.append(self, request, positions, &result);
+            try TrainingFfnRegion.append(self, request, positions, &result);
+            try AdapterGradientRegion.append(self, request, positions, &result);
+        }
+        const priority_owners = result.items.len;
         if (ordinary) {
             try DenseFusedRegion.append(self, request, positions, &result);
             try TransposedRightDotRegion.append(self, request, positions, &result);
@@ -13886,6 +14123,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             transferred = true;
             cursor = member_positions[count - 1] + 1;
         }
+        // A selected authored schedule already owns its interior dots and projections.
+        var candidate_index = priority_owners;
+        while (candidate_index < result.items.len) {
+            const candidate = result.items[candidate_index];
+            const overlaps = overlap: {
+                for (result.items[0..priority_owners]) |prior| {
+                    for (candidate.covered_nodes) |node| if (std.mem.indexOfScalar(ml.graph.NodeId, prior.covered_nodes, node) != null) break :overlap true;
+                }
+                break :overlap false;
+            };
+            if (overlaps) {
+                var removed = result.orderedRemove(candidate_index);
+                removed.deinit();
+            } else candidate_index += 1;
+        }
         // This synchronous execution profile is installed only for a fully
         // covered numerical partition. Missing/cold slot or layout readiness
         // selects the unchanged compatibility variant BEFORE recoloring.
@@ -13912,7 +14164,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         errdefer request.allocator.free(entries);
         const pack_dependencies = try packs.toOwnedSlice(request.allocator);
         errdefer request.allocator.free(pack_dependencies);
-        dependency.* = .{ .allocator = request.allocator, .compute = self, .entries = entries, .packs = pack_dependencies };
+        const ple = try ple_watches.toOwnedSlice(request.allocator);
+        errdefer request.allocator.free(ple);
+        dependency.* = .{ .allocator = request.allocator, .compute = self, .entries = entries, .packs = pack_dependencies, .ple = ple };
         return .{ .allocator = request.allocator, .items = try result.toOwnedSlice(request.allocator), .dependency = .{ .context = dependency, .vtable = &DenseRegionReadiness.table } };
     }
 
@@ -13973,15 +14227,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     /// The canonical executor supplies the Q/K/V order. Collect under its
     /// metadata authority, then fund only missing packs after leaving the lane.
     pub fn collectColdFramePacks(cb: *const ops.ComputeBackend, graph: *const ml.graph.Graph, pool: *const @import("../execution/physical_buffers.zig").Pool, allocator: std.mem.Allocator, cold: *std.ArrayList(ProjectionPack.Request)) !void {
-        if (!acceptsPhysicalImplementation(cb.vtable) or !pool.metal_frame_dispatch or pool.coverage_graph != graph or
-            platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) return;
+        if (!acceptsPhysicalImplementation(cb.vtable) or !pool.metal_frame_dispatch or pool.coverage_graph != graph) return;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.ownsMetadataIndex() or !DenseProjectionProfile.noFrame(self)) return;
         const immutable = pool.immutable_bindings orelse return;
         groups: for (pool.metal_dispatch_requirements) |requirement| {
-            if (requirement != .qkv) continue;
+            if (requirement != .qkv and requirement != .dense_pair) continue;
+            if (requirement == .qkv and platform.env.getenvBool("TERMITE_METAL_DISABLE_DENSE_QKV_PACKED")) continue;
+            const outputs: []const ml.graph.NodeId = if (requirement == .dense_pair) &requirement.dense_pair.outputs else &requirement.qkv.outputs;
+            const weights: []const ml.graph.NodeId = if (requirement == .dense_pair) &requirement.dense_pair.weights else &requirement.qkv.weights;
             var members: [3]ProjectionPackSlot = undefined;
-            for (requirement.qkv.outputs, requirement.qkv.weights, &members) |id, weight, *member| {
+            for (outputs, weights, members[0..outputs.len]) |id, weight, *member| {
                 const output = graph.node(id).output_shape;
                 const source = graph.node(weight).output_shape;
                 if (output.dtype != .f32 or source.dtype != .f32 or output.rank() != 2 or source.rank() != 2 or
@@ -13989,7 +14245,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 const linear = try ops.kernel_descriptor.Linear.init(@intCast(output.dim(0)), @intCast(source.dim(1)), @intCast(output.dim(1)), false);
                 member.* = self.projectionMember(immutable, weight, null, linear, true) orelse continue :groups;
             }
-            const request = self.availableProjectionPack(&members) orelse continue;
+            const request = self.availableProjectionPack(members[0..outputs.len]) orelse continue;
             if (self.hasInstalledProjectionPack(request)) continue;
             for (cold.items) |prior| if (std.meta.eql(prior, request)) continue :groups;
             try cold.append(allocator, request);
@@ -58377,6 +58633,129 @@ const AssignedPackedFixture = struct {
         }
     }
 };
+test "Metal owned dense PLE keeps both projection slots and fused RMS residual on assigned outputs" {
+    const Case = struct {
+        const names = [_][]const u8{ "model.layers.0.ple.gate_proj.weight", "model.layers.0.ple.down_proj.weight", "model.layers.0.ple.post_norm.weight" };
+        const h = 64;
+        const wide = 32;
+        const dims = [_][]const i64{ &.{ wide, h }, &.{ h, wide }, &.{h} };
+        fn populate(store: *@import("native_compute.zig").WeightStore) !void {
+            for (names, dims, [_]f32{ 0.5, 0.25, 1 }) |name, shape, value| try @import("media_residency_test.zig").putWeight(store, name, shape, value);
+        }
+        fn checkDense(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            for ([_]usize{ 1, 2 }) |rows| try run(cb, rows, false);
+        }
+        fn checkQuantized(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+            const Storage = struct {
+                fn blocks(comptime value: f16) [h * wide / 32 * 34]u8 {
+                    @setEvalBranchQuota(10000);
+                    var bytes: [h * wide / 32 * 34]u8 = @splat(1);
+                    for (0..h * wide / 32) |block| std.mem.writeInt(u16, bytes[block * 34 ..][0..2], @bitCast(value), .little);
+                    return bytes;
+                }
+                const gate = blocks(0.5);
+                const projection = blocks(0.25);
+            };
+            for (names[0..2], dims[0..2], [_][]const u8{ &Storage.gate, &Storage.projection }) |name, shape, data| {
+                const entry = compute.data.lazy_weights.getPtr(name).?;
+                entry.quantized_storage = .{ .tensor_type = .{ .known = .Q8_0 }, .raw_bytes = data, .shape = shape, .raw_owned = false, .allocator = std.testing.allocator };
+            }
+            defer for (names[0..2]) |name| {
+                compute.data.lazy_weights.getPtr(name).?.quantized_storage = null;
+            };
+            for ([_]usize{ 1, 2 }) |rows| try run(cb, rows, true);
+        }
+        fn run(cb: ops.ComputeBackend, rows: usize, quantized: bool) !void {
+            const a = std.testing.allocator;
+            const interpreter = @import("../graph/interpreter.zig");
+            const route = @import("../execution/kernel_route.zig");
+            const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+            var g = ml.graph.Graph.init(a);
+            defer g.deinit();
+            var b = ml.graph.Builder.init(&g);
+            const x_shape = [_]i64{ @intCast(rows), h };
+            const p_shape = [_]i64{ @intCast(rows), wide };
+            const x = try b.parameter("hidden", ml.graph.Shape.init(.f32, &x_shape));
+            const ple = try b.parameter("ple", ml.graph.Shape.init(.f32, &p_shape));
+            var ids: [3]ml.graph.NodeId = undefined;
+            var weights: [3]CT = undefined;
+            var bindings: [3]route.InputBinding = undefined;
+            var runtime_inputs: [3]interpreter.RuntimeInput = undefined;
+            var live: usize = 0;
+            defer for (weights[0..live]) |w| cb.free(w);
+            for (names, dims, &ids, &weights, &bindings, &runtime_inputs, 0..) |name, dims_, *id, *w, *binding, *input, index| {
+                id.* = try b.parameter(name, ml.graph.Shape.init(.f32, dims_));
+                const weight = try cb.getWeight(name);
+                w.* = if (quantized and index < 2) weight else try cb.ensureDeviceResidentOwned(weight);
+                live += 1;
+                binding.* = .{ .node_id = id.*, .value = .{ .tensor = .{ .value = w.*, .implementation = .{ .context = cb.ptr, .table = cb.vtable } } } };
+                input.* = .{ .node_id = id.*, .value = w.*, .source_backend = &cb };
+            }
+            const gate = try b.linearNoBias(x, ids[0], @intCast(rows), h, wide);
+            const product = try b.elemMultiply(try b.gelu(gate), ple);
+            const projected = try b.linearNoBias(product, ids[1], @intCast(rows), wide, h);
+            const norm = try b.rmsNorm(projected, ids[2], h, 0.125);
+            const out = try b.add(norm, x);
+            try g.markOutput(out);
+            var analysis = try interpreter.CachedAnalysis.compute(a, &g);
+            defer analysis.deinit(a);
+            var executable = try @import("../execution/executable.zig").prepareAnalyzedGraph(a, &g, analysis, &cb, .partitioned, .{ .immutable_input_bindings = &bindings, .input_bindings = &runtime_inputs });
+            defer executable.deinit();
+            const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+            const facts = [_]route.InputBinding{
+                .{ .node_id = x, .value = .{ .imported_host = .{ .target = .metal, .logical = g.node(x).output_shape, .owned_ingress = true } } },
+                .{ .node_id = ple, .value = .{ .imported_host = .{ .target = .metal, .logical = g.node(ple).output_shape, .owned_ingress = true } } },
+            };
+            if (quantized and rows == 1) {
+                if (try pool.prepareRoutes(&facts)) |cold| {
+                    defer cold.release();
+                    try std.testing.expect(cold.pool.completeOwnedPayload() == null);
+                }
+            }
+            for (weights[0..2], [_]usize{ h, wide }, [_]usize{ wide, h }) |w, k, n| {
+                const zero = try compute.cachedZeroBiasBuf(n);
+                defer cb.free(zero);
+                const slot = (try compute.ensureDynamicLinearSlot(w, zero, k, n)) orelse return error.ExpectedPreparedLinear;
+                if (quantized) try std.testing.expectEqual(metal_runtime_mod.RawQuantizedRuntimeLinearKind.q8_0, metal_runtime_mod.ensureQuantizedRuntimeLinearSlotPrepared(compute.provider_impl, slot, k, n));
+            }
+            if (quantized) _ = (try compute.ensureDynamicRmsNormSlot(weights[2], h)) orelse return error.MissingPreparedNorm;
+            const selected = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
+            defer selected.release();
+            try std.testing.expect(selected.pool.completeOwnedPayload() != null);
+            const tail = selected.pool.regionForNode(out) orelse return error.MissingRmsResidualRegion;
+            try std.testing.expectEqual(tail, selected.pool.regionForNode(norm).?);
+            if (quantized) {
+                try std.testing.expectEqual(tail, selected.pool.regionForNode(gate).?);
+                try std.testing.expect(tail.owner.vtable == &MetalCompute.QuantizedPleRegion.table);
+                try std.testing.expectEqual(@as(usize, if (rows == 1) (h + wide) * 4 else rows * 2 * h * 4), tail.workspace_bytes);
+            } else try std.testing.expectEqual(@as(usize, 0), tail.workspace_bytes);
+            var claims = switch (try selected.claimRegions(a, null, &facts)) {
+                .ready => |owner| owner,
+                else => return error.MissingPreparedRegionClaims,
+            };
+            defer claims.releaseUnsubmitted();
+            var x_data: [2 * h]f32 = @splat(3);
+            @memset(x_data[h..], 2);
+            var p_data: [2 * wide]f32 = @splat(1);
+            @memset(p_data[wide..], 0.5);
+            const Tensor = @import("../backends/tensor.zig").Tensor;
+            const x_host = Tensor.borrowFloat32(a, "hidden", &x_shape, x_data[0 .. rows * h]);
+            const p_host = Tensor.borrowFloat32(a, "ple", &p_shape, p_data[0 .. rows * wide]);
+            var result = try executable.run(a, .{ .host_inputs = &.{ .{ .node_id = x, .value = &x_host }, .{ .node_id = ple, .value = &p_host } }, .runtime_inputs = &runtime_inputs, .prepared_routes = selected, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden });
+            defer result.deinit(&executable.runtime);
+            const got = try cb.toFloat32(result.outputs[0], a);
+            defer a.free(got);
+            for (got, 0..) |v, index| {
+                const projected_value: f32 = if (index < h) 768 else 256;
+                try std.testing.expectApproxEqAbs(x_data[index] + projected_value / @sqrt(projected_value * projected_value + 0.125), v, 0.0001);
+            }
+        }
+    };
+    try @import("media_residency_test.zig").onMetal(Case.populate, Case.checkDense);
+    try @import("media_residency_test.zig").onMetal(Case.populate, Case.checkQuantized);
+}
+
 test "Metal packed assigned pair and QKV preserve Native values actual output offsets and resident dispatch" {
     try @import("media_residency_test.zig").onMetal(AssignedPackedFixture.populate, AssignedPackedFixture.check);
 }
@@ -64258,4 +64637,451 @@ test "Metal audio optional clamp scratch preserves a fitting output bank and fun
     compute.audioUnpreparePlan(plan);
     try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
     try std.testing.expectEqual(metadata, cache.host_bytes);
+}
+
+test "complete Metal training frame assigns GELU and LayerNorm gradients and their reduction scratch" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const program_mod = @import("../execution/program.zig");
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    var context = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer context.deinit(a);
+    const cb = context.computeBackend();
+    var graph = ml.graph.Graph.init(a);
+    defer graph.deinit();
+    var builder = ml.graph.Builder.init(&graph);
+    const dims = [_][]const i64{ &.{ 2, 3 }, &.{3}, &.{3}, &.{ 2, 3 } };
+    const names = [_][]const u8{ "x", "gamma", "beta", "dy" };
+    const data = [_][]const f32{ &.{ 0, 0, 0, 0, 0, 0 }, &.{ 1, 2, 3 }, &.{ 0, 1, 2 }, &.{ 1, 1, 1, 2, 2, 2 } };
+    var nodes: [4]ml.graph.NodeId = undefined;
+    var declarations: [4]program_mod.Binding = undefined;
+    for (dims, names, &nodes, &declarations) |shape, name, *id, *decl| {
+        id.* = try builder.parameter(name, ml.graph.Shape.init(.f32, shape));
+        decl.* = .{ .name = name, .node_id = id.*, .kind = .input };
+    }
+    const norm = try graph.addNode(.{
+        .op = .{ .fused_layer_norm_backward = .{ .dim = 3, .eps = 0.25 } },
+        .inputs = nodes,
+        .num_inputs = 4,
+        .output_shape = ml.graph.Shape.init(.f32, &.{ 4, 3 }),
+    });
+    const gelu = try graph.addNode(.{
+        .op = .{ .fused_gelu_exact_backward = {} },
+        .inputs = .{ nodes[0], nodes[3], ml.graph.null_node, ml.graph.null_node },
+        .num_inputs = 2,
+        .output_shape = graph.node(nodes[0]).output_shape,
+    });
+    try graph.markOutput(norm);
+    try graph.markOutput(gelu);
+    var program = try program_mod.ModelProgram.initWithPipeline(a, &graph, &declarations, .cleanup);
+    defer program.deinit();
+    var executable = try @import("../execution/executable.zig").prepare(a, &program, &cb, .partitioned);
+    defer executable.deinit();
+    const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+    var facts: [4]@import("../execution/kernel_route.zig").InputBinding = undefined;
+    var values: [4]Tensor = undefined;
+    var inputs: [4]@import("../execution/host_ingress.zig").Input = undefined;
+    var count: usize = 0;
+    defer for (values[0..count]) |*value| value.deinit();
+    for (nodes, names, dims, data, &facts, &values, &inputs) |id, name, shape, payload, *fact, *value, *input| {
+        const mapped = program.id_map[id];
+        fact.* = .{ .node_id = mapped, .value = .{ .imported_host = .{ .target = .metal, .logical = program.graph.node(mapped).output_shape, .owned_ingress = true } } };
+        value.* = try Tensor.initFloat32(a, name, shape, payload);
+        count += 1;
+        input.* = .{ .node_id = mapped, .value = value };
+    }
+    const selected = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
+    defer selected.release();
+    try std.testing.expect(selected.pool.completeOwnedPayload() != null);
+    const installed = selected.pool.regionForNode(program.id_map[norm]) orelse return error.MissingNormGradientRegion;
+    try std.testing.expectEqual(@as(usize, 2 * 2 * @sizeOf(f32)), installed.workspace_bytes);
+    try std.testing.expect(installed.workspace_allocation != @import("../execution/buffer_plan.zig").invalid_allocation);
+    try std.testing.expect(selected.pool.preparedKernelRoute(program.id_map[gelu]) != null);
+    var claims = switch (try selected.claimRegions(a, null, &facts)) {
+        .ready => |owned| owned,
+        else => return error.MissingPreparedRegionClaims,
+    };
+    defer claims.releaseUnsubmitted();
+    var result = try executable.run(a, .{ .host_inputs = &inputs, .prepared_routes = selected, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
+    defer result.deinit(&executable.runtime);
+    try std.testing.expectEqual(@as(u64, 1), result.stats.runtime_region_plan_dispatches);
+    try std.testing.expectEqual(@as(u64, 1), result.stats.assigned_kernel_dispatches);
+    try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
+    const expected = [_][]const f32{ &.{ -2, 0, 2, -4, 0, 4, 0, 0, 0, 3, 3, 3 }, &.{ 0.5, 0.5, 0.5, 1, 1, 1 } };
+    for (result.outputs, expected) |out, want| {
+        const got = try cb.toFloat32(out, a);
+        defer a.free(got);
+        try std.testing.expectEqualSlices(f32, want, got);
+    }
+}
+
+test "complete Metal FFN gradient frame preserves compact and escaping intermediate outputs" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const Env = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    const a = std.testing.allocator;
+    const flag = "TERMITE_METAL_ENABLE_FFN_GELU_BACKWARD_RUNTIME_REGION";
+    const old = if (platform.env.getenv(flag)) |v| try a.dupeSentinel(u8, v, 0) else null;
+    defer if (old) |value| {
+        _ = Env.setenv(flag, value.ptr, 1);
+        a.free(value);
+    } else {
+        _ = Env.unsetenv(flag);
+    };
+    if (Env.setenv(flag, "1", 1) != 0) return error.TestEnvironmentUnavailable;
+    const prog = @import("../execution/program.zig");
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    var ctx = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer ctx.deinit(a);
+    const cb = ctx.computeBackend();
+    for ([_]bool{ false, true }) |publish_all| {
+        var g = ml.graph.Graph.init(a);
+        defer g.deinit();
+        var b = ml.graph.Builder.init(&g);
+        const shapes = [_][]const i64{ &.{ 2, 1 }, &.{ 1, 512 }, &.{ 2, 1 }, &.{ 1, 512 }, &.{ 2, 512 }, &.{ 2, 512 } };
+        const names = [_][]const u8{ "a", "ar", "b", "br", "x", "w" };
+        const constants = [_]f32{ 1, 2, 3, 4, 0, 1 };
+        var params: [6]ml.graph.NodeId = undefined;
+        var bindings: [6]prog.Binding = undefined;
+        for (shapes, names, &params, &bindings) |shape, name, *id, *binding| {
+            id.* = try b.parameter(name, ml.graph.Shape.init(.f32, shape));
+            binding.* = .{ .name = name, .node_id = id.*, .kind = .input };
+        }
+        const first = try b.matmul(params[0], params[1]);
+        const second = try b.matmul(params[2], params[3]);
+        const sum = try b.add(first, second);
+        const gradient = try g.addNode(.{ .op = .{ .fused_gelu_exact_backward = {} }, .inputs = .{ params[4], sum, ml.graph.null_node, ml.graph.null_node }, .num_inputs = 2, .output_shape = g.node(sum).output_shape });
+        const output = try b.matmul(gradient, try b.transpose(params[5], &.{ 1, 0 }));
+        const nodes = [_]ml.graph.NodeId{ first, second, sum, gradient, output };
+        if (publish_all) {
+            for (nodes) |node| try g.markOutput(node);
+        } else try g.markOutput(output);
+        var program = try prog.ModelProgram.initWithPipeline(a, &g, &bindings, .cleanup);
+        defer program.deinit();
+        var executable = try @import("../execution/executable.zig").prepare(a, &program, &cb, .partitioned);
+        defer executable.deinit();
+        const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+        var facts: [6]@import("../execution/kernel_route.zig").InputBinding = undefined;
+        var values: [6]Tensor = undefined;
+        var inputs: [6]@import("../execution/host_ingress.zig").Input = undefined;
+        var initialized: usize = 0;
+        defer for (values[0..initialized]) |*v| v.deinit();
+        for (params, names, shapes, constants, &facts, &values, &inputs) |id, name, shape, c, *fact, *value, *input| {
+            const mapped = program.id_map[id];
+            fact.* = .{ .node_id = mapped, .value = .{ .imported_host = .{ .target = .metal, .logical = program.graph.node(mapped).output_shape, .owned_ingress = true } } };
+            const payload = try a.alloc(f32, @intCast(shape[0] * shape[1]));
+            defer a.free(payload);
+            @memset(payload, c);
+            value.* = try Tensor.initFloat32(a, name, shape, payload);
+            initialized += 1;
+            input.* = .{ .node_id = mapped, .value = value };
+        }
+        const selected = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
+        defer selected.release();
+        const installed = selected.pool.regionForNode(program.id_map[first]) orelse return error.FfnGradientRegionMissing;
+        try std.testing.expect(selected.pool.completeOwnedPayload() != null);
+        try std.testing.expectEqual(@as(usize, if (publish_all) 5 else 1), installed.outputs.len);
+        try std.testing.expectEqual(@as(usize, if (publish_all) 0 else 2 * 2 * 512 * @sizeOf(f32)), installed.workspace_bytes);
+        var claims = switch (try selected.claimRegions(a, null, &facts)) {
+            .ready => |owned| owned,
+            else => return error.MissingPreparedRegionClaims,
+        };
+        defer claims.releaseUnsubmitted();
+        var result = try executable.run(a, .{ .host_inputs = &inputs, .prepared_routes = selected, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
+        defer result.deinit(&executable.runtime);
+        try std.testing.expectEqual(@as(u64, 1), result.stats.runtime_region_plan_dispatches);
+        try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
+        const want = [_]f32{ 2, 12, 14, 7, 3584 };
+        for (result.outputs, if (publish_all) want[0..] else want[4..]) |out, expected| {
+            const found = try cb.toFloat32(out, a);
+            defer a.free(found);
+            for (found) |element| try std.testing.expectEqual(expected, element);
+        }
+    }
+}
+
+test "complete Metal DeBERTa FFN frame publishes escaped activations through pinned projections" {
+    const Fixture = struct {
+        const names = [_][]const u8{ "encoder.layer.0.intermediate.dense.weight", "encoder.layer.0.intermediate.dense.bias", "encoder.layer.0.output.dense.weight", "encoder.layer.0.output.dense.bias" };
+        const shapes = [_][]const i64{ &.{ 8, 4 }, &.{8}, &.{ 4, 8 }, &.{4} };
+        fn populate(store: *@import("native_compute.zig").WeightStore) !void {
+            for (names, shapes, [_]f32{ 0.25, 0, 0.5, 0.25 }) |name, shape, fill| try @import("media_residency_test.zig").putWeight(store, name, shape, fill);
+        }
+        fn check(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            const Env = struct {
+                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+                extern "c" fn unsetenv([*:0]const u8) c_int;
+            };
+            const a = std.testing.allocator;
+            const flag = "TERMITE_METAL_ENABLE_DEBERTA_FFN_FORWARD_RUNTIME_REGION";
+            const previous = if (platform.env.getenv(flag)) |v| try a.dupeSentinel(u8, v, 0) else null;
+            defer if (previous) |v| {
+                _ = Env.setenv(flag, v.ptr, 1);
+                a.free(v);
+            } else {
+                _ = Env.unsetenv(flag);
+            };
+            if (Env.setenv(flag, "1", 1) != 0) return error.TestEnvironmentUnavailable;
+            const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+            var graph = ml.graph.Graph.init(a);
+            defer graph.deinit();
+            var b = ml.graph.Builder.init(&graph);
+            var ids: [5]ml.graph.NodeId = undefined;
+            var values: [5]CT = undefined;
+            var count: usize = 0;
+            defer for (values[0..count]) |val| cb.free(val);
+            ids[0] = try b.parameter("hidden", ml.graph.Shape.init(.f32, &.{ 1, 4 }));
+            values[0] = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 1, 1, 1 }, &.{ 1, 4 }));
+            count += 1;
+            for (names, shapes, ids[1..], values[1..]) |name, shape, *node, *val| {
+                node.* = try b.parameter(name, ml.graph.Shape.init(.f32, shape));
+                val.* = try cb.ensureDeviceResidentOwned(try cb.getWeight(name));
+                count += 1;
+            }
+            _ = (try compute.ensureDynamicLinearSlot(values[1], values[2], 4, 8)) orelse return error.MissingPreparedFfnSlot;
+            _ = (try compute.ensureDynamicLinearSlot(values[3], values[4], 8, 4)) orelse return error.MissingPreparedFfnSlot;
+            const first = try b.add(try b.matmul(ids[0], try b.transpose(ids[1], &.{ 1, 0 })), ids[2]);
+            const gelu = try b.geluExact(first);
+            const final = try b.add(try b.matmul(gelu, try b.transpose(ids[3], &.{ 1, 0 })), ids[4]);
+            try graph.markOutput(final);
+            try graph.markOutput(gelu);
+            const activated: [8]f32 = @splat(0.841344746);
+            const result: [4]f32 = @splat(3.61537898);
+            try PreparedDenseRegionFixture.runInstalled(cb, &graph, &ids, &values, &.{ &result, &activated }, false, true);
+        }
+    };
+    try @import("media_residency_test.zig").onMetal(Fixture.populate, Fixture.check);
+}
+
+test "complete Metal encoder adapter frame publishes low rank and residual planes on demand" {
+    const Fixture = struct {
+        const prefix = "encoder.layer.0.";
+        const names = [_][]const u8{
+            prefix ++ "intermediate.dense.weight",        prefix ++ "intermediate.dense.bias",
+            prefix ++ "intermediate.dense.lora_A.weight", prefix ++ "intermediate.dense.lora_B.weight",
+            prefix ++ "output.dense.weight",              prefix ++ "output.dense.bias",
+            prefix ++ "output.dense.lora_A.weight",       prefix ++ "output.dense.lora_B.weight",
+            prefix ++ "output.LayerNorm.weight",          prefix ++ "output.LayerNorm.bias",
+        };
+        const dims = [_][]const i64{ &.{ 8, 4 }, &.{8}, &.{ 1, 4 }, &.{ 8, 1 }, &.{ 4, 8 }, &.{4}, &.{ 1, 8 }, &.{ 4, 1 }, &.{4}, &.{4} };
+        fn populate(store: *@import("native_compute.zig").WeightStore) !void {
+            for (names, dims, [_]f32{ 0.25, 0, 1, 0.25, 0.5, 0.25, 0.5, 0.125, 1, 0.5 }) |name, shape, value|
+                try @import("media_residency_test.zig").putWeight(store, name, shape, value);
+        }
+        fn check(cb: ops.ComputeBackend, _: ops.ComputeBackend) !void {
+            const Env = struct {
+                extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+                extern "c" fn unsetenv([*:0]const u8) c_int;
+            };
+            const a = std.testing.allocator;
+            const flag = "TERMITE_METAL_ENABLE_DEBERTA_ENCODER_LAYER_LORA_REGION";
+            const previous = if (platform.env.getenv(flag)) |v| try a.dupeSentinel(u8, v, 0) else null;
+            defer if (previous) |v| {
+                _ = Env.setenv(flag, v.ptr, 1);
+                a.free(v);
+            } else {
+                _ = Env.unsetenv(flag);
+            };
+            if (Env.setenv(flag, "1", 1) != 0) return error.TestEnvironmentUnavailable;
+            for ([_]bool{ false, true }) |publish| {
+                try run(cb, publish, false);
+                try run(cb, publish, true);
+            }
+        }
+        fn run(cb: ops.ComputeBackend, publish: bool, decomposed: bool) !void {
+            const a = std.testing.allocator;
+            const interpreter = @import("../graph/interpreter.zig");
+            const route = @import("../execution/kernel_route.zig");
+            const compute: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+            var graph = ml.graph.Graph.init(a);
+            defer graph.deinit();
+            var b = ml.graph.Builder.init(&graph);
+            const row = ml.graph.Shape.init(.f32, &.{ 1, 4 });
+            const x = try b.parameter("hidden", row);
+            var ids: [names.len]ml.graph.NodeId = undefined;
+            var values: [names.len]CT = undefined;
+            var bindings: [names.len]route.InputBinding = undefined;
+            var inputs: [names.len]interpreter.RuntimeInput = undefined;
+            var n: usize = 0;
+            defer for (values[0..n]) |v| cb.free(v);
+            for (names, dims, &ids, &values, &bindings, &inputs) |name, shape, *id, *weight, *binding, *input| {
+                id.* = try b.parameter(name, ml.graph.Shape.init(.f32, shape));
+                weight.* = try cb.ensureDeviceResidentOwned(try cb.getWeight(name));
+                n += 1;
+                binding.* = .{ .node_id = id.*, .value = .{ .tensor = .{ .value = weight.*, .implementation = .{ .context = cb.ptr, .table = cb.vtable } } } };
+                input.* = .{ .node_id = id.*, .value = weight.*, .source_backend = &cb };
+            }
+            _ = (try compute.ensureDynamicLinearSlot(values[0], values[1], 4, 8)) orelse return error.MissingPreparedFfnSlot;
+            _ = (try compute.ensureDynamicLinearSlot(values[4], values[5], 8, 4)) orelse return error.MissingPreparedFfnSlot;
+            const scale = try b.scalarConst(.f32, 2);
+            const base1 = try b.add(try b.matmul(x, try b.transpose(ids[0], &.{ 1, 0 })), ids[1]);
+            const a1 = try b.matmul(x, try b.transpose(ids[2], &.{ 1, 0 }));
+            const scaled1 = try b.mul(try b.matmul(a1, try b.transpose(ids[3], &.{ 1, 0 })), scale);
+            const act = try b.geluExact(try b.add(base1, scaled1));
+            const base2 = try b.add(try b.matmul(act, try b.transpose(ids[4], &.{ 1, 0 })), ids[5]);
+            const a2 = try b.matmul(act, try b.transpose(ids[6], &.{ 1, 0 }));
+            const scaled2 = try b.mul(try b.matmul(a2, try b.transpose(ids[7], &.{ 1, 0 })), scale);
+            const sum = try b.add(try b.add(base2, scaled2), x);
+            const fused = try b.layerNorm(sum, ids[8], ids[9], 4, 0.25);
+            const norm = if (decomposed) graph.node(fused).vjp_alternate else fused;
+            try graph.markOutput(norm);
+            if (publish) {
+                try graph.markOutput(sum);
+                try graph.markOutput(a1);
+                try graph.markOutput(scaled1);
+            }
+            var analysis = try interpreter.CachedAnalysis.compute(a, &graph);
+            defer analysis.deinit(a);
+            var executable = try @import("../execution/executable.zig").prepareAnalyzedGraph(a, &graph, analysis, &cb, .partitioned, .{ .immutable_input_bindings = &bindings, .input_bindings = &inputs });
+            defer executable.deinit();
+            const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+            const facts = [_]route.InputBinding{.{ .node_id = x, .value = .{ .imported_host = .{ .target = .metal, .logical = row, .owned_ingress = true } } }};
+            const selected = (try pool.prepareRoutes(&facts)) orelse return error.MissingPreparedRoutes;
+            defer selected.release();
+            try std.testing.expect(selected.pool.completeOwnedPayload() != null);
+            const lora = selected.pool.regionForNode(a1) orelse return error.MissingAdapterRegion;
+            try std.testing.expectEqual(@as(usize, if (publish) 3 else 1), lora.outputs.len);
+            try std.testing.expectEqual(@as(usize, if (publish) 8 * 4 else 9 * 4), lora.workspace_bytes);
+            const tail = selected.pool.regionForNode(norm) orelse return error.MissingAdapterNormRegion;
+            try std.testing.expectEqual(@as(usize, if (publish) 2 else 1), tail.outputs.len);
+            try std.testing.expectEqual(@as(usize, 0), tail.workspace_bytes);
+            var claims = switch (try selected.claimRegions(a, null, &facts)) {
+                .ready => |owned| owned,
+                else => return error.MissingPreparedRegionClaims,
+            };
+            defer claims.releaseUnsubmitted();
+            var input = try @import("../backends/tensor.zig").Tensor.initFloat32(a, "hidden", &.{ 1, 4 }, &.{ 0, 1, 2, 3 });
+            defer input.deinit();
+            var result = try executable.run(a, .{ .host_inputs = &.{.{ .node_id = x, .value = &input }}, .runtime_inputs = &inputs, .prepared_routes = selected, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
+            defer result.deinit(&executable.runtime);
+            try std.testing.expectEqual(@as(u64, 5), result.stats.runtime_region_plan_dispatches);
+            try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
+            const scaled: [8]f32 = @splat(3);
+            const expected = [_][]const f32{ &.{ -0.7247449, 0.09175171, 0.9082483, 1.7247449 }, &.{ 22.749923, 23.749923, 24.749923, 25.749923 }, &.{6}, &scaled };
+            for (result.outputs, expected[0..if (publish) @as(usize, 4) else 1]) |output, want| {
+                const got = try cb.toFloat32(output, a);
+                defer a.free(got);
+                try std.testing.expectEqual(want.len, got.len);
+                for (got, want) |v, reference| try std.testing.expectApproxEqAbs(reference, v, 0.001);
+            }
+        }
+    };
+    try @import("media_residency_test.zig").onMetal(Fixture.populate, Fixture.check);
+}
+
+test "complete Metal adapter gradient frames publish full B-only and transposed rank-adapter gradients" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const prog = @import("../execution/program.zig");
+    const Tensor = @import("../backends/tensor.zig").Tensor;
+    const Env = struct {
+        extern "c" fn setenv([*:0]const u8, [*:0]const u8, c_int) c_int;
+        extern "c" fn unsetenv([*:0]const u8) c_int;
+    };
+    const flags = [_][:0]const u8{ "TERMITE_METAL_ENABLE_LOW_RANK_LORA_BACKWARD_RUNTIME_REGION", "TERMITE_METAL_ENABLE_RANK_ADAPTER_BACKWARD_RUNTIME_REGION" };
+    var previous: [2]?[:0]u8 = @splat(null);
+    var saved: usize = 0;
+    defer for (flags[0..saved], previous[0..saved]) |name, old| {
+        if (old) |value| {
+            _ = Env.setenv(name, value.ptr, 1);
+            a.free(value);
+        } else _ = Env.unsetenv(name);
+    };
+    for (flags, 0..) |name, i| {
+        if (platform.env.getenv(name)) |old| previous[i] = try a.dupeSentinel(u8, old, 0);
+        saved += 1;
+    }
+    var ctx = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, std.testing.io);
+    defer ctx.deinit(a);
+    const cb = ctx.computeBackend();
+    const Case = enum { full, b_only, adapter };
+    for ([_]Case{ .full, .b_only, .adapter }) |mode| {
+        if (Env.setenv(flags[0].ptr, if (mode == .b_only) "1" else "0", 1) != 0 or
+            Env.setenv(flags[1].ptr, if (mode == .adapter) "1" else "0", 1) != 0) return error.TestEnvironmentUnavailable;
+        var g = ml.graph.Graph.init(a);
+        defer g.deinit();
+        var b = ml.graph.Builder.init(&g);
+        const names = [_][]const u8{ "after_a", if (mode == .adapter) "adapter.weight" else "projection.lora_B", "dy", if (mode == .b_only) "project" else "x" };
+        const shapes = [_][]const i64{ &.{ 2, 2 }, &.{ 2, 2 }, &.{ 2, 2 }, if (mode == .b_only) &.{ 2, 2 } else &.{ 2, 3 } };
+        const payloads = [_][]const f32{ &.{ 0.5, 1.5, 1, 3 }, &.{ 2, -1, 3, 4 }, &.{ 1, 3, 2, 4 }, if (mode == .b_only) &.{ 1, 0, 0, 1 } else &.{ 1, 2, 3, 4, 5, 6 } };
+        const count = names.len;
+        var ids: [4]ml.graph.NodeId = undefined;
+        var declarations: [4]prog.Binding = undefined;
+        for (ids[0..count], declarations[0..count], names[0..count], shapes[0..count]) |*id, *decl, name, shape| {
+            id.* = try b.parameter(name, ml.graph.Shape.init(.f32, shape));
+            decl.* = .{ .name = name, .node_id = id.*, .kind = .input };
+        }
+        const projection = if (mode == .b_only) try b.matmul(ids[0], ids[3]) else ids[0];
+        const after = try b.matmul(ids[2], try b.transpose(ids[1], &.{ 1, 0 }));
+        var expected: [4][]const f32 = undefined;
+        var nout: usize = 0;
+        if (mode != .full) {
+            try g.markOutput(after);
+            expected[nout] = &.{ -1, 15, 0, 22 };
+            nout += 1;
+        }
+        if (mode != .b_only) {
+            const raw_a = try b.matmul(try b.transpose(ids[3], &.{ 1, 0 }), after);
+            try g.markOutput(try b.transpose(raw_a, &.{ 1, 0 }));
+            expected[nout] = &.{ -1, -2, -3, 103, 140, 177 };
+            nout += 1;
+            if (mode == .adapter) {
+                try g.markOutput(raw_a);
+                expected[nout] = &.{ -1, 103, -2, 140, -3, 177 };
+                nout += 1;
+            }
+        }
+        const raw_b = try b.matmul(try b.transpose(projection, &.{ 1, 0 }), ids[2]);
+        if (mode == .b_only) {
+            try g.markOutput(raw_b);
+            expected[nout] = &.{ 2.5, 5.5, 7.5, 16.5 };
+        } else {
+            try g.markOutput(try b.transpose(raw_b, &.{ 1, 0 }));
+            expected[nout] = &.{ 2.5, 7.5, 5.5, 16.5 };
+        }
+        nout += 1;
+        var program = try prog.ModelProgram.initWithPipeline(a, &g, declarations[0..count], .cleanup);
+        defer program.deinit();
+        var executable = try @import("../execution/executable.zig").prepare(a, &program, &cb, .partitioned);
+        defer executable.deinit();
+        const pool = executable.runtime.physical_pool orelse return error.MissingPhysicalPool;
+        var facts: [4]@import("../execution/kernel_route.zig").InputBinding = undefined;
+        var inputs: [4]@import("../execution/host_ingress.zig").Input = undefined;
+        var values: [4]Tensor = undefined;
+        var initialized: usize = 0;
+        defer for (values[0..initialized]) |*v| v.deinit();
+        for (ids[0..count], names[0..count], shapes[0..count], payloads[0..count], facts[0..count], values[0..count], inputs[0..count]) |id, name, shape, data, *fact, *value, *input| {
+            const mapped = program.id_map[id];
+            fact.* = .{ .node_id = mapped, .value = .{ .imported_host = .{ .target = .metal, .logical = program.graph.node(mapped).output_shape, .owned_ingress = true } } };
+            value.* = try Tensor.initFloat32(a, name, shape, data);
+            initialized += 1;
+            input.* = .{ .node_id = mapped, .value = value };
+        }
+        const routes = (try pool.prepareRoutes(facts[0..count])) orelse return error.MissingPreparedRoutes;
+        defer routes.release();
+        const installed = routes.pool.regionForNode(program.id_map[after]) orelse return error.MissingLoraGradientOwner;
+        try std.testing.expect(routes.pool.completeOwnedPayload() != null);
+        try std.testing.expectEqual(nout, installed.outputs.len);
+        try std.testing.expect(installed.owner.vtable == &MetalCompute.AdapterGradientRegion.table);
+        if (mode == .full) try std.testing.expect(installed.workspace_bytes >= 4 * @sizeOf(f32));
+        var claims = switch (try routes.claimRegions(a, null, facts[0..count])) {
+            .ready => |owned| owned,
+            else => return error.MissingPreparedRegionClaims,
+        };
+        defer claims.releaseUnsubmitted();
+        var result = try executable.run(a, .{ .host_inputs = inputs[0..count], .prepared_routes = routes, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
+        defer result.deinit(&executable.runtime);
+        try std.testing.expectEqual(@as(u64, 1), result.stats.runtime_region_plan_dispatches);
+        try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
+        for (result.outputs, expected[0..nout]) |value, want| {
+            const found = try cb.toFloat32(value, a);
+            defer a.free(found);
+            try std.testing.expectEqualSlices(f32, want, found);
+        }
+    }
 }

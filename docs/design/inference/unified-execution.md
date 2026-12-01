@@ -1574,8 +1574,11 @@ against merged main `4951ca13f9` with later evidence. Each serving
 measurement identifies the revision that ran.
 The [decoder, audio and stage handoff results](#decoder-audio-and-stage-handoff-at-47f4704ead) cover the later projection pairs, CUDA FFN fallbacks, cross-session activation custody, Metal workspace loans and portable admission wakeups.
 
-The seven remaining #1166 requirements map to the #1771 implementation,
-deletion and qualification gates. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2) cover the later Metal slot, CUDA replay and cross-session handoff migrations. The [physical banks and stage ownership results](#physical-banks-and-stage-ownership) cover independently owned Whisper handoffs, CUDA replay and Metal output allocation.
+The following table preserves the seven partial findings and the evidence
+available at that audit. The [decoder workspace and cache retirement results](#shared-decoder-workspace-and-cache-retirement-at-d05a0052b2)
+cover the subsequent Metal slot, CUDA replay and cross-session handoff work.
+The [physical banks and stage ownership results](#physical-banks-and-stage-ownership)
+record later dispatches, deletions and scoped compatibility paths.
 
 | Requirement | State | Evidence and remaining gate |
 | --- | --- | --- |
@@ -3322,6 +3325,36 @@ normal accepted continuation passes its tensor directly to the next step.
 Speculative draft and target decoders retire their own unpublished suffixes
 under their respective backend operations. Predictor verification retains a
 previously accepted prefix once its KV write has completed.
+Fresh paired prefill prepares both the KV manager and backend storage
+before publishing the sequence to either owner. A failed storage
+reservation leaves the sequence available for retry. The first generated
+suffix also stages its sliding-window retirement and replacement block
+view before it publishes either sequence. A failed host
+penalty calculation after a CUDA readback releases the unpublished
+position through the same decoder authority.
+
+Metal verifies each specialized dispatch before granting a complete frame.
+Dense FFN and adapter projections pin their prepared linear slots. The GELU
+and LayerNorm backward paths write their declared gradients and reductions.
+The same adapter owner supports QKV dropout, B-only updates and transposed
+rank adapters. Both normalized-only and residual-plus-normalized consumers
+retain the original fused Metal schedule. One reachability pass counts graph
+edges, including repeated operands, so a gradient or residual becomes a
+separate output exactly when another consumer or the caller needs it.
+
+The fused Metal per-layer embedding projection pins both packed
+projections and the post-projection RMS weight. Q8_0, Q4_0 and Q4_K
+can write the residual directly into its assigned output. The four
+intermediate values reuse two disjoint ranges. An external consumer
+of an intermediate, a mixed format or a missing immutable weight
+binding selects the existing compatible execution path.
+
+Whole-frame admission excludes MPS operations with undisclosed scratch,
+base projections without an attested slot, and normalization or transpose
+intermediates that the selected fused kernel cannot publish. The ordinary
+routes keep serving those graphs. A compiled slot, an allocated buffer and
+a successful fallback each provide different evidence from a dispatch into
+the frame's declared output.
 
 At `efde84edf2` all 17 released GB10 HTTP fixtures matched the default
 engine controls. Enabling cuDNN changed the exact EG2 reference hash. In
