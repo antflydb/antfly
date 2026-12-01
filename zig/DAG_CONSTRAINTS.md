@@ -136,7 +136,9 @@ voting. The distributed coordinator binds the source replacements to
 the authority vote and resolves both participants under the same durable
 decision. A remote source installs its producer bindings and ordered catalog
 in the same transaction that releases the activation fence. Row writers use a
-compact field plan derived at that catalog cut. Generated publication seals
+compact field plan derived at that catalog cut. Source votes derive field ownership from the primary row even when a
+replica has yet to install its graph projection. On replacement, independently
+surviving physical relationships retain their ownership. Generated publication seals
 its staged upload and uses the same authority votes under its source and
 contender guards.
 
@@ -216,7 +218,10 @@ fresh admission that could strand a committed participant.
 
 Graph publication records the latest terminal cycle rejection for each output
 owner and retains a separate request response slot. Replaying a retained
-candidate is rejected in the guarded write. The ordered rejection marks output
+candidate is rejected in the guarded write. Producer replay recognizes the same
+terminal candidate digest before uploading it again, so later documents on the
+source shard can proceed. Retryable outcomes remain eligible for dispatch.
+The ordered rejection marks output
 coverage as terminally failed and preserves prior accepted bytes. A current
 artifact proof and its commit-time certificate reject outputs superseded by a
 newer cycle rejection. A later valid publication clears the coverage failure and

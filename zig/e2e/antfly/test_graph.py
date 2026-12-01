@@ -401,14 +401,20 @@ def test_stateful_dag_generated_candidate_against_existing_field_edge(generated_
     assert response.status_code == 409 and response.json()["code"] == "graph_cycle", (
         response.text
     )
-
+    # The losing producer must release its replay position for the next
+    # document on that same source shard.
+    _race_generated_and_explicit_opponents(generated_dag, generated=f"{losing}-next")
 
 
 @pytest.mark.fresh_antfly_process
 def test_stateful_dag_generated_and_explicit_opponents(generated_dag):
+    _race_generated_and_explicit_opponents(generated_dag)
+
+
+def _race_generated_and_explicit_opponents(generated_dag, generated="f4-mixed-fact"):
     api, table, _, _, _, relation, inspection = generated_dag
     path = f"/tables/{table}/batch"
-    generated, src, dst = "f4-mixed-fact", "32-fwd", "f5-back"
+    src, dst = "32-fwd", "f5-back"
     barrier = Barrier(2)
 
     def submit(document, value):

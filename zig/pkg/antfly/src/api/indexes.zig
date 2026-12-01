@@ -11798,7 +11798,8 @@ test "external lake native interrupted publication is pending while integrity an
 
 test "ordered artifact inventory enrichment list owns configs through allocation failures" {
     const Harness = struct {
-        fn run(a: std.mem.Allocator) !void {
+        fn run(a: std.mem.Allocator, storage: *std.heap.FixedBufferAllocator) !void {
+            storage.reset();
             const recipe =
                 \\{"enrichments":[{"name":"first","kind":"chunk","field":"body","chunk_size":10},{"name":"second","kind":"chunk","field":"body","chunk_size":10}]}
             ;
@@ -11806,10 +11807,12 @@ test "ordered artifact inventory enrichment list owns configs through allocation
             defer a.free(listed);
         }
     };
-    // Keep in-place growth independent of the backing allocator's placement
-    // while enumerating each mandatory allocation failure.
-    var backing = std.testing.FailingAllocator.init(std.testing.allocator, .{ .resize_fail_index = 0 });
-    try std.testing.checkAllAllocationFailures(backing.allocator(), Harness.run, .{});
+    // Reuse the same addresses for each trial. Arena alignment padding can
+    // otherwise change which nested JSON allocation needs another arena block.
+    const buffer = try std.testing.allocator.alloc(u8, 256 * 1024);
+    defer std.testing.allocator.free(buffer);
+    var storage = std.heap.FixedBufferAllocator.init(buffer);
+    try std.testing.checkAllAllocationFailures(storage.allocator(), Harness.run, .{&storage});
 }
 
 test "privacy new index migration preserves protected serving generations" {
