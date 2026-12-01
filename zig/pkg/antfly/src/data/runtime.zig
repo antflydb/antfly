@@ -53280,7 +53280,7 @@ fn consumerTests() type {
             try std.testing.expectEqual(error.Cancelled, DataServer.classifyDagEvidenceError(&deadline, error.Timeout));
             const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
             try std.testing.expectEqual(@as(usize, 0), owners.len);
-            try std.testing.expectError(error.Cancelled, server.discoverDagOwnersForWrite(
+            try std.testing.expectError(error.Canceled, server.discoverDagOwnersForWrite(
                 std.testing.allocator,
                 "docs",
                 undefined,

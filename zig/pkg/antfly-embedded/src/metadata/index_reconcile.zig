@@ -28,6 +28,7 @@ pub const IndexReconcileSummary = struct {
     indexes_added: usize = 0,
     indexes_removed: usize = 0,
     indexes_pending: usize = 0,
+    missing_graph_index: bool = false,
     enrichments_added: usize = 0,
     enrichments_updated: usize = 0,
     enrichments_removed: usize = 0,
@@ -75,7 +76,7 @@ pub fn reconcileDbIndexesWithOptions(
         const removed = try removeMissingIndexes(alloc, db, indexes_json);
         const indexes = try ensureIndexes(alloc, db, indexes_json);
         try db.syncIndexes(true);
-        return .{ .indexes_added = indexes.added, .indexes_removed = removed + indexes.removed, .indexes_pending = indexes.pending };
+        return .{ .indexes_added = indexes.added, .indexes_removed = removed + indexes.removed, .indexes_pending = indexes.pending, .missing_graph_index = indexes.missing_graph_index };
     }
     var desired_enrichments = std.ArrayListUnmanaged(db_mod.types.EnrichmentConfig).empty;
     defer {
@@ -116,6 +117,7 @@ pub fn reconcileDbIndexesWithOptions(
         .indexes_added = index_summary.added,
         .indexes_removed = indexes_removed,
         .indexes_pending = index_summary.pending,
+        .missing_graph_index = index_summary.missing_graph_index,
         .enrichments_added = enrichment_summary.added,
         .enrichments_updated = enrichment_summary.updated,
         .enrichments_removed = enrichments_removed,
@@ -283,6 +285,7 @@ pub fn reconcileDbIndexTargetWithOptions(
         .indexes_added = target_summary.added,
         .indexes_removed = target_summary.removed,
         .indexes_pending = target_summary.pending,
+        .missing_graph_index = target_summary.missing_graph_index,
         .enrichments_added = enrichment_summary.added,
         .enrichments_updated = enrichment_summary.updated,
         .enrichments_removed = enrichments_removed,
@@ -315,6 +318,7 @@ pub const IndexEnsureSummary = struct {
     added: usize = 0,
     removed: usize = 0,
     pending: usize = 0,
+    missing_graph_index: bool = false,
 };
 
 pub fn ensureIndexes(alloc: std.mem.Allocator, db: *db_mod.DB, indexes_json: []const u8) !IndexEnsureSummary {
@@ -430,7 +434,7 @@ pub fn ensureIndexDefinition(
                 try @import("../api/index_metadata.zig").isDagPromotion(alloc, existing_cfg.config_json, desired.config_json))
             {
                 _ = db.admitManagedIndex(desired) catch |err| switch (err) {
-                    error.GraphConstraintNotReady => {
+                    error.GraphConstraintNotReady, error.SchemaInUse => {
                         summary.pending += 1;
                         return;
                     },
@@ -453,6 +457,7 @@ pub fn ensureIndexDefinition(
             return;
         }
         if (try db.deleteIndex(desired.name)) {
+            if (kind == .graph) summary.missing_graph_index = true;
             summary.removed += 1;
             summary.pending += 1;
             // Retirement publishes a durable cleanup tombstone. Re-admitting
@@ -472,7 +477,9 @@ pub fn ensureIndexDefinition(
     const repair_id = db.admitManagedIndex(admitted) catch |err| switch (err) {
         // The owner must stay available to its private fenced scanner while
         // the hosted activation worker is certifying a new graph declaration.
-        error.GraphConstraintNotReady, error.IndexArtifactCleanupPending => {
+        error.GraphConstraintNotReady, error.IndexArtifactCleanupPending, error.SchemaInUse => {
+            if (err == error.SchemaInUse and kind != .graph) return err;
+            if (kind == .graph) summary.missing_graph_index = true;
             summary.pending += 1;
             return;
         },

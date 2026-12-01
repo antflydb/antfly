@@ -80,7 +80,8 @@ pub const merged_main_owner_abi_version: u32 = 123;
 // Version 134 carries accepted Raft positions in artifact dispatch receipts.
 // Version 135 certifies superseded suffixes using the applied Raft term.
 // Version 140 exposes resolver publication admission in replay status.
-pub const abi_version: u32 = 140;
+// Version 141 distinguishes deferred graph installation from an admitted write plan.
+pub const abi_version: u32 = 141;
 pub const Status = failure_abi.Status;
 pub const FailureBoundary = failure_abi.FailureBoundary;
 pub const FailureIdentity = failure_abi.FailureIdentity;
@@ -1244,6 +1245,8 @@ pub const OpenRequest = extern struct {
     /// Optional result: the physical owner opened for exact topology control
     /// while current-catalog index reconciliation remains fence-deferred.
     owner_catalog_deferred_out: ?*u8 = null,
+    /// Set when a current descriptor names a graph that could not yet be installed.
+    missing_graph_index_out: ?*u8 = null,
     catalog_mode: OwnerCatalogMode = .descriptor,
     _restore_reserved: [3]u8 = @splat(0),
     target_observer: TargetObserver = .{},
