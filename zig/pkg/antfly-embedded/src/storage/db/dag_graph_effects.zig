@@ -566,17 +566,12 @@ fn validatePreparedSourceCohort(transaction: authority.TransactionId, sources: [
         if (!std.mem.eql(u8, &transaction, &source.transaction)) return error.GraphConstraintAttemptConflict;
         if (source.changes.len > remaining_changes) return error.GraphConstraintCapacity;
         remaining_changes -= source.changes.len;
+        const packet_bytes = try source.encodedSize();
+        if (packet_bytes > remaining_bytes) return error.GraphConstraintCapacity;
+        remaining_bytes -= packet_bytes;
         for (source.changes) |change| {
-            const replacement = change.replacement;
-            const bytes = replacement.source.len +| change.domain.len +| replacement.owner.len;
-            if (bytes > remaining_bytes or replacement.targets.len > remaining_targets)
-                return error.GraphConstraintCapacity;
-            remaining_bytes -= bytes;
-            remaining_targets -= replacement.targets.len;
-            for (replacement.targets) |target| {
-                if (target.len > remaining_bytes) return error.GraphConstraintCapacity;
-                remaining_bytes -= target.len;
-            }
+            if (change.replacement.targets.len > remaining_targets) return error.GraphConstraintCapacity;
+            remaining_targets -= change.replacement.targets.len;
         }
         try source.requireDigest();
     }
