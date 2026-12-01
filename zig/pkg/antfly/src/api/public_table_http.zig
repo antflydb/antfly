@@ -4098,6 +4098,9 @@ test "public table batch handler maps write unavailable errors" {
         json: bool = false,
         retry_after_seconds: ?u32 = null,
     }{
+        .{ .err = error.GraphCycle, .status = 409, .body = "{\"code\":\"graph_cycle\",\"retryable\":false}", .json = true },
+        .{ .err = error.GraphConstraintCapacity, .status = 503, .body = "{\"code\":\"graph_constraint_capacity\",\"retryable\":true}", .json = true },
+        .{ .err = error.GraphConstraintNotReady, .status = 503, .body = "{\"code\":\"graph_constraint_not_ready\",\"retryable\":true}", .json = true },
         .{ .err = error.WriteUnavailable, .status = 503, .body = "write unavailable" },
         .{ .err = error.WritePrecommitReadUnavailable, .status = 503, .body = "{\"code\":\"transaction_precommit_read_unavailable\",\"message\":\"a required integrity read is unavailable; no mutation was admitted\",\"retryable\":true,\"retry_after_ms\":1000}", .json = true, .retry_after_seconds = 1 },
         .{ .err = error.ConstraintActivationUnavailable, .status = 503, .body = "{\"code\":\"constraint_activation_pending\",\"message\":\"constraint activation is not ready; no mutation was admitted\",\"retryable\":true,\"retry_after_ms\":1000}", .json = true, .retry_after_seconds = 1 },
