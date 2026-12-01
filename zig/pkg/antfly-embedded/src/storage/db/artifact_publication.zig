@@ -1455,22 +1455,7 @@ pub const PreparedEffects = struct {
         const domain_id = try dag.domain(table_identity, command.producer_generation, command.producer_name, edge_type);
         const replacements = try self.dagReplacements(command.producer_name, edge_type);
         if (replacements.len == 0) return null;
-        const candidate = dag.Contributions.candidate(versions, replacements);
-        var hash = std.crypto.hash.Blake3.init(.{});
-        hash.update("antfly/graph-publication-dag-attempt/v1");
-        hash.update(&domain_id);
-        hash.update(&transaction);
-        hash.update(&candidate);
-        var id: dag.Digest = undefined;
-        hash.final(&id);
-        return .{
-            .domain = domain_id,
-            .epoch = owner_epoch,
-            .revision = revision,
-            .attempt = .{ .id = id, .transaction = transaction, .candidate = candidate },
-            .producer_versions = versions,
-            .replacements = replacements,
-        };
+        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, transaction, versions, replacements);
     }
 
     /// Bind the guarded publication to the physical writer. Authority validation

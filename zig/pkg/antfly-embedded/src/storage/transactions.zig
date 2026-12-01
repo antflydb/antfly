@@ -687,6 +687,27 @@ pub const DagDomainPrepare = struct {
     producer_versions: dag.Digest,
     replacements: []const dag.Contributions.Replacement,
 
+    /// Bind an exact replacement set to the coordinator transaction. A
+    /// routing retry may change the owner epoch without changing the attempt.
+    pub fn fromSourceEffects(domain: dag.Digest, epoch: u64, revision: u64, transaction: TxnId, versions: dag.Digest, replacements: []const dag.Contributions.Replacement) DagDomainPrepare {
+        const candidate = dag.Contributions.candidate(versions, replacements);
+        var hash = std.crypto.hash.Blake3.init(.{});
+        hash.update("antfly/graph-publication-dag-attempt/v1");
+        hash.update(&domain);
+        hash.update(&transaction);
+        hash.update(&candidate);
+        var id: dag.Digest = undefined;
+        hash.final(&id);
+        return .{
+            .domain = domain,
+            .epoch = epoch,
+            .revision = revision,
+            .attempt = .{ .id = id, .transaction = transaction, .candidate = candidate },
+            .producer_versions = versions,
+            .replacements = replacements,
+        };
+    }
+
     /// Stage a co-located authority decision in the publication writer.
     /// The caller must abort this writer on any failure and stage the source
     /// guards and publication effects in the same transaction.

@@ -16339,6 +16339,23 @@ pub const DataServer = struct {
         });
     }
 
+    /// Build the authority vote from source-owned replacements and a pinned
+    /// revision. Source participants retain ownership of the effect bytes.
+    pub fn planDagAuthorityVote(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        domain: DagAuthority.Digest,
+        transaction: antfly.db.types.TxnId,
+        versions: DagAuthority.Digest,
+        replacements: []const DagAuthority.Contributions.Replacement,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !antfly.db.types.DagDomainPrepare {
+        const revision = try self.readDagAuthorityRevision(alloc, table_name, route, domain, cancellation);
+        return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, versions, replacements);
+    }
+
     /// Advance an activation whose source fences have already been installed.
     /// The caller supplies the pinned catalog routes and owns publication of
     /// the terminal catalog decision.
