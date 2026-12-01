@@ -7217,6 +7217,9 @@ pub const AntflyApiHandler = struct {
                 return ctx.text("transaction outcome is unknown; do not retry this stateless request because it may already have committed; use a transaction session for retryable commits");
             },
             error.RowPolicyDenied, error.RowPolicyAuthenticationRequired => return self.transactionPreparationError(ctx, err),
+            error.GraphCycle => return ctx.status(409).json(.{ .status = "aborted", .@"error" = "graph_cycle", .code = "graph_cycle", .message = "The relationship changes would create a cycle.", .retryable = false }),
+            error.GraphConstraintCapacity => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_capacity", .code = "graph_constraint_capacity", .message = "Graph validation exceeded its work budget.", .retryable = true }),
+            error.GraphConstraintNotReady, error.GraphConstraintBusy => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "graph_constraint_not_ready", .code = "graph_constraint_not_ready", .message = "Graph validation is temporarily unavailable.", .retryable = true }),
             error.TransactionPrepareAbortedRowPolicyDenied => return ctx.status(403).json(.{ .status = "aborted", .@"error" = "row_policy_denied", .code = "row_policy_denied", .message = "Row policy denied the write.", .retryable = false }),
             error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable => return ctx.status(503).json(.{ .status = "aborted", .@"error" = "transaction_precommit_aborted", .code = "transaction_precommit_aborted", .message = "Transaction admission or preparation unavailable.", .retryable = true }),
             error.AbortDecisionNotDurable, error.TransactionBeginFailed => {
@@ -15946,7 +15949,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
     defer canceled_transaction_parsed.deinit();
     try std.testing.expectEqualStrings("committed_visibility_pending", canceled_transaction_parsed.value.status);
     try std.testing.expectEqual(@as(usize, 2), writes.cancellation_transaction_calls);
-    for ([_]anyerror{ error.TransactionPrepareAbortedRowPolicyDenied, error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable }, [_]u16{ 403, 503, 503 }) |failure, status_code| {
+    for ([_]anyerror{ error.TransactionPrepareAbortedRowPolicyDenied, error.PreDispatchDecisionAdmissionUnavailable, error.TransactionPrepareAbortedUnavailable, error.GraphCycle, error.GraphConstraintCapacity, error.GraphConstraintNotReady }, [_]u16{ 403, 503, 503, 409, 503, 503 }, [_][]const u8{ "row_policy_denied", "transaction_precommit_aborted", "transaction_precommit_aborted", "graph_cycle", "graph_constraint_capacity", "graph_constraint_not_ready" }) |failure, status_code, code| {
         writes.rejection = failure;
         for ([_][]const u8{ batch_url, transaction_url }, [_][]const u8{ batch_body, transaction_body }) |url, body| {
             var denied = try requestWithRetry(&client, client_io.io(), .POST, url, body, &headers, 20);
@@ -15958,7 +15961,7 @@ test "httpx multi batch route uses the batch commit hook and public response con
             try std.testing.expectEqualStrings("aborted", parsed_error.value.status);
             try std.testing.expectEqualStrings(parsed_error.value.code, parsed_error.value.@"error");
             try std.testing.expectEqual(status_code == 503, parsed_error.value.retryable);
-            try std.testing.expectEqualStrings(if (status_code == 503) "transaction_precommit_aborted" else "row_policy_denied", parsed_error.value.code);
+            try std.testing.expectEqualStrings(code, parsed_error.value.code);
         }
     }
 }
