@@ -315,6 +315,12 @@ pub const PromptImages = struct {
         return estimateAdmissionForImageDimensionsWithBackend(self.dimensions[0..self.count], config, self.limits, backend);
     }
 
+    /// Single-page broker key under the exact same prompt budget as projection.
+    pub fn batchGeometry(self: *const PromptImages, backend: ops.BackendKind, config: gpt_config.Config, expanded_limit: usize) !ResidentBatchGeometry {
+        if (self.count != 1) return error.UnsupportedBatchedVision;
+        return residentBatchGeometryForImage(backend, try configFromResidentModel(config), self.dimensions[0], try self.limits.forPrompt(expanded_limit, 1));
+    }
+
     pub fn workspace(self: *const PromptImages, config: gpt_config.Config, expanded_limit: usize, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
         if (upload_limit == null and (!want_publication or self.count != 1)) return .{};
         const limits = try self.limits.forPrompt(expanded_limit, self.count);
@@ -1041,11 +1047,12 @@ pub fn residentBatchGeometryForShape(backend: ops.BackendKind, geometry: Geometr
 pub fn residentBatchGeometry(backend: ops.BackendKind, config: gpt_config.Config, bytes: []const u8, limits: Limits) !ResidentBatchGeometry {
     try limits.validate();
     if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-    const cfg = try configFromResidentModel(config);
-    const info = try image.inspectEncodedForInference(bytes, null);
+    return residentBatchGeometryForImage(backend, try configFromResidentModel(config), try image.inspectEncodedForInference(bytes, null), limits);
+}
+
+fn residentBatchGeometryForImage(backend: ops.BackendKind, cfg: Config, info: image.EncodedImageInfo, limits: Limits) !ResidentBatchGeometry {
     if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
-    const geometry = try targetGeometry(cfg, info.width, info.height, limits);
-    return residentBatchGeometryForShape(backend, geometry);
+    return residentBatchGeometryForShape(backend, try targetGeometry(cfg, info.width, info.height, limits));
 }
 
 /// Caller admits the sum of the per-image working sets before invoking this
@@ -3644,6 +3651,12 @@ test "LightOnOCR3 CPU image preparation owns patches and binds model geometry" {
         try std.testing.expectEqual(@as(u32, @bitCast(chw[(c * g.height + y) * g.width + x])), @as(u32, @bitCast(prepared.patch_rows[element])));
     };
     try std.testing.expect(prepared.patch_rows.len > 0 and prepared.geometry.tokenCount() > 0);
+    const inspected = try PromptImages.inspect(&.{bytes}, .{});
+    const full = try inspected.batchGeometry(.cuda, model, 4096);
+    try std.testing.expectEqualDeep(try residentBatchGeometryForShape(.cuda, prepared.geometry), full);
+    const bounded = try inspected.batchGeometry(.cuda, model, 128);
+    try std.testing.expect(full.key != bounded.key);
+    try std.testing.expectEqualDeep(try residentBatchGeometry(.cuda, model, bytes, try inspected.limits.forPrompt(128, 1)), bounded);
     const planned = try planResidentCudaPatchUploadBytes(model, &.{ bytes, bytes }, .{});
     try std.testing.expectEqual(std.mem.sliceAsBytes(prepared.patch_rows).len, planned); // max single, never image sum
     try std.testing.expectEqual(planned, try prepared.cudaPatchUploadBytes(model, .{}));

@@ -23,6 +23,7 @@ pub const Decoder = struct {
     per_item: usize = 0,
     decode_row_bytes: usize = 0,
     packed_mixed: bool = false,
+    scheduled_query_rows: usize = std.math.maxInt(usize),
     // Nonzero only for the optional eager CUDA padded BF16 GEMM. A partially
     // consumed prefix can reach a bucket even if its original prompt was long.
     bucket_query_rows: usize = 0,
@@ -56,7 +57,16 @@ pub const Decoder = struct {
         // increases its working bytes, so the peak uses every eligible prefix.
         const peers = if (self.packed_mixed) decode_rows -| items else 0;
         const prefix_bytes = try std.math.mul(usize, self.per_item, items);
-        const mixed_bytes = try std.math.add(usize, prefix_bytes, try std.math.mul(usize, self.decode_row_bytes, peers));
+        var mixed_bytes = try std.math.add(usize, prefix_bytes, try std.math.mul(usize, self.decode_row_bytes, peers));
+        if (self.scheduled_query_rows != std.math.maxInt(usize) and self.decode_row_bytes != 0) {
+            // claimStep admits an oversized leader alone. Otherwise the sum
+            // of all prefix and decode rows is bounded by the scheduler.
+            // Keep both working sets of page-local vocabulary scratch even
+            // for a short chunk. The physical batch head is additional below.
+            const row_bytes = self.scheduled_query_rows *| self.decode_row_bytes;
+            const per_page_logits = @max(items, decode_rows) *| self.head *| 2;
+            mixed_bytes = @min(mixed_bytes, @max(self.per_item, row_bytes +| per_page_logits));
+        }
         const decode_bytes = try std.math.mul(usize, self.decode_row_bytes, decode_rows);
         var working = @max(mixed_bytes, decode_bytes);
         const head_rows = if (self.bucket_query_rows != 0) blk: {
@@ -84,6 +94,7 @@ pub const Decoder = struct {
             .per_item = @max(self.per_item, next.per_item),
             .decode_row_bytes = @max(self.decode_row_bytes, next.decode_row_bytes),
             .packed_mixed = self.packed_mixed or next.packed_mixed,
+            .scheduled_query_rows = @max(self.scheduled_query_rows, next.scheduled_query_rows),
             .bucket_query_rows = @max(self.bucket_query_rows, next.bucket_query_rows),
             .head = @max(self.head, next.head),
             .max_items = self.max_items,
@@ -155,6 +166,29 @@ test "reader admission funds one vocabulary row per live decoder page" {
     const full = 16 * 2 * working + width * logits + (width - 16) * 2 * working / 256;
     try std.testing.expectEqual(full, try plan.requiredBytes(width));
     try std.testing.expectEqual(full, try plan.requiredBytes(256));
+}
+
+test "scheduled CUDA decoder scratch bounds dense prefixes by actual packed query rows" {
+    const logits = 1024;
+    const activation_per_row = 128;
+    const capacity = @import("../execution/decoder_routes.zig").max_positioned_prefill_rows;
+    const rows = 4029;
+    var plan = try Decoder.forPrefill(rows * activation_per_row + logits, rows, 128, logits, 16, true, false);
+    const full_sixteen = try plan.requiredBytes(16);
+    plan.scheduled_query_rows = capacity;
+    const bounded = try plan.requiredBytes(16);
+    try std.testing.expect(bounded < full_sixteen);
+    // Every possible split into one or many short prefixes gets its fixed
+    // logits as well as both complete sets of activations and the final head.
+    try std.testing.expect(bounded >= 2 * (capacity * activation_per_row + 16 * logits) + 16 * logits);
+    try std.testing.expectEqual(plan.per_item + logits, try plan.requiredBytes(1));
+
+    var wide = try Decoder.forPrefill(16384 * activation_per_row + logits, 16384, 128, logits, 16, true, false);
+    wide.scheduled_query_rows = capacity;
+    const combined = try plan.merge(wide);
+    try std.testing.expect(try combined.requiredBytes(16) >= wide.per_item + 16 * logits);
+    wide.scheduled_query_rows = std.math.maxInt(usize);
+    try std.testing.expectEqual(std.math.maxInt(usize), (try plan.merge(wide)).scheduled_query_rows);
 }
 
 test "eager decoder admission covers bucketed heads and partial packed projections" {

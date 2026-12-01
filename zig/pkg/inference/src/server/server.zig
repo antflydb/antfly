@@ -9961,6 +9961,16 @@ pub const Node = struct {
         control: InferenceExecutionControl,
 
         publication: ?*@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
+        page_index: usize,
+        cuda_group: ?qwen3vl_projector.ResidentBatchGeometry,
+
+        fn project(raw: *anyopaque, allocator: std.mem.Allocator, images: []const []const u8, limits: qwen3vl_projector.Limits) !qwen3vl_projector.ProjectedImages {
+            const request: *@This() = @ptrCast(@alignCast(raw));
+            defer if (request.cuda_group != null) request.ctx.finishVision(request.page_index);
+            if (request.ctx.features.cpu_preprocess) return encodeCpuPrepared(raw, allocator, images, limits);
+            if (request.ctx.features.vision_batch_items > 1) return encode(raw, allocator, images, limits);
+            return encodeSerial(raw, allocator, images, limits);
+        }
 
         /// Borrow the Set only while this exact PAGE step/B is actually owned.
         /// Broker payloads may borrow unbound funding through synchronous
@@ -10029,7 +10039,9 @@ pub const Node = struct {
                 qwen3vl_projector.residentBatchGeometryForShape(ctx.cb.?.kind(), prepared.geometry) catch null
             else
                 null;
-            const batch_items = if (batch_geometry) |geometry| @min(ctx.features.vision_batch_items, geometry.max_items) else 1;
+            const batch_items = if (request.cuda_group) |admitted|
+                if (batch_geometry != null and batch_geometry.?.key == admitted.key) @min(admitted.max_items, batch_geometry.?.max_items) else 1
+            else if (batch_geometry) |geometry| @min(ctx.features.vision_batch_items, geometry.max_items) else 1;
             if (batch_items > 1) {
                 const payload = LightOnPreparedVisionPayload{ .prepared = &prepared, .upload_bytes = upload_bytes, .limits = limits, .cpu_ns = elapsed, .publication = request.publication };
                 const Cancel = struct {
@@ -10079,7 +10091,9 @@ pub const Node = struct {
             try request.control.check();
             const ctx = request.ctx;
             const upload_bytes = try request.encodedUploadBytes(images, limits);
-            const geometry: ?qwen3vl_projector.ResidentBatchGeometry = if (images.len == 1)
+            const geometry: ?qwen3vl_projector.ResidentBatchGeometry = if (images.len == 1 and request.cuda_group != null)
+                request.cuda_group
+            else if (images.len == 1)
                 qwen3vl_projector.residentBatchGeometry(ctx.cb.?.kind(), ctx.cfg, images[0], limits) catch |err| switch (err) {
                     error.UnsupportedBatchedVision => null,
                     else => return err,
@@ -10405,14 +10419,14 @@ pub const Node = struct {
         const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
         const frame = estimate.media_admission.frame_workspace;
         try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, frame, 1);
-        const vision_batch_enabled = features.vision_batch_items > 1;
-        // Exactly one GPU gate owner can encode vision, with at most four
-        // images in that batch. Keep host/history/output reservations additive;
+        // Exactly one GPU gate owner encodes a geometry-compatible batch.
+        // Keep host/history/output reservations additive;
         // the epoch owns the bounded transient GPU workspace for that batch.
         const share_vision_peak = !platform.env.getenvBool("ANTFLY_LIGHTONOCR3_DISABLE_SHARED_VISION_PEAK");
         const contract = try resolvedInferenceExecutorContract(self, "read", &model.manifest);
         const physical_rows = try lightOnCohortRowLimit(self.lightOnReaderRows(), contract.batch.max_items, model.manifest.capabilities);
-        var vision_limits = estimate.media_admission.imageLimits() orelse return error.InvalidVisionLimits;
+        const inspected_image = if (estimate.media_admission.prompt_images) |*prepared| prepared else return error.InvalidVisionLimits;
+        var vision_limits = inspected_image.limits;
         vision_limits.metal_frame_blocks = features.vision_frame_blocks;
         vision_limits.metal_frame_pipeline = features.pipeline_vision;
         if (backend == .metal and features.cpu_preprocess and features.resident_vision_budget and share_vision_peak and
@@ -10437,6 +10451,19 @@ pub const Node = struct {
                 vision_limits.metal_frame_blocks = try memory.metalFrameBlocks(frame, features.vision_frame_blocks, features.vision_batch_items, @min(physical_rows, self.lightOnReaderWindow()), fixed, planning_limits);
             }
         }
+        // Match generation's prompt-bounded resize, including a long output
+        // request that leaves a smaller image budget. Unsupported grids remain
+        // funded as singleton projections. The broker receives this same cap.
+        const cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = if (backend == .cuda and share_vision_peak) group: {
+            const serial = qwen3vl_projector.ResidentBatchGeometry{ .key = 0, .max_items = 1 };
+            if (features.vision_batch_items == 1) break :group serial;
+            const prompt_limit = try generation.nativeGenerationPromptTokenLimit(cfg, null, @intCast(@max(max_tokens, 1)), 0, 0);
+            const shape = inspected_image.batchGeometry(.cuda, cfg, prompt_limit) catch |err| switch (err) {
+                error.UnsupportedBatchedVision => break :group serial,
+                else => return err,
+            };
+            break :group .{ .key = shape.key, .max_items = @min(features.vision_batch_items, shape.max_items) };
+        } else null;
         const retained_blocks = vision_limits.retainedFrameBlocks();
         memory.vision_backend_peak = try frame.backendPeak(memory.vision_backend_peak, retained_blocks);
         const shared_vision_bytes = try memory.visionBatchPeak(if (backend == .cuda) 1 else features.vision_batch_items);
@@ -10468,7 +10495,7 @@ pub const Node = struct {
         // Refill completed slots in the same resident epoch. The simultaneous
         // window and every GPU forward retain their existing independent caps.
         const epoch_page_limit: usize = if (extended_epoch) 256 else 64;
-        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = physical_rows, .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .dynamic_vision_batch_items = if (backend == .cuda) features.vision_batch_items else 0, .metal_vision_bank_bytes = if (backend == .metal and share_vision_peak) try std.math.mul(usize, frame.packed_qkv_bytes, features.vision_batch_items) else null, .features = features, .control = control };
+        var factory = LightOnStreamContext.Factory{ .node = self, .model = model, .cfg = cfg, .limits = limits, .physical_rows_limit = physical_rows, .epoch_page_limit = epoch_page_limit, .cuda_batch_enabled = self.lightOnCudaBatchEnabled(), .decoder_peak = memory.decoder_backend_peak, .decoder_workspace = decoder_workspace, .cuda_vision_group = cuda_vision_group, .metal_vision_bank_bytes = if (backend == .metal and share_vision_peak) try std.math.mul(usize, frame.packed_qkv_bytes, features.vision_batch_items) else null, .features = features, .control = control };
         if (backend == .cuda or backend == .metal)
             factory.vision_publication_bytes = (estimate.media_admission.residentImageWorkspace(cfg, @intCast(@max(max_tokens, 1)), true, null) catch qwen3vl_projector.ImageWorkspace{}).publication_bytes;
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
@@ -10610,10 +10637,10 @@ pub const Node = struct {
         const page_io = self.inferenceIo(a, control.io, &owned_io);
         state_owns_budget = true;
         defer admission.retireState(&state, reserved) catch platform.inference_process_supervisor.restartWorker();
-        var vision_request = LightOnVisionRequest{ .ctx = ctx, .io = page_io, .control = control, .publication = if (admission.funding.publication) |*publication| publication else null };
+        var vision_request = LightOnVisionRequest{ .ctx = ctx, .io = page_io, .control = control, .page_index = index, .cuda_group = cuda_vision_group, .publication = if (admission.funding.publication) |*publication| publication else null };
         var pipeline = generation.NativeGenerationPipeline{
             .qwen_prefill_batch = if (ctx.features.prefill_batch or ctx.features.packed_mixed) .{ .ptr = &vision_request, .run_fn = batchLightOnPreparedPrefill } else null,
-            .qwen_vision_batch = if (ctx.features.cpu_preprocess) .{ .ptr = &vision_request, .encode_fn = LightOnVisionRequest.encodeCpuPrepared } else if (vision_batch_enabled) .{ .ptr = &vision_request, .encode_fn = LightOnVisionRequest.encode } else .{ .ptr = &vision_request, .encode_fn = LightOnVisionRequest.encodeSerial },
+            .qwen_vision_batch = .{ .ptr = &vision_request, .encode_fn = LightOnVisionRequest.project },
             .allocator = a,
             .io = page_io,
             .cb = ctx.cb.?,
@@ -56881,21 +56908,16 @@ test "dynamic CUDA admission counts admitted pages and rolls back failed batch g
     ctx.published_vision_peak = .init(0);
     ctx.published_vision_host_peak = .init(0);
     ctx.decoder_workspace = null;
-    ctx.vision_per_item_peak = 0;
-    ctx.vision_host_per_item_peak = 0;
     ctx.controls_mutex = .unlocked;
     ctx.controls = @splat(null);
-    ctx.admitted_controls = @splat(false);
-    ctx.admitted_workspace = @splat(null);
-    ctx.admitted_vision = @splat(0);
-    ctx.admitted_host = @splat(0);
+    ctx.admitted_plans = @splat(null);
     ctx.admitted_pages = 0;
     ctx.registered_pages = 0;
     ctx.registered_window_peak = 0;
     defer ctx.decoder_peak.deinit();
     defer ctx.vision_peak.deinit();
     defer ctx.vision_host_peak.deinit();
-    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = limits, .physical_rows_limit = 32, .decoder_workspace = .{ .per_item = 8 * mib, .head = 2 * mib, .max_items = 4 }, .dynamic_vision_batch_items = 4, .control = .{} };
+    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = limits, .physical_rows_limit = 32, .decoder_workspace = .{ .per_item = 8 * mib, .head = 2 * mib, .max_items = 4 }, .cuda_vision_group = .{ .key = 99, .max_items = 4 }, .control = .{} };
     const page = memory.AdmissionAmounts{ .host_scratch_bytes = mib, .backend_scratch_bytes = mib, .backend_kv_bytes = 2 * mib };
     const first_index = ctx.register(.{});
     const pending_index = ctx.register(.{});
@@ -56918,13 +56940,13 @@ test "dynamic CUDA admission counts admitted pages and rolls back failed batch g
 
     next.release();
     factory.decoder_workspace = null;
-    factory.dynamic_vision_batch_items = 0;
+    factory.cuda_vision_group = null;
     const reused_index = ctx.register(.{});
     defer ctx.unregister(reused_index);
     var reused = try ctx.admitRegisteredPage(&factory, reused_index, null, 0, page);
     defer reused.release();
     try std.testing.expectEqual(@as(usize, 1), ctx.admitted_pages);
-    try std.testing.expect(ctx.admitted_controls[reused_index]);
+    try std.testing.expect(ctx.admitted_plans[reused_index] != null);
 }
 
 test "installed Node typed resident dispatch preserves encoder ownership past Node and session close" {
@@ -57810,7 +57832,7 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         const publication = if (owned_page.funding.publication) |*value| value else return error.MissingQualifiedPublicationFunding;
         try std.testing.expect(publication.banks != null);
         try std.testing.expectEqual(before_pages + 1, ctx.admitted_pages);
-        try std.testing.expect(ctx.admitted_controls[peer_index]);
+        try std.testing.expect(ctx.admitted_plans[peer_index] != null);
         try std.testing.expect(probe.numerical_reentries > before_reentries);
         try std.testing.expect(probe.failure == null);
         // One physical cleanup turn must retire the publication, actual

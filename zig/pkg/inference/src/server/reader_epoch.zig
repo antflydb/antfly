@@ -139,10 +139,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         controls: [reader_execution_pool.Pool.max_capacity]?InferenceExecutionControl = @splat(null),
         registered_pages: usize = 0,
         admitted_pages: usize = 0,
-        admitted_controls: [reader_execution_pool.Pool.max_capacity]bool = @splat(false),
-        admitted_vision: [reader_execution_pool.Pool.max_capacity]usize = @splat(0),
-        admitted_host: [reader_execution_pool.Pool.max_capacity]usize = @splat(0),
-        admitted_workspace: [reader_execution_pool.Pool.max_capacity]?@import("reader_workspace.zig").Decoder = @splat(null),
+        admitted_plans: [reader_execution_pool.Pool.max_capacity]?PagePlan = @splat(null),
+        // The pool publishes the cold context before its creator registers.
+        // Its already funded plan participates from publication through handoff.
+        pending_creator_plan: ?PagePlan = null,
         registered_window_peak: usize = 0,
         execution_id: u64,
         completed: usize = 0,
@@ -163,8 +163,6 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         decoder_peak: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease) = .{},
         decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
         metal_vision_peak: @import("reader_workspace.zig").MetalVisionPeak = .{},
-        vision_per_item_peak: usize = 0,
-        vision_host_per_item_peak: usize = 0,
         worker: ?std.Thread = null,
         worker_io: ?std.Io.Threaded = null,
         worker_wake: std.Io.Event = .unset,
@@ -188,7 +186,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             cuda_batch_enabled: bool = false,
             decoder_peak: usize = 0,
             decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
-            dynamic_vision_batch_items: usize = 0,
+            cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = null,
             metal_vision_bank_bytes: ?usize = null,
             vision_publication_bytes: usize = 0,
             denied_unified_refill_bytes: usize = 0,
@@ -206,6 +204,10 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 peak: ?usize,
                 host_peak: usize,
             };
+
+            fn pagePlan(self: *const Factory, peak: ?usize, host_peak: usize) PagePlan {
+                return .{ .group = self.cuda_vision_group, .vision = peak orelse 0, .host = host_peak, .decoder = self.decoder_workspace };
+            }
 
             fn acquireCustodyMetadata(self: *Factory, bytes: usize) !runtime.tier.memory.AdmissionLease {
                 return self.node.model_manager.acquireRunResourceEstimates(&.{.{ .backend_class = .gpu, .limits = self.limits, .amounts = .{ .host_scratch_bytes = bytes } }});
@@ -374,6 +376,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     };
                     break admitted;
                 };
+                ctx.pending_creator_plan = factory.pagePlan(page.peak, page.host_peak);
             }
             // Only the empty epoch creator reaches this cold producer. The
             // independent prepared KV bank stays intact across metadata races.
@@ -462,7 +465,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const page = factory.creator_page orelse return null;
             const lease = ctx.creator_admission orelse return error.CreatorAdmissionAlreadyConsumed;
             if (ctx.model != factory.model or page.peak != peak or page.host_peak != host_peak or !std.meta.eql(ctx.pageAmounts(factory, page.amounts), amounts)) return error.InvalidCreatorAdmissionHandoff;
-            ctx.noteAdmitted(index, peak, host_peak, factory.decoder_workspace);
+            platform.sync.lockYielding(&ctx.controls_mutex);
+            defer ctx.controls_mutex.unlock();
+            const prepaid = ctx.pending_creator_plan orelse return error.InvalidCreatorAdmissionHandoff;
+            if (!std.meta.eql(prepaid, factory.pagePlan(peak, host_peak))) return error.InvalidCreatorAdmissionHandoff;
+            ctx.noteAdmittedLocked(index, prepaid);
+            ctx.pending_creator_plan = null;
             ctx.creator_admission = null;
             factory.created_context = null;
             return lease;
@@ -1225,14 +1233,12 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             const needs_peak = if (peak) |bytes| factory.metal_vision_bank_bytes != null or ctx.phase_wait_ns == 0 or bytes > ctx.published_vision_peak.load(.acquire) else false;
             const needs_host_peak = host_peak > 0 and (ctx.phase_wait_ns == 0 or host_peak > ctx.published_vision_host_peak.load(.acquire));
             const needs_decoder_peak = factory.decoder_workspace != null or (factory.decoder_peak != 0 and (ctx.phase_wait_ns == 0 or factory.decoder_peak > ctx.published_decoder_peak.load(.acquire)));
-            const lease = if (needs_auxiliary or needs_peak or needs_host_peak or needs_decoder_peak or factory.dynamic_vision_batch_items != 0) admitted: {
+            const lease = if (needs_auxiliary or needs_peak or needs_host_peak or needs_decoder_peak or factory.cuda_vision_group != null) admitted: {
                 const vision_mark = if (peak != null) ctx.vision_peak.mark() else null;
                 const host_mark = if (host_peak != 0) ctx.vision_host_peak.mark() else null;
                 const decoder_mark = if (factory.decoder_peak != 0 or factory.decoder_workspace != null) ctx.decoder_peak.mark() else null;
                 const old_workspace = ctx.decoder_workspace;
-                const old_vision = ctx.vision_per_item_peak;
                 const old_metal_vision = ctx.metal_vision_peak;
-                const old_host = ctx.vision_host_per_item_peak;
                 var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
                 defer if (!committed) {
@@ -1244,9 +1250,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (host_mark) |before| ctx.vision_host_peak.rollback(before);
                     if (decoder_mark) |before| ctx.decoder_peak.rollback(before);
                     ctx.decoder_workspace = old_workspace;
-                    ctx.vision_per_item_peak = old_vision;
                     ctx.metal_vision_peak = old_metal_vision;
-                    ctx.vision_host_per_item_peak = old_host;
                     if (vision_mark != null) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
                     if (host_mark != null) ctx.published_vision_host_peak.store(ctx.vision_host_peak.bytes, .release);
                     if (decoder_mark != null) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
@@ -1254,28 +1258,13 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 if (needs_auxiliary) {
                     new_auxiliary = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
                 }
-                const ActivePlan = struct { pages: usize, vision: usize, host: usize, decoder: ?@import("reader_workspace.zig").Decoder };
-                const active: ActivePlan = blk: {
-                    if (factory.dynamic_vision_batch_items == 0 and factory.decoder_workspace == null)
-                        break :blk .{ .pages = @as(usize, 1), .vision = peak orelse 0, .host = host_peak, .decoder = factory.decoder_workspace };
-                    platform.sync.lockYielding(&ctx.controls_mutex);
-                    defer ctx.controls_mutex.unlock();
-                    var plan: ActivePlan = .{ .pages = ctx.admitted_pages + 1, .vision = peak orelse 0, .host = host_peak, .decoder = factory.decoder_workspace };
-                    for (ctx.admitted_controls, 0..) |admitted, slot| if (admitted) {
-                        plan.vision = @max(plan.vision, ctx.admitted_vision[slot]);
-                        plan.host = @max(plan.host, ctx.admitted_host[slot]);
-                        if (ctx.admitted_workspace[slot]) |other| plan.decoder = if (plan.decoder) |candidate| try candidate.merge(other) else other;
-                    };
-                    break :blk plan;
-                };
-                const active_pages = active.pages;
+                const active = try ctx.activePlan(factory.pagePlan(peak, host_peak));
                 if (peak) |per_item| {
-                    ctx.vision_per_item_peak = active.vision;
                     const bytes = if (factory.metal_vision_bank_bytes) |banks_bytes| blk: {
                         ctx.metal_vision_peak = try ctx.metal_vision_peak.including(per_item, banks_bytes);
                         break :blk try ctx.metal_vision_peak.bytes();
-                    } else if (factory.dynamic_vision_batch_items != 0)
-                        try @import("reader_workspace.zig").batchPeak(ctx.vision_per_item_peak, active_pages, factory.dynamic_vision_batch_items)
+                    } else if (factory.cuda_vision_group != null)
+                        try active.visionBytes(active.candidate.vision)
                     else
                         per_item;
                     try ctx.vision_peak.grow(bytes, factory, acquireVisionPeak);
@@ -1285,16 +1274,15 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     var bytes = factory.decoder_peak;
                     if (factory.decoder_workspace) |plan| {
                         _ = plan;
-                        ctx.decoder_workspace = active.decoder;
-                        bytes = try ctx.decoder_workspace.?.peak(active_pages);
+                        ctx.decoder_workspace = active.candidate.decoder;
+                        bytes = try ctx.decoder_workspace.?.peak(active.pages);
                     }
                     try ctx.decoder_peak.grow(bytes, factory, acquireVisionPeak);
                     if (ctx.phase_wait_ns != 0) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 }
                 if (host_peak != 0) {
-                    ctx.vision_host_per_item_peak = active.host;
-                    const bytes = if (factory.dynamic_vision_batch_items != 0)
-                        try @import("reader_workspace.zig").batchPeak(ctx.vision_host_per_item_peak, active_pages, factory.dynamic_vision_batch_items)
+                    const bytes = if (factory.cuda_vision_group != null)
+                        try active.visionBytes(active.candidate.host)
                     else
                         host_peak;
                     try ctx.vision_host_peak.grow(bytes, factory, acquireVisionHostPeak);
@@ -1309,25 +1297,72 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 committed = true;
                 break :admitted page_lease;
             } else try ctx.acquirePageOutside(factory, amounts, unpublished);
-            if (index) |slot| ctx.noteAdmitted(slot, peak, host_peak, factory.decoder_workspace);
+            if (index) |slot| {
+                platform.sync.lockYielding(&ctx.controls_mutex);
+                defer ctx.controls_mutex.unlock();
+                ctx.noteAdmittedLocked(slot, factory.pagePlan(peak, host_peak));
+            }
             return lease;
         }
 
-        fn noteAdmitted(ctx: *LightOnStreamContext, slot: usize, peak: ?usize, host_peak: usize, workspace: ?@import("reader_workspace.zig").Decoder) void {
+        const PagePlan = struct {
+            group: ?qwen3vl_projector.ResidentBatchGeometry,
+            vision: usize,
+            host: usize,
+            decoder: ?@import("reader_workspace.zig").Decoder,
+        };
+        const ActivePlan = struct {
+            candidate: PagePlan,
+            pages: usize = 1,
+            vision_pages: usize = 1,
+
+            fn include(self: *@This(), peer: PagePlan) !void {
+                self.pages += 1;
+                if (peer.decoder) |other| self.candidate.decoder = if (self.candidate.decoder) |current| try current.merge(other) else other;
+                // Only this broker group can grow. The CUDA vision contract
+                // bounds retained vendor/FFN storage in packed rows and drains
+                // the old vendor arena on growth. SharedPeak keeps the largest
+                // reservation across every group until backend teardown.
+                const group = self.candidate.group orelse return;
+                if (group.max_items == 1 or peer.group == null or !std.meta.eql(group, peer.group.?)) return;
+                self.vision_pages += 1;
+                self.candidate.vision = @max(self.candidate.vision, peer.vision);
+                self.candidate.host = @max(self.candidate.host, peer.host);
+            }
+
+            fn visionBytes(self: @This(), per_item: usize) !usize {
+                return @import("reader_workspace.zig").batchPeak(per_item, self.vision_pages, self.candidate.group.?.max_items);
+            }
+        };
+
+        fn activePlan(ctx: *LightOnStreamContext, candidate: PagePlan) !ActivePlan {
+            var plan = ActivePlan{ .candidate = candidate };
+            if (candidate.group == null and candidate.decoder == null) return plan;
             platform.sync.lockYielding(&ctx.controls_mutex);
             defer ctx.controls_mutex.unlock();
-            std.debug.assert(ctx.controls[slot] != null and !ctx.admitted_controls[slot]);
-            ctx.admitted_controls[slot] = true;
-            ctx.admitted_vision[slot] = peak orelse 0;
-            ctx.admitted_host[slot] = host_peak;
-            ctx.admitted_workspace[slot] = workspace;
+            if (ctx.pending_creator_plan) |peer| try plan.include(peer);
+            for (&ctx.admitted_plans) |*peer| if (peer.*) |page| try plan.include(page);
+            return plan;
+        }
+
+        fn noteAdmittedLocked(ctx: *LightOnStreamContext, slot: usize, plan: PagePlan) void {
+            std.debug.assert(ctx.controls[slot] != null and ctx.admitted_plans[slot] == null);
+            ctx.admitted_plans[slot] = plan;
             ctx.admitted_pages += 1;
+        }
+
+        pub fn finishVision(ctx: *LightOnStreamContext, slot: usize) void {
+            platform.sync.lockYielding(&ctx.controls_mutex);
+            defer ctx.controls_mutex.unlock();
+            // The page keeps its CPU preparation, publication, KV and decoder
+            // leases. It can no longer join a subsequent image projection.
+            ctx.admitted_plans[slot].?.group = null;
         }
 
         pub fn hasAdmittedPages(ctx: *LightOnStreamContext) bool {
             platform.sync.lockYielding(&ctx.controls_mutex);
             defer ctx.controls_mutex.unlock();
-            return ctx.admitted_pages != 0;
+            return ctx.admitted_pages != 0 or ctx.pending_creator_plan != null;
         }
 
         pub fn register(ctx: *LightOnStreamContext, control: InferenceExecutionControl) usize {
@@ -1347,12 +1382,9 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             std.debug.assert(ctx.controls[index] != null and ctx.registered_pages > 0);
             ctx.controls[index] = null;
             ctx.registered_pages -= 1;
-            if (ctx.admitted_controls[index]) {
+            if (ctx.admitted_plans[index] != null) {
                 std.debug.assert(ctx.admitted_pages > 0);
-                ctx.admitted_controls[index] = false;
-                ctx.admitted_vision[index] = 0;
-                ctx.admitted_host[index] = 0;
-                ctx.admitted_workspace[index] = null;
+                ctx.admitted_plans[index] = null;
                 ctx.admitted_pages -= 1;
             }
         }
@@ -1811,7 +1843,7 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     };
     var probe = Probe{ .model = &model, .cancel_after_reserve = cancel_after_reserve, .transient_first = transient_first };
     try controller.configureResourceBudget(.{ .context = &probe, .try_reserve = Probe.reserve, .retain = Probe.retain, .release = Probe.release });
-    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = .{ .backend_limit_bytes = 1024, .host_limit_bytes = 1024, .scratch_limit_bytes = 2048 }, .physical_rows_limit = 1, .decoder_peak = 64, .control = .{ .ptr = &probe, .check_fn = Probe.check }, .creator_page = .{ .amounts = .{ .backend_scratch_bytes = 128, .host_scratch_bytes = 16 }, .peak = 64, .host_peak = 32 } };
+    var factory = Context.Factory{ .node = &node, .model = &model, .cfg = .{}, .limits = .{ .backend_limit_bytes = 1024, .host_limit_bytes = 1024, .scratch_limit_bytes = 2048 }, .physical_rows_limit = 1, .decoder_peak = 64, .cuda_vision_group = .{ .key = 7, .max_items = 4 }, .control = .{ .ptr = &probe, .check_fn = Probe.check }, .creator_page = .{ .amounts = .{ .backend_scratch_bytes = 128, .host_scratch_bytes = 16 }, .peak = 64, .host_peak = 32 } };
     if (!cancel_after_reserve and !transient_first) {
         var workspace = runtime.tier.memory.ReservedGenerationWorkspace{ .floor = .{}, .capacity = .{ .host_scratch_bytes = 64, .backend_scratch_bytes = 64 } };
         defer workspace.borrowed.deinit();
@@ -1897,6 +1929,12 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         try std.testing.expect(model.native_reader_execution_lane.owned);
         try std.testing.expect(!ctx.execution_pause.paused.load(.acquire));
     }
+    // A peer can join the published pool before this creator reaches register.
+    // Its own admission must already include the creator exactly once.
+    const candidate = factory.pagePlan(40, 16);
+    const pending = try ctx.activePlan(candidate);
+    try std.testing.expectEqual(@as(usize, 2), pending.pages);
+    try std.testing.expectEqual(@as(usize, 128), try pending.visionBytes(pending.candidate.vision));
     const before_adoption = controller.snapshot();
     try std.testing.expectEqual(@as(usize, 256), before_adoption.backend_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 48), before_adoption.host_scratch_bytes);
@@ -1917,6 +1955,11 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
         }
         page.release();
     };
+    try std.testing.expectEqualDeep(pending, try ctx.activePlan(candidate));
+    ctx.finishVision(index);
+    const decoding = try ctx.activePlan(candidate);
+    try std.testing.expectEqual(pending.pages, decoding.pages);
+    try std.testing.expectEqual(@as(usize, 40), try decoding.visionBytes(decoding.candidate.vision));
     try std.testing.expectEqualDeep(before_adoption, controller.snapshot());
     try std.testing.expectEqual(@as(usize, 1), ctx.admitted_pages);
     try std.testing.expect((try ctx.takeCreatorAdmission(&factory, index, 64, 32, factory.creator_page.?.amounts)) == null);
@@ -1930,6 +1973,22 @@ fn coldCreatorPageCase(a: std.mem.Allocator, cancel_after_reserve: bool, transie
     try std.testing.expectEqualDeep(runtime.tier.memory.AdmissionAmounts{}, controller.snapshot());
     try std.testing.expect(!probe.supplier_under_lane);
     try std.testing.expectEqual(probe.reserves, probe.releases);
+}
+
+test "CUDA reader vision admission counts only pages that can join the same physical grid" {
+    const Context = Epoch(struct {}, struct {});
+    // Both grids have 16,384 patches, with distinct broker keys. Each permits
+    // only four pages even under the sixteen-item profile.
+    const square = try qwen3vl_projector.residentBatchGeometryForShape(.cuda, .{ .width = 2048, .height = 2048, .grid_x = 128, .grid_y = 128, .merged_x = 64, .merged_y = 64 });
+    const wide = try qwen3vl_projector.residentBatchGeometryForShape(.cuda, .{ .width = 4096, .height = 1024, .grid_x = 256, .grid_y = 64, .merged_x = 128, .merged_y = 32 });
+    var plan = Context.ActivePlan{ .candidate = .{ .group = square, .vision = 20, .host = 3, .decoder = null } };
+    try plan.include(.{ .group = wide, .vision = 100, .host = 9, .decoder = null });
+    try plan.include(.{ .group = null, .vision = 200, .host = 12, .decoder = null });
+    try std.testing.expectEqual(@as(usize, 20), try plan.visionBytes(plan.candidate.vision));
+    for (0..8) |_| try plan.include(.{ .group = square, .vision = 21, .host = 4, .decoder = null });
+    try std.testing.expectEqual(@as(usize, 84), try plan.visionBytes(plan.candidate.vision));
+    try std.testing.expectEqual(@as(usize, 16), try plan.visionBytes(plan.candidate.host));
+    try std.testing.expectEqual(@as(usize, 11), plan.pages);
 }
 
 test "Metal page retry uses its terminal unified residual after prepaid KV borrowing" {
