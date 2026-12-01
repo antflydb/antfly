@@ -625,9 +625,17 @@ const SourceRetirement = struct {
 /// Internal recovery of an already durable terminal decision. This can never
 /// decide pending work: the native writer rechecks the exact original record.
 pub const LegacyTerminalResolution = @import("source_producer_policy.zig").LegacyTerminalResolution;
+pub const DagUploadCompletion = struct {
+    upload: @import("db/artifact_publication_transport.zig").DagCustody,
+    ordered_index: u64,
+};
+
 pub const ResolutionExtraBatch = struct {
     /// Internal phase-two evidence obtained from the pinned authority route.
     dag_source_acceptances: []const DagPreparedSource.Acceptance = &.{},
+    /// Present only when the trusted publication writer supplies the artifact
+    /// effects, semantic receipt and replay for this committed resolution.
+    dag_upload_completion: ?DagUploadCompletion = null,
     replication_resolution: ?ReplicationOrderedPhase = null,
     publication_ordered_position: ?@FieldType(@import("db/receipt_position.zig").Position, "raft") = null,
     publication_terminal_sink: ?@import("publication_prepare_sink.zig").TerminalSink = null,
@@ -2549,6 +2557,11 @@ pub const TxnManager = struct {
                 return self.fenceMissingExternalAbort(txn_id, timestamp, extra_batch);
             return err;
         };
+        if (extra_batch.dag_upload_completion) |generated| {
+            if (status != .committed or extra_batch.external_decision_owner == null or !record.dag_source_required or
+                generated.ordered_index <= generated.upload.created_index or extra_batch.replay == null)
+                return error.InvalidTxnRecord;
+        }
         if (record.replication_source_required and extra_batch.replication_resolution == null) return error.ReplicationCutoverAuthorityLost;
         if (extra_batch.publication_terminal_sink != null and !record.publication_capture_required)
             return error.LogicalCaptureReceiptMissing;
@@ -2974,7 +2987,13 @@ pub const TxnManager = struct {
             .previous = if (admission) |value| value.reservation() else 0,
             .next = 0,
             .dag_batch = dag_batch,
-            .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances },
+            .dag_source_resolution = .{
+                .id = txn_id,
+                .status = status,
+                .required = record.dag_source_required,
+                .acceptances = extra_batch.dag_source_acceptances,
+                .upload_completion = extra_batch.dag_upload_completion,
+            },
             .terminal = if (was_terminal) null else publication_terminal_sink,
             .source_resolution = if (was_terminal or extra_batch.replication_resolution == null) null else .{
                 .input = extra_batch.replication_resolution.?,
@@ -5334,7 +5353,13 @@ pub const TxnManager = struct {
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
         dag_batch: ?DagBatch = null,
-        dag_source_resolution: ?struct { id: TxnId, status: TxnStatus, required: bool, acceptances: []const DagPreparedSource.Acceptance } = null,
+        dag_source_resolution: ?struct {
+            id: TxnId,
+            status: TxnStatus,
+            required: bool,
+            acceptances: []const DagPreparedSource.Acceptance,
+            upload_completion: ?DagUploadCompletion = null,
+        } = null,
         previous: u64,
         next: u64,
         capture: ?Capture = null,
@@ -5667,14 +5692,18 @@ pub const TxnManager = struct {
             if (resolve.required) {
                 const custody = @import("db/artifact_publication_transport.zig").DagCustody;
                 if (resolve.status == .committed) {
-                    // The generated writer must consume the upload and its
-                    // custody in this batch before resolution can succeed.
-                    if (try custody.read(batch, resolve.id) != null) return error.GraphConstraintNotReady;
+                    if (resolve.upload_completion == null and try custody.read(batch, resolve.id) != null)
+                        return error.GraphConstraintNotReady;
                 } else try custody.release(batch, resolve.id);
                 try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
             }
-            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image|
+            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image| {
                 try raw_batch.setDagSourceImage(image);
+                if (resolve.upload_completion) |generated| {
+                    if (!std.mem.eql(u8, &image.namespace, &generated.upload.namespace)) return error.GraphConstraintOwnerChanged;
+                    try generated.upload.complete(batch, resolve.id, generated.ordered_index);
+                }
+            }
         };
         if (recording) {
             const view = @import("commit_participant.zig").View.from(&raw_batch);

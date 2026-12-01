@@ -348,9 +348,9 @@ pub const PreparedSource = struct {
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
             try prepared.requireAcceptanceCoverage(txn, acceptances);
-            var image = prepared.image();
-            if (prepared.hasAuthorityBindings()) image.authority_binding_digest = try prepared.authorityBindingDigest();
-            break :blk image;
+            var resolved_image = prepared.image();
+            if (prepared.hasAuthorityBindings()) resolved_image.authority_binding_digest = try prepared.authorityBindingDigest();
+            break :blk resolved_image;
         } else null;
         try txn.delete(&key);
         return expected;

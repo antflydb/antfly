@@ -694,6 +694,15 @@ pub const DagCustody = struct {
         if (try read(txn, transaction) != null) try txn.delete(&key(transaction));
     }
 
+    /// The caller stages accepted artifact effects in this same writer.
+    pub fn complete(self: DagCustody, txn: anytype, transaction: TxnId, decided_index: u64) !void {
+        const current = (try read(txn, transaction)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(current, self)) return error.GraphConstraintAttemptConflict;
+        _ = try readyIncarnationBytes(txn, self.namespace, self.digest, self.root, self.created_index);
+        try txn.delete(&key(transaction));
+        try stageCompletion(txn, self.namespace, self.digest, self.root, self.created_index, decided_index);
+    }
+
     pub fn holdsUpload(txn: anytype, namespace: Namespace, digest: Digest) !bool {
         const current = (try read(txn, transactionFor(digest))) orelse return false;
         return std.mem.eql(u8, &namespace, &current.namespace) and std.mem.eql(u8, &digest, &current.digest);
@@ -1026,8 +1035,8 @@ test "artifact publication upload stages exact retries and atomically retires qu
     const stored_key = manifestKey(proposal.namespace, proposal.publication_digest);
     const stored = try decodeManifest(try txn.get(&stored_key));
     try std.testing.expectEqual(@as(u64, 7), stored.created_index);
-    try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     try std.testing.expectError(error.ArtifactPublicationUploadIncomplete, readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
+    try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     try stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "bytes");
     txn.deny_payload_reads = true;
     try std.testing.expectEqual(@as(u32, 5), try readyIncarnationBytes(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7));
@@ -1042,7 +1051,15 @@ test "artifact publication upload stages exact retries and atomically retires qu
     try std.testing.expectError(error.ArtifactCatalogCorrupt, stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "other"));
     try std.testing.expectEqual(reservedBytes(5), (try decodeQuota(try optionalGet(&txn, quota_key))).bytes);
     try std.testing.expectError(error.ArtifactPublicationUploadChanged, stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 8, 9));
-    try stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7, 9);
+    const custody: DagCustody = .{ .namespace = proposal.namespace, .digest = proposal.publication_digest, .root = proposal.root(), .created_index = 7 };
+    const transaction = DagCustody.transactionFor(custody.digest);
+    try custody.stage(&txn, transaction);
+    var other = custody;
+    other.created_index += 1;
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, other.complete(&txn, transaction, 9));
+    try std.testing.expectError(error.GraphConstraintBusy, stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 7, 9));
+    try custody.complete(&txn, transaction, 9);
+    try std.testing.expect((try DagCustody.read(&txn, transaction)) == null);
     try std.testing.expectEqual(@as(usize, 0), (try decodeQuota(try optionalGet(&txn, quota_key))).bytes);
     try std.testing.expect((try optionalGet(&txn, &stored_key)) == null);
     try std.testing.expect((try optionalGet(&txn, &progressKey(proposal.namespace, proposal.publication_digest))) == null);
