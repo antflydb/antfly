@@ -16381,6 +16381,56 @@ pub const DataServer = struct {
         return .{ .vote = vote, .remote_receipt = receipt };
     }
 
+    /// Order the source seal after its provisional intents are durable.
+    /// A successful reply means the packet and apply receipt are durable.
+    pub fn sealDagSourceOnRoute(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        source_route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
+        commit_version: u64,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !void {
+        if (commit_version == 0) return error.InvalidBatchRequest;
+        try cancellation.check();
+        try source_route.validate();
+        if (source_route.fence.route.execution == .native_local) return error.OrderedApplyRequired;
+        try owner.validate();
+        try localRaftBatchGroupRoutedWithCancellation(self, alloc, source_route.fence, table_name, .{
+            .sync_level = .write,
+            .transaction = .{ .prepare = .{
+                .txn_id = transaction,
+                .topology_epoch = source_route.fence.topology_epoch,
+                .external_decision_owner = owner,
+                .dag_source_seal_version = commit_version,
+            } },
+        }, cancellation);
+    }
+
+    pub const DagSourceSealing = struct {
+        server: *DataServer,
+        table: []const u8,
+        source_routes: []const DagActivationRoute,
+        commit_version: u64,
+        cancellation: antfly.db.types.CancellationToken = .none,
+
+        pub fn sealer(self_seal: *@This()) @import("../api/distributed_txn.zig").DagSourceSealer {
+            return .{ .ptr = self_seal, .seal = seal };
+        }
+
+        fn seal(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner")) !void {
+            const self_seal: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, table, self_seal.table)) return;
+            for (self_seal.source_routes) |route| {
+                if (route.fence.route.group_id != fence.route.group_id) continue;
+                if (!std.meta.eql(route.fence.nativeJsonProjection(), fence.nativeJsonProjection())) return error.TopologyChanged;
+                return self_seal.server.sealDagSourceOnRoute(alloc, table, route, transaction, owner, self_seal.commit_version, self_seal.cancellation);
+            }
+        }
+    };
+
     pub const DagAuthorityVoteRoute = struct {
         route: DagActivationRoute,
         vote: antfly.db.types.DagDomainPrepare,
@@ -52572,6 +52622,15 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
+            try std.testing.expectError(error.InvalidBatchRequest, server.sealDagSourceOnRoute(
+                std.testing.allocator,
+                "docs",
+                undefined,
+                @splat(4),
+                undefined,
+                0,
+                .none,
+            ));
             try std.testing.expectError(error.InvalidBatchRequest, server.resolveDagSourceOnRoutes(
                 std.testing.allocator,
                 "docs",
