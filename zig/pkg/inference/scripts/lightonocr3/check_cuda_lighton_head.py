@@ -101,7 +101,7 @@ def main():
     parser.add_argument("--model-dir", type=Path, required=True)
     parser.add_argument("--partial-ptx", type=Path, required=True)
     parser.add_argument("--finish-ptx", type=Path, required=True)
-    parser.add_argument("--rows16-ptx", type=Path)
+    parser.add_argument("--reference-dir", type=Path, help="optional externally pinned fixed-K partials")
     parser.add_argument("--timing-rounds", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--rows", type=int, nargs="+", default=[1, 7, 8, 16, 17, 21, 64, 65, 85, 128])
@@ -150,23 +150,32 @@ def main():
     reference_weight = weight.float()
     cold_load_ms = {}
 
-    def load(path, family):
-        spec = profiles[path.name]
-        assert spec["family"] == family
-        if family != "projection_top1_finish":
-            assert (spec["hidden"], spec["wide"]) == (hidden, vocab)
+    def load_image(path, spec):
         start = time.perf_counter()
         driver = Driver(path)
         cold_load_ms[path.name] = (time.perf_counter() - start) * 1e3
         return driver, spec
 
+    def load(path, family):
+        spec = profiles[path.name]
+        assert spec["family"] == family
+        if family != "projection_top1_finish":
+            assert spec["hidden"] in (0, hidden) and spec["wide"] == vocab
+        return load_image(path, spec)
+
     wide = load(args.partial_ptx, "projection_top1_partial")
-    narrow = (
-        load(args.rows16_ptx, "projection_top1_partial_rows16")
-        if args.rows16_ptx
-        else None
-    )
     finish, finish_spec = load(args.finish_ptx, "projection_top1_finish")
+    # Reference PTXs are recovered from the documented fixed-K commit.
+    reference_hashes = {
+        1024: "41210d0d65426e2aa30a990429637b3d0e55a10fd08623a13fb84c541e09b794",
+        2560: "15220f8d6e8093206684991f06d627a94d52cfd06643c271a75023adb2405c44",
+    }
+    fixed = None
+    if args.reference_dir:
+        ref = args.reference_dir / f"projection_top1_bf16_k{hidden}_n248320_partial.ptx"
+        if fingerprint(ref) != reference_hashes[hidden]:
+            raise ValueError(f"Unexpected fixed-K image digest: {ref.name}")
+        fixed = load_image(ref, dict(wide[1], hidden=hidden, entry="lighton_head_top1_partial"))
     records = []
     tiles = (vocab + 255) // 256
     for rows in args.rows:
@@ -174,9 +183,12 @@ def main():
         x = (torch.randn(rows * hidden + 1, device="cuda") * 0.3)[1:].reshape(
             rows, hidden
         )
+        if rows > 1:
+            x[-1].zero_()
         original = x.clone()
         expected_logits = x.bfloat16().float() @ reference_weight.T
-        for suppressed in [[], [0, 2, 17, vocab - 1, -1, 300000]]:
+        winners = expected_logits.argmax(dim=1).tolist()
+        for suppressed in [[], sorted(set(winners + [0, 2, 17, vocab - 1, -1, 300000]))]:
             suppress = torch.tensor(suppressed, device="cuda", dtype=torch.int32)
             logits = expected_logits.clone()
             valid = [token for token in suppressed if 0 <= token < vocab]
@@ -201,7 +213,7 @@ def main():
                     driver,
                     spec["entry"],
                     [x, weight, partial, indices, suppress],
-                    [rows, len(suppressed)],
+                    [rows, len(suppressed)] + ([hidden] if spec["hidden"] == 0 else []),
                     tiles,
                     spec["threads"],
                     spec["shared"],
@@ -224,8 +236,8 @@ def main():
                 cases[name] = (partial, output, values, ids, bank)
 
             prepare_partial("wide", wide)
-            if narrow and rows <= 16:
-                prepare_partial("rows16", narrow)
+            if fixed:
+                prepare_partial("fixed", fixed)
 
             def dense():
                 # Same BF16 operands, F32 destination and GPU top1 as the
@@ -267,14 +279,19 @@ def main():
                         timings=measurements,
                     )
                 )
+            if fixed:
+                candidate, reference = cases["wide"], cases["fixed"]
+                assert torch.equal(candidate[0].view(torch.int32), reference[0].view(torch.int32))
+                assert torch.equal(candidate[3], reference[3]) and torch.equal(candidate[1], reference[1])
             assert torch.equal(x.view(torch.int32), original.view(torch.int32))
     assert torch.equal(weight.view(torch.int16), unchanged_weight.view(torch.int16))
     report = dict(
         status="ok",
         hidden=hidden,
         vocab=vocab,
+        exact_fixed_partials=bool(fixed),
+        fixed_reference_sha256=reference_hashes[hidden] if fixed else None,
         cold_module_load_ms=cold_load_ms,
-        rows16_ptx_sha256=fingerprint(args.rows16_ptx) if args.rows16_ptx else None,
         scope="Independent IEEE F32 PyTorch logits with original BF16 operands; exact top1 and unchanged 2e-4 winning-score budget, readonly/canaries. No throughput claim.",
         gpu=torch.cuda.get_device_name(),
         torch_version=torch.__version__,

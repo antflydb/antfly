@@ -15,6 +15,8 @@
 
 """SM121 F32-input/BF16-weight head with fused top1 reduction, Triton 3.7.1."""
 
+import re
+
 import triton
 import triton.language as tl
 
@@ -68,6 +70,57 @@ def lighton_head_top1_partial(
     tl.store(indices + n * tiles + tl.program_id(0), index, n < rows)
 
 
+@triton.jit(
+    do_not_specialize=["rows", "suppress_count", "K"],
+    do_not_specialize_on_alignment=["rows", "suppress_count", "suppress", "x"],
+)
+def projection_top1_bf16_partial_runtime_k(
+    x,
+    w,
+    partial,
+    indices,
+    suppress,
+    rows,
+    suppress_count,
+    K,
+    N: tl.constexpr,
+    BM: tl.constexpr,
+    BN: tl.constexpr,
+    BK: tl.constexpr,
+):
+    m = tl.program_id(0) * BM + tl.arange(0, BM)
+    n = tl.program_id(1) * BN + tl.arange(0, BN)
+    kk = tl.arange(0, BK)
+    acc = tl.full((BM, BN), 0, tl.float32)
+    # Both admitted physical widths are positive multiples of BK. Describe
+    # divisibility to the compiler while keeping the loop bound a launch input.
+    for block in range(K // BK):
+        k = block * BK + kk
+        a = tl.load(
+            w + m[:, None] * K + k[None, :],
+            m[:, None] < N,
+            other=0,
+        )
+        b = tl.load(
+            x + n[None, :] * K + k[:, None],
+            n[None, :] < rows,
+            other=0,
+        ).to(tl.bfloat16, fp_downcast_rounding="rtne")
+        acc = tl.dot(a, b, acc)
+    valid = m < N
+    for i in range(suppress_count):
+        valid = valid & (m != tl.load(suppress + i))
+    # Production starts with -FLT_MAX and index0 and ignores NaNs.
+    value = tl.where(
+        valid[:, None] & (acc == acc) & (acc >= -3.402823466e38), acc, float("-inf")
+    )
+    maximum = tl.max(value, axis=0)
+    index = tl.min(tl.where(value == maximum[None, :], m[:, None], 2147483647), axis=0)
+    tiles = tl.cdiv(N, BM)
+    tl.store(partial + n * tiles + tl.program_id(0), maximum, n < rows)
+    tl.store(indices + n * tiles + tl.program_id(0), index, n < rows)
+
+
 @triton.jit(do_not_specialize_on_alignment=["output"])
 def lighton_head_top1_finish(
     partial, indices, output, TILES: tl.constexpr, B: tl.constexpr
@@ -87,6 +140,7 @@ def generate(output):
 
     records = []
     for spec in profiles("projection_top1"):
+        divisible = None
         if spec["family"] == "projection_top1_finish":
             fn = lighton_head_top1_finish
             signature = dict(partial="*fp32", indices="*i32", output="*i32")
@@ -94,11 +148,6 @@ def generate(output):
             aligned = range(2)
             options = {}
         else:
-            rows = {
-                "projection_top1_partial": 128,
-                "projection_top1_partial_rows16": 16,
-            }[spec["family"]]
-            fn = lighton_head_top1_partial
             signature = dict(
                 x="*fp32",
                 w="*bf16",
@@ -108,10 +157,25 @@ def generate(output):
                 rows="i32",
                 suppress_count="i32",
             )
-            constants = dict(K=spec["hidden"], N=spec["wide"], BM=256, BN=rows, BK=32)
+            constants = dict(N=spec["wide"], BM=256, BN=128, BK=32)
+            if spec["hidden"]:
+                fn = lighton_head_top1_partial
+                constants = dict(K=spec["hidden"], **constants)
+            else:
+                fn = projection_top1_bf16_partial_runtime_k
+                signature["K"] = "i32"
+                divisible = {7: 32}
             aligned = range(1, 4)
             options = dict(num_stages=2)
-        data = compile_program(fn, signature, constants, aligned, spec, options)
+        data = compile_program(fn, signature, constants, aligned, spec, options, divisible=divisible)
+        if divisible:
+            entry = re.search(
+                rb"\.visible\s+\.entry\s+" + spec["entry"].encode() + rb"\s*\((.*?)\)",
+                data, re.S,
+            )
+            params = re.findall(rb"\.param\s+\.(\w+)", entry.group(1)) if entry else []
+            if params != [b"u64"] * 5 + [b"u32"] * 3 + [b"u64"] * 2:
+                raise RuntimeError(f"Unexpected runtime-K head ABI: {params}")
         records.append(emit(output, spec, data))
     write_manifest(output, records)
 

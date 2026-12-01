@@ -57,9 +57,7 @@ pub const residual = projections(false);
 pub const top1 = [_]Profile{
     .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_k1024_n248320_partial.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 1024, .wide = 248320, .threads = 256, .shared = 32768 },
     .{ .family = "projection_top1_finish", .file = "projection_top1_bf16_k1024_n248320_finish.ptx", .entry = "lighton_head_top1_finish", .producer = "projection_top1_bf16.py", .threads = 128, .shared = 16 },
-    .{ .family = "projection_top1_partial_rows16", .file = "projection_top1_bf16_k1024_n248320_rows16.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 1024, .wide = 248320, .threads = 128, .shared = 18432 },
-    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_k2560_n248320_partial.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 2560, .wide = 248320, .threads = 256, .shared = 32768 },
-    .{ .family = "projection_top1_partial_rows16", .file = "projection_top1_bf16_k2560_n248320_rows16.ptx", .entry = "lighton_head_top1_partial", .producer = "projection_top1_bf16.py", .hidden = 2560, .wide = 248320, .threads = 128, .shared = 18432 },
+    .{ .family = "projection_top1_partial", .file = "projection_top1_bf16_runtime_k_rows128.ptx", .entry = "projection_top1_bf16_partial_runtime_k", .producer = "projection_top1_bf16.py", .wide = 248320, .threads = 256, .shared = 32768 },
 };
 
 // Historical image filenames and entry symbols preserve the qualification ABI.

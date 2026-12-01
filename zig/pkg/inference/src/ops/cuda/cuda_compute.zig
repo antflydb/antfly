@@ -3532,7 +3532,8 @@ pub const CudaCompute = struct {
         const fused = @import("projection_top1_bf16.zig");
         // K2560 replaces the BF16-activation cuBLASLt route only. With
         // vendor projections disabled, the ordinary CUDA GEMV reads F32 inputs.
-        if (hidden == 2560 and (!self.lighton_head.k2560_enabled or self.cublaslt == null or !cudaCublasLtEnabled() or weight.gemma4_projector_weight)) return false;
+        if (self.lighton_head.programForRows(rows, hidden) == null) return false;
+        if (hidden == 2560 and (self.cublaslt == null or !cudaCublasLtEnabled() or weight.gemma4_projector_weight)) return false;
         return !self.lighton_fused_head_disabled and fused.supported(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, hidden, vocab) and
             weight.shape.len == 2 and weight.shape[0] == @as(i64, @intCast(vocab)) and weight.shape[1] == @as(i64, @intCast(hidden)) and
             weight.dtype == .bf16 and weight.quant_type == null and !weight.strict_resident_training and
@@ -9398,8 +9399,7 @@ pub const CudaCompute = struct {
             .lighton_gemm_bucket_rows = @import("recurrent_device_policy.zig").EagerGemmRows.enabled(),
             .lighton_fused_head_disabled = platform.env.getenvBool("ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD"),
             .lighton_head = .{
-                .rows16_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_ROWS16"),
-                .k2560_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_K2560"),
+                .k2560_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_K2560", true),
             },
             .lighton_bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .lighton_bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
@@ -9615,7 +9615,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton_decode_graph_enabled), @intFromBool(self.lighton_state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_rows16_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton_head.calls, self.lighton_head.rows16_calls, self.lighton_head.k2560_calls });
+            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_runtime_k_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton_head.calls, self.lighton_head.runtime_k_calls, self.lighton_head.k2560_calls });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_vision_down_gemm_calls={d}\n", .{self.lighton_vision_down.calls + self.lighton_vision_bf16.down.calls});
         self.clearCapturedGraphWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -51742,8 +51742,7 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
     var swapped_shape = [_]i64{ original_shape[1], original_shape[0] };
     transposed.shape = &swapped_shape;
     try std.testing.expect(!compute.fusedHeadAvailable(&transposed, 16, hidden, vocab));
-    compute.lighton_head.rows16_enabled = true;
-    const row_counts = [_]usize{ 1, 7, 8, 16, 17, 64, 65, 128 };
+    const row_counts = [_]usize{ 1, 7, 8, 16, 17, 21, 64, 65, 85, 128 };
     for (row_counts) |rows| {
         const values = try a.alloc(f32, rows * hidden);
         defer a.free(values);
@@ -51768,7 +51767,7 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
             compute.lighton_fused_head_disabled = false;
             // An odd row count puts the second bank column at 4B alignment.
             try burst.projectArgmax(input, weight, 1);
-            try std.testing.expectEqual(before + 1, compute.lighton_head.calls);
+            try std.testing.expectEqual(before + @as(usize, @intFromBool(hidden == 1024 or rows == 1)), compute.lighton_head.calls);
             var tokens: [256]u32 = undefined;
             try burst.read(tokens[0 .. rows * 2]);
             try std.testing.expectEqualSlices(u32, tokens[0..rows], tokens[rows .. rows * 2]);
@@ -51778,9 +51777,9 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 2 * row_counts.len), compute.lighton_head.calls);
-    try std.testing.expectEqual(@as(usize, 8), compute.lighton_head.rows16_calls);
-    try std.testing.expectEqual(@as(usize, if (hidden == 2560) 2 * row_counts.len else 0), compute.lighton_head.k2560_calls);
+    try std.testing.expectEqual(@as(usize, if (hidden == 1024) 2 * row_counts.len else 2), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, if (hidden == 1024) 2 * (row_counts.len - 1) else 2), compute.lighton_head.runtime_k_calls);
+    try std.testing.expectEqual(@as(usize, if (hidden == 2560) 2 else 0), compute.lighton_head.k2560_calls);
 }
 
 test "CUDA encoder precision profile preserves model-facing compatibility labels" {

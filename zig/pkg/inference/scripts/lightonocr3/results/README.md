@@ -277,15 +277,30 @@ TRITON_CACHE_DIR="$PWD/.zig-cache/triton-ocr" python3 \
   zig/pkg/inference/src/ops/cuda/prototypes/projection_residual_bf16.py \
   --output .zig-cache/generated-lighton-down
 cp .zig-cache/generated-lighton-down/*.ptx zig/pkg/inference/src/ops/cuda/
-python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_head.py \
-  --model-dir "$MODEL_08" \
-  --partial-ptx zig/pkg/inference/src/ops/cuda/projection_top1_bf16_k1024_n248320_partial.ptx \
-  --finish-ptx zig/pkg/inference/src/ops/cuda/projection_top1_bf16_k1024_n248320_finish.ptx \
-  --output "$NEW_REPORT_JSON"
+cuda=zig/pkg/inference/src/ops/cuda
+refs=.zig-cache/generated-lighton-head/qualified-fixed
+mkdir -p "$refs"
+for hidden in 1024 2560; do
+  file="projection_top1_bf16_k${hidden}_n248320_partial.ptx"
+  git show 4ca640ced3383cd857391a9fccd0b1d78100a14f:"$cuda/$file" > "$refs/$file"
+  model="$MODEL_08"
+  if [ "$hidden" = 2560 ]; then model="$MODEL_4B"; fi
+  python3 zig/pkg/inference/scripts/lightonocr3/check_cuda_lighton_head.py \
+    --model-dir "$model" --reference-dir "$refs" --timing-rounds 24 \
+    --partial-ptx "$cuda/projection_top1_bf16_runtime_k_rows128.ptx" \
+    --finish-ptx "$cuda/projection_top1_bf16_k1024_n248320_finish.ptx" \
+    --output ".zig-cache/generated-lighton-head/comparison-$hidden.json"
+done
 ```
 
-The head uses 256 threads/32 KiB shared memory plus a small reduction; vision down
-uses 128 threads/48 KiB. Both generators assert zero global/profile scratch. The
+On SM121 the H1024 head uses the shared runtime-K partial for 1–127 rows.
+At 128 rows it uses the fixed-K partial, which ran in 2.481 ms versus 2.602 ms
+with a long suppression list on GB10. H2560 uses the shared partial only for a
+BF16 cuBLASLt-eligible singleton (6.45 ms versus 7.53 ms for the library
+control). Larger H2560 batches keep the ordinary projection.
+Set `ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_K2560=0` to disable the H2560 singleton.
+The head partials use 256 threads and 32 KiB of shared memory and share the
+finish reduction. Vision down uses 128 threads and 48 KiB. Both generators assert zero global/profile scratch. The
 existing fused-vision control selects the original path when disabled;
 `ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD=1` restores dense head projection/argmax.
 
