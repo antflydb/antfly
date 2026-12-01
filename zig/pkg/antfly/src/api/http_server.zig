@@ -44451,6 +44451,11 @@ test "api http server serves document lookup through mcp tool" {
 
         fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
             const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (input == .policy_publication_status) {
+                try std.testing.expectEqual(self.tables[0].table_id, input.policy_publication_status);
+                try std.testing.expect(context.row_policy_install_authority);
+                return a.dupe(u8, "null");
+            }
             if (input == .resolve) {
                 const target = input.resolve;
                 const table = if (std.mem.eql(u8, target.table, "docs")) system_catalog.ResolvedTable.fromTable(self.tables[0]) else null;
