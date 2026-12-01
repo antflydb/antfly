@@ -6268,9 +6268,14 @@ pub const NativeGenerationPipeline = struct {
         gbnf_grammar: ?*grammar_mod.GbnfGrammar,
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
+        if (decode_state == draft_decode_state) return error.InvalidSpeculativeState;
         const round_start = seq_len.*;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
-        var draft_runtime = BorrowedDecodeStateRuntime.init(draft_decode_state);
+        var target_decoder = self.physicalDecoder();
+        var draft_decoder = draft_pipeline.physicalDecoder();
+        const target_start = decode_state.total_tokens;
+        const draft_start = draft_decode_state.total_tokens;
+        errdefer target_decoder.abortSuffix(decode_state, target_start) catch platform.inference_process_supervisor.restartWorker();
+        errdefer draft_decoder.abortSuffix(draft_decode_state, draft_start) catch platform.inference_process_supervisor.restartWorker();
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
 
@@ -6286,7 +6291,6 @@ pub const NativeGenerationPipeline = struct {
             _ = di;
             // Run draft model forward on the last token
             const draft_seq = seq_len.* + draft_count;
-            var draft_decoder = draft_pipeline.physicalDecoder();
             var draft_logits = try draft_decoder.speculativeDraftLogits(token_ids, draft_seq, draft_decode_state);
             defer draft_logits.deinit();
 
@@ -6299,7 +6303,7 @@ pub const NativeGenerationPipeline = struct {
             draft_count += 1;
 
             // Advance draft KV cache
-            _ = try draft_runtime.appendGeneratedToken();
+            try draft_decoder.appendGenerated(draft_decode_state, 1);
         }
 
         if (draft_count == 0) return .{
@@ -6320,8 +6324,7 @@ pub const NativeGenerationPipeline = struct {
         //  and so on through seq_len+draft_count-1 which predicts the bonus token)
         const verify_seq = seq_len.* + draft_count;
 
-        var target_decoder = self.physicalDecoder();
-        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state, draft_decode_state);
+        var target_logits = try target_decoder.speculativeVerificationLogits(token_ids, verify_seq, draft_count, decode_state, &draft_decoder, draft_decode_state);
         defer target_logits.deinit();
 
         const verify_result = try self.acceptVerifiedDraftTokens(
@@ -6348,21 +6351,18 @@ pub const NativeGenerationPipeline = struct {
         // Roll back to the matched draft prefix. Any correction token or bonus
         // token must be materialized separately because the verify pass only
         // wrote KV for the actual draft inputs it consumed.
-        const rollback = draft_count - matched_drafts;
-        if (rollback > 0) {
-            try decode_runtime.truncateGeneratedTokens(rollback);
-            try draft_runtime.truncateGeneratedTokens(rollback);
-        }
+        if (matched_drafts > draft_count) return error.InvalidSpeculativeState;
+        try target_decoder.truncateTo(decode_state, target_start + matched_drafts);
+        try draft_decoder.truncateTo(draft_decode_state, draft_start + matched_drafts);
 
         if (correction_added or had_bonus) {
             const accepted_seq_len = seq_len.* + accepted;
             try target_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, decode_state);
-            var draft_decoder = draft_pipeline.physicalDecoder();
             try draft_decoder.materializeAcceptedTokenKv(token_ids, accepted_seq_len, draft_decode_state);
         }
 
+        try penalty_state.noteTokens(allocator, token_ids[round_start..][0..accepted]);
         seq_len.* += accepted;
-        try penalty_state.noteTokens(allocator, token_ids[round_start..seq_len.*]);
 
         return .{
             .drafted = draft_count,
@@ -6393,7 +6393,6 @@ pub const NativeGenerationPipeline = struct {
     ) !SpeculativeRoundResult {
         const allocator = self.allocator;
         const round_start = seq_len.*;
-        var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         var round_penalties = try penalty_state.clone(allocator);
         defer round_penalties.deinit(allocator);
 
@@ -6419,7 +6418,7 @@ pub const NativeGenerationPipeline = struct {
         const canonical_materialize_available = gemma4MtpActiveMaterializeEnabled() and
             hidden_source == .final and
             self.cb.kind() == .metal;
-        const cached_first_target_choice = if (use_greedy_device_verifier and decode_runtime.kvView() != null and gemma4MtpCachedFirstChoiceAllowed(actual_k, canonical_materialize_available))
+        const cached_first_target_choice = if (use_greedy_device_verifier and decode_state.kvView() != null and gemma4MtpCachedFirstChoiceAllowed(actual_k, canonical_materialize_available))
             mtp_activation.cached_target_choice
         else
             null;
@@ -6536,7 +6535,8 @@ pub const NativeGenerationPipeline = struct {
 
         const verify_seq = seq_len.* + draft_count;
         var target_decoder = self.physicalDecoder();
-        const verification = try target_decoder.beginPredictorVerification(decode_state, verify_seq, draft_count, entry_pending, cached_first_target_choice != null);
+        var verification = try target_decoder.beginPredictorVerification(decode_state, verify_seq, draft_count, entry_pending, cached_first_target_choice != null);
+        errdefer verification.abort(&target_decoder, mtp_activation.pendingCount()) catch platform.inference_process_supervisor.restartWorker();
         mtp_activation.cached_target_choice = null;
         const verify_len = verification.logical_rows;
         const target_query_len = verification.query_rows;
@@ -6574,15 +6574,12 @@ pub const NativeGenerationPipeline = struct {
                 if (draft_count == 1 and target_query_len == 1) {
                     const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
                     var canonical_decoder = self.physicalDecoder();
-                    const canonical_result = canonical_decoder.materializeMtpCanonicalHidden(
+                    const canonical_result = try canonical_decoder.materializeMtpCanonicalHidden(
                         token_ids,
                         verify_seq,
                         &target_ctx,
                         hidden_source,
-                    ) catch |err| {
-                        verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                        return err;
-                    };
+                    );
                     {
                         var canonical_hidden = canonical_result;
                         defer canonical_hidden.deinit();
@@ -6639,10 +6636,7 @@ pub const NativeGenerationPipeline = struct {
                 const target_lm_rows = verification.forward_rows;
                 const logit_base_row = target_query_len - target_lm_rows;
                 const suppress_token_ids = self.gpt_config.suppressTokenIds();
-                var target_hidden = target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source, suppress_token_ids) catch |err| {
-                    verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                    return err;
-                };
+                var target_hidden = try target_decoder.forwardPredictorHidden(&verification, token_ids, hidden_source, suppress_token_ids);
                 defer target_hidden.deinit();
                 var prepared_tail_choices = target_hidden.prepared_tail_choices;
                 target_hidden.prepared_tail_choices = null;
@@ -6874,15 +6868,12 @@ pub const NativeGenerationPipeline = struct {
             if (!used_fused_verify) {
                 const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
                 var verification_decoder = self.physicalDecoder();
-                var target_result = verification_decoder.forwardAllLogitsAndHiddenDevice(
+                var target_result = try verification_decoder.forwardAllLogitsAndHiddenDevice(
                     token_ids[verify_start..verify_seq],
                     1,
                     verify_seq,
                     &target_ctx,
-                ) catch |err| {
-                    verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                    return err;
-                };
+                );
                 defer target_result.deinit();
                 mtp_activation.notePendingKvWritten();
 
@@ -6926,15 +6917,12 @@ pub const NativeGenerationPipeline = struct {
         } else if (!used_cached_first_reject) {
             const verify_started_at = mtpProfileTimestamp(mtp_profile.enabled, self.io);
             var verification_decoder = self.physicalDecoder();
-            var target_result = verification_decoder.forwardAllLogitsAndHiddenHost(
+            var target_result = try verification_decoder.forwardAllLogitsAndHiddenHost(
                 token_ids[verify_start..verify_seq],
                 1,
                 verify_seq,
                 &target_ctx,
-            ) catch |err| {
-                verification.rollbackForwardFailure(mtp_activation.pendingCount());
-                return err;
-            };
+            );
             defer target_result.deinit();
             mtp_activation.notePendingKvWritten();
 
@@ -7001,10 +6989,7 @@ pub const NativeGenerationPipeline = struct {
                 mtp_profile.commit_forwards_avoided += 1;
             }
         }
-        const rollback = draft_count - matched_drafts;
-        if (rollback > 0) {
-            try decode_runtime.truncateGeneratedTokens(rollback);
-        }
+        try verification.commitMatched(&target_decoder, matched_drafts);
 
         if (verify_result.correction_added or verify_result.had_bonus) {
             if (defer_materialize) {
@@ -10740,7 +10725,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     var blocked_runtime = BorrowedDecodeStateRuntime.init(&blocked_state);
     try std.testing.expectError(
         error.Gemma4A4bMetalSpeculativeVerificationNotQualified,
-        reserveSpeculativeTargetVerification(&blocked_runtime, .metal, a4b_config, 5, 4),
+        reserveSpeculativeTargetVerification(&blocked_runtime, .metal, a4b_config, 5, 4, .{}),
     );
     try std.testing.expectEqual(@as(usize, 2), blocked_state.total_tokens);
 
@@ -10748,7 +10733,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     defer allowed_state.deinit();
     try allowed_state.notePrefill(2);
     var allowed_runtime = BorrowedDecodeStateRuntime.init(&allowed_state);
-    try reserveSpeculativeTargetVerification(&allowed_runtime, .cuda, a4b_config, 5, 4);
+    try reserveSpeculativeTargetVerification(&allowed_runtime, .cuda, a4b_config, 5, 4, .{});
     try std.testing.expectEqual(@as(usize, 6), allowed_state.total_tokens);
 
     if (comptime !build_options.enable_native) return;
@@ -10771,7 +10756,7 @@ test "speculative draft A4B multi-row verification fails before target state mut
     var draft_state = NativeDecodeState.initContiguous(std.testing.allocator);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state, &draft_state));
+    try std.testing.expectError(error.Gemma4A4bMetalSpeculativeVerificationNotQualified, decoder.speculativeVerificationLogits(&.{ 0, 0, 0 }, 3, 1, &blocked_state, &decoder, &draft_state));
     try std.testing.expectEqual(@as(usize, 2), blocked_state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
 }
@@ -14350,7 +14335,7 @@ test "physical materialization rolls back paged KV reservations on failed forwar
     var draft_state = NativeDecodeState.initPaged(a, &manager, pool, null);
     defer draft_state.deinit();
     try draft_state.notePrefill(3);
-    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state, &draft_state));
+    try std.testing.expectError(error.MissingWeight, decoder.speculativeVerificationLogits(&ids, 3, 1, &state, &decoder, &draft_state));
     try std.testing.expectEqual(@as(usize, 2), state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), draft_state.total_tokens);
     try std.testing.expectEqual(@as(usize, 2), manager.tokenCount(state.sequence_id.?).?);
@@ -15070,7 +15055,7 @@ test "speculative runtime query windows match original cached and recomputed phy
         try std.testing.expectEqual(draft_outputs.allocated_bytes, draft_outputs.freed_bytes);
         try std.testing.expectEqual(@as(usize, 2), draft.total_tokens);
         try draft.appendGeneratedTokens(2);
-        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target, &draft);
+        var actual_verify = try decoder.speculativeVerificationLogits(&ids, 4, 2, &target, &decoder, &draft);
         defer actual_verify.deinit();
         const verify_rows: usize = if (paged) 3 else 4;
         var target_physical = BorrowedDecodeStateRuntime.init(&target);

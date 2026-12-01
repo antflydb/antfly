@@ -130,13 +130,8 @@ pub const Readback = struct {
         return reserveGeneratedPosition(self.context, &self.reserved_position);
     }
 
-    fn retainLookahead(self: *Readback, tensor: ops.CT) !void {
-        if (self.lookahead != null) return error.InvalidPendingDecodeStep;
-        self.lookahead = tensor;
-    }
-
     pub fn encodeLookahead(self: *Readback, runtime: *forward.Runtime, request: forward.PendingCandidateRequest, input_owner: *?ops.CT, events: *forward.PendingCandidateEvents) !bool {
-        if (!self.reserved_position or self.lookahead != null or self.uncertain_lookahead) return error.InvalidPendingDecodeStep;
+        if (runtime.context.cb != self.context.backend or !self.reserved_position or self.lookahead != null or self.uncertain_lookahead) return error.InvalidPendingDecodeStep;
         self.lookahead = self.observation.call(self.context.backend, .encode_next, .unavailable, forward.Runtime.pendingTensorCandidate, .{ runtime, self.context.state, request, input_owner, events }) catch |err| {
             // An eligible forward may have submitted a KV write before failing
             // to publish its result. Its stream still owns the reserved position.
@@ -158,7 +153,7 @@ pub const Readback = struct {
     }
 
     pub fn commit(self: *Readback) !void {
-        if (self.pending != null or !self.reserved_position) return error.InvalidPendingDecodeStep;
+        if (self.pending != null or !self.reserved_position or self.uncertain_lookahead) return error.InvalidPendingDecodeStep;
         self.reserved_position = false;
     }
 
@@ -462,6 +457,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
             if (mode == 7) {
                 _ = try step.reservePosition();
                 step.uncertain_lookahead = true;
+                try std.testing.expectError(error.InvalidPendingDecodeStep, step.commit());
                 probe.fail_fence = true;
                 try std.testing.expectError(error.InjectedFenceFailure, step.rollback());
                 try std.testing.expect(step.reserved_position and step.uncertain_lookahead);
@@ -471,7 +467,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
             }
             if (mode == 6) {
                 _ = try step.reservePosition();
-                try step.retainLookahead(@ptrFromInt(16));
+                step.lookahead = @ptrFromInt(16);
                 try step.commit();
                 backend.free(step.takeLookahead().?);
             }
@@ -482,7 +478,7 @@ test "pending readback owns download lookahead and real KV reservation across ac
             continue;
         }
         try std.testing.expectEqual(@as(usize, 5), try step.reservePosition());
-        try step.retainLookahead(@ptrFromInt(16));
+        step.lookahead = @ptrFromInt(16);
         if (mode == 0) {
             try std.testing.expectEqual(@as(usize, 7), try step.resolve());
             try step.commit();

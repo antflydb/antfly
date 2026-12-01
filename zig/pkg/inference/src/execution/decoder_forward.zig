@@ -336,13 +336,14 @@ pub fn reserveSpeculativeTargetVerification(
     target_config: @import("../models/gpt.zig").Config,
     query_len: usize,
     draft_count: usize,
+    current: @import("cleanup_context.zig").Context,
 ) !void {
     // Qualified A4B Metal currently owns qLen=1 only. Reject the actual
     // multi-row shape before changing target KV; never replay it sequentially.
     if (backend == .metal and query_len > 1 and
         @import("../architectures/gemma4_runtime.zig").isQualifiedA4bArchitecture(target_config))
         return error.Gemma4A4bMetalSpeculativeVerificationNotQualified;
-    _ = try decode_runtime.appendGeneratedTokens(draft_count);
+    try decode_runtime.state.appendGeneratedTokensWithCleanup(draft_count, current);
 }
 
 /// The physical target suffix for a predictor verification round. Context
@@ -357,13 +358,53 @@ pub const PredictorVerificationWindow = struct {
     draft_count: usize,
     context: gpt_arch.DecodeContext,
 
-    pub fn rollbackForwardFailure(self: *const @This(), pending_count: usize) void {
-        var physical = BorrowedDecodeStateRuntime.init(self.state);
-        physical.truncateGeneratedTokens(self.draft_count + pending_count) catch {};
+    entry_pending: usize,
+    settled: bool = false,
+
+    fn truncateTo(self: *const @This(), runtime: *const Runtime, floor: usize) !void {
+        const current = self.state.total_tokens;
+        if (current < floor or current > self.sequence_length) return error.InvalidSpeculativeState;
+        try runtime.truncateTo(self.state, floor);
+    }
+
+    pub fn commitMatched(self: *@This(), runtime: *const Runtime, matched: usize) !void {
+        if (self.settled or matched > self.draft_count or self.state.total_tokens != self.sequence_length) return error.InvalidSpeculativeState;
+        try self.truncateTo(runtime, self.sequence_length - self.draft_count + matched);
+        self.settled = true;
+    }
+
+    // The pending prefix belongs to an earlier accepted token. Keep that row
+    // once its producer has published the write, even on a later head failure.
+    pub fn abort(self: *@This(), runtime: *const Runtime, unwritten_prefix: usize) !void {
+        if (self.settled) return;
+        if (unwritten_prefix > self.entry_pending) return error.InvalidSpeculativeState;
+        const floor = self.sequence_length - self.draft_count - unwritten_prefix;
+        if (self.state.total_tokens > self.sequence_length) return error.InvalidSpeculativeState;
+        try runtime.abortSuffix(self.state, floor);
+        self.settled = true;
     }
 };
 
 pub const Runtime = struct {
+    fn cleanup(self: *const Runtime) @import("cleanup_context.zig").Context {
+        return .{ .boundary = self.context.cleanupEpoch(), .operation = self.context.cb.operationToken() };
+    }
+
+    pub fn appendGenerated(self: *const Runtime, state: *NativeDecodeState, count: usize) !void {
+        if (count == 1) return state.appendGeneratedTokenWithCleanup(self.cleanup());
+        return state.appendGeneratedTokensWithCleanup(count, self.cleanup());
+    }
+
+    pub fn truncateTo(self: *const Runtime, state: *NativeDecodeState, count: usize) !void {
+        if (state.total_tokens < count) return error.InvalidSpeculativeState;
+        if (state.total_tokens > count) try state.truncateTokensWithCleanup(state.total_tokens - count, self.cleanup());
+    }
+
+    pub fn abortSuffix(self: *const Runtime, state: *NativeDecodeState, original_count: usize) !void {
+        if (state.total_tokens > original_count) try self.context.cb.synchronize();
+        try self.truncateTo(state, original_count);
+    }
+
     fn classifyDeviceStep(result: DeviceStepResult) @import("invocation_observation.zig").ResultClassification {
         return .{ .unsupported = result == .declined };
     }
@@ -527,16 +568,17 @@ pub const Runtime = struct {
         total_seq_len: usize,
         decode_state: *NativeDecodeState,
     ) !void {
+        const original_count = decode_state.total_tokens;
+        errdefer self.abortSuffix(decode_state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         if (decode_state.requiresFullRecompute()) {
-            _ = try decode_runtime.appendGeneratedToken();
+            try self.appendGenerated(decode_state, 1);
             return;
         }
         // Run a forward pass to populate the KV cache for the correction/bonus
         // token. Paged CUDA writes the KV suffix at decode_context.kv_sequence_len,
         // so advance first; otherwise the device KV layer stays one token short.
-        _ = try decode_runtime.appendGeneratedToken();
-        errdefer decode_runtime.truncateGeneratedTokens(1) catch {};
+        try self.appendGenerated(decode_state, 1);
         var decode_context = decode_runtime.makeDecodeContext(total_seq_len, 1);
         try self.context.bindDecoderCleanup(&decode_context);
         const logits = try self.forwardAllLogits(
@@ -788,13 +830,14 @@ pub const Runtime = struct {
         decode_state: *NativeDecodeState,
         hidden_source: HiddenSource,
     ) !?u32 {
+        const original_count = decode_state.total_tokens;
+        errdefer self.abortSuffix(decode_state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         if (decode_state.requiresFullRecompute()) {
-            _ = try decode_runtime.appendGeneratedToken();
+            try self.appendGenerated(decode_state, 1);
             return null;
         }
-        _ = try decode_runtime.appendGeneratedToken();
-        errdefer decode_runtime.truncateGeneratedTokens(1) catch {};
+        try self.appendGenerated(decode_state, 1);
         var decode_context = decode_runtime.makeDecodeContext(total_seq_len, 1);
         try self.context.bindDecoderCleanup(&decode_context);
         if (platform.env.getenvBoolDefault("ANTFLY_GEMMA4_MTP_RECOVERY_CHOICE_ONLY", false) and
@@ -867,10 +910,11 @@ pub const Runtime = struct {
         decode_state: *NativeDecodeState,
         hidden_source: HiddenSource,
     ) !MtpMaterializedHostActivation {
+        const original_count = decode_state.total_tokens;
+        errdefer self.abortSuffix(decode_state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         if (decode_state.requiresFullRecompute()) return error.MissingMaterializedHiddenState;
-        _ = try decode_runtime.appendGeneratedToken();
-        errdefer decode_runtime.truncateGeneratedTokens(1) catch {};
+        try self.appendGenerated(decode_state, 1);
         var decode_context = decode_runtime.makeDecodeContext(total_seq_len, 1);
         try self.context.bindDecoderCleanup(&decode_context);
         if (try self.materializeAcceptedTokenKvActiveHiddenForMtp(
@@ -948,10 +992,11 @@ pub const Runtime = struct {
         hidden_source: HiddenSource,
         dst_cb: *const ComputeBackend,
     ) !MtpMaterializedDeviceActivation {
+        const original_count = decode_state.total_tokens;
+        errdefer self.abortSuffix(decode_state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var decode_runtime = BorrowedDecodeStateRuntime.init(decode_state);
         if (decode_state.requiresFullRecompute()) return .{ .activation = null };
-        _ = try decode_runtime.appendGeneratedToken();
-        errdefer decode_runtime.truncateGeneratedTokens(1) catch {};
+        try self.appendGenerated(decode_state, 1);
         var decode_context = decode_runtime.makeDecodeContext(total_seq_len, 1);
         try self.context.bindDecoderCleanup(&decode_context);
         if (try self.materializeAcceptedTokenKvActiveHiddenForMtp(
@@ -1019,14 +1064,14 @@ pub const Runtime = struct {
     /// Cached first choices omit the already verified row; pending tokens
     /// remain explicit supplied state facts and are never hidden in a cache key.
     pub fn beginPredictorVerification(self: *Runtime, state: *NativeDecodeState, sequence_length: usize, draft_count: usize, entry_pending: usize, cached_first: bool) !PredictorVerificationWindow {
-        _ = self;
         if (draft_count == 0 or draft_count > 16) return error.InvalidSpeculativeK;
         if (entry_pending > 1 or (cached_first and entry_pending != 0)) return error.InvalidSpeculativeState;
         var physical = BorrowedDecodeStateRuntime.init(state);
         const appended = try std.math.add(usize, draft_count, entry_pending);
         if (try std.math.add(usize, state.total_tokens, appended) != sequence_length or sequence_length <= draft_count) return error.InvalidSpeculativeState;
-        _ = try physical.appendGeneratedTokens(appended);
-        errdefer physical.truncateGeneratedTokens(appended) catch {};
+        const original = state.total_tokens;
+        errdefer self.abortSuffix(state, original) catch platform.inference_process_supervisor.restartWorker();
+        try self.appendGenerated(state, appended);
         if (state.total_tokens != sequence_length) return error.InvalidSpeculativeState;
         const forward_rows = if (cached_first) draft_count else draft_count + 1;
         const query_rows = if (physical.kvView() != null) forward_rows else sequence_length;
@@ -1038,6 +1083,7 @@ pub const Runtime = struct {
             .logical_rows = draft_count + 1,
             .input_start = if (query_rows == sequence_length) 0 else if (cached_first) sequence_length - draft_count else sequence_length - query_rows,
             .draft_count = draft_count,
+            .entry_pending = entry_pending,
             .context = physical.makeDecodeContext(sequence_length, query_rows),
         };
     }
@@ -1065,15 +1111,16 @@ pub const Runtime = struct {
     /// Reserve and forward the true target verification window. Failed physical
     /// execution restores both target and draft reservations in the original order;
     /// successful acceptance and prefix rollback remain task decisions.
-    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, draft_state: *NativeDecodeState) !SpeculativeLogits {
+    pub fn speculativeVerificationLogits(self: *Runtime, history: []const i64, sequence_length: usize, draft_count: usize, state: *NativeDecodeState, draft_runtime: *const Runtime, draft_state: *NativeDecodeState) !SpeculativeLogits {
+        if (state == draft_state or draft_count > draft_state.total_tokens) return error.InvalidSpeculativeState;
+        const original_count = state.total_tokens;
+        const draft_start = draft_state.total_tokens - draft_count;
+        errdefer draft_runtime.abortSuffix(draft_state, draft_start) catch platform.inference_process_supervisor.restartWorker();
+        errdefer self.abortSuffix(state, original_count) catch platform.inference_process_supervisor.restartWorker();
         var physical = BorrowedDecodeStateRuntime.init(state);
-        var draft = BorrowedDecodeStateRuntime.init(draft_state);
-        const query_rows: usize = if (physical.kvView() != null) draft_count + 1 else sequence_length;
-        // Draft proposals already reserved these tokens. Even an admission or
-        // capability failure before target reservation must retire that suffix.
-        errdefer draft.truncateGeneratedTokens(draft_count) catch {};
-        try reserveSpeculativeTargetVerification(&physical, self.context.cb.kind(), self.context.gpt_config.*, query_rows, draft_count);
-        errdefer physical.truncateGeneratedTokens(draft_count) catch {};
+        const query_rows: usize = if (physical.kvView() != null) try std.math.add(usize, draft_count, 1) else sequence_length;
+        if (query_rows == 0 or query_rows > sequence_length or sequence_length > history.len) return error.InvalidSpeculativeState;
+        try reserveSpeculativeTargetVerification(&physical, self.context.cb.kind(), self.context.gpt_config.*, query_rows, draft_count, self.cleanup());
         var decode = physical.makeDecodeContext(sequence_length, query_rows);
         try self.context.bindDecoderCleanup(&decode);
         const input = history[sequence_length - query_rows .. sequence_length];
@@ -2669,7 +2716,7 @@ fn checkActualPredictorWindow(cb_value: ComputeBackend, _: ComputeBackend) !void
             try std.testing.expectEqual(3 - pending, state.total_tokens);
             continue;
         }
-        const window = try numerical.beginPredictorVerification(&state, 5, 2, pending, cached);
+        var window = try numerical.beginPredictorVerification(&state, 5, 2, pending, cached);
         const expected_rows: usize = if (!paged) 5 else if (cached) 2 else 3;
         const expected_start: usize = if (!paged) 0 else if (cached) 3 else 2;
         try std.testing.expectEqual(expected_rows, window.query_rows);
@@ -2692,9 +2739,20 @@ fn checkActualPredictorWindow(cb_value: ComputeBackend, _: ComputeBackend) !void
         try std.testing.expectEqualSlices(f32, expected_values, actual_values);
         try std.testing.expectEqual(expected.rows, actual.rows);
         try std.testing.expectEqual(@as(usize, 5), state.total_tokens);
-        window.rollbackForwardFailure(pending);
+        try window.abort(&numerical, pending);
+        try window.abort(&numerical, pending);
         try std.testing.expectEqual(3 - pending, state.total_tokens);
         if (paged) try std.testing.expectEqual(3 - pending, manager.tokenCount(state.sequence_id.?).?);
+
+        var published = try numerical.beginPredictorVerification(&state, 5, 2, pending, cached);
+        try std.testing.expectError(error.InvalidSpeculativeState, published.commitMatched(&numerical, 3));
+        try published.abort(&numerical, 0);
+        try std.testing.expectEqual(@as(usize, 3), state.total_tokens);
+        var matched = try numerical.beginPredictorVerification(&state, 5, 2, 0, cached);
+        try matched.commitMatched(&numerical, 1);
+        try matched.abort(&numerical, 0);
+        try std.testing.expectEqual(@as(usize, 4), state.total_tokens);
+        if (paged) try std.testing.expectEqual(@as(usize, 4), manager.tokenCount(state.sequence_id.?).?);
     };
 }
 

@@ -3296,6 +3296,40 @@ their recorded addresses. Native Whisper holds one allocation per K/V pair.
 A retained row blocks mutation of its original plane while the sibling plane
 remains writable.
 
+The ordinary CUDA scalar FFN can reserve its operation bank on the first
+token. Florence channel attention uses one backing for three temporaries.
+The BF16 vision projection reuses the input and output phases of its bank,
+reducing its width from thirteen hidden rows to six. Grouped F32 audio
+declares the schedule before packing QKV on its first eligible invocation.
+LightOnOCR reserves the captured head packets before issuing the decoder
+layer. Explicit periodic schedules still retain their recorded addresses.
+
+An imported ONNX encoder can feed native incremental Whisper. The receiver
+checks the concrete activation width and owns the projected cross-K/V.
+When a public SDK supplies host F32 at an unaligned address, the transfer
+stages the actual bytes under admission. A host logit consumer can acquire
+only the requested row. With diagnostics enabled, each ordered provider
+pair counts receiver backing bytes through the last alias release. These
+counters describe shared process storage. They cannot attribute a
+process-wide peak to an individual request.
+
+Scheduled generation now carries the original cleanup authority through
+packed greedy, scalar and host-logit publication. On EOS or cancellation
+it releases unused positions in a completed device burst before making the
+request ready. If a CUDA lookahead fails after it may have submitted a KV
+write, the decoder fences its stream before returning the position. The
+normal accepted continuation passes its tensor directly to the next step.
+Speculative draft and target decoders retire their own unpublished suffixes
+under their respective backend operations. Predictor verification retains a
+previously accepted prefix once its KV write has completed.
+
+At `efde84edf2` all 17 released GB10 HTTP fixtures matched the default
+engine controls. Enabling cuDNN changed the exact EG2 reference hash. In
+a separate comparison with cuDNN enabled on both binaries, every vector
+matched. Across 12 samples per side the text median was 8.780 ms for the
+control and 8.755 ms for the candidate. The corresponding p95 values were
+9.162 and 9.398 ms.
+
 The [closure audit](#issue-closure-audit) distinguishes declared execution
 from observation of dynamic CUDA recipes, specialized regions outside
 whole-frame Metal coverage, and opaque provider imports. Each physical
