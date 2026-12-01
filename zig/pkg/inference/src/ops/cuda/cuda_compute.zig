@@ -5345,12 +5345,11 @@ pub const CudaCompute = struct {
             errdefer program.abort();
             try self.lighton_activation.init(&self.ctx);
             const normalized = try program.buffer(0, try checkedMul(try checkedMul(rows, hidden), 2));
-            const gate = try program.buffer(program.layout.gate_offset, try checkedMul(try checkedMul(rows, intermediate), 4));
-            const up = try program.buffer(program.layout.up_offset, try checkedMul(try checkedMul(rows, intermediate), 4));
-            try runDenseFfnGateUp(self, request, input, norm, weights, normalized, gate, up, try program.workspace());
+            const projections = try program.buffer(program.layout.gate_offset, program.layout.scratch_bytes - program.layout.gate_offset);
+            const sources = try runDenseFfnGateUp(self, request, input, norm, weights, normalized, projections, program.layout.up_offset - program.layout.gate_offset, try program.workspace());
             const activated = try program.buffer(0, try checkedMul(try checkedMul(rows, intermediate), 2));
             const output = tensorFromCt(program.output_views[slot].?).buffer;
-            try runDenseFfnDown(self, .{ .separate = .{ .gate = gate, .up = up } }, weights[2], rows, hidden, intermediate, input, activated, output, try program.workspace());
+            try runDenseFfnDown(self, sources, weights[2], rows, hidden, intermediate, input, activated, output, try program.workspace());
             return try program.publish(slot);
         };
         const layout = try DenseFfnProgram.Layout.init(rows, hidden, intermediate, 0);
@@ -16956,11 +16955,10 @@ fn runDenseFfnWithScratch(self: *CudaCompute, request: CudaCompute.DenseSiluFfnB
     if (assigned != null) try validateFfnScratch(scratch, input, norm, weights);
     const normalized = try scratch.borrowRange(0, narrow_count * @sizeOf(u16));
     const activated = try scratch.borrowRange(0, wide_count * @sizeOf(u16));
-    const gate = try scratch.borrowRange(layout.gate_offset, wide_count * @sizeOf(f32));
-    const up = try scratch.borrowRange(layout.up_offset, wide_count * @sizeOf(f32));
+    const projections = try scratch.borrowRange(layout.gate_offset, layout.scratch_bytes - layout.gate_offset);
     errdefer self.ctx.synchronize() catch {};
-    try runDenseFfnGateUp(self, request, input, norm, weights, normalized, gate, up, null);
-    try runDenseFfnDown(self, .{ .separate = .{ .gate = gate, .up = up } }, weights[2], layout.rows, layout.hidden, layout.intermediate, input, activated, tensorFromCt(output).buffer, null);
+    const sources = try runDenseFfnGateUp(self, request, input, norm, weights, normalized, projections, layout.up_offset - layout.gate_offset, null);
+    try runDenseFfnDown(self, sources, weights[2], layout.rows, layout.hidden, layout.intermediate, input, activated, tensorFromCt(output).buffer, null);
     return output;
 }
 
@@ -17031,17 +17029,39 @@ fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, dow
 }
 
 // Both storage policies use the same original RMS/GEMM/activation sequence.
-fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockRequest, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, normalized: buffer_mod.DeviceBuffer, gate: buffer_mod.DeviceBuffer, up: buffer_mod.DeviceBuffer, workspace: ?buffer_mod.DeviceBuffer) !void {
+fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockRequest, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, normalized: buffer_mod.DeviceBuffer, projections: buffer_mod.DeviceBuffer, up_offset: usize, workspace: ?buffer_mod.DeviceBuffer) !LightOnActivationSources {
     const rows = request.rows;
     const hidden = request.hidden;
     const intermediate = request.intermediate;
+    const current_workspace = workspace orelse cublasLtWorkspace(self);
+    const half_bytes = try checkedMul(try checkedMul(rows, intermediate), @sizeOf(f32));
+    const gate = try projections.borrowRange(0, half_bytes);
+    const up = try projections.borrowRange(up_offset, half_bytes);
+    // Same admitted storage in both schedules. Joined GEMM interleaves gate
+    // and up per row; its existing epilogue preserves the F32 SiLU product.
+    var joined_plan: ?Bf16Projection = null;
+    if (self.lighton_fused_ffn and rows >= 2 and rows <= 16 and hidden == 1024 and intermediate == 3584) {
+        if (try lightOnGateUpWeight(self, weights[0], weights[1], hidden, intermediate)) |pair| {
+            const joined = try projections.borrowRange(0, try checkedMul(2, half_bytes));
+            joined_plan = try prepareBf16Projection(self, joined, normalized, pair, current_workspace, rows, hidden, 2 * intermediate, false);
+        }
+    }
+    defer if (joined_plan) |*plan| plan.deinit();
     try self.lighton_activation.runRms(&self.ctx, .{ normalized.ptr, input.buffer.ptr, norm.buffer.ptr }, @intCast(rows), @intCast(hidden), request.eps, if (std.math.approxEqAbs(f32, request.weight_offset, 0, 1e-6)) 0 else request.weight_offset);
     self.stats.launch_norm += 1;
     self.stats.launch_norm_rms += 1;
-    const current_workspace = workspace orelse cublasLtWorkspace(self);
+    if (joined_plan) |*plan| {
+        var profile = beginOperationProfile(self, .bf16_projection, .bf16_projection, rows);
+        defer if (profile) |*scope| scope.end();
+        try plan.submit(self);
+        self.stats.bf16_cublaslt_linear_calls += 1;
+        self.lighton_fused_ffn_calls += 1;
+        return .{ .joined = projections };
+    }
     if (!try runCublasLtBf16Matmul(self, gate, normalized, weights[0].buffer, current_workspace, rows, hidden, intermediate) or
         !try runCublasLtBf16Matmul(self, up, normalized, weights[1].buffer, current_workspace, rows, hidden, intermediate)) return error.CublasLtError;
     self.stats.bf16_cublaslt_linear_calls += 2;
+    return .{ .separate = .{ .gate = gate, .up = up } };
 }
 
 fn runDenseFfnDown(self: *CudaCompute, sources: LightOnActivationSources, down: *const CudaTensor, rows: usize, hidden: usize, intermediate: usize, residual: ?*const CudaTensor, activated: buffer_mod.DeviceBuffer, output: buffer_mod.DeviceBuffer, workspace: ?buffer_mod.DeviceBuffer) !void {
@@ -17117,6 +17137,35 @@ fn glideGatedFfnNoBias(self: *CudaCompute, request: *const ops.GatedFfnNoBiasReq
     return output.intoTensor();
 }
 
+fn lightOnGateUpWeight(self: *CudaCompute, gate: *const CudaTensor, up: *const CudaTensor, hidden: usize, intermediate: usize) !?buffer_mod.DeviceBuffer {
+    if (self.derived_weights_retiring or self.lazy_host_store != null) return null;
+    const key = LightOnGateUpKey{ .gate = gate.buffer.ptr, .up = up.buffer.ptr, .hidden = hidden, .intermediate = intermediate };
+    const pair_owner = self.lighton_gate_up_cache.get(key) orelse create: {
+        // A captured graph may reference a published pair. A missed allocation
+        // or copy must never become a replayed graph node.
+        if (self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+            self.lighton_gate_up_cache.count() >= 32) return null;
+        const derived_request: @import("prepared_cache.zig").DerivedWeight = .{ .kind = .gate_up, .sources = .{ gate.buffer.ptr, up.buffer.ptr, 0, 0 }, .widths = .{ intermediate, intermediate, 0, 0 }, .hidden = hidden };
+        var lease = (try self.acquireDerivedWeight(derived_request)) orelse return null;
+        defer lease.releaseAfterSdkDeath();
+        try self.lighton_gate_up_cache.ensureUnusedCapacity(self.allocator, 1);
+        const half_bytes = try checkedMul(try checkedMul(hidden, intermediate), 2);
+        var combined = buffer_mod.DeviceBuffer.alloc(&self.ctx, try derived_request.bytes()) catch return null;
+        errdefer {
+            self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+            _ = combined.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
+        }
+        try copyFromDeviceTracked(self, .{ .ptr = combined.ptr, .len = half_bytes }, gate.buffer, half_bytes);
+        try copyFromDeviceTracked(self, .{ .ptr = combined.ptr + half_bytes, .len = half_bytes }, up.buffer, half_bytes);
+        const owner: CudaCompute.DerivedWeightStorage = .{ .buffer = combined, .quota = lease.publishQuota() };
+        self.lockConstantMetadata();
+        self.lighton_gate_up_cache.putAssumeCapacity(key, owner);
+        self.unlockConstantMetadata();
+        break :create owner;
+    };
+    return pair_owner.buffer;
+}
+
 fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequest) anyerror!?CT {
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
     if (self.glide_cuda) return glideGatedFfnNoBias(self, request);
@@ -17167,28 +17216,7 @@ fn lightOnGatedFfnNoBias(ctx: *anyopaque, request: *const ops.GatedFfnNoBiasRequ
         self.lighton_fused_ffn_calls += 1;
         return output;
     }
-    const key = LightOnGateUpKey{ .gate = gate.buffer.ptr, .up = up.buffer.ptr, .hidden = hidden, .intermediate = intermediate };
-    const pair_owner = self.lighton_gate_up_cache.get(key) orelse create: {
-        if (self.lighton_gate_up_cache.count() >= 32) return null;
-        const derived_request: @import("prepared_cache.zig").DerivedWeight = .{ .kind = .gate_up, .sources = .{ gate.buffer.ptr, up.buffer.ptr, 0, 0 }, .widths = .{ intermediate, intermediate, 0, 0 }, .hidden = hidden };
-        var lease = (try self.acquireDerivedWeight(derived_request)) orelse return null;
-        defer lease.releaseAfterSdkDeath();
-        try self.lighton_gate_up_cache.ensureUnusedCapacity(self.allocator, 1);
-        const half_bytes = try checkedMul(weight_count, 2);
-        var combined = buffer_mod.DeviceBuffer.alloc(&self.ctx, try derived_request.bytes()) catch return null;
-        errdefer {
-            self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
-            _ = combined.freeChecked(&self.ctx) catch platform.inference_process_supervisor.restartWorker();
-        }
-        try copyFromDeviceTracked(self, .{ .ptr = combined.ptr, .len = half_bytes }, gate.buffer, half_bytes);
-        try copyFromDeviceTracked(self, .{ .ptr = combined.ptr + half_bytes, .len = half_bytes }, up.buffer, half_bytes);
-        const owner: CudaCompute.DerivedWeightStorage = .{ .buffer = combined, .quota = lease.publishQuota() };
-        self.lockConstantMetadata();
-        self.lighton_gate_up_cache.putAssumeCapacity(key, owner);
-        self.unlockConstantMetadata();
-        break :create owner;
-    };
-    const pair = pair_owner.buffer;
+    const pair = (try lightOnGateUpWeight(self, gate, up, hidden, intermediate)) orelse return null;
     const staged = (try stageBf16ActivationForCublasLt(self, input, rows, hidden)) orelse return null;
     const two_intermediate = try checkedMul(intermediate, 2);
     const mode: @import("dense_ffn_workspace.zig").GateUp = if (self.lighton_ffn_bf16_inputs) .joined_bf16 else .joined_f32;
@@ -47402,6 +47430,41 @@ test "LightOnOCR3 CUDA fused BF16 FFN preserves separate projections and admits 
         }
     }
     try std.testing.expectEqual(@as(usize, 4), compute.lighton_fused_ffn_calls);
+    // The dense normalized/residual reader block owns both eager and captured
+    // decode. Verify that it actually consumes the funded pair in that owner.
+    compute.lighton_ffn_block_enabled = true;
+    const norm_values: [hidden]f32 = @splat(1);
+    for ([_]usize{ 7, 16 }) |rows| {
+        const norm = try cb.fromFloat32Shape(&norm_values, &.{hidden});
+        defer cb.free(norm);
+        const values_in = try a.alloc(f32, rows * hidden);
+        defer a.free(values_in);
+        for (values_in, 0..) |*value, i| value.* = @as(f32, @floatFromInt(@as(i32, @intCast((17 * i + rows) % 59)) - 29)) / 64;
+        const input = try cb.fromFloat32Shape(values_in, &.{ @intCast(rows), hidden });
+        defer cb.free(input);
+        const request = CudaCompute.DenseSiluFfnBlockRequest{ .input = input, .norm = norm, .weights = .{ weights[0], weights[1], weights[2] }, .rows = rows, .hidden = hidden, .intermediate = intermediate, .eps = 1e-6, .weight_offset = 0 };
+        compute.lighton_fused_ffn = false;
+        const scalar = (try CudaCompute.denseSiluFfnBlock(&cb, request)) orelse return error.UnsupportedOperation;
+        defer cb.free(scalar);
+        const expected = try cb.toFloat32(scalar, a);
+        defer a.free(expected);
+        compute.lighton_fused_ffn = true;
+        const paired_before = compute.lighton_fused_ffn_calls;
+        const gemms_before = compute.stats.bf16_cublaslt_linear_calls;
+        const paired = (try CudaCompute.denseSiluFfnBlock(&cb, request)) orelse return error.UnsupportedOperation;
+        defer cb.free(paired);
+        try std.testing.expectEqual(paired_before + 1, compute.lighton_fused_ffn_calls);
+        try std.testing.expectEqual(gemms_before + 2, compute.stats.bf16_cublaslt_linear_calls);
+        const actual = try cb.toFloat32(paired, a);
+        defer a.free(actual);
+        try std.testing.expectEqualSlices(f32, expected, actual);
+        if (rows == 7) {
+            const before_capture = compute.lighton_fused_ffn_calls;
+            try checkAssignedDenseFfnCapture(&compute, &cb, request, false, expected);
+            // A warm forward and an independent graph recording both select the pair.
+            try std.testing.expectEqual(before_capture + 2, compute.lighton_fused_ffn_calls);
+        }
+    }
     prepared.close(&compute);
     compute.deinit();
     owned = false;
