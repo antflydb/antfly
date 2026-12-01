@@ -286,17 +286,35 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
     versions.update(&transaction);
     var replacements: std.ArrayList(Replacement) = .empty;
     errdefer replacements.deinit(alloc);
+    const limits: validation.Limits = .{};
+    if (sources.len > limits.requests) return error.GraphConstraintCapacity;
+    var remaining_changes = limits.requests;
+    var remaining_targets = limits.edges;
+    var remaining_bytes = limits.bytes;
     var previous: ?[24]u8 = null;
     for (sources) |source| {
         if (previous) |prior| if (std.mem.order(u8, &prior, &source.namespace) != .lt) return error.InvalidDagMutation;
         previous = source.namespace;
         if (!std.mem.eql(u8, &transaction, &source.transaction)) return error.GraphConstraintAttemptConflict;
+        if (source.changes.len > remaining_changes) return error.GraphConstraintCapacity;
+        remaining_changes -= source.changes.len;
+        for (source.changes) |change| {
+            const replacement = change.replacement;
+            const bytes = replacement.source.len +| change.domain.len +| replacement.owner.len;
+            if (bytes > remaining_bytes or replacement.targets.len > remaining_targets)
+                return error.GraphConstraintCapacity;
+            remaining_bytes -= bytes;
+            remaining_targets -= replacement.targets.len;
+            for (replacement.targets) |target| {
+                if (target.len > remaining_bytes) return error.GraphConstraintCapacity;
+                remaining_bytes -= target.len;
+            }
+        }
         const digest = try preparedSourceDigest(transaction, source.namespace, source.changes);
         if (!std.mem.eql(u8, &digest, &source.digest)) return error.GraphConstraintAttemptConflict;
         versions.update(&digest);
         for (source.changes) |change| {
             if (!std.mem.eql(u8, &change.domain, &domain)) continue;
-            if (replacements.items.len >= (validation.Limits{}).requests) return error.GraphConstraintCapacity;
             try replacements.append(alloc, change.replacement);
         }
     }
