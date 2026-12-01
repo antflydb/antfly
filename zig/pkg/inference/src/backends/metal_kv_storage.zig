@@ -2647,8 +2647,8 @@ test "Metal grouped F16 KV append preserves scalar rows, private COW targets and
         try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, old_id * 2 * width * 2, &got, @sizeOf(@TypeOf(got))));
         for (got, input[0..width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
         for (views, 0..) |view, row| {
-            const block = storage.blockTable(view.kv_cache.sequence_id).?.last().?;
-            const off = (block * 2 + 1) * width * 2;
+            const physical_page = storage.blockTable(view.kv_cache.sequence_id).?.last().?;
+            const off = (physical_page * 2 + 1) * width * 2;
             try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, off, &got, @sizeOf(@TypeOf(got))));
             try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, reference, off, &expected, @sizeOf(@TypeOf(expected))));
             try std.testing.expectEqualSlices(f16, &expected, &got);
