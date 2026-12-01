@@ -273,6 +273,25 @@ test "ordered artifact inventory graph publication validates guards generations 
             defer read.abort();
             try std.testing.expectEqual(@as(u64, 1), (try dag.Storage.load(&read, request.domain)).revision);
         }
+        {
+            var writer = try store.beginWriteTxn();
+            defer writer.abort();
+            var source_namespace = command.namespace;
+            source_namespace[23] ^= 1;
+            try writer.put(&keys.identity_namespace_key, &source_namespace);
+            const remote: publication.LocalDagBinding = .{
+                .table_identity = @splat(2),
+                .edge_types = &.{"links"},
+                .authority_namespace = command.namespace,
+            };
+            const fence: dag.SourceFence = .{ .activation = @splat(11), .snapshot = @splat(12) };
+            try std.testing.expectError(error.GraphConstraintNotReady, remote.stageRemoteSource(alloc, &writer, source_namespace, "g", command.producer_generation, fence));
+            try fence.acquire(&writer);
+            try remote.stageRemoteSource(alloc, &writer, source_namespace, "g", command.producer_generation, fence);
+            const stored = (try publication.LocalDagBinding.readForProducer(alloc, &writer, source_namespace, "g", command.producer_generation)).?;
+            defer stored.deinit();
+            try std.testing.expectEqualDeep(remote, stored.value);
+        }
         const reverse = try keys.graphEdgeArtifactKeyWithSourceAlloc(alloc, "owner", "g", "links", "entity", "target");
         defer alloc.free(reverse);
         {

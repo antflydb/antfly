@@ -1486,6 +1486,7 @@ const local_dag_max_bytes = 64 * 1024;
 pub const LocalDagBinding = struct {
     table_identity: [16]u8,
     edge_types: []const []const u8,
+    authority_namespace: ?[24]u8 = null,
 
     const present_key = "\x00\x00__metadata__:dag-publication-owner-present";
 
@@ -1605,6 +1606,7 @@ pub const LocalDagBinding = struct {
     }
 
     pub fn stage(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, command: Command) !void {
+        if (self.authority_namespace != null) return error.InvalidDagAuthority;
         if (command.producer_kind != .graph or command.producer_generation == 0) return error.InvalidDagDomain;
         try self.validate();
         const dag = @import("../../graph/dag_authority.zig");
@@ -1612,10 +1614,29 @@ pub const LocalDagBinding = struct {
             const domain = try dag.domain(self.table_identity, command.producer_generation, command.producer_name, edge_type);
             _ = try dag.Storage.requireActive(txn, domain);
         }
-        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true });
+        try self.save(alloc, txn, localDagBindingKey(command));
+    }
+
+    /// Install the discovery and capture binding on a remote source whose
+    /// input cut is still fenced. The activation publisher supplies the
+    /// authority namespace after certifying that exact generation.
+    pub fn stageRemoteSource(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64, fence: @import("../../graph/dag_authority.zig").SourceFence) !void {
+        const dag = @import("../../graph/dag_authority.zig");
+        const remote = self.authority_namespace orelse return error.InvalidDagAuthority;
+        if (name.len == 0 or generation == 0 or std.mem.eql(u8, &namespace, &remote) or !std.mem.eql(u8, namespace[0..8], remote[0..8]))
+            return error.InvalidDagDomain;
+        const actual = try txn.get(&@import("../internal_keys.zig").identity_namespace_key);
+        if (!std.mem.eql(u8, actual, &namespace)) return error.GraphConstraintOwnerChanged;
+        try self.validate();
+        const current = (try dag.SourceFence.read(txn)) orelse return error.GraphConstraintNotReady;
+        if (!std.meta.eql(current, fence)) return error.GraphConstraintAttemptConflict;
+        try self.save(alloc, txn, localDagBindingKeyFor(namespace, name, generation));
+    }
+
+    fn save(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, key: [local_dag_prefix.len + 32]u8) !void {
+        const raw = try std.json.Stringify.valueAlloc(alloc, self, .{ .emit_strings_as_arrays = true, .emit_null_optional_fields = false });
         defer alloc.free(raw);
         if (raw.len > local_dag_max_bytes) return error.GraphConstraintCapacity;
-        const key = localDagBindingKey(command);
         if (txn.get(&key)) |old| {
             if (!std.mem.eql(u8, old, raw)) return error.GraphConstraintAttemptConflict;
         } else |err| {

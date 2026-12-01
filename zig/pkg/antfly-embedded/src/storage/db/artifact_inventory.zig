@@ -560,6 +560,7 @@ pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24
         if (index.kind != 3) continue;
         const producer = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
         defer producer.deinit();
+        if (producer.value.authority_namespace != null) continue;
         for (producer.value.edge_types) |edge_type| {
             if (result.items.len == 64) return error.GraphConstraintCapacity;
             const id = try dag.domain(producer.value.table_identity, index.generation, index.name, edge_type);
