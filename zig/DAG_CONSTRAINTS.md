@@ -353,3 +353,24 @@ The shared replacement adds 100,000 branches that converge onto one 100,001-node
 chain, while removing the old root-to-tail contribution. Shared traversal state
 visits that chain once. This fixture measures final visible-delta validation; it
 does not include manifest/precedence reconciliation or generated artifact work.
+
+
+### Generated contribution replacement
+
+The `generated_manifest_replacement` benchmark times candidate hashing, domain
+reservation, the diff against the stored producer manifest, owner-count changes,
+cycle validation, accepted ledger writes, and the terminal receipt. It replaces
+half the targets of one producer. Another accepted producer retains ownership
+of half the removed targets. Fixture construction and ordered key snapshot
+creation are outside the timer. Storage is in memory.
+
+| Targets per manifest | Removed / added | Removed with another owner | Ledger requests | Median ms | Peak validator MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 50 / 50 | 25 | 327 | 0.147 | 0.063 |
+| 1,000 | 500 / 500 | 250 | 3,252 | 1.655 | 0.538 |
+| 10,000 | 5,000 / 5,000 | 2,500 | 32,502 | 19.367 | 5.404 |
+
+These macOS arm64 Zig 0.17 `ReleaseFast` results use seven measured runs
+after one warmup on 2026-11-30. The companion reservation benchmark rejected
+all 6,300,000 competing attempts at 63 challengers per reservation, with a
+median of 9 ns per begin, busy return, or abort in that configuration.

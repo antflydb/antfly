@@ -111,6 +111,124 @@ fn benchmarkAuthority(io: std.Io, a: A, output: *std.Io.Writer) !void {
     }
 }
 
+// The ledger performs all reachability reads before staging accepted adjacency.
+// Pin an ordered key snapshot for those reads, as a transactional store does.
+const Ledger = struct {
+    rows: std.BufMap,
+    keys: []const []const u8 = &.{},
+
+    pub fn get(self: *Ledger, key: []const u8) ![]const u8 {
+        return self.rows.get(key) orelse error.NotFound;
+    }
+    pub fn put(self: *Ledger, key: []const u8, value: []const u8) !void {
+        try self.rows.put(key, value);
+    }
+    pub fn delete(self: *Ledger, key: []const u8) !void {
+        self.rows.remove(key);
+    }
+    fn order(_: void, left: []const u8, right: []const u8) bool {
+        return std.mem.lessThan(u8, left, right);
+    }
+    fn pin(self: *Ledger, a: A) !void {
+        const keys = try a.alloc([]const u8, self.rows.count());
+        var entries = self.rows.iterator();
+        for (keys) |*key| key.* = try a.dupe(u8, entries.next().?.key_ptr.*);
+        std.mem.sort([]const u8, keys, {}, order);
+        self.keys = keys;
+    }
+    const Cursor = struct {
+        keys: []const []const u8,
+        position: usize = 0,
+        const Entry = struct { key: []const u8 };
+        pub fn close(_: *Cursor) void {}
+        pub fn next(self: *Cursor) !?Entry {
+            if (self.position == self.keys.len) return null;
+            const key = self.keys[self.position];
+            self.position += 1;
+            return .{ .key = key };
+        }
+        pub fn seekAtOrAfter(self: *Cursor, key: []const u8) !?Entry {
+            self.position = std.sort.lowerBound([]const u8, self.keys, key, struct {
+                fn compare(needle: []const u8, item: []const u8) std.math.Order {
+                    return std.mem.order(u8, needle, item);
+                }
+            }.compare);
+            return self.next();
+        }
+    };
+    pub fn openCursor(self: *Ledger) !Cursor {
+        return .{ .keys = self.keys };
+    }
+};
+
+fn applyGeneratedManifest(a: A, ledger: *Ledger, revision: u64, replacements: []const authority.Contributions.Replacement, budget: *dag.Budget) !void {
+    const domain: authority.Digest = @splat(1);
+    const versions: authority.Digest = @splat(@intCast(revision + 1));
+    const attempt: authority.Attempt = .{
+        .id = versions,
+        .transaction = versions[0..16].*,
+        .candidate = authority.Contributions.candidate(versions, replacements),
+    };
+    const begin = try authority.Storage.beginUnreserved(ledger, domain, 1, revision, attempt);
+    var witness: dag.Witness = .{};
+    const receipt = try authority.Contributions.prepareAndAccept(a, ledger, begin.reserved, versions, replacements, budget, &witness);
+    if (receipt.outcome != .accepted or receipt.revision != revision + 1) return error.InvalidBenchmarkResult;
+}
+
+fn benchmarkGenerated(io: std.Io, a: A, output: *std.Io.Writer) !void {
+    for ([_]usize{ 100, 1_000, 10_000 }) |width| {
+        var fixture = std.heap.ArenaAllocator.init(a);
+        defer fixture.deinit();
+        const targets = try fixture.allocator().alloc([]const u8, width + width / 2);
+        for (targets, 0..) |*target, id| {
+            const name = try fixture.allocator().create([8]u8);
+            std.mem.writeInt(u64, name, id, .big);
+            target.* = name;
+        }
+        const R = authority.Contributions.Replacement;
+        const first: R = .{ .owner = @splat(1), .source = "producer", .targets = targets[0..width] };
+        const surviving: R = .{ .owner = @splat(2), .source = "producer", .targets = targets[0 .. width / 4] };
+        var replacement = first;
+        replacement.targets = targets[width / 2 ..];
+        var samples: [7]u64 = undefined;
+        var stats: dag.Stats = .{};
+        for (0..samples.len + 1) |round| {
+            var arena = std.heap.ArenaAllocator.init(a);
+            defer arena.deinit();
+            var ledger: Ledger = .{ .rows = std.BufMap.init(a) };
+            defer ledger.rows.deinit();
+            try authority.Storage.create(&ledger, @splat(1), 1);
+            try authority.Storage.activateNewIncarnation(&ledger, @splat(1), 1);
+            var clock: Clock = .{ .io = io, .origin = std.Io.Clock.awake.now(io) };
+            var budget: dag.Budget = .{ .clock = .{ .context = &clock, .now = Clock.now } };
+            try applyGeneratedManifest(a, &ledger, 0, &.{ first, surviving }, &budget);
+            try ledger.pin(arena.allocator());
+            budget.stats = .{};
+            clock.origin = std.Io.Clock.awake.now(io);
+            try applyGeneratedManifest(a, &ledger, 1, &.{replacement}, &budget);
+            const elapsed = Clock.now(&clock);
+            if (round != 0) samples[round - 1] = elapsed;
+            stats = budget.stats;
+            if (!try authority.Contributions.matchesReplacement(a, &ledger, @splat(1), replacement)) return error.InvalidBenchmarkResult;
+        }
+        std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+        const json = try std.json.Stringify.valueAlloc(a, .{
+            .scenario = "generated_manifest_replacement",
+            .targets_per_manifest = width,
+            .removed = width / 2,
+            .added = width / 2,
+            .removed_with_surviving_owner = width / 4,
+            .median_ns = samples[samples.len / 2],
+            .stats = stats,
+            .scope = "candidate hash, owner diff, cycle validation, ledger staging and acceptance receipt in memory",
+        }, .{});
+        defer a.free(json);
+        try output.writeAll(json);
+        try output.writeByte('\n');
+        try output.flush();
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
     var output = std.Io.File.stdout().writer(init.io, &buffer);
@@ -160,4 +278,5 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     try benchmarkAuthority(init.io, a, &output.interface);
+    try benchmarkGenerated(init.io, a, &output.interface);
 }
