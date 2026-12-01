@@ -35365,6 +35365,9 @@ pub const DB = struct {
                     }
                 }
                 const packet = (try transactions_mod.TxnManager.readPreparedDagSourcePacket(&read, prepared.transaction)) orelse return error.GraphConstraintNotReady;
+                const maximum = @import("dag_graph_effects.zig").PreparedSource.max_packet_bytes;
+                const limit = @min(prepared.max_packet_bytes orelse maximum, maximum);
+                if (packet.len > limit) return error.GraphConstraintCapacity;
                 const encoder = std.base64.standard.Encoder;
                 const encoded = try alloc.alloc(u8, encoder.calcSize(packet.len));
                 defer alloc.free(encoded);
@@ -174404,6 +174407,12 @@ test "db ordered DAG source fence persists with the apply receipt" {
         }),
     }, .{ .emit_strings_as_arrays = true });
     defer a.free(source_query);
+    const capped_query = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+        .dag_prepared = contract.PreparedSourceRequest{ .namespace = namespace, .transaction = source_id, .max_packet_bytes = 1 },
+    }, .{ .emit_strings_as_arrays = true });
+    defer a.free(capped_query);
+    try std.testing.expectError(error.GraphConstraintCapacity, db.lookup(a, "", .{ .relational_topology_json = capped_query }));
     try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = source_query }));
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);

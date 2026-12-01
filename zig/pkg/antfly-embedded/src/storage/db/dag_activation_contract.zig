@@ -55,6 +55,7 @@ pub const AuthorityReceiptRequest = struct {
 pub const PreparedSourceRequest = struct {
     namespace: [24]u8,
     transaction: [16]u8,
+    max_packet_bytes: ?usize = null,
     terminal: ?Terminal = null,
 
     pub const Terminal = struct {

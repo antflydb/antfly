@@ -16725,7 +16725,7 @@ pub const DataServer = struct {
         var wire_bytes = @max(@as(usize, 4), std.base64.standard.Encoder.calcSize(max_decoded_bytes) + 2);
         const encoded = try self.readDagActivationControlBounded(response_memory.allocator(), table_name, cancellation, ?[]const u8, route, .{
             .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
-            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction, .terminal = terminal },
+            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction, .max_packet_bytes = max_decoded_bytes, .terminal = terminal },
         }, &wire_bytes) orelse return null;
         const decoder = std.base64.standard.Decoder;
         const size = try decoder.calcSizeForSlice(encoded);
