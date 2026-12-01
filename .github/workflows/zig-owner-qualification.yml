@@ -352,8 +352,7 @@ jobs:
     needs: [admission, changes]
     if: needs.changes.outputs.owners == 'true'
     name: Production archive ownership / native Linux x86_64
-    # The unstripped API compile alone peaked above 20 GiB. This job builds
-    # the archives with -j1 and leaves 2 GiB of the 24 GiB pod for overhead.
+    # Serial archive qualification uses 19.75 GiB of the 24 GiB pod.
     runs-on: arc-antfly-heavy
     permissions:
       contents: read
@@ -362,7 +361,7 @@ jobs:
       id-token: write
     timeout-minutes: 150
     env:
-      ANTFLY_ZIG_MAX_RSS: '23622320128'
+      ANTFLY_ZIG_MAX_RSS: '21206401024'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

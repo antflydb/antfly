@@ -87,6 +87,19 @@ not a separate `-Dstrip=true` compilation qualification. No release or functiona
 CI defaults change. Run matched baseline and candidate revisions with the same
 profile before drawing whole-product conclusions.
 
+On x86_64 GNU/Linux, the unstripped Debug CPU API owner exceeded 20 GiB in
+a single Zig invocation. The baseline target with CX16 now emits LLVM bitcode
+first. A second compiler invocation turns that bitcode into machine code
+and packages it with the platform C objects in `libantfly-runtime-api_kernel.a`.
+Both steps use the same target and preserve DWARF. The serial production
+archive job admits 19.75 GiB on its 24 GiB runner. The physical storage
+owner and adapter set that budget. The API reserves 17 GiB for bitcode and
+19.5 GiB for machine code. Both the production shared-lake and default
+inline-lake profiles completed with the pinned Linux compiler in a local
+emulated x86_64 container limited to 19 GiB with swap disabled. Machine-code
+generation peaked at 17.02 GiB compiler RSS for shared lake and 17.63 GiB
+for inline lake.
+
 Local equivalents, run from the repository/worktree root:
 
 ```sh

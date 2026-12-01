@@ -515,6 +515,26 @@ class RuntimeCacheTest(unittest.TestCase):
         # The production compilation audit separately checks owner rebuilding.
         self.assert_archives(self.build("cache-probe"))
 
+    def test_unstripped_linux_api_caches_bitcode_and_machine_code(self):
+        source = self.own("zig/lib/mcp/src/root.zig")
+        original = source.read_bytes()
+        settings = ("-Dtarget=x86_64-linux-gnu", "-Dcpu=baseline", "-Dstrip=false")
+
+        def check(status):
+            output = self.build("runtime-unit-api_kernel", settings=settings)
+            self.assertRegex(
+                output, rf"compile lib antfly-api-bitcode debug \S+ {status}"
+            )
+            self.assert_compile(output, "api_kernel", status)
+
+        check("success")
+        check("cached")
+        source.write_bytes(
+            original + b"\npub const cache_test_owner_revision: u8 = 1;\n"
+        )
+        check("success")
+        check("cached")
+
     def test_runtime_owner_dependencies(self):
         owners = (
             ("zig/lib/mcp/src/root.zig", ("api_kernel",)),

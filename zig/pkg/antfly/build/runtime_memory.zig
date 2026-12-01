@@ -46,28 +46,32 @@ pub const CompileMemoryProfile = struct {
     linux_macos_sdk26_release: bool = false,
 };
 
+pub const api_bitcode_max_rss: usize = 17 * 1024 * 1024 * 1024;
+
+/// Emit the unstripped ELF API in two compiler processes on this production target.
+pub fn separateApiCodegen(profile: CompileMemoryProfile) bool {
+    const target = profile.target;
+    if (target.cpu.arch != .x86_64 or target.os.tag != .linux or target.abi != .gnu or
+        profile.optimize != .debug or profile.strip or !profile.cpu_inference or profile.sanitize_thread or
+        !std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0")) return false;
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    return target.cpu.model == baseline.model and target.cpu.features.eql(features);
+}
+
 pub fn runtimeCompileMaxRss(unit: RuntimeLibraryUnit, profile: CompileMemoryProfile) usize {
     // New operation owner: retain conservative admission until matched profiles
     // measure it. Historical seven-unit samples do not qualify this archive.
     if (unit == .local_query) return @as(usize, if (profile.optimize == .debug) 8 else 12) * 1024 * 1024 * 1024;
     const target = profile.target;
     const baseline_cpu = std.Target.Cpu.baseline(target.cpu.arch, target.os);
-    if (target.cpu.arch == .x86_64 and target.os.tag == .linux and target.abi == .gnu and
-        profile.host.cpu.arch == .x86_64 and profile.host.os.tag == .linux and
-        profile.optimize == .debug and !profile.strip and profile.cpu_inference and !profile.sanitize_thread and
-        std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0"))
-    {
-        // Lite adds CMPXCHG16B to the x86_64 baseline. This is the actual
-        // unstripped production target measured in run 46516018421.
-        var features = baseline_cpu.features;
-        features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
-        if (target.cpu.model == baseline_cpu.model and target.cpu.features.eql(features)) {
-            switch (unit) {
-                .api_kernel => return 22 * 1024 * 1024 * 1024,
-                .distributed => return 15 * 1024 * 1024 * 1024,
-                else => {},
-            }
-        }
+    if (separateApiCodegen(profile)) {
+        if (unit == .api_kernel) return (19 * 1024 + 512) * 1024 * 1024;
+        // Zig reported 19G (below 20 billion bytes) for the adapter in run 46516018421.
+        if (unit == .storage_kernel) return (19 * 1024 + 768) * 1024 * 1024;
+        if (unit == .distributed and profile.host.cpu.arch == .x86_64 and profile.host.os.tag == .linux)
+            return 15 * 1024 * 1024 * 1024;
     }
     if (profile.linux_macos_sdk26_release and
         std.mem.eql(u8, @import("builtin").zig_version_string, "0.17.0") and
@@ -699,7 +703,7 @@ test "native Linux LLVM Debug claims cover measured peaks and account for overla
     try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, fallback));
 }
 
-test "production x86_64 baseline with cx16 admits the measured unstripped archives" {
+test "production x86_64 baseline with cx16 stages unstripped API codegen below 20 GiB" {
     const target = try std.zig.system.resolveTargetQuery(std.testing.io, .{
         .cpu_arch = .x86_64,
         .cpu_model = .baseline,
@@ -709,11 +713,31 @@ test "production x86_64 baseline with cx16 admits the measured unstripped archiv
     });
     var profile: CompileMemoryProfile = .{ .host = target, .target = target, .optimize = .debug, .strip = false, .cpu_inference = true };
     const gib = 1024 * 1024 * 1024;
-    for ([_]RuntimeLibraryUnit{ .api_kernel, .distributed }, [_]usize{ 21_545_316_352, 14_297_915_392 }) |unit, peak| {
-        const claim = runtimeCompileMaxRss(unit, profile);
-        try std.testing.expect(claim >= peak + gib);
-        try std.testing.expect(claim <= 22 * gib);
-    }
+    try std.testing.expect(separateApiCodegen(profile));
+    const api = runtimeCompileMaxRss(.api_kernel, profile);
+    // Higher of the shared-lake production and default inline-lake CI samples.
+    const bitcode_peak: usize = 15_614_926_848;
+    const api_peak: usize = 18_935_136_256;
+    try std.testing.expect(api_bitcode_max_rss >= bitcode_peak + bitcode_peak / 10);
+    try std.testing.expect(api_bitcode_max_rss < api);
+    try std.testing.expect(api >= api_peak + api_peak / 10);
+    try std.testing.expect(api < 20 * gib);
+    const adapter = runtimeCompileMaxRss(.storage_kernel, profile);
+    try std.testing.expect(adapter >= 20_000_000_000 + gib);
+    try std.testing.expect(adapter < 20 * gib);
+    try std.testing.expect(runtimeCompileMaxRss(.distributed, profile) >= 14_297_915_392 + gib);
+    profile.strip = true;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.strip = false;
+    profile.sanitize_thread = true;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.sanitize_thread = false;
+    profile.cpu_inference = false;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.cpu_inference = true;
+    profile.optimize = .fast;
+    try std.testing.expect(!separateApiCodegen(profile));
+    profile.optimize = .debug;
     profile.target.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
     try std.testing.expectEqual(15 * gib, runtimeCompileMaxRss(.api_kernel, profile));
 }

@@ -80,6 +80,7 @@ pub const AddRuntimeOptions = struct {
     native_inference: *std.Build.Step.Compile,
 };
 pub const AddRuntimeResult = struct {
+    api_kernel_bitcode: ?*std.Build.Step.Compile,
     antfly_main_tests: *std.Build.Step.Compile,
     antfly_main: *std.Build.Step.Compile,
     run_linked_inference_abi_integration: *std.Build.Step.Run,
@@ -131,6 +132,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         .use_llvm = @import("../../../build_support/embedded/shared_library.zig").llvmBackend(target.result),
     });
 
+    var api_kernel_bitcode: ?*std.Build.Step.Compile = null;
     var runtime_library_artifacts: [@typeInfo(RuntimeLibraryUnit).@"enum".field_names.len]?*std.Build.Step.Compile = @splat(null);
     // Experiment on the cold command entry module without changing the
     // optimization of shared storage/search/inference dependencies or tests.
@@ -213,7 +215,7 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         // Both products consume the same three coarse compute exports. The
         // Apache owner is already PIC and storage-free, and receives the
         // same sanitizer setting as the server.
-        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core) 4 * 1024 * 1024 * 1024 else runtimeCompileMaxRss(unit, .{
+        const memory_profile: runtime_memory.CompileMemoryProfile = .{
             .host = b.graph.host.result,
             .target = target.result,
             .optimize = if (unit == .cli) cli_optimize else optimize,
@@ -223,8 +225,38 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
             .macos_metal_blas_release = production_antfly_imports.darwin_release_memory,
             .macos_shared_storage_sdk27 = production_antfly_imports.darwin_shared_storage_sdk27,
             .linux_macos_sdk26_release = production_antfly_imports.darwin_cross_release_memory,
-        });
-        const role_artifact = if (unit == .enrichment_compute) blk: {
+        };
+        const compile_max_rss = if (unit == .inference and production_antfly_imports.shared_inference_core) 4 * 1024 * 1024 * 1024 else runtimeCompileMaxRss(unit, memory_profile);
+        const role_artifact = if (unit == .api_kernel and runtime_memory.separateApiCodegen(memory_profile)) blk: {
+            // End Zig semantic analysis before LLVM starts generating machine code.
+            // The bitcode retains the original target features, Debug metadata and ABI.
+            const bitcode = b.addLibrary(.{
+                .name = "antfly-api-bitcode",
+                .root_module = role_mod,
+                .linkage = .static,
+                .use_llvm = true,
+                .max_rss = runtime_memory.api_bitcode_max_rss,
+            });
+            api_kernel_bitcode = bitcode;
+            const archive = b.createModule(.{
+                // An explicit root prevents Zig from treating the first imported
+                // provider as a second implementation of the API.
+                .root_source_file = b.addWriteFiles().add("archive.zig", ""),
+                .target = target,
+                .optimize = optimize,
+                .link_libc = role_mod.link_libc,
+            });
+            // Keep the same transitive native objects, libraries and include settings.
+            archive.addImport("api", role_mod);
+            archive.addObjectFile(bitcode.getEmittedLlvmBc());
+            break :blk b.addLibrary(.{
+                .name = "antfly-runtime-api_kernel",
+                .root_module = archive,
+                .linkage = .static,
+                .use_llvm = true,
+                .max_rss = compile_max_rss,
+            });
+        } else if (unit == .enrichment_compute) blk: {
             // Reuse the implementation without replacing the runtime's
             // measured profile reservation with the embedded default.
             options.native_enrichment.step.max_rss = compile_max_rss;
@@ -423,5 +455,6 @@ pub fn addRuntime(b: *std.Build, options: AddRuntimeOptions) AddRuntimeResult {
         .antfly_main = antfly_main,
         .run_linked_inference_abi_integration = run_linked_inference_abi_integration,
         .runtime_library_artifacts = runtime_library_artifacts,
+        .api_kernel_bitcode = api_kernel_bitcode,
     };
 }

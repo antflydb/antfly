@@ -186,7 +186,8 @@ pub fn build(b: *std.Build) void {
         b.step(probe[0], "Read actual configured backend options").dependOn(&b.addRunArtifact(executable).step);
     }
     inline for (std.meta.tags(runtime.RuntimeLibraryUnit)) |unit| {
-        const artifact = artifacts.runtime.runtime_library_artifacts[@backingInt(unit)].?;
+        const archive = artifacts.runtime.runtime_library_artifacts[@backingInt(unit)].?;
+        const artifact = if (unit == .api_kernel) artifacts.runtime.api_kernel_bitcode orelse archive else archive;
         if (artifact.root_module.resolved_target.?.result.ofmt == .elf and artifact.use_llvm != true)
             std.debug.panic("{s} runtime archive differs from its provider callback backend", .{@tagName(unit)});
         var seen = std.AutoHashMap(*std.Build.Module, void).init(b.allocator);
@@ -233,6 +234,7 @@ pub fn build(b: *std.Build) void {
             .{ declarations, @tagName(unit), expression },
         ));
         artifact.step.max_rss = 0;
+        archive.step.max_rss = 0;
     }
     artifacts.runtime.antfly_main.root_module.root_source_file = sources.add("main.zig",
         \\const std = @import("std");

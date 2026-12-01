@@ -69,18 +69,32 @@ fn nativeLinuxX86Debug(host: std.Target, target: std.Target, optimize: std.lang.
 }
 
 pub fn nativeStorageCompileMaxRss(host: std.Target, target: std.Target, optimize: std.lang.Optimize, strip: bool, fallback: u64) u64 {
-    // Run 46516018421 peaked at 19,831,230,464 bytes.
-    if (nativeLinuxX86Debug(host, target, optimize)) return @max(fallback, @as(u64, if (strip) 18 else 20) * 1024 * 1024 * 1024);
-    return fallback;
+    if (!nativeLinuxX86Debug(host, target, optimize)) return fallback;
+    const gib: u64 = 1024 * 1024 * 1024;
+    if (strip) return @max(fallback, 18 * gib);
+    // Production baseline + CX16 peaked at 19,831,230,464 bytes.
+    const baseline = std.Target.Cpu.baseline(.x86_64, target.os);
+    var features = baseline.features;
+    features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    const claim = if (target.cpu.model == baseline.model and target.cpu.features.eql(features))
+        19 * gib + 768 * 1024 * 1024
+    else
+        20 * gib;
+    return @max(fallback, claim);
 }
 
 test "native Linux Debug provider claims cover archive peaks and fit the heavy runner" {
     const linux = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .x86_64, .os_tag = .linux, .abi = .gnu });
     const gib: u64 = 1024 * 1024 * 1024;
     const peak: u64 = 19_831_230_464;
-    const claim = nativeStorageCompileMaxRss(linux, linux, .debug, false, 16 * gib);
+    var production = linux;
+    production.cpu = std.Target.Cpu.baseline(.x86_64, linux.os);
+    production.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.cx16));
+    const claim = nativeStorageCompileMaxRss(linux, production, .debug, false, 16 * gib);
     try std.testing.expect(claim >= peak + gib);
-    try std.testing.expect(claim <= 20 * gib);
+    try std.testing.expect(claim < 20 * gib);
+    production.cpu.features.addFeature(@backingInt(std.Target.x86.Feature.avx2));
+    try std.testing.expectEqual(20 * gib, nativeStorageCompileMaxRss(linux, production, .debug, false, 16 * gib));
     const inference = nativeInferenceCompileMaxRss(linux, linux, .debug, false, 12 * gib);
     try std.testing.expect(inference >= 15_781_371_904 + gib);
     try std.testing.expect(inference <= 20 * gib);
