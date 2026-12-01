@@ -3572,3 +3572,141 @@ The optional profile reduced median latency on each document. Its median
 was 3.0–6.6% higher than vLLM's. Each same-configuration repeat stayed
 within the published stability gates. Accuracy here covers the four
 documents in this comparison.
+
+On GB10 at `1b632ef556`, Antfly and vLLM's Inkling 2 renderer produced
+the same visible answers on the same checkpoint. The text request used
+28 prompt tokens on both engines. Both color-image requests used 33.
+vLLM's native renderer opened the answer channel for an empty assistant
+text continuation with `continue_final_message=true`. With the template
+override alone, it spent the four-token budget in reasoning. That earlier run contributes no latency samples here.
+
+| Inkling 2 Mini request | Native p50 / p95 (ms) | vLLM p50 / p95 (ms) |
+| --- | ---: | ---: |
+| Short arithmetic, answer `4` | 270.74 / 272.94 | 199.45 / 200.84 |
+| Red image, answer `Red` | 357.92 / 359.52 | 159.94 / 161.10 |
+| Blue image, answer `Blue` | 358.06 / 360.14 | 160.42 / 161.67 |
+
+The test used vLLM `0.34.1rc1.dev416+gcd7499201` with seven DSpark
+speculative tokens. CPU affinity and visible output budgets matched.
+Each engine served 24 timed HTTP requests per case across two phases,
+with 16 warmups per phase. All same-engine controls passed.
+
+The optional GB10 BF16 prefill-library test passed separately at
+`1b632ef556`. Public EmbeddingGemma 2 audio responses were also compared
+with CUDA graph execution enabled and disabled at widths one, two and
+four. With both source BF16 and F32, every measured embedding coordinate
+matched. Each policy published its own expected `model_identity` in the
+JSON. A preliminary timing run compared that identity as part of the
+answer and rejected all graph-enabled arms before collecting their timings.
+
+
+### Integrated reader and audio qualification
+
+On the Spark at `ee3d3baa5a`, 34/34 build steps succeeded. The
+focused suite passed 233 checks and skipped nine. Both official Gemma 4
+GGUF audio projectors (E2B and E4B) captured a CUDA graph and replayed
+it on two different inputs. Their projected rows exactly matched eager
+execution for an uploaded WAV and for PCM supplied through the video
+soundtrack entry point. Unloading returned both host and device scratch
+charges to zero. The HTTP server also matched all 17 frozen CUDA
+references with default execution policies.
+
+On M4 Max the same revision passed 137 focused checks with three skips.
+One check found a stale host read after reusing a Metal output for an
+ordinary add following a scaled add. At `7a37de098e`, a successful
+binary write advances the mutation generation on the actual backing so
+all retained views see the new values. WASM built successfully.
+
+The funded CUDA reader at `ee3d3baa5a` completed its three serial
+references and one 256-page warmup under a debugger. All 256 concurrent
+outputs matched serial execution and all 256 reported native batching.
+An untraced native/vLLM/vLLM/native repeat then completed 1,024 timed
+pages per engine with exact serial text. Native delivered 10.39 pages/s
+and vLLM 16.73. All 1,024 native pages reported batched execution, with
+zero serial pages, fallbacks or rejections. Native timed rounds varied
+from 9.65 to 11.52 pages/s. The earlier reset remains unexplained. The
+ordinary standalone
+listener accepted at most 64 simultaneous connections under that
+configuration despite the 128-client load and the 256-request inference
+limit. A separate single-invoice comparison at this revision saw native
+phase medians of 299.75 and 346.39 ms. Its same-engine control failed,
+so it supplies no qualified latency comparison.
+
+At `94e7700221`, a one-page reader request funds one vocabulary row.
+Previously the 0.8B model reserved an additional 127 rows, or 126,146,560
+bytes, before accounting for other work. Larger cohorts still fund both
+queued working sets, including padded eager GEMM rows when enabled. The
+native HTTP limits can now be set independently and observed on the live
+metrics endpoint. The reported number of native pages counts pages that
+participated in at least one batched step. It does not measure average
+physical batch width.
+
+The released EG2 audio replay case passed separately at widths 1, 2 and
+4 with both precisions, as did the optional LightOnOCR BF16 prefill library.
+At the same revision, native CUDA served the following warmed audio requests.
+Each mixed arm had 24 timed samples per policy and width. Coordinates and
+token usage matched across graph policies.
+
+| Precision and batch width | Eager p50 / p95 (ms) | CUDA graph p50 / p95 (ms) | Same-policy controls |
+| --- | ---: | ---: | --- |
+| F32, 1 | 16.72 / 17.39 | 15.99 / 16.67 | Passed |
+| F32, 2 | 31.17 / 31.70 | 28.98 / 29.89 | Passed |
+| F32, 4 | 60.18 / 60.92 | 55.17 / 56.16 | Passed |
+| BF16, 1 | 30.00 / 30.88 | 24.80 / 26.57 | Graph median and p95 drifted |
+| BF16, 2 | 57.15 / 58.35 | 47.37 / 48.45 | Graph median and p95 drifted |
+| BF16, 4 | 111.94 / 113.33 | 91.74 / 93.84 | Graph p95 drifted |
+
+The F32 medians improved by 4.3%, 7.0% and 8.3% respectively on this
+clip. The BF16 graph-only control exceeded the 10% p95 threshold at all
+three widths. Those BF16 mixed-arm timings remain unqualified.
+
+
+At `94e7700221` all 36 M4 Max build steps passed, including 145 focused
+checks with seven skips. The Metal bank regression read the correct values
+from both the output and an independently retained alias after reuse.
+WASM built successfully. The integrated HTTP server matched the frozen
+control on all 17 Metal and all 14 native CPU requests. Its warmed Metal
+invoice median/p95 was 323.1/325.7 ms versus 353.3/357.8 ms for the
+pre-cutover executable. Both same-binary controls passed.
+
+For dense-page qualification, the maintained synthetic table generator
+produced a 1,800 × 2,400 PNG with 32 data rows and 128 data cells. On
+GB10, the `ee3d3baa5a` 0.8B CUDA profile and vLLM 0.34.0 produced
+byte-identical HTML with all expected cells in order. They emitted 2,039
+visible tokens. With its ordinary image limit vLLM used 4,214 prompt
+tokens versus Antfly's 4,029. Applying Antfly's 4,194,304-pixel processor
+limit on vLLM matched the 4,029-token geometry and produced identical
+HTML. These were single accuracy probes during CPU compilation.
+
+At `94e7700221` the Spark completed all 34 build steps with 241 focused
+checks passing and 10 skipped. The HTTP matrix matched 17/17 frozen CUDA
+responses. With 160 HTTP connections and 160 request tasks available,
+1,024 timed pages per engine at 128 clients gave 12.18 native vs 16.70
+vLLM 0.34.0 pages/s. The four native rounds ranged from 11.29 to 12.60.
+All 1,024 native pages used batching, matched the serial output and
+reported zero fallback or rejection. Peak connection/task counts were
+128 in the first native phase and 129 in the second (including the
+metrics sampler), with no listener or request dispatch rejections.
+The prior funded native result was 10.39 pages/s, with a different
+listener limit. These runs do not isolate the contribution of each change.
+On M4 Max, the pre-cutover and current CPU invoice medians/p95s were
+7,191/7,851 and 7,175/7,823 ms. Qwen3 was 1,497/1,559 vs 1,500/1,560 ms.
+
+The same dense 0.8B validation on M4 Max produced identical 2,039-token
+HTML at 4,029 prompt tokens, with zero character error and all 32 ordered
+rows present. The first request took 21.70 s in native Metal and 17.55 s
+in vLLM Metal 0.34.0 using its matching upstream core and pinned Torch
+build. These single-request measurements include model startup effects
+and establish output equivalence. Warmed throughput and tail latency are
+separate measurements.
+
+Use `zig/pkg/inference/scripts/lightonocr3/benchmark_http_corpus.py` to
+collect a native or vLLM HTTP phase on an already-running server. Shut
+down that server before collecting the other phase on the same GPU.
+Supply the same corpus, concurrency, token budget and checkpoint tokenizer
+with `--match-work`. The offline `--compare native.json vllm.json
+--require-native-win` command requires complete OCR, equal prompt lengths
+and visible tokens, lower native median and p95 overall and for each
+fixture, and higher pages/s at every measured concurrency. For isolated
+dense throughput, generate the maintained table with `make_corpus.py
+--dense` and select `--cases dense-table`.
