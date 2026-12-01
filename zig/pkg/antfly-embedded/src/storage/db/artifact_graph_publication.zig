@@ -253,6 +253,9 @@ test "ordered artifact inventory graph publication validates guards generations 
             new_generation.producer_generation += 1;
             try publication.LocalDagBinding.requireDeclared(alloc, &writer, new_generation, "{}");
             try binding.stage(alloc, &writer, command);
+            var activate = command;
+            activate.mode = .activate;
+            try publication.stageAuthority(&writer, activate);
             try writer.commit();
         }
         {
@@ -291,6 +294,10 @@ test "ordered artifact inventory graph publication validates guards generations 
             }
             var guarded_effects = try prepare(alloc, guarded, catalogs);
             defer guarded_effects.deinit();
+            var stale_catalog = guarded;
+            stale_catalog.authority_epoch += 1;
+            stale_catalog.publication_digest = stale_catalog.digest();
+            try std.testing.expectError(error.ArtifactCatalogDrift, store.previewDagPublicationImage(arena.allocator(), stale_catalog, &budget));
             const preview = try store.previewDagPublicationImage(arena.allocator(), guarded, &budget);
             const physical_vote = (try guarded_effects.dagPrepare(guarded, @splat(2), "links", preview, 1, 0)).?;
             try std.testing.expectEqual(request.domain, physical_vote.domain);

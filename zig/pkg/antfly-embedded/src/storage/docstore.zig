@@ -3364,6 +3364,11 @@ pub const DocStore = struct {
             const publication = @import("db/artifact_publication.zig");
             const namespace = try txn.get(&internal_keys.identity_namespace_key);
             if (!std.mem.eql(u8, namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+            const authority = try publication.requireCommandAuthority(&txn, command);
+            if (try @import("db/artifact_producer_obligations.zig").loadMetadata(&txn)) |obligations| {
+                try obligations.requireAuthority(authority);
+                if (obligations.sealed_attempt != null) return error.GraphConstraintNotReady;
+            }
             try publication.requireUnrejectedGraphCandidate(&txn, command);
             try publication.validateSources(scratch, &txn, command.namespace, command.sources);
             try publication.validateArtifactSources(scratch, &txn, command.namespace, command.sources, command.artifact_sources);
@@ -3384,9 +3389,8 @@ pub const DocStore = struct {
     }
 
     /// Preview the actual graph keys written by an authenticated generated
-    /// publication. The caller holds the apply fence and validates the
-    /// catalog guard before using the image as a vote. Primary, artifact
-    /// dependency, and mutation guards all share the preview snapshot.
+    /// publication. The caller holds the apply fence. Catalog, primary,
+    /// artifact dependency, and mutation guards share the preview snapshot.
     pub fn previewDagPublicationImage(
         self: *DocStore,
         scratch: Allocator,

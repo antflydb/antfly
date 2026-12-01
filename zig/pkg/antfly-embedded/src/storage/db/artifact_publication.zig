@@ -71,6 +71,13 @@ pub fn authority(txn: anytype) !?Authority {
     return try decodeAuthority(raw);
 }
 
+pub fn requireCommandAuthority(txn: anytype, command: Command) !Authority {
+    const current = (try authority(txn)) orelse return error.ArtifactCatalogDrift;
+    if (current.epoch != command.authority_epoch or !std.mem.eql(u8, &current.namespace, &command.namespace) or
+        !std.mem.eql(u8, &current.catalog_digest, &command.catalog_digest)) return error.ArtifactCatalogDrift;
+    return current;
+}
+
 pub fn decodeAuthority(raw: []const u8) !Authority {
     if (raw.len != 100 or !std.mem.eql(u8, raw[0..4], "APA1")) return error.ArtifactCatalogCorrupt;
     var digest: Digest = undefined;
