@@ -3404,7 +3404,11 @@ pub const DocStore = struct {
         command: @import("db/artifact_publication.zig").Command,
         budget: *@import("../graph/dag_validation.zig").Budget,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
-        return self.previewDagPublication(scratch, command, budget, null);
+        return self.previewStagedDagPublicationImage(scratch, command, @import("db/dag_graph_effects.zig").publicationTransaction(command.publication_digest), budget);
+    }
+
+    pub fn previewStagedDagPublicationImage(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewDagPublication(scratch, command, transaction, budget, null);
     }
 
     pub const FencedDagPublication = struct {
@@ -3414,10 +3418,10 @@ pub const DocStore = struct {
 
     /// Capture the exact physical read and write set from one apply-fenced
     /// preview. The caller must acquire these locks before releasing apply.
-    pub fn previewFencedDagPublication(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, budget: *@import("../graph/dag_validation.zig").Budget) !FencedDagPublication {
+    pub fn previewFencedDagPublication(self: *DocStore, scratch: Allocator, command: @import("db/artifact_publication.zig").Command, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !FencedDagPublication {
         var inputs: PublicationInputReads = .{ .alloc = scratch, .budget = budget };
         defer inputs.keys.deinit(scratch);
-        const image = try self.previewDagPublication(scratch, command, budget, &inputs);
+        const image = try self.previewDagPublication(scratch, command, transaction, budget, &inputs);
         const digests = try scratch.dupe([32]u8, inputs.keys.keys());
         std.mem.sort([32]u8, digests, {}, PublicationInputReads.lessThan);
         return .{ .image = image, .inputs = digests };
@@ -3455,10 +3459,10 @@ pub const DocStore = struct {
         self: *DocStore,
         scratch: Allocator,
         command: @import("db/artifact_publication.zig").Command,
+        transaction: [16]u8,
         budget: *@import("../graph/dag_validation.zig").Budget,
         inputs: ?*PublicationInputReads,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
-        const effects = @import("db/dag_graph_effects.zig");
         const publication = @import("db/artifact_publication.zig");
         if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
         if (command.mutations.len > publication.max_mutations or command.sources.len > publication.max_source_documents or
@@ -3480,7 +3484,7 @@ pub const DocStore = struct {
                 try writes.append(scratch, .{ .key = mutation.key, .value = value });
             } else try deletes.append(scratch, mutation.key);
         }
-        const image = try self.previewDagSourceImageWithPublication(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget, command, inputs);
+        const image = try self.previewDagSourceImageWithPublication(scratch, transaction, writes.items, deletes.items, budget, command, inputs);
         if (!std.mem.eql(u8, &image.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
         return image;
     }

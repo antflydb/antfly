@@ -940,9 +940,8 @@ pub const Record = struct {
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
         for (self.participants) |part| if (part.dag) |dag| if (dag.publication_upload) |upload| {
-            const effect = local.storage_db_dag_graph_effects;
             if (self.identity.kind != .graph_commit or
-                !std.mem.eql(u8, &self.identity.txn_id, &effect.publicationTransaction(upload.digest)))
+                !std.mem.eql(u8, &self.identity.txn_id, &upload.transactionId()))
                 return error.InvalidCatalogRecord;
         };
         if (self.identity.kind == .graph_commit) {
@@ -2792,7 +2791,7 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     generated_record.participants = &.{generated_decoded};
     generated_record.identity.manifest_digest = try manifestDigest(a, generated_record.participants, epoch);
     try std.testing.expectError(error.InvalidCatalogRecord, generated_record.validate(a));
-    generated_record.identity.txn_id = local.storage_db_dag_graph_effects.publicationTransaction(generated_decoded.dag.?.publication_upload.?.digest);
+    generated_record.identity.txn_id = generated_decoded.dag.?.publication_upload.?.transactionId();
     try generated_record.validate(a);
     generated_record.phase = .preparing;
     generated_record.was_prepared = false;

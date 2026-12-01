@@ -9727,13 +9727,13 @@ pub const DataServer = struct {
         const bridge = antfly.public_api.kernel_bridge;
         const server = if (self.http_server) |*active| active else return error.GraphConstraintNotReady;
         const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
-        const transaction = DagSourceEffects.publicationTransaction(hint.publication_digest);
         const upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody = .{
             .namespace = hint.namespace,
             .digest = hint.publication_digest,
             .root = hint.root,
             .created_index = hint.created_index,
         };
+        const transaction = upload.transactionId();
         var input: bridge.GeneratedDagPublicationInput = .{
             .allocator = a,
             .context = context,

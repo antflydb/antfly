@@ -301,7 +301,7 @@ test "ordered artifact inventory graph publication validates guards generations 
             stale_catalog.authority_epoch += 1;
             stale_catalog.publication_digest = stale_catalog.digest();
             try std.testing.expectError(error.ArtifactCatalogDrift, store.previewDagPublicationImage(arena.allocator(), stale_catalog, &budget));
-            const fenced = try store.previewFencedDagPublication(arena.allocator(), guarded, &budget);
+            const fenced = try store.previewFencedDagPublication(arena.allocator(), guarded, effects_mod.publicationTransaction(guarded.publication_digest), &budget);
             const preview = fenced.image;
             const lock_digest = @import("dag_publication_fence.zig").digest;
             const guarded_document = try keys.documentKeyAlloc(arena.allocator(), "owner");

@@ -33221,7 +33221,7 @@ pub const DB = struct {
         const transport = @import("artifact_publication_transport.zig");
         if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
         if (entry.term == 0 or upload.created_index == 0 or entry.index <= upload.created_index or commit_version == 0 or
-            !std.mem.eql(u8, &txn_id, &effects.publicationTransaction(upload.digest)))
+            !std.mem.eql(u8, &txn_id, &upload.transactionId()))
             return error.InvalidBatchRequest;
         try owner.validate();
         if (self.local_execution.replication_async_batch_mirror != null) return error.GraphConstraintNotReady;
@@ -33291,7 +33291,7 @@ pub const DB = struct {
         var scratch = std.heap.ArenaAllocator.init(self.alloc);
         defer scratch.deinit();
         var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = Clock.now } };
-        const guarded = try self.core.store.previewFencedDagPublication(scratch.allocator(), decoded.command, &budget);
+        const guarded = try self.core.store.previewFencedDagPublication(scratch.allocator(), decoded.command, txn_id, &budget);
         var intents = try manager.collectIntentBatch(self.alloc, txn_id);
         defer intents.deinit(self.alloc);
         if (intents.writes.len != 0 or intents.deletes.len != 0) return error.GraphConstraintAttemptConflict;
@@ -35379,7 +35379,8 @@ pub const DB = struct {
                 defer read.abort();
                 _ = try stagedDagPublicationBytes(&read, query);
             }
-            break :preview try self.core.store.previewDagPublicationImage(scratch, decoded.command, &budget);
+            const upload: transport.DagCustody = .{ .namespace = query.namespace, .digest = query.publication_digest, .root = query.manifest_root, .created_index = query.created_index };
+            break :preview try self.core.store.previewStagedDagPublicationImage(scratch, decoded.command, upload.transactionId(), &budget);
         };
         try checkLookupOptionsActive(opts);
         if (try image.encodedSize() > @min(query.max_packet_bytes, effects.PreparedSource.max_packet_bytes))

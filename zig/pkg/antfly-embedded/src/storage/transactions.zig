@@ -5740,7 +5740,7 @@ pub const TxnManager = struct {
                         return error.GraphConstraintNotReady;
                 } else {
                     try @import("db/dag_publication_fence.zig").release(self.alloc, batch, resolve.id);
-                    try custody.release(batch, resolve.id);
+                    try custody.discard(batch, resolve.id);
                 }
                 try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
             }
@@ -10886,8 +10886,6 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
 
     const transport = @import("db/artifact_publication_transport.zig");
     const publication: dag.Digest = @splat(42);
-    const generated_id = @import("db/dag_graph_effects.zig").publicationTransaction(publication);
-    const generated = try DagPreparedSource.init(generated_id, namespace, &.{});
     const manifest: transport.Manifest = .{
         .namespace = namespace,
         .publication_digest = publication,
@@ -10902,6 +10900,8 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
         .root = manifest.root(),
         .created_index = 7,
     };
+    const generated_id = custody.transactionId();
+    const generated = try DagPreparedSource.init(generated_id, namespace, &.{});
     {
         var upload = try store.beginWriteTxn();
         errdefer upload.abort();
@@ -10937,7 +10937,12 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
         defer upload.abort();
         try upload.put(guarded, "{}");
         try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) == null);
-        try std.testing.expect(try transport.pruneOneExpired(&upload, 7 + transport.max_upload_age_entries));
+        try std.testing.expect(!try transport.isReady(&upload, namespace, publication));
+        try transport.stageBegin(alloc, &upload, manifest, 9);
+        var replacement = custody;
+        replacement.created_index = 9;
+        try std.testing.expect(!std.mem.eql(u8, &generated_id, &replacement.transactionId()));
+        try std.testing.expectError(error.ArtifactPublicationUploadChanged, custody.stage(&upload, generated_id));
     }
 
     var writer = try store.beginWriteTxn();
