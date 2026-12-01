@@ -3511,3 +3511,29 @@ encoder/decoder test failed because its fixture supplied a raw admission
 controller to a bank requiring a retained domain. The follow-up fixture
 binds the physical sessions to the same kind of domain as the serving manager
 and checks for a zero balance after retirement.
+
+At `1b632ef556`, all 34 Spark build steps passed. The focused suite
+passed 226 checks and skipped eight, including the optional profiles exercised
+separately. The released EmbeddingGemma 2 audio fixture passed at widths
+one, two and four with both F32 and source BF16. At width one, planned and
+captured workspace sizes matched at 1,741,056 bytes for F32 and 35,286,272
+bytes for BF16. The fixture also exercised changed-input replay against eager
+results. CUDA audio graph selection remained opt-in.
+
+On the same GB10, the single-page invoice HTTP comparison against the
+pre-cutover native server improved median/p95 from 341.95/343.90 ms to
+299.97/301.23 ms. The median improved 12.3%, with all responses matching.
+Control medians were 341.33/340.34 ms for the old binary and 299.89/299.72
+ms for the candidate. In the independent native/vLLM/vLLM/native run,
+each engine returned the same complete text across 24 timed requests.
+Native median/p95 was 299.67/300.95 ms and vLLM was 235.78/238.40 ms.
+Native remained 27.1% slower at median on this workload.
+
+The same revision passed all 36 M4 Max build steps. The focused suite
+passed 130 checks and skipped four CUDA checks. Model-isolated serving
+compared exact response content and verified backend selection for 17/17
+Metal and 14/14 native CPU cases against the retained pre-cutover binary.
+The GB10 CUDA server independently matched 17/17 frozen HTTP references.
+On Metal the warmed invoice median/p95 improved from 382.34/404.68 ms to
+331.60/338.77 ms. Both same-binary control arms passed the existing 5%
+median and 10% p95 stability gates.
