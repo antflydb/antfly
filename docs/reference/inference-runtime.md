@@ -46,8 +46,9 @@ requests to reach the scheduler. Public `max_items_per_request: 1` does not
 prevent batching independent callers.
 
 On Ampere-or-newer CUDA devices, LightOn's automatic kernel policy uses split
-paged decode attention and tensor-core prefill for the two supported checkpoint
-geometries. Unsupported layouts retain the existing CUDA path. Explicit
+paged decode attention. Single-stream 0.8B page prefill uses cooperative F32
+accumulation to preserve close first-token rankings on scans. The 4B reader
+uses the tensor-core prefill route for its supported geometry. Explicit
 `ANTFLY_INFERENCE_CUDA_TURBOQUANT_SPLIT_ATTENTION=0` and
 `ANTFLY_INFERENCE_CUDA_GQA_PREFILL_PROFILE=off` disable the respective selections.
 These choices do not raise memory or request ceilings. Decoder row batching is
