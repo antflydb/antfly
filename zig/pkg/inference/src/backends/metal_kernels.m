@@ -1955,6 +1955,7 @@ typedef struct termite_metal_decode_runtime {
     uint64_t gated_delta_strict_columns4_calls;
     bool sum_rms_rows_seen;
     bool batched_long_paged_attention_seen;
+    bool strided_mrope_seen;
     BOOL lightonocr3_projections_enabled;
     BOOL lightonocr3_local_initialization_attempted;
     bool lighton_vision_mpp_required;
@@ -18537,11 +18538,13 @@ static NSString *termite_metal_shader_source(void) {
            "    if (gid >= total) return;\n"
            "    uint chunk = gid / p.head_dim;\n"
            "    uint d = gid - chunk * p.head_dim;\n"
-           "    uint half_dim = p.head_dim / 2u;\n"
+           "    uint rotary_dim = p.mode == 2u ? 2u * (p.section_t + p.section_h + p.section_w) : p.head_dim;\n"
+           "    if (d >= rotary_dim) { output[gid] = input[gid]; return; }\n"
+           "    uint half_dim = rotary_dim / 2u;\n"
            "    uint pair = d < half_dim ? d : d - half_dim;\n"
            "    uint axis = 0u;\n"
            "    uint local_pair = pair;\n"
-           "    uint exponent_dim = p.head_dim;\n"
+           "    uint exponent_dim = rotary_dim;\n"
            "    if (p.mode == 1u) {\n"
            "        uint pairs_per_axis = half_dim / 2u;\n"
            "        uint4 rotary_pair=antfly_rotary_pair_indices<false,true>(pair,pairs_per_axis);\n"
@@ -38068,12 +38071,11 @@ int termite_metal_decode_runtime_apply_mrope_device(
 ) {
     if (runtime == NULL || input_handle == NULL || positions == NULL || output_handle == NULL) return -1;
     if (runtime->mrope_pipeline == nil) return -2;
-    if (total_chunks == 0 || token_count == 0 || head_dim == 0 || (head_dim & 1u) != 0u) return -3;
-    if (total_chunks % token_count != 0 ||
-        section_t + section_h + section_w != head_dim / 2u) return -4;
-    if (total_chunks > UINT32_MAX || token_count > UINT32_MAX || head_dim > UINT32_MAX ||
-        section_t > UINT32_MAX || section_h > UINT32_MAX || section_w > UINT32_MAX ||
-        total_chunks / token_count > UINT32_MAX) return -5;
+    if (!total_chunks || !token_count || !head_dim || total_chunks % token_count != 0) return -3;
+    if (head_dim > UINT32_MAX || total_chunks > UINT32_MAX / head_dim ||
+        section_t > UINT32_MAX || section_h > UINT32_MAX || section_w > UINT32_MAX) return -5;
+    const uint64_t rotary_dim = 2 * ((uint64_t)section_t + section_h + section_w);
+    if (!rotary_dim || rotary_dim > head_dim) return -4;
     if (token_count > SIZE_MAX / 3u || 3u * token_count > SIZE_MAX / sizeof(uint32_t) ||
         total_chunks > SIZE_MAX / head_dim || total_chunks * head_dim > SIZE_MAX / sizeof(float)) return -6;
     @autoreleasepool {
@@ -38094,7 +38096,7 @@ int termite_metal_decode_runtime_apply_mrope_device(
             .section_t = (uint32_t)section_t,
             .section_h = (uint32_t)section_h,
             .section_w = (uint32_t)section_w,
-            .mode = 0,
+            .mode = rotary_dim == head_dim ? 0u : 2u,
             .theta = theta,
             .freq_scale = freq_scale,
         };
@@ -38122,7 +38124,14 @@ int termite_metal_decode_runtime_apply_mrope_device(
         const size_t total_values = total_chunks * head_dim;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total_values, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->mrope_pipeline, total_values), 1, 1));
         termite_metal_end_scoped_compute_encoder(encoder, encoder_owned);
-        return termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+        const int status = termite_metal_decode_runtime_finish_command_buffer(command_buffer, frame_owned, -12);
+        if (status == 0 && params.mode == 2u && !runtime->strided_mrope_seen) {
+            runtime->strided_mrope_seen = true;
+            if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+                fprintf(stderr, "LIGHTONOCR3 strided_mrope=1 tokens=%zu heads=%zu head_dim=%zu rotary_dim=%u\n",
+                        token_count, total_chunks / token_count, head_dim, (uint32_t)rotary_dim);
+        }
+        return status;
     }
 }
 

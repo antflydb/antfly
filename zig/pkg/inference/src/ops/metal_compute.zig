@@ -27093,10 +27093,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const input_buf = toBuf(input);
         if (input_buf.quantized_storage != null) return error.UnsupportedTensorType;
-        if (token_count == 0 or head_dim == 0 or head_dim % 2 != 0) return error.InvalidRoPEInput;
-        const section_total = @as(usize, sections[0]) + @as(usize, sections[1]) + @as(usize, sections[2]);
-        if (section_total != head_dim / 2) return error.InvalidRoPEInput;
-        if (positions.len != 3 * token_count) return error.InvalidRoPEInput;
+        const pairs = @as(u64, sections[0]) + sections[1] + sections[2];
+        if (token_count == 0 or pairs == 0 or pairs * 2 > head_dim) return error.InvalidRoPEInput;
+        if (positions.len != try std.math.mul(usize, 3, token_count)) return error.InvalidRoPEInput;
         const input_len = bufElemCount(input_buf);
         if (input_len == 0 or input_len % head_dim != 0) return error.InvalidRoPEInput;
         if ((input_len / head_dim) % token_count != 0) return error.InvalidRoPEInput;
@@ -27107,6 +27106,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         // a hidden host implementation.
         var input_mt = try self.ownedDeviceMetalTensorFromCt(input);
         defer self.retireTemporaryWorkspaceValue(&input_mt);
+        if (pairs * 2 < head_dim) {
+            const dims = input_mt.shape();
+            if (dims.len != 2 or dims[0] != token_count or dims[1] <= 0 or
+                try std.math.mul(usize, token_count, @intCast(dims[1])) != input_mt.elemCount()) return error.InvalidRoPEInput;
+        }
         const result = (try metal_runtime.decoderRuntimeApplyMrope(self.provider_impl, .{
             .input = input_mt,
             .token_count = token_count,
@@ -43802,6 +43806,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         vt.rmsNormHeadsRope = rmsNormHeadsRopeOp;
         vt.rope = ropeOp;
         vt.mrope = mropeOp;
+        vt.mrope_strided_prefix = true;
         vt.visionRope = visionRopeOp;
         vt.embeddingHeadPrepare = embeddingHeadPrepareOp;
         vt.visionNormRope = visionNormRopeOp;
@@ -54293,11 +54298,24 @@ test "LightOnOCR3 Metal partial M-RoPE preserves unrotated head channels" {
     const device = try compute.ownedDeviceMetalTensorFromCt(host);
     const tensor = try compute.ctFromOwnedMetalTensor(device);
     defer cb.free(tensor);
+    // Exercise the original composition on the same GPU and tensor. Its full-head
+    // operation rotates the compact prefix independently of the physical stride.
+    var composed_vtable = cb.vtable.*;
+    composed_vtable.mrope_strided_prefix = false;
+    var composed = cb;
+    composed.vtable = &composed_vtable;
+    const control = (try composed.partialMrope(tensor, tokens, heads, dim, 10000000, 1, &positions, .{ 11, 11, 10 })) orelse return error.UnexpectedNull;
+    defer composed.free(control);
+    const reference = try composed.toFloat32(control, allocator);
+    defer allocator.free(reference);
+    try std.testing.expectError(error.InvalidRoPEInput, cb.mrope(tensor, tokens, dim, 10000000, 1, &positions, .{ 11, 11, 10 }));
+    try std.testing.expectError(error.InvalidRoPEInput, cb.partialMrope(tensor, tokens, heads + 1, dim, 10000000, 1, &positions, .{ 11, 11, 10 }));
     const output = (try cb.partialMrope(tensor, tokens, heads, dim, 10000000, 1, &positions, .{ 11, 11, 10 })) orelse return error.UnexpectedNull;
     defer cb.free(output);
     try std.testing.expect(MetalCompute.debugHasDeviceTensor(&cb, output));
     const values = try cb.toFloat32(output, allocator);
     defer allocator.free(values);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(values));
     for (0..tokens) |token| {
         for (0..heads) |head| {
             const offset = (token * heads + head) * dim;

@@ -3777,6 +3777,9 @@ pub const ComputeBackend = struct {
         /// Returns null when the backend has no strict device implementation.
         mrope: ?*const fn (ctx: *anyopaque, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) anyerror!?CT = null,
 
+        /// The same device op accepts physical heads wider than their rotary prefix.
+        mrope_strided_prefix: bool = false,
+
         /// Qwen3-VL vision RoPE. `positions` is axis-major [height][width].
         /// Each axis owns half of the rotary frequencies in every head.
         embeddingHeadPrepare: ?*const fn (ctx: *anyopaque, input: CT, weight: ?CT, gather: ?CT, params: EmbeddingHeadParams) anyerror!CT = null,
@@ -6185,6 +6188,7 @@ pub const ComputeBackend = struct {
 
     pub fn mrope(self: *const ComputeBackend, input: CT, token_count: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) !?CT {
         const op = self.vtable.mrope orelse return null;
+        if (self.vtable.mrope_strided_prefix and rotaryPrefixWidth(sections) != head_dim) return error.InvalidRoPEInput;
         return op(self.ptr, input, token_count, head_dim, theta, freq_scale, positions, sections);
     }
 
@@ -6205,13 +6209,24 @@ pub const ComputeBackend = struct {
         return .{ .query = query, .gate = gate };
     }
 
-    /// Rotate a prefix of each head using the existing device M-RoPE kernel.
-    /// Slicing per-head views preserves the unrotated tail without changing
-    /// the kernel ABI or downloading decoder tensors to the host.
+    fn rotaryPrefixWidth(sections: [3]u32) u64 {
+        return 2 * (@as(u64, sections[0]) + sections[1] + sections[2]);
+    }
+
+    /// Physical head stride and rotary frequency width are independent. Backends
+    /// with a strided kernel can rotate and preserve the tail in one dispatch.
     pub fn partialMrope(self: *const ComputeBackend, input: CT, token_count: usize, heads: usize, head_dim: usize, theta: f32, freq_scale: f32, positions: []const u32, sections: [3]u32) !?CT {
-        const rotary_dim = 2 * (@as(usize, sections[0]) + sections[1] + sections[2]);
+        const rotary_dim = std.math.cast(usize, rotaryPrefixWidth(sections)) orelse return error.InvalidRoPEInput;
         if (rotary_dim == 0 or rotary_dim > head_dim) return error.InvalidRoPEInput;
         if (rotary_dim == head_dim) return self.mrope(input, token_count, head_dim, theta, freq_scale, positions, sections);
+        if (self.vtable.mrope_strided_prefix) {
+            const op = self.vtable.mrope orelse return null;
+            const width = try std.math.mul(usize, heads, head_dim);
+            if (token_count == 0 or heads == 0 or token_count > std.math.maxInt(i32) or width > std.math.maxInt(i32)) return error.InvalidRoPEInput;
+            const shaped = (try self.reshape2d(input, token_count, width)) orelse return error.UnsupportedOperation;
+            defer self.free(shaped);
+            return op(self.ptr, shaped, token_count, head_dim, theta, freq_scale, positions, sections);
+        }
         const rows = try std.math.mul(usize, token_count, heads);
         const per_head = (try self.reshape2d(input, rows, head_dim)) orelse return error.UnsupportedOperation;
         defer self.free(per_head);

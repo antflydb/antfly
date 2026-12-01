@@ -3292,10 +3292,8 @@ pub fn decoderRuntimeSegmentAttentionGroupedF32Device(self: anytype, q: MetalTen
 pub fn decoderRuntimeApplyMrope(self: anytype, request: anytype) !?MetalTensor {
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
-    if (request.token_count == 0 or request.head_dim == 0 or request.head_dim % 2 != 0) return null;
-    const section_total = std.math.add(usize, @intCast(request.sections[0]), @intCast(request.sections[1])) catch return null;
-    const all_sections = std.math.add(usize, section_total, @intCast(request.sections[2])) catch return null;
-    if (all_sections != request.head_dim / 2) return null;
+    const pairs = @as(u64, request.sections[0]) + @as(u64, request.sections[1]) + @as(u64, request.sections[2]);
+    if (request.token_count == 0 or pairs == 0 or pairs * 2 > request.head_dim) return null;
     const position_count = std.math.mul(usize, request.token_count, 3) catch return null;
     if (request.positions.len != position_count) return null;
     const total_values = request.input.elemCount();
@@ -3303,7 +3301,7 @@ pub fn decoderRuntimeApplyMrope(self: anytype, request: anytype) !?MetalTensor {
     const total_chunks = total_values / request.head_dim;
     if (total_chunks % request.token_count != 0) return null;
 
-    if (!request.input.isDevice()) return null;
+    if (!request.input.isDevice() or request.input.dtype != .f32 or total_values > std.math.maxInt(u32)) return null;
     var output = try MetalTensor.deviceAllocate(runtime, total_values * @sizeOf(f32), .private, request.input.shape());
     errdefer output.deinit();
     const device_rc = termite_metal_decode_runtime_apply_mrope_device(
