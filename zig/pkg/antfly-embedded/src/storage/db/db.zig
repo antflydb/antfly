@@ -33194,6 +33194,21 @@ pub const DB = struct {
         try ticket.wait();
     }
 
+    pub fn sealReplicatedDagSource(self: *DB, txn_id: types.TxnId, owner: transactions_mod.ExternalDecisionOwner, commit_version: u64, identity: OrderedApplyReceipt) !void {
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        if (commit_version == 0) return error.InvalidBatchRequest;
+        try owner.validate();
+        var scratch = std.heap.ArenaAllocator.init(self.alloc);
+        defer scratch.deinit();
+        const Clock = struct {
+            fn now(_: *anyopaque) u64 {
+                return 0;
+            }
+        };
+        var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = Clock.now } };
+        _ = try local_mutation.sealPreparedTransactionDagSource(self, txn_id, commit_version, scratch.allocator(), &budget, identity, owner);
+    }
+
     const NativeAtomicExecution = struct {
         snapshot_owner: *snapshot_admission_mod.SnapshotAdmission.MutationLease,
         snapshot_parent: ?*const snapshot_admission_mod.SnapshotAdmission.MutationLease,
@@ -174454,9 +174469,9 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
         var preview_arena = std.heap.ArenaAllocator.init(a);
         defer preview_arena.deinit();
         const receipt: OrderedApplyReceipt = .{ .term = 1, .index = 1 };
-        const preview = (try local_mutation.sealPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget, receipt)).?;
+        const preview = (try local_mutation.sealPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget, receipt, null)).?;
         try std.testing.expectEqualDeep(receipt, (try db.orderedApplyReceipt()).?);
-        try std.testing.expect((try local_mutation.sealPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget, receipt)) == null);
+        try std.testing.expect((try local_mutation.sealPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget, receipt, null)) == null);
         try std.testing.expectEqual(@as(usize, 0), preview.changes.len);
         var read = try db.core.store.beginReadTxn();
         defer read.abort();

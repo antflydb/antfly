@@ -10704,6 +10704,17 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer resolve_parsed.deinit(alloc);
     try std.testing.expectEqualDeep(acceptances, resolve_parsed.req.transaction.?.resolve.dag_source_acceptances);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, resolve_wire));
+    const seal_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .prepare = .{
+        .txn_id = id,
+        .topology_epoch = 9,
+        .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+        .dag_source_seal_version = 20,
+    } } });
+    defer alloc.free(seal_wire);
+    var seal_parsed = try batch.parseInternalBatchRequest(alloc, seal_wire);
+    defer seal_parsed.deinit(alloc);
+    try std.testing.expectEqual(@as(?u64, 20), seal_parsed.req.transaction.?.prepare.dag_source_seal_version);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, seal_wire));
 }
 
 test "distributed txn document revision begin preserves routed adoption and refuses downgrade" {

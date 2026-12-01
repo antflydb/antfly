@@ -197,6 +197,16 @@ pub fn applyReplicatedTransactionMutationInternal(
                 );
         },
         .prepare => |prepare| {
+            if (prepare.dag_source_seal_version) |version| {
+                const entry = raft_entry orelse return error.OrderedApplyRequired;
+                const owner = prepare.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+                if (prepare.external_activation or prepare.completion_owner != null or prepare.replication_source_permit != null or
+                    prepare.publication_capture != null or prepare.document_revision_handoff != null or prepare.dag_domains.len != 0 or
+                    req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
+                    req.range_guards.len != 0 or req.prepared_enrichments_json != null or req.restore_staging_scope != null)
+                    return error.InvalidBatchRequest;
+                return db.sealReplicatedDagSource(prepare.txn_id, owner, version, entry);
+            }
             if (prepare.replication_source_permit != null and raft_entry == null) return error.UnsupportedReplicationParticipant;
             var intents = try db_mod.types.TransactionIntentRequest.fromBatch(req);
             if (prepare.completion_owner != null) {

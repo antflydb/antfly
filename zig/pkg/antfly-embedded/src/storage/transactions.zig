@@ -3004,7 +3004,7 @@ pub const TxnManager = struct {
 
     /// Seal a preview while the DB apply fence still pins its physical
     /// preimages. Check the revision again in the accepting writer.
-    pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair) !void {
+    pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair, owner: ?ExternalDecisionOwner) !void {
         var writer = try self.store.beginBatch();
         errdefer writer.abort();
         const raw = try writer.get(&makeRecordKey(source.transaction));
@@ -3012,6 +3012,10 @@ pub const TxnManager = struct {
         if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved or
             record.intent_revision != expected_revision)
             return error.IntentSnapshotChanged;
+        if (owner) |expected| {
+            const actual = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+            if (!actual.eql(expected) or record.external_commit_started) return error.ExternalTransactionDecisionChanged;
+        }
         const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
         try source.stage(self.alloc, &writer);
         if (marker) |entry| try writer.put(entry.key, entry.value);

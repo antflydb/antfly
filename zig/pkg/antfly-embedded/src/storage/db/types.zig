@@ -236,6 +236,7 @@ pub const TransactionMutation = union(enum) {
         source_checkpoint_receipts: bool = false,
     },
     prepare: struct {
+        dag_source_seal_version: ?u64 = null,
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         document_revision_handoff: ?@import("../document_revision_reservation.zig").Handoff = null,
         publication_capture: ?@import("../../system_catalog/logical_replication_capture.zig").Demand = null,

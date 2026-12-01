@@ -17325,7 +17325,7 @@ pub const DataServer = struct {
         if (req.dag_source_fence != null) return true;
         if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
         if (req.transaction) |txn| switch (txn) {
-            .prepare => |prepare| return prepare.dag_domains.len != 0,
+            .prepare => |prepare| return prepare.dag_domains.len != 0 or prepare.dag_source_seal_version != null,
             .resolve => |resolve| return resolve.dag_source_acceptances.len != 0,
             else => {},
         };

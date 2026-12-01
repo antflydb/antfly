@@ -1414,6 +1414,7 @@ pub const BatchExecutionOptions = struct {
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
 pub const DagSourcePreview = struct {
+    owner: ?transactions_mod.ExternalDecisionOwner,
     ordered_receipt: ?OrderedApplyReceipt = null,
     already_applied: *bool,
     scratch: std.mem.Allocator,
