@@ -323,6 +323,10 @@ pub const Capture = struct {
         if (!std.mem.eql(u8, &actual.namespace, &prepared.namespace) or
             !std.mem.eql(u8, &actual.digest, &prepared.digest))
             return error.GraphConstraintAttemptConflict;
+        if (prepared.authority_binding_digest) |expected| {
+            const current = try actual.authorityBindingDigest();
+            if (!std.mem.eql(u8, &expected, &current)) return error.GraphConstraintOwnerChanged;
+        }
     }
 
     const OrderedClock = struct {

@@ -299,10 +299,23 @@ pub const PreparedSource = struct {
         transaction: authority.TransactionId,
         namespace: [24]u8,
         digest: authority.Digest,
+        authority_binding_digest: ?authority.Digest = null,
     };
 
     pub fn image(self: PreparedSource) Image {
         return .{ .transaction = self.transaction, .namespace = self.namespace, .digest = self.digest };
+    }
+
+    pub fn authorityBindingDigest(self: PreparedSource) !authority.Digest {
+        var hash = std.crypto.hash.sha2.Sha256.init(.{});
+        hash.update("antfly/dag-source-authority-bindings/v1");
+        hash.update(&self.digest);
+        for (self.changes) |change| {
+            const namespace = change.authority_namespace orelse return error.GraphConstraintNotReady;
+            hash.update(&change.domain);
+            hash.update(&namespace);
+        }
+        return hash.finalResult();
     }
 
     const Vote = @import("../transactions.zig").DagDomainPrepare;

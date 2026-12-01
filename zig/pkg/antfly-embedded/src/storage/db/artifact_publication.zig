@@ -1506,9 +1506,11 @@ pub const PreparedEffects = struct {
             return error.GraphConstraintAttemptConflict;
         if (txn.artifact_inputs.dag_expected_source != null) return error.GraphConstraintAttemptConflict;
         try source.requireAcceptances(txn, acceptances);
+        var image = source.image();
+        image.authority_binding_digest = try source.authorityBindingDigest();
         try self.bindDagPublication(txn, command);
         if (txn.artifact_inputs.dag_publication == null) return error.GraphConstraintNotReady;
-        txn.artifact_inputs.dag_expected_source = source.image();
+        txn.artifact_inputs.dag_expected_source = image;
     }
 
     pub fn deinit(self: *@This()) void {
