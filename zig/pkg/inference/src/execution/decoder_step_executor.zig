@@ -565,6 +565,20 @@ pub const Executor = struct {
         return .{ .logits = null, .greedy_tokens = first, .second_greedy_tokens = rest, .max_query_seq_len = 1 };
     }
 
+    fn greedyDecodeSteps(claimed: []const runtime.scheduler.native_generate.StepItem, width: u8) usize {
+        if (claimed.len == 0) return 0;
+        var steps = std.math.clamp(@as(usize, width), 2, max_gpu_token_burst_width);
+        for (claimed) |item| {
+            if (item.phase != .decode or item.query_sequence_len != 1) return 0;
+            const work: *const PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
+            // The first token was already claimed independently of later page
+            // capacity. A non-continuing row cannot lend a second reservation.
+            if (work.remaining_tokens == 0) return 0;
+            steps = if (work.continuation_context == null) 1 else @min(steps, work.remaining_tokens);
+        }
+        return steps;
+    }
+
     fn tryLightOnCudaTokenBurst(
         self: *Executor,
         claimed: []const runtime.scheduler.native_generate.StepItem,
@@ -574,27 +588,18 @@ pub const Executor = struct {
     ) !?StepForwardResult {
         if (!self.gpu_token_burst_lighton_decode or self.access.mutex == null) return null;
 
-        var steps: usize = std.math.clamp(@as(usize, self.gpu_token_burst_width), 2, max_gpu_token_burst_width);
-        const eligible = eligible: {
-            for (claimed) |item| {
-                const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
-                if (work.continuation_context == null or work.remaining_tokens < 2) break :eligible false;
-                steps = @min(steps, work.remaining_tokens);
-            }
-            break :eligible true;
-        };
-        if (eligible) {
-            const embedding = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
-            defer self.context.cb.free(embedding);
-            const head = try gpt_arch.getLmHeadWeight(self.context.cb, self.context.gpt_config.*);
-            defer self.context.cb.free(head);
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.beginLightOnTokenBurst(self.context.cb, embedding, claimed.len, steps, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds())) |prepared| {
-                var burst = prepared;
-                defer burst.deinit();
-                // No fallback is permitted after this first forward
-                // has changed any independent recurrent/KV state.
-                return try self.finishLightOnCudaTokenBurst(claimed, items, input_ids, first_context, head, &burst);
-            }
+        const steps = greedyDecodeSteps(claimed, self.gpu_token_burst_width);
+        if (steps == 0 or (steps == 1 and (claimed.len < 2 or self.lighton_cuda_execution_id == 0))) return null;
+        const embedding = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
+        defer self.context.cb.free(embedding);
+        const head = try gpt_arch.getLmHeadWeight(self.context.cb, self.context.gpt_config.*);
+        defer self.context.cb.free(head);
+        if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.beginLightOnTokenBurst(self.context.cb, embedding, claimed.len, steps, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds())) |prepared| {
+            var burst = prepared;
+            defer burst.deinit();
+            // No fallback is permitted after the first forward has changed
+            // the independent recurrent/KV state of any claimed page.
+            return try self.finishLightOnCudaTokenBurst(claimed, items, input_ids, first_context, head, &burst);
         }
 
         return null;
@@ -621,8 +626,8 @@ pub const Executor = struct {
         };
         const first = try self.context.allocator.alloc(u32, claimed.len);
         errdefer self.context.allocator.free(first);
-        const rest = try self.context.allocator.alloc(u32, (burst.steps - 1) * claimed.len);
-        errdefer self.context.allocator.free(rest);
+        const rest = if (burst.steps > 1) try self.context.allocator.alloc(u32, (burst.steps - 1) * claimed.len) else null;
+        errdefer if (rest) |extra| self.context.allocator.free(extra);
         const wide = claimed.len > 64;
         var recurrent_groups: usize = 0;
         var recurrent_rows: usize = 0;
@@ -681,8 +686,10 @@ pub const Executor = struct {
         try self.readLightOnCudaBurst(burst, host[0 .. burst.steps * claimed.len]);
         try self.context.cb.checkExecutionControl();
         @memcpy(first, host[0..claimed.len]);
-        @memcpy(rest, host[claimed.len .. burst.steps * claimed.len]);
-        burst.noteCompleted();
+        if (rest) |extra| {
+            @memcpy(extra, host[claimed.len .. burst.steps * claimed.len]);
+            burst.noteCompleted();
+        }
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3")) {
             std.debug.print("LIGHTONOCR3 cuda_token_burst_rows={d} steps={d}\n", .{ claimed.len, burst.steps });
             if (wide) {
@@ -740,15 +747,21 @@ pub const Executor = struct {
     /// Mixed prefix/decode choices use the same independently owned token
     /// bank and cancellation-safe pinned readback as multi-token decoding.
     /// The scheduler retains all claimed pages until this forward publishes.
-    fn tryReadLightOnCudaPackedChoices(self: *Executor, logits: ops.CT, rows: usize) !?[]u32 {
+    fn tryProjectLightOnCudaPackedChoices(self: *Executor, hidden: ops.CT, head: ops.CT, borrowed_embedding: ?ops.CT, rows: usize, batched: bool) !?[]u32 {
         if (comptime !build_options.enable_cuda) return null;
         if (!self.gpu_token_burst_lighton_decode or self.access.mutex == null or self.lighton_cuda_execution_id == 0) return null;
         const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
-        const embedding = try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
-        defer self.context.cb.free(embedding);
+        const embedding = borrowed_embedding orelse try gpt_arch.getEmbeddingWeight(self.context.cb, self.context.gpt_config.*);
+        defer if (borrowed_embedding == null) self.context.cb.free(embedding);
         var choices = (try C.beginLightOnTokenBurst(self.context.cb, embedding, rows, 1, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds())) orelse return null;
         defer choices.deinit();
-        try choices.argmax(logits, 0);
+        if (batched) {
+            try choices.projectArgmax(hidden, head, 0);
+        } else {
+            const logits = try self.context.cb.linearNoBias(hidden, head, rows, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
+            defer self.context.cb.free(logits);
+            try choices.argmax(logits, 0);
+        }
         const output = try self.context.allocator.alloc(u32, rows);
         errdefer self.context.allocator.free(output);
         try self.readLightOnCudaBurst(&choices, output);
@@ -786,6 +799,13 @@ pub const Executor = struct {
         const C = @import("../ops/cuda/cuda_compute.zig").CudaCompute;
         if (!C.lightOnDecodeGraphEnabled(self.context.cb) or !C.supportsBoundedDecodeGraphRows(claimed.len) or first_context.mrope_positions == null)
             return self.tryOrderedLightOnCudaDecodeGraph(claimed, items, input_ids, first_context);
+        // The captured program always produces two tokens. A terminal row
+        // can share one eager step with its peers without canonical reordering
+        // or rebuilding a graph key and KV bindings that cannot be replayed.
+        if (greedyDecodeSteps(claimed, 2) < 2) {
+            self.lighton_graph_attempts += 1;
+            return self.declineLightOnGraph(.unsupported_lane_state);
+        }
         std.debug.assert(items.len == claimed.len and input_ids.len == claimed.len);
         var sequences: [graph.max_rows]u64 = undefined;
         var order: [graph.max_rows]usize = undefined;
@@ -1423,6 +1443,17 @@ pub const Executor = struct {
             }
             try cb.decoderRuntimeSetActiveFrameRegime(.decode);
         }
+        // A device-greedy CUDA packet only publishes token IDs. Its burst
+        // owner selects the admitted fused head or performs dense projection
+        // and suppression on the same stream. Host-sampled rows still need
+        // the actual F32 vocabulary buffers below.
+        if (cuda_packed and gpu_choices and host_rows == 0) {
+            if (try self.tryProjectLightOnCudaPackedChoices(last.tensor, head, embedding_weight, head_rows.count, claimed.len > 1)) |compact| {
+                const choices = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
+                errdefer a.free(choices);
+                return .{ .logits = try a.alloc(f32, 0), .packed_greedy_tokens = choices, .prefix_logits_layout = prefix_logits_layout, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease, .host_loan = host_loan };
+            }
+        }
         const logits = try cb.linearNoBias(last.tensor, head, head_rows.count, cfg.hidden_size, cfg.vocab_size);
         defer cb.free(logits);
         // Gather prefix logits before argmax closes the borrowed frame. Only
@@ -1441,7 +1472,7 @@ pub const Executor = struct {
         var tokens: ?[]u32 = null;
         errdefer if (tokens) |choices| a.free(choices);
         if (comptime build_options.enable_metal) {
-            if (gpu_choices) {
+            if (gpu_choices and !cuda_packed) {
                 try @import("../ops/metal_compute.zig").MetalCompute.ensureFrameArgmaxScope(cb);
                 tokens = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, claimed.len, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
                 if (cb.decoderRuntimeHasActiveFrame()) return error.ResidentImageOperationUnavailable;
@@ -1452,17 +1483,8 @@ pub const Executor = struct {
         if (cuda_packed and gpu_choices) {
             // Greedy prefix and decode rows share the existing suppressed
             // device argmax. Sampled prefixes retain admitted F32 logits.
-            const compact = blk: {
-                if (host_rows == 0) if (try self.tryReadLightOnCudaPackedChoices(logits, head_rows.count)) |choices| break :blk choices;
-                break :blk try cb.argmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
-            };
-            if (head_rows.count == claimed.len) {
-                tokens = compact;
-                if (compact.len != claimed.len) return error.InvalidBatchDecodeState;
-            } else {
-                defer a.free(compact);
-                tokens = try head_rows.scatter(a, compact, cfg.vocab_size);
-            }
+            const compact = try cb.argmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
+            tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
         }
         // A fully device-greedy packet has no vocabulary rows for the CPU.
         // Keep an owned empty slice for the existing publication contract;
@@ -1552,10 +1574,15 @@ pub const Executor = struct {
         }
         const phase_timer = @import("antfly_readers").pipeline_metrics.start(if (has_prefill and has_decode) .mixed_step else if (has_prefill) .prefill else .decode);
         defer phase_timer.finish();
+        // Canonical reader epochs own the CUDA execution lifetime too. Requiring
+        // the diagnostic flag here silently downloaded full vocabulary logits
+        // instead of selecting greedy tokens on the device for those epochs.
+        const cuda_lighton = self.context.cb.kind() == .cuda and self.graph_cache == null and self.context.compiled_partition_backend == null and self.context.gpt_config.hasQwen35VisionArchitectureContract() and
+            (self.lighton_cuda_execution_id != 0 or platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_BATCH")) and @import("../architectures/qwen35_execution.zig").cudaCoreEnabled();
         var prepare_cuda_matmul = false;
         if (comptime build_options.enable_cuda) {
             if (self.lighton_cuda_execution_id != 0) {
-                var pure_decode = claimed.len >= 2 and claimed.len <= (if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128")) @as(usize, 128) else 64);
+                var pure_decode = (claimed.len >= 2 or (claimed.len == 1 and cuda_lighton)) and claimed.len <= (if (platform.env.getenvBool("ANTFLY_LIGHTONOCR3_PHYSICAL128")) @as(usize, 128) else 64);
                 for (claimed) |item| {
                     pure_decode = pure_decode and item.phase == .decode and item.query_sequence_len == 1;
                     if (item.phase == .decode) {
@@ -1577,11 +1604,6 @@ pub const Executor = struct {
         if (comptime build_options.enable_cuda) if (prepare_cuda_matmul)
             try @import("../ops/cuda/cuda_compute.zig").CudaCompute.prepareLightOnMatmulFrame(self.context.cb);
         if (self.packedQwenStepSelected(claimed)) return self.forwardPackedScheduledQwenStep(claimed);
-        // Canonical reader epochs own the CUDA execution lifetime too. Requiring
-        // the diagnostic flag here silently downloaded full vocabulary logits
-        // instead of selecting greedy tokens on the device for those epochs.
-        const cuda_lighton = self.context.cb.kind() == .cuda and self.graph_cache == null and self.context.compiled_partition_backend == null and self.context.gpt_config.hasQwen35VisionArchitectureContract() and
-            (self.lighton_cuda_execution_id != 0 or platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_BATCH")) and @import("../architectures/qwen35_execution.zig").cudaCoreEnabled();
         const prepared_decode = self.context.gpt_config.hasQwen35VisionArchitectureContract() and claimed.len <= 64 and
             platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_DECODE_WORKSPACE", self.prepared_lighton_decode or cuda_lighton) and blk: {
             for (claimed) |item| if (item.phase != .decode or item.query_sequence_len != 1) break :blk false;
@@ -1715,17 +1737,13 @@ pub const Executor = struct {
                     const head = try self.graphWeight("lm_head.weight");
                     defer self.context.cb.free(head);
                     var burst_slot: ?usize = null;
-                    var burst_steps: usize = std.math.clamp(@as(usize, self.gpu_token_burst_width), 2, max_gpu_token_burst_width);
-                    if (self.gpu_token_burst_lighton_decode and self.single_frame_lighton_decode and
+                    const burst_steps = if (self.gpu_token_burst_lighton_decode and self.single_frame_lighton_decode and
                         !self.gpu_greedy_stream_lighton_decode and self.access.mutex != null and
-                        M.lightOnPreparedStreamReady(self.context.cb, self.context.gpt_config.*, claimed.len) and eligible: {
-                        for (claimed) |item| {
-                            const work: *PendingDecodeBatchWork = @ptrCast(@alignCast(item.work_ptr));
-                            if (work.continuation_context == null or work.remaining_tokens < 2) break :eligible false;
-                            burst_steps = @min(burst_steps, work.remaining_tokens);
-                        }
-                        break :eligible true;
-                    }) {
+                        M.lightOnPreparedStreamReady(self.context.cb, self.context.gpt_config.*, claimed.len))
+                        greedyDecodeSteps(claimed, self.gpu_token_burst_width)
+                    else
+                        0;
+                    if (burst_steps >= 2) {
                         const embedding = try self.graphWeight("model.embed_tokens.weight");
                         defer self.context.cb.free(embedding);
                         burst_slot = try M.lightOnBurstEmbeddingSlot(self.context.cb, embedding, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
@@ -2051,6 +2069,29 @@ fn checkSharedNativeCohort(actual: ComputeBackend, reference: ComputeBackend) !v
 test "actual Native shared prefill cohort publishes exact model-owned participants before task publication" {
     const helper = @import("../ops/media_residency_test.zig");
     try helper.onNative(@import("testing/decoder.zig").populate, checkSharedNativeCohort);
+}
+
+test "mixed length greedy decoder claims share the last device step without reserving another token" {
+    var state: NativeDecodeState = undefined;
+    var sequence: u8 = 0;
+    var work = [_]PendingDecodeBatchWork{
+        .{ .allocator = std.testing.allocator, .decode_state = &state, .token_id = 2, .seq_len = 8, .remaining_tokens = 32, .continuation_context = &sequence },
+        .{ .allocator = std.testing.allocator, .decode_state = &state, .token_id = 3, .seq_len = 7, .remaining_tokens = 3, .continuation_context = &sequence },
+    };
+    var claimed = [_]runtime.scheduler.native_generate.StepItem{
+        .{ .work_ptr = &work[0], .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 8, .kv_sequence_len = 8, .kv_position_offset = 0 },
+        .{ .work_ptr = &work[1], .phase = .decode, .query_sequence_len = 1, .total_sequence_len = 7, .kv_sequence_len = 7, .kv_position_offset = 0 },
+    };
+    try std.testing.expectEqual(@as(usize, 3), Executor.greedyDecodeSteps(&claimed, 4));
+    work[1].remaining_tokens = 1;
+    try std.testing.expectEqual(@as(usize, 1), Executor.greedyDecodeSteps(&claimed, 4));
+    work[1].remaining_tokens = 8;
+    work[1].continuation_context = null;
+    try std.testing.expectEqual(@as(usize, 1), Executor.greedyDecodeSteps(&claimed, 4));
+    work[0].remaining_tokens = 0;
+    try std.testing.expectEqual(@as(usize, 0), Executor.greedyDecodeSteps(&claimed, 4));
+    claimed[0].phase = .prefill;
+    try std.testing.expectEqual(@as(usize, 0), Executor.greedyDecodeSteps(&claimed, 4));
 }
 
 test "bounded CUDA decoder reports missing lane ownership before backend access" {

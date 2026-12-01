@@ -346,19 +346,19 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     const head_count: usize = config.vision_num_attention_heads;
     const deepstack_count: usize = config.vision_deepstack_visual_indexes_len;
 
-    // Host peak: decoded RGB, normalized and merge-major patch copies, the
-    // positioned embedding mirror, and two generations of accumulated final
-    // and DeepStack outputs during repack/prompt ownership transfer.
-    const decoded_rgb = try admissionMul(max_source_pixels, 3);
+    // The codec's RGBA frame stays live through patch packing. Retain the
+    // conservative preprocessing reserve for the patch tensor and resampler,
+    // and the positioned embedding and accumulated projection output mirrors.
+    const decoded_rgba = try admissionMul(max_source_pixels, 4);
     const spatial_patch_bytes = try admissionF32Bytes(max_resized_pixels, 3);
-    const normalized_and_patches = try admissionMul(spatial_patch_bytes, 2);
+    const preprocessing = try admissionMul(spatial_patch_bytes, 2);
     const positioned_embedding = try admissionF32Bytes(max_patch_tokens, vision_hidden);
     const projected_outputs = try admissionMul(try admissionF32Bytes(total_visual_tokens, text_hidden), 2);
     const deepstack_outputs = try admissionMul(
         try admissionF32Bytes(try admissionMul(total_visual_tokens, deepstack_count), text_hidden),
         2,
     );
-    var host_scratch = try admissionAdd(decoded_rgb, normalized_and_patches);
+    var host_scratch = try admissionAdd(decoded_rgba, preprocessing);
     host_scratch = try admissionAdd(host_scratch, positioned_embedding);
     host_scratch = try admissionAdd(host_scratch, projected_outputs);
     host_scratch = try admissionAdd(host_scratch, deepstack_outputs);
@@ -1327,6 +1327,8 @@ fn encodeProjectedImagesFromWeightsQualified(
         var encoded = try encodeSingleImage(cb, allocator, weights, cfg, bytes, limits, collect_preprocess_evidence, .host);
         defer encoded.deinit(allocator);
         try cb.checkExecutionControl();
+        // A single image already has the prompt's [tap][token][H] layout.
+        if (images.len == 1) return encoded.takeProjectedImage(allocator, cfg);
         try embeddings.appendSlice(allocator, encoded.embeddings);
         // Reserve the list slot before duplicating the feature payload so a
         // failed list growth cannot orphan a large per-image allocation.
@@ -1513,10 +1515,13 @@ const EncodedImage = struct {
     /// Move all feature ownership only after the result metadata is ready.
     /// Failure leaves this producer intact for its ordinary unwind.
     fn takeProjectedImage(self: *EncodedImage, allocator: std.mem.Allocator, cfg: Config) !ProjectedImages {
-        std.debug.assert(self.preprocess_evidence == null and self.preprocess_spatial_patches == null);
+        const stride = try admissionMul(self.tokens, cfg.text_hidden);
+        if (self.deepstack.len != try admissionMul(stride, cfg.deepstack_len)) return error.InvalidTensorShape;
         const counts = try allocator.dupe(usize, &.{self.tokens});
         errdefer allocator.free(counts);
         const grids = try allocator.dupe(qwen3vl_plan.VisionGrid, &.{self.grid});
+        errdefer allocator.free(grids);
+        const evidence: []PreprocessEvidence = if (self.preprocess_evidence) |item| try allocator.dupe(PreprocessEvidence, &.{item}) else &.{};
         const result = ProjectedImages{
             .allocator = allocator,
             .embeddings = self.embeddings,
@@ -1525,8 +1530,8 @@ const EncodedImage = struct {
             .deepstack_embeddings = self.deepstack,
             .tokens_per_image = counts,
             .grids = grids,
-            .preprocess_evidence = &.{},
-            .preprocess_spatial_patches = &.{},
+            .preprocess_evidence = evidence,
+            .preprocess_spatial_patches = self.preprocess_spatial_patches orelse &.{},
             .hidden_size = cfg.text_hidden,
             .deepstack_layer_count = cfg.deepstack_len,
         };
@@ -1534,6 +1539,8 @@ const EncodedImage = struct {
         self.deepstack = &.{};
         self.device_embeddings = null;
         self.device_backend = null;
+        self.preprocess_evidence = null;
+        self.preprocess_spatial_patches = null;
         return result;
     }
 
@@ -1697,7 +1704,7 @@ fn prepareImageCpu(
         break :zig017_failure error.VisionAdmissionExceeded;
     };
     failed_stage = "decode";
-    const decoded = (image.decode(allocator, bytes) catch |zig017_err| {
+    const decoded = (image.decodeRgba(allocator, bytes) catch |zig017_err| {
         zig017_return_error = zig017_err;
         return zig017_err;
     });
@@ -1720,20 +1727,21 @@ fn prepareImageCpu(
         zig017_return_error = zig017_err;
         return zig017_err;
     });
-    const pixels = (image.resizePillowRgb8(allocator, decoded, geometry.width, geometry.height) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
-    defer allocator.free(pixels);
-    const preprocess_ns = profileLap(profile, &stage_started_at);
-
-    failed_stage = "patchify";
-    const patch_rows = (extractPatchesMergeMajor(allocator, pixels, cfg, geometry) catch |zig017_err| {
-        zig017_return_error = zig017_err;
-        return zig017_err;
-    });
+    const patch_rows = try allocator.alloc(f32, try admissionMul(try admissionMul(geometry.width, geometry.height), 3));
     errdefer allocator.free(patch_rows);
-    const patchify_ns = profileLap(profile, &stage_started_at);
+    var writer = PatchRowWriter{
+        .output = patch_rows,
+        .normalization = image.normalizationTable(cfg.image_mean, cfg.image_std, 1.0 / 255.0),
+        .geometry = geometry,
+        .patch = cfg.patch_size,
+        .merge = cfg.spatial_merge,
+        .profile = profile,
+    };
+    image.resizePillowRgb8Rows(allocator, decoded, geometry.width, geometry.height, &writer) catch |zig017_err| {
+        zig017_return_error = zig017_err;
+        return zig017_err;
+    };
+    const preprocess_ns = profileLap(profile, &stage_started_at) -| writer.elapsed_ns;
     try control.check();
     return .{
         .allocator = allocator,
@@ -1745,7 +1753,7 @@ fn prepareImageCpu(
         .patch_rows = patch_rows,
         .decode_ns = decode_ns,
         .preprocess_ns = preprocess_ns,
-        .patchify_ns = patchify_ns,
+        .patchify_ns = writer.elapsed_ns,
     };
 }
 
@@ -2392,6 +2400,19 @@ fn encoderBlock(
     return output;
 }
 
+const VisionOutputWeights = struct {
+    weight: CT,
+    bias: CT,
+
+    fn load(cache: *WeightCache, cfg: Config, layer: usize) !VisionOutputWeights {
+        var name: [96]u8 = undefined;
+        return .{
+            .weight = try cache.linear(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden),
+            .bias = try cache.weight(try std.fmt.bufPrint(&name, "v.blk.{d}.attn_out.bias", .{layer})),
+        };
+    }
+};
+
 fn visionAttention(
     cb: *const ComputeBackend,
     allocator: std.mem.Allocator,
@@ -2427,9 +2448,13 @@ fn visionAttention(
     const qkv_ns = profileLap(profile, &stage_started_at);
     var split_rope_ns: u64 = 0;
     failed_stage = "attention";
+    const fused_weights = if (build_options.enable_cuda and cfg.is_qwen35 and cb.kind() == .cuda) try VisionOutputWeights.load(weights, cfg, layer) else null;
     const attended = attended: {
         if (comptime build_options.enable_cuda) {
-            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta)) |fused| break :attended fused;
+            if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionAttention(cb, qkv, positions, image_batch, token_count, cfg.head_count, cfg.headDim(), cfg.rope_theta, if (fused_weights) |w| .{ .weight = w.weight, .bias = w.bias, .residual = residual } else null, residual_fused)) |fused| {
+                if (residual_fused.*) return fused;
+                break :attended fused;
+            }
         }
         const split = if (cb.kind() == .cuda and cb.vtable.splitLastDim3 != null)
             try cb.splitLastDim3(allocator, qkv, token_count, cfg.vision_hidden)
@@ -2456,18 +2481,18 @@ fn visionAttention(
     defer cb.free(attended);
     const sdpa_ns = profileLap(profile, &stage_started_at);
     failed_stage = "output_projection";
-    const output_weight = try weights.linear(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.weight", .{layer}), cfg.vision_hidden, cfg.vision_hidden);
-    const output_bias = try weights.weight(try std.fmt.bufPrint(&buf, "v.blk.{d}.attn_out.bias", .{layer}));
+    try cb.checkExecutionControl();
+    const projection = fused_weights orelse try VisionOutputWeights.load(weights, cfg, layer);
     const output = output: {
         if (comptime build_options.enable_cuda) {
             if (cfg.is_qwen35) {
-                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, output_weight, output_bias, residual, token_count, cfg.vision_hidden)) |fused| {
+                if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionOutputResidual(cb, attended, projection.weight, projection.bias, residual, token_count, cfg.vision_hidden)) |fused| {
                     residual_fused.* = true;
                     break :output fused;
                 }
             }
         }
-        break :output try cb.linear(attended, output_weight, output_bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
+        break :output try cb.linear(attended, projection.weight, projection.bias, token_count, cfg.vision_hidden, cfg.vision_hidden);
     };
     if (profile) std.debug.print("qwen3vl-vision-attention-profile: layer={d} qkv_ms={d:.3} split_rope_ms={d:.3} sdpa_ms={d:.3} out_ms={d:.3}\n", .{
         layer,
@@ -2637,42 +2662,46 @@ fn loadPatchWeight(
     return cb.fromFloat32Shape(loaded.data, &shape);
 }
 
-fn extractPatchesMergeMajor(
-    allocator: std.mem.Allocator,
-    pixels: []const u8,
-    cfg: Config,
+/// Write one quantized RGB row straight into the model's merge-major C,H,W
+/// patches. Each sample uses the same F32 normalization table as dense RGB.
+const PatchRowWriter = struct {
+    output: []f32,
+    normalization: [3][256]f32,
     geometry: Geometry,
-) ![]f32 {
-    if (pixels.len != 3 * geometry.height * geometry.width) return error.InvalidPatchEmbeddingShape;
-    const patch_dim = cfg.patch_size * cfg.patch_size * 3;
-    const out = try allocator.alloc(f32, geometry.patchCount() * patch_dim);
-    const normalization = image.normalizationTable(cfg.image_mean, cfg.image_std, 1.0 / 255.0);
-    var token: usize = 0;
-    for (0..geometry.merged_y) |group_y| {
-        for (0..geometry.merged_x) |group_x| {
-            for (0..cfg.spatial_merge) |inner_y| {
-                for (0..cfg.spatial_merge) |inner_x| {
-                    const patch_y = group_y * cfg.spatial_merge + inner_y;
-                    const patch_x = group_x * cfg.spatial_merge + inner_x;
-                    var dst = token * patch_dim;
-                    for (0..3) |channel| {
-                        for (0..cfg.patch_size) |py| {
-                            const src_y = patch_y * cfg.patch_size + py;
-                            const src = (src_y * geometry.width + patch_x * cfg.patch_size) * 3 + channel;
-                            for (out[dst..][0..cfg.patch_size], 0..) |*value, x| {
-                                value.* = normalization[channel][pixels[src + 3 * x]];
-                            }
-                            dst += cfg.patch_size;
-                        }
-                    }
-                    token += 1;
+    patch: usize,
+    merge: usize,
+    profile: bool,
+    elapsed_ns: u64 = 0,
+
+    pub fn writeRow(self: *@This(), y: usize, pixels: []const u8, channels: usize) void {
+        const started = if (self.profile) monotonicNowNs() else 0;
+        switch (channels) {
+            3 => self.writeRgb(y, pixels, 3),
+            4 => self.writeRgb(y, pixels, 4),
+            else => unreachable,
+        }
+        if (self.profile) self.elapsed_ns += monotonicNowNs() -| started;
+    }
+
+    fn writeRgb(self: *@This(), y: usize, pixels: []const u8, comptime channels: usize) void {
+        const patch = self.patch;
+        const merge = self.merge;
+        const plane = patch * patch;
+        const patch_y = y / patch;
+        const first = (patch_y / merge * self.geometry.merged_x * merge + patch_y % merge) * merge;
+        var source: usize = 0;
+        for (0..self.geometry.merged_x) |group_x| {
+            for (0..merge) |inner_x| {
+                const token = first + group_x * merge * merge + inner_x;
+                const row = token * 3 * plane + (y % patch) * patch;
+                for (0..patch) |x| {
+                    inline for (0..3) |c| self.output[row + c * plane + x] = self.normalization[c][pixels[source + c]];
+                    source += channels;
                 }
             }
         }
     }
-    if (token != geometry.patchCount()) return error.InvalidPatchEmbeddingShape;
-    return out;
-}
+};
 
 /// The Conv3D weight's flattened K dimension is C,T,H,W. Repeat each
 /// channel's entire spatial plane on the receiving provider before projection.
@@ -3237,6 +3266,40 @@ test "Qwen3-VL vision positions preserve 2x2 merge-major order" {
     defer std.testing.allocator.free(positions);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 1, 1, 0, 0, 1, 1 }, positions[0..8]);
     try std.testing.expectEqualSlices(u32, &.{ 0, 1, 0, 1, 2, 3, 2, 3 }, positions[8..16]);
+}
+
+test "Qwen3-VL streamed patches exactly match normalized Pillow CHW in merge-major order" {
+    const a = std.testing.allocator;
+    const geometry = Geometry{ .width = 8, .height = 8, .grid_x = 4, .grid_y = 4, .merged_x = 2, .merged_y = 2 };
+    const mean = [3]f32{ 0.1, 0.5, 0.9 };
+    const std_dev = [3]f32{ 0.2, 0.7, 0.4 };
+    for ([_][2]u32{ .{ 8, 8 }, .{ 7, 5 }, .{ 11, 9 } }) |dims| {
+        for ([_]u32{ 3, 4 }) |channels| {
+            var rgb: [11 * 9 * 3]u8 = undefined;
+            var source: [11 * 9 * 4]u8 = undefined;
+            const count = dims[0] * dims[1];
+            for (0..count) |i| {
+                for (0..3) |c| {
+                    const sample: u8 = @truncate(i * (17 + c) + c * 61);
+                    rgb[i * 3 + c] = sample;
+                    source[i * channels + c] = sample;
+                }
+                if (channels == 4) source[i * channels + 3] = @truncate(i * 13);
+            }
+            const reference = try image.preprocessDecodedRectScaledWithResample(a, .{ .data = rgb[0 .. count * 3], .width = dims[0], .height = dims[1], .channels = 3 }, 8, 8, mean, std_dev, 1.0 / 255.0, .pillow_bicubic);
+            defer a.free(reference);
+            var actual: [8 * 8 * 3]f32 = undefined;
+            var writer = PatchRowWriter{ .output = &actual, .normalization = image.normalizationTable(mean, std_dev, 1.0 / 255.0), .geometry = geometry, .patch = 2, .merge = 2, .profile = false };
+            try image.resizePillowRgb8Rows(a, .{ .data = source[0 .. count * channels], .width = dims[0], .height = dims[1], .channels = channels }, geometry.width, geometry.height, &writer);
+            for (actual, 0..) |value, i| {
+                const token = i / 12;
+                const c = i / 4 % 3;
+                const y = (token / 8 * 2 + token / 2 % 2) * 2 + i / 2 % 2;
+                const x = (token / 4 % 2 * 2 + token % 2) * 2 + i % 2;
+                try std.testing.expectEqual(reference[(c * geometry.height + y) * geometry.width + x], value);
+            }
+        }
+    }
 }
 
 test "Qwen3-VL still-image temporal patch expansion matches Conv3D CTHW order" {
@@ -3912,11 +3975,23 @@ test "projected singleton publication transfers its actual feature owner only af
                     .preprocess_spatial_patches = null,
                 };
                 defer encoded.deinit(a);
+                var publication_cfg = cfg;
+                if (!device) {
+                    publication_cfg.deepstack_len = 1;
+                    encoded.deepstack = try a.dupe(f32, &values);
+                    encoded.preprocess_spatial_patches = try a.dupe(f32, &values);
+                    encoded.preprocess_evidence = std.mem.zeroes(PreprocessEvidence);
+                    encoded.preprocess_evidence.?.source_width = 17;
+                }
+                const features_ptr = encoded.deepstack.ptr;
+                const patches = encoded.preprocess_spatial_patches;
                 // Any allocation failure in publication must leave the
                 // actual producer ownership intact for its normal unwind.
-                var projected = encoded.takeProjectedImage(a, cfg) catch |err| {
+                var projected = encoded.takeProjectedImage(a, publication_cfg) catch |err| {
                     try std.testing.expectEqual(tensor, encoded.device_embeddings);
                     try std.testing.expectEqual(host.ptr, encoded.embeddings.ptr);
+                    try std.testing.expectEqual(features_ptr, encoded.deepstack.ptr);
+                    if (patches) |p| try std.testing.expectEqual(p.ptr, encoded.preprocess_spatial_patches.?.ptr);
                     return err;
                 };
                 defer projected.deinit();
@@ -3925,6 +4000,13 @@ test "projected singleton publication transfers its actual feature owner only af
                 try std.testing.expectEqual(tensor, projected.device_embeddings);
                 try std.testing.expectEqualSlices(usize, &.{2}, projected.tokens_per_image);
                 try std.testing.expectEqualDeep(qwen3vl_plan.VisionGrid{ .temporal = 1, .height = 2, .width = 4 }, projected.grids[0]);
+                if (patches) |p| {
+                    try std.testing.expectEqual(host.ptr, projected.embeddings.ptr);
+                    try std.testing.expectEqual(features_ptr, projected.deepstack_embeddings.ptr);
+                    try std.testing.expectEqual(p.ptr, projected.preprocess_spatial_patches.ptr);
+                    try std.testing.expectEqual(@as(usize, 17), projected.preprocess_evidence[0].source_width);
+                    try std.testing.expect(encoded.preprocess_spatial_patches == null);
+                }
                 if (tensor) |value| {
                     const actual = try cb.toFloat32(value, a);
                     defer a.free(actual);
