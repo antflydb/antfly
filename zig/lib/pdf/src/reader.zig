@@ -1411,7 +1411,7 @@ fn contentHasNontextPaint(alloc: Allocator, bytes: []const u8, cancellation: Can
 
 pub const PageTextAnalysis = @import("pdf_values").PageTextAnalysis;
 const ruled_grid = @import("ruled_grid.zig");
-pub const EmptyRuledGrid = struct { shape: ruled_grid.Shape, image_box: PageBox, text_chars: usize };
+pub const EmptyRuledGrid = @import("pdf_values").EmptyRuledGrid;
 const GridMemo = struct { ref: syntax.ObjRef, shape: ?ruled_grid.Shape };
 
 const SharedImageRgba = @import("pdf_values").SharedImageRgba;

@@ -211,6 +211,18 @@ pub const ResizedPng = struct {
     height: u32,
 };
 
+const EncodedPage = struct {
+    bytes: []u8,
+    webp: bool,
+    width: u32,
+    height: u32,
+
+    fn intoPng(self: @This()) ResizedPng {
+        std.debug.assert(!self.webp);
+        return .{ .png = self.bytes, .width = self.width, .height = self.height };
+    }
+};
+
 /// Consume an already-rendered PNG and re-encode it inside the requested
 /// bounding box without walking the PDF page again. Output-size adaptation is
 /// fundamentally an encoded-representation concern; repeating font parsing,
@@ -306,7 +318,7 @@ fn resizeDecodedRgbaToMaxDimensionAlloc(
     max_dimension: u32,
     cancellation: reader.CancellationProbe,
 ) !ResizedPng {
-    return resizeAndEncodeRgba(alloc, alloc, rgba, width, height, max_dimension, std.math.maxInt(usize), cancellation);
+    return (try resizeAndEncodeRgba(alloc, alloc, rgba, width, height, max_dimension, std.math.maxInt(usize), cancellation, .png, null)).intoPng();
 }
 
 /// Render once and sample every smaller candidate from the original pixels.
@@ -322,13 +334,17 @@ pub fn encodePageRgbaToLimit(
     attempts: u8,
     cancellation: reader.CancellationProbe,
 ) !ResizedPng {
+    return (try encodePageToLimit(scratch, output, rgba, width, height, byte_limit, minimum, attempts, cancellation, .png, null)).intoPng();
+}
+
+pub fn encodePageToLimit(scratch: Allocator, output: Allocator, rgba: []const u8, width: u32, height: u32, byte_limit: usize, minimum: u32, attempts: u8, cancellation: reader.CancellationProbe, policy: image.ocr_transport.Policy, hint: ?*u32) !EncodedPage {
     const encode_timer = @import("antfly_platform").document_pipeline_metrics.start(.media_encode);
     defer encode_timer.finish();
     const source_dimension = @max(width, height);
     var dimension = source_dimension;
     var remaining = @max(@as(u8, 1), attempts);
     while (true) {
-        return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation) catch |err| switch (err) {
+        return resizeAndEncodeRgba(scratch, output, rgba, width, height, dimension, byte_limit, cancellation, policy, hint) catch |err| switch (err) {
             error.ImageTooLarge => {
                 remaining -= 1;
                 if (remaining == 0 or dimension <= minimum) return error.RenderedPageOutputTooLarge;
@@ -359,7 +375,9 @@ fn resizeAndEncodeRgba(
     max_dimension: u32,
     byte_limit: usize,
     cancellation: reader.CancellationProbe,
-) !ResizedPng {
+    policy: image.ocr_transport.Policy,
+    hint: ?*u32,
+) !EncodedPage {
     const pixel_count = std.math.mul(usize, @as(usize, width), @as(usize, height)) catch
         return error.RenderedPageTooLarge;
     const expected_bytes = std.math.mul(usize, pixel_count, 4) catch
@@ -368,15 +386,10 @@ fn resizeAndEncodeRgba(
     const source_max = @max(width, height);
     if (source_max == 0) return error.InvalidRenderDimension;
     if (source_max <= max_dimension) {
+        const encoded = try image.ocr_transport.encode(policy, hint, alloc, output, width, height, rgba, byte_limit, .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn });
         return .{
-            .png = try image.png.encodeRgbaWithOptions(
-                alloc,
-                output,
-                width,
-                height,
-                rgba,
-                .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } },
-            ),
+            .bytes = encoded.bytes,
+            .webp = encoded.webp,
             .width = width,
             .height = height,
         };
@@ -434,15 +447,10 @@ fn resizeAndEncodeRgba(
         }
     }
     try cancellation.check();
+    const encoded = try image.ocr_transport.encode(policy, hint, alloc, output, target_width, target_height, resized, byte_limit, .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn });
     return .{
-        .png = try image.png.encodeRgbaWithOptions(
-            alloc,
-            output,
-            target_width,
-            target_height,
-            resized,
-            .{ .max_output_bytes = byte_limit, .cancellation = .{ .context = cancellation.context, .is_cancelled_fn = cancellation.is_cancelled_fn } },
-        ),
+        .bytes = encoded.bytes,
+        .webp = encoded.webp,
         .width = target_width,
         .height = target_height,
     };

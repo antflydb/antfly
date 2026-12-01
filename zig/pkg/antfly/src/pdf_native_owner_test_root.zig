@@ -60,6 +60,11 @@ test "compiled PDF native batch PNG raster and prepared plans" {
     const pixels = raster.results[0].rendered.?;
     try std.testing.expect(pixels.bytes.len > 0);
     try std.testing.expectEqual(pixels.stride * pixels.height, pixels.bytes.len);
+    const capped = plan.withMaxOutputBytes(1);
+    var over_limit = try pdf.renderPreparedPagesBatchAlloc(a, &doc, &.{capped}, .{});
+    defer over_limit.deinit(a);
+    try std.testing.expectEqual(error.RenderedPageOutputTooLarge, over_limit.results[0].failure.?);
+    try std.testing.expectEqual(@as(?usize, 1), over_limit.results[0].max_output_bytes);
     var bad = plan;
     bad.failure = error.OutOfMemory;
     var failed = try pdf.renderPreparedPagesBatchAlloc(a, &doc, &.{bad}, .{});
@@ -72,9 +77,10 @@ test "compiled PDF native rejects incompatible operation layout" {
     try c.validate("count", &endpoint);
     // A stale provider/table shape must fail before the borrowed table is read.
     endpoint.layout = @ptrFromInt(@alignOf(@TypeOf(c.layouts)));
+    const current_version = endpoint.version;
     endpoint.version = 2;
     try std.testing.expectError(error.InvalidArgument, c.validate("count", &endpoint));
-    endpoint.version = 4;
+    endpoint.version = current_version;
     endpoint.layout_count = c.layouts.len - 1;
     try std.testing.expectError(error.InvalidArgument, c.validate("count", &endpoint));
     endpoint.layout_count = c.layouts.len + 1;

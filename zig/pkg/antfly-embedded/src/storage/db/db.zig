@@ -90497,13 +90497,14 @@ test "db document extraction completes image OCR with reader producer" {
     });
     defer db.close();
 
-    try db.addEnrichment(.{
+    var cfg = types.EnrichmentConfig{
         .name = "document_units_v1",
         .kind = .asset,
         .field = "url",
         .content_type = "application/json",
         .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"filename_field\":\"filename\",\"content_type_field\":\"mime_type\"},\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"test-reader\"}}}}",
-    });
+    };
+    try db.addEnrichment(cfg);
 
     try db.batch(.{
         .writes = &.{.{
@@ -90529,6 +90530,20 @@ test "db document extraction completes image OCR with reader producer" {
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"extraction_status\":\"completed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"ocr_used\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"text\":\"recognized image text\"") != null);
+    // Revisit the same image through a real document write after each policy
+    // change. One byte is smaller than the image that was already accepted.
+    for ([_]u64{ 16777216, 1 }, 0..) |cap, revision| {
+        cfg.execution = .{ .max_encoded_bytes_per_attachment = cap };
+        _ = try db.upsertEnrichment(cfg);
+        const value = try std.json.Stringify.valueAlloc(alloc, .{ .filename = "scan.png", .mime_type = "image/png", .url = "data:image/png;base64,iVBORw0KGgppbWFnZSBieXRlcw==", .unrelated = revision }, .{});
+        defer alloc.free(value);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:image-ocr", .value = value }}, .sync_level = .enrichments });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(@as(usize, 1), fake.reader_calls);
+        const retained = try db.core.store.get(alloc, unit_key);
+        defer alloc.free(retained);
+        try std.testing.expectEqualStrings(unit_payload, retained);
+    }
 }
 
 test "db document extraction attempts forced OCR for a scanned PDF" {
@@ -92303,7 +92318,7 @@ test "db execution policy retains legacy local asset publications" {
     // Simulate a receipt accepted by the released policy-dependent writer.
     const old = local.encode(local.legacyRecipe(db.core.index_manager.getEnrichment(.asset, "summary").?), "unchanged input", output);
     try db.core.store.put(receipt_key, &old);
-    cfg.execution = .{ .max_output_tokens_per_item = 8192 };
+    cfg.execution = .{ .max_output_tokens_per_item = 8192, .max_encoded_bytes_per_attachment = 16777216 };
     _ = try db.upsertEnrichment(cfg);
     db.close();
     db_open = false;
@@ -92312,6 +92327,9 @@ test "db execution policy retains legacy local asset publications" {
     var restored = (try db.getEnrichment(a, .asset, "summary")).?;
     defer restored.deinit(a);
     try std.testing.expectEqual(@as(?u32, 8192), restored.execution.?.max_output_tokens_per_item);
+    try std.testing.expectEqual(@as(?u64, 16777216), restored.execution.?.max_encoded_bytes_per_attachment);
+    cfg.execution.?.max_encoded_bytes_per_attachment = 1;
+    _ = try db.upsertEnrichment(cfg);
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"unchanged input\",\"unrelated\":1}" }}, .sync_level = .enrichments });
     try db.runUntilIdle();
     try std.testing.expectEqual(calls, fake.generator_calls);

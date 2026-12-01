@@ -4845,6 +4845,7 @@ pub const Runtime = struct {
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
+                .max_encoded_bytes_per_attachment = request.max_encoded_bytes_per_attachment,
                 .resolved_audio = if (request.media.len == 1) request.media[0].bytes else null,
                 .resolved_audio_content_type = if (request.media.len == 1) request.media[0].mime_type else null,
                 .source_table = self.execution.routing.source_table,
