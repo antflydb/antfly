@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import hashlib
 import unittest
 from unittest.mock import patch
 
@@ -25,6 +26,10 @@ from benchmark_http_corpus import (
 )
 
 
+TRANSCRIPT = "same-text"
+TRANSCRIPT_HASH = hashlib.sha256(TRANSCRIPT.encode()).hexdigest()
+
+
 def sample(name, seconds=1):
     return {
         "case": name,
@@ -33,7 +38,12 @@ def sample(name, seconds=1):
         "usage": {"prompt_tokens": 32, "completion_tokens": 6},
         "visible_tokens": 6,
         "visible_ids_sha256": "same",
-        "transcript_sha256": "same-text",
+        "transcript_sha256": TRANSCRIPT_HASH,
+        "finish": "stop",
+        "cer": 0,
+        "missing": [],
+        "table_matches": True,
+        "output_budget_reached": False,
     }
 
 
@@ -95,6 +105,8 @@ class HttpCorpusTest(unittest.TestCase):
             "waves": 2,
             "fixture_order": ["invoice"],
             "max_output_tokens": {"invoice": 128},
+            "hardware": "same-device",
+            "model_revision": "same-revision",
             "manifest_sha256": "manifest",
             "images_sha256": {"invoice": "image"},
             "tokenizer_sha256": "tokenizer",
@@ -104,6 +116,7 @@ class HttpCorpusTest(unittest.TestCase):
         def receipt(endpoint):
             return {
                 "collection": endpoint,
+                "transcripts": {TRANSCRIPT_HASH: TRANSCRIPT},
                 "workload": dict(work),
                 "runs": [
                     {
@@ -125,6 +138,32 @@ class HttpCorpusTest(unittest.TestCase):
         self.assertFalse(
             compare_receipts(a, baseline)["runs"][0]["comparison"]["qualified"]
         )
+        for key in ("hardware", "model_revision"):
+            a, b = receipt("native"), receipt("vllm")
+            a["workload"][key] = b["workload"][key] = None
+            with self.assertRaisesRegex(ValueError, key):
+                compare_receipts(a, b, require_native_win=True)
+        for value in (None, "different bytes"):
+            a, b = receipt("native"), receipt("vllm")
+            a["transcripts"][TRANSCRIPT_HASH] = value
+            with self.assertRaisesRegex(ValueError, "transcript"):
+                compare_receipts(a, b)
+        for seconds in (-1, 0, float("nan"), float("inf"), 1.5):
+            a, b = receipt("native"), receipt("vllm")
+            a["runs"][0]["native"]["measured"][0]["seconds"] = seconds
+            with self.assertRaisesRegex(ValueError, "latenc"):
+                compare_receipts(a, b)
+        for mutate in (
+            lambda row: row.update(finish="length"),
+            lambda row: row.update(missing=["total"]),
+            lambda row: row.update(output_budget_reached=True),
+            lambda row: row["usage"].update(completion_tokens=128),
+        ):
+            a, b = receipt("native"), receipt("vllm")
+            mutate(a["runs"][0]["native"]["measured"][0])
+            with self.assertRaisesRegex(ValueError, "quality"):
+                compare_receipts(a, b)
+        a = receipt("native")
         for key, value in (
             ("max_output_tokens", {"invoice": 256}),
             ("timeout", 120),
@@ -164,6 +203,16 @@ class HttpCorpusTest(unittest.TestCase):
             result = paired_summary(a, b, strict=True)
             self.assertFalse(result["qualified"])
             self.assertNotIn("native_pages_per_second_over_vllm", result)
+
+    def test_extra_decode_step_is_not_attributed_to_eos_after_hidden_or_noncanonical_work(
+        self,
+    ):
+        a, b = cohort(sample("invoice")), cohort(sample("invoice"))
+        a["measured"][0]["usage"]["completion_tokens"] = 40
+        b["measured"][0]["usage"]["completion_tokens"] = 41
+        self.assertFalse(paired_summary(a, b, strict=True)["qualified"])
+        b["measured"][0]["usage"]["completion_tokens"] = 40
+        self.assertTrue(paired_summary(a, b, strict=True)["qualified"])
 
     def test_no_speedup_for_failed_warmup_partial_or_misordered_pages(self):
         a = cohort(sample("invoice"), sample("dense"))

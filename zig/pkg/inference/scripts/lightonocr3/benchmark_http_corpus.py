@@ -142,7 +142,12 @@ def same_token_work(native, reference, reference_label):
     difference = (
         reference["usage"]["completion_tokens"] - native["usage"]["completion_tokens"]
     )
-    return difference == 0 or (reference_label == "vllm" and difference == 1)
+    return difference == 0 or (
+        reference_label == "vllm"
+        and difference == 1
+        and native["usage"]["completion_tokens"] == work[1]
+        and native.get("finish") == reference.get("finish") == "stop"
+    )
 
 
 def summarize(rows, wall):
@@ -249,6 +254,61 @@ def summarize_cohort(rows, wall, names):
     }
 
 
+def require_comparable_identity(work):
+    for key in ("hardware", "model_revision"):
+        if not isinstance(work.get(key), str) or not work[key].strip():
+            raise ValueError(f"speed qualification requires {key}")
+
+
+def validate_recorded_samples(report, samples, concurrency, work, verified):
+    wall = samples["wall_seconds"]
+    if type(wall) not in (float, int) or not math.isfinite(wall) or wall <= 0:
+        raise ValueError("invalid measured wall interval")
+    durations = []
+    for phase in ("warmup", "measured"):
+        for row in samples[phase]:
+            if not row["quality_passed"]:
+                continue
+            seconds = row.get("seconds")
+            if (
+                type(seconds) not in (float, int)
+                or not math.isfinite(seconds)
+                or seconds <= 0
+            ):
+                raise ValueError("invalid HTTP latency on a successful request")
+            if phase == "measured":
+                durations.append(seconds)
+            if not work["match_work"]:
+                continue
+            digest = row.get("transcript_sha256")
+            if digest not in verified:
+                text = report.get("transcripts", {}).get(digest)
+                if (
+                    not isinstance(text, str)
+                    or hashlib.sha256(text.encode()).hexdigest() != digest
+                ):
+                    raise ValueError(
+                        "recorded transcript is missing or disagrees with its digest"
+                    )
+                verified.add(digest)
+            completion = (row.get("usage") or {}).get("completion_tokens")
+            if (
+                row.get("output_budget_reached") is not False
+                or type(completion) is not int
+                or completion >= work["max_output_tokens"][row["case"]]
+                or not quality_passes(row)
+            ):
+                raise ValueError(
+                    "recorded quality contradicts completion, output budget or accuracy evidence"
+                )
+    # The same monotonic client clock brackets all measured HTTP calls. No
+    # single call can outlast the whole interval, and at most C can overlap.
+    if max(durations, default=0) > wall * (1 + 1e-9) or math.fsum(
+        durations
+    ) > concurrency * wall * (1 + 1e-9):
+        raise ValueError("HTTP latencies exceed the measured concurrency/wall interval")
+
+
 def compare_receipts(native, reference, require_match=False, require_native_win=False):
     work = native["workload"]
     if work != reference["workload"]:
@@ -266,6 +326,8 @@ def compare_receipts(native, reference, require_match=False, require_native_win=
         or min(*work["concurrency"], work["warmup_waves"], work["waves"]) < 1
     ):
         raise ValueError("empty workload or nonpositive concurrency/wave count")
+    if require_native_win:
+        require_comparable_identity(work)
     provider = reference.get("collection")
     if provider not in ("native", "vllm"):
         raise ValueError("expected a single-endpoint native or vllm reference receipt")
@@ -275,6 +337,7 @@ def compare_receipts(native, reference, require_match=False, require_native_win=
             raise ValueError(f"expected a single-endpoint {endpoint} receipt")
         if [r["concurrency"] for r in report["runs"]] != work["concurrency"]:
             raise ValueError(f"incomplete {endpoint} concurrency schedule")
+        verified = set()
         for group in report["runs"]:
             wave = wave_for(work["fixture_order"], group["concurrency"])
             samples = group[endpoint]
@@ -287,8 +350,9 @@ def compare_receipts(native, reference, require_match=False, require_native_win=
                         f"incomplete or reordered {endpoint} {phase} schedule"
                     )
             wall = samples["wall_seconds"]
-            if not math.isfinite(wall) or wall <= 0:
-                raise ValueError(f"invalid {endpoint} measured wall interval")
+            validate_recorded_samples(
+                report, samples, group["concurrency"], work, verified
+            )
             samples.update(
                 summarize_cohort(samples["measured"], wall, work["fixture_order"])
             )
@@ -409,6 +473,11 @@ def main():
         parser.error("native request timeout supports at most 3600 seconds")
     if len(set(args.concurrency)) != len(args.concurrency):
         parser.error("concurrency settings must be unique")
+    if args.require_native_win:
+        try:
+            require_comparable_identity(vars(args))
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.match_work and not args.tokenizer_json:
         parser.error("--match-work requires --tokenizer-json")
     tokenizer = None
