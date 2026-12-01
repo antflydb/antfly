@@ -110,7 +110,9 @@ counts and DWARF, and linked and ran their C consumers. The shared-lake API
 previously peaked at 17.02 GiB for machine code and the inline API at 17.63 GiB.
 The shared build reserves 14 GiB for each storage bitcode step, 18 GiB for
 engine machine code, 17.5 GiB for adapter machine code and 19 GiB for API
-machine code. The serial production archive job admits 19 GiB.
+machine code. The serial production archive job admits 19 GiB. This job
+qualifies the unstripped Debug archives. The release packager builds the
+server and embedded downloads with `-Doptimize=fast -Dstrip=true`.
 
 On the same shared-lake inputs, the stripped adapter took 2m 01s, peaked at
 10.76 GiB and passed the same C consumer check. In the stripped functional

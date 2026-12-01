@@ -563,6 +563,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     capi_package_test_step.dependOn(&run_cabi_packaging_tests.step);
 
     const capi_model_filters = [_][]const u8{"capi local model "};
+    const extractor_contract_filter = "capi Lite models_dir loads a real extractor";
     const capi_default_filters = [_][]const u8{
         "lite write amplification",
         "capi lite standalone snapshots",
@@ -637,7 +638,7 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
         "capi native idle redo fold",
         "capi native refresh during a lane-pinned write does not mark that generation read-only",
         "SQL overlay native pages retain typed cells",
-        "capi Lite models_dir loads a real extractor",
+        extractor_contract_filter,
         "capi Lite promotion resolves ANN",
         "capi Lite promotion retains writer admission",
         "capi inline resolver ownership",
@@ -659,13 +660,30 @@ pub fn addEmbedded(b: *std.Build, options: AddEmbeddedOptions) AddEmbeddedResult
     const memory_capi_tests = linked_tests.add(b, .{ .root_module = capi_root_mod, .filters = &.{"capi native memory"}, .test_runner = .{ .path = b.path("pkg/antfly-embedded/src/test_runner.zig"), .mode = .simple } });
     b.step("memory-capi-test", "Verify native memory persistence through the public C ABI").dependOn(&capiTestRun(b, memory_capi_tests, &.{"capi native memory"}, false).step);
     const capi_compile_filters = capi_default_filters ++ capi_model_filters;
+    const capi_contract_name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract;
+    var capi_contract_gib: usize = switch (target.result.os.tag) {
+        .macos => if (optimize == .debug) 20 else 14,
+        else => 7,
+    };
+    const requested_capi_filters = selectTestFilters(b, &.{});
+    if (!options.server_integration_tests and b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and
+        shared_library.isStrippedArm64LinuxDebug(target.result, optimize, strip))
+    {
+        // Peak + 10% rounded up for the full contracts (19,463,667,712
+        // bytes) and the real extractor contract alone (16,858,439,680).
+        if (requested_capi_filters.len == 0) {
+            capi_contract_gib = 20;
+        } else if (requested_capi_filters.len == 1 and std.mem.eql(u8, requested_capi_filters[0], extractor_contract_filter)) {
+            capi_contract_gib = 18;
+        }
+    }
     const capi_tests = linked_tests.add(b, .{
-        .name = @import("../../pkg/antfly/build/test_owner_names.zig").capi_contract,
+        .name = capi_contract_name,
         .root_module = capi_root_mod,
         // Keep this consumer's measured native floor separate from its
         // implementation partition; retain authored claims on other profiles.
-        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(@import("../../pkg/antfly/build/test_owner_names.zig").capi_contract, b.graph.host.result, target.result, optimize, @as(usize, if (target.result.os.tag == .macos and optimize == .debug) 20 else if (target.result.os.tag == .macos) 14 else 7) * 1024 * 1024 * 1024),
-        .filters = selectTestFilters(b, &capi_compile_filters),
+        .max_rss = @import("../../pkg/antfly/build/runtime_memory.zig").testCompileMaxRss(capi_contract_name, b.graph.host.result, target.result, optimize, capi_contract_gib * 1024 * 1024 * 1024),
+        .filters = if (requested_capi_filters.len == 0) &capi_compile_filters else requested_capi_filters,
         .test_runner = .{
             .path = b.path("pkg/antfly-embedded/src/test_runner.zig"),
             .mode = .simple,

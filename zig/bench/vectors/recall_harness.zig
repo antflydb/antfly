@@ -78,7 +78,8 @@ pub fn main(init: std.process.Init) !void {
         @tagName(cfg.suite),
     });
 
-    var worker_io = std.Io.Threaded.init(alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(1), .stack_size = 256 * 1024 });
+    // The linked runtime's static TLS alone can exceed 256 KiB on Linux.
+    var worker_io = std.Io.Threaded.init(alloc, .{ .async_limit = .nothing, .concurrent_limit = .limited(1) });
     defer worker_io.deinit();
     const scheduling_io = worker_io.io();
     var heartbeat = Heartbeat{};

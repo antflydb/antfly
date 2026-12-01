@@ -572,6 +572,23 @@ pub fn setStripRecursively(module: *std.Build.Module, visited: *std.AutoHashMap(
     }
 }
 
+pub fn isStrippedArm64LinuxDebug(target: std.Target, optimize: ?std.lang.Optimize, strip: bool) bool {
+    return target.cpu.arch == .aarch64 and target.os.tag == .linux and target.abi == .gnu and optimize == .debug and strip;
+}
+
+test "stripped ARM64 Linux Debug settings apply only to the GNU Debug target" {
+    const arm = try std.zig.system.resolveTargetQuery(std.testing.io, .{ .cpu_arch = .aarch64, .os_tag = .linux, .abi = .gnu });
+    try std.testing.expect(isStrippedArm64LinuxDebug(arm, .debug, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .fast, true));
+    try std.testing.expect(!isStrippedArm64LinuxDebug(arm, .debug, false));
+    var other = arm;
+    other.abi = .musl;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+    other = arm;
+    other.cpu.arch = .x86_64;
+    try std.testing.expect(!isStrippedArm64LinuxDebug(other, .debug, true));
+}
+
 /// Shared imports must use the same debug-information profile as every
 /// consumer. LLVM can crash when an unstripped test references declarations
 /// from a module stripped by a production archive in the same build graph.
@@ -587,6 +604,12 @@ fn stripStep(step: *std.Build.Step, steps: *std.AutoHashMap(*std.Build.Step, voi
     if ((steps.getOrPut(step) catch @panic("OOM")).found_existing) return;
     if (step.cast(std.Build.Step.Compile)) |artifact| {
         setStripRecursively(artifact.root_module, modules);
+        // Public API and CAPI test objects exceed AArch64 branch range in a
+        // single text section. The final ELF link can thunk between sections.
+        if (artifact.kind == .test_obj) {
+            const target = (artifact.root_module.resolved_target orelse step.owner.graph.host).result;
+            if (isStrippedArm64LinuxDebug(target, artifact.root_module.optimize, true)) artifact.link_function_sections = true;
+        }
         // Library dependencies are added by Build.Serialize after build()
         // returns. Follow the authored links now so their roots receive the
         // same profile as the consumer rather than retaining debug tracing.

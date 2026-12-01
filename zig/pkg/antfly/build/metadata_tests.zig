@@ -19,6 +19,7 @@ const selectTestFilters = @import("../../../build_support/antfly/test_support.zi
 const addFilteredTestRunArtifact = @import("../../../build_support/antfly/test_support.zig").addFilteredTestRunArtifact;
 
 pub const AddTestsOptions = struct {
+    stripped_native_arm64_linux_debug: bool,
     target: std.Build.ResolvedTarget,
     antfly_test_mod: *std.Build.Module,
     metadata_storage_test_mod: *std.Build.Module,
@@ -412,6 +413,8 @@ pub fn addTests(b: *std.Build, options: AddTestsOptions) AddTestsResult {
         "metadata VOPR expanded generated workload campaign",
     };
     const lib_metadata_vopr_chaos_tests = b.addTest(.{
+        // The default campaign compile peaked at 12,182,839,296 bytes.
+        .max_rss = if (options.stripped_native_arm64_linux_debug and selectTestFilters(b, &.{}).len == 0) 13 * 1024 * 1024 * 1024 else 0,
         .root_module = antfly_test_mod,
         .filters = selectTestFilters(b, &lib_metadata_vopr_chaos_default_filters),
         .test_runner = .{
