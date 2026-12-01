@@ -3858,6 +3858,14 @@ pub const Opened = struct {
         return manager.dense_exact_mapped and located == .block and located.block.location.encoding == .float32;
     }
 
+    // Mapped float32 batches can range from already resident to one fault per
+    // vector. Let the dispatcher measure the first reads before adding workers.
+    fn allMappedExactReads(self: *const Opened, requests: []const ExactReadRequest) bool {
+        if (requests.len < 2) return false;
+        for (requests) |request| if (!self.exactMappedEnabled(request.located)) return false;
+        return true;
+    }
+
     /// Sort complete requests, including their destinations, by retained file
     /// and offset. No payload copy or persistent physical address is introduced.
     pub fn orderExactReadsByLocation(self: *const Opened, requests: []ExactReadRequest) void {
@@ -4079,7 +4087,10 @@ fn runPositionalReadBatchProfiled(
     // generation can be evicted; its age is not a residency signal. Reprobe
     // every 32 entries so a warm prefix cannot serialize a large cold suffix.
     var completed: usize = 0;
-    const adaptive = if (resource_manager) |m| m.dense_read_adaptive else false;
+    const adaptive = if (resource_manager) |m|
+        m.dense_read_adaptive orelse (Request == ExactReadRequest and context.allMappedExactReads(requests))
+    else
+        false;
     if (adaptive) {
         while (completed < requests.len) {
             const end = @min(requests.len, completed + 2);
@@ -4193,6 +4204,9 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     opened.resource_manager = &manager;
     const located = (try opened.locateHashed("a", vector_block.keyHash("a"), 1, 1)).vector;
     var requests = [_]ExactReadRequest{.{ .located = located, .scratch = &.{} }};
+    const mapped_pair = [_]ExactReadRequest{ requests[0], requests[0] };
+    try std.testing.expect(!opened.allMappedExactReads(&requests));
+    try std.testing.expect(opened.allMappedExactReads(&mapped_pair));
     const stats = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(@as(u64, 0), stats.physical_reads);
     try std.testing.expectEqual(@as(u64, 1), stats.dispatch.mapped_requests);
@@ -4209,6 +4223,7 @@ test "storage.vector_block_store mapped exact batches validate CRC and retire st
     try std.testing.expect(requests[0].err == null);
     try std.testing.expect(requests[0].value != null);
     manager.dense_exact_mapped = false;
+    try std.testing.expect(!opened.allMappedExactReads(&mapped_pair));
     _ = try opened.readExactIntoBatch(null, &requests);
     try std.testing.expectEqual(error.BufferTooSmall, requests[0].err.?);
     try std.testing.expect(requests[0].value == null);

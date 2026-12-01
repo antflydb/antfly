@@ -319,7 +319,7 @@ Most are resolved into `ResourceManager` fields in `resource_manager.zig`.
 | `ANTFLY_EXPERIMENT_VECTOR_READ_SINGLE_HELPER` | Allow one helper per positional payload batch; `0` disables | on | kept default |
 | `ANTFLY_EXPERIMENT_QUERY_PACKING` | RaBitQ query bit-plane packing: `reduce`, `lanes` (prior path) or `mask` | `reduce` | kept default |
 | `ANTFLY_EXPERIMENT_VECTOR_READ_INLINE` | Drain positional payload batches in the caller (takes precedence over the helper flag) | off | experiment |
-| `ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE` | Probe-then-widen vector-read worker fan-out per batch | off | experiment |
+| `ANTFLY_EXPERIMENT_VECTOR_READ_ADAPTIVE` | Probe-then-widen vector-read workers per batch; 0 disables and 1 enables across read types | mapped float32 exact batches | qualification override |
 | `ANTFLY_EXPERIMENT_VECTOR_READ_PROFILE` | Export exact-read batch, helper and timing counters | off | diagnostic |
 | `ANTFLY_EXPERIMENT_UNIFIED_VECTOR_FETCH` | Resolve member bindings and missing metadata in one bounded rerank wave before one native payload batch | off | experiment |
 | `ANTFLY_EXPERIMENT_QUERY_SNAPSHOT` | Capture catalog, identity, primary metadata, ANN and source generations at one sequence, then release the apply fence | off | experiment |

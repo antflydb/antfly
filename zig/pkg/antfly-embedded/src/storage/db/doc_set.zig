@@ -99,9 +99,18 @@ pub fn fromOrdinalsAlloc(alloc: Allocator, ordinals_in: []const DocOrdinal) !Res
 pub fn fromOrdinalsWithPolicyAlloc(alloc: Allocator, ordinals_in: []const DocOrdinal, policy: BitmapPolicy) !ResolvedDocSet {
     if (ordinals_in.len == 0) return .none;
 
-    const ordinals = try alloc.dupe(DocOrdinal, ordinals_in);
+    return fromOwnedOrdinalsAlloc(alloc, try alloc.dupe(DocOrdinal, ordinals_in), policy);
+}
+
+/// Consumes the caller's buffer, including on failure.
+pub fn fromOwnedOrdinalsAlloc(alloc: Allocator, ordinals: []DocOrdinal, policy: BitmapPolicy) !ResolvedDocSet {
+    if (ordinals.len == 0) {
+        alloc.free(ordinals);
+        return .none;
+    }
     errdefer alloc.free(ordinals);
-    ordinal_core.sort(DocOrdinal, ordinals);
+    if (!std.sort.isSorted(DocOrdinal, ordinals, {}, std.sort.asc(DocOrdinal)))
+        ordinal_core.sort(DocOrdinal, ordinals);
     const unique_len = uniqueSortedOrdinals(ordinals);
 
     if (!shouldUseBitmapStatsWithPolicy(unique_len, ordinalSpan(ordinals[0..unique_len]), policy)) {

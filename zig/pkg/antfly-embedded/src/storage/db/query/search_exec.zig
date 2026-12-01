@@ -13041,9 +13041,11 @@ fn resolvedDocSetForTextDocNumsFromOrdinalSidecarAlloc(
 
 fn projectTextDocOrdinalsAlloc(alloc: Allocator, snapshot: *const index_mod.IndexSnapshot, doc_nums: []const u32) !?doc_set.ResolvedDocSet {
     const ordinals = (try snapshot.docOrdinalsForDocNumsAlloc(alloc, doc_nums)) orelse return null;
-    defer alloc.free(ordinals);
-    if (ordinals.len == 0) return null;
-    return try doc_set.fromOrdinalsAlloc(alloc, ordinals);
+    if (ordinals.len == 0) {
+        alloc.free(ordinals);
+        return null;
+    }
+    return try doc_set.fromOwnedOrdinalsAlloc(alloc, ordinals, .{});
 }
 
 fn reconcileOwnedOrdinalSet(alloc: Allocator, projected: doc_set.ResolvedDocSet, executor: StructuredFilterResolverExecutor) !doc_set.ResolvedDocSet {
@@ -39223,12 +39225,18 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
     writer.attachResourceManager(&manager);
     var seg = segment_mod.SegmentWriter.init(a);
     defer seg.deinit();
-    var ordinals: [doc_set.bitmap_min_cardinality + 1]u32 = undefined;
+    var tenants = @import("../../../section/inverted.zig").InvertedIndexBuilder.init(a, .{});
+    defer tenants.deinit();
+    var ordinals: [2 * doc_set.bitmap_min_cardinality + 1]u32 = undefined;
     for (&ordinals, 0..) |*ordinal, i| {
         ordinal.* = @intCast(i + 1);
+        try tenants.addDocument(@intCast(i), &.{.{ .term = if (i % 2 == 0) "one" else "two", .freq = 1, .norm = 1 }});
         var buf: [32]u8 = undefined;
         try seg.addStoredDoc(try std.fmt.bufPrint(&buf, "doc-{d}", .{i}), "{}");
     }
+    const postings = try tenants.build();
+    defer a.free(postings);
+    try seg.addSection(try seg.addField("tenant.keyword"), .inverted_text, postings);
     try seg.addDocOrdinals(&ordinals);
     const bytes = try seg.build();
     defer a.free(bytes);
@@ -39260,6 +39268,17 @@ test "structured ordinal membership reuses sidecars and reapplies primary visibi
         try std.testing.expect(empty == .none);
     }
     try std.testing.expectEqual(hits + 2, snapshot.graph_predicates.hits);
+    for (0..2) |pass| {
+        for ([_][]const u8{ "one", "two" }, 0..) |tenant, i| {
+            const effective = try std.fmt.allocPrint(arena.allocator(), "{{\"term\":{{\"tenant\":\"{s}\"}}}}", .{tenant});
+            const scoped = search_mod.SearchQuery{ .term = .{ .field = "tenant.keyword", .term = tenant } };
+            var members = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, scoped, false, .{}, null, effective)).?;
+            defer members.deinit(a);
+            try std.testing.expectEqual(i == 0, members.containsOrdinal(1));
+            try std.testing.expectEqual(i == 1, members.containsOrdinal(2));
+        }
+        try std.testing.expectEqual(hits + 2 + 2 * pass, snapshot.graph_predicates.hits);
+    }
     try std.testing.expect(try writer.deleteById("doc-1"));
     var deleted = (try collectSearchQueryResolvedDocSetAlloc(a, arena.allocator(), executor, &entry, all, false, .{}, null, json)).?;
     defer deleted.deinit(a);
