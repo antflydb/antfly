@@ -13498,16 +13498,11 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             const graph = request.graph;
             const node = graph.node(id);
             const attrs = node.op.fused_layer_norm_backward;
-            if (node.num_inputs != 4 or attrs.dim == 0 or node.output_shape.dtype != .f32 or node.output_shape.rank() != 2) return;
             const dim = attrs.dim;
-            const input = graph.node(node.inputs[0]).output_shape;
-            if (input.dtype != .f32 or input.rank() == 0 or input.dim(input.rank() - 1) != dim or
-                !input.eq(graph.node(node.inputs[3]).output_shape)) return;
-            const count = std.math.cast(usize, input.numElements() orelse return) orelse return;
-            if (count == 0 or count % dim != 0) return;
-            const rows = count / dim;
+            const rows = @import("../graph/metal_capabilities.zig").layerNormGradientRows(graph, id) orelse return;
+            const count = rows * dim;
             const bytes = metal_runtime.antfly_metal_norm_gradient_workspace_bytes(compute.provider_impl.raw_decode_runtime, rows, dim);
-            if (bytes == 0 or node.output_shape.dim(0) != rows + 2 or node.output_shape.dim(1) != dim) return;
+            if (bytes == 0) return;
             const size = try std.math.mul(usize, (rows + 2) * dim, @sizeOf(f32));
             var draft: @This() = .{
                 .allocator = request.allocator,
@@ -13521,7 +13516,6 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             for (node.getInputs(), 0..) |operand, n| {
                 if (operand >= request.node_facts.len) return;
                 const shape = graph.node(operand).output_shape;
-                if ((n == 1 or n == 2) and (shape.dtype != .f32 or shape.rank() != 1 or shape.dim(0) != dim)) return;
                 const payload = std.math.mul(usize, if (n == 1 or n == 2) dim else count, @sizeOf(f32)) catch return;
                 if (!acceptsDenseRegionInput(compute, request.node_facts[operand], request.implementation, shape, payload)) return;
                 const known = std.mem.indexOfScalar(NodeId, draft.inputs[0..draft.input_count], operand);
@@ -13955,6 +13949,82 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         }
     }
 
+    /// The ordinary primitive plan can lose a downstream layout when a LoRA
+    /// scale is baked into its region. Select dependent owners in submission
+    /// order, using only selected publications and checked pointwise activation routes.
+    fn appendAdapterFrameRegions(self: *MetalCompute, request: @import("../execution/region_route.zig").Prepare, positions: []const u32, owners: *std.ArrayList(@import("../execution/region_route.zig").Owned)) !void {
+        const route = @import("../execution/kernel_route.zig");
+        const NodeId = ml.graph.NodeId;
+        for (request.dispatch_requirements) |item| {
+            if (item == .adapter and @import("../execution/region_schedule.zig").isPartitionMember(item.adapter.output, request.partition_nodes, positions)) break;
+        } else {
+            try AdapterNormRegion.append(self, request, positions, owners);
+            try TrainingFfnRegion.append(self, request, positions, owners);
+            return;
+        }
+
+        var arena = std.heap.ArenaAllocator.init(request.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const facts = try a.dupe(route.Binding, request.node_facts);
+        var recipes: std.AutoHashMapUnmanaged(NodeId, usize) = .empty;
+        for (request.dispatch_requirements, 0..) |item, index| {
+            const position = switch (item) {
+                .training_ffn => |ffn| ffn.entry,
+                .adapter => |adapter| adapter.output,
+                .adapter_norm => |norm| norm.output,
+                else => continue,
+            };
+            if (!@import("../execution/region_schedule.zig").isPartitionMember(position, request.partition_nodes, positions)) continue;
+            const entry = try recipes.getOrPut(a, position);
+            if (entry.found_existing) return error.OverlappingRegionBoundary;
+            entry.value_ptr.* = index;
+        }
+        const table: *const ops.ComputeBackend.VTable = @ptrCast(@alignCast(request.implementation.table));
+        const backend = ops.ComputeBackend{ .ptr = self, .vtable = table };
+        const Publication = struct {
+            fn write(allocator: std.mem.Allocator, bindings: []route.Binding, target: ops.ComputeBackend, node: NodeId, logical: ml.graph.Shape) !void {
+                const planes = try allocator.alloc(@import("../execution/storage_ownership.zig").Plane, 1);
+                planes[0] = try @import("../execution/route_selection.zig").Selection.densePlane(logical, target, .primary, 0);
+                bindings[node] = .{ .planned = .{ .logical = logical, .planes = planes } };
+            }
+        };
+        var current = request;
+        current.node_facts = facts;
+        for (request.partition_nodes) |id| {
+            if (recipes.get(id)) |index| {
+                current.dispatch_requirements = request.dispatch_requirements[index..][0..1];
+                const before = owners.items.len;
+                switch (current.dispatch_requirements[0]) {
+                    .training_ffn => try TrainingFfnRegion.append(self, current, positions, owners),
+                    .adapter => try AdapterRegion.append(self, current, positions, owners),
+                    .adapter_norm => try AdapterNormRegion.append(self, current, positions, owners),
+                    else => unreachable,
+                }
+                for (owners.items[before..]) |owner| for (owner.requirements.outputs) |output|
+                    try Publication.write(a, facts, backend, output.node, output.logical);
+            } else if (facts[id] == .unknown) {
+                const node = request.graph.node(id);
+                if (node.num_inputs != 1 or node.output_shape.dtype != .f32 or
+                    @import("../graph/metal_partition_executor.zig").activationKindForGraphNode(node) == null or
+                    facts[node.inputs[0]] == .unknown or !node.output_shape.eq(request.graph.node(node.inputs[0]).output_shape)) continue;
+                const descriptor = ops.kernel_descriptor.lower(request.graph, id) orelse continue;
+                if (descriptor.operation != .unary) continue;
+                const inputs: []const route.Binding = &.{facts[node.inputs[0]]};
+                const bytes = try std.math.mul(usize, descriptor.elements(), descriptor.output_shape.dtype.byteSize());
+                const output = route.OutputSlot{ .node = id, .logical = descriptor.output_shape, .allocation = 0, .epoch = 0, .writable_bytes = bytes };
+                var activation = (try prepareKernelRouteOp(self, .{ .allocator = request.allocator, .descriptor = &descriptor, .implementation = request.implementation, .inputs = inputs, .output = output })) orelse continue;
+                defer activation.deinit();
+                const required = activation.requirements;
+                if (required.primary_bytes != bytes or required.opaque_workspace or required.auxiliaries.count != 0 or
+                    required.workspace.byte_size != 0 or required.workspace.host_byte_size != 0 or
+                    required.probe_workspace.byte_size != 0 or required.probe_workspace.host_byte_size != 0 or required.probe_output != .none) continue;
+                try activation.validate(.{ .inputs = inputs, .output = output });
+                try Publication.write(a, facts, backend, id, descriptor.output_shape);
+            }
+        }
+    }
+
     fn prepareDenseProjectionRegions(ctx: *anyopaque, request: @import("../execution/region_route.zig").Prepare) !?@import("../execution/region_route.zig").OwnedList {
         const region = @import("../execution/region_route.zig");
         const route = @import("../execution/kernel_route.zig");
@@ -13986,11 +14056,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var ple_watches: std.ArrayList(PleReadiness) = .empty;
         defer ple_watches.deinit(request.allocator);
         if (ordinary) {
-            try AdapterRegion.append(self, request, positions, &result);
+            try self.appendAdapterFrameRegions(request, positions, &result);
             try QuantizedPleRegion.append(self, request, positions, &result, &ple_watches);
             try RmsResidualRegion.append(self, request, positions, &result);
-            try AdapterNormRegion.append(self, request, positions, &result);
-            try TrainingFfnRegion.append(self, request, positions, &result);
             try AdapterGradientRegion.append(self, request, positions, &result);
         }
         const priority_owners = result.items.len;
@@ -58797,7 +58865,9 @@ const PreparedDenseRegionFixture = struct {
         try std.testing.expectEqual(references, physical.device.?.ref.ref_count.load(.acquire));
         try std.testing.expectEqualDeep(identity, MetalCompute.parameterIdentity(MetalCompute.toBuf(source)));
     }
-    fn runInstalled(cb: ops.ComputeBackend, graph: *const ml.graph.Graph, nodes: []const ml.graph.NodeId, values: []const CT, expected: []const []const f32, expect_region: bool, mixed_fusion: bool) !void {
+    const Schedule = enum { projection_head, primitives, decoder_fusion, training_ffn };
+
+    fn runInstalled(cb: ops.ComputeBackend, graph: *const ml.graph.Graph, nodes: []const ml.graph.NodeId, values: []const CT, expected: []const []const f32, schedule: Schedule) !void {
         const a = std.testing.allocator;
         const interpreter = @import("../graph/interpreter.zig");
         const route = @import("../execution/kernel_route.zig");
@@ -58837,7 +58907,7 @@ const PreparedDenseRegionFixture = struct {
         var resident = Resident{};
         try std.testing.expectEqual(ownership.Coverage.complete, try functions.storageOwnership.?(cb.ptr, values[0], .{ .context = &resident, .visit = Resident.emit }));
         const activation = route.InputBinding{ .node_id = nodes[0], .value = .{ .resident = .{ .logical = graph.node(nodes[0]).output_shape, .planes = resident.planes[0..resident.count], .implementation = .{ .context = cb.ptr, .table = cb.vtable } } } };
-        if (!expect_region) {
+        if (schedule != .projection_head) {
             try std.testing.expect(pool.metal_frame_dispatch);
             const selected = (try pool.prepareRoutes(&.{activation})) orelse return error.MissingPreparedRoutes;
             defer selected.release();
@@ -58847,7 +58917,19 @@ const PreparedDenseRegionFixture = struct {
             }
             const wrong = [_]interpreter.RuntimeInput{.{ .node_id = nodes[0], .value = values[1], .source_backend = &cb }};
             try std.testing.expectError(error.PreparedRegionBindingChanged, selected.validateRuntimeInputs(&wrong, &cb));
-            try std.testing.expectEqual(@as(usize, if (mixed_fusion) 1 else 0), selected.pool.regions.len);
+            try std.testing.expectEqual(@as(usize, @intFromBool(schedule != .primitives)), selected.pool.regions.len);
+            if (schedule == .training_ffn) {
+                const installed = &selected.pool.regions[0];
+                for (pool.metal_dispatch_requirements) |requirement| {
+                    if (requirement != .training_ffn) continue;
+                    try std.testing.expect(MetalCompute.attestsTrainingFfn(cb, &installed.owner, requirement.training_ffn));
+                    const owner: *const MetalCompute.TrainingFfnRegion = @ptrCast(@alignCast(installed.owner.context));
+                    try std.testing.expectEqual(@as(usize, 2), owner.linear_count);
+                    try std.testing.expectEqual(graph.outputs.items.len, installed.outputs.len);
+                    for (graph.outputs.items) |output| try std.testing.expectEqual(installed, selected.pool.regionForNode(output).?);
+                    break;
+                } else return error.MissingCompiledTrainingFfn;
+            }
             var claims = switch (try selected.claimRegions(a, null, &.{activation})) {
                 .ready => |owned| owned,
                 .no_regions => null,
@@ -58855,8 +58937,8 @@ const PreparedDenseRegionFixture = struct {
             };
             defer if (claims) |*owned| owned.releaseUnsubmitted();
             var result = try executable.run(a, .{ .runtime_inputs = inputs[0..parameter_count], .prepared_routes = selected, .region_claims = if (claims) |*owned| owned else null, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
-            try std.testing.expectEqual(@as(u64, if (mixed_fusion) 1 else 0), result.stats.runtime_region_plan_dispatches);
             defer result.deinit(&executable.runtime);
+            try std.testing.expectEqual(@as(u64, @intFromBool(schedule != .primitives)), result.stats.runtime_region_plan_dispatches);
             try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
             try std.testing.expectEqual(expected.len, result.outputs.len);
             for (result.outputs, expected) |output, wants| {
@@ -58864,7 +58946,7 @@ const PreparedDenseRegionFixture = struct {
                 defer a.free(actual);
                 for (actual, wants) |found, want| try std.testing.expectApproxEqAbs(want, found, 0.0001);
             }
-            if (mixed_fusion) {
+            if (schedule == .decoder_fusion) {
                 // The private decoder Frame has a single provider, while the
                 // general partitioned executable also owns a fallback backend.
                 var layout = try @import("../execution/graph_runtime.zig").PhysicalLayout.create(a, graph, &.{&cb}, .{}, false);
@@ -59111,7 +59193,7 @@ const PreparedDenseRegionFixture = struct {
                 const first = try raw_builder.matmul(raw_nodes[0], try raw_builder.transpose(raw_nodes[1], &.{ 1, 0 }));
                 try raw.markOutput(try raw_builder.add(first, raw_nodes[2]));
                 try raw.markOutput(try raw_builder.matmul(raw_nodes[0], try raw_builder.transpose(raw_nodes[3], &.{ 1, 0 })));
-                try runInstalled(cb, &raw, &raw_nodes, values[0..parameters], expected[0..count], false, true);
+                try runInstalled(cb, &raw, &raw_nodes, values[0..parameters], expected[0..count], .decoder_fusion);
             }
             if (count == 2) {
                 const route = @import("../execution/kernel_route.zig");
@@ -59235,14 +59317,14 @@ const PreparedDenseRegionFixture = struct {
                     for (actual, wanted) |found, want| try std.testing.expectApproxEqAbs(want, found, 0.0001);
                 }
             }
-            try runInstalled(cb, &graph, nodes[0..parameters], values[0..parameters], expected[0..count], true, false);
+            try runInstalled(cb, &graph, nodes[0..parameters], values[0..parameters], expected[0..count], .projection_head);
             const outputs = graph.outputs.items;
             outputs[0] = try builder.neg(outputs[0]);
             for (expected[0]) |*value| value.* = -value.*;
-            try runInstalled(cb, &graph, nodes[0..parameters], values[0..parameters], expected[0..count], false, true);
+            try runInstalled(cb, &graph, nodes[0..parameters], values[0..parameters], expected[0..count], .decoder_fusion);
             if (count == 2) {
                 graph.outputs.items.len = 1;
-                try runInstalled(cb, &graph, nodes[0..3], values[0..3], expected[0..1], false, false);
+                try runInstalled(cb, &graph, nodes[0..3], values[0..3], expected[0..1], .primitives);
             }
         }
     }
@@ -59304,7 +59386,7 @@ const PreparedDenseRegionFixture = struct {
             const activation = try builder.parameter("x", ml.graph.Shape.init(.f32, &.{ rows, 64 }));
             const parameter = try builder.parameter("q", ml.graph.Shape.init(.f32, &.{ 64, 64 }));
             try graph.markOutput(try builder.linearNoBias(activation, parameter, rows, 64, 64));
-            try runInstalled(cb, &graph, &.{ activation, parameter }, &.{ input, values[1] }, &.{wanted}, false, false);
+            try runInstalled(cb, &graph, &.{ activation, parameter }, &.{ input, values[1] }, &.{wanted}, .primitives);
         }
         const activation_peer = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&x, &.{ 1, 64 }));
         defer cb.free(activation_peer);
@@ -59351,13 +59433,13 @@ const PreparedDenseRegionFixture = struct {
                 const transpose = try builder.transpose(weight, &.{ 1, 0 });
                 try graph.markOutput(try builder.matmul(params[0], transpose));
             }
-            try runInstalled(cb, &graph, &params, values[0..3], expected[0..2], false, true);
+            try runInstalled(cb, &graph, &params, values[0..3], expected[0..2], .decoder_fusion);
             const first = graph.outputs.items[0];
             graph.outputs.items[0] = try builder.relu(first);
             const rectified = try a.dupe(f32, expected[0]);
             defer a.free(rectified);
             for (rectified) |*value| value.* = @max(value.*, 0);
-            try runInstalled(cb, &graph, &params, values[0..3], &.{ rectified, expected[1] }, false, true);
+            try runInstalled(cb, &graph, &params, values[0..3], &.{ rectified, expected[1] }, .decoder_fusion);
         }
         for ([_]usize{ 2, 3 }) |projection_count| {
             var graph = ml.graph.Graph.init(a);
@@ -59448,7 +59530,7 @@ const PreparedDenseRegionFixture = struct {
             selected.deinit();
             selected_live = false;
             try profile.finishSubmission();
-            try runInstalled(cb, &graph, nodes[0..count], values[0 .. projection_count + 1], expected[0..projection_count], true, false);
+            try runInstalled(cb, &graph, nodes[0..count], values[0 .. projection_count + 1], expected[0..projection_count], .projection_head);
             // Actual assigned output ownership survives the selected slot pins,
             // and the following whole public execution of this same graph.
             for (0..projection_count) |index| {
@@ -64851,7 +64933,7 @@ test "complete Metal DeBERTa FFN frame publishes escaped activations through pin
             try graph.markOutput(gelu);
             const activated: [8]f32 = @splat(0.841344746);
             const result: [4]f32 = @splat(3.61537898);
-            try PreparedDenseRegionFixture.runInstalled(cb, &graph, &ids, &values, &.{ &result, &activated }, false, true);
+            try PreparedDenseRegionFixture.runInstalled(cb, &graph, &ids, &values, &.{ &result, &activated }, .training_ffn);
         }
     };
     try @import("media_residency_test.zig").onMetal(Fixture.populate, Fixture.check);
@@ -65066,8 +65148,15 @@ test "complete Metal adapter gradient frames publish full B-only and transposed 
         defer routes.release();
         const installed = routes.pool.regionForNode(program.id_map[after]) orelse return error.MissingLoraGradientOwner;
         try std.testing.expect(routes.pool.completeOwnedPayload() != null);
-        try std.testing.expectEqual(nout, installed.outputs.len);
         try std.testing.expect(installed.owner.vtable == &MetalCompute.AdapterGradientRegion.table);
+        try std.testing.expectEqual(nout, installed.outputs.len);
+        for (program.graph.outputs.items) |id| {
+            const plane = routes.pool.regionForNode(id) orelse return error.MissingLoraGradientOutput;
+            try std.testing.expect(plane == installed);
+            for (installed.outputs) |output| {
+                if (output.slot.node == id) break;
+            } else return error.MissingLoraGradientOutput;
+        }
         if (mode == .full) try std.testing.expect(installed.workspace_bytes >= 4 * @sizeOf(f32));
         var claims = switch (try routes.claimRegions(a, null, facts[0..count])) {
             .ready => |owned| owned,

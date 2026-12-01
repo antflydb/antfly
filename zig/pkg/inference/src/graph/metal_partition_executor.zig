@@ -4533,6 +4533,17 @@ fn buildRuntimeRegionPlan(
                 continue;
             }
         }
+        // An enabled adapter backward program owns both gradient branches.
+        // Its initial dot also looks like an ordinary transposed-weight projection.
+        if (rank_adapter_backward_enabled) {
+            if (matchRankAdapterBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
+                regions[node_pos] = .{ .rank_adapter_backward = pattern };
+                pre_skip_stats.add(markRankAdapterBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
+                markRankAdapterBackwardSkipped(skipped, pattern);
+                region_count += 1;
+                continue;
+            }
+        }
         if (!raw_linear_regions_suppressed and raw_linear_bias_pair_enabled) {
             if (matchRawLinearBiasPairPattern(graph, node_ids, node_pos, reachable, last_use, skipped)) |pattern| {
                 regions[node_pos] = .{ .raw_linear_bias_pair = pattern };
@@ -4577,15 +4588,6 @@ fn buildRuntimeRegionPlan(
                 regions[node_pos] = .{ .deberta_attention = pattern };
                 markDebertaAttentionSkipped(graph, skipped, pattern);
                 recordAttentionInputMaxFirstNode(attention_input_max_first_node, pattern);
-                region_count += 1;
-                continue;
-            }
-        }
-        if (rank_adapter_backward_enabled) {
-            if (matchRankAdapterBackwardPattern(graph, node_ids, node_pos, reachable, skipped)) |pattern| {
-                regions[node_pos] = .{ .rank_adapter_backward = pattern };
-                pre_skip_stats.add(markRankAdapterBackwardPreSkipped(graph, reachable, skipped, pre_skipped_by_region, pattern));
-                markRankAdapterBackwardSkipped(skipped, pattern);
                 region_count += 1;
                 continue;
             }
@@ -8024,7 +8026,7 @@ fn isSupportedGatedFfnActivation(node: *const ml.graph.Node) bool {
     return activationKindForGraphNode(node) != null;
 }
 
-fn activationKindForGraphNode(node: *const ml.graph.Node) ?ops_mod.DecoderRuntimeActivationKind {
+pub fn activationKindForGraphNode(node: *const ml.graph.Node) ?ops_mod.DecoderRuntimeActivationKind {
     return switch (node.op) {
         .fused_gelu => .gelu,
         .fused_gelu_exact => .gelu_exact,
@@ -8159,7 +8161,7 @@ fn appendQkvAdapters(graph: *const Graph, qkv: LoraLinearQkvPattern, pending: *s
 fn appendAdapterFfn(graph: *const Graph, ffn: DebertaFfnForwardPattern, pending: *std.array_list.Managed(region_schedule.DispatchRequirement)) !?usize {
     // Preserve the two prepared biased projections and the ordinary activation.
     // An adapter publishes its private result before the next consumer runs.
-    if (ffn.activation_aux_id != null_node or graph.node(ffn.gelu_id).op != .fused_gelu_exact) return null;
+    if (ffn.activation_aux_id != null_node or activationKindForGraphNode(graph.node(ffn.gelu_id)) != ffn.activation) return null;
     const Plan = @import("../execution/metal_training_ffn.zig").Plan;
     const first = Plan.projection(graph, ffn.first_dot_id, ffn.first_base_add_id, ffn.input_id, ffn.first_weight_id, ffn.first_bias_id) orelse return null;
     const second = Plan.projection(graph, ffn.output_dot_id, ffn.output_base_add_id, ffn.gelu_id, ffn.second_weight_id, ffn.second_bias_id) orelse return null;
@@ -8271,6 +8273,7 @@ const LayerNormForwardPattern = struct {
 };
 
 const LoraBackwardPattern = struct {
+    publish_raw: [2]bool = @splat(false),
     d_after_a_id: NodeId,
     grad_a_dot_id: NodeId,
     grad_a_id: NodeId,
@@ -8303,6 +8306,7 @@ const LowRankLoraBackwardPattern = struct {
 };
 
 const RankAdapterBackwardPattern = struct {
+    publish_raw: [2]bool = @splat(false),
     d_after_a_id: NodeId,
     grad_a_dot_id: NodeId,
     grad_a_id: NodeId,
@@ -8964,6 +8968,30 @@ fn attentionMaskFromBias(
     return mask;
 }
 
+// The fused kernel returns dA and dB in parameter layout. A graph can also
+// return or consume either gradient in the original dot's transposed layout.
+fn publishAdapterGradients(graph: *const Graph, cb: *const ComputeBackend, values: []?CT, devices: []DeviceId, device: DeviceId, pattern: anytype, fused: ops_mod.LoraLinearBackwardResult) !void {
+    const outputs = [_]CT{ fused.grad_after_a, fused.grad_a, fused.grad_b };
+    errdefer for (outputs) |value| cb.free(value);
+    var raw: [2]?CT = @splat(null);
+    errdefer for (raw) |value| if (value) |v| cb.free(v);
+    const canonical = [_]NodeId{ pattern.d_after_a_id, pattern.grad_a_id, pattern.grad_b_id };
+    const dots = [_]NodeId{ pattern.grad_a_dot_id, pattern.grad_b_dot_id };
+    for (pattern.publish_raw, canonical[1..], outputs[1..], &raw) |requested, id, value, *target| {
+        if (!requested) continue;
+        const shape = graph.node(id).output_shape;
+        target.* = try cb.primTranspose(value, &.{ 1, 0 }, shape.dims[0..2]);
+    }
+    for (canonical, outputs) |id, value| {
+        values[id] = value;
+        devices[id] = device;
+    }
+    for (dots, raw) |id, maybe| if (maybe) |value| {
+        values[id] = value;
+        devices[id] = device;
+    };
+}
+
 fn executeLoraBackwardPattern(
     graph: *const Graph,
     cb: *const ComputeBackend,
@@ -8995,12 +9023,7 @@ fn executeLoraBackwardPattern(
         .scale = 1.0,
     })) orelse return false;
 
-    values[@intCast(pattern.d_after_a_id)] = fused.grad_after_a;
-    value_device[@intCast(pattern.d_after_a_id)] = device_id;
-    values[@intCast(pattern.grad_a_id)] = fused.grad_a;
-    value_device[@intCast(pattern.grad_a_id)] = device_id;
-    values[@intCast(pattern.grad_b_id)] = fused.grad_b;
-    value_device[@intCast(pattern.grad_b_id)] = device_id;
+    try publishAdapterGradients(graph, cb, values, value_device, device_id, pattern, fused);
     markLoraBackwardSkipped(skipped_nodes, pattern);
 
     if (stats) |s| {
@@ -9118,12 +9141,7 @@ fn executeRankAdapterBackwardPattern(
         return false;
     };
 
-    values[@intCast(pattern.d_after_a_id)] = fused.grad_after_a;
-    value_device[@intCast(pattern.d_after_a_id)] = device_id;
-    values[@intCast(pattern.grad_a_id)] = fused.grad_a;
-    value_device[@intCast(pattern.grad_a_id)] = device_id;
-    values[@intCast(pattern.grad_b_id)] = fused.grad_b;
-    value_device[@intCast(pattern.grad_b_id)] = device_id;
+    try publishAdapterGradients(graph, cb, values, value_device, device_id, pattern, fused);
     markRankAdapterBackwardSkipped(skipped_nodes, pattern);
 
     if (stats) |s| {
@@ -11057,6 +11075,10 @@ fn matchLoraBackwardPattern(
 
     return .{
         .d_after_a_id = d_after_a_id,
+        .publish_raw = .{
+            graphOutputContains(graph, grad_a_match.dot_id) or !onlyReachableConsumerIs(graph, grad_a_match.dot_id, grad_a_match.grad_a_id, reachable, &.{}),
+            graphOutputContains(graph, grad_b_match.dot_id) or !onlyReachableConsumerIs(graph, grad_b_match.dot_id, grad_b_match.grad_b_id, reachable, &.{}),
+        },
         .grad_a_dot_id = grad_a_match.dot_id,
         .grad_a_id = grad_a_match.grad_a_id,
         .grad_b_dot_id = grad_b_match.dot_id,
@@ -11199,6 +11221,10 @@ fn matchRankAdapterBackwardPattern(
 
     const pattern: RankAdapterBackwardPattern = .{
         .d_after_a_id = d_after_a_id,
+        .publish_raw = .{
+            graphOutputContains(graph, grad_a_match.dot_id) or !onlyReachableConsumerIs(graph, grad_a_match.dot_id, grad_a_match.grad_a_id, reachable, &.{}),
+            graphOutputContains(graph, grad_b_match.dot_id) or !onlyReachableConsumerIs(graph, grad_b_match.dot_id, grad_b_match.grad_b_id, reachable, &.{}),
+        },
         .grad_a_dot_id = grad_a_match.dot_id,
         .grad_a_id = grad_a_match.grad_a_id,
         .grad_b_dot_id = grad_b_match.dot_id,

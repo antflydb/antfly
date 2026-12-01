@@ -46991,24 +46991,28 @@ test "LightOnOCR3 CUDA pinned OCR metadata owns queued host bytes across arena a
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
     for ([_]bool{ false, true }) |allow_events| {
-        var controller = @import("../../runtime/tier/memory.zig").AdmissionController{};
+        const domain = try TestCacheFunding.Domain.create();
+        defer domain.release();
+        const controller = &domain.controller;
         var compute = try CudaCompute.testing.init(a);
         defer compute.deinit();
         compute.capability_profile = .lightonocr3;
         compute.ocr_pinned_metadata_enabled = true;
         const capacity = @import("pinned_input_arena.zig").capacity;
         const events = allow_events;
-        compute.ctx.video_cache_budget.admission = .{ .controller = &controller, .limits = .{ .host_limit_bytes = if (events) capacity else capacity - 1 }, .check_live_memory = false };
+        compute.ctx.video_cache_budget.admission = .{ .controller = controller, .limits = .{ .host_limit_bytes = if (events) capacity else capacity - 1 }, .check_live_memory = false };
         defer compute.ctx.video_cache_budget.admission = null;
         const small_count = pinned_scalar_upload_slot_count + 3;
         var small = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, small_count * 4);
         defer small.free(&compute.ctx);
+        var funding: TestCacheFunding = .{};
+        defer funding.close(&compute);
         if (events) {
-            // This legacy wrap fixture explicitly creates its raw backing
-            // outside execution. The managed cold-token path is tested below.
-            try std.testing.expect(try compute.ocr_pinned_metadata_arena.uploadUnadmitted(&compute.ctx, small, &.{ 0, 0, 0, 0 }));
-            try compute.ctx.synchronize();
-            compute.ocr_pinned_metadata_arena.offset = capacity - 256;
+            try funding.auxiliary(&compute, domain, .pinned_metadata_host);
+            const arena = (try compute.acquirePinnedMetadataArena()) orelse return error.MissingPreparedMetadataArena;
+            arena.offset = capacity - 256;
+        } else {
+            try std.testing.expectError(error.ResourceLimitExceeded, funding.auxiliary(&compute, domain, .pinned_metadata_host));
         }
         for (0..small_count) |i| {
             var value: u32 = @intCast(i * 17 + 31);
@@ -47055,6 +47059,7 @@ test "LightOnOCR3 CUDA pinned OCR metadata owns queued host bytes across arena a
         compute.ctx.debug_graph_capture_active = true;
         try std.testing.expectError(error.CudaGraphCaptureUnsafeHostCopy, copyFromHostTracked(&compute, small, &.{ 1, 2, 3, 4 }));
         compute.ctx.debug_graph_capture_active = false;
+        funding.close(&compute);
         try compute.configureEmbeddingGemma2Admission(null);
         try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_scratch_bytes);
     }

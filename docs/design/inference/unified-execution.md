@@ -3349,6 +3349,14 @@ intermediate values reuse two disjoint ranges. An external consumer
 of an intermediate, a mixed format or a missing immutable weight
 binding selects the existing compatible execution path.
 
+The normalized multirow QKV and dense gated FFN owners preserve the
+prepared grouped projections. A functional GQA projection can use the
+assigned attention output and workspace. Stateful GQA executes through
+the decoder callback that holds the writable K/V pages and advances the
+layer cursor. The static partition has no authority to publish those
+mutations. An authored decoder accepts a grouped QKV dispatch only when
+its three steps match the published program order.
+
 Whole-frame admission excludes MPS operations with undisclosed scratch,
 base projections without an attested slot, and normalization or transpose
 intermediates that the selected fused kernel cannot publish. The ordinary
@@ -3362,6 +3370,15 @@ a separate comparison with cuDNN enabled on both binaries, every vector
 matched. Across 12 samples per side the text median was 8.780 ms for the
 control and 8.755 ms for the candidate. The corresponding p95 values were
 9.162 and 9.398 ms.
+
+At `121a33e4d4` all 17 released GB10 HTTP responses matched the frozen
+default-engine references. The M4 Max run passed 108 focused cases and
+skipped two. Four Metal gradient or adapter routing checks failed. The
+GB10 run passed 207 focused cases and skipped seven. Its pinned-metadata
+wrap fixture attempted an unadmitted allocation under an active admission
+policy. Both runs reported zero leaks. The M4 run passed the released T5
+prefixes, the real LightOnOCR invoice, the imported ONNX-to-Whisper
+handoff, the Q4_0 offset comparison and first-token K/V rollback.
 
 The [closure audit](#issue-closure-audit) distinguishes declared execution
 from observation of dynamic CUDA recipes, specialized regions outside
