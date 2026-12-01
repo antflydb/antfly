@@ -473,15 +473,15 @@ pub const Executor = struct {
     /// any prefill reservations made so far are rolled back. Once the forward
     /// completes, the prefill state is committed and rollback is suppressed.
     /// All GPU steps drain before publication. Only one submitted and one
-    /// active frame exist at a time. Two logits banks are reused in order;
+    /// active frame exist at a time. They use the same private logits in queue order;
     /// the cohort's independent page states stay borrowed for the whole burst.
     fn finishLightOnGpuTokenBurst(
         self: *Executor,
         claimed: []const runtime.scheduler.native_generate.StepItem,
         items: []MixedBatchDecodeItem,
         first_frame: *@import("submission.zig").Scope,
-        first_logits: ops.CT,
-        head: ops.CT,
+        logits: ops.CT,
+        head_slot: usize,
         embedding_slot: usize,
         steps: usize,
         before_frames: u64,
@@ -494,7 +494,6 @@ pub const Executor = struct {
         errdefer self.context.allocator.free(first);
         const rest = try self.context.allocator.alloc(u32, (steps - 1) * claimed.len);
         errdefer self.context.allocator.free(rest);
-        var second_logits: ?ops.CT = null;
         var previous_hidden: ?ops.CT = null;
         var pending: @import("submission.zig").Pending = .{ .backend = self.context.cb };
         defer {
@@ -503,9 +502,8 @@ pub const Executor = struct {
                 if (pending.active) platform.inference_process_supervisor.restartWorker();
             };
             if (previous_hidden) |hidden| self.context.cb.free(hidden);
-            if (second_logits) |logits| self.context.cb.free(logits);
         }
-        try M.encodeLightOnBurstArgmax(self.context.cb, first_logits, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds());
+        try M.encodeLightOnBurstArgmax(self.context.cb, logits, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds());
         try first_frame.submitInto(&pending);
         for (1..steps) |step| {
             var frame = try @import("submission.zig").Scope.beginPipelined(self.context.cb);
@@ -538,15 +536,9 @@ pub const Executor = struct {
             // frame retains encoded resources until cancel/drain.
             var hidden_owned = true;
             defer if (hidden_owned) self.context.cb.free(hidden.hidden);
-            if (second_logits == null) {
-                second_logits = try self.context.cb.linearNoBias(hidden.hidden, head, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
-            } else {
-                // The bank from step-2 has completed before this frame began.
-                // No additional vocabulary-sized allocation as width grows.
-                const output = if (step % 2 == 0) first_logits else second_logits.?;
-                try M.lightOnBurstHeadInto(self.context.cb, hidden.hidden, head, output, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
-            }
-            const logits = if (step % 2 == 0) first_logits else second_logits.?;
+            // Only encode the successor here. Its GPU write cannot start until
+            // pending.wait below retires the predecessor's argmax on this bank.
+            try M.lightOnBurstHeadInto(self.context.cb, hidden.hidden, head_slot, logits, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
             try M.encodeLightOnBurstArgmax(self.context.cb, logits, claimed.len, self.context.gpt_config.vocab_size, self.context.gpt_config.suppressTokenIds());
             // Copy the previous token buffer before the next producer may
             // overwrite it. GPU embedding already captured its dependency.
@@ -1796,7 +1788,7 @@ pub const Executor = struct {
                 {
                     const head = try self.graphWeight("lm_head.weight");
                     defer self.context.cb.free(head);
-                    var burst_slot: ?usize = null;
+                    var burst_slots: ?struct { embedding: usize, head: usize } = null;
                     const burst_steps = if (self.gpu_token_burst_lighton_decode and self.single_frame_lighton_decode and
                         !self.gpu_greedy_stream_lighton_decode and self.access.mutex != null and
                         M.lightOnPreparedStreamReady(self.context.cb, self.context.gpt_config.*, claimed.len))
@@ -1806,7 +1798,13 @@ pub const Executor = struct {
                     if (burst_steps >= 2) {
                         const embedding = try self.graphWeight("model.embed_tokens.weight");
                         defer self.context.cb.free(embedding);
-                        burst_slot = try M.lightOnBurstEmbeddingSlot(self.context.cb, embedding, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
+                        const dim = self.context.gpt_config.hidden_size;
+                        const vocab = self.context.gpt_config.vocab_size;
+                        if (try M.lightOnBurstWeightSlot(self.context.cb, embedding, dim, vocab)) |embedding_slot| {
+                            if (try M.lightOnBurstWeightSlot(self.context.cb, head, dim, vocab)) |head_slot| {
+                                burst_slots = .{ .embedding = embedding_slot, .head = head_slot };
+                            }
+                        }
                     }
                     var frame = try @import("submission.zig").Scope.begin(self.context.cb);
                     defer frame.deinit();
@@ -1825,7 +1823,7 @@ pub const Executor = struct {
                         defer self.context.cb.free(hidden);
                         const logits = try self.context.cb.linearNoBias(hidden, head, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
                         defer self.context.cb.free(logits);
-                        if (burst_slot) |slot| return self.finishLightOnGpuTokenBurst(claimed, items, &frame, logits, head, slot, burst_steps, before.submits, before.argmaxes);
+                        if (burst_slots) |slots| return self.finishLightOnGpuTokenBurst(claimed, items, &frame, logits, slots.head, slots.embedding, burst_steps, before.submits, before.argmaxes);
                         try M.ensureFrameArgmaxScope(self.context.cb);
                         // Never replay a forward after it has updated recurrent/KV
                         // state. A failure must fail this claimed step instead.

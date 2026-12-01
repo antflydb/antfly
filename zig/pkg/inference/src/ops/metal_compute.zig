@@ -2452,9 +2452,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         self.lighton_single_frame_stats[if (submits == 1 and argmaxes == 1) 0 else 1] += 1;
     }
 
-    /// Prepare the original embedding weight before any decode frame starts.
+    /// Resolve the immutable BF16 embedding and head before any decode frame starts.
     /// Model admission already includes every checkpoint tensor in full.
-    pub fn lightOnBurstEmbeddingSlot(cb: *const ops.ComputeBackend, weight: CT, dim: usize, vocab: usize) !?usize {
+    pub fn lightOnBurstWeightSlot(cb: *const ops.ComputeBackend, weight: CT, dim: usize, vocab: usize) !?usize {
         if (cb.kind() != .metal or cb.decoderRuntimeHasActiveFrame() or cb.decoderRuntimeHasSubmittedFrame() or
             (dim != 1024 and dim != 2560) or vocab != 248320) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -2481,11 +2481,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.ctFromOwnedMetalTensor(output);
     }
 
-    /// Reuse a completed logits bank without a temporary or CPU fallback.
-    pub fn lightOnBurstHeadInto(cb: *const ops.ComputeBackend, input: CT, weight: CT, output: CT, rows: usize, dim: usize, vocab: usize) !void {
+    /// The executor submits this write only after the previous logits reader retires.
+    pub fn lightOnBurstHeadInto(cb: *const ops.ComputeBackend, input: CT, slot: usize, output: CT, rows: usize, dim: usize, vocab: usize) !void {
         if (cb.kind() != .metal or !cb.decoderRuntimeHasActiveFrame() or rows < 2 or rows > 64 or
             (dim != 1024 and dim != 2560) or vocab != 248320) return error.ResidentImageOperationUnavailable;
-        if (!try linearNoBiasIntoOp(cb.ptr, input, weight, output, rows, dim, vocab)) return error.ResidentImageOperationUnavailable;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const destination = if (toBuf(output).metal_tensor) |*tensor| tensor else return error.ResidentImageOperationUnavailable;
+        if (!deviceTensorMatchesLinearRows(destination, rows, vocab) or bufElemCount(toBuf(input)) != rows * dim)
+            return error.InvalidTensorShape;
+        if (!try self.applyPreparedLinearInto(&.{ .slot = slot, .input = input, .in_dim = dim, .out_dim = vocab }, output))
+            return error.ResidentImageOperationUnavailable;
     }
 
     pub fn encodeLightOnBurstArgmax(cb: *const ops.ComputeBackend, logits: CT, rows: usize, vocab: usize, suppress: []const i32) !void {

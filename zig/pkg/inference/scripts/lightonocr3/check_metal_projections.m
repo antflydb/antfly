@@ -4001,11 +4001,11 @@ static int frame_metadata_check(termite_metal_decode_runtime *r) {
 
 static int batch_argmax_check(termite_metal_decode_runtime *r) {
     const size_t dim = 248320;
-    const size_t row_cases[] = {1, 2, 16, 33, 64, 65};
+    const size_t row_cases[] = {1, 2, 8, 16, 33, 64, 65};
     const int32_t suppress_ids[] = {-1, 2, 1024};
     id<MTLBuffer> suppress = [r->device newBufferWithBytes:suppress_ids length:sizeof(suppress_ids) options:MTLResourceStorageModeShared];
     if (suppress == nil) return 70;
-    for (size_t ri = 0; ri < 6; ++ri) {
+    for (size_t ri = 0; ri < sizeof(row_cases) / sizeof(row_cases[0]); ++ri) {
         const size_t rows = row_cases[ri], bytes = (rows * dim + 8) * sizeof(float);
         id<MTLBuffer> source = [r->device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> input = [r->device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
@@ -4016,13 +4016,22 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
             for (size_t i = 0; i < dim; ++i) x[i] = sinf((float)(i % 10007) * .031f);
             x[0] = NAN; x[2] = 100; x[3] = 100;
             x[7] = INFINITY; x[1024] = INFINITY; x[1025] = INFINITY;
-            if (row % 3 == 1) { for (size_t i = 0; i < dim; ++i) x[i] = -INFINITY; }
-            if (row % 3 == 2) { for (size_t i = 0; i < dim; ++i) x[i] = NAN; }
+            if (row % 4 == 1) { for (size_t i = 0; i < dim; ++i) x[i] = -INFINITY; }
+            if (row % 4 == 2) { for (size_t i = 0; i < dim; ++i) x[i] = NAN; }
+            if (row % 4 == 3) {
+                for (size_t i = 0; i < dim; ++i) x[i] = -1.0f;
+                // Equal signed zeros in separate SIMD lanes, the last token in
+                // a partial, and a suppressed winner in the first partial.
+                x[2] = 1.0f;
+                x[97u * 1024u - 1u] = -0.0f;
+                x[dim - 1u] = 0.0f;
+            }
         }
         for (size_t count = 0; count <= 3; count += 3) {
             uint32_t baseline[65];
-            for (int mode = 0; mode < 5; ++mode) {
-                setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", mode == 0 ? "0" : "1", 1);
+            for (int mode = 0; mode < 7; ++mode) {
+                if (mode >= 5) unsetenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX");
+                else setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", mode == 0 ? "0" : "1", 1);
                 id<MTLComputePipelineState> saved = r->lighton_batch_argmax_partials_pipeline;
                 id<MTLComputePipelineState> saved_reduce = r->lighton_batch_argmax_reduce_pipeline;
                 if (mode == 2) r->lighton_batch_argmax_partials_pipeline = nil;
@@ -4031,6 +4040,7 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
                 uint32_t *storage = r->token_buffer.contents;
                 for (size_t i = 0; i < rows + 4; ++i) storage[i] = 0x1234abcdu;
                 if (termite_metal_decode_runtime_begin_frame(r) ||
+                    (mode != 6 && termite_metal_decode_runtime_set_active_frame_regime(r, TERMITE_METAL_FRAME_REGIME_DECODE)) ||
                     termite_metal_decode_runtime_begin_planned_compute_scope(r, TERMITE_METAL_COMPUTE_SOURCE_OTHER, TERMITE_METAL_COMPUTE_REGION_OTHER) ||
                     termite_metal_buffer_slice_last_dim_2d(r, (__bridge void *)source, 16, 1, rows * dim, 0, rows * dim, (__bridge void *)input, 16)) return 72;
                 if (mode == 3 && (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r))) return 81;
@@ -4040,10 +4050,10 @@ static int batch_argmax_check(termite_metal_decode_runtime *r) {
                 r->lighton_batch_argmax_partials_pipeline = saved;
                 r->lighton_batch_argmax_reduce_pipeline = saved_reduce;
                 if (rc != 0 || r->active_frame_cb != nil || r->submitted_frame_cb != nil) return 73;
-                const bool selected = (mode == 1 || mode == 3) && rows > 1 && rows <= 64;
+                const bool selected = (mode == 1 || mode == 3 || mode == 5) && rows > 1 && rows <= 64;
                 if (r->lighton_batch_argmax_calls - before != (selected ? 1u : 0u)) return 74;
                 for (size_t row = 0; row < rows; ++row) {
-                    uint32_t expected = row % 3 == 0 ? 7u : 0u;
+                    uint32_t expected = row % 4 == 0 ? 7u : row % 4 == 3 ? (count ? 97u * 1024u - 1u : 2u) : 0u;
                     if (got[row] != expected || (mode != 0 && got[row] != baseline[row])) return 75;
                     if (mode == 0) baseline[row] = got[row];
                 }
@@ -4184,8 +4194,8 @@ static int gpu_token_burst_check(termite_metal_decode_runtime *r, size_t width) 
     setenv("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME", "1", 1);
     setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX", "1", 1);
     const size_t vocab = 248320, slot = TERMITE_METAL_LINEAR_SLOT_CAPACITY - 1;
-    const size_t dims[] = {1024,2560}, counts[] = {2,16,64};
-    for (size_t di=0;di<2;di++) for(size_t ci=0;ci<3;ci++) {
+    const size_t dims[] = {1024,2560}, counts[] = {2,8,16,64};
+    for (size_t di=0;di<2;di++) for(size_t ci=0;ci<sizeof(counts)/sizeof(counts[0]);ci++) {
         @autoreleasepool {
             const size_t dim=dims[di],rows=counts[ci],bytes=rows*vocab*sizeof(float);
             id<MTLBuffer> weight=[r->device newBufferWithLength:vocab*dim*2 options:MTLResourceStorageModeShared];

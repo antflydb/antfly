@@ -313,9 +313,10 @@ def run(args, model, label, mode, concurrency, output):
     env["TERMITE_METAL_DISABLE_LIGHTONOCR3_WIDE_GATE_UP"] = (
         "1" if args.disable_wide_gate_up else "0"
     )
-    env["TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX"] = (
-        "1" if args.batch_argmax else "0"
-    )
+    if args.batch_argmax is not None:
+        env["TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX"] = (
+            "1" if args.batch_argmax else "0"
+        )
     env["ANTFLY_LIGHTONOCR3_VISION_LATE_SEAL"] = "1" if args.defer_vision_seal else "0"
     env["ANTFLY_LIGHTONOCR3_PREFILL_LATE_SEAL"] = (
         "1" if args.defer_prefill_seal else "0"
@@ -2305,8 +2306,9 @@ def main():
     )
     parser.add_argument(
         "--batch-argmax",
-        action="store_true",
-        help="Use two dispatches for qualified M4 LightOnOCR3 batched token selection",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override automatic batched token selection for qualified M4 LightOnOCR3 rows",
     )
     parser.add_argument(
         "--defer-vision-seal",

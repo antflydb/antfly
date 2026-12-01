@@ -12104,19 +12104,22 @@ static NSString *termite_metal_shader_source(void) {
            "    termite_argmax_partial_tree(sh_vals, sh_ids, tid, tg_size);\n"
            "    if (tid == 0u) { partial_values[block] = sh_vals[0]; partial_ids[block] = sh_ids[0]; }\n"
            "}\n"
-           "kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
-           "    output += gid;\n"
-           "    partial_values += size_t(gid) * partial_count;\n"
-           "    partial_ids += size_t(gid) * partial_count;\n"
-           "    if (partial_count == 0u) { output[0] = 0u; return; }\n"
-           "    float best = partial_values[0];\n"
-           "    uint best_idx = partial_ids[0];\n"
-           "    for (uint i = 1u; i < partial_count; ++i) {\n"
+           "kernel void termite_lighton_batch_argmax_reduce(device const float *partial_values [[buffer(0)]], device const uint *partial_ids [[buffer(1)]], device uint *output [[buffer(2)]], constant uint &partial_count [[buffer(3)]], ushort lane [[thread_index_in_simdgroup]], uint row [[threadgroup_position_in_grid]]) {\n"
+           "    partial_values += size_t(row) * partial_count;\n"
+           "    partial_ids += size_t(row) * partial_count;\n"
+           "    float best = -INFINITY;\n"
+           "    uint best_idx = 0xffffffffu;\n"
+           "    for (uint i = lane; i < partial_count; i += 32u) {\n"
            "        float value = partial_values[i];\n"
            "        uint idx = partial_ids[i];\n"
            "        if (value > best || (value == best && idx < best_idx)) { best = value; best_idx = idx; }\n"
            "    }\n"
-           "    output[0] = best_idx;\n"
+           "    for (ushort distance = 16u; distance != 0u; distance >>= 1u) {\n"
+           "        float other = simd_shuffle_down(best, distance);\n"
+           "        uint idx = simd_shuffle_down(best_idx, distance);\n"
+           "        if (lane < distance && (other > best || (other == best && idx < best_idx))) { best = other; best_idx = idx; }\n"
+           "    }\n"
+           "    if (lane == 0u) output[row] = best_idx == 0xffffffffu ? 0u : best_idx;\n"
            "}\n"
            // tile-codegen:end argmax.2 family
            "inline void termite_whisper_lse_push(thread float &m, thread float &s, float v) {\n"
@@ -41109,7 +41112,8 @@ int termite_metal_decode_runtime_reserve_argmax_rows(
 }
 
 // All row outputs and partials are reserved before the frame starts. The
-// two dispatches have the same per-row reduction order as the scalar path.
+// partial producer filters NaNs and the final SIMD merge uses the same
+// maximum and lowest-ID tie break as the scalar per-row path.
 static int termite_metal_encode_lighton_batch_argmax(
     termite_metal_decode_runtime *runtime,
     id<MTLComputeCommandEncoder> encoder,
@@ -41162,7 +41166,7 @@ static int termite_metal_encode_lighton_batch_argmax(
     [encoder setBuffer:runtime->graph_plan_buffers[TERMITE_METAL_GRAPH_PLAN_SAMPLE_TOPK_IDS_SLOT] offset:0 atIndex:1];
     [encoder setBuffer:runtime->token_buffer offset:0 atIndex:2];
     [encoder setBytes:&block_count length:sizeof(block_count) atIndex:3];
-    antfly_metal_dispatch_threads(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(MIN(rows, (size_t)32), 1, 1));
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(rows, 1, 1), MTLSizeMake(32, 1, 1));
     runtime->lighton_batch_argmax_calls = termite_metal_u64_saturating_add(runtime->lighton_batch_argmax_calls, 1);
     runtime->lighton_batch_argmax_rows = termite_metal_u64_saturating_add(runtime->lighton_batch_argmax_rows, rows);
     return 0;
@@ -41229,11 +41233,15 @@ int termite_metal_decode_runtime_argmax_from_logits_rows_suppress_device(
             encoder = termite_metal_tracked_compute_command_encoder(command_buffer);
             if (encoder == nil) return -12;
         }
-        const bool batch_argmax = rows >= 2 && rows <= 64 && out_dim == 248320u &&
+        const char *batch_setting = getenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX");
+        const bool batch_requested = batch_setting != NULL ? termite_metal_env_flag_enabled(batch_setting) :
+            encode_on_active_frame && runtime->active_frame_regime == TERMITE_METAL_FRAME_REGIME_DECODE &&
+            !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_PROJECTIONS);
+        const bool batch_argmax = batch_requested && rows >= 2 && rows <= 64 && out_dim == 248320u &&
             runtime->lightonocr3_projections_enabled &&
-            termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_BATCH_ARGMAX")) &&
             runtime->lighton_batch_argmax_partials_pipeline != nil &&
-            runtime->lighton_batch_argmax_reduce_pipeline != nil &&
+            runtime->lighton_batch_argmax_reduce_pipeline.threadExecutionWidth == 32u &&
+            runtime->lighton_batch_argmax_reduce_pipeline.maxTotalThreadsPerThreadgroup >= 32u &&
             runtime->lighton_batch_argmax_partials_pipeline.maxTotalThreadsPerThreadgroup >= 256u;
         int encode_rc = 0;
         if (batch_argmax) {
