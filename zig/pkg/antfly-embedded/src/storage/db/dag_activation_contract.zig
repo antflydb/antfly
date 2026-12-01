@@ -33,6 +33,7 @@ pub fn isLookupControl(json: []const u8) bool {
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_activation_pending_jobs\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_revision\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_prepared_source\"") or
+        std.mem.startsWith(u8, json, "{\"mode\":\"dag_staged_publication_preview\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_authority_receipt\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_accepted_vote\"") or
         std.mem.startsWith(u8, json, "{\"mode\":\"dag_active_domains\"") or
@@ -51,6 +52,14 @@ pub const AuthorityReceiptRequest = struct {
     domain: authority.Digest,
     base_revision: u64,
     attempt: authority.Attempt,
+};
+
+pub const StagedPublicationPreviewRequest = struct {
+    namespace: [24]u8,
+    publication_digest: authority.Digest,
+    manifest_root: authority.Digest,
+    created_index: u64,
+    max_packet_bytes: usize,
 };
 
 pub const PreparedSourceRequest = struct {

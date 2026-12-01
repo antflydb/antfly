@@ -1221,6 +1221,7 @@ pub const Operations = struct {
                     std.mem.eql(u8, mode, "dag_activation_job_status") or
                     std.mem.eql(u8, mode, "dag_activation_job_plan") or
                     std.mem.eql(u8, mode, "dag_activation_pending_jobs") or std.mem.eql(u8, mode, "dag_authority_revision") or
+                    std.mem.eql(u8, mode, "dag_staged_publication_preview") or
                     std.mem.eql(u8, mode, "dag_prepared_source") or std.mem.eql(u8, mode, "dag_authority_receipt") or
                     std.mem.eql(u8, mode, "dag_accepted_vote") or std.mem.eql(u8, mode, "dag_active_domains") or
                     std.mem.eql(u8, mode, "dag_bound_domains"))

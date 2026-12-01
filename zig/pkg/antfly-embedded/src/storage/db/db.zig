@@ -35123,12 +35123,81 @@ pub const DB = struct {
 
     pub const RelationalTopologyIdentity = @import("relational/integrity/topology_contract.zig").Identity;
 
+    fn previewStagedDagPublication(
+        self: *DB,
+        scratch: Allocator,
+        query: @import("dag_activation_contract.zig").StagedPublicationPreviewRequest,
+        opts: types.LookupOptions,
+    ) ![]const u8 {
+        const transport = @import("artifact_publication_transport.zig");
+        const validation = @import("../../graph/dag_validation.zig");
+        const effects = @import("dag_graph_effects.zig");
+        const Clock = struct {
+            fn now(_: *anyopaque) u64 {
+                return monotonicTimeNs();
+            }
+        };
+        if (query.created_index == 0 or query.max_packet_bytes == 0) return error.InvalidBatchRequest;
+        if (openModeRequiresReadOnlyBackends(self.open_mode)) return error.ReadOnly;
+        const remaining = if (opts.execution_deadline_ns) |deadline|
+            deadline -| opts.executionNowNs()
+        else
+            5 * std.time.ns_per_s;
+        const deadline = monotonicTimeNs() +| @min(remaining, 5 * std.time.ns_per_s);
+        var budget: validation.Budget = .{
+            .clock = .{ .context = self, .now = Clock.now },
+            .limits = .{ .deadline_ns = deadline },
+        };
+        const wait: derived_executor_mod.VisibilityWait = .{
+            .deadline_ns = deadline,
+            .cancellation = opts.cancellation orelse .none,
+        };
+        self.lockApplyForPortableRuntimeWithin(self.backend_runtime.controlIo() orelse self.backend_runtime.io(), wait) catch |err| switch (err) {
+            error.EnrichmentWaitTimeout => return error.GraphConstraintCapacity,
+            error.EnrichmentWaitCanceled => return error.Cancelled,
+            else => return err,
+        };
+        defer self.core.unlockApply();
+        if (!std.mem.eql(u8, &query.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+            return error.GraphConstraintOwnerChanged;
+
+        var reservation: ?resource_manager_mod.Reservation = null;
+        defer if (reservation) |*value| value.release();
+        var decoded = assembly: {
+            var read = try self.core.store.beginReadTxn();
+            defer read.abort();
+            const raw = read.get(&transport.manifestKey(query.namespace, query.publication_digest)) catch |err| switch (err) {
+                error.NotFound => return error.GraphConstraintNotReady,
+                else => return err,
+            };
+            const manifest = try transport.decodeManifest(raw);
+            if (query.created_index != manifest.created_index) return error.GraphConstraintRevisionChanged;
+            if (manifest.encoded_len > budget.limits.bytes) return error.GraphConstraintCapacity;
+            if (self.core.index_manager.resource_manager) |manager| {
+                reservation = try manager.reserveWithoutReclaim(.shard_transition_working_set, @as(u64, manifest.encoded_len) * 2 + 4 * 1024 * 1024);
+            }
+            break :assembly transport.assembleAlloc(self.alloc, &read, query.namespace, query.publication_digest, query.manifest_root) catch |err| switch (err) {
+                error.ArtifactPublicationUploadIncomplete, error.ArtifactPublicationUploadMissing, error.ArtifactPublicationAlreadyDecided => return error.GraphConstraintNotReady,
+                error.ArtifactPublicationUploadChanged => return error.GraphConstraintRevisionChanged,
+                else => return err,
+            };
+        };
+        defer decoded.deinit();
+        try checkLookupOptionsActive(opts);
+        const image = try self.core.store.previewDagPublicationImage(scratch, decoded.command, &budget);
+        try checkLookupOptionsActive(opts);
+        if (try image.encodedSize() > @min(query.max_packet_bytes, effects.PreparedSource.max_packet_bytes))
+            return error.GraphConstraintCapacity;
+        return image.encode(scratch);
+    }
+
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_active_domains, dag_bound_domains, dag_accepted_vote, dag_prepared_source, dag_staged_publication_preview, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_active_namespace: ?[24]u8 = null,
             dag_authority: ?@import("dag_activation_contract.zig").AuthorityRevisionRequest = null,
+            dag_publication_preview: ?@import("dag_activation_contract.zig").StagedPublicationPreviewRequest = null,
             dag_prepared: ?@import("dag_activation_contract.zig").PreparedSourceRequest = null,
             dag_receipt: ?@import("dag_activation_contract.zig").AuthorityReceiptRequest = null,
             dag_accepted: ?@import("dag_activation_contract.zig").AcceptedVoteRequest = null,
@@ -35149,6 +35218,7 @@ pub const DB = struct {
         if ((request.value.mode == .dag_active_domains or request.value.mode == .dag_bound_domains) != (request.value.dag_active_namespace != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_accepted_vote) != (request.value.dag_accepted != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_receipt) != (request.value.dag_receipt != null)) return error.InvalidBatchRequest;
+        if ((request.value.mode == .dag_staged_publication_preview) != (request.value.dag_publication_preview != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_prepared_source) != (request.value.dag_prepared != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_revision) != (request.value.dag_authority != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_checkpoint) != (request.value.dag_scan != null)) return error.InvalidBatchRequest;
@@ -35349,6 +35419,15 @@ pub const DB = struct {
                 } else {
                     try @import("relational/integrity/json.zig").write(try update.read(alloc, &read, job.attempt), &stream);
                 }
+            },
+            .dag_staged_publication_preview => {
+                const query = request.value.dag_publication_preview.?;
+                var scratch = std.heap.ArenaAllocator.init(alloc);
+                defer scratch.deinit();
+                const packet = try self.previewStagedDagPublication(scratch.allocator(), query, opts);
+                const encoder = std.base64.standard.Encoder;
+                const encoded = try scratch.allocator().alloc(u8, encoder.calcSize(packet.len));
+                try stream.write(encoder.encode(encoded, packet));
             },
             .dag_prepared_source => {
                 const prepared = request.value.dag_prepared.?;
@@ -174508,6 +174587,56 @@ test "db ordered DAG source fence persists with the apply receipt" {
     var read = try db.core.store.beginReadTxn();
     defer read.abort();
     try std.testing.expect((try dag.SourceFence.read(&read)) == null);
+}
+
+test "db DAG staged publication preview fences upload incarnations" {
+    const a = std.testing.allocator;
+    const contract = @import("dag_activation_contract.zig");
+    const transport = @import("artifact_publication_transport.zig");
+    var directory = try TestDirectory.init("dag-staged-publication-preview");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{
+        .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 3 },
+        .start_index_workers = false,
+        .start_optional_runtime_workers = false,
+    });
+    defer db.close();
+
+    const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+    const manifest: transport.Manifest = .{
+        .namespace = namespace,
+        .publication_digest = @splat(1),
+        .command_digest = @splat(1),
+        .encoded_len = 5,
+        .created_index = 0,
+        .chunk_hashes = &.{transport.chunkDigest(0, "bytes")},
+    };
+    {
+        var writer = try db.core.store.beginWriteTxn();
+        errdefer writer.abort();
+        try transport.stageBegin(a, &writer, manifest, 7);
+        try writer.commit();
+    }
+    const Request = struct {
+        mode: enum { dag_staged_publication_preview } = .dag_staged_publication_preview,
+        dag_publication_preview: contract.StagedPublicationPreviewRequest,
+    };
+    var query: Request = .{ .dag_publication_preview = .{
+        .namespace = namespace,
+        .publication_digest = manifest.publication_digest,
+        .manifest_root = manifest.root(),
+        .created_index = 6,
+        .max_packet_bytes = 4096,
+    } };
+    const stale = try std.json.Stringify.valueAlloc(a, query, .{ .emit_strings_as_arrays = true });
+    defer a.free(stale);
+    try std.testing.expect(contract.isLookupControl(stale));
+    try std.testing.expectError(error.GraphConstraintRevisionChanged, db.lookup(a, "", .{ .relational_topology_json = stale }));
+
+    query.dag_publication_preview.created_index = 7;
+    const incomplete = try std.json.Stringify.valueAlloc(a, query, .{ .emit_strings_as_arrays = true });
+    defer a.free(incomplete);
+    try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = incomplete }));
 }
 
 test "db transaction DAG authority prepare commits and exposes durable receipts" {
