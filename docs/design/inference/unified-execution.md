@@ -3792,7 +3792,8 @@ outputs at one client. Relative to `62b5a97945`, `032541cd39` improved
 0.8B ordinary pages/s by 14.1% and 15.4% in the two orders and dense
 pages/s by 12.4% and 13.3%. The 4B ordinary improvements were 4.5%
 and 5.6%. Each of those pairs also improved every measured document's p50
-and p95. The first configuration used 16 GiB of scratch and the default
-work-unit limit. The later one used 20 GiB and 2,048 work units, so the
+and p95. The first configuration used the ordinary Metal profile, 16 GiB of scratch
+and the default work-unit limit. The later one enabled the throughput
+profile and used 20 GiB and 2,048 work units, so the
 comparison includes the resource-policy change. Concurrent groups with
 incomplete baseline requests have no qualified speedup.

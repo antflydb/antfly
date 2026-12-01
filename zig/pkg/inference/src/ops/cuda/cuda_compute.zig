@@ -51743,7 +51743,8 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
     transposed.shape = &swapped_shape;
     try std.testing.expect(!compute.fusedHeadAvailable(&transposed, 16, hidden, vocab));
     compute.lighton_head.rows16_enabled = true;
-    for ([_]usize{ 1, 8, 16, 17, 64, 128 }) |rows| {
+    const row_counts = [_]usize{ 1, 7, 8, 16, 17, 64, 65, 128 };
+    for (row_counts) |rows| {
         const values = try a.alloc(f32, rows * hidden);
         defer a.free(values);
         @memset(values, 0);
@@ -51777,9 +51778,9 @@ fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.m
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 12), compute.lighton_head.calls);
-    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.rows16_calls);
-    try std.testing.expectEqual(@as(usize, if (hidden == 2560) 12 else 0), compute.lighton_head.k2560_calls);
+    try std.testing.expectEqual(@as(usize, 2 * row_counts.len), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, 8), compute.lighton_head.rows16_calls);
+    try std.testing.expectEqual(@as(usize, if (hidden == 2560) 2 * row_counts.len else 0), compute.lighton_head.k2560_calls);
 }
 
 test "CUDA encoder precision profile preserves model-facing compatibility labels" {

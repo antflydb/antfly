@@ -104,7 +104,7 @@ def main():
     parser.add_argument("--rows16-ptx", type=Path)
     parser.add_argument("--timing-rounds", type=int, default=0)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--rows", type=int, nargs="+", default=[1, 8, 16, 17, 64, 128])
+    parser.add_argument("--rows", type=int, nargs="+", default=[1, 7, 8, 16, 17, 21, 64, 65, 85, 128])
     args = parser.parse_args()
     if (
         args.output.exists()
