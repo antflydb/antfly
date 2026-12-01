@@ -3704,7 +3704,9 @@ Use `zig/pkg/inference/scripts/lightonocr3/benchmark_http_corpus.py` to
 collect a native or vLLM HTTP phase on an already-running server. Shut
 down that server before collecting the other phase on the same GPU.
 Supply the same corpus, concurrency, token budget and checkpoint tokenizer
-with `--match-work`. The offline `--compare native.json vllm.json
+with `--match-work`. Use `--min-samples-per-case 20` for tail latency so
+each fixture contributes at least 20 timed responses at each concurrency.
+The offline `--compare native.json vllm.json
 --require-native-win` command requires complete OCR, equal prompt lengths
 and visible tokens, lower native median and p95 overall and for each
 fixture, and higher pages/s at every measured concurrency. To compare two

@@ -243,6 +243,14 @@ def wave_for(cases, concurrency):
     return cases * math.ceil(concurrency / len(cases))
 
 
+def measured_waves(work, concurrency):
+    minimum = work.get("min_samples_per_case", 0)
+    if type(minimum) is not int or minimum < 0:
+        raise ValueError("min_samples_per_case must be a nonnegative integer")
+    copies_per_wave = math.ceil(concurrency / len(work["fixture_order"]))
+    return max(work["waves"], math.ceil(minimum / copies_per_wave))
+
+
 def summarize_cohort(rows, wall, names):
     return {
         "wall_seconds": wall,
@@ -343,7 +351,7 @@ def compare_receipts(native, reference, require_match=False, require_native_win=
             samples = group[endpoint]
             for phase, count in (
                 ("warmup", work["warmup_waves"]),
-                ("measured", work["waves"]),
+                ("measured", measured_waves(work, group["concurrency"])),
             ):
                 if [r["case"] for r in samples[phase]] != wave * count:
                     raise ValueError(
@@ -399,6 +407,12 @@ def main():
     )
     parser.add_argument("--cases", nargs="+", help="fixture names, in schedule order")
     parser.add_argument("--concurrency", nargs="+", type=int, default=[1])
+    parser.add_argument(
+        "--min-samples-per-case",
+        type=int,
+        default=0,
+        help="extend measured waves at each concurrency to collect this many requests per fixture",
+    )
     parser.add_argument("--warmup-waves", type=int, default=1)
     parser.add_argument(
         "--waves",
@@ -469,6 +483,8 @@ def main():
             )
     if min(*args.concurrency, args.waves, args.warmup_waves, args.timeout) < 1:
         parser.error("concurrency, wave counts and timeout must be positive")
+    if args.min_samples_per_case < 0:
+        parser.error("--min-samples-per-case must be nonnegative")
     if args.timeout > 3600:
         parser.error("native request timeout supports at most 3600 seconds")
     if len(set(args.concurrency)) != len(args.concurrency):
@@ -556,6 +572,7 @@ def main():
                 for k in (
                     "concurrency",
                     "warmup_waves",
+                    "min_samples_per_case",
                     "waves",
                     "timeout",
                     "match_work",
@@ -581,7 +598,8 @@ def main():
             )
             with ThreadPoolExecutor(max_workers=concurrency) as pool:
                 warm, _ = timed_requests(pool, request, wave * args.warmup_waves)
-                rows, wall = timed_requests(pool, request, wave * args.waves)
+                count = measured_waves(report["workload"], concurrency)
+                rows, wall = timed_requests(pool, request, wave * count)
             for row in warm + rows:
                 if "text" in row:
                     text = row.pop("text")

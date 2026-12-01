@@ -21,6 +21,7 @@ from benchmark_http_corpus import (
     compare_receipts,
     paired_summary,
     run_request,
+    measured_waves,
     summarize,
     summarize_cohort,
 )
@@ -56,6 +57,17 @@ def cohort(*rows, wall=2):
 
 
 class HttpCorpusTest(unittest.TestCase):
+    def test_minimum_samples_preserves_balanced_waves_and_old_receipts(self):
+        work = {"fixture_order": ["a", "b", "c", "d"], "waves": 3}
+        self.assertEqual(measured_waves(work, 1), 3)
+        work["min_samples_per_case"] = 20
+        self.assertEqual(measured_waves(work, 1), 20)
+        self.assertEqual(measured_waves(work, 15), 5)
+        self.assertEqual(measured_waves(work, 64), 3)
+        work["min_samples_per_case"] = -1
+        with self.assertRaises(ValueError):
+            measured_waves(work, 1)
+
     def test_faster_mixed_pages_and_median_do_not_hide_regressed_dense_p95(self):
         native = cohort(
             *(
