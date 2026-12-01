@@ -16341,31 +16341,6 @@ pub const DataServer = struct {
         });
     }
 
-    /// Read an accepted terminal decision for the exact authority vote.
-    pub fn readDagAuthorityReceipt(
-        self: *DataServer,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        route: DagActivationRoute,
-        vote: antfly.db.types.DagDomainPrepare,
-        cancellation: antfly.db.types.CancellationToken,
-    ) !DagAuthority.Receipt {
-        const receipt = try self.readDagActivationControl(alloc, table_name, cancellation, DagAuthority.Receipt, route, .{
-            .mode = @as(enum { dag_authority_receipt }, .dag_authority_receipt),
-            .dag_receipt = DagEffects.AuthorityReceiptRequest{
-                .namespace = route.namespace,
-                .domain = vote.domain,
-                .base_revision = vote.revision,
-                .attempt = vote.attempt,
-            },
-        });
-        const revision = std.math.add(u64, vote.revision, 1) catch return error.GraphConstraintRevisionChanged;
-        if (receipt.outcome != .accepted or receipt.revision != revision or
-            !std.meta.eql(receipt.attempt, vote.attempt) or !std.mem.eql(u8, &receipt.domain, &vote.domain))
-            return error.GraphConstraintAttemptConflict;
-        return receipt;
-    }
-
     pub fn readAcceptedDagVote(
         self: *DataServer,
         scratch: std.mem.Allocator,
@@ -16387,22 +16362,6 @@ pub const DataServer = struct {
         const candidate = DagAuthority.Contributions.candidate(result.versions, result.replacements);
         if (!std.mem.eql(u8, &candidate, &receipt.attempt.candidate)) return error.GraphConstraintAttemptConflict;
         return result;
-    }
-
-    /// Verify a source contribution against the authority's accepted vote
-    /// before asking the source participant to publish its prepared effects.
-    pub fn verifyDagSourceAuthority(
-        self: *DataServer,
-        scratch: std.mem.Allocator,
-        table_name: []const u8,
-        authority_route: DagActivationRoute,
-        source: DagSourceEffects.PreparedSource,
-        vote: antfly.db.types.DagDomainPrepare,
-        cancellation: antfly.db.types.CancellationToken,
-    ) !DagSourceEffects.PreparedSource.Acceptance {
-        const receipt = try self.readDagAuthorityReceipt(scratch, table_name, authority_route, vote, cancellation);
-        try source.requireAcceptedVote(vote, receipt);
-        return .{ .vote = vote, .remote_receipt = receipt };
     }
 
     /// Order the source seal after its provisional intents are durable.
@@ -16466,40 +16425,71 @@ pub const DataServer = struct {
         }
     };
 
-    pub const DagAuthorityVoteRoute = struct {
-        route: DagActivationRoute,
-        vote: antfly.db.types.DagDomainPrepare,
-        receipt: ?DagAuthority.Receipt = null,
-    };
-
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
         return .{ .ptr = self, .resolve = resolveDurableDagSource };
     }
 
     fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
+        if (commit_version == 0) return error.InvalidBatchRequest;
         const self: *DataServer = @ptrCast(@alignCast(ptr));
-        var authorities: std.ArrayList(DagAuthorityVoteRoute) = .empty;
-        defer authorities.deinit(alloc);
-        for (participants) |participant| {
-            const dag = participant.dag orelse continue;
-            if (dag.role != .authority or !std.mem.eql(u8, table, participant.table_name)) continue;
-            const route = activationRouteForFence(participant.route);
-            for (dag.domains) |domain| {
-                if (authorities.items.len == 64) return error.GraphConstraintCapacity;
-                const saved = try self.readAcceptedDagVote(alloc, table, route, transaction, domain, .none);
-                try authorities.append(alloc, .{
-                    .route = route,
-                    .vote = .{ .domain = domain, .epoch = saved.epoch, .revision = saved.base_revision, .attempt = saved.receipt.attempt, .producer_versions = saved.versions, .replacements = saved.replacements },
-                    .receipt = saved.receipt,
-                });
+        const source_route = activationRouteForFence(fence);
+        try source_route.validate();
+        if (fence.route.execution == .native_local) return error.OrderedApplyRequired;
+        try owner.validate();
+
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const scratch = arena.allocator();
+        var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
+        // A lost reply can arrive after authority vote retention expired.
+        // Confirm that the exact source decision already landed before probing
+        // any authority or allocating the proof batch.
+        const source = try self.readDagPreparedSource(scratch, table, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, .none) orelse return;
+        var routes: std.AutoHashMapUnmanaged(DagAuthority.Digest, DagActivationRoute) = .empty;
+        if (source.changes.len != 0) {
+            for (participants) |participant| {
+                const dag = participant.dag orelse continue;
+                if (dag.role != .authority or !std.mem.eql(u8, table, participant.table_name)) continue;
+                const route = activationRouteForFence(participant.route);
+                for (dag.domains) |domain| {
+                    if (routes.count() == 64) return error.GraphConstraintCapacity;
+                    const entry = try routes.getOrPut(scratch, domain);
+                    if (entry.found_existing) return error.InvalidDagDomain;
+                    entry.value_ptr.* = route;
+                }
             }
         }
-        std.mem.sort(DagAuthorityVoteRoute, authorities.items, {}, struct {
-            fn less(_: void, left: DagAuthorityVoteRoute, right: DagAuthorityVoteRoute) bool {
-                return std.mem.order(u8, &left.vote.domain, &right.vote.domain) == .lt;
-            }
-        }.less);
-        try self.resolveDagSourceOnRoutes(alloc, table, activationRouteForFence(fence), transaction, owner, commit_version, authorities.items, .none);
+        var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
+        var change_start: usize = 0;
+        while (change_start < source.changes.len) {
+            const domain = source.changes[change_start].domain;
+            const route = routes.get(domain) orelse return error.GraphConstraintNotReady;
+            var change_end = change_start + 1;
+            while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
+            const saved = try self.readAcceptedDagVote(scratch, table, route, transaction, domain, .none);
+            const vote: antfly.db.types.DagDomainPrepare = .{
+                .domain = domain,
+                .epoch = saved.epoch,
+                .revision = saved.base_revision,
+                .attempt = saved.receipt.attempt,
+                .producer_versions = saved.versions,
+                .replacements = saved.replacements,
+            };
+            var selected = source;
+            selected.changes = source.changes[change_start..change_end];
+            try selected.requireAcceptedVote(vote, saved.receipt);
+            try acceptances.append(scratch, .{ .vote = vote, .remote_receipt = saved.receipt });
+            change_start = change_end;
+        }
+        try localRaftBatchGroupRoutedWithCancellation(self, scratch, fence, table, .{
+            .transaction = .{ .resolve = .{
+                .txn_id = transaction,
+                .status = .committed,
+                .commit_version = commit_version,
+                .external_decision_owner = owner,
+                .dag_source_acceptances = acceptances.items,
+            } },
+        }, .none);
     }
 
     fn activationRouteForFence(fence: antfly.metadata_api.CatalogRouteFence) DagActivationRoute {
@@ -16509,71 +16499,6 @@ pub const DataServer = struct {
         std.mem.writeInt(u64, namespace[8..16], identity.shard_id, .big);
         std.mem.writeInt(u64, namespace[16..24], identity.range_id, .big);
         return .{ .namespace = namespace, .fence = fence };
-    }
-
-    /// Submit the terminal source command after the coordinator decision is
-    /// durable and the remote authority participants have resolved it.
-    pub fn resolveDagSourceOnRoutes(
-        self: *DataServer,
-        alloc: std.mem.Allocator,
-        table_name: []const u8,
-        source_route: DagActivationRoute,
-        transaction: antfly.db.types.TxnId,
-        owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"),
-        commit_version: u64,
-        authorities: []const DagAuthorityVoteRoute,
-        cancellation: antfly.db.types.CancellationToken,
-    ) !void {
-        if (commit_version == 0 or authorities.len > 64) return error.InvalidBatchRequest;
-        try source_route.validate();
-        if (source_route.fence.route.execution == .native_local) return error.OrderedApplyRequired;
-        try owner.validate();
-        for (authorities, 0..) |entry, index| {
-            if (index != 0 and std.mem.order(u8, &authorities[index - 1].vote.domain, &entry.vote.domain) != .lt)
-                return error.InvalidBatchRequest;
-        }
-
-        var arena = std.heap.ArenaAllocator.init(alloc);
-        defer arena.deinit();
-        const scratch = arena.allocator();
-        var remaining_bytes = DagSourceEffects.PreparedSource.max_packet_bytes;
-        const source = try self.readDagPreparedSource(scratch, table_name, source_route, transaction, .{ .owner = owner, .commit_version = commit_version }, &remaining_bytes, cancellation) orelse return;
-        var acceptances: std.ArrayList(antfly.db.types.DagSourceAcceptance) = .empty;
-        var change_start: usize = 0;
-        for (authorities) |authority_route| {
-            if (change_start == source.changes.len) break;
-            const vote = authority_route.vote;
-            switch (std.mem.order(u8, &vote.domain, &source.changes[change_start].domain)) {
-                .lt => continue,
-                .gt => return error.GraphConstraintNotReady,
-                .eq => {},
-            }
-            try authority_route.route.validate();
-            if (!std.mem.eql(u8, &vote.attempt.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
-            var change_end = change_start + 1;
-            while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &vote.domain)) : (change_end += 1) {}
-            var selected = source;
-            selected.changes = source.changes[change_start..change_end];
-            const acceptance: antfly.db.types.DagSourceAcceptance = if (authority_route.receipt) |receipt| blk: {
-                try selected.requireAcceptedVote(vote, receipt);
-                break :blk .{ .vote = vote, .remote_receipt = receipt };
-            } else if (std.mem.eql(u8, &authority_route.route.namespace, &source_route.namespace))
-                .{ .vote = vote }
-            else
-                try self.verifyDagSourceAuthority(scratch, table_name, authority_route.route, selected, vote, cancellation);
-            try acceptances.append(scratch, acceptance);
-            change_start = change_end;
-        }
-        if (change_start != source.changes.len) return error.GraphConstraintNotReady;
-        try localRaftBatchGroupRoutedWithCancellation(self, scratch, source_route.fence, table_name, .{
-            .transaction = .{ .resolve = .{
-                .txn_id = transaction,
-                .status = .committed,
-                .commit_version = commit_version,
-                .external_decision_owner = owner,
-                .dag_source_acceptances = acceptances.items,
-            } },
-        }, cancellation);
     }
 
     /// Fetch the durable packet through a route-fenced read-index lookup.
@@ -52695,7 +52620,7 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
-            _ = server.dagSourceResolver();
+            const resolver = server.dagSourceResolver();
             try std.testing.expectError(error.InvalidBatchRequest, server.sealDagSourceOnRoute(
                 std.testing.allocator,
                 "docs",
@@ -52705,7 +52630,8 @@ fn consumerTests() type {
                 0,
                 .none,
             ));
-            try std.testing.expectError(error.InvalidBatchRequest, server.resolveDagSourceOnRoutes(
+            try std.testing.expectError(error.InvalidBatchRequest, resolver.resolve(
+                resolver.ptr,
                 std.testing.allocator,
                 "docs",
                 undefined,
@@ -52713,7 +52639,6 @@ fn consumerTests() type {
                 undefined,
                 0,
                 &.{},
-                .none,
             ));
             var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
             const planner = planning.planner();
