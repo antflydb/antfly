@@ -268,22 +268,46 @@ test "ordered artifact inventory graph publication validates guards generations 
             var too_small: validation.Budget = .{ .clock = budget.clock, .limits = .{ .bytes = 1 } };
             try std.testing.expectError(error.GraphConstraintCapacity, store.previewDagPublicationImage(arena.allocator(), command, &too_small));
             try std.testing.expectEqual(validation.Dimension.bytes, too_small.exhausted.?);
-            const preview = try store.previewDagPublicationImage(arena.allocator(), command, &budget);
-            const physical_vote = (try result.dagPrepare(command, @splat(2), "links", preview, 1, 0)).?;
-            try std.testing.expectEqualDeep(request, physical_vote);
+            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), command, &budget));
+            {
+                const document_key = try keys.documentKeyAlloc(arena.allocator(), "owner");
+                const timestamp_key = try keys.ttlKeyAlloc(arena.allocator(), "owner");
+                const timestamp = try @import("../ttl.zig").encodeTimestampAlloc(arena.allocator(), 1, 1);
+                var writer = try store.beginWriteTxn();
+                errdefer writer.abort();
+                try writer.put(document_key, "{}");
+                try writer.put(timestamp_key, timestamp);
+                try writer.commit();
+            }
+            var guarded = command;
+            {
+                var read = try store.beginReadTxn();
+                defer read.abort();
+                const primary = try publication.capturePrimarySource(arena.allocator(), &read, command.namespace, "owner");
+                const inputs = try arena.allocator().alloc(publication.Source, 1);
+                inputs[0] = primary;
+                guarded.sources = inputs;
+                guarded.publication_digest = guarded.digest();
+            }
+            var guarded_effects = try prepare(alloc, guarded, catalogs);
+            defer guarded_effects.deinit();
+            const preview = try store.previewDagPublicationImage(arena.allocator(), guarded, &budget);
+            const physical_vote = (try guarded_effects.dagPrepare(guarded, @splat(2), "links", preview, 1, 0)).?;
+            try std.testing.expectEqual(request.domain, physical_vote.domain);
+            try std.testing.expectEqualDeep(request.replacements, physical_vote.replacements);
             var writer = try store.beginWriteTxn();
             errdefer writer.abort();
             var altered = preview;
             altered.digest[0] ^= 1;
-            try std.testing.expectError(error.GraphConstraintAttemptConflict, result.bindAcceptedDagPublication(&writer, command, altered, &.{}));
-            try std.testing.expectError(error.GraphConstraintNotReady, result.bindAcceptedDagPublication(&writer, command, preview, &.{}));
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, guarded_effects.bindAcceptedDagPublication(&writer, guarded, altered, &.{}));
+            try std.testing.expectError(error.GraphConstraintNotReady, guarded_effects.bindAcceptedDagPublication(&writer, guarded, preview, &.{}));
             try std.testing.expect(writer.artifact_inputs.dag_expected_source == null);
             var witness: validation.Witness = .{};
             _ = try physical_vote.stagePublication(arena.allocator(), &writer, &budget, &witness);
-            try result.bindAcceptedDagPublication(&writer, command, preview, &.{.{ .vote = physical_vote }});
+            try guarded_effects.bindAcceptedDagPublication(&writer, guarded, preview, &.{.{ .vote = physical_vote }});
             try writer.put(edge_key, edge);
             try writer.commit();
-            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), command, &budget));
+            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), guarded, &budget));
         }
         {
             var writer = try store.beginWriteTxn();
