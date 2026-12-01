@@ -1562,7 +1562,7 @@ pub const Runner = struct {
 };
 pub fn abort(err: anyerror) bool {
     return switch (err) {
-        error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded, error.OutOfMemory, error.MemoryBudgetExceeded, error.SharedAdmissionExceeded, error.ResourceTemporarilyUnavailable, error.ConcurrencyUnavailable, error.InferenceAdmissionQueueFull, error.QueueFull, error.ResourceLimitExceeded, error.AudioTooLarge, error.StreamTooLong, error.RemoteReadBudgetExceeded, error.RemoteRequestBudgetExceeded, error.ChunkWorkingBudgetExceeded, error.ChunkDependencyBudgetExceeded, error.ChunkCodedWindowBudgetExceeded, error.ChunkEventBudgetExceeded => true,
+        error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded, error.OutOfMemory, error.MemoryBudgetExceeded, error.SharedAdmissionExceeded, error.ResourceTemporarilyUnavailable, error.ConcurrencyUnavailable, error.InferenceAdmissionQueueFull, error.QueueFull, error.ResourceLimitExceeded, error.AudioTooLarge, error.StreamTooLong, error.RemoteReadBudgetExceeded, error.RemoteRequestBudgetExceeded, error.ChunkWorkingBudgetExceeded, error.ChunkDependencyBudgetExceeded, error.ChunkCodedWindowBudgetExceeded, error.ChunkEventBudgetExceeded, error.SourceVersionChanged => true,
         else => false,
     };
 }
@@ -3839,4 +3839,29 @@ test "model aware media preserves a resumed AVC hold as a repeated output slot" 
     const stats = try video.h264.decodeSelected(a, &window.coded.reader, ids, .{ .max_dependency_packets = 2 }, &seen, Frames.accept);
     try std.testing.expectEqual(@as(usize, 2), stats.decoded_packets);
     try std.testing.expectEqualSlices(bool, &.{ true, true, true }, &seen);
+}
+
+test "model aware media fails a partial video request on an audio source version mismatch" {
+    const a = std.testing.allocator;
+    const Fixture = struct {
+        fn read(_: *anyopaque, _: u64, _: []u8, _: media.source.Control) !usize {
+            return error.SourceVersionChanged;
+        }
+    };
+    var marker: u8 = 0;
+    var source = media.source.Source{
+        .allocator = a,
+        .identity = "pinned-webm",
+        .storage = .{ .range = .{ .context = &marker, .read_at = Fixture.read, .length = 4 } },
+    };
+    var result = Qualification{};
+    var runner = try Runner.init(a, .{
+        .input = .{ .binary = .{ .mime_type = "video/webm", .data = &.{} } },
+        .allow_partial = true,
+    }, result.executor(), .{}, .{ .context = &result, .accept = Qualification.accept });
+    var owner = Runner.VideoAudio{ .source = &source };
+    runner.video_audio = &owner;
+    defer runner.finishVideoAudio(&owner);
+    try std.testing.expectError(error.SourceVersionChanged, runner.prepareVideoAudio());
+    try std.testing.expect(runner.audio_failure == null);
 }

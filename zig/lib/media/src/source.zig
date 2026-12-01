@@ -177,18 +177,22 @@ pub const Source = struct {
         if (!self.supportsPreferredSparseRead()) return self.readSparseControlled(offset, required, control);
         const limits = self.remaining();
         const size: usize = if (limits.max_reads <= 1) required else @intCast(@max(required, @min(preferred, self.length() - offset, limits.max_read_bytes, limits.max_retained_bytes, limits.max_total_bytes)));
-        return self.readSpanWithControl(offset, required, size, control, null, .sparse) catch |err| {
-            if (size == required or (err != error.ResourceLimitExceeded and err != error.OutOfMemory)) return err;
-            return self.readSparseControlled(offset, required, control);
+        var started_io = false;
+        return self.readSpanWithControl(offset, required, size, control, null, .sparse, &started_io) catch |err| {
+            if (started_io or size == required) return err;
+            switch (err) {
+                error.ResourceLimitExceeded, error.OutOfMemory, error.SharedAdmissionExceeded => return self.readSparseControlled(offset, required, control),
+                else => return err,
+            }
         };
     }
 
     const ReadMode = enum { normal, sparse, isolated };
 
     fn readWithControl(self: *Source, offset: u64, size: usize, caller: Control, reclaimer: ?admission.Reclaimer, mode: ReadMode) !Lease {
-        return self.readSpanWithControl(offset, size, size, caller, reclaimer, mode);
+        return self.readSpanWithControl(offset, size, size, caller, reclaimer, mode, null);
     }
-    fn readSpanWithControl(self: *Source, offset: u64, minimum: usize, size: usize, caller: Control, reclaimer: ?admission.Reclaimer, mode: ReadMode) !Lease {
+    fn readSpanWithControl(self: *Source, offset: u64, minimum: usize, size: usize, caller: Control, reclaimer: ?admission.Reclaimer, mode: ReadMode, started_io: ?*bool) !Lease {
         const owner = self.physical orelse self;
         const io = std.Io.Threaded.global_single_threaded.io();
         const controls = ReadControl{ .source = owner.control, .worker = self.control };
@@ -232,6 +236,7 @@ pub const Source = struct {
             if (serial) try owner.provider_gate.lock(control);
             defer if (serial) owner.provider_gate.unlock();
             const result = borrow(range.context, offset, size, control) catch |err| {
+                if (started_io) |started| started.* = true;
                 first_call_used = true;
                 return err;
             };
@@ -256,6 +261,7 @@ pub const Source = struct {
             try control.check();
             if (first_call_used) try self.chargeCall(owner);
             first_call_used = true;
+            if (started_io) |started| started.* = true;
             const read_result = if (mode == .sparse and range.sparse_read_preferring != null and target > minimum)
                 range.sparse_read_preferring.?(range.context, offset + done, owned[done..target], minimum - done, control)
             else
@@ -737,4 +743,54 @@ test "preferred sparse reads send only demand to a legacy adapter with one attem
     defer lease.deinit();
     try std.testing.expectEqualSlices(u8, &.{ 42, 42 }, lease.bytes);
     try std.testing.expectEqual(@as(usize, 1), source.reads);
+}
+
+test "preferred sparse reads retry exact demand after preflight memory pressure" {
+    const Provider = struct {
+        calls: usize = 0,
+        fn read(raw: *anyopaque, _: u64, out: []u8, _: Control) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            @memset(out, 42);
+            return out.len;
+        }
+    };
+    var provider = Provider{};
+    var pool = admission.Pool{ .limits = .{ .host_bytes = 2 } };
+    var source = Source{
+        .allocator = std.testing.allocator,
+        .identity = "preferred-preflight",
+        .storage = .{ .range = .{ .context = &provider, .read_at = Provider.read, .length = 16, .accepts_full_read_size = true } },
+        .admission_pool = &pool,
+    };
+    var lease = try source.readSparsePreferring(0, 2, 8, .{});
+    defer lease.deinit();
+    try std.testing.expectEqualSlices(u8, &.{ 42, 42 }, lease.bytes);
+    try std.testing.expectEqual(@as(usize, 1), provider.calls);
+    try std.testing.expectEqual(@as(usize, 1), source.reads);
+    try std.testing.expectEqual(@as(usize, 2), source.retained_bytes);
+}
+
+test "preferred sparse reads preserve a provider failure after partial I/O" {
+    const Provider = struct {
+        calls: usize = 0,
+
+        fn read(raw: *anyopaque, _: u64, out: []u8, _: Control) !usize {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (self.calls > 1) return error.ResourceLimitExceeded;
+            out[0] = 42;
+            return 1;
+        }
+    };
+    var provider = Provider{};
+    var source = Source{
+        .allocator = std.testing.allocator,
+        .identity = "partial-read",
+        .storage = .{ .range = .{ .context = &provider, .read_at = Provider.read, .length = 16, .accepts_full_read_size = true } },
+    };
+    try std.testing.expectError(error.ResourceLimitExceeded, source.readSparsePreferring(0, 2, 8, .{}));
+    try std.testing.expectEqual(@as(usize, 2), provider.calls);
+    try std.testing.expectEqual(@as(u64, 1), source.total_bytes);
+    try std.testing.expectEqual(@as(usize, 0), source.retained_bytes);
 }
