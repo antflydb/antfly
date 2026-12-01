@@ -1071,7 +1071,7 @@ pub const Executor = struct {
         self.lighton_graph_attempts += 1;
         if (self.lighton_cuda_execution_id == 0 or self.access.mutex == null) return self.declineLightOnGraph(.unsupported_lane_state);
         const scalar = claimed.len == 1;
-        const scalar_enabled = scalar and first_context.attention_mode == .paged_decode and
+        const scalar_enabled = scalar and first_context.prepared_lighton_decode and first_context.attention_mode == .paged_decode and
             first_context.kv_cache != null and first_context.kv_batch == null and first_context.selection_query_capture == null and
             self.gpu_token_burst_lighton_decode and C.lightOnScalarGraphPartition(self.context.cb, self.context.gpt_config.num_attention_heads, self.context.gpt_config.effectiveKVHeads(), self.context.gpt_config.headDim(), first_context.kv_sequence_len) != null;
         if (!C.lightOnDecodeGraphEnabled(self.context.cb) or
