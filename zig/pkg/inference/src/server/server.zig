@@ -10563,7 +10563,8 @@ pub const Node = struct {
             .host_scratch_bytes = ctx.budget.host_scratch_bytes - before.host_scratch_bytes,
             .backend_scratch_bytes = ctx.budget.backend_scratch_bytes - before.backend_scratch_bytes,
         };
-        defer ctx.releasePageBudget(reserved);
+        var state_owns_budget = false;
+        defer if (!state_owns_budget) ctx.releasePageBudget(reserved);
         if (chunk != estimate.token_count) {
             ctx.unlockStep();
             return error.MemoryBudgetExceeded;
@@ -10596,17 +10597,6 @@ pub const Node = struct {
         if (comptime build_options.enable_cuda) state.dense_ffn_program = admission.denseFfnProgram();
         state.kv_storage = &ctx.storage;
         state.kv_lock = &ctx.kv_mutex;
-        defer {
-            ctx.lockStepForCleanup();
-            if (state.qwen35_linear_cache) |cache| {
-                ctx.recurrent_cache_pages += 1;
-                for (cache.layers) |layer| ctx.host_recurrent_bytes_total +|= (layer.conv.len + layer.recurrent.len) * @sizeOf(f32);
-            }
-            state.deinitWithCleanup(.{ .boundary = ctx.cleanup_owner.epoch(), .operation = if (ctx.cb) |*state_backend| state_backend.operationToken() else null }) catch platform.inference_process_supervisor.restartWorker();
-            admission.noteStateRetired(.{ .boundary = ctx.cleanup_owner.epoch(), .operation = if (ctx.cb) |*cb| cb.operationToken() else null }) catch platform.inference_process_supervisor.restartWorker();
-            ctx.completed += 1;
-            ctx.unlockStep();
-        }
         const Continue = struct {
             fn check(raw: *anyopaque) bool {
                 const active: *const InferenceExecutionControl = @ptrCast(@alignCast(raw));
@@ -10618,9 +10608,8 @@ pub const Node = struct {
         var owned_io: ?std.Io.Threaded = null;
         defer if (owned_io) |*value| value.deinit();
         const page_io = self.inferenceIo(a, control.io, &owned_io);
-        defer if (admission.funding.publication) |*publication| {
-            ctx.finishVisionPublication(publication);
-        };
+        state_owns_budget = true;
+        defer admission.retireState(&state, reserved) catch platform.inference_process_supervisor.restartWorker();
         var vision_request = LightOnVisionRequest{ .ctx = ctx, .io = page_io, .control = control, .publication = if (admission.funding.publication) |*publication| publication else null };
         var pipeline = generation.NativeGenerationPipeline{
             .qwen_prefill_batch = if (ctx.features.prefill_batch or ctx.features.packed_mixed) .{ .ptr = &vision_request, .run_fn = batchLightOnPreparedPrefill } else null,
@@ -57820,25 +57809,28 @@ test "LightOn reader actual public CUDA loader prepares immutable norm caches be
         };
         const publication = if (owned_page.funding.publication) |*value| value else return error.MissingQualifiedPublicationFunding;
         try std.testing.expect(publication.banks != null);
-        ctx.finishVisionPublication(publication);
-        try std.testing.expect(publication.banks == null);
         try std.testing.expectEqual(before_pages + 1, ctx.admitted_pages);
         try std.testing.expect(ctx.admitted_controls[peer_index]);
         try std.testing.expect(probe.numerical_reentries > before_reentries);
         try std.testing.expect(probe.failure == null);
-        // Retire an actual per-page state under NOW's step/cohort and B;
-        // an old origin or another page's pause cannot license this refund.
-        try ctx.lockStep(factory.control, .foreground_step);
-        owned_page.beginState();
+        // One physical cleanup turn must retire the publication, actual
+        // state and logical scratch. The external primary refund is still live.
         var peer_state = generation.NativeDecodeState.initPaged(a, &ctx.manager, ctx.pool, null);
         peer_state.kv_storage = &ctx.storage;
         peer_state.kv_lock = &ctx.kv_mutex;
-        peer_state.deinit();
-        owned_page.noteStateRetired(.{ .boundary = ctx.cleanup_owner.epoch(), .operation = if (ctx.cb) |*backend| backend.operationToken() else null }) catch |err| {
-            ctx.unlockStep();
-            return err;
-        };
-        ctx.unlockStep();
+        const before_budget = ctx.budget.currentAmounts();
+        {
+            try ctx.lockStep(factory.control, .foreground_step);
+            defer ctx.unlockStep();
+            try ctx.budget.reserveEstimate(.{ .prompt_tokens = 1, .retained_tokens = 1, .kv_bytes = 0, .kv_tier = .backend, .scratch_bytes = 64, .scratch_tier = .backend });
+            owned_page.beginState();
+        }
+        const before_cleanup = ctx.step_gate.acquisitions;
+        try owned_page.retireState(&peer_state, .{ .backend_scratch_bytes = 64 });
+        if (ctx.gate_events) try std.testing.expectEqual(before_cleanup + 1, ctx.step_gate.acquisitions);
+        try std.testing.expect(publication.banks == null);
+        try std.testing.expectError(error.PageAlreadyRetired, owned_page.retireState(&peer_state, .{ .backend_scratch_bytes = 64 }));
+        try std.testing.expectEqualDeep(before_budget, ctx.budget.currentAmounts());
         ctx.unregister(peer_index);
         peer_registered = false;
         try std.testing.expectEqual(before_pages, ctx.admitted_pages);

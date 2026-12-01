@@ -785,22 +785,15 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         pub fn releasePageBudget(ctx: *LightOnStreamContext, reserved: runtime.tier.memory.AdmissionAmounts) void {
             ctx.pageAccess(.{}, true).acquireForCleanup();
             defer ctx.unlockStep();
+            ctx.releasePageBudgetLocked(reserved);
+        }
+        fn releasePageBudgetLocked(ctx: *LightOnStreamContext, reserved: runtime.tier.memory.AdmissionAmounts) void {
             // Only the reader's budget counters change here. The state
             // and its device allocations retire under their own cleanup.
             ctx.budget.host_kv_bytes -= reserved.host_kv_bytes;
             ctx.budget.backend_kv_bytes -= reserved.backend_kv_bytes;
             ctx.budget.host_scratch_bytes -= reserved.host_scratch_bytes;
             ctx.budget.backend_scratch_bytes -= reserved.backend_scratch_bytes;
-        }
-        pub fn finishVisionPublication(ctx: *LightOnStreamContext, publication: *@import("../execution/architecture_session.zig").VisionPublicationStorage) void {
-            ctx.pageAccess(.{}, true).acquireForCleanup();
-            defer ctx.unlockStep();
-            // The independently admitted image bank belongs to the
-            // prefill input. Decode captures bind token and state buffers.
-            publication.finish(.{
-                .boundary = ctx.cleanup_owner.epoch(),
-                .operation = if (ctx.cb) |*backend| backend.operationToken() else null,
-            });
         }
         pub fn unlockStep(ctx: *LightOnStreamContext) void {
             ctx.step_mutex.unlock();
@@ -1065,6 +1058,26 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             pub fn beginState(self: *PageLease) void {
                 std.debug.assert(self.ctx != null and self.state == .empty);
                 self.state = .active;
+            }
+            /// Retire page-local consumers in order while holding the actual
+            /// reader step once. A queued peer may take the next turn as soon
+            /// as cleanup completes. Refund the physical PAGE outside the lanes.
+            pub fn retireState(self: *PageLease, state: *generation.NativeDecodeState, reserved: runtime.tier.memory.AdmissionAmounts) !void {
+                const ctx = self.ctx orelse return error.PageLeaseConsumed;
+                ctx.lockStepForCleanup();
+                defer ctx.unlockStep();
+                if (self.state == .retired) return error.PageAlreadyRetired;
+                if (self.state != .active) return error.PageStateInactive;
+                const current = @import("../execution/cleanup_context.zig").Context{ .boundary = ctx.cleanup_owner.epoch(), .operation = if (ctx.cb) |*cb| cb.operationToken() else null };
+                if (self.funding.publication) |*publication| publication.finish(current);
+                if (state.qwen35_linear_cache) |cache| {
+                    ctx.recurrent_cache_pages += 1;
+                    for (cache.layers) |layer| ctx.host_recurrent_bytes_total +|= (layer.conv.len + layer.recurrent.len) * @sizeOf(f32);
+                }
+                try state.deinitWithCleanup(current);
+                try self.noteStateRetired(current);
+                ctx.completed += 1;
+                ctx.releasePageBudgetLocked(reserved);
             }
             /// Called AFTER actual state.deinit, before its existing step unlock.
             /// A foreign/stale B changes neither the PAGE state nor origin. The
