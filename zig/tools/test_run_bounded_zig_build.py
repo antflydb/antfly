@@ -172,6 +172,7 @@ class BoundedZigBuildTest(unittest.TestCase):
         self.assertIn("--build-file ./build.zig", benchmark)
         self.assertIn("antfly-storage-bench antfly-graph-bench", benchmark)
         self.assertIn("-Doptimize=debug -Dcpu=baseline", benchmark)
+        self.assertIn("-Dstrip=true", benchmark)
         self.assertNotIn("-j1", benchmark)
 
     def test_ci_scheduler_caps_admit_the_storage_compile_claim(self):

@@ -605,7 +605,27 @@ class ZigValidationScopeTests(unittest.TestCase):
             "      - name: Exercise real Lite extraction through public graph APIs", 1
         )
         self.assertIn("build capi \\", libraries)
-        self.assertIn("python3 scripts/ci/prepare_lite_previous_reader.py", libraries)
+        for name in ("zig-base-lite-models", "zig-full-tests"):
+            jobs = blocks[name].replace("\\\n", " ")
+            builds = re.findall(
+                r"run_bounded_zig_build\.py build (?:capi(?:-test)?|test-inference-focused) ([^\n]+)",
+                jobs,
+            )
+            self.assertEqual(len(builds), 3 if name == "zig-base-lite-models" else 2)
+            for options in builds:
+                self.assertIn("-Dstrip=true", options.split())
+            self.assertIn(
+                "python3 scripts/ci/prepare_lite_previous_reader.py --strip", jobs
+            )
+        for target in (
+            "recall-harness",
+            "antfly-integration-test",
+            "antfly-recall-conformance",
+            "antfly-chaos-test",
+        ):
+            self.assertIn(
+                f"          {target} -Dstrip=true\n", blocks["zig-full-tests"]
+            )
         self.assertIn("timeout-minutes: 25", evaluation)
         self.assertIn("Compile and run Lite model unit contracts", libraries)
         self.assertIn("build capi-test", libraries)

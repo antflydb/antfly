@@ -778,7 +778,7 @@ jobs:
         working-directory: zig
         run: >-
           python3 tools/run_bounded_zig_build.py -- build --build-file ./build.zig
-          antfly-storage-bench antfly-graph-bench -Doptimize=debug -Dcpu=baseline
+          antfly-storage-bench antfly-graph-bench -Doptimize=debug -Dcpu=baseline -Dstrip=true
 
       # Keep inexpensive tooling checks beside the normal unit gate. The
       # isolated compilation/cache matrix runs in zig-full / build-cache.
@@ -1212,9 +1212,9 @@ jobs:
           # The following test step retains its 25-minute execution bound.
           cd zig
           python3 tools/run_bounded_zig_build.py build capi \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false -j1
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false -j1
           cd ..
-          python3 scripts/ci/prepare_lite_previous_reader.py
+          python3 scripts/ci/prepare_lite_previous_reader.py --strip
 
       - name: Compile and run Lite model unit contracts
         if: needs.changes.outputs.zig_tests == 'true'
@@ -1226,11 +1226,11 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
-          python3 ../../tools/run_bounded_zig_build.py build test \
-            '-Dtest-filter=capi resolver model identity' -Dmetal=false -Dcuda=false -j1 \
+          python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
+            '-Dtest-filter=capi resolver model identity' -Dstrip=true -Dmetal=false -Dcuda=false -j1 \
             --cache-dir "$ZIG_LOCAL_CACHE_DIR" --prefix ../../zig-out
       - name: Exercise real Lite extraction through public graph APIs
         if: needs.changes.outputs.zig_tests == 'true'
@@ -1482,14 +1482,14 @@ jobs:
           python3 scripts/ci/prepare_lite_graph_model.py "$model_dir" --embedding-destination "$models_root/Qwen/Qwen3-Embedding-0.6B-GGUF"
           cd zig
           ANTFLY_LITE_REQUIRE_EXTRACTOR_TEST=1 ANTFLY_LITE_EXTRACTOR_MODEL_DIR="$model_dir" python3 tools/run_bounded_zig_build.py build capi capi-test \
-            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dmetal=false -Dcuda=false \
+            -Dembedded-only=true -Dlite-local-inference-runtime=true -Dstrip=true -Dmetal=false -Dcuda=false \
             -j1
           cd pkg/inference
-          python3 ../../tools/run_bounded_zig_build.py build test \
-            '-Dtest-filter=capi resolver model identity' -Dmetal=false -Dcuda=false -j1 \
+          python3 ../../tools/run_bounded_zig_build.py build test-inference-focused \
+            '-Dtest-filter=capi resolver model identity' -Dstrip=true -Dmetal=false -Dcuda=false -j1 \
             --cache-dir "$ZIG_LOCAL_CACHE_DIR" --prefix ../../zig-out
           cd ../../..
-          python3 scripts/ci/prepare_lite_previous_reader.py
+          python3 scripts/ci/prepare_lite_previous_reader.py --strip
           ANTFLY_LIBRARY="$GITHUB_WORKSPACE/zig/zig-out/lib/libantfly.so" \
           ANTFLY_LITE_PREVIOUS_LIBRARY="$GITHUB_WORKSPACE/.worktrees/reader-baseline-e8666a5b75/zig/zig-out/lib/libantfly.so" \
           ANTFLY_LITE_REQUIRE_PREVIOUS_READER=1 \
@@ -1559,7 +1559,7 @@ jobs:
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
           release-scale-test
-          recall-harness
+          recall-harness -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       - name: Set up Java for TLA+
@@ -1643,7 +1643,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-integration-test
+          antfly-integration-test -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       # Recall datasets are hash-pinned in zig/testdata/vectorsets.manifest.json
@@ -1653,7 +1653,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-recall-conformance
+          antfly-recall-conformance -Dstrip=true
           -Dconformance-fixtures=/mnt/cache/antfly/conformance-fixtures
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
@@ -1675,7 +1675,7 @@ jobs:
         run: >-
           taskset -c ${{ steps.cpus.outputs.list }}
           python3 tools/run_bounded_zig_build.py --zig zig -- build
-          antfly-chaos-test
+          antfly-chaos-test -Dstrip=true
           --maxrss ${{ steps.cpus.outputs.max_rss }}
 
       - name: Remove job compiler cache

@@ -397,6 +397,13 @@ run `ANTFLY_CI_ZIG_STRIP=false ANTFLY_CI_BUILD_CAPI=true scripts/ci/zig-build-e2
 on the same revision and target. The production archive ownership audit uses `-Dstrip=false` to read
 private codec, PDF, and lake implementation names from every archive.
 
+The Lite model gate strips both reader libraries and the resolver tests. Run
+`python3 scripts/ci/prepare_lite_previous_reader.py` without `--strip` for
+a local build of the pinned reader with debug information. The compile-only
+storage and graph benchmarks and the full integration, scale, recall, and
+chaos gates also use `-Dstrip=true` in CI. Use `-Dstrip=false` with the
+same build targets to reproduce failures with source locations.
+
 CI requests `--summary all` for unit and E2E builds to report each compilation
 and run step's duration and available peak-memory measurements.
 
