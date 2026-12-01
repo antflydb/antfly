@@ -3537,3 +3537,38 @@ The GB10 CUDA server independently matched 17/17 frozen HTTP references.
 On Metal the warmed invoice median/p95 improved from 382.34/404.68 ms to
 331.60/338.77 ms. Both same-binary control arms passed the existing 5%
 median and 10% p95 stability gates.
+
+Additional paired M4 Max CPU measurements at `1b632ef556` used the
+same retained pre-cutover executable and required exact HTTP responses.
+LightOnOCR invoice median/p95 was 7,060.79/7,207.39 ms before and
+7,118.84/7,374.18 ms after. Qwen3 was 1,522.51/1,538.92 ms before and
+1,488.79/1,566.72 ms after. Both workloads passed the same-build median
+and tail controls. CPU OCR's median increased 0.8% in the mixed arms.
+
+On GB10, 128 concurrent HTTP clients submitted three distinct LightOnOCR
+documents in rounds of 256 pages. The two timed rounds in each of four
+native/vLLM/vLLM/native phases produced 1,024 measured pages per engine.
+Both returned the complete serial reference for every page. With CUDA
+batching enabled and the default scratch limit, native achieved 2.00 pages/s
+across timed rounds and vLLM 0.34.0 achieved 16.73. Native reported 935
+batched pages, 89 serial pages, zero fallbacks and zero rejections. Admission
+repeatedly reported scratch pressure. This run used the 64 GiB native process
+budget and the ordinary scratch limit. The large-memory throughput profile
+uses a separate configuration.
+
+A separate GB10 comparison at the same revision used four synthetic
+documents from the committed OCR corpus, with four warmups and eight
+timed requests per document in each of two phases per configuration.
+All engines returned byte-identical complete text on all four documents.
+
+| Document | Native default p50 / p95 (ms) | Native BF16 vision and optional prefill library | vLLM 0.34.0 |
+| --- | ---: | ---: | ---: |
+| Invoice | 299.26 / 301.15 | 247.07 / 248.96 | 237.05 / 239.72 |
+| Receipt | 1,993.95 / 1,999.60 | 1,908.90 / 1,915.84 | 1,854.00 / 1,866.31 |
+| Letter | 705.78 / 706.89 | 553.57 / 557.18 | 519.15 / 522.12 |
+| Shipping | 768.87 / 771.19 | 653.17 / 656.50 | 619.38 / 622.32 |
+
+The optional profile reduced median latency on each document. Its median
+was 3.0–6.6% higher than vLLM's. Each same-configuration repeat stayed
+within the published stability gates. Accuracy here covers the four
+documents in this comparison.

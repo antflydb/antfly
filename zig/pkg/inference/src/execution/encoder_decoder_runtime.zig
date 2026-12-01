@@ -494,7 +494,7 @@ pub const FinalTokenPolicy = struct {
 pub const VocabularyResult = union(enum) { row: []f32, token: u32 };
 
 pub fn finalVocabularyRow(allocator: std.mem.Allocator, decoder: backends.Session, inputs: []const session_mod.StageInput, query_rows: usize, vocab: usize, control: ?Control, dispatch: ?@import("tensor_dispatch.zig").Dispatch) ![]f32 {
-    return (try finalVocabularyResult(allocator, decoder, inputs, query_rows, vocab, control, dispatch, null)).row;
+    return (try finalVocabularyResult(allocator, decoder, inputs, .{ .exact = query_rows }, vocab, control, dispatch, null)).row;
 }
 
 /// A GPU vocabulary result always crosses the host boundary as a token or
@@ -506,13 +506,13 @@ pub fn preflightVocabularyReadback(decoder: backends.Session) !void {
     }
 }
 
-pub fn finalVocabularyResult(allocator: std.mem.Allocator, decoder: backends.Session, inputs: []const session_mod.StageInput, query_rows: usize, vocab: usize, control: ?Control, dispatch: ?@import("tensor_dispatch.zig").Dispatch, token_policy: ?FinalTokenPolicy) !VocabularyResult {
-    if (query_rows == 0 or vocab == 0) return error.InvalidInputShape;
+pub fn finalVocabularyResult(allocator: std.mem.Allocator, decoder: backends.Session, inputs: []const session_mod.StageInput, rows: VocabularyRows, vocab: usize, control: ?Control, dispatch: ?@import("tensor_dispatch.zig").Dispatch, token_policy: ?FinalTokenPolicy) !VocabularyResult {
+    if (vocab == 0 or (rows == .exact and rows.exact == 0) or (rows == .prefix and rows.prefix == 0)) return error.InvalidInputShape;
     try preflightVocabularyReadback(decoder);
     var outputs = try @import("tensor_dispatch.zig").runStage(allocator, decoder, inputs, control, dispatch);
     defer outputs.deinit();
     if (outputs.outputs.len != 1) return error.InvalidDecoderOutput;
-    return residentVocabularyResult(allocator, decoder, &outputs, 0, query_rows, vocab, control, dispatch != null, token_policy);
+    return selectResidentVocabulary(allocator, decoder, &outputs, 0, rows, vocab, control, dispatch != null, token_policy);
 }
 
 /// A host encoder or a declined persistent upload does not require returning
@@ -551,7 +551,7 @@ pub fn residentVocabularyResult(allocator: std.mem.Allocator, decoder: backends.
     return selectResidentVocabulary(allocator, decoder, outputs, logits_index, .{ .exact = query_rows }, vocab, control, published, token_policy);
 }
 
-/// Resident suffix execution fixes an exact output shape. Full-prefix host ABIs
+/// Resident suffix execution fixes an exact output shape. Full-prefix decoders
 /// may return a padded prefix or just the final row.
 pub const VocabularyRows = union(enum) { exact: usize, prefix: usize, last };
 
@@ -567,12 +567,13 @@ pub fn selectResidentVocabulary(allocator: std.mem.Allocator, decoder: backends.
     errdefer operation_scope.deinitChecked() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
     const width = std.math.cast(i64, vocab) orelse return error.ResourceLimitExceeded;
     const available: usize = geometry: {
-        if (rows == .exact) {
-            if (rows.exact == 0) return error.InvalidDecoderOutput;
-            const expected = [_]i64{ 1, std.math.cast(i64, rows.exact) orelse return error.ResourceLimitExceeded, width };
+        if (rows != .last) {
+            const requested = if (rows == .exact) rows.exact else rows.prefix;
+            if (requested == 0) return error.InvalidDecoderOutput;
+            const expected = [_]i64{ 1, std.math.cast(i64, requested) orelse return error.ResourceLimitExceeded, width };
             if (try outputs.backend.tensorShapeMatches(logits, &expected)) |matches| {
-                if (!matches) return error.InvalidDecoderOutput;
-                break :geometry rows.exact;
+                if (matches) break :geometry requested;
+                if (rows == .exact) return error.InvalidDecoderOutput;
             }
         }
         const actual = (try outputs.backend.tensorShapeFixed(3, logits)) orelse return error.InvalidDecoderOutput;
@@ -675,7 +676,7 @@ test "encoder decoder resident stages retain hidden state and materialize only t
     try @import("testing/encoder_decoder.zig").writeConfigured(a, temp.dir, "dynamic.onnx", true, .{ .dynamic_hidden_output = true });
     const dynamic_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "dynamic.onnx" });
     defer a.free(dynamic_path);
-    try @import("testing/encoder_decoder.zig").write(a, temp.dir, "decoder.onnx", false);
+    try @import("testing/encoder_decoder.zig").writeConfigured(a, temp.dir, "decoder.onnx", false, .{ .dynamic_token_input = true });
     const encoder_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "encoder.onnx" });
     defer a.free(encoder_path);
     const decoder_path = try std.fs.path.join(a, &.{ ".zig-cache", "tmp", temp.sub_path[0..], "decoder.onnx" });
@@ -876,9 +877,20 @@ test "encoder decoder resident stages retain hidden state and materialize only t
             break :blk result;
         };
         defer encoded.deinit(a);
-        const first = (try selectResidentVocabulary(a, decoder, &encoded.resident.values, 0, .{ .prefix = 1 }, 4, control, false, null)).row;
-        defer a.free(first);
-        try std.testing.expectEqualSlices(f32, &.{ 0, 1, 2, 0 }, first);
+        // The decoder always emits two rows, even for a single query token.
+        // Full-prefix tasks choose the requested position. Other decoder APIs
+        // consume the final available row from the same resident invocation.
+        const Decoder = @import("decoder_stage.zig").Decoder;
+        for ([_]@FieldType(Decoder.Options, "output_rows"){ .full_prefix, .final_available }) |convention| {
+            var padded = try Decoder.initWithOptions(a, decoder, &encoded, 2, &.{ 1, 1 }, 4, control, .{ .allow_native = false, .allow_merged = false, .output_rows = convention });
+            defer padded.deinit();
+            var selected = try padded.stepFullPrefix(&.{0}, null);
+            defer selected.deinit();
+            const expected: []const f32 = if (convention == .full_prefix) &.{ 0, -1, -2, 0 } else &.{ -3, 0, -1, 0 };
+            try std.testing.expectEqualSlices(f32, expected, selected.logits);
+            try std.testing.expectEqual(@as(usize, 0), selected.host_outputs.len);
+        }
+        try std.testing.expectError(error.InvalidDecoderOutput, residentVocabularyRow(a, decoder, &encoded.resident.values, 0, 1, 4, control, false));
 
         {
             var permit = try encoder.admitInputs(&.{input}, a, null);

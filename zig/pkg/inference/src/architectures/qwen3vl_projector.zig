@@ -171,15 +171,6 @@ pub fn loadPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u
     return .{ .min_merged_tokens = min_tokens, .max_merged_tokens = max_tokens, .hard_max_merged_tokens = max_tokens };
 }
 
-pub fn loadPromptPreprocessorLimits(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_config.Config, expanded_limit: usize, image_count: usize) !Limits {
-    if (image_count == 0 or image_count > (Limits{}).max_images) return error.ImageLimitExceeded;
-    var limits = try loadPreprocessorLimits(allocator, model_dir, config);
-    const per_image_budget = expanded_limit / image_count;
-    if (per_image_budget < limits.min_merged_tokens) return error.InputTokenLimitExceeded;
-    limits.max_merged_tokens = @min(limits.max_merged_tokens, per_image_budget);
-    return limits;
-}
-
 pub const Limits = struct {
     max_encoded_image_bytes: usize = 64 * 1024 * 1024,
     max_decoded_pixels: usize = 100_000_000,
@@ -196,6 +187,15 @@ pub const Limits = struct {
     /// One submitted plus one active group. Charge both complete envelopes.
     /// Restricted to one/two blocks per group; total retained blocks <= four.
     metal_frame_pipeline: bool = false,
+
+    pub fn forPrompt(self: Limits, expanded_limit: usize, image_count: usize) !Limits {
+        if (image_count == 0 or image_count > self.max_images) return error.ImageLimitExceeded;
+        const per_image_budget = expanded_limit / image_count;
+        if (per_image_budget < self.min_merged_tokens) return error.InputTokenLimitExceeded;
+        var limited = self;
+        limited.max_merged_tokens = @min(limited.max_merged_tokens, per_image_budget);
+        return limited;
+    }
 
     pub fn retainedFrameBlocks(self: Limits) usize {
         return @as(usize, self.metal_frame_blocks) * (if (self.metal_frame_pipeline) @as(usize, 2) else 1);
@@ -250,15 +250,42 @@ pub fn estimateAdmission(
 }
 
 pub fn estimateAdmissionForBackend(images: []const []const u8, config: gpt_config.Config, limits: Limits, backend: AdmissionBackend) !AdmissionEstimate {
-    try limits.validate();
-    if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
     var dimensions: [64]image.EncodedImageInfo = undefined;
-    for (images, 0..) |bytes, index| {
-        if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-        dimensions[index] = try image.inspectEncodedForInference(bytes, null);
-    }
-    return estimateAdmissionForImageDimensionsWithBackend(dimensions[0..images.len], config, limits, backend);
+    return estimateAdmissionForImageDimensionsWithBackend(try inspectDimensions(images, limits, &dimensions), config, limits, backend);
 }
+
+fn inspectDimensions(images: []const []const u8, limits: Limits, storage: []image.EncodedImageInfo) ![]const image.EncodedImageInfo {
+    try limits.validate();
+    if (images.len == 0 or images.len > limits.max_images or images.len > storage.len) return error.ImageLimitExceeded;
+    for (images, storage[0..images.len]) |bytes, *info| {
+        if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
+        info.* = try image.inspectEncodedForInference(bytes, null);
+    }
+    return storage[0..images.len];
+}
+
+/// Request-owned header and processor snapshot used for admission and GPU workspace sizing.
+pub const PromptImages = struct {
+    limits: Limits,
+    dimensions: [(Limits{}).max_images]image.EncodedImageInfo = undefined,
+    count: usize,
+
+    pub fn inspect(images: []const []const u8, limits: Limits) !PromptImages {
+        var plan = PromptImages{ .limits = limits, .count = images.len };
+        _ = try inspectDimensions(images, limits, &plan.dimensions);
+        return plan;
+    }
+
+    pub fn estimate(self: *const PromptImages, config: gpt_config.Config, backend: AdmissionBackend) !AdmissionEstimate {
+        return estimateAdmissionForImageDimensionsWithBackend(self.dimensions[0..self.count], config, self.limits, backend);
+    }
+
+    pub fn workspace(self: *const PromptImages, config: gpt_config.Config, expanded_limit: usize, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+        if (upload_limit == null and (!want_publication or self.count != 1)) return .{};
+        const limits = try self.limits.forPrompt(expanded_limit, self.count);
+        return planImageWorkspace(try configFromResidentModel(config), self.dimensions[0..self.count], limits, want_publication, upload_limit);
+    }
+};
 
 /// A closed Metal graph with these two qualified vision geometries can use
 /// the linear working bound below. Callers must enforce resident execution.
@@ -1606,15 +1633,16 @@ pub fn planResidentImageWorkspace(config: gpt_config.Config, images: []const []c
         if (images.len == 0 or images.len > limits.max_images) return error.ImageLimitExceeded;
     } else if (!want_publication or images.len != 1) return .{};
     const cfg = try configFromResidentModel(config);
-    const publish = want_publication and images.len == 1 and cfg.is_qwen35 and cfg.deepstack_len == 0;
-    if (upload_limit == null) {
-        if (!publish) return .{};
-        try limits.validate();
-    }
+    if (upload_limit == null and (!cfg.is_qwen35 or cfg.deepstack_len != 0)) return .{};
+    var dimensions: [64]image.EncodedImageInfo = undefined;
+    return planImageWorkspace(cfg, try inspectDimensions(images, limits, &dimensions), limits, want_publication, upload_limit);
+}
+
+fn planImageWorkspace(cfg: Config, dimensions: []const image.EncodedImageInfo, limits: Limits, want_publication: bool, upload_limit: ?usize) !ImageWorkspace {
+    const publish = want_publication and dimensions.len == 1 and cfg.is_qwen35 and cfg.deepstack_len == 0;
+    if (upload_limit == null and !publish) return .{};
     var plan: ImageWorkspace = .{};
-    for (images) |bytes| {
-        if (bytes.len == 0 or bytes.len > limits.max_encoded_image_bytes) return error.VisionAdmissionExceeded;
-        const info = try image.inspectEncodedForInference(bytes, null);
+    for (dimensions) |info| {
         if (try admissionMul(info.width, info.height) > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
         const geometry = try targetGeometry(cfg, info.width, info.height, limits);
         if (publish) plan.publication_bytes = try admissionMul(try admissionMul(geometry.tokenCount(), cfg.text_hidden), @sizeOf(f32));

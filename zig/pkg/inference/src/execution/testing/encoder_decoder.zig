@@ -15,7 +15,7 @@
 
 const std = @import("std");
 
-pub const Options = struct { reading_pair: bool = false, decoder_masks: bool = false, encoder_mask: bool = false, dynamic_hidden_output: bool = false };
+pub const Options = struct { reading_pair: bool = false, decoder_masks: bool = false, encoder_mask: bool = false, dynamic_hidden_output: bool = false, dynamic_token_input: bool = false };
 
 pub fn write(allocator: std.mem.Allocator, dir: std.Io.Dir, name: []const u8, encoder: bool) !void {
     return writeConfigured(allocator, dir, name, encoder, .{});
@@ -57,7 +57,10 @@ pub fn writeConfigured(allocator: std.mem.Allocator, dir: std.Io.Dir, name: []co
     var control_builder = ml.graph.Builder.init(&controls);
     const control_shape = [_]i64{ 1, if (options.reading_pair) 1 else 2 };
     const names: []const []const u8 = if (options.decoder_masks) &.{ "input_ids", "encoder_attention_mask", "decoder_attention_mask" } else if (options.encoder_mask) &.{ "input_ids", "encoder_attention_mask" } else &.{"input_ids"};
-    for (names) |control_name| try controls.markOutput(try control_builder.parameter(control_name, ml.graph.Shape.init(.i64, &control_shape)));
+    for (names) |control_name| {
+        const shape = if (options.dynamic_token_input and std.mem.eql(u8, control_name, "input_ids")) &[_]i64{ 1, -1 } else &control_shape;
+        try controls.markOutput(try control_builder.parameter(control_name, ml.graph.Shape.init(.i64, shape)));
+    }
     const control_bytes = try onnx.exportGraph(allocator, &controls, .{});
     defer allocator.free(control_bytes);
     var model = try onnx.parse(allocator, bytes);

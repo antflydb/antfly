@@ -197,27 +197,19 @@ pub const NativeGenerationMediaAdmission = struct {
     token_allowance: usize = 0,
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
+    prompt_images: ?qwen3vl_projector.PromptImages = null,
+
+    pub fn imageLimits(self: *const NativeGenerationMediaAdmission) ?qwen3vl_projector.Limits {
+        return if (self.prompt_images) |*images| images.limits else null;
+    }
+
+    pub fn cudaImageWorkspace(self: *const NativeGenerationMediaAdmission, config: gpt_mod.Config, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
+        const images = if (self.prompt_images) |*prepared| prepared else return .{};
+        if (!config.hasQwen35VisionArchitectureContract()) return .{};
+        const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
+        return images.workspace(config, expanded_limit, want_publication, upload_limit);
+    }
 };
-
-/// Plan optional receiver and upload storage before numerical preparation.
-pub fn nativeCudaImageWorkspace(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, want_publication: bool, upload_limit: ?usize) !qwen3vl_projector.ImageWorkspace {
-    if (!config.hasQwen35VisionArchitectureContract() or !messagesHaveImages(messages)) return .{};
-    const images = try collectImagesInPromptOrder(allocator, messages);
-    defer allocator.free(images);
-    if (upload_limit == null and (!want_publication or images.len != 1)) return .{};
-    if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
-    const expanded_limit = try nativeGenerationPromptTokenLimit(config, null, requested_output_tokens, 0, 0);
-    const limits = try qwen3vl_projector.loadPromptPreprocessorLimits(allocator, model_dir, config, expanded_limit, images.len);
-    return qwen3vl_projector.planResidentImageWorkspace(config, images, limits, want_publication, upload_limit);
-}
-
-pub fn nativeCudaPinnedPatchUploadBytesAtMost(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize, maximum_upload_bytes: usize) !usize {
-    return (try nativeCudaImageWorkspace(allocator, model_dir, config, messages, requested_output_tokens, false, maximum_upload_bytes)).upload_bytes;
-}
-
-pub fn nativeCudaVisionPublicationBytes(allocator: std.mem.Allocator, model_dir: []const u8, config: gpt_mod.Config, messages: []const Message, requested_output_tokens: usize) !usize {
-    return (try nativeCudaImageWorkspace(allocator, model_dir, config, messages, requested_output_tokens, true, null)).publication_bytes;
-}
 
 /// The fallback owner is selected only without an external projector or the
 /// integrated Qwen3-VL architecture contract. Other media owners budget their
@@ -274,8 +266,10 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         const images = try collectImagesInPromptOrder(allocator, messages);
         defer allocator.free(images);
         if (images.len == 0) return .{};
-        const projector = try qwen3vl_projector.estimateAdmissionForBackend(images, config, try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, config), backend);
+        const prepared = try qwen3vl_projector.PromptImages.inspect(images, try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, config));
+        const projector = try prepared.estimate(config, backend);
         return .{
+            .prompt_images = prepared,
             // The text encode already contains an image placeholder. Retaining
             // one additional token per image preserves the existing
             // conservative allowance contract while the visual span itself is
@@ -2544,6 +2538,7 @@ pub const NativeGenerationPipeline = struct {
     /// Optional pre-encoded tokenization of `preformatted_prompt`. Used only
     /// when its recorded token limit matches the request's derived limit.
     pre_encoded_prompt: ?PreEncodedPrompt = null,
+    prompt_image_limits: ?qwen3vl_projector.Limits = null,
     /// Optional lightweight cancellation/progress hook. Unlike TokenCallback,
     /// this is polled for every decoded step even when channel projection is
     /// intentionally withholding private reasoning text.
@@ -3381,7 +3376,8 @@ pub const NativeGenerationPipeline = struct {
                 const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
                 if (self.gpt_config.family == .qwen3_vl or self.gpt_config.hasQwen35VisionArchitectureContract()) {
                     if (!decode_state.isPaged() and !self.usesPjrtSession()) return error.InvalidModelForGeneration;
-                    const vision_limits = try qwen3vl_projector.loadPromptPreprocessorLimits(allocator, model_dir, self.gpt_config, expanded_prompt_token_limit, images.len);
+                    const base_limits = self.prompt_image_limits orelse try qwen3vl_projector.loadPreprocessorLimits(allocator, model_dir, self.gpt_config);
+                    const vision_limits = try base_limits.forPrompt(expanded_prompt_token_limit, images.len);
                     // The shared vision owner collects compatible requests
                     // before taking the GPU lock. Prompt assembly stays under
                     // the ordinary lock after projected outputs return.
@@ -14964,12 +14960,13 @@ test "generation audio PCM follows content part order and validates alignment" {
     try std.testing.expectError(error.InvalidMessageAudioIndex, collectAudioInPromptOrder(a, &.{message}));
 }
 
-test "LightOn cold pinned patch hint matches actual prompt limited temporal array and text stays allocation free" {
+test "LightOn cold pinned patch hint reuses admitted image geometry and matches the prompt limited spatial upload" {
     const a = std.testing.allocator;
     var cfg = try gpt_mod.parseConfig(a, @embedFile("../models/testdata/lightonocr3/config.json"));
     cfg.max_position_embeddings = 1024;
     var fail = std.testing.FailingAllocator.init(a, .{ .fail_index = 0 });
-    try std.testing.expectEqual(@as(usize, 0), try nativeCudaPinnedPatchUploadBytesAtMost(fail.allocator(), "missing-must-not-be-read", cfg, &.{.{ .role = "user", .content = "text only" }}, 128, std.math.maxInt(usize)));
+    const text = try nativeGenerationMediaAdmissionForBackend(fail.allocator(), "missing-must-not-be-read", &.{.{ .role = "user", .content = "text only" }}, cfg, .cuda, null);
+    try std.testing.expectEqual(@as(usize, 0), (try text.cudaImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes);
     try std.testing.expect(!fail.has_induced_failure);
     var dir = std.testing.tmpDir(.{});
     defer dir.cleanup();
@@ -14978,8 +14975,10 @@ test "LightOn cold pinned patch hint matches actual prompt limited temporal arra
     defer a.free(model_dir);
     const image = @embedFile("../models/testdata/lightonocr3/invoice.png");
     const messages = [_]Message{.{ .role = "user", .content = "read", .image_bytes = &.{ image, image }, .content_parts = &.{ .{ .image = 0 }, .{ .image = 1 }, .{ .text = "read" } } }};
-    const bytes = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 128, std.math.maxInt(usize));
-    var limits = try qwen3vl_projector.loadPreprocessorLimits(a, model_dir, cfg);
+    const media = try nativeGenerationMediaAdmissionForBackend(a, model_dir, &messages, cfg, .cuda, null);
+    try dir.dir.deleteFile(std.testing.io, "preprocessor_config.json");
+    const bytes = (try media.cudaImageWorkspace(cfg, 128, false, std.math.maxInt(usize))).upload_bytes;
+    var limits = media.imageLimits().?;
     limits.max_merged_tokens = @min(limits.max_merged_tokens, (1024 - 128) / 2);
     var actual = try qwen3vl_projector.prepareProjectedImageResident(a, cfg, image, limits, .{});
     defer actual.deinit();
@@ -14988,11 +14987,11 @@ test "LightOn cold pinned patch hint matches actual prompt limited temporal arra
     try std.testing.expectEqual(bytes, try actual.cudaPatchUploadBytes(cfg, limits));
     // Two real request policies can select different exact spans. A larger
     // ineligible upload must not hide a smaller eligible page in their cohort.
-    const small = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 600, std.math.maxInt(usize));
+    const small = (try media.cudaImageWorkspace(cfg, 600, false, std.math.maxInt(usize))).upload_bytes;
     try std.testing.expect(small > 0 and small < bytes);
     const maximum = small + (bytes - small) / 2;
-    const large_bounded = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 128, maximum);
-    const small_bounded = try nativeCudaPinnedPatchUploadBytesAtMost(a, model_dir, cfg, &messages, 600, maximum);
+    const large_bounded = (try media.cudaImageWorkspace(cfg, 128, false, maximum)).upload_bytes;
+    const small_bounded = (try media.cudaImageWorkspace(cfg, 600, false, maximum)).upload_bytes;
     try std.testing.expectEqual(@as(usize, 0), large_bounded);
     try std.testing.expectEqual(small, @max(large_bounded, small_bounded));
 }

@@ -4062,13 +4062,21 @@ fn nodeCanConsumeOutputHint(
             break :blk sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape);
         },
         .add, .fused_elem_add => blk: {
-            if (inputs.len < 2) break :blk false;
-            if (!inputIsMetalResident(values, cb, inputs[0]) or !inputIsMetalResident(values, cb, inputs[1])) break :blk false;
-            if (!sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape)) break :blk false;
-            // Deferred mul+add fusions return before the addInto path and do not
-            // consume a supplied hint, so skip likely fused add nodes here.
-            if (isMulLikeOp(graph.node(inputs[0]).op) or isMulLikeOp(graph.node(inputs[1]).op)) break :blk false;
-            break :blk true;
+            if (inputs.len != 2) break :blk false;
+            const absent = [2]bool{ valueForConst(values, inputs[0]) == null, valueForConst(values, inputs[1]) == null };
+            if (!absent[0] and !absent[1]) break :blk sameElementCount(graph.node(inputs[0]).output_shape, graph.node(inputs[1]).output_shape) and
+                inputsAreMetalResident(values, cb, inputs);
+            // A skipped product has no value of its own. Its selected command
+            // reads the materialized factors and can write the bank directly.
+            const descriptor = ops_mod.kernel_descriptor;
+            if (descriptor.F32ScaledAdd.match(graph, inputs, node.output_shape, absent)) |scaled|
+                break :blk inputsAreMetalResident(values, cb, &.{ scaled.source, scaled.addend });
+            const recipe = descriptor.F32ProductAdd.match(graph, inputs, node.output_shape, absent) orelse break :blk false;
+            break :blk switch (recipe) {
+                .single => |term| graph.node(term.addend).output_shape.eq(node.output_shape) and
+                    inputsAreMetalResident(values, cb, &.{ term.product.lhs_id, term.product.rhs_id, term.addend }),
+                .pair => |terms| inputsAreMetalResident(values, cb, &.{ terms[0].lhs_id, terms[0].rhs_id, terms[1].lhs_id, terms[1].rhs_id }),
+            };
         },
         .broadcast_in_dim => |attrs| blk: {
             if (inputs.len < 1 or !inputIsMetalResident(values, cb, inputs[0])) break :blk false;
@@ -4114,11 +4122,11 @@ fn sameElementCount(a: Shape, b: Shape) bool {
     return a_count == b_count;
 }
 
-fn isMulLikeOp(op: anytype) bool {
-    return switch (op) {
-        .mul, .fused_elem_multiply => true,
-        else => false,
-    };
+fn inputsAreMetalResident(values: []const ?CT, cb: *const ComputeBackend, ids: []const NodeId) bool {
+    for (ids) |id| {
+        if (!inputIsMetalResident(values, cb, id)) return false;
+    }
+    return true;
 }
 
 fn transposeIsSimpleEnoughForHint(attrs: anytype, input_shape: Shape) bool {
@@ -18730,6 +18738,62 @@ test "metal partition executor defers both same shape multiply add inputs" {
     try std.testing.expect(deferredProduct(&g, rhs, reachable, last_use, null) == .elementwise);
     try g.markOutput(lhs);
     try std.testing.expect(deferredProduct(&g, lhs, reachable, last_use, null) != .elementwise);
+}
+
+test "Metal chunk output bank accepts the live operands of deferred and materialized product adds" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!metal_runtime_mod.metalDeviceAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var gpu = try @import("../backends/compute_context.zig").BackendContext.init(a, .metal, null);
+    defer gpu.deinit(a);
+    const cb = gpu.computeBackend();
+    if (!cb.decoderRuntimeReady()) return error.SkipZigTest;
+    const shape = Shape.init(.f32, &.{ 1, 4 });
+    var graph = Graph.init(a);
+    defer graph.deinit();
+    var b = ml.graph.Builder.init(&graph);
+    const x = try b.parameter("x", shape);
+    const y = try b.parameter("y", shape);
+    const scale = try b.scalarConst(.f32, 0.5);
+    const xy = try b.mul(x, y);
+    const xy_plus_y = try b.add(xy, y);
+    const pair = try b.add(xy, try b.mul(y, y));
+    const scaled_x = try b.mul(x, scale);
+    const scaled_plus_y = try b.add(scaled_x, y);
+    const scaled_pair = try b.add(scaled_x, try b.mul(y, scale));
+    const values = try a.alloc(?CT, graph.nodeCount());
+    defer a.free(values);
+    @memset(values, null);
+    const lhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 1, 2, 3, 4 }, &.{ 1, 4 }));
+    defer cb.free(lhs);
+    const rhs = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 3, 4, 5 }, &.{ 1, 4 }));
+    defer cb.free(rhs);
+    const product = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&.{ 2, 6, 12, 20 }, &.{ 1, 4 }));
+    defer cb.free(product);
+    values[y] = rhs;
+    try std.testing.expect(!nodeCanConsumeOutputHint(&graph, &cb, values, pair));
+    const lease = (try OutputBufferPool.Lease.create(a, cb, 4 * @sizeOf(f32))) orelse return error.ExpectedMetalBank;
+    defer lease.release();
+    const dest = try viewCtForShape(&cb, lease, shape);
+    defer cb.free(dest);
+    const cases = [_]struct { node: NodeId, scores: [4]f32, materialized: bool = false }{
+        .{ .node = xy_plus_y, .scores = .{ 4, 9, 16, 25 } },
+        .{ .node = pair, .scores = .{ 6, 15, 28, 45 } },
+        .{ .node = scaled_plus_y, .scores = .{ 2.5, 4, 5.5, 7 } },
+        .{ .node = scaled_pair, .scores = .{ 1.5, 2.5, 3.5, 4.5 } },
+        .{ .node = xy_plus_y, .scores = .{ 4, 9, 16, 25 }, .materialized = true },
+    };
+    for (cases) |case| {
+        values[x] = if (case.materialized) null else lhs;
+        values[xy] = if (case.materialized) product else null;
+        try std.testing.expect(nodeCanConsumeOutputHint(&graph, &cb, values, case.node));
+        const output = (try executeRuntimeAdd(&graph, &cb, values, graph.node(case.node).getInputs(), shape, dest)) orelse return error.ExpectedAssignedAdd;
+        defer if (output != dest) cb.free(output);
+        try std.testing.expectEqual(dest, output);
+        const scores = try cb.toFloat32(output, a);
+        defer a.free(scores);
+        try std.testing.expectEqualSlices(f32, &case.scores, scores);
+    }
 }
 
 test "metal partition executor only treats unmaterialized mul inputs as deferred" {

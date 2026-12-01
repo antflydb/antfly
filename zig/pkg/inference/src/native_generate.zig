@@ -879,7 +879,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
     var vision_publication: ?VisionPublication = null;
     defer if (comptime build_options.enable_cuda) if (vision_publication) |*publication| publication.deinit();
     if (comptime build_options.enable_cuda) if (generation_resources.resources) |*primary| {
-        const publication_bytes = if (backend_kind == .cuda and draft_model == null and config.qwen3vl_parity_json_path == null) generation.nativeCudaVisionPublicationBytes(allocator, opts.model_dir, gpt_config, &messages, @intCast(@max(config.max_tokens, 1))) catch 0 else 0;
+        const publication_bytes = if (backend_kind == .cuda and draft_model == null and config.qwen3vl_parity_json_path == null) (prompt_media_admission.cudaImageWorkspace(gpt_config, @intCast(@max(config.max_tokens, 1)), true, null) catch @import("architectures/qwen3vl_projector.zig").ImageWorkspace{}).publication_bytes else 0;
         vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, publication_bytes, 1, budget_limits, .{});
     };
     var publication_cleanup: ?@import("execution/cleanup_owner.zig").Owner = if (vision_publication != null) try @import("execution/cleanup_owner.zig").Owner.beginAdmitted(model.session) else null;
@@ -999,6 +999,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         .chat_template = if (opts.no_chat_template) null else model.chat_tmpl,
         .prompt_override = if (opts.raw_prompt and explicit_partition_backend != .pjrt) rendered_prompt else null,
         .preformatted_prompt = if (explicit_partition_backend == .pjrt) rendered_prompt else null,
+        .prompt_image_limits = prompt_media_admission.imageLimits(),
         .pre_encoded_prompt = if (explicit_partition_backend == .pjrt) .{ .ids = prompt_encoded.ids, .attention_mask = prompt_encoded.attention_mask, .prompt_token_limit = prompt_token_limit } else null,
         .return_raw_token_ids = opts.print_token_ids,
         .print_timing = opts.print_timing,

@@ -6871,6 +6871,7 @@ pub const Node = struct {
             defer execution.destroy();
             execution.pipeline.preformatted_prompt = estimate.prompt;
             execution.pipeline.pre_encoded_prompt = estimate.encoding();
+            execution.pipeline.prompt_image_limits = estimate.media_admission.imageLimits();
             if (stream) |sink| {
                 execution.pipeline.continue_ctx = sink.ctx;
                 execution.pipeline.continue_fn = sink.continue_fn;
@@ -7043,7 +7044,7 @@ pub const Node = struct {
         var prepared_ocr: ?*PreparedOcrRequest = null;
         if (comptime build_options.enable_cuda) if (admission_lease.resources) |*primary| {
             const storage: qwen3vl_projector.ImageWorkspace = if (backend_kind == .cuda)
-                generation.nativeCudaImageWorkspace(allocator, model_path, gpt_config, messages, @intCast(@max(max_tokens, 1)), true, PreparedOcrRequest.pinned_input_upload_capacity) catch .{}
+                prompt_estimate.media_admission.cudaImageWorkspace(gpt_config, @intCast(@max(max_tokens, 1)), true, PreparedOcrRequest.pinned_input_upload_capacity) catch .{}
             else
                 .{};
             vision_publication = try VisionPublication.prepareVisionPublication(model.session, primary, storage.publication_bytes, 1, budget_limits, execution_control);
@@ -7174,6 +7175,7 @@ pub const Node = struct {
             .transport_inspection = &transport_inspection,
             .preformatted_prompt = prompt_estimate.prompt,
             .pre_encoded_prompt = prompt_estimate.encoding(),
+            .prompt_image_limits = prompt_estimate.media_admission.imageLimits(),
             .executor_prompt_limit = executor_contract.batch.max_input_tokens_per_item,
             .media_prepaid = .{ .process_bytes = prompt_estimate.media_admission.host_scratch_bytes, .budget_bytes = media_budget_credit.bytes },
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
@@ -10376,7 +10378,7 @@ pub const Node = struct {
             // Each PAGE funds its own one-image publication outside the lane.
             // A broker group later borrows N distinct Sets; it does not ask one
             // request to fund the group's output or bind before the real step.
-            const publication_bytes = if (backend == .cuda) generation.nativeCudaVisionPublicationBytes(a, model_path, cfg, &messages, @intCast(@max(max_tokens, 1))) catch 0 else 0;
+            const publication_bytes = if (backend == .cuda) (estimate.media_admission.cudaImageWorkspace(cfg, @intCast(@max(max_tokens, 1)), true, null) catch qwen3vl_projector.ImageWorkspace{}).publication_bytes else 0;
             if (publication_bytes != 0) {
                 const Prepare = struct {
                     fn run(bytes: usize, selected: @import("../backends/session.zig").Session, primary: *runtime.tier.memory.AdmissionLease, active: InferenceExecutionControl) !?VisionPublication {
@@ -10473,6 +10475,7 @@ pub const Node = struct {
             .session = model.session,
             .preformatted_prompt = estimate.prompt,
             .pre_encoded_prompt = estimate.encoding(),
+            .prompt_image_limits = estimate.media_admission.imageLimits(),
             .memory_trace_plan = if (trace_memory) page_amounts else null,
             .explicit_scratch_limit = self.config.generation_budget_overrides.scratch_limit_bytes,
             .gpt_config = cfg,
@@ -10855,10 +10858,9 @@ pub const Node = struct {
         var prepared_ocr: ?*PreparedOcrRequest = null;
         if (comptime build_options.enable_cuda) if (admission.resources) |*primary| {
             var upload_bytes: usize = 0;
-            if (backend == .cuda) for (items) |item| {
-                const payload = item.payloadAs(LightOnReadPayload);
-                const page_messages = [_]generation.Message{.{ .role = "user", .content = payload.prompt, .image_bytes = &.{payload.image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = payload.prompt } } }};
-                upload_bytes = @max(upload_bytes, generation.nativeCudaPinnedPatchUploadBytesAtMost(allocator, payload.model_path, cfg, &page_messages, @intCast(@max(payload.max_tokens, 1)), PreparedOcrRequest.pinned_input_upload_capacity) catch 0);
+            if (backend == .cuda) for (tasks) |*task| {
+                const storage = task.prompt.media_admission.cudaImageWorkspace(cfg, @intCast(@max(task.payload.max_tokens, 1)), false, PreparedOcrRequest.pinned_input_upload_capacity) catch continue;
+                upload_bytes = @max(upload_bytes, storage.upload_bytes);
             };
             prepared_ocr = try PreparedOcrRequest.acquireAfterAdmissionWithLimits(model.session, primary, upload_bytes, limits, model.nativeGenerationMutex(), null, control);
         };
@@ -10908,7 +10910,7 @@ pub const Node = struct {
             state.kv_storage = &storage;
             state.kv_lock = &kv_mutex;
             task.start = &start;
-            task.pipeline = .{ .preformatted_prompt = task.prompt.prompt, .pre_encoded_prompt = task.prompt.encoding(), .allocator = allocator, .io = io, .cb = cb, .session = model.session, .gpt_config = cfg, .kv_dtype = kv_dtype, .tokenizer = model.getTokenizer(), .add_bos_token = model.manifest.add_bos_token, .bos_token = model.manifest.bos_token, .chat_template = model.chat_tmpl, .model_dir = first.model_path, .decode_state = state, .scheduler = &coordinator, .scheduler_lease = &task.lease, .execution_lock = &step_mutex, .execution_gate = if (backend == .cuda) &cuda_step_gate else null, .execution_control = control };
+            task.pipeline = .{ .preformatted_prompt = task.prompt.prompt, .pre_encoded_prompt = task.prompt.encoding(), .prompt_image_limits = task.prompt.media_admission.imageLimits(), .allocator = allocator, .io = io, .cb = cb, .session = model.session, .gpt_config = cfg, .kv_dtype = kv_dtype, .tokenizer = model.getTokenizer(), .add_bos_token = model.manifest.add_bos_token, .bos_token = model.manifest.bos_token, .chat_template = model.chat_tmpl, .model_dir = first.model_path, .decode_state = state, .scheduler = &coordinator, .scheduler_lease = &task.lease, .execution_lock = &step_mutex, .execution_gate = if (backend == .cuda) &cuda_step_gate else null, .execution_control = control };
         }
         // Start together only after all workers exist. A failed spawn cannot
         // leave an admitted page waiting forever for an unstarted peer.
@@ -13005,7 +13007,7 @@ pub const Node = struct {
         if (control) |active| try active.check();
         var parsed = try std.json.parseFromSlice(std.json.Value, allocator, request_json, .{ .duplicate_field_behavior = .@"error" });
         defer parsed.deinit();
-        if (try self.isDocumentOperation(allocator, parsed.value, .extract)) return .{
+        if (try self.isDocumentOperation(allocator, parsed.value, .extract, null)) return .{
             .allocator = allocator,
             .json = try self.extractDocumentsJsonWithControl(allocator, request_json, control orelse .{}),
         };
@@ -14596,17 +14598,36 @@ pub const Node = struct {
         name: ?[]const u8,
         task_type: ?[]const u8,
     ) !ResolvedModel {
-        if (comptime builtin.is_test) request_work_test_counters.model_resolution_attempts += 1;
-        if (name) |raw| try validateRequestModelIdentifier(raw);
-        const resolved = try self.resolveModelSelection(io, name, task_type);
+        return self.resolveScopedSelection(allocator, io, name, task_type, true, null);
+    }
+
+    fn resolveScopedSelection(
+        self: *Node,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        name: ?[]const u8,
+        task_type: ?[]const u8,
+        comptime checked: bool,
+        common_directory: ?*bool,
+    ) !ResolvedModel {
+        if (checked) {
+            if (comptime builtin.is_test) request_work_test_counters.model_resolution_attempts += 1;
+            if (name) |raw| try validateRequestModelIdentifier(raw);
+        }
+        const resolved = try self.resolveModelSelectionWithOrigin(io, name, task_type, common_directory);
+        if (!checked) return resolved;
         defer self.allocator.free(resolved.path);
 
+        return resolved.withPath(try self.canonicalRequestModelPath(allocator, io, resolved.path));
+    }
+
+    fn canonicalRequestModelPath(self: *Node, allocator: std.mem.Allocator, io: std.Io, path: []const u8) ![]const u8 {
         const root = try realPathExistingAlloc(allocator, io, self.config.models_dir);
         defer allocator.free(root);
-        const canonical = try realPathExistingAlloc(allocator, io, resolved.path);
+        const canonical = try realPathExistingAlloc(allocator, io, path);
         errdefer allocator.free(canonical);
         if (!pathHasComponentPrefix(canonical, root)) return error.ModelOutsideModelsDir;
-        return resolved.withPath(canonical);
+        return canonical;
     }
 
     fn resolveReadRequestModelSelection(
@@ -14634,7 +14655,7 @@ pub const Node = struct {
             if (registry_mod.ModelRef.parse(friendly)) |ref| {
                 const selection = try registry_mod.download.parseVariantRevision(ref.variant);
                 if (selection.revision != null or !std.mem.eql(u8, selection.variant, "auto")) {
-                    return if (checked) self.resolveRequestModelSelection(allocator, io, raw, "readers") else self.resolveModelSelection(io, raw, "readers");
+                    return self.resolveScopedSelection(allocator, io, raw, "readers", checked, null);
                 }
             } else |_| {}
         }
@@ -14644,13 +14665,21 @@ pub const Node = struct {
         errdefer if (selected) |path| allocator.free(path.path);
         const scopes = selection_mod.scopes("readers");
         for (scopes) |scope| {
-            const resolved = if (checked) self.resolveRequestModelSelection(allocator, io, name, scope) else self.resolveModelSelection(io, name, scope);
+            var common_directory = false;
+            const resolved = self.resolveScopedSelection(allocator, io, name, scope, checked, &common_directory);
             if (resolved) |path| {
                 if (selected) |prior| {
                     defer allocator.free(path.path);
                     if (!std.mem.eql(u8, prior.path, path.path)) return error.AmbiguousModelIdentifier;
                     if (!std.meta.eql(prior.publication, path.publication)) return error.ModelArtifactsChanging;
                 } else selected = path;
+                // Absolute and exact models_dir/name matches have precedence
+                // in every scope. Their canonical path and publication are
+                // already bound for this request.
+                if (common_directory) {
+                    try selected.?.verify(allocator, io);
+                    break;
+                }
             } else |err| switch (requestModelResolutionErrorKind(err)) {
                 .missing => continue,
                 .invalid, .ambiguous, .internal => return err,
@@ -14714,6 +14743,10 @@ pub const Node = struct {
     /// When task_type is provided (e.g. "embedders"), also searches models_dir/task_type/.
     /// Always returns memory owned by `self.allocator`; the caller must free it.
     pub fn resolveModelSelection(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8) !ResolvedModel {
+        return self.resolveModelSelectionWithOrigin(io, name, task_type, null);
+    }
+
+    fn resolveModelSelectionWithOrigin(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8, common_directory: ?*bool) !ResolvedModel {
         if (task_type) |task| if (selection_mod.firstScopeWins(task)) {
             for (selection_mod.scopes(task)) |physical| {
                 if (self.resolveModelSelection(io, name, physical)) |selected| return selected else |err| switch (requestModelResolutionErrorKind(err)) {
@@ -14738,12 +14771,12 @@ pub const Node = struct {
                 if (std.mem.indexOfAny(u8, normalized, ":@") != null) return error.InvalidModelIdentifier;
             }
         }
-        const path = try self.resolveModelDirectory(io, name, task_type);
+        const path = try self.resolveModelDirectory(io, name, task_type, common_directory);
         errdefer self.allocator.free(path);
         return @import("../registry/model_selection.zig").fromDirectory(self.allocator, io, path);
     }
 
-    fn resolveModelDirectory(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8) ![]const u8 {
+    fn resolveModelDirectory(self: *Node, io: std.Io, name: ?[]const u8, task_type: ?[]const u8, common_directory: ?*bool) ![]const u8 {
         if (name) |raw| {
             // Resolve qualified production aliases before deriving the stable
             // variant install path, then strip the optional Hub prefix.
@@ -14767,11 +14800,15 @@ pub const Node = struct {
             const name_without_variant = n;
 
             // Absolute path
-            if (std.mem.startsWith(u8, name_without_variant, "/")) return try self.allocator.dupe(u8, name_without_variant);
+            if (std.mem.startsWith(u8, name_without_variant, "/")) {
+                if (common_directory) |found| found.* = true;
+                return self.allocator.dupe(u8, name_without_variant);
+            }
 
             // Try exact match: models_dir/name
             const path = try std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ self.config.models_dir, name_without_variant });
             if (dirContainsModel(path)) {
+                if (common_directory) |found| found.* = true;
                 return path;
             } else {
                 self.allocator.free(path);
@@ -18852,7 +18889,7 @@ pub const Node = struct {
         var prepared_generation: ?*PreparedGeneration = null;
         if (comptime build_options.enable_cuda) if (admission_lease.resources) |*primary| {
             const storage: qwen3vl_projector.ImageWorkspace = if (backend_kind == .cuda)
-                generation.nativeCudaImageWorkspace(ctx.allocator, model_path, gpt_config, effective_messages, @intCast(@max(config.max_tokens, 1)), !cooperative_cuda and draft_model_for_generation == null, PreparedGeneration.pinned_input_upload_capacity) catch .{}
+                prompt_estimate.media_admission.cudaImageWorkspace(gpt_config, @intCast(@max(config.max_tokens, 1)), !cooperative_cuda and draft_model_for_generation == null, PreparedGeneration.pinned_input_upload_capacity) catch .{}
             else
                 .{};
             vision_publication = VisionPublication.prepareVisionPublication(model.session, primary, storage.publication_bytes, 1, budget_limits, execution_control) catch |err| return inferenceFailureResponse(ctx, err);
@@ -19168,6 +19205,7 @@ pub const Node = struct {
             // pipeline revalidates the encode's token limit itself.
             .preformatted_prompt = prompt_estimate.prompt,
             .pre_encoded_prompt = prompt_estimate.encoding(),
+            .prompt_image_limits = prompt_estimate.media_admission.imageLimits(),
             .print_timing = request_generate_timing,
             .model_dir = model_path,
             .gguf_projector_path = model.manifest.gguf_projector_path,
@@ -19319,6 +19357,7 @@ pub const Node = struct {
         defer execution.destroy();
         execution.pipeline.preformatted_prompt = estimate.prompt;
         execution.pipeline.pre_encoded_prompt = estimate.encoding();
+        execution.pipeline.prompt_image_limits = estimate.media_admission.imageLimits();
         const pipeline = &execution.pipeline;
         if (stream) return self.streamGenerate(ctx, body.model, pipeline, null, messages, config, parser, include_usage, null, completion);
         var result = pipeline.generate(messages, config) catch |err| return generationErrorResponse(ctx, err);
@@ -21302,7 +21341,8 @@ pub const Node = struct {
                     var upload_bytes: usize = 0;
                     if (backend_kind == .cuda) for (group_indices.items, 0..) |idx, pos| {
                         if (!pending[idx]) continue;
-                        upload_bytes = @max(upload_bytes, generation.nativeCudaPinnedPatchUploadBytesAtMost(ctx.allocator, model_path, gpt_config, owned_messages[idx].messages, @intCast(@max(configs[pos].max_tokens, 1)), PreparedOcrRequest.pinned_input_upload_capacity) catch 0);
+                        const storage = prompt_estimates[idx].?.media_admission.cudaImageWorkspace(gpt_config, @intCast(@max(configs[pos].max_tokens, 1)), false, PreparedOcrRequest.pinned_input_upload_capacity) catch continue;
+                        upload_bytes = @max(upload_bytes, storage.upload_bytes);
                     };
                     prepared_ocr = PreparedOcrRequest.acquireAfterAdmissionWithUploadBytes(model.session, primary, upload_bytes, model.nativeGenerationMutex(), null, execution_control) catch |err| {
                         for (group_indices.items) |idx| {
@@ -21465,6 +21505,7 @@ pub const Node = struct {
                             .chat_template = model.chat_tmpl,
                             .preformatted_prompt = if (prompt_estimates[idx]) |estimate| estimate.prompt else null,
                             .pre_encoded_prompt = if (prompt_estimates[idx]) |estimate| estimate.encoding() else null,
+                            .prompt_image_limits = if (prompt_estimates[idx]) |*estimate| estimate.media_admission.imageLimits() else null,
                             .print_timing = serverGenerateTimingEnabled(),
                             .model_dir = model_path,
                             .gguf_projector_path = model.manifest.gguf_projector_path,
@@ -23667,14 +23708,14 @@ pub const Node = struct {
         return self.document_artifacts.get(self.allocator, a, handle, platform.time.monotonicNs());
     }
 
-    fn isDocumentOperation(self: *Node, a: std.mem.Allocator, root: std.json.Value, operation: document_contract.Operation) !bool {
+    fn isDocumentOperation(self: *Node, a: std.mem.Allocator, root: std.json.Value, operation: document_contract.Operation, reader_selection: ?*?ReadModelProbe) !bool {
         if (root != .object) return false;
         if (root.object.contains("documents") or root.object.contains("read_artifact")) return true;
         if (root.object.get("retain_artifact")) |value| if (value == .bool and value.bool) return true;
         const model = root.object.get("model") orelse return false;
         if (model != .string) return false;
         if (std.mem.eql(u8, model.string, "antfly/native-document")) return true;
-        const definition = try self.documentDefinition(a, model.string, operation);
+        const definition = try self.documentDefinitionForRoute(a, model.string, operation, reader_selection);
         defer if (definition) |bytes| a.free(bytes);
         return definition != null;
     }
@@ -23682,6 +23723,31 @@ pub const Node = struct {
     /// Read spans reader/ASR/generator storage. Other operations retain their
     /// own task namespace and may intentionally share a model identifier.
     pub fn documentDefinition(self: *Node, a: std.mem.Allocator, name: []const u8, operation: document_contract.Operation) !?[]const u8 {
+        return self.documentDefinitionForRoute(a, name, operation, null);
+    }
+
+    const ReadModelProbe = struct {
+        selected: ResolvedModel,
+        directory: @import("../registry/managed_receipt.zig").ArtifactStamp,
+    };
+
+    fn directReaderNameMatches(self: *Node, name: []const u8, path: []const u8) bool {
+        const root = std.mem.trimEnd(u8, self.config.models_dir, &.{std.fs.path.sep});
+        return name.len != 0 and std.mem.indexOfAny(u8, name, ":@") == null and registry_mod.resolveFriendlyRef(name) == null and
+            path.len > root.len and path[root.len] == std.fs.path.sep and std.mem.startsWith(u8, path, root) and
+            std.mem.eql(u8, path[root.len + 1 ..], name);
+    }
+
+    fn readModelDirectoryStamp(io: std.Io, path: []const u8) !@import("../registry/managed_receipt.zig").ArtifactStamp {
+        const stat = std.Io.Dir.cwd().statFile(io, path, .{}) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return error.ModelArtifactsChanging,
+            else => return err,
+        };
+        if (stat.kind != .directory) return error.ModelArtifactsChanging;
+        return @import("../registry/managed_receipt.zig").ArtifactStamp.fromStat(stat);
+    }
+
+    fn documentDefinitionForRoute(self: *Node, a: std.mem.Allocator, name: []const u8, operation: document_contract.Operation, reader_selection: ?*?ReadModelProbe) !?[]const u8 {
         if (self.hostedAudioReader(name) != null or self.hostedImageReader(name) != null) return null;
         if (std.mem.eql(u8, name, "antfly/native-document") or std.fs.path.isAbsolute(name)) return null;
         var owned_io: ?std.Io.Threaded = null;
@@ -23697,8 +23763,25 @@ pub const Node = struct {
             error.ModelNotFound => return null,
             else => return err,
         };
+        var transfer = false;
+        defer if (!transfer) a.free(selected.path);
+        // Scoped, friendly, symlinked and revision-constrained selectors still
+        // run their original resolver after admission. Only a literal public
+        // root path has evidence that it wins in every scope.
+        const stamp = if (reader_selection != null and self.directReaderNameMatches(name, selected.path))
+            readModelDirectoryStamp(io, selected.path) catch null
+        else
+            null;
+        const definition = try documentDefinitionAt(a, io, selected);
+        if (definition == null) if (stamp) |directory| {
+            reader_selection.?.* = .{ .selected = selected, .directory = directory };
+            transfer = true;
+        };
+        return definition;
+    }
+
+    fn documentDefinitionAt(a: std.mem.Allocator, io: std.Io, selected: ResolvedModel) !?[]const u8 {
         const path = selected.path;
-        defer a.free(path);
         try selected.verify(a, io);
         const file = try std.fs.path.join(a, &.{ path, "document_agent.json" });
         defer a.free(file);
@@ -23715,6 +23798,26 @@ pub const Node = struct {
         errdefer a.free(bytes);
         try selected.verify(a, io);
         return bytes;
+    }
+
+    fn resolveImageReaderAfterAdmission(self: *Node, a: std.mem.Allocator, io: std.Io, model_name: ?[]const u8, probed: *?ReadModelProbe) !ResolvedModel {
+        const probe = probed.* orelse return self.resolveReadRequestModelSelection(a, io, model_name);
+        const selected = probe.selected;
+        if (!self.directReaderNameMatches(model_name orelse "", selected.path)) return error.ModelArtifactsChanging;
+        // The typed request and document probe came from the same body. An
+        // exact root path has precedence in every reader scope. Recheck its
+        // containment and full receipt after admission, including all managed
+        // artifact sizes/paths. Never transfer ownership on a failed check.
+        const canonical = self.canonicalRequestModelPath(a, io, selected.path) catch |err| switch (err) {
+            error.FileNotFound, error.NotDir => return error.ModelArtifactsChanging,
+            else => return err,
+        };
+        defer a.free(canonical);
+        if (!std.mem.eql(u8, canonical, selected.path) or !std.meta.eql(probe.directory, try readModelDirectoryStamp(io, canonical)) or !dirContainsModel(canonical)) return error.ModelArtifactsChanging;
+        const current = try @import("../registry/model_selection.zig").fromDirectory(a, io, canonical);
+        if (!std.meta.eql(selected.publication, current.publication)) return error.ModelArtifactsChanging;
+        probed.* = null;
+        return selected;
     }
 
     pub fn documentResolveBinding(self: *Node, a: std.mem.Allocator, binding: document_contract.Binding) !document_contract.Snapshot {
@@ -24625,6 +24728,31 @@ pub const Node = struct {
         return response;
     }
 
+    // Adopt the routing arena on success. Its decoded URL strings can be large
+    // data URIs. Let the generated parser check every field (including unusual
+    // JSON types), while borrowing those strings for the lifetime of the read.
+    fn typedRoutedImageRequest(routed: std.json.Parsed(std.json.Value)) !std.json.Parsed(api.ReadRequest) {
+        const a = routed.arena.allocator();
+        const input = if (routed.value == .object) routed.value.object.get("images") else null;
+        const items = if (input != null and input.? == .array) input.?.array.items else &.{};
+        const urls = try a.alloc(?[]const u8, items.len);
+        for (items, urls) |*item, *url| {
+            url.* = null;
+            if (item.* != .object) continue;
+            const field = item.object.getPtr("url") orelse continue;
+            if (field.* != .string) continue;
+            url.* = field.string;
+            field.* = .{ .string = "" };
+        }
+        const value = try std.json.parseFromValueLeaky(api.ReadRequest, a, routed.value, .{ .ignore_unknown_fields = true });
+        if (value.images) |images| {
+            for (@constCast(images), urls) |*image, url| if (url) |borrowed| {
+                image.url = borrowed;
+            };
+        }
+        return .{ .arena = routed.arena, .value = value };
+    }
+
     pub fn readImages(self: *Node, ctx: *httpx.Context) !httpx.Response {
         var request_entropy: [16]u8 = undefined;
         ctx.io.random(&request_entropy);
@@ -24633,6 +24761,9 @@ pub const Node = struct {
         var admission_failure = AdmissionFailureScope{};
         try admission_failure.bind(ctx);
         defer admission_failure.unbind(ctx);
+        var probed_reader: ?ReadModelProbe = null;
+        defer if (probed_reader) |probe| ctx.allocator.free(probe.selected.path);
+        var parsed_image: ?std.json.Parsed(api.ReadRequest) = null;
         const uses_attachment_envelope = requestUsesAttachmentEnvelope(ctx);
         var attachment_envelope: ?httpx.attachment_envelope.Envelope = null;
         defer if (attachment_envelope) |*envelope| envelope.deinit();
@@ -24658,9 +24789,11 @@ pub const Node = struct {
                 return ctx.response.build();
             };
         } else if (try ctx.body()) |raw| {
-            const envelope = std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{}) catch null;
+            // Preserve numeric lexemes for the typed integer parser. The
+            // routing predicates inspect only keys, strings and booleans.
+            const envelope = std.json.parseFromSlice(std.json.Value, ctx.allocator, raw, .{ .parse_numbers = false }) catch null;
             if (envelope) |parsed_document| {
-                defer parsed_document.deinit();
+                defer if (parsed_image == null) parsed_document.deinit();
                 if (parsed_document.value == .object) if (parsed_document.value.object.get("model")) |model| {
                     if (model == .string and self.hostedImageReader(model.string) != null) {
                         const object = parsed_document.value.object;
@@ -24682,13 +24815,14 @@ pub const Node = struct {
                         return ctx.response.build();
                     }
                 }
-                if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read) catch |err| return documentFailureResponse(ctx, err))) {
+                if (httpInferenceExecutionControl(self, ctx).document_store.configured() or (self.isDocumentOperation(ctx.allocator, parsed_document.value, .read, &probed_reader) catch |err| return documentFailureResponse(ctx, err))) {
                     const result = self.readDocumentsJsonWithControl(ctx.allocator, raw, httpInferenceExecutionControl(self, ctx)) catch |err| return documentFailureResponse(ctx, err);
                     defer ctx.allocator.free(result);
                     try ctx.setHeader("content-type", "application/json");
                     _ = ctx.response.body(result);
                     return ctx.response.build();
                 }
+                parsed_image = try typedRoutedImageRequest(parsed_document);
             }
         }
         var execution_control = httpInferenceExecutionControl(self, ctx);
@@ -24698,9 +24832,11 @@ pub const Node = struct {
                     .@"error" = "INVALID_REQUEST",
                     .message = "attachment envelope metadata must be a valid read request",
                 })
-        else
+        else if (parsed_image) |image| image else
+            // Keep HTTPX's error and ignored-field behavior when an untyped
+            // tree could not be built (e.g. duplicate keys in an ignored object).
             (try ctx.parseJson(api.ReadRequest)) orelse
-                return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
+            return ctx.status(400).json(.{ .@"error" = "missing_body", .message = "Request body required" });
         defer parsed.deinit();
         const body = parsed.value;
         if (body.cache_dtype) |dtype| execution_control.reader_cache_dtype = runtime.kv.pool.parseReaderKvDType(dtype) catch |err| return inferenceFailureResponse(ctx, err);
@@ -24808,7 +24944,7 @@ pub const Node = struct {
 
         // Resolve model
         const model_name: ?[]const u8 = if (body.model.len > 0) body.model else null;
-        const model_path_selection = self.resolveReadRequestModelSelection(ctx.allocator, ctx.io, model_name) catch |err|
+        const model_path_selection = self.resolveImageReaderAfterAdmission(ctx.allocator, ctx.io, model_name, &probed_reader) catch |err|
             return requestModelResolutionError(ctx, err);
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
@@ -25134,17 +25270,71 @@ pub const Node = struct {
         };
     }
 
+    fn readStructureIndex(value: usize) !i64 {
+        return std.math.cast(i64, value) orelse error.Overflow;
+    }
+
+    fn transcriptionCell(a: std.mem.Allocator, scratch: std.mem.Allocator, cell: @import("antfly_documents").types.Cell) !api.DocumentTableCell {
+        // OCR produces textual cells. Native worksheets can also carry
+        // arbitrary-precision JSON scalars and floating-point bounds. Keep
+        // the generated parser's numeric rules for those cells in isolation.
+        if (cell.value != null or cell.bbox != null) {
+            const json = try std.json.Stringify.valueAlloc(scratch, cell, .{ .emit_null_optional_fields = false });
+            defer scratch.free(json);
+            return std.json.parseFromSliceLeaky(api.DocumentTableCell, a, json, .{ .allocate = .alloc_always });
+        }
+        return .{
+            .row = try readStructureIndex(cell.row),
+            .column = try readStructureIndex(cell.column),
+            .row_span = try readStructureIndex(cell.row_span),
+            .column_span = try readStructureIndex(cell.column_span),
+            .text = try a.dupe(u8, cell.text),
+            .header = cell.header,
+            .formula = if (cell.formula) |v| try a.dupe(u8, v) else null,
+            .shared_formula_id = if (cell.shared_formula_id) |v| v else null,
+        };
+    }
+
     fn addTranscriptionStructure(a: std.mem.Allocator, scratch_allocator: std.mem.Allocator, result: *api.ReadObject) !void {
         var scratch = std.heap.ArenaAllocator.init(scratch_allocator);
         defer scratch.deinit();
         const temp = scratch.allocator();
         const structure = try @import("antfly_documents").tabular.TextFormat.ocr_markup.structure(temp, result.text);
-        const json = try std.json.Stringify.valueAlloc(temp, structure, .{ .emit_null_optional_fields = false });
-        const Fields = struct { tables: []const api.DocumentTable, blocks: []const api.DocumentMarkupBlock, findings: []const []const u8 };
-        const parsed = try std.json.parseFromSliceLeaky(Fields, a, json, .{ .allocate = .alloc_always });
-        result.tables = parsed.tables;
-        result.blocks = parsed.blocks;
-        result.findings = parsed.findings;
+        const tables = try a.alloc(api.DocumentTable, structure.tables.len);
+        for (structure.tables, tables) |source, *table| {
+            const cells = try a.alloc(api.DocumentTableCell, source.cells.len);
+            for (source.cells, cells) |cell, *out| out.* = try transcriptionCell(a, temp, cell);
+            table.* = .{
+                .id = try readStructureIndex(source.id),
+                .rows = try readStructureIndex(source.rows),
+                .columns = try readStructureIndex(source.columns),
+                .cells = cells,
+                .origin = @tagName(source.origin),
+                .region_id = if (source.region_id) |v| .{ .value = try readStructureIndex(v) } else .absent,
+                .projection = source.projection,
+            };
+        }
+        const blocks = try a.alloc(api.DocumentMarkupBlock, structure.blocks.len);
+        for (structure.blocks, blocks) |source, *block| {
+            const bounds: ?[]const i64 = if (source.bbox_1000) |box| bounds: {
+                const values = try a.alloc(i64, box.len);
+                for (values, box) |*out, value| out.* = value;
+                break :bounds values;
+            } else null;
+            block.* = .{
+                .kind = @tagName(source.kind),
+                .start = try readStructureIndex(source.start),
+                .end = try readStructureIndex(source.end),
+                .table_id = if (source.table_id) |v| try readStructureIndex(v) else null,
+                .grounding_label = if (source.grounding_label) |v| try a.dupe(u8, v) else null,
+                .bbox_1000 = bounds,
+            };
+        }
+        const findings = try a.alloc([]const u8, structure.findings.len);
+        for (structure.findings, findings) |source, *owned| owned.* = try a.dupe(u8, source);
+        result.tables = tables;
+        result.blocks = blocks;
+        result.findings = findings;
     }
 
     fn toApiReadObject(alloc: std.mem.Allocator, result: readers_mod.Result, index: usize) !api.ReadObject {
@@ -26864,7 +27054,7 @@ pub const Node = struct {
                 try ctx.setHeader("content-type", "application/json");
                 return ctx.response.build();
             };
-            if (execution_control.document_store.configured() or (self.isDocumentOperation(ctx.allocator, public_envelope.value, .extract) catch |err| return documentFailureResponse(ctx, err))) {
+            if (execution_control.document_store.configured() or (self.isDocumentOperation(ctx.allocator, public_envelope.value, .extract, null) catch |err| return documentFailureResponse(ctx, err))) {
                 if (uses_attachment_envelope) return documentFailureResponse(ctx, error.UnsupportedDocumentTransport);
                 const output = self.extractDocumentsJsonWithControl(ctx.allocator, request_json, execution_control) catch |err| return documentFailureResponse(ctx, err);
                 defer ctx.allocator.free(output);
@@ -59275,6 +59465,125 @@ test "model selection reader aliases follow execution scopes and reject cross-sc
         try std.testing.expect(!ambiguous.value.object.get("readers").?.object.contains(selector));
         try std.testing.expectError(error.AmbiguousModelIdentifier, node.resolveReadingPath(a, io, selector, true));
     }
+
+    // This unmanaged install shadows each scoped legacy match. Removing it
+    // must expose their ambiguity on the very next request.
+    try tmp.dir.createDirPath(io, "models/acme/reader");
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/reader/config.json", .data = "{}" });
+    const attempts = request_work_test_counters.model_resolution_attempts;
+    const selected = try node.resolveReadRequestModelSelection(a, io, selectors[0]);
+    defer a.free(selected.path);
+    const common = try tmp.dir.realPathFileAlloc(io, "models/acme/reader", a);
+    defer a.free(common);
+    try std.testing.expectEqualStrings(common, selected.path);
+    try std.testing.expect(selected.publication == null);
+    try std.testing.expectEqual(attempts + 1, request_work_test_counters.model_resolution_attempts);
+    try tmp.dir.deleteFile(io, "models/acme/reader/config.json");
+    try std.testing.expectError(error.AmbiguousModelIdentifier, node.resolveReadRequestModelSelection(a, io, selectors[0]));
+}
+
+test "reader document probe reuses its literal selection and revalidates every managed artifact after admission" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try installReaderSelectionFixture(tmp.dir, "models/acme/reader");
+    const models = try tmp.dir.realPathFileAlloc(io, "models", a);
+    defer a.free(models);
+    var node = try Node.init(a, .{ .models_dir = models });
+    defer node.deinit();
+
+    var probed: ?Node.ReadModelProbe = null;
+    defer if (probed) |probe| a.free(probe.selected.path);
+    const name = "acme/reader";
+    try std.testing.expect((try node.documentDefinitionForRoute(a, name, .read, &probed)) == null);
+    try std.testing.expect(probed != null);
+    const attempts = request_work_test_counters.model_resolution_attempts;
+    const selected = try node.resolveImageReaderAfterAdmission(a, io, name, &probed);
+    defer a.free(selected.path);
+    try std.testing.expect(selected.publication != null and probed == null);
+    try std.testing.expectEqual(attempts, request_work_test_counters.model_resolution_attempts);
+
+    try std.testing.expect((try node.documentDefinitionForRoute(a, name, .read, &probed)) == null);
+    try std.testing.expect(probed != null);
+    // Rewrite an existing file: the containing directory and the receipt still
+    // identify the same publication, but the registered artifact size is stale.
+    try tmp.dir.writeFile(io, .{ .sub_path = "models/acme/reader/model.safetensors", .data = "different size" });
+    try std.testing.expectError(error.InvalidManagedDownload, node.resolveImageReaderAfterAdmission(a, io, name, &probed));
+    try std.testing.expect(probed != null);
+    try tmp.dir.deleteFile(io, "models/acme/reader/.antfly-download-complete.json");
+    try std.testing.expectError(error.ModelArtifactsChanging, node.resolveImageReaderAfterAdmission(a, io, name, &probed));
+}
+
+test "reader image routing borrows sizeable decoded URLs for the lifetime of the typed request" {
+    const a = std.testing.allocator;
+    const payload = try a.alloc(u8, 96 * 1024);
+    defer a.free(payload);
+    @memset(payload, 'A');
+    const raw = try std.mem.concat(a, u8, &.{
+        \\{"model":"reader","images":[{"url":"data:image\/png;base64,
+        ,
+        payload,
+        \\"},{"url":[97,98]}]}
+        ,
+    });
+    defer a.free(raw);
+    const typed = blk: {
+        const routed = try std.json.parseFromSlice(std.json.Value, a, raw, .{ .parse_numbers = false });
+        errdefer routed.deinit();
+        const first = routed.value.object.get("images").?.array.items[0].object.get("url").?.string;
+        const result = try Node.typedRoutedImageRequest(routed);
+        try std.testing.expect(result.value.images.?[0].url.ptr == first.ptr);
+        break :blk result;
+    };
+    defer typed.deinit();
+    const prefix = "data:image/png;base64,";
+    const images = typed.value.images.?;
+    try std.testing.expect(std.mem.startsWith(u8, images[0].url, prefix));
+    try std.testing.expectEqualSlices(u8, payload, images[0].url[prefix.len..]);
+    try std.testing.expectEqualStrings("ab", images[1].url);
+}
+
+test "reader image routing preserves the HTTP typed parser on unknown fields numeric precision and malformed bodies" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const models = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(models);
+    var node = try Node.init(a, .{ .models_dir = models });
+    defer node.deinit();
+
+    const cases = [_][]const u8{
+        \\{"model":"missing/model","im\u0061ges":[],"max_tokens":1.0,"unknown":true}
+        ,
+        \\{"model":"missing/model","images":[],"unknown":{"same":1,"same":2}}
+        ,
+        \\{"model":"missing/model","images":[],"max_tokens":1.0000000000000000001}
+        ,
+        \\{"model":"missing/model","images":[],"max_tokens":9223372036854775808}
+        ,
+        \\{"model":"missing/model","images":[],"max_tokens":null}
+        ,
+        \\{"model":"missing/model","images":[],"max_tokens":1,"max_tokens":2}
+        ,
+        \\{"model":"missing/model","images":[],"unknown":[}
+        ,
+    };
+    for (cases) |body| {
+        var request = try httpx.Request.init(a, .POST, "/ai/v1/read");
+        defer request.deinit();
+        request.body = body;
+        var ctx = httpx.Context.init(a, io, &request);
+        defer ctx.deinit();
+        if (std.json.parseFromSlice(api.ReadRequest, a, body, .{ .ignore_unknown_fields = true })) |expected| {
+            defer expected.deinit();
+            var response = try node.readImages(&ctx);
+            defer response.deinit();
+            try std.testing.expectEqual(@as(u16, 400), response.status.code);
+            try std.testing.expect(std.mem.indexOf(u8, response.body.?, "'images' must not be empty") != null);
+        } else |err| try std.testing.expectError(err, node.readImages(&ctx));
+    }
 }
 
 test "model selection cache reuses inventory and detects managed publications" {
@@ -60823,4 +61132,39 @@ test "LightOn read response exposes ordered tables from the ingestion fixture" {
     try std.testing.expectEqualStrings("interpretation", tables[1].origin.?);
     try std.testing.expectEqualStrings(text, item.text);
     try std.testing.expectEqual(@as(usize, 0), item.findings.?.len);
+}
+
+test "reader OCR typed structure preserves the generated API wire representation" {
+    const a = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const documents = @import("antfly_documents");
+    const Fields = struct { tables: []const api.DocumentTable, blocks: []const api.DocumentMarkupBlock, findings: []const []const u8 };
+    for ([_][]const u8{
+        documents.fixtures.get("inventory-ocr.md"),
+        "![title+](0,1,998,999)\n# Café\n\n![table](1,2,300,400)\n<table><tr><th colspan='2'>a &amp; b</th></tr><tr><td></td><td>001</td></tr></table>",
+        "ordinary text",
+        "<table><tr>",
+        "",
+    }) |text| {
+        var item: api.ReadObject = .{ .index = 0, .object = "read", .text = text };
+        try Node.addTranscriptionStructure(alloc, a, &item);
+        const source = try documents.tabular.TextFormat.ocr_markup.structure(alloc, text);
+        const original = try std.json.Stringify.valueAlloc(alloc, source, .{ .emit_null_optional_fields = false });
+        const expected = try std.json.parseFromSliceLeaky(Fields, alloc, original, .{ .allocate = .alloc_always });
+        const actual = Fields{ .tables = item.tables.?, .blocks = item.blocks.?, .findings = item.findings.? };
+        try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(alloc, expected, .{}), try std.json.Stringify.valueAlloc(alloc, actual, .{}));
+    }
+    // Exercise the cell contract's scalar and nullable fields independently
+    // of the text-only cells produced by today's OCR markup parser.
+    for ([_]documents.types.Cell{
+        .{ .row = 0, .column = 1, .text = "00", .header = false, .formula = "", .shared_formula_id = 0 },
+        .{ .row = 0, .column = 1, .text = "", .value = .{ .number_string = "9223372036854775808" }, .bbox = .{ 0, 0.25, 2, 3.5 } },
+    }) |cell| {
+        const raw = try std.json.Stringify.valueAlloc(alloc, cell, .{ .emit_null_optional_fields = false });
+        const expected = try std.json.parseFromSliceLeaky(api.DocumentTableCell, alloc, raw, .{ .allocate = .alloc_always });
+        const actual = try Node.transcriptionCell(alloc, a, cell);
+        try std.testing.expectEqualStrings(try std.json.Stringify.valueAlloc(alloc, expected, .{}), try std.json.Stringify.valueAlloc(alloc, actual, .{}));
+    }
 }

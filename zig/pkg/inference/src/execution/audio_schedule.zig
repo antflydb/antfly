@@ -148,6 +148,9 @@ pub const WorkspaceDeclaration = struct {
 pub const AudioRecipe = struct {
     workspace: ?WorkspaceDeclaration = null,
     source_bf16: bool = false,
+    projector_signature: u64 = 0,
+    projector_model: u64 = 0,
+    replay_only: bool = false,
     gradient_clipping_bits: u32 = 0,
     frames: [GroupedRows.max_clips]usize = @splat(0),
     count: u3,
@@ -208,6 +211,7 @@ pub const AudioRecipe = struct {
 
     pub fn key(self: AudioRecipe, segments: []const usize, start: usize, end: usize) u64 {
         var hash = std.hash.Wyhash.init(0x616e74666c796175);
+        if (self.projector_signature != 0) std.hash.autoHash(&hash, self.projector_signature);
         hash.update(std.mem.sliceAsBytes(segments));
         std.hash.autoHash(&hash, .{ start, end });
         std.hash.autoHash(&hash, .{ self.hidden, self.intermediate, self.heads, self.conv_kernel, self.norm_eps_bits, self.residual_bits, self.chunk, self.context_left, self.logit_cap_bits, self.invalid_logits_bits, self.exclude_farthest });

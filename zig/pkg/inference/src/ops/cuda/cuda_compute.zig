@@ -6484,6 +6484,10 @@ pub const CudaCompute = struct {
     gemma4_projector_lossless_f16: bool = false,
     gemma4_projector_precision: enum { standard, qualified, range_safe } = .standard,
     gemma4_projector_residual_terms: usize = 3,
+    /// Only the checked GGUF conformer declaration may bind compensated projector scratch.
+    projector_audio_execution: bool = false,
+    projector_audio_prepared: bool = false,
+
     gemma4_projector_weights: std.StringHashMapUnmanaged(*CudaTensor) = .empty,
     gemma4_projector_weight_bytes: usize = 0,
     gemma4_projector_weight_count: usize = 0,
@@ -7297,7 +7301,10 @@ pub const CudaCompute = struct {
     fn clearEmbeddingGemma2ConstantsWithCleanup(self: *CudaCompute, context_destroyed: bool, current: CacheCleanup) !void {
         try self.validateConstantCleanup(current);
         if (self.embedding_gemma2_constants.capacity() == 0) return;
-        if (!context_destroyed and self.embedding_gemma2_constants.count() != 0) try self.ctx.synchronize();
+        if (!context_destroyed and self.embedding_gemma2_constants.count() != 0) {
+            try self.ctx.synchronize();
+            try self.invalidateProjectorAudioGraphs();
+        }
         const Entry = struct { key: []const u8, root: *CudaTensor };
         var entries: [projector_constant_max_entries]Entry = undefined;
         self.lockConstantMetadata();
@@ -8530,7 +8537,11 @@ pub const CudaCompute = struct {
     fn clearGemma4ProjectorWeightsWithCleanup(self: *CudaCompute, context_destroyed: bool, current: CacheCleanup) !void {
         try self.validateProjectorConstantCleanup(current);
         if (self.gemma4_projector_weights.capacity() == 0) return;
-        if (!context_destroyed and self.gemma4_projector_weights.count() != 0) try self.ctx.synchronize();
+        if (!context_destroyed and self.gemma4_projector_weights.count() != 0) {
+            try self.ctx.synchronize();
+            try self.invalidateProjectorAudioGraphs();
+        }
+        self.embedding_gemma2_constant_generation +%= 1;
         var it = self.gemma4_projector_weights.iterator();
         while (it.next()) |entry| {
             if (context_destroyed) entry.value_ptr.*.buffer = .{};
@@ -10048,6 +10059,120 @@ pub const CudaCompute = struct {
             @import("../../graph/quant_kernel_cuda_renderer.zig").FlashPrefillQueryLengthPolicy.paged_f16_q2_to_8192_128k_v2.maxContextTokens()
         else
             32768;
+    }
+
+    pub const ProjectorAudioScope = struct {
+        compute: *CudaCompute,
+        local: ?run_memory.AdmissionController.LocalResourcePin = null,
+        pub fn close(self: @This()) void {
+            self.compute.projector_audio_prepared = false;
+            if (self.local) |pin| pin.release();
+        }
+    };
+
+    pub fn beginProjectorAudio(cb: *const ops.ComputeBackend) ?ProjectorAudioScope {
+        if (projectorAudioPolicy(cb) == null) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.projector_audio_prepared) return null;
+        const local = if (self.ctx.prepared_cache_funding == null) local: {
+            if (cb.call_context) |invocation| if (invocation.cleanup.boundary != null) return null;
+            const policy = self.ctx.video_cache_budget.admission orelse break :local null;
+            break :local policy.controller.tryPinLocalResources() orelse return null;
+        } else null;
+        self.projector_audio_prepared = true;
+        return .{ .compute = self, .local = local };
+    }
+
+    pub fn projectorAudioPolicy(cb: *const ops.ComputeBackend) ?u64 {
+        if (!platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH") or !acceptsPhysicalImplementation(cb.vtable)) return null;
+        const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.capability_profile != .gemma4 or self.resident_training_cache or self.training_blas != null or
+            self.ctx.info.compute_major < 8 or self.execution_scope != null or self.audio_execution_active or self.cacheRetirementPending() or
+            self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return null;
+        var hash = std.hash.Wyhash.init(0x6767617564696f);
+        std.hash.autoHash(&hash, .{ self.gemma4_projector_precision, self.gemma4_projector_residual_terms, self.gemma4_projector_lossless_f16, self.gemma4_projector_cache_enabled, self.gemma4_e4b_sm89_qualified, self.gemma4_native_plan != null, cudaCublasLtEnabled(), cudaRmsNormBf16MirrorEnabled() });
+        return hash.final();
+    }
+
+    /// Only a model-retained tensor may be embedded in a cross-request graph.
+    pub fn projectorAudioSnapshotSupported(value: CT) bool {
+        const tensor = tensorFromCt(value);
+        return (tensor.dtype == .f32 or isBf16Weight(tensor) or isF16Weight(tensor)) and
+            tensor.quant_type == null and tensor.tc_quant == null and tensor.bf16_mirror.ptr == 0 and tensor.q8_1_mirror.ptr == 0 and !tensor.strict_resident_training;
+    }
+
+    pub fn projectorAudioParameter(self: *const CudaCompute, value: CT) ?u64 {
+        const tensor = tensorFromCt(value);
+        var root = tensor;
+        while (root.resident_parent) |parent| root = parent;
+        if (!root.model_constant or tensor.quant_type != null or tensor.tc_quant != null or
+            tensor.bf16_mirror.ptr != 0 or tensor.q8_1_mirror.ptr != 0 or tensor.buffer.ptr == 0) return null;
+        if (root.gemma4_projector_constant) {
+            var it = self.gemma4_projector_weights.valueIterator();
+            while (it.next()) |parent| if (parent.* == root) return tensor.buffer.ptr;
+        } else {
+            self.lockConstantMetadata();
+            defer self.unlockConstantMetadata();
+            var it = self.embedding_gemma2_constants.valueIterator();
+            while (it.next()) |parent| if (parent.* == root) return tensor.buffer.ptr;
+        }
+        return null;
+    }
+
+    /// Fast path only for a still-executable exact model, layout and residency
+    /// generation. The ensuing dispatch checks the arena decision again.
+    pub fn projectorAudioReplay(self: *CudaCompute, recipe: CacheFunding.AudioRecipe, values: []const CT) !?struct { signature: u64, fingerprint: u64 } {
+        if (values.len > AudioPlan.max_inputs or self.audio_execution_active or self.execution_scope != null) return null;
+        var metadata: [AudioPlan.max_inputs]AudioCacheInput = undefined;
+        for (values, metadata[0..values.len]) |value, *slot| {
+            const tensor = tensorFromCt(value);
+            slot.* = .{ .shape = tensor.shape, .elements = tensor.elem_count };
+        }
+        for (&self.audio_plans.entries) |*entry| {
+            const decl = entry.declaration orelse continue;
+            if (entry.disabled or decl.projector_model != recipe.projector_model or decl.projector_signature == 0) continue;
+            var actual = recipe;
+            actual.projector_signature = decl.projector_signature;
+            const key = actual.key(&.{}, 0, recipe.blocks);
+            const workspace: @import("../../execution/audio_schedule.zig").WorkspaceDeclaration = .{ .events = &.{}, .fingerprint = decl.fingerprint, .published_slot = 0 };
+            const base = try self.audioCacheBase(workspace.cacheKey(key), metadata[0..values.len], null);
+            const executable = entry.executableFor(base) orelse continue;
+            const selection = (try self.embedding_gemma2_execution.selectArena(audioArenaRequest(executable).arena)) orelse continue;
+            if (!selection.hit) continue;
+            const arena = &self.embedding_gemma2_execution.arenas[selection.index];
+            if (arena.graphAction(true) != .replay) continue;
+            return .{ .signature = decl.projector_signature, .fingerprint = decl.fingerprint };
+        }
+        return null;
+    }
+
+    fn invalidateProjectorAudioGraphs(self: *CudaCompute) !void {
+        if (self.capability_profile != .gemma4) return;
+        // Callers have synchronized all submitted kernels. Destroy captured
+        // arguments before releasing their model-owned storage or weight leases.
+        for (&self.embedding_gemma2_execution.arenas) |*arena|
+            if (arena.kind == .audio and arena.graph != null) try arena.invalidateGraph(&self.ctx);
+    }
+
+    pub fn projectorAudioLinearScratch(self: *const CudaCompute, value: CT, rows: usize, width: usize, columns: usize, activation_mirror: bool) !?usize {
+        const weight = tensorFromCt(value);
+        if (self.projectorAudioParameter(value) == null or !std.mem.eql(i64, weight.shape, &.{ @intCast(columns), @intCast(width) }) or
+            (weight.dtype != .f32 and weight.dtype != .bf16 and weight.dtype != .f16)) return null;
+        if (weight.gemma4_projector_weight and self.gemma4_projector_precision != .standard and self.cublaslt != null and cudaCublasLtEnabled()) {
+            const terms: usize = if (weight.dtype == .bf16) self.gemma4_projector_residual_terms else if (weight.dtype == .f16 and self.gemma4_projector_precision == .qualified) (if (weight.gemma4_projector_f16_weight) @as(usize, 1) else 2) else return 0;
+            return (try ProjectorLinearScratch.resolve(rows, width, columns, terms)).bytes;
+        }
+        if ((isBf16Weight(weight) and self.cublaslt != null and cudaCublasLtEnabled() and !activation_mirror) or
+            (isF16Weight(weight) and canUseF16TensorCoreWeights(self)))
+            return try checkedMul(try checkedMul(rows, width), @sizeOf(u16));
+        return 0;
+    }
+
+    pub fn projectorAudioNormMirror(self: *const CudaCompute, value: CT, rows: usize, width: usize) !?usize {
+        const weight = tensorFromCt(value);
+        if (self.projectorAudioParameter(value) == null or weight.dtype != .f32 or width != 1024 or
+            !std.mem.eql(i64, weight.shape, &.{@intCast(width)})) return null;
+        return if (rmsNormBf16MirrorSupported(self, rows)) try checkedMul(try checkedMul(rows, width), 2) else 0;
     }
 
     pub fn nativePrefillPolicySelected(cb: *const ops.ComputeBackend) bool {
@@ -15870,6 +15995,7 @@ fn copyFromDeviceTracked(self: *CudaCompute, device: buffer_mod.DeviceBuffer, sr
 }
 
 fn projectionActivationScratch(self: *CudaCompute, input: buffer_mod.DeviceBuffer, bytes: usize, ordinary: *scratch_mod.DeviceScratch) !buffer_mod.DeviceBuffer {
+    if (self.projector_audio_execution and self.execution_scope != null) return allocOperationScratch(self, bytes);
     if (!self.bounded_decode_graph.active) return ordinary.acquire(&self.ctx, bytes);
     // The producer and GEMM consume this interval on the same stream. The
     // next projection may borrow it for either 16-bit input representation.
@@ -16221,6 +16347,7 @@ fn cublasLtF32WorkspaceBytes(self: *const CudaCompute) usize {
 
 fn cublasLtWorkspace(self: *CudaCompute) buffer_mod.DeviceBuffer {
     if (self.bounded_decode_graph.active) return self.bounded_decode_graph.vendor_workspace;
+    if (self.projector_audio_execution and self.execution_scope != null) return self.currentGraphVendorWorkspace() orelse .{};
     const bytes = self.runtime_policy.workspace_bytes;
     if (bytes == 0) return .{};
     return self.cublaslt_workspace_scratch.acquire(&self.ctx, bytes) catch .{};
@@ -16996,7 +17123,8 @@ fn tryCublasLtBf16Linear(
 ) !bool {
     const bucket = lightOnGemmPhysicalRows(self, rows);
     const physical_rows = if (in_dim % 2 == 0 and dst.len >= try checkedMul(try checkedMul(bucket, out_dim), 4)) bucket else rows;
-    const activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, physical_rows) orelse return false;
+    var activation = try acquireBf16ActivationForCublasLt(self, input, rows, in_dim, physical_rows) orelse return false;
+    defer if (self.projector_audio_execution and self.execution_scope != null and activation.cast) releaseDeviceBuffer(self, &activation.buffer);
     const workspace = cublasLtWorkspace(self);
     var plan_0 = try prepareBf16Projection(self, dst, activation.buffer, weight, workspace, physical_rows, in_dim, out_dim, false) orelse {
         if (lightOnOwnedDecodeCapture(self)) return error.CudaGraphCaptureUnsafeMatmulPlan;
@@ -17022,7 +17150,8 @@ fn tryCublasLtF16Linear(
     in_dim: usize,
     out_dim: usize,
 ) !bool {
-    const input_f16 = try acquireF16ActivationForCublasLt(self, input, rows, in_dim) orelse return false;
+    var input_f16 = try acquireF16ActivationForCublasLt(self, input, rows, in_dim) orelse return false;
+    defer if (self.projector_audio_execution and self.execution_scope != null) releaseDeviceBuffer(self, &input_f16);
     const blas = &(self.cublaslt orelse return false);
     const workspace = cublasLtWorkspace(self);
     var plan_0 = blas.preflightUntunedDense(&self.ctx, .{ .precision = .f16, .rows = rows, .in_dim = in_dim, .out_dim = out_dim }, .{ .dst = dst, .input = input_f16, .weight = weight, .workspace = workspace }) catch |err| switch (err) {
@@ -17054,6 +17183,23 @@ fn tryCublasLtF16BiasLinear(self: *CudaCompute, dst: buffer_mod.DeviceBuffer, in
 
 // Stage compact activation planes and the reusable correction product under
 // one optional admission. A budget miss falls back before submitting any GEMM.
+const ProjectorLinearScratch = struct {
+    plane_bytes: usize,
+    stride: usize,
+    products_offset: usize,
+    product_bytes: usize,
+    bytes: usize,
+
+    fn resolve(rows: usize, width: usize, columns: usize, terms: usize) !ProjectorLinearScratch {
+        if (terms < 1 or terms > 3) return error.InvalidShape;
+        const plane_bytes = try checkedMul(try checkedMul(rows, width), 2);
+        const stride = std.mem.alignBackward(usize, try std.math.add(usize, plane_bytes, 255), 256);
+        const products_offset = try checkedMul(stride, terms);
+        const product_bytes = try checkedMul(try checkedMul(rows, columns), 4);
+        return .{ .plane_bytes = plane_bytes, .stride = stride, .products_offset = products_offset, .product_bytes = product_bytes, .bytes = if (terms == 1) plane_bytes else try std.math.add(usize, products_offset, product_bytes) };
+    }
+};
+
 fn tryCublasLtProjectorLinear(
     self: *CudaCompute,
     dst: buffer_mod.DeviceBuffer,
@@ -17066,36 +17212,33 @@ fn tryCublasLtProjectorLinear(
     terms: usize,
 ) !bool {
     const blas = &(self.cublaslt orelse return false);
-    if (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+    const assigned = self.projector_audio_execution and self.execution_scope != null;
+    if (!assigned and (self.execution_scope != null or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active)) return false;
     if (!cudaCublasLtEnabled() or self.ctx.info.compute_major < 8) return false;
     const count = try checkedMul(rows, in_dim);
     if (input.dtype != .f32 or input.elem_count != count) return false;
     const output_count = try checkedMul(rows, out_dim);
-    const plane_bytes = try checkedMul(count, 2);
-    const stride = (try std.math.add(usize, plane_bytes, 255)) & ~@as(usize, 255);
-    const products_offset = try checkedMul(stride, terms);
-    const product_bytes = try checkedMul(output_count, 4);
-    const bytes = if (terms == 1) plane_bytes else try std.math.add(usize, products_offset, product_bytes);
-    var storage = allocDeviceBufferOrdinaryWithPolicy(self, bytes, .optional) catch |err| switch (err) {
+    const layout = try ProjectorLinearScratch.resolve(rows, in_dim, out_dim, terms);
+    var storage = if (assigned) try allocOperationScratch(self, layout.bytes) else allocDeviceBufferOrdinaryWithPolicy(self, layout.bytes, .optional) catch |err| switch (err) {
         error.CudaMemoryLimitExceeded, error.ResourceLimitExceeded => return false,
         else => return err,
     };
     defer releaseDeviceBuffer(self, &storage);
-    const planes = [3]driver_mod.CUdeviceptr{ storage.ptr, if (terms >= 2) storage.ptr + stride else 0, if (terms == 3) storage.ptr + 2 * stride else 0 };
-    const correction = if (terms == 1) buffer_mod.DeviceBuffer{} else buffer_mod.DeviceBuffer{ .ptr = storage.ptr + products_offset, .len = product_bytes };
+    const planes = [3]driver_mod.CUdeviceptr{ storage.ptr, if (terms >= 2) storage.ptr + layout.stride else 0, if (terms == 3) storage.ptr + 2 * layout.stride else 0 };
+    const correction = if (terms == 1) buffer_mod.DeviceBuffer{} else buffer_mod.DeviceBuffer{ .ptr = storage.ptr + layout.products_offset, .len = layout.product_bytes };
     const qualified = self.gemma4_projector_precision == .qualified;
     var plans: [3]cublaslt_mod.CublasLt.UntunedDenseDispatch = undefined;
     var prepared: usize = 0;
     defer for (plans[0..prepared]) |*plan| plan.deinit();
     const spec: cublaslt_mod.CublasLt.DenseRequest = .{ .precision = if (bf16) .bf16 else .f16, .rows = rows, .in_dim = in_dim, .out_dim = out_dim };
     for (planes[0..terms], 0..) |ptr, term| {
-        plans[term] = blas.preflightUntunedDense(&self.ctx, spec, .{ .dst = if (term == 0) dst else correction, .input = .{ .ptr = ptr, .len = plane_bytes }, .weight = weight, .workspace = cublasLtWorkspace(self) }) catch |err| switch (err) {
-            error.CublasLtUnsupported => return false,
+        plans[term] = blas.preflightUntunedDense(&self.ctx, spec, .{ .dst = if (term == 0) dst else correction, .input = .{ .ptr = ptr, .len = layout.plane_bytes }, .weight = weight, .workspace = cublasLtWorkspace(self) }) catch |err| switch (err) {
+            error.CublasLtUnsupported => if (assigned) return error.AudioPlanChanged else return false,
             else => return err,
         };
         prepared += 1;
     }
-    errdefer self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
+    errdefer if (!assigned) self.ctx.synchronize() catch platform.inference_process_supervisor.restartWorker();
     try self.scalar_clamp_kernel.splitProjector(&self.ctx, input.buffer.ptr, planes, count, bf16, qualified);
     if (bf16) self.stats.bf16_cublaslt_activation_staging_calls += 1 else self.stats.f16_cublaslt_activation_staging_calls += 1;
     for (plans[0..prepared], 0..) |*plan, term| {
@@ -18647,6 +18790,7 @@ fn allocDeviceBufferOrdinary(self: *CudaCompute, len: usize) !buffer_mod.DeviceB
 const TempAllocPolicy = enum { required, optional, scoped };
 
 fn allocDeviceBufferOrdinaryWithPolicy(self: *CudaCompute, len: usize, policy: TempAllocPolicy) !buffer_mod.DeviceBuffer {
+    if (self.projector_audio_execution and self.execution_scope != null) return error.CudaGraphCaptureUnsafeTempAlloc;
     return allocDeviceBufferWithRole(self, len, policy, .tensor);
 }
 
@@ -19059,8 +19203,11 @@ fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?CT {
     const policy = @import("../../models/embedding_gemma2_weight_cache.zig");
     const embedding_key = self.capability_profile == .embedding_gemma2 and std.mem.startsWith(u8, key, "audio_tower.prepared.");
     const lighton_key = self.capability_profile == .lightonocr3 and self.lighton_norm_weight_cache_enabled and std.mem.startsWith(u8, key, "lighton.norm_weight.");
+    const audio_parameter = std.mem.indexOf(u8, key, ":audio:") != null;
+    const audio_constant = audio_parameter or std.mem.indexOf(u8, key, ":audio-relative:") != null or std.mem.indexOf(u8, key, ":audio-input:") != null;
     const projector_key = self.capability_profile == .gemma4 and
-        (self.gemma4_native_plan != null or platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY")) and
+        (self.gemma4_native_plan != null or platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_RESIDENCY") or
+            (audio_constant and platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH"))) and
         std.mem.startsWith(u8, key, "projector.weight.");
     if (key.len > 256 or (!embedding_key and !lighton_key and !projector_key)) return null;
     self.lockConstantMetadata();
@@ -19108,6 +19255,10 @@ fn modelConstantOp(ctx: *anyopaque, key: []const u8, value: ?CT) anyerror!?CT {
     try buffer.copyFromDevice(&self.ctx, source.buffer, bytes);
     try self.ctx.synchronize();
     snapshot.* = .{ .buffer = buffer, .dtype = source.dtype, .shape = shape, .elem_count = source.elem_count, .model_constant = true, .retained_quota = .none };
+    if (projector_key and audio_parameter) {
+        snapshot.gemma4_projector_weight = source.gemma4_projector_weight;
+        snapshot.gemma4_projector_f16_weight = source.gemma4_projector_f16_weight;
+    }
     const result = try borrowModelConstant(self, snapshot);
     if (self.bounded_decode_graph.active) if (self.captured_cache_roots) |roots| roots.selected(self, key, snapshot) catch |err| {
         freeTensor(self, result);
@@ -22146,12 +22297,18 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
     const observation = @import("../../execution/runtime_observation.zig");
     const plan_mod = @import("audio_execution_plan.zig");
     const self: *CudaCompute = @ptrCast(@alignCast(ctx));
-    if (self.capability_profile != .embedding_gemma2 or !self.embedding_gemma2_policy.audio_graph or
+    const projector = if (dispatch.geometry) |group| group.recipe.projector_signature != 0 else false;
+    if (projector and cleanup.boundary != null and self.ctx.prepared_cache_funding == null) return null;
+    const enabled = if (projector) self.capability_profile == .gemma4 and self.projector_audio_prepared and dispatch.workspace != null and
+        platform.env.getenvBool("ANTFLY_INFERENCE_CUDA_PROJECTOR_AUDIO_GRAPH") else self.capability_profile == .embedding_gemma2 and self.embedding_gemma2_policy.audio_graph;
+    if (!enabled or
         self.audio_execution_active or self.execution_scope != null or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
         inputs.len == 0 or inputs.len > plan_mod.max_inputs or try self.ctx.streamCaptureActive()) return null;
     self.audio_execution_active = true;
     defer self.audio_execution_active = false;
+    self.projector_audio_execution = projector;
+    defer self.projector_audio_execution = false;
     var input_metadata: [CudaCompute.AudioPlan.max_inputs]CudaCompute.AudioCacheInput = undefined;
     for (inputs, input_metadata[0..inputs.len]) |ct, *metadata| {
         const tensor = tensorFromCt(ct);
@@ -22187,13 +22344,18 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
         }
         if (existing == null) {
             const weight_generation = self.embedding_gemma2_execution.weight_generation;
-            if (!try prepareAudioPackedWeights(self, group.recipe.*)) return null;
+            if (!projector and !try prepareAudioPackedWeights(self, group.recipe.*)) return null;
             // Warm the plan for the addresses used by the numerical callback.
             if (weight_generation != self.embedding_gemma2_execution.weight_generation)
                 cache_base = try self.audioCacheBase(plan_key, input_metadata[0..inputs.len], null);
         }
     }
     const base_key = cache_base.key;
+    const replay_only = if (dispatch.geometry) |group| group.recipe.replay_only else false;
+    if (replay_only) {
+        const cached = self.audioPlanFor(cache_base) orelse return null;
+        if (cached.executableFor(cache_base) == null) return null;
+    }
     const entry = try self.audio_plans.getWithCleanup(base_key, plan_cleanup);
     if (dispatch.workspace != null and dispatch.geometry != null and !dispatch.geometry.?.recipe.source_bf16 and !entry.disabled and !entry.warmed and entry.owner == null) {
         // Stage may grow vendor scratch on its first ordinary submission.
@@ -22223,14 +22385,25 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
             entry.owner = try lease.publishAudioDeclaration(cache_base, workspace.events, workspace.published_slot);
         } else {
             if (plan_cleanup.boundary != null) return null;
+            var quota = if (projector) @import("prepared_cache.zig").acquireRaw(&self.ctx, .{ .host_scratch_bytes = @sizeOf(plan_mod.Owner) }) catch return null else @import("prepared_cache.zig").Lease{};
+            defer quota.releaseAfterSdkDeath();
             const owner = try plan_mod.Owner.create(std.heap.c_allocator);
-            errdefer owner.destroyUnusedOutsideExecution();
-            try owner.declare(cache_base, workspace.events, workspace.published_slot);
+            var published = false;
+            defer if (!published) owner.destroyUnusedOutsideExecution();
+            owner.declare(cache_base, workspace.events, workspace.published_slot) catch |err| {
+                if (!projector or err != error.InvalidExecutionPlan) return err;
+                entry.disabled = true;
+                return null;
+            };
             _ = try self.audio_plans.publishDeclared(cache_base, owner, plan_cleanup);
+            owner.quota = quota.publishQuota();
+            published = true;
         }
         if (dispatch.geometry) |group| entry.declaration = .{
             .source_key = key,
             .packed_layers = group.recipe.packed_layers,
+            .projector_model = group.recipe.projector_model,
+            .projector_signature = group.recipe.projector_signature,
             .fingerprint = workspace.fingerprint,
         };
     };
@@ -22306,6 +22479,7 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
     const owner = entry.owner.?;
     const plan = &owner.plan;
     const executable = entry.executableFor(cache_base) orelse return null;
+    if (projector and self.cublaslt != null and self.currentGraphVendorWorkspace() == null) return null;
     const storage = executable.storage;
     const output = storage.output orelse return null;
     // The same complete event ABI drives preflight and actual arena lookup.
@@ -22321,6 +22495,7 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
     // that would overwrite it. The same plan can execute into a new result.
     const held = if (existing_output) |tensor| tensor.resident_references.load(.acquire) != 1 else false;
     const action = if (held) .eager else arena.graphAction(true);
+    if (replay_only and action != .replay) return null;
     const capture = action == .capture;
     const replay = action == .replay;
     // Establish scratch and input custody before allocating the result or
@@ -22398,6 +22573,8 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
             observation.cudaAudioResult(.capture_begin_declined);
             return null;
         };
+        const allocations_before = self.stats.device_alloc_calls;
+        const ordinary_ordinal = self.temp_trace_seq;
         const h2d_before = self.stats.h2d_bytes;
         const d2h_before = self.stats.d2h_bytes;
         const result = runAudioWithWorkspace(self, scope, context, stable[0..inputs.len], inputs, run) catch |err| {
@@ -22417,7 +22594,8 @@ fn audioExecutionOp(ctx: *anyopaque, key: u64, inputs: []const CT, context: *any
             std.mem.indexOfScalar(CT, inputs, result) != null;
         const matches = if (borrowed) false else valid: {
             const result_tensor = tensorFromCt(result);
-            const valid = self.stats.h2d_bytes == h2d_before and self.stats.d2h_bytes == d2h_before and
+            const assigned_only = !projector or (self.stats.device_alloc_calls == allocations_before and self.temp_trace_seq == ordinary_ordinal);
+            const valid = assigned_only and self.stats.h2d_bytes == h2d_before and self.stats.d2h_bytes == d2h_before and
                 scope.complete() and result_tensor.buffer.ptr == output_bank.ptr and audioOutputMatches(first_input, result_tensor, output_bytes);
             break :valid valid;
         };

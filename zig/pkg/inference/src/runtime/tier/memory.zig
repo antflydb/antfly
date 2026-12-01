@@ -1481,6 +1481,8 @@ pub const AdmissionController = struct {
     // A zero-byte member may still own an opaque partitioned token. Keep its
     // producer installed until the final exactly-once release callback.
     shared_external_owners: usize = 0,
+    local_resource_pins: usize = 0,
+
     /// A zero-byte lease still owns its external receipt. Track receipt
     /// lifetimes independently of bytes so capability replacement cannot route
     /// a pending release to a different budget, including across split owners.
@@ -1585,6 +1587,26 @@ pub const AdmissionController = struct {
         return false;
     }
 
+    /// A numerical lane may perform optional local ledger reservations only
+    /// while this pin excludes installing a re-entrant external supplier.
+    pub const LocalResourcePin = struct {
+        controller: *AdmissionController,
+        pub fn release(self: LocalResourcePin) void {
+            spinLockAdmission(&self.controller.mutex);
+            defer self.controller.mutex.unlock();
+            std.debug.assert(self.controller.local_resource_pins > 0);
+            self.controller.local_resource_pins -= 1;
+        }
+    };
+
+    pub fn tryPinLocalResources(self: *AdmissionController) ?LocalResourcePin {
+        if (!self.mutex.tryLock()) return null;
+        defer self.mutex.unlock();
+        if (self.resource_budget != null or self.local_resource_pins == std.math.maxInt(usize)) return null;
+        self.local_resource_pins += 1;
+        return .{ .controller = self };
+    }
+
     pub fn configureResourceBudget(
         self: *AdmissionController,
         resource_budget: ?AdmissionResourceBudget,
@@ -1597,7 +1619,7 @@ pub const AdmissionController = struct {
         }
         errdefer if (resource_budget) |budget| budget.releaseContext();
         spinLockAdmission(&self.mutex);
-        if (!std.meta.eql(self.admitted, AdmissionAmounts{}) or self.shared_external_owners != 0 or self.external_receipts.load(.acquire) != 0) {
+        if (!std.meta.eql(self.admitted, AdmissionAmounts{}) or self.shared_external_owners != 0 or self.local_resource_pins != 0 or self.external_receipts.load(.acquire) != 0) {
             self.mutex.unlock();
             return error.ResourceBudgetInUse;
         }
@@ -6483,6 +6505,25 @@ test "Gemma4 CUDA host PLE partitions conserve pending and settled live-memory c
     try std.testing.expectEqual(@as(usize, 1000), controller.live_capacity_bytes);
     controller.releaseLiveReservation(20);
     try std.testing.expectEqual(@as(usize, 0), controller.live_pending_bytes);
+    try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+}
+
+test "local resource pin excludes a reentrant supplier without holding the admission mutex" {
+    var controller: AdmissionController = .{};
+    defer controller.deinit();
+    var supplier = PartitionBudgetFixture{ .controller = &controller };
+    {
+        const pin = controller.tryPinLocalResources() orelse return error.TestUnexpectedResult;
+        defer pin.release();
+        try std.testing.expectError(error.ResourceBudgetInUse, controller.configureResourceBudget(supplier.budget()));
+        var lease = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 256 }, false);
+        defer lease.release();
+        try std.testing.expectEqual(@as(usize, 256), controller.snapshot().backend_scratch_bytes);
+        try std.testing.expect(!lease.hasExternalReceipt());
+    }
+    try controller.configureResourceBudget(supplier.budget());
+    try std.testing.expect(controller.tryPinLocalResources() == null);
+    try std.testing.expectEqual(@as(usize, 0), supplier.reserves);
     try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
 }
 
