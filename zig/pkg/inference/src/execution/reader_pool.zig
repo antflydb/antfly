@@ -47,10 +47,27 @@ pub const AdmissionWait = struct {
         controller: ?*@import("../runtime/tier/memory.zig").AdmissionController,
         observed_capacity: u32,
         now: u64,
+        denied_unified_refill_bytes: usize,
     ) !void {
         if (controller) |capacity| {
             if (control.io) |io| {
                 const remaining = if (control.deadline_ns) |end| end -| now else std.math.maxInt(u64);
+                if (denied_unified_refill_bytes != 0) if (capacity.blockedUnifiedRefillEpoch(denied_unified_refill_bytes)) |initial_epoch| {
+                    // An unrelated refund can change the epoch without making
+                    // room for this page. Periodically rerun full admission so
+                    // newly evictable or externally owned resources are probed.
+                    self.retried_changed_epoch = false;
+                    const probe_at = now +| @min(watchdog_ns, remaining -| watchdog_ns);
+                    var epoch = initial_epoch;
+                    while (true) {
+                        try control.check();
+                        const delay = probe_at -| platform.time.monotonicNs();
+                        if (delay == 0) break;
+                        try capacity.waitForCapacityChange(io, epoch, delay);
+                        epoch = capacity.blockedUnifiedRefillEpoch(denied_unified_refill_bytes) orelse break;
+                    }
+                    return;
+                };
                 const current = capacity.capacityEpoch();
                 if (current != observed_capacity and !self.retried_changed_epoch) {
                     self.retried_changed_epoch = true;
@@ -76,6 +93,58 @@ pub const AdmissionWait = struct {
         return now -| self.last_progress_ns >= 30 * std.time.ns_per_s;
     }
 };
+
+test "reader unified refill waits through small refunds and retries once its bytes fit" {
+    const memory = @import("../runtime/tier/memory.zig");
+    const Refunds = struct {
+        small: *memory.AdmissionLease,
+        large: *memory.AdmissionLease,
+        waits: usize = 0,
+
+        fn wait(raw: ?*anyopaque, _: *const u32, _: u32, _: std.Io.Timeout) std.Io.Cancelable!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.waits += 1;
+            switch (self.waits) {
+                1 => self.small.release(),
+                2 => self.large.release(),
+                else => return error.Canceled,
+            }
+        }
+        fn wake(_: ?*anyopaque, _: *const u32, _: u32) void {}
+    };
+    var controller: memory.AdmissionController = .{};
+    defer controller.deinit();
+    controller.configureSharedLimits(.{ .unified_limit_bytes = 100 });
+    var shared = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 65 }, false);
+    defer shared.release();
+    var small = try controller.tryAcquire(.cpu, .{}, .{ .host_scratch_bytes = 1 }, false);
+    defer small.release();
+    var large = try controller.tryAcquire(.gpu, .{}, .{ .backend_kv_bytes = 25 }, false);
+    defer large.release();
+    const request: memory.AdmissionRequest = .{ .backend_class = .gpu, .device_start = .refill, .limits = .{}, .amounts = .{ .host_scratch_bytes = 10, .backend_kv_bytes = 25 } };
+    var pressure: ?memory.AdmissionPressure = null;
+    const observed = controller.capacityEpoch();
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquireRequestsWithPressure(&.{request}, false, &pressure));
+    try std.testing.expect(pressure.? == .shared_unified);
+    var queued: memory.DeviceWaiter = .{};
+    try controller.enqueueDeviceStart(&queued);
+    try std.testing.expect(controller.blockedUnifiedRefillEpoch(35) == null);
+    controller.dequeueDeviceStart(&queued);
+    try std.testing.expect(controller.blockedUnifiedRefillEpoch(101) == null);
+    var table = std.testing.io.vtable.*;
+    table.futexWait = Refunds.wait;
+    table.futexWake = Refunds.wake;
+    var refunds = Refunds{ .small = &small, .large = &large };
+    const io: std.Io = .{ .vtable = &table, .userdata = &refunds };
+    var waiting: AdmissionWait = .{ .last_progress_ns = 0 };
+    // The fake I/O delivers both real refunds synchronously. Exclude the
+    // physical clock from this assertion about wake ordering.
+    try waiting.waitForRetry(.{ .io = io }, &controller, observed, std.math.maxInt(u64), 35);
+    try std.testing.expectEqual(@as(usize, 2), refunds.waits);
+    var admitted = try controller.tryAcquireRequests(&.{request}, false);
+    defer admitted.release();
+    try std.testing.expectEqual(@as(usize, 25), controller.snapshot().backend_kv_bytes);
+}
 
 pub const Pool = struct {
     pub const max_capacity: usize = 128;

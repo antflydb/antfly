@@ -10531,7 +10531,7 @@ pub const Node = struct {
                     });
                     logged_wait = true;
                 }
-                try admission_wait.waitForRetry(control, capacity, observed_capacity, now);
+                try admission_wait.waitForRetry(control, capacity, observed_capacity, now, factory.denied_unified_refill_bytes);
                 continue;
             };
             break admitted;

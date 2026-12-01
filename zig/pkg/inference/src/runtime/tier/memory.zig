@@ -2057,6 +2057,18 @@ pub const AdmissionController = struct {
         return self.capacity_epoch.load(.seq_cst);
     }
 
+    /// A known refill cannot fit its own bytes even before adding any shared
+    /// peaks. Return an epoch from the same snapshot so a racing refund wakes
+    /// the waiter. Fairness and permanent-limit decisions require a real attempt.
+    pub fn blockedUnifiedRefillEpoch(self: *AdmissionController, requested: usize) ?u32 {
+        spinLockAdmission(&self.mutex);
+        defer self.mutex.unlock();
+        const limit = self.shared_limits.unified_limit_bytes;
+        if (self.device_queue_head != null or requested == 0 or requested > limit) return null;
+        const held = self.admitted.hostTotalBytes() +| self.admitted.backendTotalBytes();
+        return if (held > limit - requested) self.capacityEpoch() else null;
+    }
+
     pub fn waitForCapacityChange(
         self: *AdmissionController,
         io: std.Io,
