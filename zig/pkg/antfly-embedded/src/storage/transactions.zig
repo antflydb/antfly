@@ -1736,14 +1736,13 @@ pub const TxnManager = struct {
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
         if (extra_batch.dag_source_provisional) {
             const digest = extra_batch.dag_source_input_digest orelse return error.InvalidTxnRecord;
-            if (record.external_decision_owner == null or record.native_pin != null or
+            const owner = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+            if (record.native_pin != null or
                 extra_batch.dag_source != null or extra_batch.dag_prepare != null or extra_batch.publication_capture != null or
                 extra_batch.replication_prepare != null or extra_batch.completion_owner != null)
                 return error.InvalidTxnRecord;
             if (record.dag_source_required) {
-                const actual = try self.getAlloc(self.alloc, &source_input_key);
-                defer self.alloc.free(actual);
-                if (!std.mem.eql(u8, actual, &digest)) return error.GraphConstraintAttemptConflict;
+                if (!try self.dagSourcePrepareStatus(txn_id, owner, digest)) return error.IntentSnapshotChanged;
                 return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, null, null);
             }
             if (!first_prepare) return error.GraphConstraintAttemptConflict;
@@ -3012,6 +3011,20 @@ pub const TxnManager = struct {
             }
         }
         return .{ .ordinary_producer = record.ordinary_producer, .legacy_producer = record.legacy_producer, .document_revision_references = try references.toOwnedSlice(alloc), .prepared_enrichments_json = prepared_json, .writes = writes, .deletes = deletes, .prepared_rows = prepared_rows, .prepared_graph_effects = graph_effects, .revision = record.intent_revision, .schema_binding = schema_binding, .owned_entries = intent_entries, .document_revisions = record.document_revisions };
+    }
+
+    pub fn dagSourcePrepareStatus(self: *TxnManager, txn_id: TxnId, owner: ExternalDecisionOwner, digest: dag.Digest) !bool {
+        var read = try self.store.beginProbe();
+        defer read.abort();
+        const raw = read.get(&makeRecordKey(txn_id)) catch |err| return if (err == error.NotFound) TxnError.TxnNotFound else err;
+        const record = try decodeRecord(raw);
+        const expected = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
+        if (!expected.eql(owner)) return error.ExternalTransactionDecisionChanged;
+        if (record.status != .pending) return TxnError.DecisionConflict;
+        if (!record.dag_source_required) return false;
+        const stored = try read.get(&makeSidecarKey(dag_source_input_prefix, txn_id));
+        if (!std.mem.eql(u8, stored, &digest)) return error.GraphConstraintAttemptConflict;
+        return true;
     }
 
     /// Return evidence only while this snapshot still contains the source's

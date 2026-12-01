@@ -33482,6 +33482,13 @@ pub const DB = struct {
                 .ordered = .{ .term = ordered.term, .index = ordered.index },
             };
         } else null;
+        const dag_source_input_digest: ?[32]u8 = if (req.dag_source_provisional) digest: {
+            const encoded = try @import("../../api/batch_internal.zig").encodeBatchRequest(self.alloc, req.asBatch(txn_id, 0));
+            defer self.alloc.free(encoded);
+            var hash: [32]u8 = undefined;
+            std.crypto.hash.Blake3.hash(encoded, &hash, .{});
+            break :digest hash;
+        } else null;
         const source_purpose = try req.sourcePurpose();
         if (req.completion_source_purpose != null and ordered_receipt == null) return error.ChangefeedCapabilityUnsupported;
         {
@@ -33502,6 +33509,14 @@ pub const DB = struct {
             }
             var manager = try self.core.initTxnManager();
             defer manager.deinit();
+            if (dag_source_input_digest) |digest| {
+                if (try manager.dagSourcePrepareStatus(txn_id, req.external_decision_owner.?, digest)) {
+                    var value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
+                    const marker = orderedApplyReceiptWrite(ordered_receipt.?, &value_buf);
+                    try self.core.store.putBatch(&.{marker}, &.{});
+                    return backend_erased_mod.Ticket.alreadyDurable();
+                }
+            }
             if (try manager.completionPrepareProducerStatus(txn_id, req.completion_input_digest, source_purpose, req.completion_owner, req.completion_source_scope, req.completion_ordinary_producer, req.completion_legacy_producer)) |prepared| {
                 if (ordered_receipt == null) {
                     var read = try self.core.store.beginReadTxn();
@@ -34165,13 +34180,6 @@ pub const DB = struct {
             .domains = req.dag_domains,
             .budget = &dag_budget,
             .witness = &dag_witness,
-        } else null;
-        const dag_source_input_digest: ?[32]u8 = if (req.dag_source_provisional) digest: {
-            const encoded = try @import("../../api/batch_internal.zig").encodeBatchRequest(preparation_alloc, req.asBatch(txn_id, 0));
-            defer preparation_alloc.free(encoded);
-            var hash: [32]u8 = undefined;
-            std.crypto.hash.Blake3.hash(encoded, &hash, .{});
-            break :digest hash;
         } else null;
 
         locked.initial_intents = intents.items;
