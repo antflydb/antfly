@@ -16448,21 +16448,26 @@ pub const DataServer = struct {
         try cancellation.check();
         if (!snapshot.coversKeyspace() or snapshot.execution != .raft) return error.GraphConstraintNotReady;
         const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
-        var groups: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        if (source_groups.len > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
+        var groups: std.AutoHashMapUnmanaged(u64, ?usize) = .empty;
+        defer groups.deinit(scratch);
+        for (source_groups) |group_id| try groups.put(scratch, group_id, null);
+        var missing = groups.count();
         for (snapshot.ranges, 0..) |range, index| {
             if (deadline.timedOut()) return error.GraphConstraintCapacity;
             try cancellation.check();
-            const entry = try groups.getOrPut(scratch, range.group_id);
-            if (entry.found_existing) return error.TopologyChanged;
-            entry.value_ptr.* = index;
+            const entry = groups.getPtr(range.group_id) orelse continue;
+            if (entry.* != null) return error.TopologyChanged;
+            entry.* = index;
+            missing -= 1;
         }
+        if (missing != 0) return error.TopologyChanged;
+
         var requested: std.AutoHashMapUnmanaged(DagAuthority.Digest, [24]u8) = .empty;
         var authorities: std.AutoHashMapUnmanaged([24]u8, void) = .empty;
-        var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
         for (source_groups) |group_id| {
-            const index = groups.get(group_id) orelse return error.TopologyChanged;
-            if ((try visited.getOrPut(scratch, group_id)).found_existing) continue;
-            if (visited.count() > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
+            const selected = groups.fetchRemove(group_id) orelse continue;
+            const index = selected.value orelse return error.TopologyChanged;
             const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
             const bindings = self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
                 return classifyDagEvidenceError(&deadline, err);
