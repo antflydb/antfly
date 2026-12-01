@@ -33270,7 +33270,7 @@ pub const DB = struct {
         if (try manager.replayDagPublicationSeal(txn_id, owner, upload, marker)) return;
         {
             const publication = @import("artifact_publication.zig");
-            try publication.validateRequest(self.alloc, .{ .artifact_publication = decoded.command, .sync_level = .write });
+            try publication.validateRequest(self.alloc, types.BatchRequest{ .artifact_publication = decoded.command, .sync_level = .write });
             var read = try self.core.store.beginReadTxn();
             defer read.abort();
             const inventory = @import("artifact_inventory.zig");
@@ -35257,7 +35257,7 @@ pub const DB = struct {
         scratch: Allocator,
         query: @import("dag_activation_contract.zig").StagedPublicationPreviewRequest,
         opts: types.LookupOptions,
-    ) ![]const u8 {
+    ) !?[]const u8 {
         const transport = @import("artifact_publication_transport.zig");
         const validation = @import("../../graph/dag_validation.zig");
         const effects = @import("dag_graph_effects.zig");
@@ -35298,6 +35298,7 @@ pub const DB = struct {
             };
         };
         defer decoded.deinit();
+        if (decoded.command.mode != .publish or decoded.command.producer_kind != .graph) return null;
         try checkLookupOptionsActive(opts);
         const image = preview: {
             self.lockApplyForPortableRuntimeWithin(self.backend_runtime.controlIo() orelse self.backend_runtime.io(), wait) catch |err| switch (err) {
@@ -35557,7 +35558,10 @@ pub const DB = struct {
                 const query = request.value.dag_publication_preview.?;
                 var scratch = std.heap.ArenaAllocator.init(alloc);
                 defer scratch.deinit();
-                const packet = try self.previewStagedDagPublication(scratch.allocator(), query, opts);
+                const packet = (try self.previewStagedDagPublication(scratch.allocator(), query, opts)) orelse {
+                    try stream.write(null);
+                    return .{ .json = try output.toOwnedSlice() };
+                };
                 const encoder = std.base64.standard.Encoder;
                 const encoded = try scratch.allocator().alloc(u8, encoder.calcSize(packet.len));
                 try stream.write(encoder.encode(encoded, packet));

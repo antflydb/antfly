@@ -1325,6 +1325,104 @@ pub fn commitGraphMutation(
     } };
 }
 
+pub fn driveGeneratedGraphPublication(server: *http.ApiHttpServer, input: @import("../../kernel_abi.zig").GeneratedDagPublicationInput) !bool {
+    if (input.authorities) |authorities| {
+        var cohort = try distributed.ExternalPreparation.initGenerated(input.allocator, input.table, input.source, input.upload, authorities);
+        defer cohort.deinit(input.allocator);
+        try commitGeneratedGraphPublication(server, input.allocator, input.context, input.transaction, &cohort);
+        return true;
+    }
+    return resumeGeneratedGraphPublication(server, input.allocator, input.context, input.table, input.transaction, input.upload);
+}
+
+pub fn resumeGeneratedGraphPublication(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    table: []const u8,
+    transaction: [16]u8,
+    upload: local.storage_db_artifact_publication_transport.DagCustody,
+) !bool {
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
+    const prior = (try Registry.read(&source, a, transaction)) orelse return false;
+    if (prior.identity.kind != .graph_commit) return error.ExternalTransactionDecisionChanged;
+    var owner: ?local.metadata_catalog_route_contract.CatalogRouteFence = null;
+    var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
+    defer authorities.deinit(a);
+    for (prior.participants) |participant| {
+        if (!std.mem.eql(u8, participant.table_name, table)) return error.ExternalTransactionDecisionChanged;
+        const dag = participant.dag orelse return error.ExternalTransactionDecisionChanged;
+        if (dag.publication_upload) |held| {
+            if (!std.meta.eql(held, upload) or owner != null) return error.ExternalTransactionDecisionChanged;
+            owner = participant.route;
+        }
+        if (dag.votesAsAuthority()) try authorities.append(a, .{ .route = participant.route, .domains = dag.domains });
+    }
+    var cohort = try distributed.ExternalPreparation.initGenerated(a, table, owner orelse return error.ExternalTransactionDecisionChanged, upload, authorities.items);
+    defer cohort.deinit(a);
+    try commitGeneratedGraphPublication(server, a, context, transaction, &cohort);
+    return true;
+}
+
+/// The internal producer submits only a catalog-routed cohort backed by a
+/// staged upload. No artifact bytes enter the metadata decision log.
+pub fn commitGeneratedGraphPublication(
+    server: *http.ApiHttpServer,
+    a: A,
+    context: local.api_operation.RequestContext,
+    transaction: [16]u8,
+    cohort: *const distributed.ExternalPreparation,
+) !void {
+    var source: Registry = .{ .server = server, .context = context, .database_id = 1 };
+    var transport: ParticipantTransport = undefined;
+    try transport.init(server);
+    const worker = transport.worker();
+    const authority = source.authority();
+    const normalized = try context.platformDeadline();
+    const options: distributed.ExecuteOptions = .{ .fanout_io = server.sharedApiIo(), .external_deadline_ns = normalized.deadline_ns };
+    const cut = try source.snapshot(a, .{ .operation = transaction });
+    const now = @import("antfly_platform").time.realtimeNs();
+    const incarnation = std.fmt.bytesToHex(cut.incarnation, .lower);
+    const manifest_digest = try registry.manifestDigest(a, cohort.manifest, incarnation);
+    const identity: registry.Identity = if (cut.records.len != 0) existing: {
+        const installed = cut.records[0].identity;
+        if (installed.kind != .graph_commit or !std.mem.eql(u8, &installed.manifest_digest, &manifest_digest))
+            return error.ExternalTransactionDecisionChanged;
+        break :existing installed;
+    } else new: {
+        if (cut.receipts.len != 0) return error.ExternalTransactionDecisionChanged;
+        const plan = try std.json.Stringify.valueAlloc(a, manifest_digest, .{ .emit_strings_as_arrays = true });
+        defer a.free(plan);
+        break :new .{
+            .kind = .graph_commit,
+            .gid = "",
+            .database_id = source.database_id,
+            .principal = source.actor.principal(),
+            .txn_id = transaction,
+            .operation_id = transaction,
+            .metadata_incarnation = incarnation,
+            .begin_timestamp = now,
+            .expires_at_unix_ns = now +| 5 * std.time.ns_per_min,
+            .plan_digest = try registry.planDigest(plan),
+            .manifest_digest = manifest_digest,
+        };
+    };
+    source.graph_admission = .{ .admission_head = cut.head, .admitted_at_ns = now, .standalone = cut.standalone, .identity = identity, .actor = source.actor, .participants = cohort.manifest };
+    if (cut.records.len == 0 or cut.records[0].phase == .preparing) {
+        _ = cohort.prepare(a, worker, authority, identity, options) catch |err| {
+            if (err == error.GraphCycle) {
+                const pending = (try Registry.read(&source, a, transaction)) orelse return error.CommitDecisionUnknown;
+                if (pending.phase != .preparing) return error.CommitDecisionUnknown;
+                _ = try Registry.advance(&source, a, pending, .{ .abort = try distributed.commitVersion(now) });
+            }
+            return err;
+        };
+    }
+    const record = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
+    if (record.phase != .retired) return error.CommitPropagationIncomplete;
+    if (record.decision == null or record.decision.?.status != .committed) return error.GraphConstraintNotReady;
+}
+
 /// Empty cohorts still have a durable decision and scope-release barrier.
 /// They require no storage transport and must remain recoverable on nodes
 /// without a local table writer. At most one decision and one handoff per pass.

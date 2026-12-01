@@ -9492,6 +9492,7 @@ pub const DataServer = struct {
         upload_root: ?[32]u8 = null,
         publication_digest: [32]u8 = @splat(0),
         next_chunk: usize = 0,
+        graph_publication: bool = false,
         table_name: ?[]u8 = null,
     };
 
@@ -9609,6 +9610,7 @@ pub const DataServer = struct {
         }
         if (try transport.RecoveryHint.decode(job.proposal.command)) |hint| {
             if (!std.mem.eql(u8, &hint.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
+            if (hint.action == .finalize and try self.coordinateStagedDagPublication(table_name, job.proposal.group_id, hint, cancellation.token())) return;
             try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = hint.request(), .sync_level = .write }, control_route);
             return;
         }
@@ -9636,7 +9638,8 @@ pub const DataServer = struct {
             // publication_digest against all command bytes. Reuse that digest
             // instead of hashing a maximum-size payload two more times here.
             if (!std.mem.eql(u8, &command.namespace, &job.proposal.namespace)) return error.IdentityNamespaceMismatch;
-            if (job.proposal.command.len <= codec.chunk_bytes) {
+            job.graph_publication = command.mode == .publish and command.producer_kind == .graph;
+            if (job.proposal.command.len <= codec.chunk_bytes and !job.graph_publication) {
                 var route = local_route;
                 route.local_proposal = &job.observed;
                 defer if (job.observed.index != 0) {
@@ -9691,9 +9694,115 @@ pub const DataServer = struct {
             job.next_chunk += 1;
             slice_chunks += 1;
         }
+        // The durable recovery hint carries the exact begin index even when
+        // this job retried an upload that another leader had already begun.
+        if (job.graph_publication) return;
         var finalize_route = local_route;
         finalize_route.local_proposal = &job.observed;
         try self.proposeRaftBatchGroup(self.alloc, job.proposal.group_id, table_name, .{ .artifact_publication_transport = .{ .action = .finalize, .namespace = job.proposal.namespace, .publication_digest = job.publication_digest, .manifest_root = root }, .sync_level = .write }, finalize_route);
+    }
+
+    fn coordinateStagedDagPublication(
+        self: *DataServer,
+        table: []const u8,
+        group: u64,
+        hint: @import("antfly_local_sources").storage_db_artifact_publication_transport.RecoveryHint,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !bool {
+        const catalog = antfly.public_api.table_catalog;
+        const distributed = @import("../api/distributed_txn.zig");
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const timeout = platform.time.monotonicNs() +| 5 * std.time.ns_per_s;
+        var snapshot = (try catalog.authoritativeTableRoutingSnapshot(a, self.write_source.catalog, table, timeout)) orelse return error.TopologyChanged;
+        defer snapshot.deinit(a);
+        if (!snapshot.has_dag) return false;
+        if (snapshot.execution != .raft or !snapshot.coversKeyspace()) return error.GraphConstraintNotReady;
+        const range = for (snapshot.ranges) |candidate| {
+            if (candidate.group_id == group) break candidate;
+        } else return error.TopologyChanged;
+        const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+        if (!std.mem.eql(u8, &source.namespace, &hint.namespace)) return error.GraphConstraintOwnerChanged;
+        const bridge = antfly.public_api.kernel_bridge;
+        const server = if (self.http_server) |*active| active else return error.GraphConstraintNotReady;
+        const context: @import("antfly_local_sources").api_operation.RequestContext = .{ .deadline_ns = timeout, .cancellation = cancellation };
+        const transaction = DagSourceEffects.publicationTransaction(hint.publication_digest);
+        const upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody = .{
+            .namespace = hint.namespace,
+            .digest = hint.publication_digest,
+            .root = hint.root,
+            .created_index = hint.created_index,
+        };
+        var input: bridge.GeneratedDagPublicationInput = .{
+            .allocator = a,
+            .context = context,
+            .table = table,
+            .transaction = transaction,
+            .upload = upload,
+            .source = source.fence,
+        };
+        if (try bridge.driveGeneratedGraphPublication(server, input)) return true;
+
+        const maximum = DagSourceEffects.PreparedSource.max_packet_bytes;
+        var wire_bytes = std.base64.standard.Encoder.calcSize(maximum) + 2;
+        const raw = self.readDagActivationControlBounded(a, table, cancellation, ?[]const u8, source, .{
+            .mode = @as(enum { dag_staged_publication_preview }, .dag_staged_publication_preview),
+            .dag_publication_preview = DagEffects.StagedPublicationPreviewRequest{
+                .namespace = hint.namespace,
+                .publication_digest = hint.publication_digest,
+                .manifest_root = hint.root,
+                .created_index = hint.created_index,
+                .max_packet_bytes = maximum,
+            },
+        }, &wire_bytes) catch |err| switch (err) {
+            // The ordinary ordered writer records a stale producer attempt.
+            // Its DAG bind still forbids any unconstrained remote acceptance.
+            error.EnrichmentSourceChanged, error.ArtifactCatalogDrift => return false,
+            else => return err,
+        };
+        const encoded = raw orelse return false;
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        if (size > maximum) return error.GraphConstraintCapacity;
+        const bytes = try a.alloc(u8, size);
+        try decoder.decode(bytes, encoded);
+        const preview = try DagSourceEffects.PreparedSource.decode(a, bytes);
+        if (!std.mem.eql(u8, &preview.transaction, &transaction) or !std.mem.eql(u8, &preview.namespace, &hint.namespace))
+            return error.GraphConstraintAttemptConflict;
+        if (preview.changes.len == 0) return false;
+
+        var domains: std.AutoHashMapUnmanaged([24]u8, std.ArrayList([32]u8)) = .empty;
+        var count: usize = 0;
+        var previous_domain: ?[32]u8 = null;
+        var previous_owner: ?[24]u8 = null;
+        for (preview.changes) |change| {
+            try cancellation.check();
+            const owner = change.authority_namespace orelse return error.GraphConstraintNotReady;
+            if (previous_domain != null and std.mem.eql(u8, &previous_domain.?, &change.domain)) {
+                if (!std.mem.eql(u8, &previous_owner.?, &owner)) return error.GraphConstraintOwnerChanged;
+                continue;
+            }
+            if (count == 64) return error.GraphConstraintCapacity;
+            count += 1;
+            previous_domain = change.domain;
+            previous_owner = owner;
+            const list = try domains.getOrPut(a, owner);
+            if (!list.found_existing) list.value_ptr.* = .empty;
+            try list.value_ptr.append(a, change.domain);
+        }
+        // Keep co-located effects on the ordinary single-writer authority path.
+        if (domains.count() == 1 and domains.contains(source.namespace)) return false;
+        var authorities: std.ArrayList(distributed.ExternalPreparation.GeneratedAuthority) = .empty;
+        for (snapshot.ranges) |candidate| {
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(candidate)));
+            const owned = domains.fetchRemove(route.namespace) orelse continue;
+            try authorities.append(a, .{ .route = route.fence, .domains = owned.value.items });
+            if (domains.count() == 0) break;
+        }
+        if (domains.count() != 0) return error.GraphConstraintOwnerChanged;
+        input.authorities = authorities.items;
+        return bridge.driveGeneratedGraphPublication(server, input);
     }
 
     fn submitArtifactPublicationSuccessor(job: *ArtifactPublicationJob, runtime: *backend_runtime_mod.BackendRuntime, owner: u64) bool {

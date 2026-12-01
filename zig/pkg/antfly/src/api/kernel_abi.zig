@@ -223,10 +223,21 @@ pub const Capability = struct {
     pub const internal_service_ingress: u64 = 1 << 5;
     pub const lake_stream_owner: u64 = 1 << 6;
     pub const context_statement: u64 = 1 << 7;
+    pub const generated_dag_publication: u64 = 1 << 8;
 };
 
 /// A bound Cypher or SQL context request run as its sealed principal. The result
 /// is allocated with `allocator` and owned by the caller.
+pub const GeneratedDagPublicationInput = struct {
+    allocator: std.mem.Allocator,
+    context: @import("antfly_local_sources").api_operation.RequestContext,
+    table: []const u8,
+    transaction: [16]u8,
+    upload: @import("antfly_local_sources").storage_db_artifact_publication_transport.DagCustody,
+    source: @import("antfly_local_sources").metadata_catalog_route_contract.CatalogRouteFence,
+    authorities: ?[]const @import("distributed_txn.zig").ExternalPreparation.GeneratedAuthority = null,
+};
+
 pub const ContextStatementInput = struct {
     allocator: std.mem.Allocator,
     owner_table_id: u64,
@@ -275,6 +286,7 @@ pub const FunctionTable = extern struct {
     drain_sql_connections: *const fn (*const CallContext) callconv(.c) Status,
     lake_stream_owner_options: *const fn (*const CallContext) callconv(.c) Status,
     context_statement: *const fn (*const CallContext) callconv(.c) Status,
+    generated_dag_publication: *const fn (*const CallContext) callconv(.c) Status,
 };
 
 pub fn validContext(comptime T: type, version: u32, struct_size: u32) bool {
@@ -297,7 +309,7 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         Capability.route_manifest |
         Capability.inference_admission_stats |
         Capability.internal_service_ingress | Capability.lake_stream_owner |
-        Capability.context_statement;
+        Capability.context_statement | Capability.generated_dag_publication;
     if (required_capabilities & ~known != 0) return null;
     var required = functionTableFieldEnd("capabilities");
     if (required_capabilities & Capability.core != 0)
@@ -312,6 +324,8 @@ pub fn requiredFunctionTableSize(required_capabilities: u64) ?u32 {
         required = @max(required, functionTableFieldEnd("lake_stream_owner_options"));
     if (required_capabilities & Capability.context_statement != 0)
         required = @max(required, functionTableFieldEnd("context_statement"));
+    if (required_capabilities & Capability.generated_dag_publication != 0)
+        required = @max(required, functionTableFieldEnd("generated_dag_publication"));
     return required;
 }
 
