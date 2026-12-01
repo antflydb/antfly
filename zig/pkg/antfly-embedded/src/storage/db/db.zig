@@ -175206,6 +175206,25 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     }
 }
 
+test "db DAG catalog activation rejects uncertified native creation and replacement before reserving the index" {
+    const a = std.testing.allocator;
+    var dir = try TestDirectory.init("dag-native-catalog");
+    defer dir.cleanup();
+    var db = try DB.open(a, dir.path(), .{ .identity_namespace = .{ .table_id = 1, .shard_id = 1, .range_id = 1 }, .online_source_authority = .native, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false });
+    defer db.close();
+    try db.addIndex(.{ .name = "old", .kind = .graph, .config_json = "{}" });
+    const config: types.IndexConfig = .{ .name = "taxonomy", .kind = .graph, .config_json =
+        \\{"edge_types":[{"name":"broader","topology":"dag"}]}
+    };
+    try std.testing.expectError(error.UnsupportedOperation, db.addIndex(config));
+    try std.testing.expectError(error.UnsupportedOperation, db.replaceGraphIndex("old", config));
+    const jobs = try db.graphReplacementStatusAlloc(a);
+    defer jobs.deinit();
+    try std.testing.expectEqual(@as(usize, 0), jobs.value.len);
+    try std.testing.expect(db.core.index_manager.get("old") != null);
+    try std.testing.expect(db.core.index_manager.get("taxonomy") == null);
+}
+
 test "db DAG catalog activation installs remote field capture before projection opens" {
     const alloc = std.testing.allocator;
     var arena = std.heap.ArenaAllocator.init(alloc);

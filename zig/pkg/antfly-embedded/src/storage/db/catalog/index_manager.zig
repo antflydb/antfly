@@ -13296,6 +13296,27 @@ pub const IndexManager = struct {
         try self.addWithOptions(store, cfg, true, admission, old, prepared);
     }
 
+    fn requireGraphAdmission(self: *IndexManager, store: anytype, cfg: types.IndexConfig, graph: GraphConfig) !void {
+        for (graph.edge_type_configs) |edge| {
+            if (edge.topology == .dag) break;
+        } else return;
+        var runtime_store = try initRuntimeStore(self.alloc, store);
+        defer runtime_store.deinit();
+        var read = try runtime_store.store.beginRead();
+        defer read.abort();
+        if (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) |namespace| {
+            if (@import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json)) |_| {
+                return;
+            } else |err| if (err != error.GraphConstraintNotReady) return err;
+        }
+        // Hosted admission can wait for its metadata activation job. A native
+        // owner without a certificate has no such job to retry.
+        if (try @import("../../source_authority.zig").load(&read)) |owner| {
+            if (owner.kind == .native) return error.UnsupportedOperation;
+        }
+        return error.GraphConstraintNotReady;
+    }
+
     /// Reserve only the unpublished physical namespace. Corpus construction
     /// happens in a separate manager while the serving replay workers continue.
     pub fn prepareGraphReplacementConfig(self: *IndexManager, store: anytype, old: []const u8, cfg: types.IndexConfig, floor: u64) !types.IndexConfig {
@@ -13327,6 +13348,7 @@ pub const IndexManager = struct {
         errdefer self.truncateResolvers(resolver_checkpoint);
         var stored = try indexConfigWithCoverageGeneration(self.alloc, self.io, cfg);
         errdefer stored.deinit(self.alloc);
+        try self.requireGraphAdmission(store, stored, validated);
         try self.stageGraphReplacementResolvers(old, stored, pending.value);
         const needs_producer_replay = validated.artifact_sources.len > 0 or for (self.resolvers.items[resolver_checkpoint..]) |resolver| {
             if (self.getEnrichmentByName(resolver.source_artifact) != null) break true;
@@ -25976,16 +25998,7 @@ pub const IndexManager = struct {
                 var graph_cfg = try parseGraphConfig(self.alloc, cfg.config_json);
                 var graph_cfg_moved = false;
                 errdefer if (!graph_cfg_moved) graph_cfg.deinit(self.alloc);
-                for (graph_cfg.edge_type_configs) |edge| {
-                    if (edge.topology != .dag) continue;
-                    var runtime_store = try initRuntimeStore(self.alloc, store);
-                    defer runtime_store.deinit();
-                    var read = try runtime_store.store.beginRead();
-                    defer read.abort();
-                    const namespace = (try @import("../doc_identity.zig").loadNamespaceTxn(&read)) orelse return error.GraphConstraintNotReady;
-                    try @import("../artifact_publication.zig").LocalDagBinding.requireDeclaredForProducer(self.alloc, &read, @import("../online_source_contract.zig").namespaceBytes(namespace), cfg.name, coverageGenerationForConfig(cfg), cfg.config_json);
-                    break;
-                }
+                try self.requireGraphAdmission(store, cfg, graph_cfg);
                 // Fence legacy writers before backfill or any prepared source
                 // can publish the new private expiry accelerator namespace.
                 if (!read_only and graph_cfg.ttl_duration_ns != 0)
