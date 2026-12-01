@@ -21,6 +21,7 @@
 //! durable decision before releasing its domain. A new leader or a validation
 //! deadline cannot discard a reservation whose participant may still commit.
 const std = @import("std");
+pub const validation_kernel = @import("dag_validation.zig");
 pub const Digest = [32]u8;
 pub const TransactionId = [16]u8;
 

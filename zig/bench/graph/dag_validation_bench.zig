@@ -13,10 +13,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! In-memory validation cost only: no durable authority, network, transaction
-//! contention or artifact publication latency is represented by these numbers.
+//! In-memory graph validation and authority reservation benchmarks. The
+//! timings exclude durable storage, network, and artifact publication.
 const std = @import("std");
-const dag = @import("dag_validation");
+const authority = @import("dag_authority");
+const dag = authority.validation_kernel;
 const A = std.mem.Allocator;
 const Shape = enum { deep, wide, replacement, shared_replacement };
 const Clock = struct {
@@ -58,6 +59,57 @@ const Reader = struct {
         return .{ .key = &self.names[target], .target = &self.names[target] };
     }
 };
+
+noinline fn reserve(state: *authority.State, attempt: authority.Attempt) !authority.Token {
+    return state.begin(1, state.revision, attempt);
+}
+
+fn benchmarkAuthority(io: std.Io, a: A, output: *std.Io.Writer) !void {
+    const rounds = 100_000;
+    for ([_]usize{ 0, 1, 7, 63 }) |contenders| {
+        var samples: [7]u64 = undefined;
+        var rejected: usize = 0;
+        for (0..samples.len + 1) |sample| {
+            var state: authority.State = .{ .domain = @splat(1), .owner_epoch = 1, .phase = .active };
+            rejected = 0;
+            var clock: Clock = .{ .io = io, .origin = std.Io.Clock.awake.now(io) };
+            for (0..rounds) |round| {
+                var winner: authority.Attempt = .{ .id = @splat(1), .transaction = @splat(1), .candidate = @splat(1) };
+                std.mem.writeInt(u64, winner.id[0..8], round, .big);
+                const token = try reserve(&state, winner);
+                for (0..contenders) |index| {
+                    var challenger = winner;
+                    challenger.id[31] = @intCast(index + 2);
+                    _ = reserve(&state, challenger) catch |err| switch (err) {
+                        error.GraphConstraintBusy => {
+                            rejected += 1;
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    return error.InvalidBenchmarkResult;
+                }
+                _ = try state.resolve(token, .aborted);
+            }
+            if (rejected != rounds * contenders) return error.InvalidBenchmarkResult;
+            if (sample != 0) samples[sample - 1] = Clock.now(&clock);
+        }
+        std.mem.sort(u64, &samples, {}, std.sort.asc(u64));
+        const operations = rounds * (contenders + 2);
+        const json = try std.json.Stringify.valueAlloc(a, .{
+            .scenario = "authority_reservation_contention",
+            .contenders_per_reservation = contenders,
+            .rounds = rounds,
+            .busy_rejections = rejected,
+            .median_ns_per_operation = samples[samples.len / 2] / operations,
+            .scope = "in-memory authority begin, busy rejection, and abort",
+        }, .{});
+        defer a.free(json);
+        try output.writeAll(json);
+        try output.writeByte('\n');
+        try output.flush();
+    }
+}
 
 pub fn main(init: std.process.Init) !void {
     var buffer: [4096]u8 = undefined;
@@ -107,4 +159,5 @@ pub fn main(init: std.process.Init) !void {
             try output.flush();
         }
     }
+    try benchmarkAuthority(init.io, a, &output.interface);
 }

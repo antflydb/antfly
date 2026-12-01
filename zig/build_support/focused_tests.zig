@@ -80,11 +80,11 @@ pub fn addDagTests(b: *std.Build, target: std.Build.ResolvedTarget, optimize: st
 
 pub fn addDagBench(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.lang.Optimize) void {
     const root = module(b, "bench/graph/dag_validation_bench.zig", target, optimize);
-    root.addImport("dag_validation", module(b, "pkg/antfly-embedded/src/graph/dag_validation.zig", target, optimize));
+    root.addImport("dag_authority", module(b, "pkg/antfly-embedded/src/graph/dag_authority.zig", target, optimize));
     const executable = b.addExecutable(.{ .name = "antfly-dag-validation-bench", .root_module = root, .max_rss = 1024 * 1024 * 1024 });
     const run = b.addRunArtifact(executable);
     run.step.max_rss = 256 * 1024 * 1024;
-    b.step("dag-constraint-bench", "Measure in-memory DAG validation cost on deep, wide and replacement inputs").dependOn(&run.step);
+    b.step("dag-constraint-bench", "Measure DAG validation and authority reservation contention").dependOn(&run.step);
 }
 
 pub fn build(b: *std.Build) void {
