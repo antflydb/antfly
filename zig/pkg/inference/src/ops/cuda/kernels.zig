@@ -1020,14 +1020,14 @@ test "LightOnOCR3 automatic page prefill preserves decoder precision by geometry
         try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(major, 1, 1914, 8, 2, 256, 0, 0));
         try std.testing.expect(lightOnAutomaticM32GqaPrefillEligible(major, 1, 4096, 16, 4, 256, 0, 0));
     }
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(7, 1, 1914, 8, 2, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 2, 1914, 8, 2, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1, 8, 2, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(7, 1, 1914, 16, 4, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 2, 1914, 16, 4, 256, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1, 16, 4, 256, 0, 0));
     try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 8192, 8, 2, 256, 0, 0));
     try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 8, 256, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 128, 0, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 256, 1, 0));
-    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 8, 2, 256, 0, 1));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 128, 0, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 256, 1, 0));
+    try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(12, 1, 1914, 16, 4, 256, 0, 1));
 }
 
 fn fastGqaPrefillEligible(profile: GqaPrefillProfile, batch: usize, q_seq_len: usize, num_heads: usize, num_kv_heads: usize, head_dim: usize, mask_len: usize, bias_mode: u32) bool {
