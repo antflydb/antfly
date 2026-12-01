@@ -3484,12 +3484,18 @@ pub const TxnManager = struct {
     /// must have its coordinator resolve it before activation can proceed.
     pub fn stageDagSourceFence(txn: anytype, fence: dag.SourceFence) !void {
         try @import("db/relational/integrity/topology.zig").requireUnfenced(txn);
-        if (try txn.hasPrefix(intents_prefix) or
+        if (try hasPreparedGraphWriters(txn)) return error.GraphConstraintBusy;
+        try fence.acquire(txn);
+    }
+
+    /// These sidecars are installed atomically with source effects and survive
+    /// reopen. A schema lease by itself can represent a read-only vote.
+    pub fn hasPreparedGraphWriters(txn: anytype) !bool {
+        return try txn.hasPrefix(intents_prefix) or
             try txn.hasPrefix(intent_locks_prefix) or
             try txn.hasPrefix(prepared_enrichments_prefix) or
             try txn.hasPrefix(dag_domains_prefix) or
-            try txn.hasPrefix(DagPreparedSource.storage_prefix)) return error.GraphConstraintBusy;
-        try fence.acquire(txn);
+            try txn.hasPrefix(DagPreparedSource.storage_prefix);
     }
 
     /// Returns whether a topology transition would strand transaction state.

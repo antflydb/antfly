@@ -39954,13 +39954,20 @@ pub const DB = struct {
         try self.lockApplyForPortableRuntime();
         defer self.core.unlockApply();
         {
-            var read = try self.core.store.beginProbeTxn();
+            const new_graph = cfg.kind == .graph and replaces == null and !self.core.index_manager.has(cfg.name);
+            var read = if (new_graph) try self.core.store.beginReadTxn() else try self.core.store.beginProbeTxn();
             defer read.abort();
             try self.requireArtifactReconcileUnfenced(&read, context);
             try self.requireOnlineArtifactCatalogMutableWithContextLocked(&read, context);
+            if (new_graph) {
+                // A follower may still have to install a declared graph after a
+                // read-only prepare. Such a vote has no row or edge effects to
+                // reinterpret, and its decision may be later in the Raft log.
+                if (try transactions_mod.TxnManager.hasPreparedGraphWriters(&read)) return error.SchemaInUse;
+            } else if (cfg.kind == .graph or self.core.index_manager.graphIndex(cfg.name) != null) {
+                try self.requireGraphCatalogMutableForTransactions();
+            }
         }
-        if (cfg.kind == .graph or self.core.index_manager.graphIndex(cfg.name) != null)
-            try self.requireGraphCatalogMutableForTransactions();
         if (admission_mode == .managed and !indexKindSupportsManagedGenerationRepair(cfg.kind))
             return error.UnsupportedOperation;
         try self.removeOrphanedIndexRepairIntentForFreshAdmission(self.alloc, cfg.name);
@@ -161606,6 +161613,23 @@ test "db graph endpoint cleanup pages filter stale and live jobs independently" 
     defer graph_mod.GraphIndex.freeEdges(alloc, retired);
     try std.testing.expectEqual(@as(usize, 1), revived.len);
     try std.testing.expectEqual(@as(usize, 0), retired.len);
+}
+
+test "db DAG catalog activation admits a fresh graph while a read-only vote holds its schema" {
+    const a = std.testing.allocator;
+    var directory = try TestDirectory.init("graph-catalog-read-lease");
+    defer directory.cleanup();
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtimes = false, .start_index_workers = false });
+    defer db.close();
+    const id = try db.beginTransaction(10);
+    try db.writeTransaction(id, .{ .predicates = &.{.{ .key = "absent", .expected_version = 0 }} });
+    var manager = try db.core.initTxnManager();
+    defer manager.deinit();
+    try std.testing.expect(try manager.hasSchemaLeases());
+    try db.addIndex(.{ .name = "g", .kind = .graph, .config_json = "{}" });
+    try std.testing.expectError(error.SchemaInUse, db.deleteIndex("g"));
+    try db.commitTransaction(id, 11);
+    try std.testing.expect(try db.deleteIndex("g"));
 }
 
 test "db graph endpoint cleanup pages transaction dependencies survive reopen" {
