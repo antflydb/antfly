@@ -302,10 +302,19 @@ pub const PreparedSource = struct {
         return .{ .transaction = self.transaction, .namespace = self.namespace, .digest = self.digest };
     }
 
-    /// Retire a prepared source only after the exact co-located authority
+    const Vote = @import("../transactions.zig").DagDomainPrepare;
+
+    /// Remote receipts must come from a trusted read-index lookup on the
+    /// pinned authority route. Local receipts are read in the source writer.
+    pub const Acceptance = struct {
+        vote: Vote,
+        remote_receipt: ?authority.Receipt = null,
+    };
+
+    /// Retire a prepared source only after the exact authority
     /// decisions cover every changed domain. The native writer rechecks the
     /// final image before making the retirement or physical effects visible.
-    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool, votes: []const @import("../transactions.zig").DagDomainPrepare) !?Image {
+    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool, acceptances: []const Acceptance) !?Image {
         const key = storageKey(transaction);
         const raw = txn.get(&key) catch |err| if (err == error.NotFound) return null else return err;
         const expected: ?Image = if (committed) blk: {
@@ -313,12 +322,13 @@ pub const PreparedSource = struct {
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
             var start: usize = 0;
-            for (votes) |vote| {
+            for (acceptances) |acceptance| {
+                const vote = acceptance.vote;
                 if (start == prepared.changes.len or !std.mem.eql(u8, &prepared.changes[start].domain, &vote.domain))
                     return error.GraphConstraintAttemptConflict;
                 var end = start + 1;
                 while (end < prepared.changes.len and std.mem.eql(u8, &prepared.changes[end].domain, &vote.domain)) : (end += 1) {}
-                const receipt = try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
+                const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
                 var selected = prepared;
                 selected.changes = prepared.changes[start..end];
                 try selected.requireAcceptedVote(vote, receipt);

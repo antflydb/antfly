@@ -16375,9 +16375,10 @@ pub const DataServer = struct {
         source: DagSourceEffects.PreparedSource,
         vote: antfly.db.types.DagDomainPrepare,
         cancellation: antfly.db.types.CancellationToken,
-    ) !void {
+    ) !DagSourceEffects.PreparedSource.Acceptance {
         const receipt = try self.readDagAuthorityReceipt(scratch, table_name, authority_route, vote, cancellation);
         try source.requireAcceptedVote(vote, receipt);
+        return .{ .vote = vote, .remote_receipt = receipt };
     }
 
     /// Fetch the durable packet through a route-fenced read-index lookup.

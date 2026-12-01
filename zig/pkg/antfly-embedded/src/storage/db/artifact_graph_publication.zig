@@ -370,14 +370,14 @@ test "ordered artifact inventory graph publication validates guards generations 
                     return 0;
                 }
             };
-            var manager = try transactions.TxnManager.init(alloc, &store);
-            defer manager.deinit();
+            var txn_manager = try transactions.TxnManager.init(alloc, &store);
+            defer txn_manager.deinit();
             const id: transactions.TxnId = @splat(42);
-            try manager.initTransaction(id, 100);
+            try txn_manager.initTransaction(id, 100);
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
             const scratch = arena.allocator();
-            var budget: validation.Budget = .{ .clock = .{ .context = &manager, .now = Clock.now } };
+            var budget: validation.Budget = .{ .clock = .{ .context = &txn_manager, .now = Clock.now } };
             const prepared = blk: {
                 var writer = try store.beginWriteTxn();
                 defer writer.abort();
@@ -388,13 +388,20 @@ test "ordered artifact inventory graph publication validates guards generations 
             const merged = try effects.mergePreparedSources(scratch, request.domain, id, &.{prepared});
             const vote = transactions.DagDomainPrepare.fromSourceEffects(request.domain, 1, 2, id, merged.versions, merged.replacements);
             var witness: validation.Witness = .{};
-            try manager.writeIntentsExtraBatch(id, &.{}, &.{}, .{
+            try txn_manager.writeIntentsExtraBatch(id, &.{}, &.{}, .{
                 .dag_source = prepared,
                 .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
             });
-            try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{ .dag_source_votes = &.{vote} }));
-            const outcome = try manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{
-                .dag_source_votes = &.{vote},
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, txn_manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{ .dag_source_acceptances = &.{.{ .vote = vote }} }));
+            var mismatched: dag.Receipt = .{ .domain = vote.domain, .attempt = vote.attempt, .outcome = .accepted, .revision = 3 };
+            mismatched.attempt.transaction[0] ^= 1;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, txn_manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+                .dag_source_acceptances = &.{.{ .vote = vote, .remote_receipt = mismatched }},
+                .writes = &.{.{ .key = edge_key, .value = edge }},
+                .deletes = &.{reverse},
+            }));
+            const outcome = try txn_manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+                .dag_source_acceptances = &.{.{ .vote = vote }},
                 .writes = &.{.{ .key = edge_key, .value = edge }},
                 .deletes = &.{reverse},
             });
