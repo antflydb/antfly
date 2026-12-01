@@ -23,6 +23,7 @@
 const std = @import("std");
 
 /// Test-only count at the corpus-work boundary, including failed builds.
+pub const recovery = @import("vector_block_recovery.zig");
 pub var test_native_base_build_attempts: std.atomic.Value(usize) = .init(0);
 const builtin = @import("builtin");
 const Allocator = std.mem.Allocator;
@@ -826,6 +827,9 @@ pub const Store = struct {
         {
             return error.InvalidVectorBlockGeneration;
         }
+        // The input is resident here. Check its payload before issuing a
+        // durable receipt; opening a published generation remains lazy.
+        for (0..reader.count) |i| _ = try reader.entryAt(i);
         const path = try self.blockPathAlloc(generation, shard_id);
         defer self.alloc.free(path);
         try generation_publication.replaceColdImmutable(self.alloc, self.storage, path, bytes);
@@ -7311,4 +7315,60 @@ test "vector block mapped descriptors propagate positional IO errors without mma
     var out: [4]u8 = @splat('o');
     try std.testing.expectError(error.InputOutput, artifact.readAllAt(&out, 0));
     try std.testing.expectEqualStrings("oooo", &out);
+}
+
+test "storage.vector_block_store offline recovery requires the original artifact identity" {
+    const a = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", a);
+    defer a.free(dir);
+    const input = try std.fs.path.join(a, &.{ dir, "damaged.afvb" });
+    defer a.free(input);
+    const output = try std.fs.path.join(a, &.{ dir, "recovered.afvb" });
+    defer a.free(output);
+    const vector = [_]f32{ 1, 2, 3 };
+    const codec = @import("db/enrichment/artifact_codec.zig");
+    const envelope = try codec.encodeAuthoredDenseEmbeddingAlloc(a, &vector);
+    defer a.free(envelope);
+    const reference = try @import("artifact_payload.zig").Reference.forArtifact("original", envelope);
+    var source = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .float32);
+    defer source.deinit();
+    try source.appendVector(&reference.digest, 1, 1, &vector);
+    const good = try source.build();
+    defer a.free(good);
+    const broken = try a.dupe(u8, good);
+    defer a.free(broken);
+    const reader = try vector_block.Reader.init(broken);
+    broken[(try reader.locationAt(0)).vector.vector_offset] ^= 1;
+    var memory = lsm_backend.MemoryStorage.init(a);
+    defer memory.deinit();
+    var store = try Store.open(a, memory.storage(), "/damaged-input");
+    defer store.deinit();
+    try std.testing.expectError(error.VectorBlockPayloadChecksumMismatch, store.stageBlock(1, 1, 0, broken));
+    try tmp.dir.writeFile(io, .{ .sub_path = "damaged.afvb", .data = broken });
+    try tmp.dir.writeFile(io, .{ .sub_path = "donor.afvb", .data = good });
+
+    for ([_][]const u8{ "wrong", "original" }, 0..) |key, i| {
+        var refs = try vector_block.Writer.initWithEncoding(a, 1, 0, 1, 1, .artifact_reference);
+        defer refs.deinit();
+        try refs.appendEncodedVector(key, 1, 1, vector.len, &reference.digest, 1);
+        const encoded = try refs.build();
+        defer a.free(encoded);
+        try tmp.dir.writeFile(io, .{ .sub_path = "refs.afvb", .data = encoded });
+        if (i == 0) {
+            try std.testing.expectError(error.NoAuthenticatedVectorDonor, recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "recovered.afvb", .{}));
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), try recovery.recover(a, io, input, dir, dir, output));
+            try std.testing.expectError(error.PathAlreadyExists, recovery.recover(a, io, input, dir, dir, output));
+        }
+    }
+    const repaired = try tmp.dir.readFileAlloc(io, "recovered.afvb", a, .unlimited);
+    defer a.free(repaired);
+    try std.testing.expectEqualSlices(u8, good, repaired);
+    const original = try tmp.dir.readFileAlloc(io, "damaged.afvb", a, .unlimited);
+    defer a.free(original);
+    try std.testing.expectEqualSlices(u8, broken, original);
 }

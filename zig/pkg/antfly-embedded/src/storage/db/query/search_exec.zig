@@ -18858,6 +18858,7 @@ fn searchDenseInternal(
         const hbc_req: vectorindex_mod.SearchRequest = .{
             .query = dense.vector,
             .k = hbc_effective_k,
+            .exact_result_scores = true,
             .rerank_k = if (full_candidate_window)
                 @as(usize, @intCast(if (multi_source_members)
                     hbc_effective_k

@@ -306,3 +306,19 @@ cold-read contract above, rather than silently transferring import work to servi
 The initial 10M attempt exposed the retained-index limit described above and is
 recorded as unqualified. Final corpus-scale qualification must use the external
 ID census and bounded private caches.
+
+## Recovering damaged authored vectors
+
+On a stopped copy or read-only snapshot, an operator can reconstruct a damaged
+float32 source block when intact coordinates and a reference to the original
+artifact survive in the table’s retained files.
+
+```sh
+antfly storage recover-vector-block damaged.afvb table-db/vector-blocks table-db/source-vectors recovered.afvb
+```
+
+The command checks every row, uses the stored CRC to find potential donors and
+verifies the reconstructed authored embedding against its key-scoped SHA-256
+artifact identity. It creates a separate file only after verifying the entire
+block. Keep the original snapshot for diagnosis. If an authenticated donor or
+reference is missing, restore from a trusted backup.

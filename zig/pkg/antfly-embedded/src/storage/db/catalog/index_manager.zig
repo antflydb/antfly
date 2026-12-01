@@ -50326,6 +50326,27 @@ test "production external scorers use bounded cache-first artifact batches" {
         try std.testing.expectApproxEqRel(expected.distance, hit.distance, 0.000001);
     }
 
+    // A hit can be far from the membership boundary and still need its
+    // public score completed. Check the hot and cold external scorer paths.
+    for ([_]usize{ 1, 100, 1 }) |limit| {
+        var scored = try entry.index.searchProfiledRequest(.{
+            .query = &early_stop_query,
+            .k = limit,
+            .exact_result_scores = true,
+            .search_width = @intCast(candidate_count),
+            .load_metadata = false,
+            .filter_ids = candidate_ids,
+        });
+        defer scored.results.deinit();
+        try std.testing.expectEqual(limit, scored.results.getHits().len);
+        for (scored.results.getHits()) |hit| {
+            const row = std.mem.indexOfScalar(u64, candidate_ids, hit.vector_id) orelse return error.UnexpectedMember;
+            const expected = vector_mod.distance(&early_stop_query, vectors[row * dims ..][0..dims], .l2_squared);
+            try std.testing.expectEqual(@as(f32, 0), hit.error_bound);
+            try std.testing.expectApproxEqRel(expected, hit.distance, 0.000001);
+        }
+    }
+
     const Residual = struct {
         key: []const u8,
         calls: usize = 0,

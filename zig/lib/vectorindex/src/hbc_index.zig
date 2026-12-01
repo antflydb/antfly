@@ -5196,7 +5196,14 @@ fn rerankResultsWithCachePolicy(
     profile.projection_completion_ns += elapsed_fn_u64(projection_start);
     search_mod.sortApproxResultsByDistance(ranked_items);
 
-    const rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
+    var rerank_selection = selectRerankCandidatesInto(scratch.flags[0..ranked_items.len], ranked_items, rerankBoundaryK(req), req, self.config.rerank_policy);
+
+    const complete_scores = req.exact_result_scores and self.config.rerank_policy != .never;
+    if (complete_scores) rerank_selection.rerank_candidate_count += selectEstimatedPrefix(
+        ranked_items,
+        rerank_selection.flags,
+        rerank_selection.top_k_count,
+    );
 
     profile.approx_candidate_count = ranked_items.len;
     profile.top_k_count = rerank_selection.top_k_count;
@@ -5222,8 +5229,9 @@ fn rerankResultsWithCachePolicy(
     profile.approx_top = rerank_selection.approx_top;
     profile.rerank_prepare_ns += elapsed_fn_u64(prepare_start);
 
-    const rerank_count = rerank_selection.rerank_candidate_count;
-    if (rerank_count > 0) {
+    var rerank_count = rerank_selection.rerank_candidate_count;
+    var completing_promoted = false;
+    while (rerank_count > 0) {
         const select_start = now_fn_u64();
         var rerank_positions = selectedRerankCandidatePositionsInto(ranked_items, rerank_selection.flags, scratch.positions[0..rerank_count]);
         profile.rerank_select_positions_ns += elapsed_fn_u64(select_start);
@@ -5237,6 +5245,7 @@ fn rerankResultsWithCachePolicy(
         var external_scored = false;
         const Index = comptime childType(@TypeOf(self));
         if (indexHasExternalVectorLoader(self) and comptime @hasDecl(Index, "scoreExternalRerankCandidatesSortedWithScratch")) bounded: {
+            if (completing_promoted) break :bounded;
             if (comptime @hasDecl(Index, "externalBoundedScoringAvailable")) {
                 // Posting-local bounds require no source load. Preserve their
                 // full-shell boundary refinement even without native f16.
@@ -5576,6 +5585,13 @@ fn rerankResultsWithCachePolicy(
         const resort_start = now_fn_u64();
         search_mod.sortApproxResultsByDistance(ranked_items);
         profile.rerank_resort_ns += elapsed_fn_u64(resort_start);
+        if (!complete_scores) break;
+        // Exact scores can promote previously unselected estimates into the
+        // returned prefix. Each pass completes or removes every selected row.
+        @memset(rerank_selection.flags, false);
+        rerank_count = selectEstimatedPrefix(ranked_items, rerank_selection.flags, rerank_selection.top_k_count);
+        profile.rerank_candidate_count += rerank_count;
+        completing_promoted = true;
     }
 
     const finalize_start = now_fn_u64();
@@ -5588,6 +5604,35 @@ fn rerankResultsWithCachePolicy(
         profile.rerank_metadata_ns += elapsed_fn_u64(metadata_start);
     }
     return exact_results;
+}
+
+fn selectEstimatedPrefix(items: []const search_results.ApproxSearchResult, flags: []bool, prefix: usize) usize {
+    var added: usize = 0;
+    for (items[0..prefix], flags[0..prefix]) |item, *flag| {
+        if (flag.* or item.error_bound == 0 or !std.math.isFinite(item.distance)) continue;
+        flag.* = true;
+        added += 1;
+    }
+    return added;
+}
+
+test "public rerank completes estimated prefix members and newly promoted hits" {
+    var items = [_]search_results.ApproxSearchResult{
+        .{ .vector_id = 7, .distance = 1, .error_bound = 0.1 },
+        .{ .vector_id = 8, .distance = 2, .error_bound = 0 },
+        .{ .vector_id = 9, .distance = 3, .error_bound = 0.2 },
+    };
+    var flags = [_]bool{ false, false, false };
+    try std.testing.expectEqual(@as(usize, 1), selectEstimatedPrefix(&items, &flags, 2));
+    try std.testing.expectEqualSlices(bool, &.{ true, false, false }, &flags);
+    try std.testing.expectEqual(@as(usize, 0), selectEstimatedPrefix(&items, &flags, 2));
+    items[0].distance = 4;
+    items[0].error_bound = 0;
+    search_mod.sortApproxResultsByDistance(&items);
+    @memset(&flags, false);
+    try std.testing.expectEqual(@as(usize, 1), selectEstimatedPrefix(&items, &flags, 2));
+    try std.testing.expectEqualSlices(bool, &.{ false, true, false }, &flags);
+    try std.testing.expectEqual(@as(u64, 9), items[1].vector_id);
 }
 
 const external_rerank_locality_target_bytes: usize = 2 * 1024 * 1024;
