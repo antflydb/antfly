@@ -1293,7 +1293,12 @@ pub const Operations = struct {
             input.key,
             options,
             input.consistency,
-        ) catch |err| return mapCommonReadError(err) orelse mapLookupError(err);
+        ) catch |err| {
+            if (@import("antfly_local_sources").storage_db_dag_activation_contract.isLookupControl(options.relational_topology_json)) {
+                if (@import("dag_errors.zig").classify(err)) |reason| return reason;
+            }
+            return mapCommonReadError(err) orelse mapLookupError(err);
+        };
         if (result) |value| return value;
         try request.ensureActive();
         if (input.consistency == .read_index and reads.route_fence != null and reads.strict_read_index_absence) return error.AuthoritativeLookupMissing;

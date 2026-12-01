@@ -3241,6 +3241,7 @@ pub const AntflyApiHandler = struct {
     }
 
     fn internalLookupErrorResponse(ctx: *httpx.Context, err: anyerror) !httpx.Response {
+        if (@import("dag_errors.zig").classify(err)) |reason| return textResponse(ctx, 409, @errorName(reason));
         if (@import("seed_planning.zig").rejectionFromName(@errorName(err))) |reason| return textResponse(ctx, if (reason == error.VersionConflict) 409 else 400, @errorName(reason));
         if (err == error.AuthoritativeLookupMissing) {
             try ctx.setHeader(metadata_api.read_index_absence_header, metadata_api.read_index_absence_value);

@@ -5958,6 +5958,7 @@ fn isDocIdentityNamespaceMismatchConflictMessage(body: []const u8) bool {
 }
 
 fn remoteGroupConflictError(body: []const u8) anyerror {
+    if (@import("dag_errors.zig").decode(body)) |reason| return reason;
     inline for (.{ error.SqlRelationOwnerChanged, error.SqlTemporaryRelationNotOwned, error.SqlRelationRecoveryIncomplete, error.InvalidSqlRelationPersistence }) |native_error| {
         if (std.mem.eql(u8, std.mem.trim(u8, body, " \t\r\n"), @errorName(native_error))) return native_error;
     }
