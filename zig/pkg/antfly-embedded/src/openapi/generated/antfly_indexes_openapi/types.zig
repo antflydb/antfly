@@ -5649,18 +5649,18 @@ pub const ExecutionPolicy = struct {
     batch_items: ?i64 = null,
     /// Approximate maximum source bytes to process in one batch for this operation.
     batch_bytes: ?u64 = null,
-    /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
-    max_encoded_bytes_per_attachment: ?u64 = null,
     /// Maximum PDF pages admitted for one request-atomic document operation.
     max_document_pages: ?u32 = null,
+    /// Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
+    max_encoded_bytes_per_attachment: ?u64 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "max_output_tokens_per_item", "max_output_tokens_per_item", true },
         .{ "batch_items", "batch_items", true },
         .{ "batch_bytes", "batch_bytes", true },
-        .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
         .{ "max_document_pages", "max_document_pages", true },
+        .{ "max_encoded_bytes_per_attachment", "max_encoded_bytes_per_attachment", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -5685,12 +5685,12 @@ pub const ExecutionPolicy = struct {
             try jw.objectField("batch_bytes");
             try jw.write(value);
         }
-        if (self.max_encoded_bytes_per_attachment) |value| {
-            try jw.objectField("max_encoded_bytes_per_attachment");
-            try jw.write(value);
-        }
         if (self.max_document_pages) |value| {
             try jw.objectField("max_document_pages");
+            try jw.write(value);
+        }
+        if (self.max_encoded_bytes_per_attachment) |value| {
+            try jw.objectField("max_encoded_bytes_per_attachment");
             try jw.write(value);
         }
         try jw.endObject();

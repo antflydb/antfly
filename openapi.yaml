@@ -46333,6 +46333,12 @@ components:
           minimum: 1
           format: uint64
           description: Approximate maximum source bytes to process in one batch for this operation.
+        max_document_pages:
+          x-go-type-skip-optional-pointer: true
+          type: integer
+          minimum: 1
+          format: uint32
+          description: Maximum PDF pages admitted for one request-atomic document operation.
         max_encoded_bytes_per_attachment:
           x-go-type-skip-optional-pointer: true
           type: integer
@@ -46342,12 +46348,6 @@ components:
             Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
             adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits
             retain their own budgets. Changing this setting preserves accepted artifacts.
-        max_document_pages:
-          x-go-type-skip-optional-pointer: true
-          type: integer
-          minimum: 1
-          format: uint32
-          description: Maximum PDF pages admitted for one request-atomic document operation.
     TranscriberEnrichmentConfig:
       description: >-
         Speech-to-text provider for the `transcriber` enrichment shorthand.

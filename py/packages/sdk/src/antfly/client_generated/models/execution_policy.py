@@ -24,18 +24,18 @@ class ExecutionPolicy:
                 Omit to use the producer budget.
             batch_items (int | Unset): Maximum items to process in one batch for this operation.
             batch_bytes (int | Unset): Approximate maximum source bytes to process in one batch for this operation.
+            max_document_pages (int | Unset): Maximum PDF pages admitted for one request-atomic document operation.
             max_encoded_bytes_per_attachment (int | Unset): Maximum encoded bytes in one inline media attachment before wire
                 framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and
                 adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own
                 budgets. Changing this setting preserves accepted artifacts.
-            max_document_pages (int | Unset): Maximum PDF pages admitted for one request-atomic document operation.
     """
 
     max_output_tokens_per_item: int | Unset = UNSET
     batch_items: int | Unset = UNSET
     batch_bytes: int | Unset = UNSET
-    max_encoded_bytes_per_attachment: int | Unset = UNSET
     max_document_pages: int | Unset = UNSET
+    max_encoded_bytes_per_attachment: int | Unset = UNSET
 
     def to_dict(self) -> dict[str, Any]:
         max_output_tokens_per_item = self.max_output_tokens_per_item
@@ -44,9 +44,9 @@ class ExecutionPolicy:
 
         batch_bytes = self.batch_bytes
 
-        max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment
-
         max_document_pages = self.max_document_pages
+
+        max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment
 
         field_dict: dict[str, Any] = {}
 
@@ -57,10 +57,10 @@ class ExecutionPolicy:
             field_dict["batch_items"] = batch_items
         if batch_bytes is not UNSET:
             field_dict["batch_bytes"] = batch_bytes
-        if max_encoded_bytes_per_attachment is not UNSET:
-            field_dict["max_encoded_bytes_per_attachment"] = max_encoded_bytes_per_attachment
         if max_document_pages is not UNSET:
             field_dict["max_document_pages"] = max_document_pages
+        if max_encoded_bytes_per_attachment is not UNSET:
+            field_dict["max_encoded_bytes_per_attachment"] = max_encoded_bytes_per_attachment
 
         return field_dict
 
@@ -73,16 +73,16 @@ class ExecutionPolicy:
 
         batch_bytes = d.pop("batch_bytes", UNSET)
 
-        max_encoded_bytes_per_attachment = d.pop("max_encoded_bytes_per_attachment", UNSET)
-
         max_document_pages = d.pop("max_document_pages", UNSET)
+
+        max_encoded_bytes_per_attachment = d.pop("max_encoded_bytes_per_attachment", UNSET)
 
         execution_policy = cls(
             max_output_tokens_per_item=max_output_tokens_per_item,
             batch_items=batch_items,
             batch_bytes=batch_bytes,
-            max_encoded_bytes_per_attachment=max_encoded_bytes_per_attachment,
             max_document_pages=max_document_pages,
+            max_encoded_bytes_per_attachment=max_encoded_bytes_per_attachment,
         )
 
         return execution_policy

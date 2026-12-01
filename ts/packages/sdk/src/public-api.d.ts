@@ -19671,15 +19671,15 @@ export interface components {
              */
             batch_bytes?: number;
             /**
-             * Format: uint64
-             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
-             */
-            max_encoded_bytes_per_attachment?: number;
-            /**
              * Format: uint32
              * @description Maximum PDF pages admitted for one request-atomic document operation.
              */
             max_document_pages?: number;
+            /**
+             * Format: uint64
+             * @description Maximum encoded bytes in one inline media attachment before wire framing or base64. Applies to future invocations. Omission keeps the 8 MiB default for rendered PDF pages and adds no limit to other attachments. Raw rasters, remote fetches, batch and provider limits retain their own budgets. Changing this setting preserves accepted artifacts.
+             */
+            max_encoded_bytes_per_attachment?: number;
         };
         /**
          * @description Speech-to-text provider for the `transcriber` enrichment shorthand.
