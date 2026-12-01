@@ -182,9 +182,9 @@ pub const Limits = struct {
     max_merged_tokens: usize = 576,
     hard_max_merged_tokens: usize = 1024,
     /// Consecutive vision blocks retained by one Metal submission. Admission
-    /// charges this many complete block envelopes before execution.
+    /// charges the per-block live set for each retained block.
     metal_frame_blocks: u8 = 1,
-    /// One submitted plus one active group. Charge both complete envelopes.
+    /// One submitted plus one active group. Charge both sets of block intermediates.
     /// Restricted to one/two blocks per group; total retained blocks <= four.
     metal_frame_pipeline: bool = false,
 
@@ -223,6 +223,29 @@ pub const AdmissionEstimate = struct {
     visual_tokens: usize,
     host_scratch_bytes: usize,
     backend_scratch_bytes: usize,
+    frame_workspace: FrameWorkspace = .{},
+};
+
+/// The CPU decodes and packs patches once before the first resident block.
+/// The Metal runtime owns at most one pair of packed QKV banks across all
+/// active and submitted blocks. Each bound is still included in the full
+/// image reservation, including while a completed bank is cached.
+pub const FrameWorkspace = struct {
+    host_preprocessing_bytes: usize = 0,
+    packed_qkv_bytes: usize = 0,
+
+    pub fn hostBlockBytes(self: FrameWorkspace, host_bytes: usize) !usize {
+        return std.math.sub(usize, host_bytes, self.host_preprocessing_bytes) catch error.VisionAdmissionExceeded;
+    }
+
+    pub fn hostPeak(self: FrameWorkspace, host_bytes: usize, blocks: usize) !usize {
+        return admissionAdd(self.host_preprocessing_bytes, try admissionMul(try self.hostBlockBytes(host_bytes), blocks));
+    }
+
+    pub fn backendPeak(self: FrameWorkspace, backend_bytes: usize, blocks: usize) !usize {
+        const block_bytes = std.math.sub(usize, backend_bytes, self.packed_qkv_bytes) catch return error.VisionAdmissionExceeded;
+        return admissionAdd(self.packed_qkv_bytes, try admissionMul(block_bytes, blocks));
+    }
 };
 
 fn admissionMul(a: usize, b: usize) !usize {
@@ -384,8 +407,8 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
         try admissionF32Bytes(try admissionMul(total_visual_tokens, deepstack_count), text_hidden),
         2,
     );
-    var host_scratch = try admissionAdd(decoded_rgba, preprocessing);
-    host_scratch = try admissionAdd(host_scratch, positioned_embedding);
+    const host_preprocessing = try admissionAdd(decoded_rgba, preprocessing);
+    var host_scratch = try admissionAdd(host_preprocessing, positioned_embedding);
     host_scratch = try admissionAdd(host_scratch, projected_outputs);
     host_scratch = try admissionAdd(host_scratch, deepstack_outputs);
 
@@ -414,8 +437,8 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     // Keep a deliberately loose linear bound even without pool reuse: all
     // block intermediates <=24H, BF16 projection packs <=3.5H, initial upload
     // <=H. Existing 7H + this 20H + merge (>=3H) covers >=30H before the
-    // separately charged two SDPA packing banks. Frame grouping still scales
-    // the complete bound, including weights/output ownership as before.
+    // separately charged two SDPA packing banks. Each retained block keeps
+    // the complete intermediate and output allowance.
     const attention_working = if (backend == .cuda and vision_hidden / head_count == 64 and vision_hidden % head_count == 0 and intermediate <= vision_hidden * 4)
         try @import("../ops/cuda/vision_memory_contract.zig").workingBytes(max_patch_tokens, vision_hidden)
     else if (resident_metal)
@@ -428,10 +451,12 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
     // buffers through the FFN. Larger fallback pages can follow a supported
     // page in the same epoch; cap their retained prior bank at the true maximum.
     // Other backends retain the existing bounded compatibility allowance.
+    var frame = FrameWorkspace{ .host_preprocessing_bytes = if (resident_metal) host_preprocessing else 0 };
     if (backend == .metal) {
         const pack_rows = @min(max_patch_tokens, PackedVisionQkv.max_rows);
         const bank_bytes = @import("../backends/metal_workspace_geometry.zig").visionQkvBankBytes(1, pack_rows, head_count, vision_hidden / head_count);
-        backend_scratch = try admissionAdd(backend_scratch, bank_bytes * PackedVisionQkv.banks);
+        frame.packed_qkv_bytes = try admissionMul(bank_bytes, PackedVisionQkv.banks);
+        backend_scratch = try admissionAdd(backend_scratch, frame.packed_qkv_bytes);
     } else if (((vision_hidden == 768 and head_count == 12) or (vision_hidden == 1024 and head_count == 16)) and max_patch_tokens > 256) {
         const rows = std.mem.alignForward(usize, @min(max_patch_tokens, 4096), 128);
         backend_scratch = try admissionAdd(backend_scratch, try admissionMul(try admissionF32Bytes(rows, vision_hidden), 3));
@@ -439,8 +464,9 @@ fn estimateAdmissionForImageDimensionsWithBackend(dimensions: []const image.Enco
 
     return .{
         .visual_tokens = total_visual_tokens,
-        .host_scratch_bytes = try admissionMul(host_scratch, limits.retainedFrameBlocks()),
-        .backend_scratch_bytes = try admissionMul(backend_scratch, limits.retainedFrameBlocks()),
+        .host_scratch_bytes = try frame.hostPeak(host_scratch, limits.retainedFrameBlocks()),
+        .backend_scratch_bytes = try frame.backendPeak(backend_scratch, limits.retainedFrameBlocks()),
+        .frame_workspace = frame,
     };
 }
 
@@ -3661,6 +3687,7 @@ test "LightOnOCR3 CPU image preparation cancels in kernels and restores its call
 }
 
 test "full-page HD64 packed vision charges both Metal producers at padded and maximum rows" {
+    if (comptime @bitSizeOf(usize) < 64) return error.SkipZigTest;
     const cfg = try gpt_config.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
     try std.testing.expect(defaultResidentVisionBudget(cfg));
     var other = cfg;
@@ -3697,6 +3724,20 @@ test "full-page HD64 packed vision charges both Metal producers at padded and ma
         const hidden = rows * 1024 * @sizeOf(f32);
         const merge = (rows / 4) * (12 * 1024 + 2560) * @sizeOf(f32);
         try std.testing.expectEqual(27 * hidden + merge + 2 * per_bank, plan.backend_scratch_bytes);
+        const host_preprocessing = dimensions.width * dimensions.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
+        const host_per_block = plan.host_scratch_bytes - host_preprocessing;
+        for ([_]struct { blocks: u8, pipeline: bool, retained: usize }{
+            .{ .blocks = 3, .pipeline = false, .retained = 3 },
+            .{ .blocks = 2, .pipeline = true, .retained = 4 },
+        }) |case| {
+            var grouped_limits = limits;
+            grouped_limits.metal_frame_blocks = case.blocks;
+            grouped_limits.metal_frame_pipeline = case.pipeline;
+            const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dimensions}, large, grouped_limits, .metal);
+            try std.testing.expectEqual(case.retained * (27 * hidden + merge) + 2 * per_bank, grouped.backend_scratch_bytes);
+            try std.testing.expectEqual(case.retained * host_per_block + host_preprocessing, grouped.host_scratch_bytes);
+            if (rows == 16_060 and case.blocks == 3) try std.testing.expectEqual(@as(usize, 6_241_880_064), grouped.backend_scratch_bytes);
+        }
     }
     try std.testing.expect(PackedVisionQkv.bankBytes(1, 16_385, 16, 64) == null);
     try std.testing.expect(PackedVisionQkv.bankBytes(5, 16_384, 16, 64) == null);
@@ -3721,8 +3762,9 @@ test "LightOnOCR3 resident vision budget preserves host banks and complete group
         try std.testing.expectEqual(old.visual_tokens, current.visual_tokens);
         limits.metal_frame_blocks = 4;
         const grouped = try estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal);
-        try std.testing.expectEqual(current.backend_scratch_bytes * 4, grouped.backend_scratch_bytes);
-        try std.testing.expectEqual(current.host_scratch_bytes * 4, grouped.host_scratch_bytes);
+        try std.testing.expectEqual((current.backend_scratch_bytes - packed_pair) * 4 + packed_pair, grouped.backend_scratch_bytes);
+        const preprocessing = dims.width * dims.height * @as(usize, 4 + 2 * 3 * @sizeOf(f32));
+        try std.testing.expectEqual((current.host_scratch_bytes - preprocessing) * 4 + preprocessing, grouped.host_scratch_bytes);
         cfg.family = .qwen3_vl;
         try std.testing.expectError(error.UnsupportedResidentVisionBudget, estimateAdmissionForImageDimensionsWithBackend(&.{dims}, cfg, limits, .metal));
     }

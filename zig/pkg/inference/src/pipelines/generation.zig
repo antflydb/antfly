@@ -198,6 +198,7 @@ pub const NativeGenerationMediaAdmission = struct {
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
     prompt_images: ?qwen3vl_projector.PromptImages = null,
+    frame_workspace: qwen3vl_projector.FrameWorkspace = .{},
 
     pub fn imageLimits(self: *const NativeGenerationMediaAdmission) ?qwen3vl_projector.Limits {
         return if (self.prompt_images) |*images| images.limits else null;
@@ -270,6 +271,7 @@ pub fn nativeGenerationMediaAdmissionWithInspection(
         const projector = try prepared.estimate(config, backend);
         return .{
             .prompt_images = prepared,
+            .frame_workspace = projector.frame_workspace,
             // The text encode already contains an image placeholder. Retaining
             // one additional token per image preserves the existing
             // conservative allowance contract while the visual span itself is

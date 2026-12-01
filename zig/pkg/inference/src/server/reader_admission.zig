@@ -41,14 +41,21 @@ pub fn CohortMemory(comptime Hooks: type) type {
             return bytes;
         }
         pub fn add(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts) !void {
+            return self.addVisionFrames(cfg, prompt_tokens, output_tokens, decoder, vision, .{}, 1);
+        }
+        pub fn addVisionFrames(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts, frame: qwen3vl_projector.FrameWorkspace, retained_blocks: usize) !void {
+            if (retained_blocks == 0 or retained_blocks > 4) return error.ResourceLimitExceeded;
+            var grouped = vision;
+            grouped.backend_scratch_bytes = try frame.backendPeak(vision.backend_scratch_bytes, retained_blocks);
+            const repeated_host = try frame.hostBlockBytes(vision.host_scratch_bytes);
             var next = self.*;
-            next.addPage(cfg, prompt_tokens, output_tokens, decoder, vision) catch |err| return switch (err) {
+            next.addPage(cfg, prompt_tokens, output_tokens, decoder, grouped, repeated_host) catch |err| return switch (err) {
                 error.Overflow => error.ResourceLimitExceeded,
                 else => err,
             };
             self.* = next;
         }
-        fn addPage(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts) !void {
+        fn addPage(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts, repeated_host: usize) !void {
             const prefill_capacity = if (self.backend == .cuda and Hooks.cudaLightOnBatchProfileEnabled() and
                 platform.env.getenvBool("ANTFLY_LIGHTONOCR3_CUDA_WIDE_MICROBATCHES"))
                 decoder_routes.max_positioned_prefill_items
@@ -130,7 +137,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
             retained.backend_scratch_bytes = 0;
             self.amounts = try self.amounts.merge(retained);
             self.vision_backend_peak = @max(self.vision_backend_peak, vision.backend_scratch_bytes);
-            self.vision_host_peak = @max(self.vision_host_peak, vision.host_scratch_bytes);
+            self.vision_host_peak = @max(self.vision_host_peak, repeated_host);
             const key_dim = try product(&.{ cfg.qwen35_linear_num_key_heads, cfg.qwen35_linear_key_head_dim });
             const value_dim = try product(&.{ cfg.qwen35_linear_num_value_heads, cfg.qwen35_linear_value_head_dim });
             const conv_dim = std.math.add(usize, try product(&.{ key_dim, 2 }), value_dim) catch return error.ResourceLimitExceeded;
@@ -170,8 +177,8 @@ pub fn CohortMemory(comptime Hooks: type) type {
         pub fn visionFrameHostPeak(self: @This(), blocks: usize, max_items: usize) !usize {
             if (blocks == 0 or blocks > 4 or max_items == 0 or max_items > qwen3vl_projector.maxResidentVisionBatchItems(if (self.backend == .cuda) .cuda else .metal)) return error.ResourceLimitExceeded;
             // Page leases already cover one complete host working set each,
-            // including overlapping CPU image preparation. Grouped blocks
-            // can add at most this many complete sets at the single GPU gate.
+            // including overlapping CPU image preparation. Only host scratch
+            // that can recur within a block adds to the shared gate peak.
             return product(&.{ self.vision_host_peak, blocks - 1, max_items });
         }
         pub fn finish(self: @This()) !runtime.tier.memory.AdmissionAmounts {

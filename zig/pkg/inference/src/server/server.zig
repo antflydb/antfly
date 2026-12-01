@@ -10360,13 +10360,10 @@ pub const Node = struct {
         // Page-local KV, projected inputs and recurrent histories stay fully
         // additive. Shared execution storage optionally has its own epoch lease.
         var memory = LightOnCohortMemory{ .backend = backend, .amounts = if (features.epoch_auxiliary) .{} else features.auxiliaryAmounts(), .share_decoder_scratch = features.shared_decoder_scratch, .decoder_rows = self.lightOnReaderRows(), .max_prefill_batch_items = if (features.packed_mixed) features.packed_prefill_items else features.prefill_batch_items, .packed_mixed = features.packed_mixed, .prefill_query_chunk_rows = features.prepared_prefill_chunk_rows };
-        var vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
-        // The prompt probe used single-block projector limits. Charge the
-        // larger device envelope before enabling grouped frames. Each page
-        // still owns its complete original host envelope. Only one GPU gate
-        // owner can retain the additional grouped-block host working sets.
-        vision_amounts.backend_scratch_bytes = try std.math.mul(usize, vision_amounts.backend_scratch_bytes, features.visionRetainedBlocks());
-        try memory.add(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts);
+        const vision_amounts = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, backend, estimate.media_admission);
+        // The prompt already owns its full singleton CPU preparation. Apply
+        // the projector's own frame layout to the additional retained blocks.
+        try memory.addVisionFrames(cfg, estimate.token_count, @intCast(max_tokens), try runtime.tier.memory.AdmissionAmounts.fromEstimate(resource), vision_amounts, estimate.media_admission.frame_workspace, features.visionRetainedBlocks());
         const vision_batch_enabled = features.vision_batch_items > 1;
         // Exactly one GPU gate owner can encode vision, with at most four
         // images in that batch. Keep host/history/output reservations additive;
@@ -51866,6 +51863,14 @@ test "LightOnOCR3 cohorts reserve one serialized vision peak and every retained 
     const batched = try memory.amounts.merge(.{ .backend_scratch_bytes = four_image_peak });
     try std.testing.expectEqual(pair.host_scratch_bytes, batched.host_scratch_bytes);
     try std.testing.expectEqual(pair.backend_scratch_bytes + 3000, batched.backend_scratch_bytes);
+    // CPU preparation belongs to each PAGE. A smaller first page may
+    // retain the largest source decode while its peer sets the device peak.
+    var grouped = Node.LightOnCohortMemory{};
+    try grouped.addVisionFrames(cfg, 10, 0, decoder, vision, .{ .host_preprocessing_bytes = 80, .packed_qkv_bytes = 200 }, 3);
+    try grouped.addVisionFrames(cfg, 10, 0, decoder, .{ .host_scratch_bytes = 90, .backend_scratch_bytes = 2000 }, .{ .host_preprocessing_bytes = 40, .packed_qkv_bytes = 300 }, 3);
+    try std.testing.expectEqual(@as(usize, 5400), try grouped.visionBatchPeak(1));
+    try std.testing.expectEqual(@as(usize, 100), try grouped.visionFrameHostPeak(3, 1));
+    try std.testing.expectEqual(memory.amounts.host_scratch_bytes - 10, grouped.amounts.host_scratch_bytes);
     try std.testing.expectEqual(@as(usize, 26), pair.backend_kv_bytes);
     try std.testing.expectEqual(single.host_scratch_bytes * 2, pair.host_scratch_bytes);
     try std.testing.expectEqual((single.backend_scratch_bytes - 1000) * 2 + 1000, pair.backend_scratch_bytes);
