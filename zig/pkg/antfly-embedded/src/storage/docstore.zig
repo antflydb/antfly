@@ -3362,6 +3362,35 @@ pub const DocStore = struct {
         return batch.artifact_inputs.prepareDagSource(scratch, &txn, transaction, budget);
     }
 
+    /// Preview the actual graph keys written by an authenticated generated
+    /// publication. The caller holds the apply fence and validates the
+    /// publication guards before it can use the image as a source vote.
+    pub fn previewDagPublicationImage(
+        self: *DocStore,
+        scratch: Allocator,
+        command: @import("db/artifact_publication.zig").Command,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        const effects = @import("db/dag_graph_effects.zig");
+        if (command.mode != .publish or command.producer_kind != .graph or
+            !std.mem.eql(u8, &command.digest(), &command.publication_digest)) return error.InvalidBatchRequest;
+        try budget.consume(.requests, command.mutations.len);
+        var writes: std.ArrayList(KVPair) = .empty;
+        defer writes.deinit(scratch);
+        var deletes: std.ArrayList([]const u8) = .empty;
+        defer deletes.deinit(scratch);
+        for (command.mutations) |mutation| {
+            try budget.checkpoint();
+            if (!internal_keys.isGraphEdgeArtifactKey(mutation.key)) continue;
+            if (mutation.value) |value| {
+                try writes.append(scratch, .{ .key = mutation.key, .value = value });
+            } else try deletes.append(scratch, mutation.key);
+        }
+        const image = try self.previewDagSourceImage(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget);
+        if (!std.mem.eql(u8, &image.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+        return image;
+    }
+
     /// Shared preparation for `putBatchWithReplayOnceAndParticipant` and its
     /// staged twin (WS3): builds and populates a `Batch`, stopping just
     /// short of committing it so the caller can choose `commit` (wait

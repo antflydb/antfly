@@ -256,6 +256,20 @@ test "ordered artifact inventory graph publication validates guards generations 
             try writer.commit();
         }
         {
+            const validation = @import("../../graph/dag_validation.zig");
+            const Clock = struct {
+                fn now(_: *anyopaque) u64 {
+                    return 0;
+                }
+            };
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            var budget: validation.Budget = .{ .clock = .{ .context = &store, .now = Clock.now } };
+            const preview = try store.previewDagPublicationImage(arena.allocator(), command, &budget);
+            const physical_vote = (try result.dagPrepare(command, @splat(2), "links", preview, 1, 0)).?;
+            try std.testing.expectEqualDeep(request, physical_vote);
+        }
+        {
             var writer = try store.beginWriteTxn();
             errdefer writer.abort();
             try result.bindDagPublication(&writer, command);
