@@ -32,6 +32,25 @@ const retirement = @import("../../execution/resource_retirement.zig");
 const Cleanup = @import("../../execution/cleanup_context.zig").Context;
 pub const max_rows = 2 * paged_attention.max_packet_rows;
 
+/// Long requests share a stable, bounded binding across successive two-token
+/// claims. Index from the common remaining budget so ragged rows advance their
+/// binding together and every claim fits wholly inside its current horizon.
+pub fn replayHorizon(remaining: usize) usize {
+    if (remaining < 2) return remaining;
+    return (remaining - 2) % 128 + 2;
+}
+
+test "bounded decoder replay keeps a stable endpoint and renews before crossing" {
+    try std.testing.expectEqual(@as(usize, 0), replayHorizon(0));
+    try std.testing.expectEqual(@as(usize, 1), replayHorizon(1));
+    for (2..3073) |remaining| {
+        const horizon = replayHorizon(remaining);
+        try std.testing.expect(horizon >= 2 and horizon <= 129 and horizon <= remaining);
+        if (horizon >= 4) try std.testing.expectEqual(horizon, 2 + replayHorizon(remaining - 2));
+    }
+    try std.testing.expect(replayHorizon(128) > replayHorizon(130));
+}
+
 /// Each captured attention packet requires at least two rows. A cohort
 /// ending in a singleton packet uses the ordinary decoder schedule.
 pub fn supportsRows(rows: usize, wide: bool) bool {
@@ -381,6 +400,7 @@ pub const Descriptor = struct {
     minimum_remaining_tokens: usize = std.math.maxInt(usize),
     head_storage: HeadStorage = .full_bank,
     attention_geometry: ?DecodeScratch.Geometry = null,
+    attention_first_rows: ?usize = null,
     attention_q_gate: bool = false,
     norm_weight_offset: f32 = 0,
     recurrent_heads: ?struct { key: usize, value: usize } = null,
@@ -400,11 +420,17 @@ pub const Descriptor = struct {
         fused_top1,
     };
 
+    pub fn attentionPackets(self: Descriptor) !paged_attention.PacketRows {
+        const cap = paged_attention.max_packet_rows;
+        const default_first = if (self.rows == cap + 1) cap - 1 else @min(self.rows, cap);
+        return paged_attention.PacketRows.init(self.rows, self.attention_first_rows orelse default_first);
+    }
+
     fn keyCapacity(self: Descriptor) !usize {
         if (!self.reserve_rebind_key) return self.key.len;
         const start = self.attention_page_key_start orelse return error.InvalidShape;
         if (self.rows == 0 or self.recurrent_page_key_start == null or start > self.key.len) return error.InvalidShape;
-        const packets = (self.rows - 1) / paged_attention.max_packet_rows + 1;
+        const packets = (try self.attentionPackets()).count();
         const blocks = try std.math.mul(usize, packets, paged_attention.max_blocks);
         const row_words = try std.math.mul(usize, self.rows, 3);
         const kv_words = try std.math.add(usize, try std.math.mul(usize, self.attention_layers, 3), 1);
@@ -432,7 +458,7 @@ pub const Descriptor = struct {
 
         if (self.attention_page_key_start != null) {
             if (self.attention_tokens.len != self.rows or self.attention_layers == 0 or self.attention_page_size == 0 or self.rows == 0) return error.InvalidShape;
-            const packets = (self.rows - 1) / paged_attention.max_packet_rows + 1;
+            const packets = (try self.attentionPackets()).count();
             const bytes = try std.math.mul(usize, packets, @sizeOf(paged_attention.PageTable));
             storage.attention_page_tables = .{ .offset = storage.metadata_bytes, .bytes = bytes };
             storage.metadata_bytes = try storage.layerWorkspaceOffset();
@@ -457,7 +483,7 @@ pub const Descriptor = struct {
 
     pub fn dispatchCounts(self: Descriptor) !DispatchCounts {
         if (self.rows < 2 or self.rows > max_rows) return error.InvalidShape;
-        const attention_packets = (self.rows - 1) / paged_attention.max_packet_rows + 1;
+        const attention_packets = (try self.attentionPackets()).count();
         const recurrent_packets = (self.rows - 1) / recurrent_packet_rows + 1;
         // Each token gates the assembled attention output once per layer.
         const attention_gates = try std.math.mul(usize, self.attention_layers, 2);
@@ -662,7 +688,7 @@ pub const GraphPhase = struct {
         const descriptor = self.descriptor;
         if (descriptor.attention_layers == 0) return;
         const geometry = descriptor.attention_geometry orelse return error.InvalidShape;
-        const scratch = try DecodeScratch.init(descriptor.rows, descriptor.future_tokens, geometry, paged_attention.useChunk128(chunk128_override, geometry.heads));
+        const scratch = try DecodeScratch.initPackets(try descriptor.attentionPackets(), descriptor.future_tokens, geometry, paged_attention.useChunk128(chunk128_override, geometry.heads));
         try self.storage_layout.declareAttentionWorkspace(scratch);
         self.attention_scratch = scratch;
     }
@@ -907,6 +933,9 @@ pub const Module = struct {
     recurrent_page_layer: usize = 0,
     recurrent_page_table_staged: bool = false,
     recurrent_page_key_start: ?usize = null,
+    // Borrowed only by the active render. The persistent key owns the
+    // corresponding physical block IDs through replay and retirement.
+    capture_block_counts: []const usize = &.{},
     attention_page_tables_staged: bool = false,
     attention_page_packet: usize = 0,
     attention_page_size: u32 = 0,
@@ -1016,7 +1045,9 @@ pub const Module = struct {
             return error.InvalidExecutionPlan;
         const packets = table.len / @sizeOf(paged_attention.PageTable);
         const packet = self.attention_page_packet % packets;
-        const expected_rows = @min(paged_attention.max_packet_rows, self.rows - packet * paged_attention.max_packet_rows);
+        const splits = try paged_attention.PacketRows.init(self.rows, if (self.attention_scratch) |scratch| scratch.full_rows else @min(self.rows, paged_attention.max_packet_rows));
+        if (packets != splits.count()) return error.InvalidExecutionPlan;
+        const expected_rows = splits.at(packet);
         if (rows != expected_rows) return error.InvalidExecutionPlan;
         const offset = table.ptr - self.counter().ptr + packet * @sizeOf(paged_attention.PageTable);
         self.attention_page_packet += 1;
@@ -2271,6 +2302,22 @@ test "CUDA bounded decoder validates dispatch geometry before preparing storage"
     const positions: [384]u32 = @splat(0);
     var descriptor: Descriptor = .{ .epoch = 1, .key = &.{1}, .positions = positions[0 .. 64 * 3], .rows = 64, .hidden = 1024, .vocab = 8, .future_tokens = 16, .attention_layers = 3, .recurrent_layers = 5 };
     try std.testing.expectEqual(Descriptor.DispatchCounts{ .attention = 6, .attention_gates = 6, .ragged_recurrent = 0 }, try descriptor.dispatchCounts());
+    descriptor.rows = 16;
+    descriptor.positions = positions[0..48];
+    descriptor.attention_first_rows = 14;
+    try std.testing.expectEqual(Descriptor.DispatchCounts{ .attention = 12, .attention_gates = 6, .ragged_recurrent = 0 }, try descriptor.dispatchCounts());
+    descriptor.attention_geometry = .{ .heads = 8, .kv_heads = 2, .dim = 256 };
+    descriptor.future_tokens = 4157;
+    var dense: GraphPhase = undefined;
+    try dense.initInto(descriptor);
+    try dense.declareAttentionScratch(false);
+    const scratch = dense.attention_scratch.?;
+    try std.testing.expectEqual(@as(usize, 2), scratch.tail_rows);
+    try std.testing.expectEqual(scratch.full.bytes, dense.storage_layout.attention_workspace.?.bytes);
+    try std.testing.expectError(error.InvalidExecutionPlan, scratch.forPacket(16, 4029, scratch.geometry));
+    descriptor.attention_first_rows = 15;
+    try std.testing.expectError(error.InvalidShape, descriptor.dispatchCounts());
+    descriptor.attention_first_rows = null;
     for ([_]usize{ 65, 98 }) |rows| {
         descriptor.rows = rows;
         descriptor.positions = positions[0 .. rows * 3];

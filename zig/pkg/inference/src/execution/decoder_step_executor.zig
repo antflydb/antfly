@@ -856,7 +856,7 @@ pub const Executor = struct {
                 key.len += 1;
             }
         };
-        const Info = struct { max_future: usize, minimum_remaining_tokens: usize, attention_count: usize, recurrent_page_key_start: usize, attention_page_key_start: usize };
+        const Info = struct { attention_first_rows: usize, block_counts: [128]usize, max_future: usize, minimum_remaining_tokens: usize, attention_count: usize, recurrent_page_key_start: usize, attention_page_key_start: usize };
         fn decline(code: *CudaGraphDecline, value: CudaGraphDecline) ?Info {
             code.* = value;
             return null;
@@ -890,7 +890,7 @@ pub const Executor = struct {
             if (page_size == 0) return decline(decline_code, .context_or_page_capacity);
             if (!C.lightOnGraphKvBackingAvailable(self.context.cb, storage)) return decline(decline_code, .missing_kv_binding);
             var future: [graph.max_rows]usize = undefined;
-            var minimum_packet_blocks: usize = 0;
+            var block_counts: [graph.max_rows]usize = @splat(0);
             var max_future: usize = 0;
             var minimum_remaining_tokens: usize = std.math.maxInt(usize);
             for (claimed, items, 0..) |item, mixed, i| {
@@ -904,19 +904,26 @@ pub const Executor = struct {
                 const remaining = work.remaining_tokens;
                 minimum_remaining_tokens = @min(minimum_remaining_tokens, remaining);
                 future[i] = try std.math.add(usize, item.total_sequence_len, remaining);
-                if (future[i] > attention.max_native_context_tokens) return decline(decline_code, .context_or_page_capacity);
+            }
+            // Keep the full stable key for requests that already fit. Only
+            // oversubscribed packets need to rebind at bounded intervals.
+            var packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
+            const bounded = packets == null or packets.?.first != @min(items.len, attention.max_packet_rows);
+            if (bounded) {
+                minimum_remaining_tokens = graph.replayHorizon(minimum_remaining_tokens);
+                for (claimed, 0..) |item, i| future[i] = try std.math.add(usize, item.total_sequence_len, minimum_remaining_tokens);
+                packets = attention.graphPackets(future[0..items.len], page_size, block_counts[0..items.len]);
+                if (packets == null) return decline(decline_code, .context_or_page_capacity);
+            }
+            for (items, 0..) |mixed, i| {
                 if (storage.storage.config.sliding_window_size) |window|
                     if (future[i] > window) return decline(decline_code, .context_or_page_capacity);
-                // Reject a packet that cannot fit before growing either KV owner.
-                if (i % attention.max_packet_rows == 0) minimum_packet_blocks = 0;
                 const sequence = mixed.state.sequence_id.?;
                 const owned = pageBindings(manager, storage, sequence, decline_code) orelse return null;
+                if (owned.device_capacity_limit_tokens != 0 and future[i] > owned.device_capacity_limit_tokens)
+                    return decline(decline_code, .context_or_page_capacity);
                 if (!reserve and try manager.reservedTokenCapacity(sequence) < future[i])
                     return decline(decline_code, .context_or_page_capacity);
-                const existing = try std.math.add(usize, owned.block_table.blocks.items.len, owned.reserved_tail_blocks.items.len);
-                const required = @max(existing, try std.math.divCeil(usize, future[i], page_size));
-                if (required > attention.max_blocks - minimum_packet_blocks) return decline(decline_code, .context_or_page_capacity);
-                minimum_packet_blocks += required;
                 max_future = @max(max_future, future[i]);
             }
             if (reserve) {
@@ -929,6 +936,7 @@ pub const Executor = struct {
             const head_pointer = C.lightOnGraphWeightPointer(self.context.cb, head) orelse return decline(decline_code, .unstable_weight_or_workspace);
             try key.add(self.lighton_cuda_execution_id);
             try key.add(claimed.len);
+            try key.add(packets.?.first);
             try key.add(self.context.gpt_config.hidden_size);
             try key.add(self.context.gpt_config.vocab_size);
             try key.add(embedding_pointer);
@@ -966,46 +974,48 @@ pub const Executor = struct {
                     try key.add(state.history[1].ptr);
                 }
             }
-            // Reserve only the originally authorized remaining generation budget.
-            // This adds physical capacity without making a future token visible.
-            // Each captured launch snapshots a bounded flat block table, so long
-            // pages share its capacity instead of each being capped at 64 blocks.
-            const packet_rows = attention.max_packet_rows;
-            var packet_blocks: usize = 0;
+            // Reserve only the graph-visible prefix, independent of longer
+            // user-authorized storage. Eager fallback must still be able to
+            // append past this particular replay horizon.
+            const physical_key_words = try std.math.add(usize, try std.math.mul(usize, attention_count, 3), 1);
+            var required_words = physical_key_words;
+            for (block_counts[0..items.len]) |count| required_words = try std.math.add(usize, required_words, 3 + count);
+            if (required_words > key.words.len - key.len) return decline(decline_code, .context_or_page_capacity);
             var physical_tokens: usize = 0;
             const attention_page_key_start = key.len;
             for (items, 0..) |item, i| {
-                if (i % packet_rows == 0) packet_blocks = 0;
-                const state = item.state;
-                const sequence = state.sequence_id.?;
+                const sequence = item.state.sequence_id.?;
+                const owned_sequence = try storage.sequenceMut(sequence);
                 if (reserve) {
                     try manager.reserveTokenCapacity(sequence, future[i]);
-                    try storage.reserveDeviceTokenCapacity(sequence, future[i], future[i]);
+                    if (!bounded and owned_sequence.device_capacity_limit_tokens == 0)
+                        try storage.reserveDeviceTokenCapacity(sequence, future[i], future[i])
+                    else
+                        try storage.reserveTokenCapacity(sequence, future[i]);
                 }
-                const owned_sequence = try storage.sequenceMut(sequence);
                 const spans = [_][]const u32{
                     owned_sequence.block_table.blocks.items,
                     owned_sequence.reserved_tail_blocks.items,
                 };
-                const block_count = try std.math.add(usize, spans[0].len, spans[1].len);
-                const required_blocks = try std.math.divCeil(usize, future[i], page_size);
-                if (block_count < required_blocks) return decline(decline_code, .context_or_page_capacity);
-                const packet_limit = attention.max_blocks;
-                if (block_count == 0 or block_count > packet_limit - packet_blocks) return decline(decline_code, .context_or_page_capacity);
-                if (key.len > key.words.len - 3 or block_count > key.words.len - key.len - 3) return decline(decline_code, .context_or_page_capacity);
-                packet_blocks += block_count;
+                const count = block_counts[i];
+                if (try std.math.add(usize, spans[0].len, spans[1].len) < count) return decline(decline_code, .context_or_page_capacity);
                 try key.add(sequence);
                 try key.add(future[i]);
-                try key.add(block_count);
-                const capacity = try @import("../runtime/kv/block.zig").physicalTokenCapacity(&spans, required_blocks, page_size);
+                try key.add(count);
+                const capacity = try @import("../runtime/kv/block.zig").physicalTokenCapacity(&spans, count, page_size);
                 physical_tokens = @max(physical_tokens, capacity);
-                for (spans) |span| for (span) |block| try key.add(block);
+                var remaining_blocks = count;
+                for (spans) |span| {
+                    const prefix = span[0..@min(span.len, remaining_blocks)];
+                    for (prefix) |block| try key.add(block);
+                    remaining_blocks -= prefix.len;
+                }
             }
             var kv_words: [193]u64 = undefined;
             const kv_count = (try C.lightOnGraphKvWords(self.context.cb, storage, items[0].state.sequence_id.?, max_future, physical_tokens, attention_layers[0..attention_count], &kv_words)) orelse
                 return decline(decline_code, .unbacked_kv_pages);
             for (kv_words[0..kv_count]) |word| try key.add(word);
-            return .{ .max_future = max_future, .minimum_remaining_tokens = minimum_remaining_tokens, .attention_count = attention_count, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start };
+            return .{ .attention_first_rows = packets.?.first, .block_counts = block_counts, .max_future = max_future, .minimum_remaining_tokens = minimum_remaining_tokens, .attention_count = attention_count, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start };
         }
     };
 
@@ -1080,7 +1090,7 @@ pub const Executor = struct {
         if (attention_page_key_start != null) {
             for (items, attention_tokens[0..items.len]) |item, *tokens| tokens.* = @intCast(item.kv_sequence_len);
         }
-        const descriptor = graph_owner.Descriptor{ .epoch = self.lighton_cuda_execution_id, .key = key.words[0..key.len], .positions = position_snapshot[0..positions.len], .sequences = sequence_snapshot[0..items.len], .rows = claimed.len, .hidden = self.context.gpt_config.hidden_size, .vocab = self.context.gpt_config.vocab_size, .future_tokens = max_future, .minimum_remaining_tokens = recipe.minimum_remaining_tokens, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start, .reserve_rebind_key = attention_page_key_start != null and recurrent_page_key_start != null and platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND"), .attention_page_size = storage.storage.config.page_size_tokens, .attention_tokens = if (attention_page_key_start != null) attention_tokens[0..items.len] else &.{}, .head_storage = head_storage, .attention_q_gate = config.qwen35_attn_output_gate, .norm_weight_offset = config.norm_weight_offset, .attention_geometry = .{ .heads = self.context.gpt_config.num_attention_heads, .kv_heads = self.context.gpt_config.effectiveKVHeads(), .dim = self.context.gpt_config.headDim() }, .recurrent_heads = .{ .key = self.context.gpt_config.qwen35_linear_num_key_heads, .value = self.context.gpt_config.qwen35_linear_num_value_heads }, .recurrent_projection_widths = .{ 2 * recurrent_key_width + recurrent_value_width, recurrent_value_width, config.qwen35_linear_num_value_heads, config.qwen35_linear_num_value_heads }, .attention_layers = attention_count, .recurrent_layers = self.context.gpt_config.num_hidden_layers - attention_count, .ffn_intermediate = ffn_intermediate };
+        const descriptor = graph_owner.Descriptor{ .epoch = self.lighton_cuda_execution_id, .key = key.words[0..key.len], .positions = position_snapshot[0..positions.len], .sequences = sequence_snapshot[0..items.len], .rows = claimed.len, .hidden = self.context.gpt_config.hidden_size, .vocab = self.context.gpt_config.vocab_size, .future_tokens = max_future, .attention_first_rows = recipe.attention_first_rows, .minimum_remaining_tokens = recipe.minimum_remaining_tokens, .recurrent_page_key_start = recurrent_page_key_start, .attention_page_key_start = attention_page_key_start, .reserve_rebind_key = attention_page_key_start != null and recurrent_page_key_start != null and platform.env.getenvBool("ANTFLY_CUDA_LIGHTON_GRAPH_REBIND"), .attention_page_size = storage.storage.config.page_size_tokens, .attention_tokens = if (attention_page_key_start != null) attention_tokens[0..items.len] else &.{}, .head_storage = head_storage, .attention_q_gate = config.qwen35_attn_output_gate, .norm_weight_offset = config.norm_weight_offset, .attention_geometry = .{ .heads = self.context.gpt_config.num_attention_heads, .kv_heads = self.context.gpt_config.effectiveKVHeads(), .dim = self.context.gpt_config.headDim() }, .recurrent_heads = .{ .key = self.context.gpt_config.qwen35_linear_num_key_heads, .value = self.context.gpt_config.qwen35_linear_num_value_heads }, .recurrent_projection_widths = .{ 2 * recurrent_key_width + recurrent_value_width, recurrent_value_width, config.qwen35_linear_num_value_heads, config.qwen35_linear_num_value_heads }, .attention_layers = attention_count, .recurrent_layers = self.context.gpt_config.num_hidden_layers - attention_count, .ffn_intermediate = ffn_intermediate };
         var funding_phase: graph_owner.GraphPhase = undefined;
         try funding_phase.initInto(descriptor);
         defer funding_phase.close(.{ .boundary = self.context.cleanupEpoch() }) catch platform.inference_process_supervisor.restartWorker();
@@ -1188,7 +1198,12 @@ pub const Executor = struct {
             try render.advanceCpu();
             try self.context.cb.checkExecutionControl();
         }
-        try graph.run(&render, Render.run);
+        {
+            const owner = &graph.compute.bounded_decode_graph;
+            owner.capture_block_counts = recipe.block_counts[0..items.len];
+            defer owner.capture_block_counts = &.{};
+            try graph.run(&render, Render.run);
+        }
         graph.noteKvTokens(storage, render.max_tokens);
         try graph.read(&burst, first, second);
         try self.context.cb.checkExecutionControl();

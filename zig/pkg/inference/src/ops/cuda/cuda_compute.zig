@@ -3801,12 +3801,13 @@ pub const CudaCompute = struct {
         const start = descriptor.attention_page_key_start orelse return;
         const table = self.bounded_decode_graph.attentionPageTables() orelse return error.InvalidExecutionPlan;
         const attention = @import("paged_attention_bf16.zig");
+        const splits = try descriptor.attentionPackets();
         var tables: [2]attention.PageTable = undefined;
         var packets: usize = 0;
         var cursor = start;
         var row: usize = 0;
         while (row < descriptor.rows) {
-            const rows = @min(descriptor.rows - row, attention.max_packet_rows);
+            const rows = splits.at(packets);
             var params: attention.Params = .{ .items = @intCast(rows), .page_size = page_size };
             for (0..rows) |index| {
                 if (cursor > descriptor.key.len or descriptor.key.len - cursor < 3) return error.InvalidExecutionPlan;
@@ -4629,7 +4630,7 @@ pub const CudaCompute = struct {
         const vendor = self.currentGraphVendorWorkspace() orelse return error.PreparedCachePlanChanged;
         if (!std.meta.eql(vendor, graph_phase.vendor_workspace)) return error.PreparedCachePlanChanged;
         const descriptor = graph_phase.descriptor;
-        if (graph_phase.expected_compute != @intFromPtr(self) or descriptor.epoch != epoch or descriptor.rows != rows or descriptor.hidden != hidden or descriptor.vocab != vocab or descriptor.future_tokens != future_tokens or descriptor.minimum_remaining_tokens != expected.minimum_remaining_tokens or descriptor.recurrent_page_key_start != expected.recurrent_page_key_start or descriptor.attention_page_key_start != expected.attention_page_key_start or descriptor.reserve_rebind_key != expected.reserve_rebind_key or descriptor.attention_page_size != expected.attention_page_size or !std.mem.eql(u32, descriptor.attention_tokens, expected.attention_tokens) or !std.meta.eql(descriptor.attention_geometry, expected.attention_geometry) or !std.meta.eql(descriptor.recurrent_heads, expected.recurrent_heads) or !std.meta.eql(descriptor.recurrent_projection_widths, expected.recurrent_projection_widths) or descriptor.attention_layers != expected.attention_layers or descriptor.recurrent_layers != expected.recurrent_layers or descriptor.ffn_intermediate != expected.ffn_intermediate or descriptor.attention_q_gate != expected.attention_q_gate or descriptor.norm_weight_offset != expected.norm_weight_offset or !std.meta.eql(descriptor.head_storage, expected.head_storage) or !std.mem.eql(u64, descriptor.key, key) or !std.mem.eql(u32, descriptor.positions, positions) or !std.mem.eql(u64, descriptor.sequences, expected.sequences)) return error.PreparedCachePlanChanged;
+        if (graph_phase.expected_compute != @intFromPtr(self) or descriptor.epoch != epoch or descriptor.rows != rows or descriptor.hidden != hidden or descriptor.vocab != vocab or descriptor.future_tokens != future_tokens or descriptor.minimum_remaining_tokens != expected.minimum_remaining_tokens or descriptor.attention_first_rows != expected.attention_first_rows or descriptor.recurrent_page_key_start != expected.recurrent_page_key_start or descriptor.attention_page_key_start != expected.attention_page_key_start or descriptor.reserve_rebind_key != expected.reserve_rebind_key or descriptor.attention_page_size != expected.attention_page_size or !std.mem.eql(u32, descriptor.attention_tokens, expected.attention_tokens) or !std.meta.eql(descriptor.attention_geometry, expected.attention_geometry) or !std.meta.eql(descriptor.recurrent_heads, expected.recurrent_heads) or !std.meta.eql(descriptor.recurrent_projection_widths, expected.recurrent_projection_widths) or descriptor.attention_layers != expected.attention_layers or descriptor.recurrent_layers != expected.recurrent_layers or descriptor.ffn_intermediate != expected.ffn_intermediate or descriptor.attention_q_gate != expected.attention_q_gate or descriptor.norm_weight_offset != expected.norm_weight_offset or !std.meta.eql(descriptor.head_storage, expected.head_storage) or !std.mem.eql(u64, descriptor.key, key) or !std.mem.eql(u32, descriptor.positions, positions) or !std.mem.eql(u64, descriptor.sequences, expected.sequences)) return error.PreparedCachePlanChanged;
         const owner = &self.bounded_decode_graph;
         while (!owner.mutex.tryLock()) std.atomic.spinLoopHint();
         var claimed = false;
@@ -34967,6 +34968,29 @@ pub fn tryCapturedPackedAttentionInto(cb: *const ops.ComputeBackend, q: CT, k: C
     const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
     if (!self.bounded_decode_graph.active) return false;
     const views = attention.kv_batch orelse return false;
+    if (row_offset != 0) return error.InvalidExecutionPlan;
+    try runCapturedAttentionPackets(self, q, k, v, attention, views, heads, kv_heads, dim, parent);
+    return true;
+}
+
+/// Both the ordinary [batch,1] and packed [1,rows] graph renderers submit
+/// into the same admitted output. A partial submission can only abort the
+/// graph; an eager retry would duplicate an already submitted KV suffix.
+fn runCapturedAttentionPackets(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, parent: CT) !void {
+    const owner = &self.bounded_decode_graph;
+    const scratch = owner.attention_scratch orelse return error.InvalidExecutionPlan;
+    if (!owner.active or owner.rows != views.len or scratch.full_rows + scratch.tail_rows != views.len)
+        return error.InvalidExecutionPlan;
+    var offset: usize = 0;
+    for ([_]usize{ scratch.full_rows, scratch.tail_rows }) |rows| {
+        if (rows == 0) continue;
+        if (!try tryPackedAttentionPacketInto(self, q, k, v, attention, views[offset..][0..rows], heads, kv_heads, dim, parent, offset))
+            return error.InvalidExecutionPlan;
+        offset += rows;
+    }
+}
+
+fn tryPackedAttentionPacketInto(self: *CudaCompute, q: CT, k: CT, v: CT, attention: ops.AttentionContext, views: []const ops.KvBatchView, heads: usize, kv_heads: usize, dim: usize, parent: CT, row_offset: usize) !bool {
     const width = try checkedMul(heads, dim);
     const kv_width = try checkedMul(kv_heads, dim);
     var query_shape = [_]i64{ @intCast(views.len), @intCast(width) };
@@ -35056,6 +35080,13 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
     const vt = tensorFromCt(v);
     if (qt.buffer.len < views.len * width * 4 or kt.buffer.len < views.len * kv_width * 4 or vt.buffer.len < views.len * kv_width * 4) return error.InvalidShape;
     var params = module.Params{ .q = qt.buffer.ptr, .items = @intCast(views.len), .heads = @intCast(heads), .kv_heads = @intCast(kv_heads), .page_size = storage.storage.config.page_size_tokens, .row_values = @intCast(kv_width) };
+    const owner = &self.bounded_decode_graph;
+    const capture_row: ?usize = if (owner.active and owner.capture_block_counts.len != 0) row: {
+        if (owner.capture_block_counts.len != owner.sequence_count) return error.InvalidExecutionPlan;
+        const first = std.mem.indexOfScalar(u64, owner.sequences[0..owner.sequence_count], views[0].kv_cache.sequence_id) orelse return error.InvalidExecutionPlan;
+        if (views.len > owner.sequence_count - first) return error.InvalidExecutionPlan;
+        break :row first;
+    } else null;
     var max_tokens: usize = 0;
     for (views, 0..) |view, i| {
         if (view.kv_storage != storage or (view.kv_cache.kv_storage != null and view.kv_cache.kv_storage != storage)) return null;
@@ -35068,7 +35099,10 @@ fn tryLightOnBatchedAttention(self: *CudaCompute, q: CT, k: CT, v: CT, attention
         // the same block IDs. Read the authoritative table used by KV writes;
         // copy it now because the storage helper reuses one scratch array.
         const blocks = try storage.logicalBlocksWithReservations(view.kv_cache.sequence_id);
-        const count = if (self.bounded_decode_graph.active)
+        const count = if (capture_row) |first| bound: {
+            if (owner.sequences[first + i] != view.kv_cache.sequence_id) return error.InvalidExecutionPlan;
+            break :bound owner.capture_block_counts[first + i];
+        } else if (owner.active)
             blocks.len
         else
             std.math.divCeil(usize, tokens, params.page_size) catch return error.InvalidPagedKvState;
@@ -35285,6 +35319,38 @@ fn tryPagedDenseInto(self: *CudaCompute, q_ct: CT, k_ct: CT, v_ct: CT, attention
     return true;
 }
 
+/// Check the entire cohort before the first packet writes KV. The storage
+/// owner proves each mutable tail is private across packet boundaries.
+fn planEagerAttentionPackets(self: *CudaCompute, views: []const ops.KvBatchView, attention: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize, counts: []usize) !bool {
+    const module = @import("paged_attention_bf16.zig");
+    if (!self.lighton_attention_enabled or self.capability_profile != .lightonocr3 or self.bounded_decode_graph.active or
+        self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or
+        views.len < 3 or views.len > counts.len or attention.query_sequence_len != 1 or attention.skip_kv_write or
+        attention.sliding_window != 0 or attention.attention_sink.hasMetadata() or
+        !module.packetSupported(self.ctx.info.compute_major, self.ctx.info.driver_version) or !module.geometrySupported(heads, kv_heads, dim)) return false;
+    const storage = views[0].kv_storage orelse return false;
+    const page_size = storage.storage.config.page_size_tokens;
+    if (page_size == 0 or storage.storage.config.dtype != .f16 or !storage.storage.hasCanonicalHostBlockOwnership()) return false;
+    const hook = storage.device_write_hook orelse return false;
+    if (hook.vtable != &CudaKvDeviceStorage.hook_vtable) return false;
+    const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+    if (owner.compute != self) return false;
+    for (views, 0..) |view, i| {
+        const tokens = view.per_item_kv_len orelse attention.kv_sequence_len;
+        if (view.kv_storage != storage or (view.kv_cache.kv_storage != null and view.kv_cache.kv_storage != storage) or
+            (view.per_item_query_len orelse 1) != 1 or (view.per_item_kv_position_offset orelse attention.kv_position_offset) != 0 or
+            tokens == 0 or tokens != (view.per_item_total_len orelse attention.total_sequence_len)) return false;
+        for (views[0..i]) |prior| if (prior.kv_cache.sequence_id == view.kv_cache.sequence_id) return error.InvalidPagedKvBatch;
+        const table = storage.blockTable(view.kv_cache.sequence_id) orelse return false;
+        const blocks = try std.math.divCeil(usize, tokens, page_size);
+        if (blocks > table.blocks.items.len or blocks <= table.shared_prefix_blocks) return false;
+        const tail = storage.storage.blockInfo(table.blocks.items[blocks - 1]) orelse return false;
+        if (tail.refcount != 1) return false;
+        counts[i] = blocks;
+    }
+    return module.livePacketRows(counts[0..views.len]) < views.len;
+}
+
 fn gqaPagedAttentionBatchWithDeviceKv(
     self: *CudaCompute,
     q_ct: CT,
@@ -35334,16 +35400,45 @@ fn gqaPagedAttentionBatchWithDeviceKv(
         }
     }
 
+    if (self.bounded_decode_graph.active) {
+        const layout = self.bounded_decode_graph.attention_scratch orelse return error.InvalidExecutionPlan;
+        if (layout.tail_rows != 0) {
+            const destination = try self.bounded_decode_graph.bindLayerOutput(.attention, batch, h_q);
+            const parent = try self.graphLayerOutputTensor(destination, batch, h_q);
+            errdefer freeTensor(self, parent);
+            try runCapturedAttentionPackets(self, q_ct, k_ct, v_ct, attention, kv_batch, num_heads, num_kv_heads, head_dim, parent);
+            return parent;
+        }
+    }
     if (try tryLightOnBatchedAttention(self, q_ct, k_ct, v_ct, attention, kv_batch, num_heads, num_kv_heads, head_dim, null)) |result| return result;
 
+    const packet = @import("paged_attention_bf16.zig");
+    var counts: [2 * packet.max_packet_rows]usize = undefined;
+    const partition = try planEagerAttentionPackets(self, kv_batch, attention, num_heads, num_kv_heads, head_dim, &counts);
     const output_count = try checkedMul(q_rows, h_q);
     const output_shape = try dupeShape(self.allocator, q_tensor.shape);
     errdefer self.allocator.free(output_shape);
     var output = try allocDeviceBuffer(self, try checkedMul(output_count, @sizeOf(f32)));
     errdefer releaseDeviceBuffer(self, &output);
-    try self.kernels.launchFillF32(&self.ctx, output, output_count, 0.0);
+    if (!partition) try self.kernels.launchFillF32(&self.ctx, output, output_count, 0.0);
 
-    for (kv_batch, 0..) |view, batch_index| {
+    var packed_rows: usize = 0;
+    var fallback_until: usize = 0;
+    var batch_index: usize = 0;
+    while (batch_index < batch) : (batch_index += 1) {
+        if (partition and batch_index == fallback_until) {
+            const rows = packet.livePacketRows(counts[batch_index..batch]);
+            fallback_until = batch_index + rows;
+            if (rows > 1) {
+                var parent = CudaTensor{ .buffer = output, .dtype = .f32, .shape = output_shape, .elem_count = output_count, .owns_buffer = false };
+                if (try tryPackedAttentionPacketInto(self, q_ct, k_ct, v_ct, attention, kv_batch[batch_index..fallback_until], num_heads, num_kv_heads, head_dim, &parent, batch_index)) {
+                    packed_rows += rows;
+                    batch_index = fallback_until - 1;
+                    continue;
+                }
+            }
+        }
+        const view = kv_batch[batch_index];
         const item_q_len = view.per_item_query_len orelse max_q_len;
         const item_total_len = view.per_item_total_len orelse attention.total_sequence_len;
         const item_kv_len = view.per_item_kv_len orelse attention.kv_sequence_len;
@@ -35417,9 +35512,11 @@ fn gqaPagedAttentionBatchWithDeviceKv(
         try copyFromDeviceTracked(self, dst, item_output_tensor.buffer, byte_len);
     }
 
-    self.stats.device_kv_batch_steps += 1;
-    self.stats.device_kv_batch_items += batch;
-    self.stats.device_kv_successes += 1;
+    if (batch > packed_rows) {
+        self.stats.device_kv_batch_steps += 1;
+        self.stats.device_kv_batch_items += batch - packed_rows;
+        self.stats.device_kv_successes += 1;
+    }
     return createTensor(self, output, output_shape, output_count);
 }
 fn requireUncapturedDenseCross(self: *CudaCompute) !void {
@@ -45636,6 +45733,84 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings and validates b
     }
 }
 
+test "CUDA eager paged attention splits an oversubscribed block table and updates every suffix" {
+    if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    if (!@import("paged_attention_bf16.zig").packetSupported(compute.ctx.info.compute_major, compute.ctx.info.driver_version)) return error.SkipZigTest;
+    compute.capability_profile = .lightonocr3;
+    compute.lighton_batched_kv_write_enabled = true;
+    const cb = compute.computeBackend();
+    var manager = @import("../../runtime/kv/manager.zig").KvManager.init(a);
+    defer manager.deinit();
+    // One-token pages exercise the production 4096-word packet boundary
+    // with only four rows and a few MiB of actual KV on each test arm.
+    const rows = 4;
+    const tokens = 1025;
+    const width = 8 * 256;
+    const kv_width = 2 * 256;
+    var storage = try kv_storage_runtime.KvStorageRuntime.init(a, .{
+        .backend = .cuda,
+        .dtype = .f16,
+        .page_size_tokens = 1,
+        .num_layers_packed = 1,
+        .num_kv_heads = 2,
+        .head_dim = 256,
+        .store_cpu_bytes = false,
+    });
+    defer storage.deinit();
+    try cb.provisionKvDeviceWriteHook(&storage);
+    const zeroes = try a.alloc(f32, (tokens - 1) * kv_width);
+    defer a.free(zeroes);
+    @memset(zeroes, 0);
+    const prefix = try cb.fromFloat32Shape(zeroes, &.{ tokens - 1, kv_width });
+    defer cb.free(prefix);
+    const ref = kv_storage_runtime.DeviceKvRef{ .handle = @ptrFromInt(tensorFromCt(prefix).buffer.ptr), .byte_offset = 0, .byte_len = zeroes.len * 4 };
+    var views: [rows]ops.KvBatchView = undefined;
+    for (&views) |*view| {
+        const seq = try storage.attachSequence(0);
+        try storage.appendTokens(seq, tokens);
+        try storage.writeLayerKvSuffixDevice(.{ .sequence_id = seq, .layer_index = 0, .total_token_count = tokens - 1, .suffix_token_count = tokens - 1, .position_offset = 0, .num_kv_heads = 2, .head_dim = 256 }, ref, ref);
+        const table = storage.blockTable(seq).?;
+        view.* = .{ .kv_cache = .{ .sequence_id = seq, .pool_id = 0, .logical_block_count = table.len(), .tail_tokens = table.tail_tokens, .logical_blocks = table.blocks.items, .kv_storage = &storage }, .kv_manager = &manager, .kv_storage = &storage };
+    }
+    const q = try cb.fromFloat32Shape(zeroes[0 .. rows * width], &.{ rows, width });
+    defer cb.free(q);
+    const k = try cb.fromFloat32Shape(zeroes[0 .. rows * kv_width], &.{ rows, kv_width });
+    defer cb.free(k);
+    var attention = ops.AttentionContext{ .mode = .paged_decode, .total_sequence_len = tokens, .query_sequence_len = 1, .kv_sequence_len = tokens, .kv_batch = &views };
+    for ([_]f32{ 1, -4 }) |scale| {
+        var values: [rows * kv_width]f32 = undefined;
+        for (0..rows) |row| @memset(values[row * kv_width ..][0..kv_width], scale * @as(f32, @floatFromInt(row + 1)));
+        const v = try cb.fromFloat32Shape(&values, &.{ rows, kv_width });
+        defer cb.free(v);
+        compute.lighton_attention_enabled = true;
+        const before = compute.lighton_attention.calls;
+        const actual = try cb.gqaPagedAttention(q, k, v, null, attention, rows, 8, 2, 256);
+        defer cb.free(actual);
+        try std.testing.expectEqual(before + 2, compute.lighton_attention.calls);
+        const got = try cb.toFloat32(actual, a);
+        defer a.free(got);
+        compute.lighton_attention_enabled = false;
+        const reference = try cb.gqaPagedAttention(q, k, v, null, attention, rows, 8, 2, 256);
+        defer cb.free(reference);
+        const gold = try cb.toFloat32(reference, a);
+        defer a.free(gold);
+        for (got, gold, 0..) |value, expected, i| {
+            try std.testing.expectApproxEqAbs(expected, value, 2e-6);
+            try std.testing.expectApproxEqAbs(values[(i / width) * kv_width] / tokens, value, 2e-6);
+        }
+    }
+    compute.lighton_attention_enabled = true;
+    var duplicate = views;
+    duplicate[3] = views[0];
+    attention.kv_batch = &duplicate;
+    const writes = compute.stats.device_kv_writes;
+    try std.testing.expectError(error.InvalidPagedKvBatch, cb.gqaPagedAttention(q, k, k, null, attention, rows, 8, 2, 256));
+    try std.testing.expectEqual(writes, compute.stats.device_kv_writes);
+}
+
 test "LightOnOCR3 CUDA batched attention preserves page bindings across captured full and tail packets" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
@@ -45646,40 +45821,58 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings across captured
     defer compute.deinit();
     const module = @import("paged_attention_bf16.zig");
     if (!module.packetSupported(compute.ctx.info.compute_major, compute.ctx.info.driver_version)) return error.SkipZigTest;
-    const full = module.max_packet_rows;
-    const rows = full + 3;
+    try checkCapturedAttentionPackets(&compute, module.max_packet_rows + 3, 1, 1, 1);
+    try checkCapturedAttentionPackets(&compute, 16, 4029, 4029 + 128, 16);
+}
+
+fn checkCapturedAttentionPackets(compute: *CudaCompute, rows: usize, tokens: usize, horizon: usize, page_size: u32) !void {
+    const a = std.testing.allocator;
+    const module = @import("paged_attention_bf16.zig");
+    var ends: [2 * module.max_packet_rows]usize = undefined;
+    @memset(ends[0..rows], horizon);
+    var counts: [2 * module.max_packet_rows]usize = undefined;
+    const packets = module.graphPackets(ends[0..rows], page_size, counts[0..rows]).?;
+    try std.testing.expectEqual(@as(usize, 2), packets.count());
     const width = 8 * 256;
     const kv_width = 2 * 256;
-    const scratch = try module.DecodeScratch.init(rows, 1, .{ .heads = 8, .kv_heads = 2, .dim = 256 }, false);
-    var workspace = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, scratch.full.bytes);
+    const scratch = try module.DecodeScratch.initPackets(packets, horizon, .{ .heads = 8, .kv_heads = 2, .dim = 256 }, false);
+    var workspace = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, @max(scratch.full.bytes, scratch.tail.?.bytes));
     defer workspace.free(&compute.ctx);
     const cb = compute.computeBackend();
     const input = try a.alloc(f32, rows * width);
     defer a.free(input);
     @memset(input, 0);
-    const q = try cb.fromFloat32Shape(input, &.{ rows, width });
+    const q = try cb.fromFloat32Shape(input, &.{ @intCast(rows), width });
     defer cb.free(q);
-    const k = try cb.fromFloat32Shape(input[0 .. rows * kv_width], &.{ rows, kv_width });
+    const k = try cb.fromFloat32Shape(input[0 .. rows * kv_width], &.{ @intCast(rows), kv_width });
     defer cb.free(k);
     for (0..rows) |row| @memset(input[row * kv_width ..][0..kv_width], @floatFromInt(row + 1));
-    const v = try cb.fromFloat32Shape(input[0 .. rows * kv_width], &.{ rows, kv_width });
+    const v = try cb.fromFloat32Shape(input[0 .. rows * kv_width], &.{ @intCast(rows), kv_width });
     defer cb.free(v);
     @memset(input, -19);
-    const output = try cb.fromFloat32Shape(input, &.{ rows, width });
+    const output = try cb.fromFloat32Shape(input, &.{ @intCast(rows), width });
     defer cb.free(output);
-    var key_cache = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * kv_width * @sizeOf(u16));
+    // All completed prefix pages can share a read-only zero page; every
+    // possible suffix through the declared horizon has its own backing.
+    const active_block = (tokens - 1) / page_size;
+    const private_blocks = counts[0] - active_block;
+    const capacity = (1 + rows * private_blocks) * page_size;
+    var key_cache = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, capacity * kv_width * @sizeOf(u16));
     defer key_cache.free(&compute.ctx);
-    var value_cache = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, rows * kv_width * @sizeOf(u16));
+    var value_cache = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, key_cache.len);
     defer value_cache.free(&compute.ctx);
+    try compute.kernels.launchFillF32(&compute.ctx, key_cache, key_cache.len / 4, 0);
+    try compute.kernels.launchFillF32(&compute.ctx, value_cache, value_cache.len / 4, 0);
     try compute.lighton_attention.init(&compute.ctx);
     try compute.ctx.synchronize();
 
     var recorded = blk: {
         try graph_mod.beginCapture(&compute.ctx);
         errdefer if (compute.ctx.debug_graph_capture_active) graph_mod.discardRecording(&compute.ctx);
-        for ([_]usize{ 0, full }) |first| {
-            const count = @min(full, rows - first);
-            const layout = try scratch.forPacket(count, 1, scratch.geometry);
+        for (0..packets.count()) |packet| {
+            const first = if (packet == 0) 0 else packets.first;
+            const count = packets.at(packet);
+            const layout = try scratch.forPacket(count, tokens, scratch.geometry);
             const kv_offset = first * kv_width * @sizeOf(f32);
             const output_offset = first * width * @sizeOf(f32);
             var params: module.Params = .{
@@ -45695,11 +45888,17 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings across captured
                 .heads = 8,
                 .kv_heads = 2,
                 .chunks = layout.chunks,
-                .page_size = 1,
+                .page_size = page_size,
                 .row_values = kv_width,
-                .capacity = rows,
+                .capacity = @intCast(capacity),
             };
-            for (0..count) |row| try std.testing.expect(params.appendPage(row, 1, 0, &.{@intCast(first + row)}));
+            var ids: [module.max_blocks]u32 = @splat(0);
+            for (0..count) |row| {
+                const blocks = ids[0..counts[first + row]];
+                for (blocks[active_block..], 0..) |*id, slot| id.* = @intCast(1 + (first + row) * private_blocks + slot);
+                try std.testing.expect(params.appendPage(row, tokens, tokens - 1, blocks));
+            }
+            try std.testing.expect(params.suffixWritesDisjoint(capacity));
             try compute.lighton_attention.writeSuffix(&compute.ctx, &params);
             try compute.lighton_attention.run(&compute.ctx, &params, layout.chunk128);
         }
@@ -45708,13 +45907,13 @@ test "LightOnOCR3 CUDA batched attention preserves page bindings across captured
     defer recorded.deinit(&compute.ctx);
     for (0..2) |replay| {
         for (0..rows) |row| @memset(input[row * kv_width ..][0..kv_width], @floatFromInt(row + 1 + replay));
-        try copyFromHostTracked(&compute, tensorFromCt(v).buffer, std.mem.sliceAsBytes(input[0 .. rows * kv_width]));
+        try copyFromHostTracked(compute, tensorFromCt(v).buffer, std.mem.sliceAsBytes(input[0 .. rows * kv_width]));
         try recorded.launch(&compute.ctx);
         const got = try cb.toFloat32(output, a);
         defer a.free(got);
         for (0..rows) |row| {
             const expected: f32 = @floatFromInt(row + 1 + replay);
-            for (got[row * width ..][0..width]) |value| try std.testing.expectEqual(expected, value);
+            for (got[row * width ..][0..width]) |value| try std.testing.expectApproxEqAbs(expected / @as(f32, @floatFromInt(tokens)), value, 2e-6);
         }
     }
 }

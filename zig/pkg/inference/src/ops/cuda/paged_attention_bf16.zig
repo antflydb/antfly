@@ -66,8 +66,91 @@ pub const ScratchLayout = struct {
     }
 };
 
+/// Split only the paged-attention operation. A single oversized row keeps
+/// its existing scalar path. Avoid stranding a final row when it fits with
+/// its neighbor in a second packet.
+pub fn livePacketRows(block_counts: []const usize) usize {
+    if (block_counts.len == 0) return 0;
+    var used: usize = 0;
+    var rows: usize = 0;
+    for (block_counts[0..@min(max_packet_rows, block_counts.len)]) |blocks| {
+        if (blocks == 0 or blocks > max_blocks - used) break;
+        used += blocks;
+        rows += 1;
+    }
+    if (rows > 2 and block_counts.len - rows == 1 and block_counts[rows] != 0 and
+        block_counts[rows] <= max_blocks - block_counts[rows - 1]) return rows - 1;
+    return @max(1, rows);
+}
+
+test "paged attention partitions on live blocks and keeps a viable last packet" {
+    const full: [max_packet_rows]usize = @splat(max_blocks / max_packet_rows);
+    try std.testing.expectEqual(max_packet_rows, livePacketRows(&full));
+    const over: [max_packet_rows]usize = @splat(max_blocks / max_packet_rows + 1);
+    try std.testing.expectEqual(@as(usize, 62), livePacketRows(&over));
+    try std.testing.expectEqual(@as(usize, 2), livePacketRows(over[62..]));
+    try std.testing.expectEqual(@as(usize, 1), livePacketRows(&.{ max_blocks + 1, 1 }));
+    try std.testing.expectEqual(@as(usize, 2), livePacketRows(&.{ 1, max_blocks - 1, max_blocks }));
+}
+
+/// Every accepted row belongs to one of the existing two parameter-table
+/// slots. Store a single split point; the second packet ends at cohort width.
+pub const PacketRows = struct {
+    first: usize,
+    tail: usize,
+
+    pub fn init(rows: usize, first: usize) error{InvalidShape}!PacketRows {
+        if (first < 2 or first > max_packet_rows or first > rows) return error.InvalidShape;
+        const tail = rows - first;
+        if (tail == 1 or tail > max_packet_rows) return error.InvalidShape;
+        return .{ .first = first, .tail = tail };
+    }
+
+    pub fn count(self: PacketRows) usize {
+        return if (self.tail == 0) 1 else 2;
+    }
+
+    pub fn at(self: PacketRows, packet: usize) usize {
+        std.debug.assert(packet < self.count());
+        return if (packet == 0) self.first else self.tail;
+    }
+};
+
+/// Counts name only the exact logical prefix through the agreed replay end.
+pub fn graphPackets(ends: []const usize, page_size: usize, counts: []usize) ?PacketRows {
+    if (page_size == 0 or ends.len < 2 or ends.len > 2 * max_packet_rows or counts.len != ends.len) return null;
+    for (ends, counts) |end, *count| {
+        if (end == 0 or end > max_native_context_tokens) return null;
+        count.* = (end - 1) / page_size + 1;
+        if (count.* > max_blocks) return null;
+    }
+    const plan = PacketRows.init(ends.len, livePacketRows(counts)) catch return null;
+    if (plan.tail != 0 and livePacketRows(counts[plan.first..]) != plan.tail) return null;
+    return plan;
+}
+
+test "captured packet checks a bounded prefix without enlarging its fixed block table" {
+    var counts: [max_packet_rows]usize = undefined;
+    const dense_requested: [22]usize = @splat(3072);
+    const requested = graphPackets(&dense_requested, 16, counts[0..22]).?;
+    try std.testing.expectEqualDeep(PacketRows{ .first = 20, .tail = 2 }, requested);
+    const dense_horizon: [22]usize = @splat(511 + 128);
+    try std.testing.expectEqual(@as(usize, 1), graphPackets(&dense_horizon, 16, counts[0..22]).?.count());
+    for (counts[0..22]) |count| try std.testing.expectEqual(@as(usize, 40), count);
+    const at_capacity: [max_packet_rows]usize = @splat(1024);
+    try std.testing.expectEqual(@as(usize, 1), graphPackets(&at_capacity, 16, &counts).?.count());
+    var over = at_capacity;
+    over[0] += 1;
+    try std.testing.expectEqualDeep(PacketRows{ .first = 62, .tail = 2 }, graphPackets(&over, 16, &counts).?);
+    const dense: [16]usize = @splat(4029 + 128);
+    try std.testing.expectEqualDeep(PacketRows{ .first = 14, .tail = 2 }, graphPackets(&dense, 16, counts[0..16]).?);
+    const too_many: [32]usize = @splat(8192);
+    try std.testing.expect(graphPackets(&too_many, 16, counts[0..32]) == null);
+    try std.testing.expect(graphPackets(&.{ 65536, 16, 16 }, 16, counts[0..3]) == null);
+}
+
 /// Resolve packet scratch for the entire two-step graph before staging any
-/// inputs. The scheduler splits wide cohorts into 64-row packets and a tail.
+/// inputs. Both packets share one admitted scratch span.
 pub const DecodeScratch = struct {
     pub const Geometry = struct { heads: usize, kv_heads: usize, dim: usize };
 
@@ -79,9 +162,12 @@ pub const DecodeScratch = struct {
     tail: ?ScratchLayout,
 
     pub fn init(rows: usize, tokens: usize, geometry: Geometry, chunk128: bool) !DecodeScratch {
-        if (rows > 2 * max_packet_rows) return error.InvalidShape;
-        const full_rows = @min(rows, max_packet_rows);
-        const tail_rows = rows - full_rows;
+        return initPackets(try PacketRows.init(rows, @min(rows, max_packet_rows)), tokens, geometry, chunk128);
+    }
+
+    pub fn initPackets(packets: PacketRows, tokens: usize, geometry: Geometry, chunk128: bool) !DecodeScratch {
+        const full_rows = packets.first;
+        const tail_rows = packets.tail;
         return .{
             .geometry = geometry,
             .tokens = tokens,
