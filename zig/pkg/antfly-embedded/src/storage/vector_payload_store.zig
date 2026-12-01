@@ -2429,7 +2429,7 @@ pub const Store = struct {
         if (base_shards) |shards| {
             // Searches resolve exact vectors from this base as soon as it is published.
             // Let the kernel reclaim online output under normal memory pressure.
-            base_build = try input.stageDeltasToBaseCancellable(shards, 1024 * 1024, cancellation, if (online) .normal else .cold_sequential);
+            base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
             if (base_build == null) return;
         } else {
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
@@ -4309,6 +4309,7 @@ test "source vector payloads retain online consolidation output for serving" {
         var block_sink: io.AtomicWriteSink.VTable = undefined;
         var normal: usize = 0;
         var cold: usize = 0;
+        var cached: usize = 0;
 
         fn begin(ptr: *anyopaque, allocator: Allocator, path: []const u8) !io.AtomicWriteSink {
             const memory: *lsm.MemoryStorage = @ptrCast(@alignCast(ptr));
@@ -4325,10 +4326,13 @@ test "source vector payloads retain online consolidation output for serving" {
             switch (intent) {
                 .normal => normal += 1,
                 .cold_sequential => cold += 1,
+                .cached_sequential => cached += 1,
             }
         }
     };
 
+    const override = if (@import("builtin").link_libc) std.c.getenv("ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE") else null;
+    const warm_all = if (override) |value| std.mem.eql(u8, std.mem.span(value), "all") else false;
     const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
     defer alloc.free(artifact);
     const ref = try payload.Reference.forArtifact("model", artifact);
@@ -4348,12 +4352,18 @@ test "source vector payloads retain online consolidation output for serving" {
 
         Probe.normal = 0;
         Probe.cold = 0;
+        Probe.cached = 0;
         const stopping = std.atomic.Value(bool).init(false);
         source.requestConsolidation();
         try std.testing.expect(try source.runRequestedConsolidation(&stopping));
         try std.testing.expectEqual(shards, source.opened.store.manifest.?.shard_count);
-        try std.testing.expectEqual(@as(usize, shards), Probe.normal);
-        try std.testing.expect(Probe.cold > 0); // The preceding WAL checkpoint still writes cold deltas.
+        if (warm_all) {
+            try std.testing.expectEqual(@as(usize, shards) + 1, Probe.normal);
+            try std.testing.expectEqual(@as(usize, 0), Probe.cold + Probe.cached);
+        } else {
+            try std.testing.expectEqual(@as(usize, shards), Probe.cached);
+            try std.testing.expectEqual(@as(usize, 1), Probe.cold); // Initial intent for the WAL delta.
+        }
         const resolved = try Store.resolve(&source, alloc, "model", ref);
         defer alloc.free(resolved);
         try std.testing.expectEqualSlices(u8, artifact, resolved);

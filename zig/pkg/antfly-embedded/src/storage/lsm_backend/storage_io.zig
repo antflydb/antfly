@@ -41,7 +41,7 @@ const fallback_cached_native_fds: usize = 64;
 const unlimited_fd_admission_capacity: usize = 1024;
 const fd_cache_shard_count: usize = if (builtin.os.tag == .freestanding) 1 else 16;
 const max_posix_io_chunk: usize = 64 * 1024 * 1024;
-const cold_atomic_writeback_chunk: usize = 64 * 1024 * 1024;
+const atomic_writeback_chunk: usize = 64 * 1024 * 1024;
 
 pub const RuntimeKind = enum {
     threaded,
@@ -165,6 +165,9 @@ pub const AtomicWriteSink = struct {
 pub const AtomicWriteCacheIntent = enum {
     normal,
     cold_sequential,
+    /// Bound dirty output during a sequential build. Keep clean file pages
+    /// available to serving readers without populating backend-managed caches.
+    cached_sequential,
 };
 
 /// Keep the public storage hint independent of Zig's OS-specific constant
@@ -173,7 +176,7 @@ pub const AtomicWriteCacheIntent = enum {
 fn linuxWriteCacheAdvice(intent: AtomicWriteCacheIntent) usize {
     return switch (intent) {
         .normal => std.os.linux.POSIX_FADV.NORMAL,
-        .cold_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
+        .cold_sequential, .cached_sequential => std.os.linux.POSIX_FADV.SEQUENTIAL,
     };
 }
 
@@ -186,6 +189,7 @@ test "Linux write cache advice preserves the fadvise ABI" {
         @as(usize, std.os.linux.POSIX_FADV.SEQUENTIAL),
         linuxWriteCacheAdvice(.cold_sequential),
     );
+    try std.testing.expectEqual(linuxWriteCacheAdvice(.cold_sequential), linuxWriteCacheAdvice(.cached_sequential));
 }
 
 /// A file lease for one-pass maintenance reads. Native implementations use a
@@ -4183,7 +4187,7 @@ const NativeAtomicWriteSink = struct {
     fd: std.posix.fd_t,
     bytes_written: usize = 0,
     cache_intent: AtomicWriteCacheIntent = .normal,
-    last_cold_drain_bytes: usize = 0,
+    last_writeback_bytes: usize = 0,
 
     fn create(allocator: Allocator, path: []const u8, state: *NativeStorageState) !AtomicWriteSink {
         if (builtin.os.tag == .windows or builtin.os.tag == .wasi or builtin.os.tag == .freestanding) {
@@ -4252,39 +4256,30 @@ const NativeAtomicWriteSink = struct {
 
     fn appendSlice(ptr: *anyopaque, bytes: []const u8) !void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
-        if (self.cache_intent != .cold_sequential) {
+        if (self.cache_intent == .normal) {
             try writeAllAtOffset(self.fd, bytes, @intCast(self.bytes_written));
             self.bytes_written += bytes.len;
             return;
         }
 
         // Callers are allowed to hand the sink an entire multi-gigabyte
-        // immutable block.  Chunk here, below that API boundary, so the cache
-        // residency bound cannot accidentally depend on their buffering.
+        // immutable block.  Chunk here, below that API boundary, so the dirty
+        // writeback window cannot accidentally depend on their buffering.
         var consumed: usize = 0;
         while (consumed < bytes.len) {
-            const since_drain = self.bytes_written - self.last_cold_drain_bytes;
-            const until_drain = cold_atomic_writeback_chunk - since_drain;
+            const since_drain = self.bytes_written - self.last_writeback_bytes;
+            const until_drain = atomic_writeback_chunk - since_drain;
             const chunk_len = @min(bytes.len - consumed, until_drain);
             try writeAllAtOffset(self.fd, bytes[consumed..][0..chunk_len], @intCast(self.bytes_written));
             self.bytes_written += chunk_len;
             consumed += chunk_len;
-            try self.drainColdWritebackIfNeeded();
-        }
-    }
-
-    fn drainColdWritebackIfNeeded(self: *NativeAtomicWriteSink) !void {
-        if (self.cache_intent != .cold_sequential or
-            self.bytes_written - self.last_cold_drain_bytes < cold_atomic_writeback_chunk) return;
-
-        // F_NODIRECT lets macOS aggregate writes efficiently, but dirty pages
-        // cannot be discarded until writeback. Bound that dirty window and
-        // make every completed prefix immediately reclaimable instead of
-        // retaining a multi-gigabyte checkpoint or compaction until close.
-        try fs_paths.syncFileFdPortable(self.fd);
-        self.last_cold_drain_bytes = self.bytes_written;
-        if (builtin.os.tag == .linux) {
-            _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_cold_drain_bytes), std.os.linux.POSIX_FADV.DONTNEED);
+            if (self.bytes_written - self.last_writeback_bytes == atomic_writeback_chunk) {
+                try fs_paths.syncFileFdPortable(self.fd);
+                self.last_writeback_bytes = self.bytes_written;
+                if (builtin.os.tag == .linux and self.cache_intent == .cold_sequential) {
+                    _ = std.os.linux.fadvise(self.fd, 0, @intCast(self.last_writeback_bytes), std.os.linux.POSIX_FADV.DONTNEED);
+                }
+            }
         }
     }
 
@@ -4317,7 +4312,7 @@ const NativeAtomicWriteSink = struct {
     fn setCacheIntent(ptr: *anyopaque, intent: AtomicWriteCacheIntent) void {
         const self: *NativeAtomicWriteSink = @ptrCast(@alignCast(ptr));
         self.cache_intent = intent;
-        self.last_cold_drain_bytes = self.bytes_written;
+        self.last_writeback_bytes = self.bytes_written;
         switch (builtin.os.tag) {
             .macos, .ios, .tvos, .watchos, .visionos => {
                 const enabled: usize = if (intent == .cold_sequential) 1 else 0;
@@ -5085,6 +5080,27 @@ test "cold sequential reader capacity preserves output and persistent admission"
     // Capacity four reserves two descriptors for lifetime locks and one for
     // the compaction output, leaving exactly one private input descriptor.
     try std.testing.expectEqual(@as(usize, 1), native.storage().coldSequentialReaderCapacity());
+}
+
+test "native atomic write sink bounds dirty cached sequential output" {
+    if (!supports_posix_fd_cache) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = try TestDirectory.init("storage");
+    defer tmp.cleanup();
+    var native = try NativeStorage.init(alloc, .threaded);
+    defer native.deinit();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = try std.fmt.bufPrint(&path_buf, "{s}-cached-{d}", .{ tmp.path(), atomic_write_nonce.fetchAdd(1, .monotonic) });
+    var writer = try native.storage().beginAtomicWrite(alloc, path);
+    defer writer.abort();
+    writer.setCacheIntent(.cached_sequential);
+    const data = try alloc.alloc(u8, atomic_writeback_chunk + 1);
+    defer alloc.free(data);
+    @memset(data, 0);
+    try writer.appendSlice(data);
+    const sink: *NativeAtomicWriteSink = @ptrCast(@alignCast(writer.ptr));
+    try std.testing.expectEqual(atomic_writeback_chunk, sink.last_writeback_bytes);
+    try std.testing.expectEqual(data.len, writer.len());
 }
 
 test "native atomic write sink supports patching and crc before finish" {
