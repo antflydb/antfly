@@ -642,6 +642,64 @@ pub fn isReady(txn: anytype, namespace: Namespace, digest: Digest) !bool {
     return progress.received == Progress.mask(manifest);
 }
 
+/// A prepared DAG source owns this exact upload until transaction resolution.
+pub const DagCustody = struct {
+    namespace: Namespace,
+    digest: Digest,
+    root: Digest,
+    created_index: u64,
+
+    const TxnId = [16]u8;
+    const prefix = "\x00\x00__artifact_publication_upload__:dag_custody:";
+    const encoded_len = 24 + 32 + 32 + 8;
+
+    fn key(transaction: TxnId) [prefix.len + 16]u8 {
+        return prefix.* ++ transaction;
+    }
+
+    pub fn read(txn: anytype, transaction: TxnId) !?DagCustody {
+        const raw = (try optionalGet(txn, &key(transaction))) orelse return null;
+        if (raw.len != encoded_len) return error.ArtifactCatalogCorrupt;
+        const custody: DagCustody = .{
+            .namespace = raw[0..24].*,
+            .digest = raw[24..56].*,
+            .root = raw[56..88].*,
+            .created_index = std.mem.readInt(u64, raw[88..96], .little),
+        };
+        if (custody.created_index == 0 or !std.mem.eql(u8, &transaction, &transactionFor(custody.digest)))
+            return error.ArtifactCatalogCorrupt;
+        return custody;
+    }
+
+    fn transactionFor(digest: Digest) TxnId {
+        return @import("dag_graph_effects.zig").publicationTransaction(digest);
+    }
+
+    pub fn stage(self: DagCustody, txn: anytype, transaction: TxnId) !void {
+        if (!std.mem.eql(u8, &transaction, &transactionFor(self.digest))) return error.GraphConstraintAttemptConflict;
+        if (try read(txn, transaction)) |current| {
+            if (!std.meta.eql(current, self)) return error.GraphConstraintAttemptConflict;
+            return;
+        }
+        _ = try readyIncarnationBytes(txn, self.namespace, self.digest, self.root, self.created_index);
+        var raw: [encoded_len]u8 = undefined;
+        raw[0..24].* = self.namespace;
+        raw[24..56].* = self.digest;
+        raw[56..88].* = self.root;
+        std.mem.writeInt(u64, raw[88..96], self.created_index, .little);
+        try txn.put(&key(transaction), &raw);
+    }
+
+    pub fn release(txn: anytype, transaction: TxnId) !void {
+        if (try read(txn, transaction) != null) try txn.delete(&key(transaction));
+    }
+
+    pub fn holdsUpload(txn: anytype, namespace: Namespace, digest: Digest) !bool {
+        const current = (try read(txn, transactionFor(digest))) orelse return false;
+        return std.mem.eql(u8, &namespace, &current.namespace) and std.mem.eql(u8, &digest, &current.digest);
+    }
+};
+
 /// Certify an exact, complete upload using only durable metadata. The
 /// returned size can be charged before assembling the command.
 pub fn readyIncarnationBytes(txn: anytype, namespace: Namespace, digest: Digest, root: Digest, created_index: u64) !u32 {
@@ -831,6 +889,7 @@ pub fn stageCompletion(txn: anytype, namespace: Namespace, publication_digest: D
         if (!std.mem.eql(u8, &previous.root, &root)) return error.ArtifactPublicationUploadChanged;
         return;
     }
+    if (try DagCustody.holdsUpload(txn, namespace, publication_digest)) return error.GraphConstraintBusy;
     const manifest_key = manifestKey(namespace, publication_digest);
     const manifest = try decodeManifest((try optionalGet(txn, &manifest_key)) orelse return error.ArtifactPublicationUploadMissing);
     const actual_root = manifest.root();
@@ -862,6 +921,7 @@ pub fn pruneOneExpired(txn: anytype, applied_index: u64) !bool {
     var quota = try decodeQuota(try optionalGet(txn, quota_key));
     for (quota.entries[0..quota.count]) |entry| {
         if (applied_index < entry.created_index or applied_index - entry.created_index < max_upload_age_entries) continue;
+        if (try DagCustody.holdsUpload(txn, entry.namespace, entry.publication_digest)) continue;
         const key = manifestKey(entry.namespace, entry.publication_digest);
         const manifest = try decodeManifest((try optionalGet(txn, &key)) orelse return error.ArtifactCatalogCorrupt);
         const actual_root = manifest.root();

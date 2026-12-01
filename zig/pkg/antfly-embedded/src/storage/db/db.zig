@@ -36833,6 +36833,7 @@ pub const DB = struct {
             var read = try self.core.store.beginReadTxn();
             var read_open = true;
             defer if (read_open) read.abort();
+            if (try transport.DagCustody.holdsUpload(&read, namespace, control.publication_digest)) break :assembly;
             if (try transport.terminal(&read, namespace, control.publication_digest)) |decided| {
                 if (!std.mem.eql(u8, &decided.root, &control.manifest_root)) return error.ArtifactPublicationUploadChanged;
             } else {
@@ -37212,6 +37213,15 @@ pub const DB = struct {
         var namespace: [24]u8 = undefined;
         doc_identity.encodeNamespace(&namespace, self.core.identity_namespace);
         if (!std.mem.eql(u8, &namespace, &command.namespace)) return error.IdentityNamespaceMismatch;
+        if (command.mode == .publish and command.producer_kind == .graph or opts.artifact_upload_finalize != null) {
+            const transport = @import("artifact_publication_transport.zig");
+            const held = blk: {
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                break :blk try transport.DagCustody.holdsUpload(&read, namespace, command.publication_digest);
+            };
+            if (held) return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held);
+        }
         var ordered = blk: {
             var read = try self.core.store.beginReadTxn();
             defer read.abort();

@@ -3085,6 +3085,21 @@ pub const TxnManager = struct {
     /// Seal a preview while the DB apply fence still pins its physical
     /// preimages. Check the revision again in the accepting writer.
     pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64, marker: ?docstore.KVPair, owner: ?ExternalDecisionOwner) !void {
+        return self.sealDagSourceWithCustody(source, expected_revision, marker, owner, null);
+    }
+
+    pub fn sealDagSourceWithCustody(
+        self: *TxnManager,
+        source: DagPreparedSource,
+        expected_revision: u64,
+        marker: ?docstore.KVPair,
+        owner: ?ExternalDecisionOwner,
+        custody: ?@import("db/artifact_publication_transport.zig").DagCustody,
+    ) !void {
+        if (custody) |upload| {
+            if (owner == null or !std.mem.eql(u8, &source.namespace, &upload.namespace))
+                return error.GraphConstraintAttemptConflict;
+        }
         var writer = try self.store.beginBatch();
         errdefer writer.abort();
         const raw = try writer.get(&makeRecordKey(source.transaction));
@@ -3097,6 +3112,11 @@ pub const TxnManager = struct {
             if (!actual.eql(expected) or record.external_commit_started or !record.dag_source_required) return error.ExternalTransactionDecisionChanged;
         }
         const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
+        if (already_sealed) {
+            const sealed = try @import("db/artifact_publication_transport.zig").DagCustody.read(&writer, source.transaction);
+            if (!std.meta.eql(sealed, custody)) return error.GraphConstraintAttemptConflict;
+        }
+        if (custody) |upload| try upload.stage(&writer, source.transaction);
         try source.stage(self.alloc, &writer);
         if (marker) |entry| try writer.put(entry.key, entry.value);
         if (already_sealed) {
@@ -5644,7 +5664,15 @@ pub const TxnManager = struct {
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
-            if (resolve.required) try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
+            if (resolve.required) {
+                const custody = @import("db/artifact_publication_transport.zig").DagCustody;
+                if (resolve.status == .committed) {
+                    // The generated writer must consume the upload and its
+                    // custody in this batch before resolution can succeed.
+                    if (try custody.read(batch, resolve.id) != null) return error.GraphConstraintNotReady;
+                } else try custody.release(batch, resolve.id);
+                try batch.delete(&makeSidecarKey(dag_source_input_prefix, resolve.id));
+            }
             if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image|
                 try raw_batch.setDagSourceImage(image);
         };
@@ -10779,6 +10807,51 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     }
     try std.testing.expectError(error.DecisionConflict, manager.resolveIntentsWithExtraBatch(provisional_id, .aborted, 500, .{ .external_decision_owner = owner }));
     _ = try manager.resolveIntentsWithExtraBatch(provisional_id, .committed, 500, .{ .external_decision_owner = owner });
+
+    const transport = @import("db/artifact_publication_transport.zig");
+    const publication: dag.Digest = @splat(42);
+    const generated_id = @import("db/dag_graph_effects.zig").publicationTransaction(publication);
+    const generated = try DagPreparedSource.init(generated_id, namespace, &.{});
+    const manifest: transport.Manifest = .{
+        .namespace = namespace,
+        .publication_digest = publication,
+        .command_digest = publication,
+        .encoded_len = 5,
+        .created_index = 0,
+        .chunk_hashes = &.{transport.chunkDigest(0, "bytes")},
+    };
+    const custody: transport.DagCustody = .{
+        .namespace = namespace,
+        .digest = publication,
+        .root = manifest.root(),
+        .created_index = 7,
+    };
+    {
+        var upload = try store.beginWriteTxn();
+        errdefer upload.abort();
+        try transport.stageBegin(alloc, &upload, manifest, 7);
+        try transport.stageChunk(&upload, namespace, publication, custody.root, 0, "bytes");
+        try upload.commit();
+    }
+    try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(generated_id, 600, 610, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
+    try manager.writeIntentsExtraBatch(generated_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
+    const generated_revision = (try manager.loadTransactionRecord(generated_id)).intent_revision;
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody);
+    try manager.sealDagSourceWithCustody(generated, generated_revision, null, owner, custody);
+    {
+        var upload = try store.beginWriteTxn();
+        defer upload.abort();
+        try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) != null);
+        try std.testing.expectError(error.GraphConstraintBusy, transport.stageCompletion(&upload, namespace, publication, custody.root, custody.created_index, 8));
+        try std.testing.expect(!try transport.pruneOneExpired(&upload, 7 + transport.max_upload_age_entries));
+    }
+    _ = try manager.resolveIntentsWithExtraBatch(generated_id, .aborted, 700, .{ .external_decision_owner = owner });
+    {
+        var upload = try store.beginWriteTxn();
+        defer upload.abort();
+        try std.testing.expect((try transport.DagCustody.read(&upload, generated_id)) == null);
+        try std.testing.expect(try transport.pruneOneExpired(&upload, 7 + transport.max_upload_age_entries));
+    }
 
     var writer = try store.beginWriteTxn();
     defer writer.abort();
