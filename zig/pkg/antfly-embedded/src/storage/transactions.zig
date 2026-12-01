@@ -1727,6 +1727,7 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
+        if (record.publication_capture_required or record.replication_source_required) return error.PreparedIntentRequiresMaterialization;
         if (record.dag_prepared) {
             const replay = extra_batch.dag_prepare orelse return error.GraphConstraintAttemptConflict;
             if (intents.len != 0 or predicates.len != 0 or extra_batch.graph_sources.len != 0 or
@@ -1738,8 +1739,6 @@ pub const TxnManager = struct {
         }
         if (!first_prepare and extra_batch.dag_prepare != null) return error.GraphConstraintAttemptConflict;
         record.dag_prepared = extra_batch.dag_prepare != null;
-        if (record.publication_capture_required) return error.PreparedIntentRequiresMaterialization;
-        if (record.replication_source_required) return error.PreparedIntentRequiresMaterialization;
         if (extra_batch.replication_prepare) |source| {
             try source.preparation.validate();
             try source.position.validate();
@@ -4651,8 +4650,8 @@ pub const TxnManager = struct {
             (record.legacy_producer or record.source_purpose != null or record.source_scope != null or
                 (record.ordinary_producer and (record.native_pin != null or record.replication_source_required or !record.retain_terminal))))
             return error.InvalidTxnRecord;
-        if (record.dag_prepared and (record.external_decision_owner != null or record.source_purpose != null or record.source_scope != null)) return error.InvalidTxnRecord;
-        const size: usize = if (record.dag_prepared) txn_record_dag_size else if (record.native_pin != null)
+        if (record.dag_prepared and (record.source_purpose != null or record.source_scope != null or !record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
+        const size: usize = if (record.dag_prepared and record.external_decision_owner == null) txn_record_dag_size else if (record.native_pin != null)
             txn_record_external_pinned_size
         else if (record.external_decision_owner != null)
             txn_record_external_size
@@ -4679,16 +4678,18 @@ pub const TxnManager = struct {
         buf[50] = @intFromBool(record.coordinator);
         buf[51] = @intFromBool(record.retain_terminal);
         buf[52] = @intFromBool(record.intents_resolved);
-        if (record.dag_prepared) {
+        if (size == txn_record_dag_size) {
             buf[53] = @intFromBool(record.document_revisions);
             buf[54] = 0xd9;
             buf[55] = if (record.ordinary_producer) 2 else if (record.legacy_producer) 3 else 1;
         } else if (record.external_decision_owner) |owner| {
-            // Data Raft protocol 72 owns the external completion provenance bit.
+            // Protocol 72 owns the completion provenance bit. Protocol 78
+            // permits a DAG authority vote on an externally owned transaction.
             buf[txn_record_v6_size] = @as(u8, @intFromBool(record.document_revisions)) |
                 (@as(u8, @intFromBool(record.publication_capture_required)) << 2) |
                 (@as(u8, @intFromBool(record.replication_source_required)) << 3) |
-                (@as(u8, @intFromBool(record.ordinary_producer)) << 4);
+                (@as(u8, @intFromBool(record.ordinary_producer)) << 4) |
+                (@as(u8, @intFromBool(record.dag_prepared)) << 5);
             if ((record.external_commit_started and !record.prepared) or !record.coordinator_known or
                 (record.status == .committed and !record.external_commit_started) or
                 (record.status == .aborted and record.external_commit_started)) return error.InvalidTxnRecord;
@@ -6124,11 +6125,13 @@ fn decodeRecord(raw: []const u8) !TxnRecord {
     if (raw.len == txn_record_external_size) {
         var record = try decodeRecord(raw[0..txn_record_v6_size]);
         const flags = raw[txn_record_v6_size];
-        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 29) != 0) return error.InvalidTxnRecord;
+        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 61) != 0) return error.InvalidTxnRecord;
         record.document_revisions = flags & 1 != 0;
         record.publication_capture_required = flags & 4 != 0;
         record.replication_source_required = flags & 8 != 0;
         record.ordinary_producer = flags & 16 != 0;
+        record.dag_prepared = flags & 32 != 0;
+        if (record.dag_prepared and (!record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
         if (record.ordinary_producer and (record.replication_source_required or !record.retain_terminal))
             return error.InvalidTxnRecord;
         if (!record.prepared and (record.publication_capture_required or (record.replication_source_required and record.status != .aborted)))
@@ -10984,7 +10987,7 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
             for (changes) |change| {
                 if (std.mem.eql(u8, change.key, &record_key)) {
                     const decoded = try decodeRecord(change.value.?);
-                    try std.testing.expect(decoded.prepared and decoded.publication_capture_required);
+                    try std.testing.expect(decoded.prepared and decoded.publication_capture_required and decoded.dag_prepared);
                     record = true;
                 }
                 if (std.mem.eql(u8, change.key, &index_key)) roster = true;
@@ -11006,7 +11009,10 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.terminal_calls += 1;
             const record = try decodeRecord(try view.get(&makeRecordKey(id)));
-            try std.testing.expect(record.status == status and record.intents_resolved and record.publication_capture_required);
+            try std.testing.expect(record.status == status and record.intents_resolved and record.publication_capture_required and !record.dag_prepared);
+            const authority_state = try dag.Storage.load(view, domain);
+            try std.testing.expect(authority_state.pending == null);
+            try std.testing.expectEqual(@as(u64, if (status == .committed) 1 else 0), authority_state.revision);
             if (status == .committed)
                 try std.testing.expectEqualStrings("{}", try view.get(self.row_key))
             else
@@ -11081,7 +11087,7 @@ fn checkPublicationPrepareTerminal(comptime status: TxnStatus) !void {
         }
         try std.testing.expect(try manager.hasIntents(id));
         try std.testing.expectError(error.LogicalCaptureReceiptMissing, manager.resolveIntentsWithExtraBatch(id, status, 50, .{ .external_decision_owner = owner }));
-        try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(id, intents, &.{}, .{ .external_decision_owner = owner }));
+        try std.testing.expectError(error.PreparedIntentRequiresMaterialization, manager.writeIntentsExtraBatch(id, intents, &.{}, .{ .external_decision_owner = owner }));
         if (pass == 1) {
             if (status == .committed) try manager.activateExternalDecision(id, owner, .{});
             try std.testing.expectError(error.TestPublicationRejected, manager.resolveIntentsWithExtraBatch(id, status, 50, terminal));
