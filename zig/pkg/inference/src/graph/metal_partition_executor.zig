@@ -15483,7 +15483,9 @@ fn executeRuntimeGeluBackward(
     const input = valueFor(values, inputs[0]) orelse return null;
     const upstream_grad = valueFor(values, inputs[1]) orelse return null;
     const dim = tensorElementCount(output_shape) orelse return null;
-    if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.geluBackwardInto(cb, input, upstream_grad, hint, dim, exact)) |out| return out;
+    if (comptime build_options.enable_metal) {
+        if (output_hint) |hint| if (try metal_compute_mod.MetalCompute.geluBackwardInto(cb, input, upstream_grad, hint, dim, exact)) |out| return out;
+    }
     return cb.decoderRuntimeApplyGeluBackward(&.{
         .input = input,
         .upstream_grad = upstream_grad,
