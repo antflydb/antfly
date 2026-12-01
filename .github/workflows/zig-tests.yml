@@ -125,7 +125,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Install grep qualification dependencies
-        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time cmake pkg-config
+        run: bash .ci-dependency-policy/scripts/ci/install_ubuntu_packages.sh bzip2 xz-utils time cmake pkg-config binutils
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.toolchain.outputs.zig_version }}
@@ -144,7 +144,12 @@ jobs:
         env:
           DIFFERENTIAL_CASES: ${{ matrix.cases }}
         run: |
-          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" grep grep-test
+          zig build --build-file zig/build.zig -Dgrep-only=true -Doptimize=fast -Dstrip=true --prefix "$GITHUB_WORKSPACE/zig/zig-out" grep grep-test grep-fixture-build
+          sections=$(readelf -SW zig/zig-out/lib/libantfly-grep-inference-fixture.so)
+          if grep -qF '.debug_info ' <<< "$sections"; then
+            echo "Grep test fixture retained debug information with -Dstrip=true" >&2
+            exit 1
+          fi
           mkdir -p zig/zig-out/grep-qualification
           python3 zig/pkg/antfly-grep/tests/differential.py zig/zig-out/bin/antfly-grep "$(command -v rg)" --seed 116417 --cases "$DIFFERENTIAL_CASES" --output zig/zig-out/grep-qualification/differential.json
       - name: Benchmark native CPU and cache configurations
