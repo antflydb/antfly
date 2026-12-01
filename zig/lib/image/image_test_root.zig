@@ -60,6 +60,14 @@ test "adaptive OCR retains full resolution at the exact WebP cap and remembers o
         try std.testing.expectEqualSlices(u8, lossless.bytes, page.bytes);
         try std.testing.expect(slot & 1 != 0);
     }
+    // A stale or colliding cache entry may prefer PNG. Its real overflow must
+    // retry the advertised lossless representation at the original resolution.
+    slot &= ~@as(u32, 1);
+    const fallback = try antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap, .{});
+    defer alloc.free(fallback.bytes);
+    try std.testing.expect(fallback.webp);
+    try std.testing.expectEqualSlices(u8, lossless.bytes, fallback.bytes);
+    try std.testing.expect(slot & 1 != 0);
     try std.testing.expectError(error.ImageTooLarge, antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, cap - 1, .{}));
     const cheap = try antfly_image.ocr_transport.encode(.adaptive, &slot, alloc, alloc, width, width, raw, raw.len, .{});
     defer alloc.free(cheap.bytes);
