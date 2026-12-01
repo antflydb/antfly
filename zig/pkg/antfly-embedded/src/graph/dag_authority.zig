@@ -308,7 +308,17 @@ pub const SourceFenceCommand = struct {
         producers: []const Producer,
     };
 
+    pub const Field = struct {
+        edge_type: []const u8,
+        field_name: []const u8,
+        pub fn before(_: void, lhs: @This(), rhs: @This()) bool {
+            return std.mem.lessThan(u8, lhs.edge_type, rhs.edge_type);
+        }
+    };
+
     pub const Producer = struct {
+        config_json: ?[]const u8 = null,
+        fields: ?[]const Field = null,
         name: []const u8,
         generation: u64,
         table_identity: [16]u8,

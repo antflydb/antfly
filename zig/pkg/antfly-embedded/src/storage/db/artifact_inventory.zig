@@ -156,6 +156,14 @@ pub const Catalogs = struct {
         try @import("relational/integrity/json.zig").write(self, stream);
     }
 
+    pub fn graphConfig(self: Catalogs, name: []const u8, generation: u64) ![]const u8 {
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(self.indexes);
+        while (try indexes.next()) |index| {
+            if (index.kind == 3 and index.generation == generation and std.mem.eql(u8, index.name, name)) return index.config;
+        }
+        return error.InvalidDagDomain;
+    }
+
     /// Compatibility is about definitions, not owner-local physical generation
     /// numbers or catalog insertion order. Exact `digest` still binds all bytes.
     pub fn semanticDigest(self: Catalogs, alloc: std.mem.Allocator) ![32]u8 {
@@ -185,6 +193,73 @@ pub const Catalogs = struct {
         self.* = undefined;
     }
 };
+/// The ordered source generation is read under the same cut as its rows.
+pub fn sourceGraphGeneration(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8) !?u64 {
+    const catalog = (try load(scratch, txn)) orelse return null;
+    defer catalog.deinit();
+    if (!std.mem.eql(u8, &catalog.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
+    if (catalog.value.command.catalogs.indexes.len == 0) return null;
+    var entries = try @import("artifact_catalog_view.zig").Iterator.init(catalog.value.command.catalogs.indexes);
+    var generation: ?u64 = null;
+    while (try entries.next()) |entry| {
+        if (!std.mem.eql(u8, entry.name, name)) continue;
+        if (entry.kind != 3 or generation != null) return error.GraphConstraintRevisionChanged;
+        generation = entry.generation;
+    }
+    return generation;
+}
+
+/// Missing generations have no ordered contributors. The fenced scan still
+/// visits all primary rows and artifacts for the proposed generation.
+pub fn requireScanGeneration(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, name: []const u8, generation: u64) !void {
+    if (try sourceGraphGeneration(scratch, txn, namespace, name)) |existing| {
+        if (generation != existing) return error.GraphConstraintRevisionChanged;
+    }
+    const local_indexes = try get(txn, index_key);
+    if (local_indexes.len == 0) return;
+    var installed = try @import("artifact_catalog_view.zig").Iterator.init(local_indexes);
+    while (try installed.next()) |entry| {
+        if (std.mem.eql(u8, entry.name, name) and (entry.kind != 3 or entry.generation != generation))
+            return error.GraphConstraintRevisionChanged;
+    }
+}
+
+/// Plan the authority catalog while the requested graph is still hidden.
+pub fn activationCandidate(scratch: std.mem.Allocator, txn: anytype, request: @import("dag_activation_contract.zig").CandidateRequest) !?Command {
+    // A fresh root persists its configured namespace at the ordered acquire.
+    // The routed reader verifies that configuration even before the first row.
+    if (try @import("doc_identity.zig").loadNamespaceTxn(txn)) |stored| {
+        if (!std.mem.eql(u8, &@import("online_source_contract.zig").namespaceBytes(stored), &request.namespace))
+            return error.GraphConstraintOwnerChanged;
+    }
+    if (request.preflight_source) {
+        try requireScanGeneration(scratch, txn, request.namespace, request.index_name, request.generation);
+        return null;
+    }
+    const manager = @import("catalog/index_manager.zig");
+    var config = try manager.parseGraphActivationConfig(scratch, request.config_json);
+    defer config.deinit(scratch);
+    for (config.edge_type_configs) |edge| {
+        if (edge.topology == .dag) break;
+    } else return error.InvalidDagDomain;
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (binding.requireDeclaredForProducer(scratch, txn, request.namespace, request.index_name, request.generation, request.config_json)) |_| {
+        return null;
+    } else |err| if (err != error.GraphConstraintNotReady) return err;
+    try requireScanGeneration(scratch, txn, request.namespace, request.index_name, request.generation);
+    // Copy all borrowed catalog values before the next store operation.
+    var candidate = try copyCatalogs(scratch, txn);
+    candidate.indexes = try manager.catalogWithGraphDeclaration(scratch, candidate.indexes, .{
+        .kind = .graph,
+        .name = request.index_name,
+        .coverage_generation = request.generation,
+        .config_json = request.config_json,
+    });
+    var observed = try status(scratch, txn, request.namespace);
+    observed.ready = observed.ready and std.mem.eql(u8, &candidate.digest(), &observed.local.digest);
+    return try desiredCommand(scratch, txn, request.namespace, candidate, observed, 16);
+}
+
 pub const DagActivation = struct {
     index_name: []const u8,
     table_identity: [16]u8,
@@ -221,7 +296,7 @@ pub fn planDagActivationPublication(
             if (entry.kind == 3 and std.mem.eql(u8, entry.name, target.index_name)) break entry;
         } else return error.InvalidArtifactCatalogCommand;
         const config = std.json.parseFromSlice(struct {
-            edge_types: []const struct { name: []const u8, topology: ?[]const u8 = null },
+            edge_types: []const struct { name: []const u8, topology: ?[]const u8 = null, field: ?[]const u8 = null },
         }, alloc, declaration.config, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
             error.OutOfMemory => return err,
             else => return error.InvalidArtifactCatalogCommand,
@@ -236,13 +311,15 @@ pub fn planDagActivationPublication(
         for (target.edge_types, proofs, 0..) |edge_type, *proof, index| {
             if (index != 0 and std.mem.order(u8, target.edge_types[index - 1], edge_type) != .lt)
                 return error.InvalidArtifactCatalogCommand;
-            for (config.value.edge_types) |edge| {
-                if (std.mem.eql(u8, edge.name, edge_type) and std.mem.eql(u8, edge.topology orelse "", "dag")) break;
+            const field = for (config.value.edge_types) |edge| {
+                if (std.mem.eql(u8, edge.name, edge_type) and std.mem.eql(u8, edge.topology orelse "", "dag")) break edge.field;
             } else return error.InvalidArtifactCatalogCommand;
             const id = try @import("../../graph/dag_authority.zig").domain(target.table_identity, declaration.generation, target.index_name, edge_type);
             const source = remaining.fetchRemove(id) orelse return error.InvalidArtifactCatalogCommand;
             for (source.value) |root| {
-                if (!std.mem.eql(u8, root.index_name, target.index_name) or !std.mem.eql(u8, root.edge_type, edge_type))
+                if (root.generation != declaration.generation or (root.field_name == null) != (field == null) or
+                    (field != null and !std.mem.eql(u8, root.field_name.?, field.?)) or
+                    !std.mem.eql(u8, root.index_name, target.index_name) or !std.mem.eql(u8, root.edge_type, edge_type))
                     return error.InvalidArtifactCatalogCommand;
             }
             const cursor = try manifest.terminalCursor(id);
@@ -499,8 +576,62 @@ pub fn local(txn: anytype) !LocalBinding {
     if (!std.mem.eql(u8, bytes[8..40], &current)) return error.ArtifactCatalogDrift;
     return .{ .epoch = std.mem.readInt(u64, bytes[0..8], .little), .digest = current };
 }
+// A certified declaration can precede its physical index. Keep ordinary
+// catalog discovery from publishing a removal during that interval.
+const pending_projection_key = "\x00\x00__metadata__:dag-projection-pending/v1";
+const PendingProjection = struct { name: []const u8, generation: u64 };
+
+pub fn awaitingDagProjection(txn: anytype) !bool {
+    return (try get(txn, pending_projection_key)).len != 0;
+}
+
+fn trackDagProjections(txn: anytype, added: []const PendingProjection) !void {
+    const raw = try get(txn, pending_projection_key);
+    if (raw.len == 0 and added.len == 0) return;
+    if (raw.len > @import("dag_activation_contract.zig").max_source_page_bytes) return error.GraphConstraintCapacity;
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
+    defer scratch.deinit();
+    const a = scratch.allocator();
+    const previous: []const PendingProjection = if (raw.len == 0) &.{} else try std.json.parseFromSliceLeaky([]const PendingProjection, a, raw, .{ .allocate = .alloc_always });
+    var missing = std.StringHashMap(u64).init(a);
+    for (previous) |item| try missing.put(item.name, item.generation);
+    for (added) |item| try missing.put(item.name, item.generation);
+    const physical = try get(txn, index_key);
+    if (physical.len != 0) {
+        var indexes = try @import("artifact_catalog_view.zig").Iterator.init(physical);
+        while (try indexes.next()) |entry| {
+            if (entry.kind == 3 and missing.get(entry.name) == entry.generation) _ = missing.remove(entry.name);
+        }
+    }
+    if (missing.count() == 0) {
+        if (previous.len != 0) try txn.put(pending_projection_key, "");
+        return;
+    }
+    if (missing.count() > 64) return error.GraphConstraintCapacity;
+    const pending = try a.alloc(PendingProjection, missing.count());
+    var items = missing.iterator();
+    for (pending) |*item| {
+        const entry = items.next().?;
+        item.* = .{ .name = entry.key_ptr.*, .generation = entry.value_ptr.* };
+    }
+    std.mem.sort(PendingProjection, pending, {}, struct {
+        fn less(_: void, lhs: PendingProjection, rhs: PendingProjection) bool {
+            return std.mem.lessThan(u8, lhs.name, rhs.name);
+        }
+    }.less);
+    if (pending.len == previous.len) {
+        for (previous, pending) |before, after| {
+            if (before.generation != after.generation or !std.mem.eql(u8, before.name, after.name)) break;
+        } else return;
+    }
+    const encoded = try std.json.Stringify.valueAlloc(a, pending, .{ .emit_strings_as_arrays = true });
+    if (encoded.len > @import("dag_activation_contract.zig").max_source_page_bytes) return error.GraphConstraintCapacity;
+    try txn.put(pending_projection_key, encoded);
+}
+
 /// Called in the same write transaction as every local catalog mutation.
 pub fn refresh(txn: anytype) !void {
+    try trackDagProjections(txn, &.{});
     const bytes = try get(txn, local_key);
     if (bytes.len != 0 and bytes.len != 40) return error.ArtifactCatalogCorrupt;
     const current = (try catalogs(txn)).digest();
@@ -538,12 +669,54 @@ pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, ap
                 };
             }
             try checkDagCatalog(alloc, txn, command, activations, true);
+            const pending = try alloc.alloc(PendingProjection, activations.len);
+            defer alloc.free(pending);
+            for (activations, pending) |activation, *item| {
+                var entries = try @import("artifact_catalog_view.zig").Iterator.init(command.catalogs.indexes);
+                const generation = while (try entries.next()) |index| {
+                    if (index.kind == 3 and std.mem.eql(u8, index.name, activation.index_name)) break index.generation;
+                } else return error.InvalidDagDomain;
+                item.* = .{ .name = activation.index_name, .generation = generation };
+            }
+            try trackDagProjections(txn, pending);
         } else {
             try SourceFence.requireWritable(txn);
         }
         try txn.put(ordered_key, value);
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        try @import("dag_graph_effects.zig").stageFieldPlan(scratch.allocator(), txn, command.namespace, command.catalogs.indexes);
     }
     try @import("artifact_catalog_activation.zig").stage(alloc, txn, command);
+}
+
+/// Publish the same declarations on a remote source before reopening its
+/// writer. Only previously ordered bytes are used to compute the new catalog,
+/// so replay is independent of local projection installation progress.
+pub fn stageRemoteDagCatalog(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, producers: []const @import("../../graph/dag_authority.zig").SourceFenceCommand.Producer, applied: u64) !void {
+    const old = try load(scratch, txn);
+    defer if (old) |value| value.deinit();
+    var catalog: Catalogs = if (old) |value| value.value.command.catalogs else .{};
+    const previous: ?Binding = if (old) |value| value.value.command.binding else null;
+    for (producers) |producer| {
+        if (producer.config_json) |config| {
+            catalog.indexes = try @import("catalog/index_manager.zig").catalogWithGraphDeclaration(scratch, catalog.indexes, .{
+                .kind = .graph,
+                .name = producer.name,
+                .config_json = config,
+                .coverage_generation = producer.generation,
+            });
+        } else if ((try sourceGraphGeneration(scratch, txn, namespace, producer.name)) != producer.generation) return error.GraphConstraintNotReady;
+    }
+    const pending = try scratch.alloc(PendingProjection, producers.len);
+    for (pending, producers) |*item, producer| item.* = .{ .name = producer.name, .generation = producer.generation };
+    try trackDagProjections(txn, pending);
+    if (previous) |binding| if (std.mem.eql(u8, &binding.digest, &catalog.digest())) {
+        try @import("dag_graph_effects.zig").stageFieldPlan(scratch, txn, namespace, catalog.indexes);
+        return;
+    };
+    const desired = try desiredCommand(scratch, txn, namespace, catalog, .{ .ordered = previous, .ready = false, .applied_index = 0, .local = .{ .epoch = 0, .digest = @splat(0) } }, 16);
+    try stageOrdered(scratch, txn, desired, applied);
 }
 
 pub const ActiveDagDomain = struct {

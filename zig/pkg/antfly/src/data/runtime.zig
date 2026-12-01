@@ -7349,6 +7349,7 @@ pub const DataServer = struct {
         server: *DataServer,
         table: []const u8,
         group_id: u64,
+        declared_dag: bool,
     };
     // Dispatch only: waiting for an applied cleanup entry here would prevent
     // the control/Raft driver from advancing that very entry.
@@ -7378,7 +7379,7 @@ pub const DataServer = struct {
             errdefer self.alloc.destroy(job);
             const name = try self.alloc.dupe(u8, table.name);
             errdefer self.alloc.free(name);
-            job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id };
+            job.* = .{ .server = self, .table = name, .group_id = visit.range.group_id, .declared_dag = table.routing_has_dag and visit.range.start_key.len == 0 };
             try runtime.durable_jobs.submit(.{ .owner_id = try self.dataServerBackgroundOwnerId(runtime), .class = .maintenance, .ptr = job, .run = runGraphCleanupJob, .deinit = deinitGraphCleanupJob });
             scheduled = true;
             return;
@@ -7397,7 +7398,7 @@ pub const DataServer = struct {
         _ = server.graph_cleanup_attempts.fetchAdd(1, .monotonic);
         if (server.background_jobs_shutdown.load(.acquire)) return;
         if (server.hotStandbyWriteGate()) |gate| try gate.check();
-        server.runDiscoveredDagActivation(job.table, job.group_id) catch |err| {
+        server.runDiscoveredDagActivation(job.table, job.group_id, job.declared_dag) catch |err| {
             std.log.debug("DAG activation deferred group={d} err={s}", .{ job.group_id, @errorName(err) });
         };
         if (server.group_leadership_source) |leadership| if (!leadership.isLocalLeader(job.group_id)) return;
@@ -7418,7 +7419,7 @@ pub const DataServer = struct {
         if (status.value.pending) try server.proposeRaftBatchGroupWithLeaderWait(server.alloc, job.group_id, job.table, status.value.request(), .{ .discovery = .cached, .allow_remote_forward = false, .visibility_cancellation = .fromAtomic(&server.background_jobs_shutdown), .admission_deadline_ns = server.dataRaftMonotonicNs() +| 5 * std.time.ns_per_s }, 5 * std.time.ns_per_s);
     }
 
-    fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64) !void {
+    fn runDiscoveredDagActivation(self: *DataServer, table_name: []const u8, group_id: u64, declared_dag: bool) !void {
         const cancellation: antfly.db.types.CancellationToken = .fromAtomic(&self.background_jobs_shutdown);
         try cancellation.check();
         const catalog = self.write_source.catalog;
@@ -7434,7 +7435,8 @@ pub const DataServer = struct {
         const attempts = try self.pendingDagActivationJobsOnRoute(self.alloc, table_name, route, self.dag_activation_cursors.get(group_id), cancellation);
         defer self.alloc.free(attempts);
         if (attempts.len == 0) {
-            _ = self.dag_activation_cursors.remove(group_id);
+            const wrapped = self.dag_activation_cursors.remove(group_id);
+            if (declared_dag and !wrapped) try self.startDeclaredDagActivation(table_name, route, cancellation);
             return;
         }
         // Advance the enumeration even when a job must retry.
@@ -17071,6 +17073,114 @@ pub const DataServer = struct {
         }, cancellation);
     }
 
+    /// The leader of the first range owns initial activation. The authority
+    /// and all source routes are frozen in the job before acquiring any cut.
+    fn startDeclaredDagActivation(self: *DataServer, table: []const u8, route: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) !void {
+        const local = @import("antfly_local_sources");
+        const catalog_api = @import("../api/table_catalog.zig");
+        var arena = std.heap.ArenaAllocator.init(self.alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const catalog = self.write_source.catalog;
+        var budget = catalog.budget(null);
+        budget.deadline_ns = budget.nowNs() +| 5 * std.time.ns_per_s;
+        budget.cancellation = cancellation;
+        var descriptor = (try catalog_api.tableGroupDescriptorProjectionControlled(a, catalog, table, route.fence.route.group_id, budget)) orelse return error.TopologyChanged;
+        defer descriptor.deinit(a);
+        const observation = descriptor.catalog_observation orelse return error.GraphConstraintNotReady;
+        if (observation.revision != route.fence.catalog_revision or observation.metadata_group_id != route.fence.metadata_group_id or
+            !std.meta.eql(observation.metadata_incarnation, route.fence.metadata_incarnation) or descriptor.table_id != route.fence.table_id) return error.TopologyChanged;
+        if (descriptor.restore != null) return error.GraphConstraintNotReady;
+        const indexes = try std.json.parseFromSliceLeaky(std.json.Value, a, descriptor.indexes_json, .{});
+        if (indexes != .object) return error.InvalidIndexConfig;
+        const incarnation = route.fence.metadata_incarnation orelse return error.TopologyChanged;
+        var identity_hash = std.crypto.hash.sha2.Sha256.init(.{});
+        identity_hash.update("antfly/dag/table/v1");
+        identity_hash.update(&incarnation);
+        identity_hash.update(route.namespace[0..8]);
+        const table_id = identity_hash.finalResult()[0..16].*;
+        var entries = indexes.object.iterator();
+        while (entries.next()) |entry| {
+            try budget.checkpoint();
+            const value = entry.value_ptr.*;
+            if (!local.api_index_metadata.declaresDag(value)) continue;
+            const name = entry.key_ptr.*;
+            const config = try local.metadata_local_index_reconcile.extractIndexConfigJsonForKind(a, name, .graph, value);
+            const generation = local.api_coverage_policy.incarnation(value) orelse local.storage_internal_keys.derivedCoverageGeneration(config);
+            var remaining: usize = DagAuthority.ActivationJobUpdate.max_plan_bytes;
+            const candidate = (try self.readDagActivationControlBounded(a, table, cancellation, ?DagInventory.Command, route, .{
+                .mode = @as(enum { dag_activation_candidate }, .dag_activation_candidate),
+                .dag_candidate = DagEffects.CandidateRequest{ .namespace = route.namespace, .index_name = name, .generation = generation, .config_json = config },
+            }, &remaining)) orelse continue;
+            var snapshot = (try catalog_api.authoritativeTableRoutingSnapshot(a, catalog, table, budget.deadline_ns)) orelse return error.TopologyChanged;
+            defer snapshot.deinit(a);
+            if (!snapshot.has_dag or snapshot.execution != .raft or !snapshot.coversKeyspace() or
+                snapshot.ranges[0].group_id != route.fence.route.group_id) return;
+            const authority_route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[0])));
+            if (!std.meta.eql(route, authority_route)) return error.TopologyChanged;
+            const sources = try a.alloc(DagActivationRoute, snapshot.ranges.len);
+            for (snapshot.ranges, sources) |range, *source| source.* = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
+            var types: std.ArrayList([]const u8) = .empty;
+            for (value.object.get("edge_types").?.array.items) |edge| {
+                const topology = edge.object.get("topology") orelse continue;
+                if (topology == .string and std.mem.eql(u8, topology.string, "dag")) try types.append(a, edge.object.get("name").?.string);
+            }
+            if (types.items.len == 0 or types.items.len > 64 or sources.len > 4096 / types.items.len) return error.GraphConstraintCapacity;
+            std.mem.sort([]const u8, types.items, {}, struct {
+                fn less(_: void, lhs: []const u8, rhs: []const u8) bool {
+                    return std.mem.lessThan(u8, lhs, rhs);
+                }
+            }.less);
+            // Inspect every source before acquiring any durable cut. The
+            // ordered scan repeats this validation under its source fence.
+            for (sources) |source| {
+                try budget.checkpoint();
+                if (std.mem.eql(u8, &source.namespace, &route.namespace)) continue;
+                var reply_bytes: usize = 32;
+                _ = try self.readDagActivationControlBounded(a, table, cancellation, ?DagInventory.Command, source, .{
+                    .mode = @as(enum { dag_activation_candidate }, .dag_activation_candidate),
+                    .dag_candidate = DagEffects.CandidateRequest{ .namespace = source.namespace, .index_name = name, .generation = generation, .config_json = "{}", .preflight_source = true },
+                }, &reply_bytes);
+            }
+            const domains = try a.alloc(DagEffects.ScanDomain, types.items.len);
+            for (types.items, domains) |edge, *domain| {
+                const field = for (value.object.get("edge_types").?.array.items) |definition| {
+                    if (std.mem.eql(u8, definition.object.get("name").?.string, edge))
+                        break if (definition.object.get("field")) |item| switch (item) {
+                            .string => item.string,
+                            .null => null,
+                            else => return error.InvalidIndexConfig,
+                        } else null;
+                } else return error.InvalidIndexConfig;
+                const roots = try a.alloc(DagEffects.ScanRoot, sources.len);
+                for (sources, roots) |source, *root| root.* = .{ .namespace = source.namespace, .index_name = name, .edge_type = edge, .field_name = field, .generation = generation };
+                domain.* = .{ .id = try DagAuthority.domain(table_id, generation, name, edge), .roots = roots };
+            }
+            std.mem.sort(DagEffects.ScanDomain, domains, {}, struct {
+                fn less(_: void, lhs: DagEffects.ScanDomain, rhs: DagEffects.ScanDomain) bool {
+                    return std.mem.lessThan(u8, &lhs.id, &rhs.id);
+                }
+            }.less);
+            var hash = std.crypto.hash.sha2.Sha256.init(.{});
+            hash.update("antfly/dag/catalog-attempt/v1");
+            hash.update(&table_id);
+            hash.update(&candidate.binding.digest);
+            hash.update(&route.namespace);
+            var numbers: [16]u8 = undefined;
+            std.mem.writeInt(u64, numbers[0..8], candidate.binding.epoch, .big);
+            std.mem.writeInt(u64, numbers[8..16], route.fence.topology_epoch, .big);
+            hash.update(&numbers);
+            const manifest = try DagEffects.ScanManifest.init(domains, route.namespace, hash.finalResult());
+            _ = try self.advanceDagActivationJob(a, table, manifest, route, sources, candidate, &.{.{ .table_identity = table_id, .index_name = name, .edge_types = types.items }}, .{
+                .fence = manifest.fence,
+                .catalog_digest = candidate.binding.digest,
+                .catalog_epoch = candidate.binding.epoch,
+                .owner_epoch = 1,
+            }, cancellation);
+            return;
+        }
+    }
+
     const StoredDagActivationPlan = struct {
         domains: []const DagEffects.ScanDomain,
         authority_route: DagActivationRoute,
@@ -17190,7 +17300,15 @@ pub const DataServer = struct {
                             return std.mem.lessThan(u8, left, right);
                         }
                     }.less);
-                    producer.* = .{ .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types };
+                    var fields: std.ArrayList(DagAuthority.SourceFenceCommand.Field) = .empty;
+                    for (p.manifest.domains) |domain| {
+                        const root = domain.roots[0];
+                        if (!std.mem.eql(u8, root.index_name, target.index_name)) continue;
+                        if (root.field_name) |field| try fields.append(a, .{ .edge_type = root.edge_type, .field_name = field });
+                    }
+                    std.mem.sort(DagAuthority.SourceFenceCommand.Field, fields.items, {}, DagAuthority.SourceFenceCommand.Field.before);
+                    const config = try p.catalog.catalogs.graphConfig(target.index_name, generation);
+                    producer.* = .{ .config_json = config, .name = target.index_name, .generation = generation, .table_identity = target.table_identity, .edge_types = types, .fields = if (fields.items.len != 0) fields.items else null };
                 }
                 try p.server.setDagActivationFencesOnRoutes(a, p.table, p.manifest, p.route, p.sources, .release, .{ .authority_namespace = p.route.namespace, .producers = producers }, p.cancellation);
             }

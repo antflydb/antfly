@@ -1621,7 +1621,7 @@ fn tableRoutingSnapshotFromOwned(
     return .{
         .snapshot = snapshot,
         .table_id = table.table_id,
-        .has_dag = table.routing_has_dag,
+        .has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table.*),
         .execution = RouteExecution.fromPersistence(table.sql_persistence),
         .ranges = ranges,
         .topology_epoch = topologyEpochFromSortedRanges(table.*, ranges),

@@ -4,10 +4,10 @@ Issue: https://github.com/antflydb/antfly/issues/1637
 
 ## Status
 
-This branch implements the validation kernel, durable authority, hosted
-activation workflow, and co-located physical write enforcement. Public
-`topology: "dag"` admission requires the distributed integration and
-qualification described below.
+The OpenAPI graph topology and generated clients expose `dag`. Hosted Raft
+tables certify each declared DAG edge type before opening its graph index.
+The same storage authority validates field, explicit, and generated changes.
+Serverless rejects DAG index admission.
 
 Implemented sources:
 
@@ -111,18 +111,25 @@ An active source fence allows an ordered catalog change only when activation
 proofs match its pinned snapshot. Raft protocol version 78 gates these commands,
 DAG-bearing transaction prepare, and catalog activation proofs. The source-fence
 command currently requires a root without asynchronous standby mirroring.
-Regular index admission and direct graph-index open still reject DAG. A
-certified catalog generation keeps its declared DAG edge types across refreshes.
+Catalog projection open checks the durable type and field bindings. The bare
+graph index requires an unconstrained or tree topology. A certified generation
+keeps its DAG types and field mappings across catalog refreshes. The hosted
+maintenance worker derives an activation plan from authoritative metadata and
+pins every source range. Source pages read stored documents as well as accepted
+graph artifacts, including rows written before a field mapping was declared.
 
 The co-located physical writer collects graph artifact preimages and afterimages
 and stages their final replacements atomically with the artifact mutations. It
 reuses decoded catalog bindings within a write and charges preparation and
 validation to one work budget. Source participants with local DAG bindings
 reject transaction prepares until they can prove their final contribution before
-voting. The distributed coordinator still needs to bind the exact source
-replacements to that vote and enlist the authority under the same transaction
-decision. Generated publication across roots also needs that enlistment under
-its source and contender guards.
+voting. The distributed coordinator binds the source replacements to
+the authority vote and resolves both participants under the same durable
+decision. A remote source installs its producer bindings and ordered catalog
+in the same transaction that releases the activation fence. Row writers use a
+compact field plan derived at that catalog cut. Generated publication seals
+its staged upload and uses the same authority votes under its source and
+contender guards.
 
 ## Constraint domain and authority
 
@@ -154,7 +161,7 @@ domain reservations must be acquired in canonical domain-ID order. Later rank
 certificates, conditional read sets, or partitioning require their own integrity
 proof; neither local reachability nor an arbitrary partition key is sufficient.
 
-## Transaction coupling still required
+## Transaction coupling
 
 All relationship producers must pass the same coordinator:
 
@@ -196,7 +203,7 @@ actual ingress must enforce active ownership and actual storage must atomically
 persist transitions. Replay must apply the original decision without rerunning a
 fresh admission that could strand a committed participant.
 
-## Generated candidates and inspection still required
+## Generated candidates and inspection
 
 Graph publication records the latest terminal cycle rejection for each output
 owner and retains a separate request response slot. Replaying a retained
@@ -206,8 +213,9 @@ artifact proof and its commit-time certificate reject outputs superseded by a
 newer cycle rejection. A later valid publication clears the coverage failure and
 provides a newer proof. Transient responses preserve the cycle record.
 Co-located capacity and authority readiness failures advance the apply watermark
-and retain immutable uploads for retry. Cross-shard validation decisions and
-configurable candidate history retention still need integration.
+and retain immutable uploads for retry. A cross-shard cycle rejection resolves through the ordered decision and
+source upload custody. Configurable candidate history retention still needs
+qualification.
 
 Generated output must first enter private candidate storage, outside the current
 accepted artifact namespace. A candidate binds source revisions, producer recipe,
@@ -215,9 +223,9 @@ index incarnations, complete contribution replacement, and stable attempt ID.
 If one generated artifact feeds several constrained graph domains, all required
 acceptances must participate in the same logical publication decision.
 
-The current `artifact_graph_publication.zig` boundary authenticates graph effects
-and supplies managed replay, but is source-shard-local. Extending only that path
-would leave generated/explicit and generated/generated cross-shard races open.
+The `artifact_graph_publication.zig` boundary authenticates graph effects
+on the source shard and supplies managed replay. The source seals its prepared
+image before the cross-owner coordinator enlists the affected domains.
 The asset publication and graph publication boundaries must be coordinated so a
 new current artifact cannot become a successful downstream input before its
 validated graph generation is logically accepted.
@@ -237,7 +245,7 @@ witness; it omits an oversized path completely. The response layer must check
 every node against current authorization and disclose no path if any node is
 inaccessible. Do not copy raw witness data to public logs, metrics or errors.
 
-## Activation, lifecycle and runtime admission still required
+## Activation, lifecycle and runtime admission
 
 Existing-state activation needs a bounded, resumable scan of authoritative
 contributions, a stable snapshot and persisted traversal/cursor state. Fence
@@ -263,8 +271,7 @@ writers cannot bypass admission.
 HTTP, native embedded and Lite must share these semantics, including transactions
 and transforms. Serverless/lake, replication/import and other runtimes must
 explicitly reject DAG admission until they support the complete authority and
-publication protocol. Public OpenAPI and generated clients should change only
-when an enforcing runtime exists.
+publication protocol.
 
 ## Verification
 
@@ -287,9 +294,9 @@ witness authorization, codec corruption, and value-level restart/owner changes.
 
 The benchmark emits JSON for deep/wide graphs and small/large replacement
 inputs, with median time and tracked work/memory. It uses in-memory accepted
-adjacency. It does **not** measure domain queueing, durable commit latency,
-network cost, generated publication or real contention. Those require integrated
-multi-producer benchmarks once the transaction coordinator exists.
+adjacency. The authority reservation benchmark reports busy rejections and
+median time per operation at 0, 1, 7, and 63 challengers per reservation.
+End-to-end network and durable publication costs require a running cluster.
 
 Production qualification remains necessary: opposing cross-shard writes,
 generated/generated and generated/explicit races, contribution ownership and

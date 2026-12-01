@@ -1542,14 +1542,25 @@ const local_dag_max_bytes = 64 * 1024;
 /// The catalog installs this binding in the same transaction as the co-located
 /// authority. Shard-separated owners use transaction enlistment.
 pub const LocalDagBinding = struct {
+    const Field = @import("../../graph/dag_authority.zig").SourceFenceCommand.Field;
+    fields: ?[]const Field = null,
     table_identity: [16]u8,
     edge_types: []const []const u8,
     authority_namespace: ?[24]u8 = null,
 
     const present_key = "\x00\x00__metadata__:dag-publication-owner-present";
 
+    const fields_key = present_key ++ "/fields";
+    pub fn hasFieldBindings(txn: anytype) !bool {
+        return hasMarker(txn, fields_key);
+    }
+
     pub fn hasBindings(txn: anytype) !bool {
-        const raw = txn.get(present_key) catch |err| {
+        return hasMarker(txn, present_key);
+    }
+
+    fn hasMarker(txn: anytype, key: []const u8) !bool {
+        const raw = txn.get(key) catch |err| {
             if (err == error.NotFound) return false;
             return err;
         };
@@ -1618,6 +1629,11 @@ pub const LocalDagBinding = struct {
                 if (std.mem.eql(u8, name, edge.name)) break true;
             } else false;
             if (!found) return error.InvalidDagDomain;
+            const certified_field = for (parsed.value.fields orelse &.{}) |field| {
+                if (std.mem.eql(u8, field.edge_type, edge.name)) break field.field_name;
+            } else null;
+            if ((certified_field == null) != (edge.field_name == null) or
+                (certified_field != null and !std.mem.eql(u8, certified_field.?, edge.field_name.?))) return error.InvalidDagDomain;
             const id = try dag.domain(parsed.value.table_identity, generation, producer_name, edge.name);
             // A remote source binding was installed under the activation
             // fence. Catalog refresh preserves that binding while mutations
@@ -1628,6 +1644,15 @@ pub const LocalDagBinding = struct {
 
     fn validate(self: LocalDagBinding) !void {
         if (self.edge_types.len == 0 or self.edge_types.len > 64) return error.InvalidDagAuthority;
+        if (self.fields) |fields| {
+            if (fields.len == 0 or fields.len > self.edge_types.len) return error.InvalidDagAuthority;
+            for (fields, 0..) |field, i| {
+                if (i != 0 and !Field.before({}, fields[i - 1], field)) return error.InvalidDagAuthority;
+                for (self.edge_types) |name| {
+                    if (std.mem.eql(u8, name, field.edge_type)) break;
+                } else return error.InvalidDagAuthority;
+            }
+        }
         for (self.edge_types, 0..) |edge_type, i| {
             if (edge_type.len == 0) return error.InvalidDagAuthority;
             if (i != 0 and std.mem.order(u8, self.edge_types[i - 1], edge_type) != .lt) return error.InvalidDagAuthority;
@@ -1673,7 +1698,14 @@ pub const LocalDagBinding = struct {
                 .scanned => |scan| try dag.Contributions.finishActivation(txn, domain, activation.owner_epoch, scan.snapshot, scan.after),
             }
         }
-        try (LocalDagBinding{ .table_identity = table_identity, .edge_types = edge_types.items }).stage(alloc, txn, command);
+        var fields: std.ArrayList(Field) = .empty;
+        defer fields.deinit(alloc);
+        for (config.edge_type_configs) |edge| {
+            if (edge.topology != .dag) continue;
+            if (edge.field_name) |field| try fields.append(alloc, .{ .edge_type = edge.name, .field_name = field });
+        }
+        std.mem.sort(Field, fields.items, {}, Field.before);
+        try (LocalDagBinding{ .table_identity = table_identity, .edge_types = edge_types.items, .fields = if (fields.items.len != 0) fields.items else null }).stage(alloc, txn, command);
     }
 
     pub fn stage(self: LocalDagBinding, alloc: std.mem.Allocator, txn: anytype, command: Command) !void {
@@ -1715,6 +1747,7 @@ pub const LocalDagBinding = struct {
             try txn.put(&key, raw);
         }
         if (!try hasBindings(txn)) try txn.put(present_key, "1");
+        if (self.fields != null and !try hasFieldBindings(txn)) try txn.put(fields_key, "1");
     }
 };
 

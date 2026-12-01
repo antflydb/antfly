@@ -698,6 +698,7 @@ pub const CatalogProjectionReader = struct {
         snapshot.execution_indexes_required = try alloc.alloc(bool, snapshot.tables.len);
         for (snapshot.tables, 0..) |table, index| {
             if (index % 64 == 0) try ensureBeforeDeadline(deadline_ns);
+            snapshot.tables[index].routing_has_dag = try metadata_table_manager.tableRoutingHasDag(alloc, table);
             snapshot.execution_indexes_required[index] = try requiresExecutionIndexes(alloc, table);
             snapshot.privacy_policy_versions[index] = @import("antfly_local_sources").privacy_catalog.policyBinding(alloc, table.indexes_json) catch |err| switch (err) {
                 error.OutOfMemory => return err,

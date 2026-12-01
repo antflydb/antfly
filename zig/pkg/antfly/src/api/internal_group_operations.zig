@@ -1217,7 +1217,7 @@ pub const Operations = struct {
             var probe = std.json.parseFromSlice(Probe, alloc, input.options.relational_topology_json, .{ .ignore_unknown_fields = true }) catch return error.InvalidArgument;
             defer probe.deinit();
             if (probe.value.mode) |mode| {
-                if (std.mem.eql(u8, mode, "dag_activation_checkpoint") or std.mem.eql(u8, mode, "dag_activation_source_page") or
+                if (std.mem.eql(u8, mode, "dag_activation_candidate") or std.mem.eql(u8, mode, "dag_activation_checkpoint") or std.mem.eql(u8, mode, "dag_activation_source_page") or
                     std.mem.eql(u8, mode, "dag_activation_job_status") or
                     std.mem.eql(u8, mode, "dag_activation_job_plan") or
                     std.mem.eql(u8, mode, "dag_activation_pending_jobs") or std.mem.eql(u8, mode, "dag_authority_revision") or

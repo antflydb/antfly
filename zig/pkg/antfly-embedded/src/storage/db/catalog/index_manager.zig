@@ -37624,6 +37624,41 @@ fn appendCatalogConfig(out: *std.ArrayListUnmanaged(u8), alloc: Allocator, cfg: 
     try appendU64(out, alloc, coverageGenerationForConfig(cfg));
 }
 
+/// Build the proposed index catalog from one snapshot without opening the
+/// new projection. Preserve the generations and order of unrelated indexes.
+pub fn catalogWithGraphDeclaration(alloc: Allocator, existing: []const u8, candidate: types.IndexConfig) ![]u8 {
+    if (candidate.kind != .graph or candidate.coverage_generation == 0) return error.InvalidIndexConfig;
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, "AIDX");
+    try appendU32(&out, alloc, 2);
+    try appendU32(&out, alloc, 0);
+    var count: u32 = 0;
+    var found = false;
+    if (existing.len != 0) {
+        var entries = try @import("../artifact_catalog_view.zig").Iterator.init(existing);
+        while (entries.remaining != 0) {
+            const start = entries.offset;
+            const entry = (try entries.next()).?;
+            count += 1;
+            if (!std.mem.eql(u8, entry.name, candidate.name)) {
+                try out.appendSlice(alloc, existing[start..entries.offset]);
+                continue;
+            }
+            if (found or entry.kind != @backingInt(types.IndexKind.graph)) return error.InvalidIndexConfig;
+            try appendCatalogConfig(&out, alloc, candidate);
+            found = true;
+        }
+        _ = try entries.next();
+    }
+    if (!found) {
+        count += 1;
+        try appendCatalogConfig(&out, alloc, candidate);
+    }
+    std.mem.writeInt(u32, out.items[8..12], count, .little);
+    return out.toOwnedSlice(alloc);
+}
+
 fn serializeCatalog(alloc: Allocator, manager: *const IndexManager) ![]u8 {
     var out = std.ArrayListUnmanaged(u8).empty;
     errdefer out.deinit(alloc);

@@ -55,11 +55,13 @@ pub const Capture = struct {
     replay_next: ?u64 = null,
     replay_ambiguous: bool = false,
     dag_bindings: ?bool = null,
+    dag_field_bindings: ?bool = null,
     dag_publication_fenced: ?bool = null,
     dag_publication: ?publication.Digest = null,
     dag_expected_source: ?dag_effects.PreparedSource.Image = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
+    dag_rows: std.StringHashMapUnmanaged(void) = .empty,
     dag_source_mutation: bool = false,
     dag_fence_changed: bool = false,
     staging: bool = false,
@@ -100,6 +102,9 @@ pub const Capture = struct {
         var graph_keys = self.dag_graph_preimages.keyIterator();
         while (graph_keys.next()) |key| alloc.free(key.*);
         self.dag_graph_preimages.deinit(alloc);
+        var rows = self.dag_rows.keyIterator();
+        while (rows.next()) |key| alloc.free(key.*);
+        self.dag_rows.deinit(alloc);
         self.invalidate_empty_windows.deinit(alloc);
     }
 
@@ -195,12 +200,25 @@ pub const Capture = struct {
             }
             return;
         }
+        if (keys.isStoredDocumentRowKey(key)) {
+            const bound = self.dag_field_bindings orelse try publication.LocalDagBinding.hasFieldBindings(txn);
+            self.dag_field_bindings = bound;
+            if (bound and !self.dag_rows.contains(key)) {
+                const limits: @import("../graph/dag_validation.zig").Limits = .{};
+                if (self.dag_rows.count() + self.dag_graph_preimages.count() >= limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
+                    return error.GraphConstraintCapacity;
+                const owned = try alloc.dupe(u8, key);
+                errdefer alloc.free(owned);
+                try self.dag_rows.put(alloc, owned, {});
+                self.dag_graph_key_bytes += key.len;
+            }
+        }
         if (keys.isGraphEdgeArtifactKey(key)) {
             const bound = self.dag_bindings orelse try publication.LocalDagBinding.hasBindings(txn);
             self.dag_bindings = bound;
             if (bound and !self.dag_graph_preimages.contains(key)) {
                 const limits: @import("../graph/dag_validation.zig").Limits = .{};
-                if (self.dag_graph_preimages.count() == limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
+                if (self.dag_rows.count() + self.dag_graph_preimages.count() >= limits.requests or key.len > limits.bytes -| self.dag_graph_key_bytes)
                     return error.GraphConstraintCapacity;
 
                 const raw: ?[]const u8 = txn.get(key) catch |err| blk: {
@@ -303,7 +321,8 @@ pub const Capture = struct {
     pub fn collectDagSourceEffects(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8, budget: *@import("../graph/dag_validation.zig").Budget) ![]dag_effects.BoundReplacement {
         const changes = try self.collectDagArtifactChanges(scratch, txn, budget);
         defer scratch.free(changes);
-        return dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
+        const physical = try dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
+        return dag_effects.withFieldChanges(scratch, txn, namespace, &self.dag_rows, physical, budget);
     }
 
     /// Materialize a source vote from the same staged writer used to plan
@@ -352,7 +371,7 @@ pub const Capture = struct {
             defer arena.deinit();
             var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
             try self.requirePreparedDagSource(arena.allocator(), txn, expected, &budget);
-        } else if (self.dag_graph_preimages.count() != 0) {
+        } else if (self.dag_graph_preimages.count() != 0 or self.dag_rows.count() != 0) {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
             const scratch = arena.allocator();

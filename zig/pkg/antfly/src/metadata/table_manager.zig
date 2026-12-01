@@ -2451,6 +2451,10 @@ fn routingHasDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
     return false;
 }
 
+pub fn tableRoutingHasDag(alloc: std.mem.Allocator, record: TableRecord) !bool {
+    return record.routing_has_dag or try routingHasDag(alloc, if (record.query_indexes_json.len != 0) record.query_indexes_json else record.indexes_json);
+}
+
 pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRecord {
     const name = try alloc.dupe(u8, record.name);
     errdefer alloc.free(name);
@@ -2475,7 +2479,7 @@ pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRe
         .storage = record.storage,
         .object_storage_generation = record.object_storage_generation,
         .object_storage_identity = record.object_storage_identity,
-        .routing_has_dag = record.routing_has_dag or try routingHasDag(alloc, record.indexes_json),
+        .routing_has_dag = try tableRoutingHasDag(alloc, record),
         .routing_storage_binding = @import("antfly_local_sources").common_topology_records.tableStorageBinding(record),
         .table_id = record.table_id,
         .name = name,

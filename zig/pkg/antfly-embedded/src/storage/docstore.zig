@@ -3385,12 +3385,12 @@ pub const DocStore = struct {
         }
         for (deletes) |key| {
             try budget.checkpoint();
-            if (internal_keys.isGraphEdgeArtifactKey(key))
+            if (internal_keys.isGraphEdgeArtifactKey(key) or internal_keys.isStoredDocumentRowKey(key))
                 txn.delete(key) catch |err| if (err != error.NotFound) return err;
         }
         for (writes) |write| {
             try budget.checkpoint();
-            if (!internal_keys.isGraphEdgeArtifactKey(write.key)) continue;
+            if (!internal_keys.isGraphEdgeArtifactKey(write.key) and !internal_keys.isStoredDocumentRowKey(write.key)) continue;
             try budget.consume(.bytes, write.value.len);
             try txn.put(write.key, write.value);
         }

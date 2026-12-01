@@ -57,6 +57,127 @@ pub fn collect(
 
 const activation = @import("dag_activation_contract.zig");
 
+/// A field mapping contributes independently of physical edge artifacts.
+const FieldOwner = struct {
+    domain: authority.Digest,
+    authority_namespace: [24]u8,
+    field: []const u8,
+};
+
+fn fieldOwner(source: []const u8) authority.Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/dag/field-owner/v1");
+    hash.update(source);
+    return hash.finalResult();
+}
+
+fn fieldDocument(a: A, txn: anytype, key: []const u8, raw: []const u8) !std.json.Value {
+    const json = if (keys.isRelationalRowKey(key)) blk: {
+        const store = @import("relational/rows/store.zig");
+        const schema = (try @import("../schema.zig").loadSchemaVersionTxn(txn, a, try store.rowSchemaVersion(raw))) orelse return error.GraphConstraintNotReady;
+        break :blk try store.decodeValueForSchemaAlloc(a, raw, schema);
+    } else raw;
+    return std.json.parseFromSliceLeaky(std.json.Value, a, json, .{ .allocate = .alloc_always, .parse_numbers = false });
+}
+
+fn fieldReplacement(a: A, source: []const u8, root: ?std.json.Value, field: []const u8, budget: *validation.Budget) !Replacement {
+    var result: Replacement = .{ .owner = fieldOwner(source), .source = source, .targets = &.{} };
+    const doc = root orelse return result;
+    if (doc != .object) return result;
+    const value = doc.object.get(field) orelse return result;
+    if (value == .null) return result;
+    const items = switch (value) {
+        .string => (&value)[0..1],
+        .array => value.array.items,
+        else => return error.InvalidGraphEdges,
+    };
+    try budget.consume(.edges, items.len);
+    const targets = try a.alloc([]const u8, items.len);
+    for (items, targets) |item, *target| {
+        if (item != .string) return error.InvalidGraphEdges;
+        try budget.consume(.bytes, item.string.len);
+        target.* = item.string;
+    }
+    std.mem.sort([]const u8, targets, {}, struct {
+        fn less(_: void, l: []const u8, r: []const u8) bool {
+            return std.mem.lessThan(u8, l, r);
+        }
+    }.less);
+    var count: usize = 0;
+    for (targets) |target| {
+        if (count != 0 and std.mem.eql(u8, targets[count - 1], target)) continue;
+        targets[count] = target;
+        count += 1;
+    }
+    result.targets = targets[0..count];
+    return result;
+}
+
+const field_plan_key = "\x00\x00__metadata__:dag-field-plan/v1";
+
+/// Materialize the small projection needed by row writers at the ordered
+/// catalog cut. Adding unrelated indexes does not increase per-row work.
+pub fn stageFieldPlan(a: A, txn: anytype, namespace: [24]u8, indexes_bytes: []const u8) !void {
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (!try binding.hasFieldBindings(txn)) return;
+    if (indexes_bytes.len == 0) {
+        try txn.put(field_plan_key, "[]");
+        return;
+    }
+    var fields: std.ArrayList(FieldOwner) = .empty;
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(indexes_bytes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const bound = (try @import("artifact_publication.zig").LocalDagBinding.readForProducer(a, txn, namespace, index.name, index.generation)) orelse continue;
+        defer bound.deinit();
+        for (bound.value.fields orelse &.{}) |field| {
+            if (fields.items.len >= 64) return error.GraphConstraintCapacity;
+            try fields.append(a, .{ .domain = try authority.domain(bound.value.table_identity, index.generation, index.name, field.edge_type), .authority_namespace = bound.value.authority_namespace orelse namespace, .field = try a.dupe(u8, field.field_name) });
+        }
+    }
+    const encoded = try std.json.Stringify.valueAlloc(a, fields.items, .{ .emit_strings_as_arrays = true });
+    if (encoded.len > activation.max_source_page_bytes) return error.GraphConstraintCapacity;
+    try txn.put(field_plan_key, encoded);
+}
+
+/// Derive the field portion of the same final image on source prepare and
+/// commit. Catalog bindings and row afterimages share the writer snapshot.
+pub fn withFieldChanges(a: A, txn: anytype, namespace: [24]u8, documents: *const std.StringHashMapUnmanaged(void), physical: []BoundReplacement, budget: *validation.Budget) ![]BoundReplacement {
+    if (documents.count() == 0) return physical;
+    const raw_plan = txn.get(field_plan_key) catch |err| if (err == error.NotFound) return error.GraphConstraintNotReady else return err;
+    try budget.consume(.bytes, raw_plan.len);
+    const fields = try std.json.parseFromSliceLeaky([]const FieldOwner, a, raw_plan, .{ .allocate = .alloc_always });
+    if (fields.len == 0) return physical;
+    for (fields) |field| if (!std.mem.eql(u8, field.authority_namespace[0..8], namespace[0..8])) return error.GraphConstraintOwnerChanged;
+    var result: std.ArrayList(BoundReplacement) = .empty;
+    try result.appendSlice(a, physical);
+    var iter = documents.keyIterator();
+    while (iter.next()) |key| {
+        try budget.consume(.requests, 2);
+        const source = (try keys.decodeStoredDocumentRowKeyAlloc(a, key.*)) orelse return error.InvalidDagMutation;
+        // A row can change physical encoding. Resolve the alternate spelling
+        // from the same afterimage so an old-key delete cannot clear it.
+        const alternate = if (keys.isRelationalRowKey(key.*)) try keys.documentKeyAlloc(a, source) else try keys.relationalRowKeyAlloc(a, source);
+        if (documents.contains(alternate) and keys.isRelationalRowKey(key.*)) continue;
+        var stored_key = key.*;
+        const raw: ?[]const u8 = txn.get(stored_key) catch |err| blk: {
+            if (err != error.NotFound) return err;
+            stored_key = alternate;
+            break :blk txn.get(alternate) catch |other| if (other == error.NotFound) null else return other;
+        };
+        const root = if (raw) |row| root: {
+            try budget.consume(.bytes, row.len);
+            break :root try fieldDocument(a, txn, stored_key, if (keys.isRelationalRowKey(stored_key)) try a.dupe(u8, row) else row);
+        } else null;
+        for (fields) |field| {
+            try budget.consume(.requests, 1);
+            try result.append(a, .{ .domain = field.domain, .authority_namespace = field.authority_namespace, .replacement = try fieldReplacement(a, source, root, field.field, budget) });
+        }
+    }
+    std.mem.sort(BoundReplacement, result.items, {}, BoundReplacement.before);
+    return result.toOwnedSlice(a);
+}
+
 /// Read accepted physical graph artifacts from a single fenced root. The
 /// caller supplies the currently admitted catalog generation and owns the arena.
 /// The cursor advances over skipped rows as well as matching relationships.
@@ -67,17 +188,15 @@ pub fn scanAccepted(alloc: A, txn: anytype, request: activation.ScanRequest, sta
     if (!std.meta.eql(current, request.fence)) return error.GraphConstraintAttemptConflict;
 
     // Read the generation from the same snapshot as the source fence.
-    const catalog = (try @import("artifact_inventory.zig").load(alloc, txn)) orelse
-        return error.GraphConstraintNotReady;
-    defer catalog.deinit();
-    if (!std.mem.eql(u8, &catalog.value.command.namespace, &request.namespace))
-        return error.GraphConstraintRevisionChanged;
-    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(catalog.value.command.catalogs.indexes);
-    const generation = while (try indexes.next()) |index| {
-        if (index.kind == 3 and std.mem.eql(u8, index.name, request.index_name)) break index.generation;
-    } else return error.GraphConstraintRevisionChanged;
-    if (generation != request.generation) return error.GraphConstraintRevisionChanged;
+    try @import("artifact_inventory.zig").requireScanGeneration(alloc, txn, request.namespace, request.index_name, request.generation);
 
+    const Clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var clock_context: u8 = 0;
+    var field_budget: validation.Budget = .{ .clock = .{ .context = &clock_context, .now = Clock.now }, .limits = .{ .bytes = activation.max_source_page_bytes } };
     const lower = try keys.documentRangeLowerAlloc(alloc, start);
     const upper = if (end.len != 0)
         try keys.documentRangeLowerAlloc(alloc, end)
@@ -109,13 +228,22 @@ pub fn scanAccepted(alloc: A, txn: anytype, request: activation.ScanRequest, sta
             entry = null;
             break;
         }
-        const extent = row.key.len +| (if (keys.isGraphEdgeArtifactKey(row.key)) row.value.len else 0);
+        const field_row = request.field_name != null and keys.isStoredDocumentRowKey(row.key);
+        const extent = row.key.len +| (if (field_row or keys.isGraphEdgeArtifactKey(row.key)) row.value.len else 0);
         if (visited == max_rows or (visited != 0 and extent > max_bytes - bytes)) break;
         if (extent > max_bytes) return error.GraphConstraintCapacity;
         visited += 1;
         bytes += extent;
         if (next) |previous| alloc.free(previous);
         next = try alloc.dupe(u8, row.key);
+        if (field_row) {
+            const source = (try keys.decodeStoredDocumentRowKeyAlloc(alloc, next.?)) orelse return error.InvalidDagMutation;
+            const stored = if (keys.isRelationalRowKey(next.?)) try alloc.dupe(u8, row.value) else row.value;
+            const doc = try fieldDocument(alloc, txn, next.?, stored);
+            const field = try fieldReplacement(alloc, source, doc, request.field_name.?, &field_budget);
+            if (field.targets.len != 0) try result.append(alloc, field);
+            continue;
+        }
         if (try artifactReplacement(alloc, request.index_name, request.edge_type, request.generation, row.key, row.value, true)) |replacement|
             try result.append(alloc, replacement);
     }
