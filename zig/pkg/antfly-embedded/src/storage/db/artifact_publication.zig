@@ -1436,12 +1436,14 @@ pub const PreparedEffects = struct {
     }
 
     /// Construct the authority vote for this immutable publication and
-    /// reserved domain revision. The coordinator owns the pinned owner route.
+    /// reserved domain revision from the exact physical writer preview.
+    /// The coordinator owns the pinned owner route.
     pub fn dagPrepare(
         self: *@This(),
         command: Command,
         table_identity: [16]u8,
         edge_type: []const u8,
+        source: @import("dag_graph_effects.zig").PreparedSource,
         owner_epoch: u64,
         revision: u64,
     ) !?@import("../transactions.zig").DagDomainPrepare {
@@ -1452,9 +1454,12 @@ pub const PreparedEffects = struct {
         if (!std.mem.eql(u8, &versions, &command.publication_digest) or
             !std.mem.eql(u8, &versions, &prepared_digest)) return error.InvalidBatchRequest;
         const domain_id = try dag.domain(table_identity, command.producer_generation, command.producer_name, edge_type);
-        const replacements = try self.dagReplacements(command.producer_name, edge_type);
-        if (replacements.len == 0) return null;
-        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, @import("dag_graph_effects.zig").publicationTransaction(versions), versions, replacements);
+        const effects = @import("dag_graph_effects.zig");
+        const transaction = effects.publicationTransaction(versions);
+        if (!std.mem.eql(u8, &source.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+        const image = try effects.mergePreparedSources(self.arena.allocator(), domain_id, transaction, &.{source});
+        if (image.replacements.len == 0) return null;
+        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, transaction, image.versions, image.replacements);
     }
 
     /// Bind the guarded publication to the physical writer. Authority validation
