@@ -56,6 +56,7 @@ pub const Capture = struct {
     replay_ambiguous: bool = false,
     dag_bindings: ?bool = null,
     dag_publication: ?publication.Digest = null,
+    dag_expected_source: ?dag_effects.PreparedSource = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
     dag_source_mutation: bool = false,
@@ -324,6 +325,12 @@ pub const Capture = struct {
             return error.GraphConstraintAttemptConflict;
     }
 
+    const OrderedClock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+
     /// Called after retained capture; its native clock advance, if any, is
     /// reused. The caller temporarily suppresses retained metadata observation
     /// while this helper stages only the revision sidecars and native clock.
@@ -334,17 +341,17 @@ pub const Capture = struct {
             if (self.dag_fence_changed) return error.GraphConstraintBusy;
             try DagSourceFence.requireWritable(txn);
         }
-        if (self.dag_graph_preimages.count() != 0) {
+        if (self.dag_expected_source) |expected| {
+            var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
+            defer arena.deinit();
+            var budget: @import("../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
+            try self.requirePreparedDagSource(arena.allocator(), txn, expected, &budget);
+        } else if (self.dag_graph_preimages.count() != 0) {
             var arena = std.heap.ArenaAllocator.init(self.allocator orelse return error.InvalidDagAuthority);
             defer arena.deinit();
             const scratch = arena.allocator();
             const owner = (try authority.load(txn)) orelse return error.GraphConstraintNotReady;
             const validation = @import("../graph/dag_validation.zig");
-            const OrderedClock = struct {
-                fn now(_: *anyopaque) u64 {
-                    return 0;
-                }
-            };
             var budget: validation.Budget = .{ .clock = .{ .context = self, .now = OrderedClock.now } };
             self.staging = true;
             defer self.staging = false;

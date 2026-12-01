@@ -1154,6 +1154,7 @@ pub const Batch = struct {
         set_replay_opaque: ?*const fn (*anyopaque, u64, []const u8) anyerror!void = null,
         set_queued_participant: ?*const fn (*anyopaque, @import("commit_participant.zig").Queued) anyerror!void = null,
         set_commit_participant: ?*const fn (*anyopaque, @import("commit_participant.zig").Participant) anyerror!void = null,
+        set_dag_source_image: ?*const fn (*anyopaque, DagSourceImage) anyerror!void = null,
         contains_many_sorted: ?*const fn (*anyopaque, []const []const u8, []bool) anyerror!void = null,
         /// WS4 phase 2: optional second write surface into this handle's
         /// index-catalog root (a catalog root separate from the primary
@@ -1312,6 +1313,13 @@ pub const Batch = struct {
     pub fn setQueuedParticipant(self: *Batch, participant: @import("commit_participant.zig").Queued) !void {
         const attach = self.vtable.set_queued_participant orelse return error.Unsupported;
         try BoundaryAbi.call("set_queued_participant", self.boundary_dispatch, attach, .{ self.ptr, participant });
+    }
+
+    pub const DagSourceImage = @import("db/dag_graph_effects.zig").PreparedSource;
+
+    pub fn setDagSourceImage(self: *Batch, image: DagSourceImage) !void {
+        const attach = self.vtable.set_dag_source_image orelse return error.Unsupported;
+        try BoundaryAbi.call("set_dag_source_image", self.boundary_dispatch, attach, .{ self.ptr, image });
     }
 
     pub fn setCommitParticipant(self: *Batch, participant: @import("commit_participant.zig").Participant) !void {
@@ -2576,6 +2584,10 @@ pub fn batchFrom(allocator: Allocator, handle: anytype) !Batch {
             return unbox(ptr).handle.setQueuedParticipant(participant);
         }
 
+        pub fn setDagSourceImage(ptr: *anyopaque, image: Batch.DagSourceImage) anyerror!void {
+            return unbox(ptr).handle.setDagSourceImage(image);
+        }
+
         pub fn setCommitParticipant(ptr: *anyopaque, participant: @import("commit_participant.zig").Participant) anyerror!void {
             return unbox(ptr).handle.setCommitParticipant(participant);
         }
@@ -2606,6 +2618,7 @@ pub fn batchFrom(allocator: Allocator, handle: anytype) !Batch {
             .set_replay_opaque = if (@hasDecl(Handle, "setReplayOpaque")) vt.setReplayOpaque else null,
             .set_queued_participant = if (@hasDecl(Handle, "setQueuedParticipant")) vt.setQueuedParticipant else null,
             .set_commit_participant = if (@hasDecl(Handle, "setCommitParticipant")) vt.setCommitParticipant else null,
+            .set_dag_source_image = if (@hasDecl(Handle, "setDagSourceImage")) vt.setDagSourceImage else null,
             .contains_many_sorted = if (@hasDecl(Handle, "containsManySorted")) vt.containsManySorted else null,
             .put_index_catalog = if (@hasDecl(Handle, "putIndexCatalogBatch")) vt.putIndexCatalogBatch else null,
             .get_index_catalog = if (@hasDecl(Handle, "getIndexCatalogAlloc")) vt.getIndexCatalogAlloc else null,

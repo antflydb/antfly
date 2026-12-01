@@ -292,13 +292,19 @@ pub const PreparedSource = struct {
         } else |err| if (err != error.NotFound) return err;
     }
 
-    /// Terminal source resolution owns packet retirement. Commit must apply
-    /// the frozen image under an accepted authority decision.
-    pub fn resolve(txn: anytype, transaction: authority.TransactionId, committed: bool) !void {
+    /// Retire the packet in the terminal writer. An empty effect set can
+    /// commit without an authority vote if the writer reproduces that image.
+    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool) !?PreparedSource {
         const key = storageKey(transaction);
-        _ = txn.get(&key) catch |err| if (err == error.NotFound) return else return err;
-        if (committed) return error.GraphConstraintNotReady;
+        const raw = txn.get(&key) catch |err| if (err == error.NotFound) return null else return err;
+        const image: ?PreparedSource = if (committed) blk: {
+            const prepared = try decode(scratch, raw);
+            if (prepared.changes.len != 0) return error.GraphConstraintNotReady;
+            if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
+            break :blk prepared;
+        } else null;
         try txn.delete(&key);
+        return image;
     }
 
     /// Verify that this source's contribution is covered by the exact vote

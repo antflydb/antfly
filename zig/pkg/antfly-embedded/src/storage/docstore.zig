@@ -1445,6 +1445,12 @@ pub const DocStore = struct {
         /// in-flight count. See `releaseSourceCertificateOnce`.
         source_certificate_released: bool = false,
 
+        pub fn setDagSourceImage(self: *Batch, image: backend_erased.Batch.DagSourceImage) !void {
+            if (self.artifact_inputs.dag_expected_source != null or image.changes.len != 0) return error.GraphConstraintNotReady;
+            self.artifact_inputs.dag_expected_source = image;
+            self.artifact_inputs.allocator = self.alloc;
+        }
+
         pub fn setCommitParticipant(self: *Batch, participant: @import("commit_participant.zig").Participant) !void {
             if (participant.queued) |queued| {
                 if (self.runtime) |*runtime| {

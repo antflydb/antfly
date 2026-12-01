@@ -5489,8 +5489,10 @@ pub const TxnManager = struct {
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
         };
-        if (reservation) |change| if (change.dag_source_resolution) |resolve|
-            try DagPreparedSource.resolve(batch, resolve.id, resolve.status == .committed);
+        if (reservation) |change| if (change.dag_source_resolution) |resolve| {
+            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed)) |image|
+                try raw_batch.setDagSourceImage(image);
+        };
         if (recording) {
             const view = @import("commit_participant.zig").View.from(&raw_batch);
             var journal: CommitGuard.GuardedView = .{ .original = view };
@@ -10514,7 +10516,10 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     defer arena.deinit();
     const namespace: [24]u8 = @splat(3);
     const transaction: TxnId = @splat(4);
-    const prepared = try DagPreparedSource.init(transaction, namespace, &.{});
+    const prepared = try DagPreparedSource.init(transaction, namespace, &.{.{
+        .domain = @splat(8),
+        .replacement = .{ .owner = @splat(9), .source = "a", .targets = &.{"b"} },
+    }});
     var manager = try TxnManager.init(alloc, &store);
     defer manager.deinit();
     try manager.initTransaction(transaction, 100);
@@ -10536,10 +10541,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
         var writer = try store.beginWriteTxn();
         errdefer writer.abort();
         try prepared.stage(alloc, &writer);
-        const different = try DagPreparedSource.init(transaction, namespace, &.{.{
-            .domain = @splat(8),
-            .replacement = .{ .owner = @splat(9), .source = "a", .targets = &.{"b"} },
-        }});
+        const different = try DagPreparedSource.init(transaction, namespace, &.{});
         try std.testing.expectError(error.GraphConstraintAttemptConflict, different.stage(alloc, &writer));
         const fence: dag.SourceFence = .{ .activation = @splat(5), .snapshot = @splat(6) };
         try std.testing.expectError(error.GraphConstraintBusy, TxnManager.stageDagSourceFence(&writer, fence));
@@ -10556,8 +10558,15 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try std.testing.expectError(error.GraphConstraintNotReady, manager.resolveIntents(transaction, .committed, 200));
     try std.testing.expectEqual(TxnStatus.pending, (try manager.loadTransactionRecord(transaction)).status);
     try manager.resolveIntents(transaction, .aborted, 200);
+    const empty_id: TxnId = @splat(7);
+    const empty = try DagPreparedSource.init(empty_id, namespace, &.{});
+    try manager.initTransaction(empty_id, 300);
+    try manager.writeIntentsExtraBatch(empty_id, &.{}, &.{}, .{ .dag_source = empty });
+    try manager.resolveIntents(empty_id, .committed, 400);
+
     var writer = try store.beginWriteTxn();
     defer writer.abort();
+    try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, empty_id, namespace) == null);
     try std.testing.expect(try TxnManager.readPreparedDagSourcePacket(&writer, transaction) == null);
     try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, transaction, namespace) == null);
     try TxnManager.stageDagSourceFence(&writer, .{ .activation = @splat(5), .snapshot = @splat(6) });
