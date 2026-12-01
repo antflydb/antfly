@@ -1444,7 +1444,6 @@ pub const PreparedEffects = struct {
         edge_type: []const u8,
         owner_epoch: u64,
         revision: u64,
-        transaction: @import("../transactions.zig").TxnId,
     ) !?@import("../transactions.zig").DagDomainPrepare {
         const dag = @import("../../graph/dag_authority.zig");
         if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
@@ -1455,7 +1454,7 @@ pub const PreparedEffects = struct {
         const domain_id = try dag.domain(table_identity, command.producer_generation, command.producer_name, edge_type);
         const replacements = try self.dagReplacements(command.producer_name, edge_type);
         if (replacements.len == 0) return null;
-        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, transaction, versions, replacements);
+        return @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(domain_id, owner_epoch, revision, @import("dag_graph_effects.zig").publicationTransaction(versions), versions, replacements);
     }
 
     /// Bind the guarded publication to the physical writer. Authority validation

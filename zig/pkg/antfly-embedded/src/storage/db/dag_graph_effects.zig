@@ -560,6 +560,16 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
 
 /// Stage all co-located contributions of a physical writer in their final
 /// state. Already staged producer decisions are recognized by their manifest.
+/// Stable across authority revision changes and publication delivery retries.
+pub fn publicationTransaction(publication: authority.Digest) authority.TransactionId {
+    var hash = std.crypto.hash.Blake3.init(.{});
+    hash.update("antfly/dag-artifact-publication-transaction/v1");
+    hash.update(&publication);
+    var id: authority.TransactionId = undefined;
+    hash.final(&id);
+    return id;
+}
+
 pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entries: []const BoundReplacement, publication: ?authority.Digest, budget: *validation.Budget) !void {
     if (entries.len == 0) return;
     const source_digest = try sourceChangesDigest(namespace, entries);
@@ -595,15 +605,18 @@ pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entr
         hash.update(&revision);
         if (publication) |digest| hash.update(&digest);
         const version = hash.finalResult();
-        const candidate = authority.Contributions.candidate(version, replacements.items);
-        const vote: @import("../transactions.zig").DagDomainPrepare = .{
-            .domain = domain,
-            .epoch = state.owner_epoch,
-            .revision = state.revision,
-            .producer_versions = version,
-            .attempt = .{ .id = candidate, .transaction = candidate[0..16].*, .candidate = candidate },
-            .replacements = replacements.items,
-        };
+        const transaction = if (publication) |digest|
+            publicationTransaction(digest)
+        else
+            version[0..16].*;
+        const vote = @import("../transactions.zig").DagDomainPrepare.fromSourceEffects(
+            domain,
+            state.owner_epoch,
+            state.revision,
+            transaction,
+            version,
+            replacements.items,
+        );
         var witness: validation.Witness = .{};
         _ = try vote.stagePublication(alloc, txn, budget, &witness);
     }
