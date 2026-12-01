@@ -58922,7 +58922,7 @@ const PreparedDenseRegionFixture = struct {
                 const installed = &selected.pool.regions[0];
                 for (pool.metal_dispatch_requirements) |requirement| {
                     if (requirement != .training_ffn) continue;
-                    try std.testing.expect(MetalCompute.attestsTrainingFfn(cb, &installed.owner, requirement.training_ffn));
+                    try std.testing.expect(MetalCompute.attestsTrainingFfn(cb, installed.owner, requirement.training_ffn));
                     const owner: *const MetalCompute.TrainingFfnRegion = @ptrCast(@alignCast(installed.owner.context));
                     try std.testing.expectEqual(@as(usize, 2), owner.linear_count);
                     try std.testing.expectEqual(graph.outputs.items.len, installed.outputs.len);
