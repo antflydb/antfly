@@ -16226,6 +16226,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     scheduler.current = 0;
     const wide = &scheduler.consumers.?[5];
     wide.transform = transform;
+    wide.legacy_embedding_identity_bytes = default_pdf_attachment_bytes;
     wide.max_items = 16;
     wide.max_pages = 32;
     var singleton = batch;
@@ -16266,6 +16267,15 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     try std.testing.expectEqual(@as(usize, 8), harness.last_embed_items);
     try scheduler.emit(PreparedDocumentSourceCache.sourceIdentity("https://example.test/source.pdf"), &digest, "{}", 16, transform, .{ .encoded = sparse_window }, "", null, window_lease);
     try std.testing.expectEqual(@as(usize, 4), harness.embed_calls);
+    for ([_]usize{ 1, 16 << 20 }) |cap| {
+        var changed = wide.*;
+        changed.transform.output_bytes = cap;
+        var request = requests[5];
+        request.sequence = scheduler.sequence;
+        const pending = try scheduler.pendingEmbeddingPages(&changed, request, &digest, .{ .encoded = sparse_window });
+        defer alloc.free(pending);
+        try std.testing.expect(std.mem.indexOfScalar(bool, pending, true) == null);
+    }
     // If compaction leaves a partial window tail, the independent traversal
     // can fill it with later pages. Do not stage a premature singleton.
     interleaved[15].page_number = 17;
@@ -39446,6 +39456,15 @@ test "encoded attachment execution limits apply per media item before framing" {
     reader.producer_type = .extractor;
     reader.source_parts_json =
         \\{"documents":[{"url":"data:application/pdf;base64,YWJjZA==","media_type":"application/pdf"}]}
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.source_parts_json =
+        \\[{"type":"image_url","image_url":"data:image/png;base64,YWJjZA=="}]
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.producer_type = .generator;
+    reader.source_parts_json =
+        \\[{"type":"media","mime_type":"image/png","data":"YWJjZA=="}]
     ;
     try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
     reader.producer_type = .transcriber;

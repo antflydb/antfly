@@ -34,11 +34,12 @@ fn string(object: std.json.Value, field: []const u8) ?[]const u8 {
     return if (value == .string) value.string else null;
 }
 
-fn validateGeneratorPart(part: std.json.Value, limit: usize) !void {
+fn validateContentPart(part: std.json.Value, extractor: bool, limit: usize) !void {
     const kind = string(part, "type") orelse return;
     if (std.mem.eql(u8, kind, "image_url")) {
         const image = part.object.get("image_url") orelse return;
-        try locator(string(image, "url") orelse return, limit);
+        const url = if (extractor and image == .string) image.string else string(image, "url") orelse return;
+        try locator(url, limit);
         return;
     }
     if (!std.mem.eql(u8, kind, "media")) return;
@@ -46,15 +47,27 @@ fn validateGeneratorPart(part: std.json.Value, limit: usize) !void {
         try locator(url, limit);
         return;
     }
-    if (string(part, "mime_type") == null) return;
+    if (!extractor and string(part, "mime_type") == null) return;
     const data = string(part, "data") orelse return;
-    if (data.len > limit) try check(try work.validateCanonicalStandardBase64(data), limit);
+    if (data.len <= limit) return;
+    if (work.hasDataUriScheme(data)) return locator(data, limit);
+    try check(try work.validateCanonicalStandardBase64(data), limit);
+}
+
+fn validateContentParts(a: std.mem.Allocator, request: asset.Request, limit: usize) !void {
+    const raw = request.source_parts_json orelse return;
+    if (raw.len <= limit) return;
+    const trimmed = std.mem.trimStart(u8, raw, &std.ascii.whitespace);
+    if (trimmed.len == 0 or trimmed[0] != '[') return;
+    const parts = try std.json.parseFromSlice(std.json.Value, a, trimmed, .{});
+    defer parts.deinit();
+    for (parts.value.array.items) |part| try validateContentPart(part, request.producer_type == .extractor, limit);
 }
 
 pub fn validateAsset(a: std.mem.Allocator, request: asset.Request, limit: usize) !void {
     for (request.media) |media| try check(media.bytes.len, limit);
     // A reader with binary attachments uses its source only for metadata.
-    if (request.media.len > 0 and request.producer_type != .generator) return;
+    if (request.media.len > 0 and request.producer_type != .generator and request.producer_type != .extractor) return;
     const source = std.mem.trim(u8, request.source_text, &std.ascii.whitespace);
     if (source.len <= limit and (if (request.source_parts_json) |parts| parts.len else 0) <= limit) return;
     switch (request.producer_type) {
@@ -64,13 +77,7 @@ pub fn validateAsset(a: std.mem.Allocator, request: asset.Request, limit: usize)
             defer selected.deinit(a);
             for (selected.images) |url| try locator(url, limit);
         },
-        .generator => if (request.source_parts_json) |parts| {
-            const parsed = try std.json.parseFromSlice(std.json.Value, a, parts, .{});
-            defer parsed.deinit();
-            if (parsed.value == .array) for (parsed.value.array.items) |part| {
-                try validateGeneratorPart(part, limit);
-            };
-        },
+        .generator => try validateContentParts(a, request, limit),
         .transcriber => try locator(source, limit),
         .extractor => if (try asset.extractionDocumentInput(a, request)) |input| switch (input) {
             .locator => |document| try locator(document.url, limit),
@@ -81,7 +88,7 @@ pub fn validateAsset(a: std.mem.Allocator, request: asset.Request, limit: usize)
                     if (string(document, "url")) |url| try locator(url, limit);
                 };
             },
-        },
+        } else try validateContentParts(a, request, limit),
         else => {},
     }
 }
