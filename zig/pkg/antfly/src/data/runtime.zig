@@ -16318,6 +16318,22 @@ pub const DataServer = struct {
         route: DagActivationRoute,
         control: anytype,
     ) !T {
+        return self.readDagActivationControlBounded(allocator, table, cancellation, T, route, control, null);
+    }
+
+    fn readDagActivationControlBounded(
+        self: *DataServer,
+        allocator: std.mem.Allocator,
+        table: []const u8,
+        cancellation: antfly.db.types.CancellationToken,
+        comptime T: type,
+        route: DagActivationRoute,
+        control: anytype,
+        remaining_bytes: ?*usize,
+    ) !T {
+        if (remaining_bytes) |remaining| {
+            if (remaining.* == 0) return error.GraphConstraintCapacity;
+        }
         try cancellation.check();
         try route.validate();
         const json = try std.json.Stringify.valueAlloc(allocator, control, .{ .emit_strings_as_arrays = true });
@@ -16337,10 +16353,15 @@ pub const DataServer = struct {
                 _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
                 var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
                 var response = try client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                    .max_response_bytes = if (remaining_bytes) |remaining| remaining.* else null,
                     .catalog_route_fence = route.fence,
                     .relational_topology_json = json,
-                });
+                }) catch |err| switch (err) {
+                    error.ResponseTooLarge => return error.GraphConstraintCapacity,
+                    else => return err,
+                };
                 defer response.deinit(allocator);
+                try chargeDagEvidenceBytes(remaining_bytes, response.body.len);
                 return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
             }
         }
@@ -16351,7 +16372,14 @@ pub const DataServer = struct {
             .cancellation = cancellation,
         }, .read_index)) orelse return error.GraphConstraintNotReady;
         defer response.deinit(allocator);
+        try chargeDagEvidenceBytes(remaining_bytes, response.json.len);
         return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
+    }
+
+    fn chargeDagEvidenceBytes(remaining_bytes: ?*usize, bytes: usize) !void {
+        const remaining = remaining_bytes orelse return;
+        if (bytes > remaining.*) return error.GraphConstraintCapacity;
+        remaining.* -= bytes;
     }
 
     /// Pin the accepted base revision on the exact root that will vote.
@@ -16486,12 +16514,13 @@ pub const DataServer = struct {
         route: DagActivationRoute,
         transaction: antfly.db.types.TxnId,
         domain: DagAuthority.Digest,
+        remaining_bytes: *usize,
         cancellation: antfly.db.types.CancellationToken,
     ) !DagAuthority.TransactionParticipant.AcceptedVote {
-        const result = try self.readDagActivationControl(scratch, table_name, cancellation, DagAuthority.TransactionParticipant.AcceptedVote, route, .{
+        const result = try self.readDagActivationControlBounded(scratch, table_name, cancellation, DagAuthority.TransactionParticipant.AcceptedVote, route, .{
             .mode = @as(enum { dag_accepted_vote }, .dag_accepted_vote),
             .dag_accepted = DagEffects.AcceptedVoteRequest{ .namespace = route.namespace, .domain = domain, .transaction = transaction },
-        });
+        }, remaining_bytes);
         const receipt = result.receipt;
         const revision = std.math.add(u64, result.base_revision, 1) catch return error.GraphConstraintRevisionChanged;
         if (result.epoch == 0 or receipt.outcome != .accepted or receipt.revision != revision or
@@ -16612,7 +16641,7 @@ pub const DataServer = struct {
             const route = routes.get(domain) orelse return error.GraphConstraintNotReady;
             var change_end = change_start + 1;
             while (change_end < source.changes.len and std.mem.eql(u8, &source.changes[change_end].domain, &domain)) : (change_end += 1) {}
-            const saved = self.readAcceptedDagVote(scratch, table, route, transaction, domain, budget.token()) catch |err|
+            const saved = self.readAcceptedDagVote(scratch, table, route, transaction, domain, &remaining_bytes, budget.token()) catch |err|
                 return classifyDagEvidenceError(&budget, err);
             const vote: antfly.db.types.DagDomainPrepare = .{
                 .domain = domain,

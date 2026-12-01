@@ -808,6 +808,7 @@ pub const ApiHttpClient = struct {
     }
 
     pub const GroupLookupOptions = struct {
+        max_response_bytes: ?usize = null,
         /// Process-local captured route; transported through the existing
         /// private route header and requiring receiver acknowledgement.
         privacy_original: bool = false,
@@ -986,7 +987,7 @@ pub const ApiHttpClient = struct {
             .headers = headers[0..header_count],
             .timeout_ms = timeout_ms,
             .cancellation = cancellation,
-            .max_response_bytes = if (options.include_json_null_fields) TypedLookup.max_response_bytes else null,
+            .max_response_bytes = if (options.include_json_null_fields) @min(TypedLookup.max_response_bytes, options.max_response_bytes orelse TypedLookup.max_response_bytes) else options.max_response_bytes,
         });
         defer resp.deinit(self.alloc);
         if (options.seed_plan_json.len != 0 and (resp.status == 400 or resp.status == 409)) {
