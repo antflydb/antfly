@@ -888,15 +888,27 @@ pub const Record = struct {
         try self.identity.validate();
         try self.identity.validateHistoryCohort(self.participants);
         if (self.identity.kind == .graph_commit) {
-            var has_source = false;
-            var has_authority = false;
+            if (self.participants.len > max_participants) return error.InvalidCatalogRecord;
+            const Roles = struct { source: bool = false, authority: bool = false };
+            var tables: std.AutoHashMapUnmanaged(u64, Roles) = .empty;
+            defer tables.deinit(a);
+            var domains: std.AutoHashMapUnmanaged([32]u8, void) = .empty;
+            defer domains.deinit(a);
             for (self.participants) |part| {
                 if (part.route.route.execution != .raft or part.publication_capture != null) return error.InvalidCatalogRecord;
                 const dag = part.dag orelse continue;
-                has_source = has_source or dag.capturesSource();
-                has_authority = has_authority or dag.votesAsAuthority();
+                if (dag.domains.len > 64) return error.InvalidCatalogRecord;
+                const table = try tables.getOrPut(a, part.route.table_id);
+                if (!table.found_existing) table.value_ptr.* = .{};
+                table.value_ptr.source = table.value_ptr.source or dag.capturesSource();
+                table.value_ptr.authority = table.value_ptr.authority or dag.votesAsAuthority();
+                for (dag.domains) |domain| {
+                    if ((try domains.getOrPut(a, domain)).found_existing) return error.InvalidCatalogRecord;
+                }
             }
-            if (!has_source or !has_authority) return error.InvalidCatalogRecord;
+            if (tables.count() == 0) return error.InvalidCatalogRecord;
+            var roles = tables.valueIterator();
+            while (roles.next()) |table| if (!table.source or !table.authority) return error.InvalidCatalogRecord;
         }
         if (self.history_released & ~self.mask() != 0 or (self.history_released != 0 and self.history_certificate == null))
             return error.InvalidCatalogRecord;
@@ -2698,6 +2710,12 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     graph.manifest_digest = try manifestDigest(a, graph_parts, epoch);
     const graph_record: Record = .{ .identity = graph, .participants = graph_parts, .phase = .prepared, .was_prepared = true, .votes = 1 };
     try graph_record.validate(a);
+    var incomplete = graph_record;
+    var source_only = graph_parts[0];
+    source_only.dag = .{ .role = .source };
+    incomplete.participants = &.{source_only};
+    incomplete.identity.manifest_digest = try manifestDigest(a, incomplete.participants, epoch);
+    try std.testing.expectError(error.InvalidCatalogRecord, incomplete.validate(a));
     try std.testing.expect(recoveryDecision(graph_record, 2000) == .commit);
     const graph_owner = try graph.owner(a);
     try std.testing.expectError(error.InvalidPreparedTransactionPhase, advance(a, graph_record, graph_record.revision, graph_owner, .{ .abort = 11 }));
