@@ -312,6 +312,7 @@ pub const PreparedSource = struct {
     pub const Acceptance = struct {
         vote: Vote,
         remote_receipt: ?authority.Receipt = null,
+        authority_namespace: ?[24]u8 = null,
     };
 
     /// Retire a prepared source only after the exact authority
@@ -355,6 +356,13 @@ pub const PreparedSource = struct {
                 return error.GraphConstraintAttemptConflict;
             var end = start + 1;
             while (end < self.changes.len and std.mem.eql(u8, &self.changes[end].domain, &vote.domain)) : (end += 1) {}
+            const acceptance_namespace = acceptance.authority_namespace orelse self.namespace;
+            for (self.changes[start..end]) |change| {
+                const expected = change.authority_namespace orelse continue;
+                if (!std.mem.eql(u8, &expected, &acceptance_namespace) or
+                    (acceptance.remote_receipt == null and !std.mem.eql(u8, &expected, &self.namespace)))
+                    return error.GraphConstraintOwnerChanged;
+            }
             const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
             var selected = self;
             selected.changes = self.changes[start..end];

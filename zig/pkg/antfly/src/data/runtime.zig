@@ -16681,7 +16681,7 @@ pub const DataServer = struct {
             var selected = source;
             selected.changes = source.changes[change_start..change_end];
             try selected.requireAcceptedVote(vote, saved.receipt);
-            try acceptances.append(scratch, .{ .vote = vote, .remote_receipt = saved.receipt });
+            try acceptances.append(scratch, .{ .vote = vote, .remote_receipt = saved.receipt, .authority_namespace = route.namespace });
             change_start = change_end;
         }
         var admission = fence;

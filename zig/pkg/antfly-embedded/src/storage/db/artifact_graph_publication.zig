@@ -311,6 +311,14 @@ test "ordered artifact inventory graph publication validates guards generations 
             try std.testing.expect(writer.artifact_inputs.dag_expected_source == null);
             var witness: validation.Witness = .{};
             _ = try physical_vote.stagePublication(arena.allocator(), &writer, &budget, &witness);
+            var wrong_authority = command.namespace;
+            wrong_authority[23] ^= 1;
+            try std.testing.expectError(error.GraphConstraintOwnerChanged, guarded_effects.bindAcceptedDagPublication(
+                &writer,
+                guarded,
+                preview,
+                &.{.{ .vote = physical_vote, .authority_namespace = wrong_authority }},
+            ));
             try guarded_effects.bindAcceptedDagPublication(&writer, guarded, preview, &.{.{ .vote = physical_vote }});
             try writer.put(edge_key, edge);
             try writer.commit();
