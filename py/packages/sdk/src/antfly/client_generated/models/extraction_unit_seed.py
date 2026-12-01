@@ -21,9 +21,14 @@ class ExtractionUnitSeed:
     """One unit of a rich document extraction seed. Only data the caller has
     is recorded; nothing absent (coordinates, timing) is fabricated. Unit
     ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+    A page repair retains the published unit id and original page geometry.
+    Its additional string fields `reader_model` and `reader_revision` name
+    the reader that produced the replacement text.
 
         Attributes:
             text (str):
+            reader_model (str | Unset): Required only for page repair. Caller-asserted reader model.
+            reader_revision (str | Unset): Required only for page repair. Caller-asserted immutable reader revision.
             unit_type (str | Unset): Defaults to `page` with a page number, `transcript` with spans, else `document` (the
                 plain text route's unit).
             page_number (int | Unset):
@@ -38,6 +43,8 @@ class ExtractionUnitSeed:
     """
 
     text: str
+    reader_model: str | Unset = UNSET
+    reader_revision: str | Unset = UNSET
     unit_type: str | Unset = UNSET
     page_number: int | Unset = UNSET
     page_label: str | Unset = UNSET
@@ -49,6 +56,10 @@ class ExtractionUnitSeed:
 
     def to_dict(self) -> dict[str, Any]:
         text = self.text
+
+        reader_model = self.reader_model
+
+        reader_revision = self.reader_revision
 
         unit_type = self.unit_type
 
@@ -92,6 +103,10 @@ class ExtractionUnitSeed:
                 "text": text,
             }
         )
+        if reader_model is not UNSET:
+            field_dict["reader_model"] = reader_model
+        if reader_revision is not UNSET:
+            field_dict["reader_revision"] = reader_revision
         if unit_type is not UNSET:
             field_dict["unit_type"] = unit_type
         if page_number is not UNSET:
@@ -118,6 +133,10 @@ class ExtractionUnitSeed:
 
         d = dict(src_dict)
         text = d.pop("text")
+
+        reader_model = d.pop("reader_model", UNSET)
+
+        reader_revision = d.pop("reader_revision", UNSET)
 
         unit_type = d.pop("unit_type", UNSET)
 
@@ -163,6 +182,8 @@ class ExtractionUnitSeed:
 
         extraction_unit_seed = cls(
             text=text,
+            reader_model=reader_model,
+            reader_revision=reader_revision,
             unit_type=unit_type,
             page_number=page_number,
             page_label=page_label,

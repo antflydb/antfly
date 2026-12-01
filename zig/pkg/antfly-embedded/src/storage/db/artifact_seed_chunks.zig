@@ -40,7 +40,7 @@ const record_name_prefix = "\x00seeded-chunks\x00";
 /// document. Output-only provenance markers must not invalidate their own work.
 pub fn isProducerInputKey(key: []const u8) bool {
     const name = seedName(key) orelse return false;
-    inline for (.{ record_name_prefix, unit_record_name_prefix, vectors_record_name_prefix, partial_record_name_prefix, extraction_record_name_prefix }) |prefix| {
+    inline for (.{ record_name_prefix, unit_record_name_prefix, vectors_record_name_prefix, partial_record_name_prefix, repair_record_name_prefix, extraction_record_name_prefix }) |prefix| {
         if (hasSeedPrefix(name, prefix)) return true;
     }
     return false;
@@ -337,17 +337,26 @@ test "staged chunk vectors bind their chunk record and embedder revision" {
 }
 
 const partial_magic = "antfly-partial-extraction-v1\x00";
+const repair_record_name_prefix = "\x00page-repairs\x00";
 const partial_record_name_prefix = "\x00partial-extraction\x00";
 
 /// Seeded pages of a partial document extraction, bound to the source URL and
 /// extraction configuration they were accepted for. The extraction producer
 /// extracts the document and uses these pages in place of its own.
 pub fn partialExtractionKeyAlloc(alloc: Allocator, doc_key: []const u8, extraction_name: []const u8) ![]u8 {
+    return extractionPageRecordKey(alloc, doc_key, extraction_name, partial_record_name_prefix);
+}
+
+pub fn repairKeyAlloc(alloc: Allocator, doc_key: []const u8, extraction_name: []const u8) ![]u8 {
+    return extractionPageRecordKey(alloc, doc_key, extraction_name, repair_record_name_prefix);
+}
+
+fn extractionPageRecordKey(alloc: Allocator, doc_key: []const u8, extraction_name: []const u8, prefix: []const u8) ![]u8 {
     var list = std.ArrayListUnmanaged(u8).empty;
     defer list.deinit(alloc);
     try internal_keys.appendDocumentPrefix(&list, alloc, doc_key);
     try list.append(alloc, internal_keys.asset_state_kind);
-    const name = try std.mem.concat(alloc, u8, &.{ partial_record_name_prefix, extraction_name });
+    const name = try std.mem.concat(alloc, u8, &.{ prefix, extraction_name });
     defer alloc.free(name);
     try internal_keys.appendEncodedComponent(&list, alloc, name);
     return try list.toOwnedSlice(alloc);
@@ -366,6 +375,52 @@ pub fn partialExtractionSeed(record: ?[]const u8, source_url: []const u8, config
     const expected = extractionSourceDigest(source_url, config_json);
     if (!std.mem.eql(u8, bytes[partial_magic.len..][0..32], &expected)) return null;
     return bytes[partial_magic.len + 32 ..];
+}
+
+// The revision covers both the source binding and every repaired page. Its
+// fixed-size prefix can be checked under the publication transaction.
+pub fn repairRevision(record: ?[]const u8) !?[32]u8 {
+    const bytes = record orelse return null;
+    if (bytes.len <= 40) return error.InvalidArtifactSeed;
+    return bytes[0..32].*;
+}
+
+pub fn repairGeneration(record: []const u8) u64 {
+    return std.mem.readInt(u64, record[32..40], .little);
+}
+
+pub fn repairSeed(record: ?[]const u8, url: []const u8, config: []const u8) !?[]const u8 {
+    _ = try repairRevision(record);
+    return if (record) |bytes| partialExtractionSeed(bytes[40..], url, config) else null;
+}
+
+/// Accumulate independently submitted page repairs for this exact source and
+/// recipe. The latest accepted repair replaces only its named pages.
+pub fn mergeRepairAlloc(alloc: Allocator, old: ?[]const u8, url: []const u8, config: []const u8, value: []const u8) ![]u8 {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var next = try std.json.parseFromSliceLeaky(std.json.Value, a, value, .{ .parse_numbers = false });
+    const guard = (try artifact_seeds.extractionRepair(next)) orelse return error.InvalidArtifactSeed;
+    const items = next.object.getPtr("units").?;
+    var numbers: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    for (items.array.items) |page| try numbers.put(a, try artifact_seeds.pageNumber(page), {});
+    if (try repairSeed(old, url, config)) |raw| {
+        const prev = try std.json.parseFromSliceLeaky(std.json.Value, a, raw, .{ .parse_numbers = false });
+        const prior = (try artifact_seeds.extractionRepair(prev)) orelse return error.InvalidArtifactSeed;
+        if (std.mem.eql(u8, prior.source_fingerprint, guard.source_fingerprint)) {
+            for (prev.object.get("units").?.array.items) |page| {
+                if (!numbers.contains(try artifact_seeds.pageNumber(page))) try items.array.append(page);
+            }
+        }
+    }
+    if (items.array.items.len > artifact_seeds.max_extraction_units) return error.InvalidArtifactSeed;
+    const payload = try encodePartialExtractionAlloc(a, url, config, try std.json.Stringify.valueAlloc(a, next, .{}));
+    var revision: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(payload, &revision, .{});
+    var generation: [8]u8 = undefined;
+    std.mem.writeInt(u64, &generation, guard.generation, .little);
+    return std.mem.concat(alloc, u8, &.{ &revision, &generation, payload });
 }
 
 const extraction_magic = "antfly-seeded-extraction-v1\x00";
@@ -682,4 +737,30 @@ test "seeded chunk records bind to their exact input" {
     const key = try keyAlloc(alloc, "doc:a", "body_chunks_v1");
     defer alloc.free(key);
     try std.testing.expect(internal_keys.isRestoreArtifactKey(key));
+}
+
+test "page repair accumulation binds all supplied outputs to the exact source" {
+    const a = std.testing.allocator;
+    const first = try mergeRepairAlloc(a, null, "pdf", "recipe",
+        \\{"repair":{"generation":1,"source_fingerprint":"source-a"},"units":[{"page_number":1,"text":"one","reader_model":"small","reader_revision":"v1"}]}
+    );
+    defer a.free(first);
+    const second = try mergeRepairAlloc(a, first, "pdf", "recipe",
+        \\{"repair":{"generation":2,"source_fingerprint":"source-a"},"units":[{"page_number":2,"text":"two","reader_model":"large","reader_revision":"v2"}]}
+    );
+    defer a.free(second);
+    const parsed = try std.json.parseFromSlice(std.json.Value, a, (try repairSeed(second, "pdf", "recipe")).?, .{});
+    defer parsed.deinit();
+    const pages = try artifact_seeds.decodeExtractionUnitsAlloc(a, parsed.value);
+    defer artifact_seeds.freeExtractionUnits(a, pages);
+    try std.testing.expectEqual(@as(usize, 2), pages.len);
+    try std.testing.expectEqualStrings("two", pages[0].text);
+    try std.testing.expectEqualStrings("one", pages[1].text);
+    try std.testing.expect(!std.meta.eql(try repairRevision(first), try repairRevision(second)));
+    try std.testing.expect(try repairSeed(second, "different-url", "recipe") == null);
+    const changed = try mergeRepairAlloc(a, second, "pdf", "recipe",
+        \\{"repair":{"generation":3,"source_fingerprint":"source-b"},"units":[{"page_number":3,"text":"three","reader_model":"large","reader_revision":"v2"}]}
+    );
+    defer a.free(changed);
+    try std.testing.expect(std.mem.indexOf(u8, (try repairSeed(changed, "pdf", "recipe")).?, "\"one\"") == null);
 }

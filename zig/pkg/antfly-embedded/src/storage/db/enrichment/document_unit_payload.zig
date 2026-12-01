@@ -221,7 +221,11 @@ fn validateFormatMirrors(object: std.json.ObjectMap, provenance: std.json.Object
             std.mem.eql(u8, reflected_name, "tables_json") or std.mem.eql(u8, reflected_name, "text") or std.mem.eql(u8, reflected_name, "method") or
             std.mem.eql(u8, reflected_name, "char_start") or std.mem.eql(u8, reflected_name, "char_end") or std.mem.eql(u8, reflected_name, "transcript_spans");
         if (!excluded) {
-            if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
+            if (comptime std.mem.eql(u8, reflected_name, "reader_model") or std.mem.eql(u8, reflected_name, "reader_revision")) {
+                if (format.get(reflected_name)) |item| {
+                    if (!matches(field_type, @field(unit, reflected_name), item)) return error.InvalidDocumentExtractionManifest;
+                } else if (version == .v8) return error.InvalidDocumentExtractionManifest;
+            } else if (comptime std.mem.eql(u8, reflected_name, "ocr_render_policy")) {
                 if (version != .v5 and !matches(field_type, unit.ocr_render_policy, format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
             } else if (!matches(field_type, @field(unit, reflected_name), format.get(reflected_name) orelse return error.InvalidDocumentExtractionManifest)) return error.InvalidDocumentExtractionManifest;
         }
@@ -311,6 +315,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
         .ocr_rendered_height = unit.ocr_rendered_height,
         .ocr_rendered_bytes = unit.ocr_rendered_bytes,
         .ocr_failure_stage = unit.ocr_failure_stage,
+        .reader_model = unit.reader_model,
+        .reader_revision = unit.reader_revision,
         .ocr_failure_retryable = unit.ocr_failure_retryable,
         .ocr_trigger_reasons = unit.ocr_trigger_reasons,
         .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -339,6 +345,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
             .ocr_rendered_height = unit.ocr_rendered_height,
             .ocr_rendered_bytes = unit.ocr_rendered_bytes,
             .ocr_failure_stage = unit.ocr_failure_stage,
+            .reader_model = unit.reader_model,
+            .reader_revision = unit.reader_revision,
             .ocr_failure_retryable = unit.ocr_failure_retryable,
             .ocr_trigger_reasons = unit.ocr_trigger_reasons,
             .ocr_embedded_quality = unit.ocr_embedded_quality,
@@ -379,6 +387,8 @@ pub fn encodeAlloc(alloc: Allocator, doc_key: []const u8, artifact_name: []const
                 .ocr_rendered_height = unit.ocr_rendered_height,
                 .ocr_rendered_bytes = unit.ocr_rendered_bytes,
                 .ocr_failure_stage = unit.ocr_failure_stage,
+                .reader_model = unit.reader_model,
+                .reader_revision = unit.reader_revision,
                 .ocr_failure_retryable = unit.ocr_failure_retryable,
                 .ocr_trigger_reasons = unit.ocr_trigger_reasons,
                 .ocr_embedded_quality = unit.ocr_embedded_quality,

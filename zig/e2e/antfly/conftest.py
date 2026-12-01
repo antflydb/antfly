@@ -1814,6 +1814,7 @@ class PdfOcrE2EServer:
         self._form_pdf = (
             REPO_ROOT / "lib/pdf/testdata/form_xobject_text_fixture.pdf"
         ).read_bytes()
+        self.truncate_reads = False
         self._lock = threading.Lock()
         self._png_page_by_hash: dict[str, int] = {}
         self._png_hashes: set[str] = set()
@@ -1977,6 +1978,9 @@ class PdfOcrE2EServer:
 
                 with outer._lock:
                     outer._requests.append({"prompt": prompt, "images": request_images})
+                if outer.truncate_reads:
+                    for item in data:
+                        item.update(status="truncated", finish_reason="length")
                 body = json.dumps(
                     {
                         "object": "list",

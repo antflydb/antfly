@@ -927,3 +927,44 @@ Changing a reader file alone does not update an existing table's execution
 policy. Use artifact PUT to set `execution.max_output_tokens_per_item`, preserving
 the stored producer, then an explicit incomplete-only reprocess job if needed.
 The loader's binding migration performs no table writes or OCR.
+
+### Repair a truncated OCR page
+
+Use a database build that supports extraction page repair. Fetch the raw
+extraction manifest and source row version. Render the pinned PDF window at
+its verified source revision. Use one PNG for the whole page, or crop several
+regions and list them in reading order. Each cropped PNG needs its box in
+source PDF points. The page number is relative to that window.
+
+Save a plan beside the images, for example:
+
+```json
+{
+  "document": "document-key",
+  "document_version": "4182",
+  "artifact": "document_units_v1",
+  "generation": 12,
+  "source_fingerprint": "<copy from the raw manifest>",
+  "page_number": 9,
+  "page_bbox": [0, 0, 612, 792],
+  "reader": "lightonai/LightOnOCR-3-4B:safetensors@b71010f095dc3735de7ee6b9969bff8f8f50b39a",
+  "max_tokens": 512,
+  "images": [
+    {"file": "top.png", "bbox": [25, 690, 450, 750]},
+    {"file": "bottom.png", "bbox": [25, 120, 450, 210]}
+  ]
+}
+```
+
+Run the reader and inspect the resulting batch before submitting it. For a
+whole-page retry, choose a pinned 0.8B reader and supply one image without
+a box. The helper reads the inference credential from `ANTFLY_INFERENCE_TOKEN`.
+
+```sh
+python3 repair_ocr_page.py plan.json --read-url https://platform.antfly.io/ai/v1/read > repair.json
+```
+
+After checking the transcription against the image, submit `repair.json` to
+the table's ordinary batch endpoint. Wait for the artifact generation to
+advance, compare the status of any other failed pages, and run
+`antfly-grep --table-config grep.json 'repaired phrase'`.
