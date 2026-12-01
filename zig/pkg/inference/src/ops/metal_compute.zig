@@ -7670,12 +7670,21 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn importProjectedPatchRows(cb: *const ops.ComputeBackend, values: []const f32, rows: usize, width: usize) !?CT {
         if (!acceptsEmbeddingStage(cb)) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        if (self.provider_impl.raw_decode_runtime == null) return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
         if (rows == 0 or width == 0 or @max(rows, width) > std.math.maxInt(i32) or
             values.len != try std.math.mul(usize, rows, width)) return error.InvalidTensorShape;
-        _ = try std.math.mul(usize, values.len, @sizeOf(f32));
+        const bytes = try std.math.mul(usize, values.len, @sizeOf(f32));
         try cb.checkExecutionControl();
-        return try self.importResidentF32(values, &.{ @intCast(rows), @intCast(width) });
+        const shape = [_]i32{ @intCast(rows), @intCast(width) };
+        if (!metal_runtime_mod.antfly_metal_host_input_shared_supported(runtime)) return try self.importResidentF32(values, &shape);
+        // This once-read input is initialized by the host. A fresh Shared
+        // allocation has no earlier GPU writer and needs no Private staging
+        // blit or command-buffer completion before the vision frame begins.
+        var output = try MetalTensor.deviceAllocateFreshWithAllocator(self.allocator, @ptrCast(runtime), bytes, .shared, &shape);
+        errdefer self.retireFailedWorkspaceTensor(&output);
+        const source = MetalTensor.borrowed(@constCast(values.ptr), values.len, &shape);
+        try source.copyInto(&output);
+        return try self.ctFromOwnedMetalTensor(output);
     }
 
     pub fn trainingUploadF32(self: *MetalCompute, data: []const f32, shape: []const i32) !CT {
@@ -53601,6 +53610,20 @@ test "metal_compute: imported projected patch rows own their device storage" {
     defer cb.free(value);
     @memset(&source, 0);
     try std.testing.expect(MetalCompute.toBuf(value).metal_tensor.?.isDevice());
+    // Production pages exceed the ordinary upload cutoff. Their row payload
+    // still occupies a single CPU-initialized shared allocation on Apple GPUs.
+    const page = try allocator.alloc(f32, 32 * 1024);
+    defer allocator.free(page);
+    @memset(page, -7.0);
+    const large = (try MetalCompute.importProjectedPatchRows(&cb, page, 32, 1024)).?;
+    defer cb.free(large);
+    if (metal_runtime_mod.antfly_metal_host_input_shared_supported(compute.provider_impl.raw_decode_runtime.?)) {
+        try std.testing.expect(metal_runtime_mod.antfly_metal_buffer_is_shared(MetalCompute.toBuf(large).metal_tensor.?.deviceHandle()));
+    }
+    @memset(page, 0);
+    const large_values = try cb.toFloat32(large, allocator);
+    defer allocator.free(large_values);
+    for (large_values) |row| try std.testing.expectEqual(@as(f32, -7.0), row);
     const actual = try cb.toFloat32(value, allocator);
     defer allocator.free(actual);
     try std.testing.expectEqualSlices(f32, &expected, actual);
