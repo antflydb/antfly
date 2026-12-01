@@ -5198,7 +5198,7 @@ const GroupedAudioDeclaration = struct {
         const segments = grouping.spans[0..recipe.count];
         const rows = grouping.total;
         var self: GroupedAudioDeclaration = .{ .cb = cb, .allocator = a, .query = query, .recipe = recipe, .rows = rows, .segments = segments };
-        return self.compileLayers();
+        return try self.compileLayers();
     }
 
     fn compileLayers(self: *GroupedAudioDeclaration) !audio_schedule.WorkspaceDeclaration {
