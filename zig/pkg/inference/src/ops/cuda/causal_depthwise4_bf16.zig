@@ -79,6 +79,50 @@ pub const Module = struct {
         try self.program.launch(ctx, .run, (r.channels - 1) / threads + 1, r.rows, threads, &args);
     }
 
+    /// Full-sequence VJP of the frozen stencil, including the optional
+    /// per-token dynamic taps. Upstream and both outputs are F32.
+    pub fn inputVjp(self: *Module, ctx: *Context, r: Request, upstream: DeviceBuffer, dx: DeviceBuffer, dtaps: DeviceBuffer) !void {
+        _ = try stencilAddresses(ctx, r);
+        const dynamic = r.dynamic_taps.ptr != 0;
+        if (r.valid_history != 0 or (dtaps.ptr != 0) != dynamic) return error.InvalidShape;
+        const values = @as(usize, r.rows) * r.channels;
+        const tap_count = if (dynamic) @as(usize, r.rows) * (r.channels / r.head_size) * 4 else 0;
+        try buffer.validateRegions(6, .{ r.input, r.weight, r.dynamic_taps, upstream, dx, dtaps }, .{
+            values * 2, @as(usize, r.channels) * 8, tap_count * 2, values * 4, values * 4, tap_count * 4,
+        }, .{ 2, 2, 2, 4, 4, 4 }, 4);
+        try self.program.init(ctx);
+        var ptr = [_]u64{ dx.ptr, upstream.ptr, r.weight.ptr, r.dynamic_taps.ptr, dtaps.ptr, r.input.ptr };
+        var rows = r.rows;
+        var channels = r.channels;
+        var head_size = r.head_size;
+        var scale = r.output_scale;
+        var args = [_]?*anyopaque{ &ptr[0], &ptr[1], &ptr[2], &ptr[3], &rows, &channels, &head_size, &scale };
+        const threads = 128;
+        try self.program.launch(ctx, .input_vjp, (channels - 1) / threads + 1, rows, threads, &args);
+        if (dynamic) {
+            var dynamic_args = [_]?*anyopaque{ &ptr[4], &ptr[1], &ptr[5], &channels, &head_size, &scale };
+            try self.program.launch(ctx, .dynamic_vjp, channels / head_size, rows, 32, &dynamic_args);
+        }
+    }
+
+    /// A frozen static stencil needs only its taps and output cotangent.
+    pub fn staticInputVjp(self: *Module, ctx: *Context, rows: u32, channels: u32, scale: f32, weight: DeviceBuffer, upstream: DeviceBuffer, output: DeviceBuffer) !void {
+        if (rows == 0 or rows > 65535 or channels == 0 or channels > (1 << 20) or
+            !std.math.isFinite(scale) or scale <= 0) return error.InvalidShape;
+        const bytes = @as(usize, rows) * channels * 4;
+        try buffer.validateRegions(3, .{ weight, upstream, output }, .{ @as(usize, channels) * 8, bytes, bytes }, .{ 2, 4, 4 }, 2);
+        if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
+        try self.program.init(ctx);
+        var pointers = [4]u64{ output.ptr, upstream.ptr, weight.ptr, 0 };
+        var row_count = rows;
+        var width = channels;
+        var head_width = channels;
+        var output_scale = scale;
+        var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &pointers[3], &row_count, &width, &head_width, &output_scale };
+        const threads = 128;
+        try self.program.launch(ctx, .input_vjp, (channels - 1) / threads + 1, rows, threads, &args);
+    }
+
     /// Apply L2 clipping or RMS normalization after rounding each stencil output to BF16.
     pub fn runHeadNorm(self: *Module, ctx: *Context, r: Request, clip: f32, eps: f32) !void {
         const dim = 128;
@@ -94,6 +138,11 @@ pub const Module = struct {
         var clip_threshold = clip;
         var epsilon = eps;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &channels, &rows, &valid_history, &scale, &clip_threshold, &epsilon };
-        try self.program.launch(ctx, .head_norm_d128, r.channels / dim, r.rows, dim, &args);
+        const heads = r.channels / dim;
+        if (r.rows >= 512 and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+            try self.program.launch(ctx, .head_norm_d128_warp2, (heads - 1) / 2 + 1, r.rows, 64, &args);
+        } else {
+            try self.program.launch(ctx, .head_norm_d128, heads, r.rows, dim, &args);
+        }
     }
 };

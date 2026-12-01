@@ -1,0 +1,127 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! F32 low-rank linear residuals and adjoints. Matrix storage is row-major.
+const std = @import("std");
+const buffer = @import("buffer.zig");
+const Context = @import("context.zig").CudaContext;
+const Blas = @import("cublaslt.zig").CublasLt;
+const Math = @import("softcapped_cross_entropy.zig").Module;
+const Buffer = buffer.DeviceBuffer;
+
+pub const Shape = struct {
+    rows: u32,
+    input_width: u32,
+    output_width: u32,
+    rank: u32,
+};
+
+pub const Factors = struct { a: Buffer, b: Buffer };
+
+pub const ForwardScratch = struct {
+    rank: u32,
+    input: Buffer,
+    rank_values: Buffer,
+    base: Buffer,
+    residual: Buffer,
+    blas: Buffer,
+
+    /// Add the F32 low-rank contribution to the frozen BF16 projection,
+    /// then publish its combined output in BF16.
+    pub fn add(self: ForwardScratch, ctx: *Context, blas: *Blas, math: *Math, rows: u32, input_width: u32, output_width: u32, input: Buffer, output: Buffer, factors: Factors) !void {
+        if (self.rank == 0 or rows == 0 or input_width == 0 or output_width == 0) return error.InvalidShape;
+        const inputs = try std.math.mul(u32, rows, input_width);
+        const outputs = try std.math.mul(u32, rows, output_width);
+        try buffer.validateRegions(9, .{
+            input, factors.a, factors.b, self.input, self.rank_values, self.base, self.residual, self.blas, output,
+        }, .{
+            @as(usize, inputs) * 2,
+            try matrixBytes(self.rank, input_width),
+            try matrixBytes(output_width, self.rank),
+            @as(usize, inputs) * 4,
+            try matrixBytes(rows, self.rank),
+            @as(usize, outputs) * 4,
+            @as(usize, outputs) * 4,
+            self.blas.len,
+            @as(usize, outputs) * 2,
+        }, .{ 2, 4, 4, 4, 4, 4, 4, 16, 2 }, 3);
+        try math.convertBf16(ctx, self.input, input, inputs);
+        try blas.matmulF32WeightF32OutWithWorkspace(ctx, self.rank_values, self.input, factors.a, self.blas, rows, input_width, self.rank);
+        try blas.matmulF32WeightF32OutWithWorkspace(ctx, self.residual, self.rank_values, factors.b, self.blas, rows, self.rank, output_width);
+        try math.convertBf16(ctx, self.base, output, outputs);
+        try math.accumulateF32(ctx, self.base, self.residual, outputs);
+        try math.convertF32(ctx, output, self.base, outputs);
+    }
+};
+
+pub const ForwardState = struct {
+    input: Buffer,
+    rank_values: Buffer,
+    a: Buffer,
+    b: Buffer,
+};
+
+pub const ParameterGradients = struct {
+    a: Buffer,
+    b: Buffer,
+};
+
+pub const Adjoint = struct {
+    shape: Shape,
+    state: ForwardState,
+    upstream: Buffer,
+    rank_gradient: Buffer,
+    workspace: Buffer,
+    weights: ?ParameterGradients = null,
+    input: Buffer = .{},
+};
+
+/// For Z = X A^T and Y = Z B^T, compute the requested gradients of
+/// Y. Each visit writes its own partials, which the caller can sum into
+/// shared parameter gradients before updating either LoRA factor.
+pub fn backward(ctx: *Context, blas: *Blas, r: Adjoint) !void {
+    const s = r.shape;
+    if (s.rows == 0 or s.input_width == 0 or s.output_width == 0 or s.rank == 0 or
+        (r.weights == null and r.input.ptr == 0)) return error.InvalidShape;
+    const input_bytes = try matrixBytes(s.rows, s.input_width);
+    const output_bytes = try matrixBytes(s.rows, s.output_width);
+    const rank_bytes = try matrixBytes(s.rows, s.rank);
+    const a_bytes = try matrixBytes(s.rank, s.input_width);
+    const b_bytes = try matrixBytes(s.output_width, s.rank);
+    const weight_grads = r.weights orelse ParameterGradients{ .a = .{}, .b = .{} };
+    try buffer.validateRegions(10, .{
+        r.state.input, r.state.rank_values, r.state.a,      r.state.b,      r.upstream,
+        r.workspace,   r.rank_gradient,     weight_grads.a, weight_grads.b, r.input,
+    }, .{
+        if (r.weights != null) input_bytes else 0,
+        if (r.weights != null) rank_bytes else 0,
+        a_bytes,
+        b_bytes,
+        output_bytes,
+        r.workspace.len,
+        rank_bytes,
+        if (r.weights != null) a_bytes else 0,
+        if (r.weights != null) b_bytes else 0,
+        if (r.input.ptr != 0) input_bytes else 0,
+    }, .{ 4, 4, 4, 4, 4, 16, 4, 4, 4, 4 }, 5);
+
+    // dZ = dY B.
+    try gemm(ctx, blas, r.workspace, r.rank_gradient, r.upstream, r.state.b, s.rows, s.rank, s.output_width, false);
+    if (r.weights) |g| {
+        // dB = dY^T Z; dA = dZ^T X.
+        try gemm(ctx, blas, r.workspace, g.b, r.upstream, r.state.rank_values, s.output_width, s.rank, s.rows, true);
+        try gemm(ctx, blas, r.workspace, g.a, r.rank_gradient, r.state.input, s.rank, s.input_width, s.rows, true);
+    }
+    if (r.input.ptr != 0)
+        // dX = dZ A.
+        try gemm(ctx, blas, r.workspace, r.input, r.rank_gradient, r.state.a, s.rows, s.input_width, s.rank, false);
+}
+
+fn matrixBytes(rows: u32, columns: u32) !usize {
+    return std.math.mul(usize, @as(usize, rows) * columns, @sizeOf(f32));
+}
+
+fn gemm(ctx: *Context, blas: *Blas, workspace: Buffer, dst: Buffer, lhs: Buffer, rhs: Buffer, rows: usize, cols: usize, inner: usize, transpose_lhs: bool) !void {
+    const lhs_stride = if (transpose_lhs) rows else inner;
+    try blas.matmulAttentionStridedTyped(ctx, dst, lhs, rhs, workspace, rows, cols, inner, lhs_stride, cols, cols, 1, 0, 0, 0, transpose_lhs, false, true, 1, .f32);
+}

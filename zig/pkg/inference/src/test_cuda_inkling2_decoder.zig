@@ -79,6 +79,55 @@ fn verifyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder, limit: u3
     std.debug.print("Inkling CUDA Graph logits matched eager serial attention through position {d}, {d} graph submissions\n", .{ limit, ctx.stats.graph_submissions - before });
 }
 
+fn verifyInitialGreedyReplay(allocator: std.mem.Allocator, model: *decoder.Decoder) !void {
+    const ctx = model.ctx;
+    const window = model.text.sliding_window_size;
+    const comparison_steps = 48;
+    const prefix = window - comparison_steps - 3;
+    const limit = window + 32;
+    const chunk_rows = decoder.preferredPrefillRows(prefix, true);
+    const tokens = try allocator.alloc(u32, prefix);
+    defer allocator.free(tokens);
+    for (tokens, 0..) |*token, i| token.* = head_tokens[i % head_tokens.len];
+    var eager: decoder.Request = undefined;
+    try eager.initWithPrefill(allocator, model, limit, chunk_rows);
+    defer eager.deinit() catch @panic("unable to drain eager Inkling request");
+    eager.replay_enabled = false;
+    var replay: decoder.Request = undefined;
+    try replay.initWithPrefill(allocator, model, limit, chunk_rows);
+    defer replay.deinit() catch @panic("unable to drain replayed Inkling request");
+    for ([_]*decoder.Request{ &eager, &replay }) |request| {
+        request.use_dense = true;
+        request.use_native_prefill = true;
+        try request.appendTokens(tokens);
+        request.use_native_prefill = false;
+        // Prime the row-one plans before counting graph submissions.
+        try request.append(head_tokens[0]);
+    }
+    const before = ctx.stats.graph_submissions;
+    var token = head_tokens[1];
+    const requests = [2]*decoder.Request{ &eager, &replay };
+    var timings: [2][comparison_steps]u64 = undefined;
+    for (prefix + 1..limit) |position| {
+        var next: [2]u32 = undefined;
+        const first = position % 2;
+        for ([_]usize{ first, 1 - first }) |index| {
+            const start = platform.time.monotonicNs();
+            next[index] = try requests[index].stepGreedy(token);
+            if (position >= window - comparison_steps and position < window)
+                timings[index][position - (window - comparison_steps)] = platform.time.monotonicNs() - start;
+        }
+        try std.testing.expectEqual(next[0], next[1]);
+        try std.testing.expectEqual(position + 1, replay.position());
+        token = next[0];
+    }
+    try std.testing.expectEqual(@as(usize, window - prefix - 1), ctx.stats.graph_submissions - before);
+    for (&timings) |*sample| std.mem.sort(u64, sample, {}, std.sort.asc(u64));
+    std.debug.print("Inkling initial CUDA Graph matched eager across window rollover, paired median eager={d} ns replay={d} ns\n", .{
+        timings[0][comparison_steps / 2], timings[1][comparison_steps / 2],
+    });
+}
+
 fn exportQualificationLogits(allocator: std.mem.Allocator, model: *decoder.Decoder, dir: std.Io.Dir) !void {
     for ([_]bool{ false, true }) |fast| {
         var request: decoder.Request = undefined;
@@ -618,6 +667,91 @@ fn verifyBatchedDecode(allocator: std.mem.Allocator, model: *decoder.Decoder) !v
     std.debug.print("Inkling batched decode matched scalar streams at 24 heterogeneous positions with 2 to 4 lanes\n", .{});
 }
 
+test "CUDA Inkling 2 Floodgates preserves greedy and the committed window" {
+    const adapter = platform.env.getenv("ANTFLY_INKLING2_FLOODGATES_ADAPTER") orelse return error.SkipZigTest;
+    const model_dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
+    const allocator = std.testing.allocator;
+    var source = try checkpoint.Checkpoint.open(allocator, model_dir);
+    defer source.deinit();
+    var ctx = try Context.initDefault();
+    defer ctx.deinit();
+    var model = try decoder.Decoder.load(allocator, &ctx, &source, .{
+        .pack_attention_weights = true,
+        .attention_pack_mode = .int8,
+        .prepare_greedy = true,
+    });
+    defer model.deinit();
+    var draft = try decoder.Floodgates.load(allocator, &model, adapter, 4);
+    defer draft.deinit();
+
+    const limit = 24;
+    const window = model.text.sliding_window_size;
+    const prompt = try allocator.alloc(u32, window + 2);
+    defer allocator.free(prompt);
+    for (prompt, 0..) |*id, i| id.* = head_tokens[(i * 7 + i / 11) % head_tokens.len];
+    for ([_][]const u32{ qualification_prompts[0].tokens, qualification_prompts[2].tokens, prompt[0 .. window - 2], prompt }) |ids| {
+        var expected: [limit]u32 = undefined;
+        for ([_]enum { greedy, scalar, block_3, block_4, block_7 }{ .greedy, .scalar, .block_3, .block_4, .block_7 }) |mode| {
+            var request: decoder.Request = undefined;
+            try request.initWithPrefill(allocator, &model, @intCast(ids.len + limit), decoder.prefill_chunk_rows);
+            defer request.deinit() catch @panic("unable to drain Floodgates qualification");
+            request.use_dense = true;
+            try request.appendTokens(ids[0 .. ids.len - 1]);
+            var ids_out: [limit]u32 = undefined;
+            ids_out[0] = try request.stepGreedy(ids[ids.len - 1]);
+            const block = mode != .greedy and mode != .scalar;
+            const width: usize = switch (mode) {
+                .greedy, .scalar, .block_4 => decoder.floodgates_default_width,
+                .block_3 => 3,
+                .block_7 => decoder.floodgates_proposal_rows,
+            };
+            if (block) try request.prepareVerificationHistory();
+            var offset: usize = 1;
+            var accepted: usize = 0;
+            var rounds: usize = 0;
+            const start = platform.time.monotonicNs();
+            while (offset < limit) {
+                const count: u32 = @intCast(@min(width, limit - offset - 1));
+                if (mode == .greedy or count == 0) {
+                    ids_out[offset] = try request.stepGreedy(ids_out[offset - 1]);
+                    offset += 1;
+                    continue;
+                }
+                const position = request.position();
+                const sequence = &request.kv.sequence;
+                const last_page = (position - 1) / sequence.layout.page_tokens;
+                const first_sliding_page = (position -| window) / sequence.layout.page_tokens;
+                const full_tail = sequence.pageId(.full, last_page);
+                const sliding_tail = sequence.pageId(.sliding, last_page);
+                const sliding_head = sequence.pageId(.sliding, first_sliding_page);
+                const history_side = request.history_side;
+                const proposals = try request.proposeFloodgates(&draft, ids_out[offset - 1], count);
+                try std.testing.expectEqual(position, request.position());
+                try std.testing.expect(request.kv.pending == null);
+                try std.testing.expectEqual(full_tail, sequence.pageId(.full, last_page));
+                try std.testing.expectEqual(sliding_tail, sequence.pageId(.sliding, last_page));
+                try std.testing.expectEqual(sliding_head, sequence.pageId(.sliding, first_sliding_page));
+                try std.testing.expect(sequence.pageId(.full, last_page + 1) == null);
+                try std.testing.expect(sequence.pageId(.sliding, last_page + 1) == null);
+                try std.testing.expectEqual(history_side, request.history_side);
+                const result = try request.verifyProposals(ids_out[offset - 1], proposals[0..count], block);
+                try std.testing.expectEqual(position + result.count, request.position());
+                @memcpy(ids_out[offset..][0..result.count], result.ids[0..result.count]);
+                offset += result.count;
+                rounds += 1;
+                accepted += result.count - 1;
+            }
+            const elapsed = @as(f64, @floatFromInt(platform.time.monotonicNs() - start)) / 1e9;
+            if (mode == .greedy) expected = ids_out;
+            if (mode == .scalar) try std.testing.expectEqualSlices(u32, &expected, &ids_out);
+            try std.testing.expectEqual(ids.len + limit - 1, request.position());
+            std.debug.print("Floodgates prefix={d} mode={s} exact={any} decode_tps={d:.2} accepted={d} rounds={d}\n", .{
+                ids.len, @tagName(mode), std.mem.eql(u32, &expected, &ids_out), (limit - 1) / elapsed, accepted, rounds,
+            });
+        }
+    }
+}
+
 test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     const allocator = std.testing.allocator;
     const dir = platform.env.getenv("ANTFLY_INKLING2_MODEL_DIR") orelse return error.Inkling2FixtureRequired;
@@ -626,6 +760,24 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     var ctx = try Context.initDefault();
     defer ctx.deinit();
     const load_start = platform.time.monotonicNs();
+    if (platform.env.getenv("ANTFLY_INKLING2_INT8_QUALIFICATION")) |path| {
+        const dir_handle = try std.Io.Dir.openDirAbsolute(std.testing.io, path, .{});
+        defer dir_handle.close(std.testing.io);
+        var trial = try decoder.Decoder.load(allocator, &ctx, &source, .{
+            .pack_attention_weights = true,
+            .attention_pack_mode = .int8,
+        });
+        defer trial.deinit();
+        try exportQualificationLogits(allocator, &trial, dir_handle);
+        var encoder = try vision.Vision.load(&ctx, &source);
+        defer encoder.deinit();
+        var pixels: [57 * 62 * 3]u8 = undefined;
+        for (&pixels, 0..) |*pixel, i| pixel.* = @truncate(i * 17);
+        var image = try encoder.encodeRgb(&trial.blas, &pixels, 57, 62);
+        defer image.deinit(&ctx);
+        try exportQualificationImage(allocator, &trial, image, dir_handle);
+        return;
+    }
     var model = try decoder.Decoder.load(allocator, &ctx, &source, .{ .pack_attention_weights = true, .retain_raw_head = true, .prepare_greedy = true });
     defer model.deinit();
     std.debug.print("Inkling resident text model loaded in {d:.3}s, {d} weight layers, {d} visits\n", .{
@@ -671,6 +823,7 @@ test "CUDA Inkling 2 runs the fixed loop with all released text weights" {
     try verifyGreedyShortlist(allocator, &model);
     if (qualification_dir) |dir_handle| try exportQualificationLogits(allocator, &model, dir_handle);
     if (ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) {
+        try verifyInitialGreedyReplay(allocator, &model);
         try verifyPrefillWidths(allocator, &model, qualification_dir);
         try verifyPagedPrefill(allocator, &model, qualification_dir);
     }

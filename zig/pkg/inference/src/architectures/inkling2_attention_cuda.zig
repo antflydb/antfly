@@ -23,10 +23,14 @@ const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
 const dense_matvec = @import("../ops/cuda/dense_bf16_matvec.zig");
 const Dense = dense_matvec.Module;
 const Arena = @import("../ops/cuda/pinned_input_arena.zig").Arena;
+const safetensors = @import("../models/safetensors.zig");
 const cache = @import("../ops/cuda/hybrid_paged_kv.zig");
 const norm = @import("../ops/cuda/head_norm_bf16.zig");
 const conv = @import("../ops/cuda/causal_depthwise4_bf16.zig");
+const lora = @import("../ops/cuda/linear_lora_f32.zig");
+const TrainingMath = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
 const relative = @import("../ops/cuda/paged_relative_attention.zig");
+const training_gqa = @import("../ops/cuda/causal_relative_gqa_training.zig");
 const DeviceBuffer = buffer.DeviceBuffer;
 
 const checkpoint_weights = @import("inkling2_attention_weights.zig");
@@ -42,6 +46,43 @@ fn view(parent: DeviceBuffer, offset: usize, bytes: usize) DeviceBuffer {
 
 const WeightArray = [@typeInfo(Weight).@"enum".field_names.len]DeviceBuffer;
 
+/// A draft borrows the target's normalization, convolution, and relative
+/// weights. Only the four tuned projections have separate allocations.
+pub const DraftProjections = struct {
+    const keys = checkpoint_weights.lora_projection_weights;
+    weights: [keys.len]DeviceBuffer = @splat(.{}),
+
+    pub fn load(ctx: *Context, arena: *Arena, reader: *const safetensors.MMapReader, text: model.TextConfig, layer: usize) !DraftProjections {
+        var result: DraftProjections = .{};
+        errdefer result.deinit(ctx);
+        errdefer ctx.synchronize() catch {};
+        for (keys, &result.weights) |key, *weight| {
+            var name_buf: [64]u8 = undefined;
+            const name = try std.fmt.bufPrint(&name_buf, "layers.{d}.{s}", .{ layer, @tagName(key) });
+            const q_width = projectionWidth(text, .q);
+            const in: i64 = if (key == .out) q_width else text.hidden_size;
+            const out: i64 = if (key == .out) text.hidden_size else projectionWidth(text, key);
+            const meta = reader.header.tensors.get(name) orelse return error.InvalidInkling2FloodgatesWeights;
+            if (meta.dtype != .bf16 or !std.mem.eql(i64, meta.shape, &.{ out, in })) return error.InvalidInkling2FloodgatesWeights;
+            weight.* = try arena.uploadWeight(ctx, try reader.rawTensorBytes(name));
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *DraftProjections, ctx: *Context) void {
+        for (&self.weights) |*weight| weight.free(ctx);
+    }
+
+    pub fn bind(self: *const DraftProjections, target: Layer) Layer {
+        var draft = target;
+        draft.packed_projection = .{};
+        draft.packed_input_weights = .{};
+        draft.packed_output_weights = .{};
+        for (keys, self.weights) |key, weight| draft.weights[@backingInt(key)] = weight;
+        return draft;
+    }
+};
+
 pub const Layer = struct {
     weights: WeightArray = @splat(.{}),
     local: bool,
@@ -49,7 +90,7 @@ pub const Layer = struct {
     packed_input_weights: dense_matvec.Packed = .{},
     packed_output_weights: dense_matvec.Packed = .{},
 
-    fn get(self: *const Layer, key: Weight) DeviceBuffer {
+    pub fn get(self: *const Layer, key: Weight) DeviceBuffer {
         return self.weights[@backingInt(key)];
     }
 
@@ -83,9 +124,21 @@ pub const Layer = struct {
         return result;
     }
 
-    pub fn preparePackedWeights(self: *Layer, ctx: *Context, dense: *Dense, text: model.TextConfig) !void {
-        self.packed_input_weights = try dense.tryPack(ctx, self.packed_projection, text.hidden_size, projectionSize(text, &projection_weights), .bf16);
-        self.packed_output_weights = try dense.tryPack(ctx, self.get(.out), projectionWidth(text, .q), text.hidden_size, .bf16);
+    pub fn preparePackedWeights(self: *Layer, ctx: *Context, dense: *Dense, text: model.TextConfig, mode: dense_matvec.PackMode) !void {
+        const inputs = projectionSize(text, &projection_weights);
+        const heads = projectionWidth(text, .q);
+        switch (mode) {
+            .lossless_bf16 => {
+                self.packed_input_weights = try dense.tryPack(ctx, self.packed_projection, text.hidden_size, inputs, .bf16);
+                self.packed_output_weights = try dense.tryPack(ctx, self.get(.out), heads, text.hidden_size, .bf16);
+            },
+            .int8 => {
+                self.packed_input_weights = try dense.tryPackInt8(ctx, self.packed_projection, text.hidden_size, inputs);
+                self.packed_output_weights = try dense.tryPackInt8(ctx, self.get(.out), heads, text.hidden_size);
+                if (self.packed_input_weights.storage.ptr == 0 or self.packed_output_weights.storage.ptr == 0)
+                    return error.UnsupportedInkling2Int8Attention;
+            },
+        }
     }
 
     pub fn deinit(self: *Layer, ctx: *Context) void {
@@ -171,7 +224,57 @@ pub const Workspace = struct {
 };
 
 pub const Input = struct { q: DeviceBuffer, k: DeviceBuffer, v: DeviceBuffer };
+pub const Replay = struct { position: DeviceBuffer, end: u32 };
+/// Capture the exact materialized operands and the gated pre-projection
+/// output of one native attention visit. Buffers are caller-owned.
+pub const TrainingCapture = struct {
+    operands: @import("../ops/cuda/causal_relative_gqa_training.zig").Input,
+    output: DeviceBuffer,
+    query_source: DeviceBuffer = .{},
+    query_projection: DeviceBuffer = .{},
+
+    key_source: DeviceBuffer = .{},
+    value_source: DeviceBuffer = .{},
+    key_projection: DeviceBuffer = .{},
+    value_projection: DeviceBuffer = .{},
+    relative_projection: DeviceBuffer = .{},
+    projected_output: DeviceBuffer = .{},
+    relative_normalized: DeviceBuffer = .{},
+
+    fn planes(self: TrainingCapture) [16]DeviceBuffer {
+        return .{
+            self.operands.query,   self.operands.key,        self.operands.value, self.operands.relative, self.operands.sinks, self.operands.gate,    self.output,
+            self.query_source,     self.key_source,          self.value_source,   self.query_projection,  self.key_projection, self.value_projection, self.relative_projection,
+            self.projected_output, self.relative_normalized,
+        };
+    }
+
+    fn record(self: TrainingCapture, ctx: *Context, from: TrainingCapture, rows: u32, text: model.TextConfig) !void {
+        const input = from.planes();
+        const output = self.planes();
+        const h = @as(usize, rows) * text.hidden_size * 2;
+        const q = @as(usize, rows) * projectionWidth(text, .q) * 2;
+        const k = @as(usize, rows) * projectionWidth(text, .k) * 2;
+        const r = @as(usize, rows) * projectionWidth(text, .r) * 2;
+        const sinks = @as(usize, rows) * text.num_attention_heads * 2;
+        var sizes = [_]usize{ q, k, k, sinks * text.rel_extent, sinks, q, q, h, h, h, q, k, k, r, h, r };
+        if (self.operands.relative.ptr == 0) {
+            if (self.relative_normalized.ptr == 0) return error.InvalidShape;
+            sizes[3] = 0;
+        }
+        for (output[7..], sizes[7..]) |destination, *bytes| {
+            if (destination.ptr == 0) bytes.* = 0;
+        }
+        try buffer.validateRegions(input.len + output.len, input ++ output, sizes ++ sizes, @splat(2), input.len);
+        for (input, output, sizes) |source, destination, bytes|
+            if (bytes != 0) try destination.copyFromDevice(ctx, source, bytes);
+    }
+};
+
 pub const Request = struct {
+    training_capture: ?TrainingCapture = null,
+    training_adapters: ?TrainingAdapters = null,
+    training_attention: ?struct { module: *training_gqa.Module, tape: *training_gqa.Tape } = null,
     use_native_prefill: bool = false,
     input: Input,
     matvec: ?*Dense = null,
@@ -184,9 +287,17 @@ pub const Request = struct {
     cache_owner: *cache.Cache,
     visit: cache.Visit,
     page_ids_device: DeviceBuffer,
-    replay_position: DeviceBuffer = .{},
+    replay: ?Replay = null,
     old_history: cache.Planes,
     next_history: cache.Planes,
+};
+
+pub const TrainingAdapters = struct {
+    q: lora.Factors,
+    k: lora.Factors,
+    v: lora.Factors,
+    out: lora.Factors,
+    scratch: lora.ForwardScratch,
 };
 
 const WeightSlice = struct {
@@ -209,8 +320,10 @@ pub const Forward = struct {
     normalization: norm.Module = .{},
     convolution: conv.Module = .{},
     attention: relative.Module = .{},
+    training_math: TrainingMath = .{},
 
     pub fn deinit(self: *Forward, ctx: *Context) void {
+        self.training_math.deinit(ctx);
         self.attention.deinit(ctx);
         self.convolution.deinit(ctx);
         self.normalization.deinit(ctx);
@@ -230,9 +343,40 @@ pub const Forward = struct {
         }
     }
 
+    /// Project frozen attention weights before applying the LoRA residual.
+    pub fn projectTrainingOutput(self: *Forward, ctx: *Context, blas: *Blas, text: model.TextConfig, layer: *const Layer, rows: u32, heads: DeviceBuffer, output: DeviceBuffer, workspace: DeviceBuffer, f32_scratch: DeviceBuffer) !void {
+        const q_width = projectionWidth(text, .q);
+        const weight = layer.get(.out);
+        _ = blas.matmulBf16WeightBf16OutWithTuning(ctx, output, heads, weight, workspace, rows, q_width, text.hidden_size, .{ .bf16_compute_type_reduction = true }) catch |err| {
+            if (err != error.CublasLtUnsupported) return err;
+            // Reuse the LoRA scratch on cuBLASLt builds that have no
+            // compute-type reduction plan with BF16 output.
+            try blas.matmulBf16WeightF32Out(ctx, f32_scratch, heads, weight, workspace, rows, q_width, text.hidden_size);
+            return self.training_math.convertF32(ctx, output, f32_scratch, rows * @as(u32, text.hidden_size));
+        };
+    }
+
+    pub fn queryNormalizationVjp(self: *Forward, ctx: *Context, text: model.TextConfig, layer: *const Layer, rows: u32, position: u32, raw: DeviceBuffer, upstream: DeviceBuffer, output: DeviceBuffer) !void {
+        try self.normalization.inputVjp(ctx, .{
+            .input = raw,
+            .output = output,
+            .gamma = layer.get(.q_scale),
+            .rows = rows,
+            .heads = text.num_attention_heads,
+            .dim = text.head_dim,
+            .position = position,
+            .log_floor = if (layer.local) 0 else text.log_scaling_n_floor,
+            .log_alpha = text.log_scaling_alpha,
+            .clip = text.qk_l2_clip_threshold,
+            .eps = text.rms_norm_eps,
+        }, upstream);
+    }
+
     pub fn run(self: *Forward, ctx: *Context, blas: *Blas, text: model.TextConfig, layer: *const Layer, r: Request) !void {
         if ((r.visit.group == .sliding) != layer.local) return error.InvalidInkling2Layer;
-        const replay = if (r.replay_position.ptr != 0) try r.cache_owner.replayBinding(r.visit) else null;
+        if (r.training_adapters != null and (r.replay != null or !r.project_output)) return error.InvalidShape;
+        const replay = if (r.replay) |capture| try r.cache_owner.replayBinding(r.visit, capture.end) else null;
+        const replay_position = if (r.replay) |capture| capture.position else DeviceBuffer{};
         const position: u32 = if (replay) |binding| @intCast(binding.range.visible_end - 1) else @intCast(r.cache_owner.committedTokens());
         const rows = r.workspace.rows;
         const q_width = @as(u32, text.num_attention_heads) * text.head_dim;
@@ -275,6 +419,10 @@ pub const Forward = struct {
             }, text.hidden_size, width);
             first_row += width;
         }
+        if (r.training_adapters) |adapter| {
+            for ([_]Temp{ .q, .k, .v }, [_]DeviceBuffer{ r.input.q, r.input.k, r.input.v }, [_]lora.Factors{ adapter.q, adapter.k, adapter.v }, [_]u32{ q_width, kv_width, kv_width }) |key, input, factors, width|
+                try adapter.scratch.add(ctx, blas, &self.training_math, rows, text.hidden_size, width, input, projected[@backingInt(key)], factors);
+        }
         var query_norm: [2]norm.Request = undefined;
         for ([_]struct { Temp, Temp, Weight, u16, f32 }{
             .{ .q, .q_norm, .q_scale, text.head_dim, text.qk_l2_clip_threshold },
@@ -292,7 +440,7 @@ pub const Forward = struct {
             .clip = op[4],
             .eps = text.rms_norm_eps,
         };
-        try self.normalization.runPair(ctx, query_norm[0], query_norm[1], r.replay_position);
+        try self.normalization.runPair(ctx, query_norm[0], query_norm[1], replay_position);
         for ([_]struct { Temp, Temp, Weight, Weight, DeviceBuffer, DeviceBuffer, DeviceBuffer, f32 }{
             .{ .k, .k_norm, .k_taps, .k_dynamic, r.input.k, r.old_history.key, r.next_history.key, text.qk_l2_clip_threshold },
             .{ .v, .v_norm, .v_taps, .v_dynamic, r.input.v, r.old_history.value, r.next_history.value, 0 },
@@ -313,7 +461,7 @@ pub const Forward = struct {
                 .output_scale = if (layer.local) 1.0 / @sqrt(@as(f32, 5.0)) else 1.0 / 3.0,
             }, op[7], text.rms_norm_eps);
         }
-        const fuse_relative = r.use_native_prefill and replay == null and layer.local and text.rel_extent != 0 and
+        const fuse_relative = r.training_capture == null and r.use_native_prefill and replay == null and (layer.local or rows >= 512) and text.rel_extent != 0 and
             text.d_rel == relative.relative_width and
             self.attention.supportsRelativeProjection(ctx, rows, text.num_attention_heads, text.num_key_value_heads);
         if (!fuse_relative)
@@ -323,7 +471,7 @@ pub const Forward = struct {
             ctx.info.compute_major == 12 and ctx.info.compute_minor == 1;
         const binding = if (replay) |binding| blk: {
             const window = if (layer.local) text.sliding_window_size else 0;
-            try self.attention.appendReplay(ctx, binding, r.replay_position, r.page_ids_device, staged, text.num_key_value_heads, window);
+            try self.attention.appendReplay(ctx, binding, replay_position, r.page_ids_device, staged, text.num_key_value_heads, window);
             break :blk binding;
         } else if (decode_append or (rows >= 16 and ctx.info.compute_major >= 8)) blk: {
             break :blk try r.cache_owner.queueWriteWithPages(r.visit, staged, r.page_ids_device, &self.attention);
@@ -331,7 +479,19 @@ pub const Forward = struct {
             try r.cache_owner.queueWrite(r.visit, staged);
             break :blk try r.cache_owner.stagedBinding(r.visit);
         };
-        try self.attention.run(ctx, .{
+        if (r.training_attention) |training| {
+            if (position != 0 or replay != null or fuse_relative or training.tape.ctx != ctx or training.tape.geometry.query.rows != rows)
+                return error.InvalidShape;
+            training.tape.geometry.query.window = if (layer.local) text.sliding_window_size else 0;
+            try training.module.forward(training.tape, .{
+                .query = r.workspace.get(.q_norm),
+                .key = staged.key,
+                .value = staged.value,
+                .relative = r.workspace.get(.rel_logits),
+                .sinks = projected[@backingInt(Temp.sink)],
+                .gate = projected[@backingInt(Temp.gate)],
+            }, if (r.project_output) r.workspace.get(.attention) else r.output);
+        } else try self.attention.run(ctx, .{
             .geometry = .{
                 .rows = rows,
                 .start = position,
@@ -343,7 +503,7 @@ pub const Forward = struct {
             },
             .kv = binding,
             .device_page_ids = r.page_ids_device,
-            .replay_position = r.replay_position,
+            .replay_position = replay_position,
             .use_native_prefill = r.use_native_prefill,
             .query = r.workspace.get(.q_norm),
             .relative = if (fuse_relative) .{} else r.workspace.get(.rel_logits),
@@ -356,9 +516,37 @@ pub const Forward = struct {
             .scratch = r.attention_space,
             .output = if (r.project_output) r.workspace.get(.attention) else r.output,
         });
-        if (r.project_output) try projectBf16(ctx, blas, r, r.output, r.workspace.get(.attention), .{
-            .raw = layer.get(.out),
-            .encoded = layer.packed_output_weights,
-        }, q_width, text.hidden_size);
+        if (r.project_output) {
+            const heads = r.workspace.get(.attention);
+            if (r.training_adapters) |adapter| {
+                try self.projectTrainingOutput(ctx, blas, text, layer, rows, heads, r.output, r.blas_space, adapter.scratch.base);
+                try adapter.scratch.add(ctx, blas, &self.training_math, rows, q_width, text.hidden_size, heads, r.output, adapter.out);
+            } else try projectBf16(ctx, blas, r, r.output, heads, .{
+                .raw = layer.get(.out),
+                .encoded = layer.packed_output_weights,
+            }, q_width, text.hidden_size);
+        }
+        if (r.training_capture) |capture| {
+            try capture.record(ctx, .{
+                .operands = .{
+                    .query = r.workspace.get(.q_norm),
+                    .key = staged.key,
+                    .value = staged.value,
+                    .relative = r.workspace.get(.rel_logits),
+                    .sinks = projected[@backingInt(Temp.sink)],
+                    .gate = projected[@backingInt(Temp.gate)],
+                },
+                .output = if (r.project_output) r.workspace.get(.attention) else r.output,
+                .query_source = r.input.q,
+                .key_source = r.input.k,
+                .value_source = r.input.v,
+                .query_projection = projected[@backingInt(Temp.q)],
+                .key_projection = projected[@backingInt(Temp.k)],
+                .value_projection = projected[@backingInt(Temp.v)],
+                .relative_projection = projected[@backingInt(Temp.r)],
+                .projected_output = if (r.project_output) r.output else .{},
+                .relative_normalized = r.workspace.get(.r_norm),
+            }, rows, text);
+        }
     }
 };

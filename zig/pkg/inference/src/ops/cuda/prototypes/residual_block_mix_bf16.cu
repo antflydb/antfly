@@ -42,7 +42,8 @@ namespace {
 __device__ void residual_weights(
     const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
     const float* query, unsigned rows, unsigned row, unsigned width, unsigned source_count, float eps,
-    float* reduce, float* logits, float* normalized_weights
+    float* reduce, float* logits, float* normalized_weights,
+    float* source_inverse = nullptr, float* source_query_dot = nullptr
 ) {
     const unsigned tid = threadIdx.x;
     const float query_scale = rsqrtf((float)width);
@@ -61,6 +62,8 @@ __device__ void residual_weights(
         if (tid == 0u) {
             logits[source] = dot * inverse;
             normalized_weights[source] = inverse;
+            if (source_inverse) source_inverse[source] = inverse;
+            if (source_query_dot) source_query_dot[source] = dot;
         }
     }
     if (tid == 0u) {
@@ -150,6 +153,10 @@ __device__ void mix_normalize_pair(
     }
 }
 
+__device__ __forceinline__ float blend_value(float input, float message, float gain, float forget) {
+    return (1.0f - tanh_approx(forget)) * input + tanh_approx(gain) * message;
+}
+
 __device__ void blend_rms(
     __nv_bfloat16* output, const float* input, const float* message, const float* gain,
     const float* forget, const __nv_bfloat16* gamma, uint32_t width, float eps
@@ -158,15 +165,39 @@ __device__ void blend_rms(
     __shared__ float reduce[4];
     float square = 0.0f;
     for (unsigned i = tid; i < width; i += 128u) {
-        const float x = (1.0f - tanh_approx(forget[i])) * input[i] + tanh_approx(gain[i]) * message[i];
+        const float x = blend_value(input[i], message[i], gain[i], forget[i]);
         square = __fmaf_rn(x, x, square);
     }
     const float norm = rsqrtf(block_sum(square, reduce) / width + eps);
     for (unsigned i = tid; i < width; i += 128u) {
-        const float x = (1.0f - tanh_approx(forget[i])) * input[i] + tanh_approx(gain[i]) * message[i];
+        const float x = blend_value(input[i], message[i], gain[i], forget[i]);
         output[i] = __float2bfloat16_rn((x * norm) * __bfloat162float(gamma[i]));
     }
 }
+__device__ void blend_rms_cached(
+    __nv_bfloat16* output, const float* input, const float* message, const float* gain,
+    const float* forget, const __nv_bfloat16* gamma, uint32_t width, float eps
+) {
+    const unsigned tid = threadIdx.x;
+    __shared__ float reduce[4];
+    float values[18];
+    float square = 0.0f;
+    #pragma unroll
+    for (unsigned j = 0; j < 18; ++j) {
+        const unsigned i = tid + j * 128u;
+        const float x = blend_value(input[i], message[i], gain[i], forget[i]);
+        values[j] = x;
+        square = __fmaf_rn(x, x, square);
+    }
+    const float norm = rsqrtf(block_sum(square, reduce) / width + eps);
+    #pragma unroll
+    for (unsigned j = 0; j < 18; ++j) {
+        const unsigned i = tid + j * 128u;
+        const float x = values[j];
+        output[i] = __float2bfloat16_rn((x * norm) * __bfloat162float(gamma[i]));
+    }
+}
+
 } // namespace
 
 extern "C" __global__ void antfly_mix_two_blocks_normalize_pair_bf16(
@@ -207,13 +238,12 @@ extern "C" __global__ void antfly_controller_blend_three_rms_f32_bf16(
               gains, gains + width, gammas.values[row], width, eps);
 }
 
-extern "C" __global__ void antfly_rms_norm_to_bf16(
+namespace {
+__device__ __forceinline__ void rms_norm_row(
     __nv_bfloat16* output, const void* source, const __nv_bfloat16* gamma,
-    uint32_t width, uint32_t input_f32, float eps
+    uint32_t width, size_t base, uint32_t input_f32, float eps
 ) {
-    const unsigned row = blockIdx.x;
     const unsigned tid = threadIdx.x;
-    const size_t base = (size_t)row * width;
     __shared__ float reduce[4];
     float square = 0.0f;
     for (unsigned i = tid; i < width; i += 128u) {
@@ -223,8 +253,30 @@ extern "C" __global__ void antfly_rms_norm_to_bf16(
     const float norm = rsqrtf(block_sum(square, reduce) / width + eps);
     for (unsigned i = tid; i < width; i += 128u) {
         const float x = input_f32 ? ((const float*)source)[base + i] : __bfloat162float(((const __nv_bfloat16*)source)[base + i]);
-        output[base + i] = __float2bfloat16_rn((x * norm) * __bfloat162float(gamma[i]));
+        output[i] = __float2bfloat16_rn((x * norm) * __bfloat162float(gamma[i]));
     }
+}
+} // namespace
+
+extern "C" __global__ void antfly_rms_norm_to_bf16(
+    __nv_bfloat16* output, const void* source, const __nv_bfloat16* gamma,
+    uint32_t width, uint32_t input_f32, float eps
+) {
+    const size_t base = (size_t)blockIdx.x * width;
+    rms_norm_row(output + base, source, gamma, width, base, input_f32, eps);
+}
+
+extern "C" __global__ void antfly_gather_rows_rms_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* table, const uint32_t* ids,
+    const __nv_bfloat16* gamma, uint32_t width, uint32_t table_rows, float eps
+) {
+    const uint32_t id = ids[blockIdx.x];
+    auto* row = output + (size_t)blockIdx.x * width;
+    if (id >= table_rows) {
+        for (unsigned i = threadIdx.x; i < width; i += 128u) row[i] = __float2bfloat16_rn(0);
+        return;
+    }
+    rms_norm_row(row, table, gamma, width, (size_t)id * width, 0, eps);
 }
 
 extern "C" __global__ void antfly_residual_sum3_bf16(
@@ -241,4 +293,118 @@ extern "C" __global__ void antfly_residual_sum3_bf16(
 extern "C" __global__ void antfly_softcap_logits_f32(float* logits, uint32_t count, float cap) {
     const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < count) logits[i] = tanh_approx(logits[i] / cap) * cap;
+}
+
+extern "C" __global__ void antfly_controller_blend_rms_w2304_f32_bf16(
+    __nv_bfloat16* output, const float* input, const float* message, const float* gain,
+    const float* forget, const __nv_bfloat16* gamma, uint32_t width, float eps
+) {
+    const size_t base = (size_t)blockIdx.x * width;
+    blend_rms_cached(output + base, input + base, message + base, gain + base, forget + base, gamma, width, eps);
+}
+
+
+extern "C" __global__ void antfly_mix_residual_blocks_input_vjp_bf16_f32(
+    float* output, const __nv_bfloat16* blocks, const __nv_bfloat16* last, const __nv_bfloat16* add_last,
+    const float* query, const __nv_bfloat16* gamma, const float* upstream,
+    uint32_t rows, uint32_t width, uint32_t sources, float epsilon, float norm_epsilon
+) {
+    const unsigned tid = threadIdx.x;
+    const unsigned row = blockIdx.x;
+    const size_t row_offset = (size_t)row * width;
+    __shared__ float reduce[4], logits[8], weights[8], inverse[8], query_dot[8], mixed[4096];
+    residual_weights(blocks, last, add_last, query, rows, row, width, sources, epsilon,
+                     reduce, logits, weights, inverse, query_dot);
+    float square = 0, cross = 0;
+    for (unsigned i = tid; i < width; i += 128u) {
+        const float y = residual_value(blocks, last, add_last, rows, row, width, sources, i, weights);
+        mixed[i] = y;
+        if (gamma) {
+            const float weighted = upstream[row_offset + i] * __bfloat162float(gamma[i]);
+            square = __fmaf_rn(y, y, square);
+            cross = __fmaf_rn(y, weighted, cross);
+        }
+    }
+    const float scale = gamma ? rsqrtf(block_sum(square, reduce) / width + norm_epsilon) : 1.0f;
+    const float norm_center = gamma ? block_sum(cross, reduce) * scale * scale / width : 0.0f;
+    float center_acc = 0;
+    for (unsigned i = tid; i < width; i += 128u) {
+        const float g = gamma ? upstream[row_offset + i] * __bfloat162float(gamma[i])
+                              : upstream[row_offset + i];
+        const float y = mixed[i];
+        const float d = (g - y * norm_center) * scale;
+        mixed[i] = d;
+        center_acc = __fmaf_rn(d, y, center_acc);
+    }
+    const float center = block_sum(center_acc, reduce);
+    const float query_scale = rsqrtf((float)width);
+    for (unsigned source = 0; source < sources; ++source) {
+        const bool final = source + 1 == sources;
+        const __nv_bfloat16* x = final ? last + row_offset : blocks + ((size_t)source * rows + row) * width;
+        const __nv_bfloat16* add = final && add_last ? add_last + row_offset : nullptr;
+        float source_cross = 0;
+        for (unsigned i = tid; i < width; i += 128u) {
+            const float value = __bfloat162float(x[i]) + (add ? __bfloat162float(add[i]) : 0.0f);
+            source_cross = __fmaf_rn(value, mixed[i], source_cross);
+        }
+        source_cross = block_sum(source_cross, reduce);
+        const float inv = inverse[source];
+        const float logit_gradient = source_cross * inv - center;
+        const float radial = (source_cross + logit_gradient * query_dot[source]) * inv * inv / width;
+        float* dst = output + ((size_t)source * rows + row) * width;
+        for (unsigned i = tid; i < width; i += 128u) {
+            const float value = __bfloat162float(x[i]) + (add ? __bfloat162float(add[i]) : 0.0f);
+            dst[i] = weights[source] * (mixed[i] + logit_gradient * (query[i] * query_scale) - radial * value);
+        }
+    }
+}
+
+extern "C" __global__ void antfly_controller_blend_rms_input_vjp_f32(
+    float* dinput, float* dmessage, float* dgain, float* dforget,
+    const float* input, const float* message, const float* gain, const float* forget,
+    const __nv_bfloat16* gamma, const float* upstream, unsigned width, float eps
+) {
+    const size_t base = (size_t)blockIdx.x * width;
+    __shared__ float reduce[4];
+    float square = 0, cross = 0;
+    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+        const size_t at = base + i;
+        const float x = blend_value(input[at], message[at], gain[at], forget[at]);
+        square = __fmaf_rn(x, x, square);
+        cross = __fmaf_rn(x, upstream[at] * __bfloat162float(gamma[i]), cross);
+    }
+    const float scale = rsqrtf(block_sum(square, reduce) / width + eps);
+    const float center = block_sum(cross, reduce) * scale * scale / width;
+    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+        const size_t at = base + i;
+        const float g = tanh_approx(gain[at]), f = tanh_approx(forget[at]);
+        const float x = blend_value(input[at], message[at], gain[at], forget[at]);
+        const float dy = (upstream[at] * __bfloat162float(gamma[i]) - x * center) * scale;
+        dinput[at] = dy * (1.0f - f);
+        dmessage[at] = dy * g;
+        dgain[at] = (dy * message[at]) * (1.0f - g * g);
+        dforget[at] = (-dy * input[at]) * (1.0f - f * f);
+    }
+}
+
+// The two normalized F32 operands were published as one row-interleaved BF16 pair.
+// Accumulate the two pair cotangents into the corresponding blend cotangents.
+extern "C" __global__ void antfly_normalized_pair_accumulate_input_vjp_f32(
+    float* dfirst, float* dsecond, const float* first, const float* second,
+    const float* upstream, unsigned width, float eps
+) {
+    const size_t base = (size_t)blockIdx.x * width;
+    const float* src = (blockIdx.y == 0 ? first : second) + base;
+    float* dx = (blockIdx.y == 0 ? dfirst : dsecond) + base;
+    const float* dy = upstream + base * 2 + blockIdx.y * width;
+    __shared__ float reduce[4];
+    float square = 0, cross = 0;
+    for (unsigned i = threadIdx.x; i < width; i += 128u) {
+        square = __fmaf_rn(src[i], src[i], square);
+        cross = __fmaf_rn(src[i], dy[i], cross);
+    }
+    const float scale = rsqrtf(block_sum(square, reduce) / width + eps);
+    const float center = block_sum(cross, reduce) * scale * scale / width;
+    for (unsigned i = threadIdx.x; i < width; i += 128u)
+        dx[i] += (dy[i] - src[i] * center) * scale;
 }

@@ -34,13 +34,16 @@ struct PackedWeights {
         return id != 0 ? spilled(id, index % vectors_per_tile) : compact(index);
     }
 
+    template<bool Stream = false>
     __device__ uint4 spilled(unsigned id, unsigned vector) const {
-        return spill[(size_t)(id - 1) * vectors_per_tile + vector];
+        const uint4* packet = spill + (size_t)(id - 1) * vectors_per_tile + vector;
+        return Stream ? __ldcs(packet) : *packet;
     }
 
+    template<bool Stream = false>
     __device__ uint4 compact(size_t index) const {
-        const uint2 lo = low[index];
-        const uint32_t code = high[index];
+        const uint2 lo = Stream ? __ldcs(low + index) : low[index];
+        const uint32_t code = Stream ? __ldcs(high + index) : high[index];
         const uint32_t first = expand(code);
         const uint32_t last = expand(code >> 4);
         return make_uint4(__byte_perm(lo.x, first, 0x5140), __byte_perm(lo.x, first, 0x7362),
@@ -165,7 +168,7 @@ __device__ void dense(Result* out, Input input, Weights weights, unsigned n) {
     if (threadIdx.x % LaneCount == 0) out[row] = Result(sum);
 }
 
-template<unsigned Lanes, unsigned Width, unsigned Batch = 1, typename Input>
+template<unsigned Lanes, unsigned Width, unsigned Batch = 1, bool Stream = false, typename Input>
 __device__ void dense_interleaved(__nv_bfloat16* out, Input input, PackedWeights weights, unsigned n) {
     constexpr unsigned vectors = Width / 8;
     const unsigned lane = threadIdx.x % Lanes;
@@ -181,7 +184,8 @@ __device__ void dense_interleaved(__nv_bfloat16* out, Input input, PackedWeights
         #pragma unroll
         for (unsigned x = lane; x < vectors_per_tile; x += Lanes) {
             const uint4 first = activation[base + x];
-            const uint4 w = id ? weights.spilled(id, x) : weights.compact(first_packet + (base + x) / Lanes * 32);
+            const uint4 w = id ? weights.spilled<Stream>(id, x) :
+                weights.compact<Stream>(first_packet + (base + x) / Lanes * 32);
             #pragma unroll
             for (unsigned item = 0; item < Batch; ++item) {
                 const uint4 a = item == 0 ? first : activation[item * vectors + base + x];
@@ -283,6 +287,140 @@ extern "C" __global__ void antfly_dense_interleaved_bf16_segmented_matvec_bf16_2
     const __grid_constant__ PackedWeights weights, unsigned n
 ) {
     dense_interleaved<8, 2304>(out, input, weights, n);
+}
+
+// Two-warp GB10 launches stream the single-use weight planes. Each output
+// keeps the same lanes, packet order and floating-point reduction.
+extern "C" __global__ void antfly_dense_interleaved_stream_matvec_bf16_2304(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n
+) {
+    dense_interleaved<8, 2304, 1, true>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_stream_matvec_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ PackedWeights weights, unsigned n
+) {
+    dense_interleaved<16, 3072, 1, true>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_stream_segmented_matvec_bf16_2304(
+    __nv_bfloat16* out, const __grid_constant__ InputSegments input,
+    const __grid_constant__ PackedWeights weights, unsigned n
+) {
+    dense_interleaved<8, 2304, 1, true>(out, input, weights, n);
+}
+
+namespace {
+struct Int8Weights { uint2* codes; float* scales; };
+static_assert(sizeof(Int8Weights) == 16, "INT8 weight ABI");
+
+__device__ uint32_t pack8(const float* xs, float factor, unsigned offset) {
+    uint32_t result = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i)
+        result |= (__float2int_rn(xs[i + offset] * factor) & 255u) << (i * 8);
+    return result;
+}
+
+// Pack the same warp-contiguous layout as the BF16 matvec.
+__device__ void pack_int8_tiles(const uint4* raw, Int8Weights packed, unsigned rows, unsigned width, unsigned lanes, unsigned* invalid) {
+    const unsigned row_vectors = width / 8;
+    const unsigned tiles_per_row = row_vectors / vectors_per_tile;
+    const unsigned tile = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32;
+    if (tile >= rows * tiles_per_row) return;
+    const unsigned lane = threadIdx.x % 32;
+    const uint4 value = raw[(size_t)tile * vectors_per_tile + lane];
+    const uint32_t words[4] = {value.x, value.y, value.z, value.w};
+    float x[8];
+    float max_value = 0;
+    bool finite = true;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        x[i * 2] = __uint_as_float(words[i] << 16);
+        x[i * 2 + 1] = __uint_as_float(words[i] & 0xffff0000u);
+        finite &= isfinite(x[i * 2]) && isfinite(x[i * 2 + 1]);
+        max_value = fmaxf(max_value, fmaxf(fabsf(x[i * 2]), fabsf(x[i * 2 + 1])));
+    }
+    #pragma unroll
+    for (unsigned d = 16; d; d >>= 1)
+        max_value = fmaxf(max_value, __shfl_xor_sync(0xffffffffu, max_value, d));
+    const float factor = max_value == 0 ? 1 : 127.0f / max_value;
+    if (__any_sync(0xffffffffu, !finite || !isfinite(factor))) {
+        if (lane == 0) atomicExch(invalid, 1u);
+        return;
+    }
+    const size_t index = interleaved_index(tile / tiles_per_row, (tile % tiles_per_row) * vectors_per_tile + lane, row_vectors, lanes);
+    packed.codes[index] = make_uint2(pack8(x, factor, 0), pack8(x, factor, 4));
+    if (lane == 0) packed.scales[tile] = max_value * (1.0f / 127.0f);
+}
+
+template<unsigned Index>
+__device__ float signed_byte(uint32_t x) {
+    const unsigned shifted = (x >> (Index * 8)) & 255u;
+    return static_cast<float>(int(shifted ^ 128u) - 128);
+}
+
+template<unsigned Lanes, unsigned Width, typename Input>
+__device__ void dense_interleaved_int8(__nv_bfloat16* out, Input input, Int8Weights w, unsigned n) {
+    constexpr unsigned vectors = Width / 8;
+    const unsigned lane = threadIdx.x % Lanes;
+    const unsigned row = blockIdx.x * (blockDim.x / Lanes) + threadIdx.x / Lanes;
+    if (row >= n) return;
+    const uint4* activation = row_input(input, row);
+    const size_t first = interleaved_index(row, lane, vectors, Lanes);
+    const auto* scales = w.scales + (size_t)row * (vectors / 32);
+    float total0 = 0, total1 = 0;
+    for (unsigned tile = 0; tile < vectors / 32; ++tile) {
+        const float scale = scales[tile];
+        const unsigned base = tile * 32;
+        float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+        #pragma unroll
+        for (unsigned x = lane; x < 32; x += Lanes) {
+            const auto* packet = w.codes + first + (base + x) / Lanes * 32;
+            const uint2 q = __ldcs(packet);
+            const uint4 a = activation[base + x];
+            s0 = __fmaf_rn(__uint_as_float(a.x << 16), signed_byte<0>(q.x), s0);
+            s1 = __fmaf_rn(__uint_as_float(a.x & 0xffff0000u), signed_byte<1>(q.x), s1);
+            s2 = __fmaf_rn(__uint_as_float(a.y << 16), signed_byte<2>(q.x), s2);
+            s3 = __fmaf_rn(__uint_as_float(a.y & 0xffff0000u), signed_byte<3>(q.x), s3);
+            s0 = __fmaf_rn(__uint_as_float(a.z << 16), signed_byte<0>(q.y), s0);
+            s1 = __fmaf_rn(__uint_as_float(a.z & 0xffff0000u), signed_byte<1>(q.y), s1);
+            s2 = __fmaf_rn(__uint_as_float(a.w << 16), signed_byte<2>(q.y), s2);
+            s3 = __fmaf_rn(__uint_as_float(a.w & 0xffff0000u), signed_byte<3>(q.y), s3);
+        }
+        total0 = __fmaf_rn(scale, s0 + s1, total0);
+        total1 = __fmaf_rn(scale, s2 + s3, total1);
+    }
+    float result = total0 + total1;
+    #pragma unroll
+    for (unsigned step = Lanes / 2; step; step >>= 1)
+        result += __shfl_down_sync(__activemask(), result, step, Lanes);
+    if (lane == 0) out[row] = __float2bfloat16_rn(result);
+}
+} // namespace
+
+extern "C" __global__ void antfly_pack_interleaved_int8_matvec_tiles(
+    const uint4* raw, const __grid_constant__ Int8Weights packed, unsigned n, unsigned k, unsigned lanes, unsigned* invalid
+) {
+    pack_int8_tiles(raw, packed, n, k, lanes, invalid);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_int8_matvec_bf16_2304(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ Int8Weights weights, unsigned n
+) {
+    dense_interleaved_int8<8, 2304>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_int8_matvec_bf16_3072(
+    __nv_bfloat16* out, const uint4* input, const __grid_constant__ Int8Weights weights, unsigned n
+) {
+    dense_interleaved_int8<16, 3072>(out, input, weights, n);
+}
+
+extern "C" __global__ void antfly_dense_interleaved_int8_segmented_matvec_bf16_2304(
+    __nv_bfloat16* out, const __grid_constant__ InputSegments input, const __grid_constant__ Int8Weights weights, unsigned n
+) {
+    dense_interleaved_int8<8, 2304>(out, input, weights, n);
 }
 
 namespace {

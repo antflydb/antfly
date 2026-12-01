@@ -144,6 +144,13 @@ pub const routed_block_scaled_projection_entries = .{
     .route = "antfly_route_biased_sigmoid_topk_f32",
     .activate = "antfly_weighted_softcapped_swiglu_interleaved_bf16",
     .combine = "antfly_reduce_routed_rows_bf16",
+    .training_pack = "antfly_pack_routed_input_and_adjoint_bf16",
+    .training_combine = "antfly_combine_weighted_routed_outputs_bf16",
+    .training_activation = "antfly_softcapped_swiglu_split_bf16",
+    .training_activation_vjp = "antfly_softcapped_swiglu_split_input_vjp_bf16",
+    .training_weight_vjp = "antfly_routed_output_weight_input_vjp_bf16_f32",
+    .training_router_vjp = "antfly_normalized_sigmoid_topk_input_vjp_f32",
+    .training_combine_vjp = "antfly_accumulate_routed_input_adjoints_f32",
 };
 pub const routed_block_scaled_projection = nativeProfile("routed_block_scaled_projection", "routed_block_scaled_projection.ptx", "routed_block_scaled_projection.cu", 80, routed_block_scaled_projection_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const paged_relative_attention_entries = .{
@@ -154,6 +161,8 @@ pub const paged_relative_attention_entries = .{
     .page16_m128n64_chunks = "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_chunks",
     .page16_m128n64_pipeline = "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline",
     .page16_m128n64_fused_relative = "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative",
+    .page16_m128n64_pipeline_fused_relative = "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative",
+    .page16_m192n64_pipeline_fused_relative = "antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative",
     .parallel_chunks = "antfly_paged_relative_gqa_d128_bf16_parallel_chunks",
     .page16_global_decode_chunks = "antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks",
     .page16_sliding_decode_chunks = "antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks",
@@ -165,12 +174,17 @@ pub const paged_relative_attention = nativeProfile("paged_relative_attention_bf1
 pub const causal_depthwise4_bf16_entries = .{
     .run = "antfly_causal_depthwise4_bf16_staged_history",
     .head_norm_d128 = "antfly_causal_depthwise4_head_norm_d128_bf16",
+    .head_norm_d128_warp2 = "antfly_causal_depthwise4_head_norm_d128_warp2_bf16",
+    .input_vjp = "antfly_causal_depthwise4_input_vjp_bf16_f32",
+    .dynamic_vjp = "antfly_causal_depthwise4_dynamic_vjp_bf16_f32",
 };
 pub const causal_depthwise4_bf16 = nativeProfile("causal_depthwise4_bf16", "causal_depthwise4_bf16.ptx", "causal_depthwise4_bf16.cu", 80, causal_depthwise4_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const head_norm_bf16_entries = .{
     .run = "antfly_head_scaled_norm_bf16",
     .pair = "antfly_head_scaled_norm_pair_bf16",
     .pair_at_position = "antfly_head_scaled_norm_pair_at_position_bf16",
+    .pair_warp4 = "antfly_head_scaled_norm_pair_warp4_bf16",
+    .input_vjp = "antfly_head_scaled_norm_input_vjp_bf16_f32",
 };
 pub const head_norm_bf16 = nativeProfile("head_norm_bf16", "head_norm_bf16.ptx", "head_norm_bf16.cu", 80, head_norm_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const residual_block_mix_entries = .{
@@ -179,10 +193,15 @@ pub const residual_block_mix_entries = .{
     .mix_pair = "antfly_mix_two_blocks_normalize_pair_bf16",
     .mix_three_pairs = "antfly_mix_two_blocks_normalize_three_pairs_bf16",
     .blend = "antfly_controller_blend_rms_f32_bf16",
+    .blend_w2304 = "antfly_controller_blend_rms_w2304_f32_bf16",
     .blend_three = "antfly_controller_blend_three_rms_f32_bf16",
     .norm = "antfly_rms_norm_to_bf16",
+    .gather_norm = "antfly_gather_rows_rms_bf16",
     .sum = "antfly_residual_sum3_bf16",
     .softcap = "antfly_softcap_logits_f32",
+    .mix_input_vjp = "antfly_mix_residual_blocks_input_vjp_bf16_f32",
+    .blend_input_vjp = "antfly_controller_blend_rms_input_vjp_f32",
+    .pair_input_vjp = "antfly_normalized_pair_accumulate_input_vjp_f32",
 };
 pub const residual_block_mix = nativeProfile("residual_block_mix_bf16", "residual_block_mix_bf16.ptx", "residual_block_mix_bf16.cu", 80, residual_block_mix_entries, &.{ "--fmad=false", "-std=c++17" });
 pub const patch_transformer_entries = .{
@@ -201,6 +220,8 @@ pub const routed_block_scaled_matvec_entries = .{
     .mxfp8 = "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
     .quantize_nvfp4 = "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
     .quantize_nvfp4_routes = "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
+    .quantize_nvfp4_w2304_compact8 = "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
+    .quantize_nvfp4_w1152_quad = "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
     .quantize_mxfp8_routes = "antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120",
     .activate_nvfp4_1152 = "antfly_weighted_swiglu_1152_e2m1_e4m3_sm120",
     .activate_mxfp8_1152 = "antfly_weighted_swiglu_1152_e4m3_e8m0_sm120",
@@ -209,6 +230,10 @@ pub const routed_block_scaled_matvec_entries = .{
     .mxfp8_bf16 = "antfly_routed_e4m3_e8m0_bf16_input_m16n8k16_sm120",
     .nvfp4_bf16_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm120",
     .mxfp8_bf16_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm120",
+    .nvfp4_bf16_stream = "antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120",
+    .mxfp8_bf16_stream = "antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120",
+    .nvfp4_bf16_stream_swiglu = "antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120",
+    .mxfp8_bf16_stream_swiglu = "antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120",
     .group_rows = "antfly_group_routed_rows8",
     .group_rows_512 = "antfly_group_routed_rows8_512",
     .group_rows32_4096 = "antfly_group_routed_rows32_4096",
@@ -227,6 +252,9 @@ pub const routed_block_scaled_matvec_entries = .{
     .nvfp4_routes64 = "antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16_sm120",
     .mxfp8_routes64 = "antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16_sm120",
     .nvfp4_routes64_cols64_pipelined = "antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120",
+    .nvfp4_routes64_cols64_band16 = "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
+    .mxfp8_routes64_cols48_compact8_swiglu = "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
+    .nvfp4_routes64_cols64_compact8_swiglu = "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
     .nvfp4_routes64_cols32 = "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
     .mxfp8_routes64_cols32 = "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120",
 };
@@ -244,6 +272,13 @@ pub const dense_bf16_matvec_entries = .{
     .packed_bf16_3072 = "antfly_dense_interleaved_bf16_matvec_bf16_3072",
     .packed_batch_bf16_3072 = "antfly_dense_interleaved_bf16_matvec_batch_bf16_3072",
     .segmented_bf16_2304 = "antfly_dense_interleaved_bf16_segmented_matvec_bf16_2304",
+    .packed_stream_bf16_2304 = "antfly_dense_interleaved_stream_matvec_bf16_2304",
+    .packed_stream_bf16_3072 = "antfly_dense_interleaved_stream_matvec_bf16_3072",
+    .segmented_stream_bf16_2304 = "antfly_dense_interleaved_stream_segmented_matvec_bf16_2304",
+    .pack_int8 = "antfly_pack_interleaved_int8_matvec_tiles",
+    .packed_int8_bf16_2304 = "antfly_dense_interleaved_int8_matvec_bf16_2304",
+    .packed_int8_bf16_3072 = "antfly_dense_interleaved_int8_matvec_bf16_3072",
+    .segmented_int8_bf16_2304 = "antfly_dense_interleaved_int8_segmented_matvec_bf16_2304",
     .pack_shortlist = "antfly_pack_q4_projection_bounds_2304",
     .quantize_shortlist = "antfly_quantize_q8_projection_bounds_2304",
     .shortlist_bounds = "antfly_q4_q8_projection_upper_bounds_2304",
@@ -266,4 +301,27 @@ pub const block_decoder_bf16_entries = .{
 };
 pub const block_decoder_bf16 = nativeProfile("block_decoder_bf16", "block_decoder_bf16.ptx", "block_decoder_bf16.cu", 80, block_decoder_bf16_entries, &.{ "--fmad=false", "-std=c++17" });
 
-pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16 };
+pub const softcapped_cross_entropy_entries = .{
+    .convert = "antfly_convert_bf16_f32",
+    .to_bf16 = "antfly_convert_f32_bf16",
+    .accumulate = "antfly_accumulate_f32",
+    .zero = "antfly_zero_f32",
+    .loss_vjp = "antfly_softcapped_sparse_cross_entropy_f32",
+};
+pub const softcapped_cross_entropy = nativeProfile("softcapped_cross_entropy_f32", "softcapped_cross_entropy_f32.ptx", "softcapped_cross_entropy_f32.cu", 80, softcapped_cross_entropy_entries, &.{ "--fmad=false", "-std=c++17" });
+
+pub const block_scaled_weight_decode_entries = .{
+    .nvfp4 = "antfly_decode_e2m1_e4m3_bf16",
+    .mxfp8 = "antfly_decode_e4m3_e8m0_bf16",
+};
+pub const block_scaled_weight_decode = nativeProfile("block_scaled_weight_decode_bf16", "block_scaled_weight_decode_bf16.ptx", "block_scaled_weight_decode_bf16.cu", 80, block_scaled_weight_decode_entries, &.{ "--fmad=false", "-std=c++17" });
+
+pub const causal_relative_gqa_training_entries = .{
+    .forward = "antfly_causal_relative_gqa_d128_bf16_training_forward",
+    .forward_single_tile = "antfly_causal_relative_gqa_d128_bf16_training_single_tile",
+    .query_vjp = "antfly_causal_relative_gqa_d128_bf16_training_query_vjp",
+    .kv_vjp = "antfly_causal_relative_gqa_d128_bf16_training_kv_vjp",
+};
+pub const causal_relative_gqa_training = nativeProfile("causal_relative_gqa_training", "causal_relative_gqa_training.ptx", "causal_relative_gqa_training.cu", 80, causal_relative_gqa_training_entries, &.{ "--fmad=false", "-std=c++17" });
+
+pub const profiles = [_]Profile{ attention, encoder } ++ gelu ++ residual ++ top1 ++ [_]Profile{ activation_bf16, paged_attention_bf16, gated_delta, vision_projection_bf16, encoder_decoder_f16, row_selection_stats_f32, routed_block_scaled_projection, paged_relative_attention, causal_depthwise4_bf16, head_norm_bf16, residual_block_mix, patch_transformer, routed_block_scaled_matvec, dense_bf16_matvec, block_decoder_bf16, softcapped_cross_entropy, block_scaled_weight_decode, causal_relative_gqa_training };

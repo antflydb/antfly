@@ -37,11 +37,10 @@ static_assert(sizeof(NormPair) == 64, "head normalization pair ABI");
 __device__ __forceinline__ void normalize_heads(
     __nv_bfloat16* output, const __nv_bfloat16* input, const __nv_bfloat16* gamma,
     uint32_t heads, uint32_t dim, uint32_t position, uint32_t log_floor,
-    float clip, float eps, float log_alpha
+    float clip, float eps, float log_alpha, unsigned row
 ) {
-    const unsigned row = blockIdx.x;
     const unsigned head = row % heads;
-    const unsigned lane = threadIdx.x;
+    const unsigned lane = threadIdx.x & 31;
     const size_t base = (size_t)row * dim;
     float values[4] = {};
     float square = 0.0f;
@@ -75,7 +74,7 @@ extern "C" __global__ void antfly_head_scaled_norm_bf16(
     uint32_t heads, uint32_t dim, uint32_t position, uint32_t log_floor,
     float clip, float eps, float log_alpha
 ) {
-    normalize_heads(output, input, gamma, heads, dim, position, log_floor, clip, eps, log_alpha);
+    normalize_heads(output, input, gamma, heads, dim, position, log_floor, clip, eps, log_alpha, blockIdx.x);
 }
 
 extern "C" __global__ void antfly_head_scaled_norm_pair_bf16(
@@ -84,7 +83,7 @@ extern "C" __global__ void antfly_head_scaled_norm_pair_bf16(
 ) {
     const NormPlane& plane = pair.planes[blockIdx.y];
     normalize_heads(plane.output, plane.input, plane.gamma, heads, plane.dim, position, log_floor,
-                    plane.clip, eps, log_alpha);
+                    plane.clip, eps, log_alpha, blockIdx.x);
 }
 
 extern "C" __global__ void antfly_head_scaled_norm_pair_at_position_bf16(
@@ -93,5 +92,58 @@ extern "C" __global__ void antfly_head_scaled_norm_pair_at_position_bf16(
 ) {
     const NormPlane& plane = pair.planes[blockIdx.y];
     normalize_heads(plane.output, plane.input, plane.gamma, heads, plane.dim, *position, log_floor,
-                    plane.clip, eps, log_alpha);
+                    plane.clip, eps, log_alpha, blockIdx.x);
+}
+
+extern "C" __global__ void antfly_head_scaled_norm_pair_warp4_bf16(const __grid_constant__ NormPair pair, unsigned heads, unsigned position,
+                                         unsigned log_floor, float eps, float log_alpha, unsigned items) {
+    const unsigned item = blockIdx.x * 4 + threadIdx.x / 32;
+    if (item >= items) return;
+    const auto& plane = pair.planes[blockIdx.y];
+    normalize_heads(plane.output, plane.input, plane.gamma, heads, plane.dim, position, log_floor,
+                    plane.clip, eps, log_alpha, item);
+}
+
+extern "C" __global__ void antfly_head_scaled_norm_input_vjp_bf16_f32(
+    float* out, const __nv_bfloat16* input, const __nv_bfloat16* gamma, const float* upstream,
+    uint32_t heads, uint32_t dim, uint32_t position, uint32_t log_floor,
+    float clip, float eps, float log_alpha
+) {
+    const unsigned row = blockIdx.x, head = row % heads, lane = threadIdx.x;
+    const size_t base = (size_t)row * dim;
+    const unsigned absolute = position + row / heads + 1;
+    const float tau = log_floor != 0 && absolute > log_floor
+        ? 1.0f + log_alpha * logf((float)absolute / (float)log_floor) : 1.0f;
+    float x[4] = {}, dy[4] = {}, scales[4] = {};
+    float square = 0, cross = 0;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned d = i * 32u + lane;
+        if (d < dim) {
+            scales[i] = gamma ? __bfloat162float(gamma[head * dim + d]) : 1.0f;
+            x[i] = __bfloat162float(input[base + d]) * scales[i];
+            dy[i] = upstream[base + d] * tau;
+            square = __fmaf_rn(x[i], x[i], square);
+            cross = __fmaf_rn(x[i], dy[i], cross);
+        }
+    }
+    square = __shfl_sync(0xffffffffu, antfly_row_warp_sum(square), 0);
+    cross = __shfl_sync(0xffffffffu, antfly_row_warp_sum(cross), 0);
+    float factor = 1.0f, radial = 0.0f;
+    if (clip > 0) {
+        const float norm = sqrtf(square);
+        const float denom = norm + eps;
+        if (denom > clip) {
+            factor = clip / denom;
+            if (norm > 0) radial = cross / (norm * denom);
+        }
+    } else {
+        factor = rsqrtf(square / (float)dim + eps);
+        radial = cross * factor * factor / (float)dim;
+    }
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i) {
+        const unsigned d = i * 32u + lane;
+        if (d < dim) out[base + d] = (dy[i] - x[i] * radial) * factor * scales[i];
+    }
 }

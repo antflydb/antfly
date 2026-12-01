@@ -252,14 +252,15 @@ pub const Cache = struct {
 
     /// Bounds for capture. The replay kernels derive the live range and
     /// rolling page origin from the device position supplied for each append.
-    pub fn replayBinding(self: *Cache, visit: Visit) !StagedView {
+    pub fn replayBinding(self: *Cache, visit: Visit, end: u32) !StagedView {
         const layout = self.sequence.layout;
         const pending = self.pending orelse return error.KvAppendMissing;
-        if (pending.append.next_tokens != self.committedTokens() + 1)
+        if (pending.append.next_tokens != self.committedTokens() + 1 or
+            end < pending.append.next_tokens or end > layout.max_tokens)
             return error.InvalidKvShape;
         const selected = self.bank(visit.group);
         if (visit.slot >= selected.written.len) return error.InvalidKvRange;
-        const last = layout.max_tokens - 1;
+        const last = end - 1;
         const start = if (visit.group == .sliding) last -| layout.window_tokens else 0;
         const first_page = start / layout.page_tokens;
         return .{
@@ -270,7 +271,7 @@ pub const Cache = struct {
                 .physical_pages = try layout.pageCapacity(visit.group),
                 .page_tokens = layout.page_tokens,
                 .visible_start = start,
-                .visible_end = layout.max_tokens,
+                .visible_end = end,
             },
         };
     }

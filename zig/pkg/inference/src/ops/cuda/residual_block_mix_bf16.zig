@@ -84,6 +84,40 @@ pub const Module = struct {
         try self.program.launch(ctx, .mix_norm, rows, 1, block_dim, &args);
     }
 
+    pub const InputAdjoint = struct {
+        shape: Shape,
+        blocks: DeviceBuffer,
+        last: DeviceBuffer,
+        addend: DeviceBuffer = .{},
+        sources: u32,
+        query: DeviceBuffer,
+        gamma: DeviceBuffer = .{},
+        epsilon: f32 = 1e-6,
+        upstream: DeviceBuffer,
+        output: DeviceBuffer,
+    };
+
+    /// Writes one F32 plane per source. The last plane also supplies the
+    /// cotangent for the optional addend, which enters through the same sum.
+    pub fn mixInputVjp(self: *Module, ctx: *Context, r: InputAdjoint) !void {
+        const count: usize = try r.shape.values();
+        if (r.sources == 0 or r.sources > 8 or r.shape.width > 4096 or
+            !std.math.isFinite(r.epsilon) or r.epsilon <= 0) return error.InvalidShape;
+        try buffer.validateRegions(7, .{ r.blocks, r.last, r.addend, r.query, r.gamma, r.upstream, r.output }, .{
+            (r.sources - 1) * count * 2,                                count * 2, if (r.addend.ptr == 0) 0 else count * 2, @as(usize, r.shape.width) * 4,
+            if (r.gamma.ptr == 0) 0 else @as(usize, r.shape.width) * 2, count * 4, r.sources * count * 4,
+        }, .{ 2, 2, 2, 4, 2, 4, 4 }, 6);
+        try self.program.init(ctx);
+        var ptrs = [_]u64{ r.output.ptr, r.blocks.ptr, r.last.ptr, r.addend.ptr, r.query.ptr, r.gamma.ptr, r.upstream.ptr };
+        var rows = r.shape.rows;
+        var width = r.shape.width;
+        var sources = r.sources;
+        var mix_epsilon: f32 = 1e-6;
+        var norm_epsilon = r.epsilon;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &ptrs[6], &rows, &width, &sources, &mix_epsilon, &norm_epsilon };
+        try self.program.launch(ctx, .mix_input_vjp, rows, 1, block_dim, &args);
+    }
+
     pub fn mixPair(self: *Module, ctx: *Context, shape: Shape, first: DeviceBuffer, second: DeviceBuffer, query: DeviceBuffer, destination: DeviceBuffer, message: DeviceBuffer, pair_output: DeviceBuffer) !void {
         const count: usize = try shape.values();
         try buffer.validateRegions(6, .{ first, second, query, destination, message, pair_output }, .{
@@ -126,7 +160,49 @@ pub const Module = struct {
         var width = shape.width;
         var eps = epsilon;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &addresses[4], &addresses[5], &width, &eps };
-        try self.program.launch(ctx, .blend, shape.rows, 1, block_dim, &args);
+        const entry: Program.Entry = if (shape.width == 2304 and shape.rows >= 128 and
+            ctx.info.compute_major == 12 and ctx.info.compute_minor == 1) .blend_w2304 else .blend;
+        try self.program.launch(ctx, entry, shape.rows, 1, block_dim, &args);
+    }
+
+    pub const BlendAdjoint = struct {
+        shape: Shape,
+        input: DeviceBuffer,
+        message: DeviceBuffer,
+        gain: DeviceBuffer,
+        forget: DeviceBuffer,
+        gamma: DeviceBuffer,
+        epsilon: f32,
+        upstream: DeviceBuffer,
+        /// F32 input, message, gain, and forget gradients.
+        output: [4]DeviceBuffer,
+    };
+
+    pub fn blendInputVjp(self: *Module, ctx: *Context, r: BlendAdjoint) !void {
+        const bytes = @as(usize, try r.shape.values()) * 4;
+        if (!std.math.isFinite(r.epsilon) or r.epsilon <= 0) return error.InvalidShape;
+        try buffer.validateRegions(10, [_]DeviceBuffer{ r.input, r.message, r.gain, r.forget, r.gamma, r.upstream } ++ r.output, .{ bytes, bytes, bytes, bytes, @as(usize, r.shape.width) * 2, bytes, bytes, bytes, bytes, bytes }, .{ 4, 4, 4, 4, 2, 4, 4, 4, 4, 4 }, 6);
+        var dst = [4]u64{ r.output[0].ptr, r.output[1].ptr, r.output[2].ptr, r.output[3].ptr };
+        var src = [6]u64{ r.input.ptr, r.message.ptr, r.gain.ptr, r.forget.ptr, r.gamma.ptr, r.upstream.ptr };
+        var width = r.shape.width;
+        var epsilon = r.epsilon;
+        var args = [_]?*anyopaque{ &dst[0], &dst[1], &dst[2], &dst[3], &src[0], &src[1], &src[2], &src[3], &src[4], &src[5], &width, &epsilon };
+        try self.program.init(ctx);
+        try self.program.launch(ctx, .blend_input_vjp, r.shape.rows, 1, block_dim, &args);
+    }
+
+    /// Add the adjoints of the two normalized F32 sources. The incoming pair
+    /// is interleaved as [rows, 2, width], just like mixPair.
+    pub fn accumulatePairInputVjp(self: *Module, ctx: *Context, shape: Shape, input: [2]DeviceBuffer, upstream: DeviceBuffer, output: [2]DeviceBuffer) !void {
+        const bytes = @as(usize, try shape.values()) * 4;
+        try buffer.validateRegions(5, input ++ [_]DeviceBuffer{upstream} ++ output, .{ bytes, bytes, 2 * bytes, bytes, bytes }, @splat(4), 3);
+        var dst = [2]u64{ output[0].ptr, output[1].ptr };
+        var src = [3]u64{ input[0].ptr, input[1].ptr, upstream.ptr };
+        var width = shape.width;
+        var epsilon: f32 = 1e-6;
+        var args = [_]?*anyopaque{ &dst[0], &dst[1], &src[0], &src[1], &src[2], &width, &epsilon };
+        try self.program.init(ctx);
+        try self.program.launch(ctx, .pair_input_vjp, shape.rows, 2, block_dim, &args);
     }
 
     pub fn blendThree(self: *Module, ctx: *Context, group: RowGroup, destination: DeviceBuffer, messages: DeviceBuffer, gates: DeviceBuffer, gammas: [3]DeviceBuffer, epsilon: f32, output: DeviceBuffer) !void {
@@ -160,6 +236,22 @@ pub const Module = struct {
         var eps = epsilon;
         var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &width, &input_f32, &eps };
         try self.program.launch(ctx, .norm, shape.rows, 1, block_dim, &args);
+    }
+
+    pub fn gatherNorm(self: *Module, ctx: *Context, shape: Shape, table: DeviceBuffer, table_rows: u32, ids: DeviceBuffer, gamma: DeviceBuffer, epsilon: f32, output: DeviceBuffer) !void {
+        const count: usize = try shape.values();
+        if (table_rows == 0 or !std.math.isFinite(epsilon) or epsilon <= 0) return error.InvalidShape;
+        const row_bytes = @as(usize, shape.width) * @sizeOf(u16);
+        try buffer.validateRegions(4, .{ table, ids, gamma, output }, .{
+            try std.math.mul(usize, table_rows, row_bytes), @as(usize, shape.rows) * @sizeOf(u32), row_bytes, count * @sizeOf(u16),
+        }, .{ 2, 4, 2, 2 }, 3);
+        try self.program.init(ctx);
+        var addresses = [_]u64{ output.ptr, table.ptr, ids.ptr, gamma.ptr };
+        var width = shape.width;
+        var rows = table_rows;
+        var eps = epsilon;
+        var args = [_]?*anyopaque{ &addresses[0], &addresses[1], &addresses[2], &addresses[3], &width, &rows, &eps };
+        try self.program.launch(ctx, .gather_norm, shape.rows, 1, block_dim, &args);
     }
 
     pub fn sum(self: *Module, ctx: *Context, shape: Shape, previous: DeviceBuffer, a: DeviceBuffer, b: DeviceBuffer, output: DeviceBuffer) !void {

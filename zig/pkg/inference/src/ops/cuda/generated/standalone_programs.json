@@ -368,7 +368,14 @@
       "antfly_quantize_bf16_rows_e4m3_e8m0",
       "antfly_route_biased_sigmoid_topk_f32",
       "antfly_weighted_softcapped_swiglu_interleaved_bf16",
-      "antfly_reduce_routed_rows_bf16"
+      "antfly_reduce_routed_rows_bf16",
+      "antfly_pack_routed_input_and_adjoint_bf16",
+      "antfly_combine_weighted_routed_outputs_bf16",
+      "antfly_softcapped_swiglu_split_bf16",
+      "antfly_softcapped_swiglu_split_input_vjp_bf16",
+      "antfly_routed_output_weight_input_vjp_bf16_f32",
+      "antfly_normalized_sigmoid_topk_input_vjp_f32",
+      "antfly_accumulate_routed_input_adjoints_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -394,6 +401,8 @@
       "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_chunks",
       "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline",
       "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative",
+      "antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative",
       "antfly_paged_relative_gqa_d128_bf16_parallel_chunks",
       "antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks",
       "antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks",
@@ -419,7 +428,10 @@
     "producer": "causal_depthwise4_bf16.cu",
     "exports": [
       "antfly_causal_depthwise4_bf16_staged_history",
-      "antfly_causal_depthwise4_head_norm_d128_bf16"
+      "antfly_causal_depthwise4_head_norm_d128_bf16",
+      "antfly_causal_depthwise4_head_norm_d128_warp2_bf16",
+      "antfly_causal_depthwise4_input_vjp_bf16_f32",
+      "antfly_causal_depthwise4_dynamic_vjp_bf16_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -440,7 +452,9 @@
     "exports": [
       "antfly_head_scaled_norm_bf16",
       "antfly_head_scaled_norm_pair_bf16",
-      "antfly_head_scaled_norm_pair_at_position_bf16"
+      "antfly_head_scaled_norm_pair_at_position_bf16",
+      "antfly_head_scaled_norm_pair_warp4_bf16",
+      "antfly_head_scaled_norm_input_vjp_bf16_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -464,10 +478,15 @@
       "antfly_mix_two_blocks_normalize_pair_bf16",
       "antfly_mix_two_blocks_normalize_three_pairs_bf16",
       "antfly_controller_blend_rms_f32_bf16",
+      "antfly_controller_blend_rms_w2304_f32_bf16",
       "antfly_controller_blend_three_rms_f32_bf16",
       "antfly_rms_norm_to_bf16",
+      "antfly_gather_rows_rms_bf16",
       "antfly_residual_sum3_bf16",
-      "antfly_softcap_logits_f32"
+      "antfly_softcap_logits_f32",
+      "antfly_mix_residual_blocks_input_vjp_bf16_f32",
+      "antfly_controller_blend_rms_input_vjp_f32",
+      "antfly_normalized_pair_accumulate_input_vjp_f32"
     ],
     "nvcc_flags": [
       "--fmad=false",
@@ -516,6 +535,8 @@
       "antfly_routed_e4m3_e8m0_m16n8k32_bf16_sm120",
       "antfly_quantize_bf16_rows_e2m1_e4m3_sm120",
       "antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120",
+      "antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120",
+      "antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120",
       "antfly_quantize_bf16_tokens_e4m3_e8m0_routes_sm120",
       "antfly_weighted_swiglu_1152_e2m1_e4m3_sm120",
       "antfly_weighted_swiglu_1152_e4m3_e8m0_sm120",
@@ -524,6 +545,10 @@
       "antfly_routed_e4m3_e8m0_bf16_input_m16n8k16_sm120",
       "antfly_routed_e2m1_e4m3_bf16_input_swiglu_m16n8k16_sm120",
       "antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120",
+      "antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120",
+      "antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120",
       "antfly_group_routed_rows8",
       "antfly_group_routed_rows8_512",
       "antfly_group_routed_rows32_4096",
@@ -542,6 +567,9 @@
       "antfly_routed_e2m1_e4m3_routes64_m16n8k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_m16n8k32_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120",
+      "antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120",
+      "antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120",
       "antfly_routed_e2m1_e4m3_routes64_cols32_k64_bf16_sm120",
       "antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm120"
     ],
@@ -575,6 +603,13 @@
       "antfly_dense_interleaved_bf16_matvec_bf16_3072",
       "antfly_dense_interleaved_bf16_matvec_batch_bf16_3072",
       "antfly_dense_interleaved_bf16_segmented_matvec_bf16_2304",
+      "antfly_dense_interleaved_stream_matvec_bf16_2304",
+      "antfly_dense_interleaved_stream_matvec_bf16_3072",
+      "antfly_dense_interleaved_stream_segmented_matvec_bf16_2304",
+      "antfly_pack_interleaved_int8_matvec_tiles",
+      "antfly_dense_interleaved_int8_matvec_bf16_2304",
+      "antfly_dense_interleaved_int8_matvec_bf16_3072",
+      "antfly_dense_interleaved_int8_segmented_matvec_bf16_2304",
       "antfly_pack_q4_projection_bounds_2304",
       "antfly_quantize_q8_projection_bounds_2304",
       "antfly_q4_q8_projection_upper_bounds_2304",
@@ -609,6 +644,71 @@
       "antfly_softcapped_sum_argmax_bf16_tiles",
       "antfly_softcapped_argmax_rows_f32_tiles",
       "antfly_argmax_merge_tiles_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "softcapped_cross_entropy_f32",
+    "file": "softcapped_cross_entropy_f32.ptx",
+    "entry": "antfly_convert_bf16_f32",
+    "producer": "softcapped_cross_entropy_f32.cu",
+    "exports": [
+      "antfly_convert_bf16_f32",
+      "antfly_convert_f32_bf16",
+      "antfly_accumulate_f32",
+      "antfly_zero_f32",
+      "antfly_softcapped_sparse_cross_entropy_f32"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "block_scaled_weight_decode_bf16",
+    "file": "block_scaled_weight_decode_bf16.ptx",
+    "entry": "antfly_decode_e2m1_e4m3_bf16",
+    "producer": "block_scaled_weight_decode_bf16.cu",
+    "exports": [
+      "antfly_decode_e2m1_e4m3_bf16",
+      "antfly_decode_e4m3_e8m0_bf16"
+    ],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 80,
+    "threads": 0,
+    "shared": 0,
+    "hidden": 0,
+    "wide": 0,
+    "bf16": false
+  },
+  {
+    "family": "causal_relative_gqa_training",
+    "file": "causal_relative_gqa_training.ptx",
+    "entry": "antfly_causal_relative_gqa_d128_bf16_training_forward",
+    "producer": "causal_relative_gqa_training.cu",
+    "exports": [
+      "antfly_causal_relative_gqa_d128_bf16_training_forward",
+      "antfly_causal_relative_gqa_d128_bf16_training_single_tile",
+      "antfly_causal_relative_gqa_d128_bf16_training_query_vjp",
+      "antfly_causal_relative_gqa_d128_bf16_training_kv_vjp"
     ],
     "nvcc_flags": [
       "--fmad=false",

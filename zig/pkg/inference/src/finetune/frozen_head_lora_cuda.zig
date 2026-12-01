@@ -1,0 +1,284 @@
+// Copyright 2026 Antfly, Inc.
+// SPDX-License-Identifier: Apache-2.0
+
+//! LoRA training on a frozen BF16 vocabulary projection. Each batch contains
+//! only features for supervised tokens. A, B and optimizer state stay on CUDA.
+const std = @import("std");
+const cuda = @import("../ops/cuda/buffer.zig");
+const Context = @import("../ops/cuda/context.zig").CudaContext;
+const Blas = @import("../ops/cuda/cublaslt.zig").CublasLt;
+const Loss = @import("../ops/cuda/softcapped_cross_entropy.zig").Module;
+const TrainingMath = @import("../ops/cuda/training_math.zig").Module;
+const Buffer = cuda.DeviceBuffer;
+const linear_lora = @import("../ops/cuda/linear_lora_f32.zig");
+
+pub const Batch = struct {
+    bf16: Buffer = .{},
+    f32: Buffer = .{},
+    targets: Buffer = .{},
+    rows: u32,
+
+    pub fn init(ctx: *Context, loss: *Loss, features: Buffer, targets: []const u32, width: u32, vocab: u32) !Batch {
+        const rows = std.math.cast(u32, targets.len) orelse return error.InvalidShape;
+        const count = try std.math.mul(u32, rows, width);
+        if (count == 0) return error.InvalidShape;
+        for (targets) |target| if (target >= vocab) return error.InvalidTrainingTarget;
+        var batch: Batch = .{ .rows = rows };
+        errdefer batch.deinit(ctx);
+        batch.bf16 = try Buffer.alloc(ctx, @as(usize, count) * 2);
+        batch.f32 = try Buffer.alloc(ctx, @as(usize, count) * 4);
+        batch.targets = try Buffer.alloc(ctx, targets.len * 4);
+        errdefer ctx.synchronize() catch {};
+        try batch.bf16.copyFromDevice(ctx, features, batch.bf16.len);
+        try loss.convertBf16(ctx, batch.f32, batch.bf16, count);
+        try batch.targets.copyFromHost(ctx, std.mem.sliceAsBytes(targets));
+        try ctx.synchronize();
+        return batch;
+    }
+
+    pub fn deinit(self: *Batch, ctx: *Context) void {
+        self.targets.free(ctx);
+        self.f32.free(ctx);
+        self.bf16.free(ctx);
+    }
+};
+
+pub const Parameter = struct {
+    values: Buffer = .{},
+    gradient: Buffer = .{},
+    first_moment: Buffer = .{},
+    second_moment: Buffer = .{},
+
+    pub fn init(allocator: std.mem.Allocator, ctx: *Context, count: usize, values: ?[]const f32) !Parameter {
+        var p: Parameter = .{};
+        errdefer p.deinit(ctx);
+        p.values = try Buffer.alloc(ctx, count * 4);
+        p.gradient = try Buffer.alloc(ctx, count * 4);
+        p.first_moment = try Buffer.alloc(ctx, count * 4);
+        p.second_moment = try Buffer.alloc(ctx, count * 4);
+        const zeros = try allocator.alloc(f32, count);
+        defer allocator.free(zeros);
+        @memset(zeros, 0);
+        errdefer ctx.synchronize() catch {};
+        try p.values.copyFromHost(ctx, std.mem.sliceAsBytes(values orelse zeros));
+        try p.first_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
+        try p.second_moment.copyFromHost(ctx, std.mem.sliceAsBytes(zeros));
+        try ctx.synchronize();
+        return p;
+    }
+
+    pub fn deinit(self: *Parameter, ctx: *Context) void {
+        self.second_moment.free(ctx);
+        self.first_moment.free(ctx);
+        self.gradient.free(ctx);
+        self.values.free(ctx);
+    }
+
+    pub fn update(self: Parameter, ctx: *Context, math: *const TrainingMath, step: u32, rate: f64) !void {
+        try math.launchAdamW(ctx, .{ self.values, self.gradient, self.first_moment, self.second_moment }, self.values.len / 4, step, rate, .{ .weight_decay = 0 });
+    }
+};
+
+pub const Trainer = struct {
+    ctx: *Context,
+    blas: *Blas,
+    loss: Loss = .{},
+    math: TrainingMath,
+    head: Buffer,
+    hidden: u32,
+    vocab: u32,
+    rank: u32,
+    max_rows: u32,
+    cap: f32,
+    a: Parameter = .{},
+    b: Parameter = .{},
+    workspace: Buffer = .{},
+    base_logits: Buffer = .{},
+    delta: Buffer = .{},
+    rank_rows: Buffer = .{},
+    rank_gradient: Buffer = .{},
+    loss_rows: Buffer = .{},
+    norm_partial: Buffer = .{},
+    norms: Buffer = .{},
+    host: cuda.HostBuffer = .{},
+
+    pub fn init(
+        allocator: std.mem.Allocator,
+        ctx: *Context,
+        blas: *Blas,
+        head: Buffer,
+        hidden: u32,
+        vocab: u32,
+        rank: u32,
+        max_rows: u32,
+        cap: f32,
+        seed: u64,
+    ) !Trainer {
+        if (hidden == 0 or vocab == 0 or rank == 0 or max_rows == 0 or
+            !std.math.isFinite(cap) or cap <= 0) return error.InvalidShape;
+        const a_count = try std.math.mul(usize, rank, hidden);
+        const b_count = try std.math.mul(usize, rank, vocab);
+        if (@max(a_count, b_count) > std.math.maxInt(i32)) return error.InvalidShape;
+        const logits_bytes = try std.math.mul(usize, @as(usize, max_rows) * vocab, 4);
+        const head_bytes = try std.math.mul(usize, @as(usize, hidden) * vocab, 2);
+        const rank_bytes = try std.math.mul(usize, @as(usize, max_rows) * rank, 4);
+        try cuda.validateRegions(1, .{head}, .{head_bytes}, .{2}, 1);
+
+        var self: Trainer = .{
+            .ctx = ctx,
+            .blas = blas,
+            .math = try TrainingMath.init(ctx),
+            .head = head,
+            .hidden = hidden,
+            .vocab = vocab,
+            .rank = rank,
+            .max_rows = max_rows,
+            .cap = cap,
+        };
+        errdefer self.deinit();
+        const initial = try allocator.alloc(f32, a_count);
+        defer allocator.free(initial);
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        const bound = 1.0 / @sqrt(@as(f32, @floatFromInt(hidden)));
+        for (initial) |*value| value.* = (2 * random.float(f32) - 1) * bound;
+        self.a = try Parameter.init(allocator, ctx, a_count, initial);
+        self.b = try Parameter.init(allocator, ctx, b_count, null);
+        self.workspace = try Buffer.alloc(ctx, 8 * 1024 * 1024);
+        self.base_logits = try Buffer.alloc(ctx, logits_bytes);
+        self.delta = try Buffer.alloc(ctx, logits_bytes);
+        self.rank_rows = try Buffer.alloc(ctx, rank_bytes);
+        self.rank_gradient = try Buffer.alloc(ctx, self.rank_rows.len);
+        self.loss_rows = try Buffer.alloc(ctx, @as(usize, max_rows) * 4);
+        self.norm_partial = try Buffer.alloc(ctx, ((@max(a_count, b_count) - 1) / 65536 + 1) * 4);
+        self.norms = try Buffer.alloc(ctx, 8);
+        self.host = try cuda.HostBuffer.alloc(ctx, @max(self.loss_rows.len, self.norms.len));
+        return self;
+    }
+
+    pub fn deinit(self: *Trainer) void {
+        self.ctx.synchronize() catch {};
+        for ([_]*Buffer{ &self.norms, &self.norm_partial, &self.loss_rows, &self.rank_gradient, &self.rank_rows, &self.delta, &self.base_logits, &self.workspace }) |allocation|
+            allocation.free(self.ctx);
+        self.host.free(self.ctx);
+        self.b.deinit(self.ctx);
+        self.a.deinit(self.ctx);
+        self.math.deinit(self.ctx);
+        self.loss.deinit(self.ctx);
+    }
+
+    pub fn evaluate(self: *Trainer, batch: Batch) !f64 {
+        if (batch.rows == 0 or batch.rows > self.max_rows) return error.InvalidShape;
+        try self.blas.matmulBf16WeightF32Out(self.ctx, self.base_logits, batch.bf16, self.head, self.workspace, batch.rows, self.hidden, self.vocab);
+        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.rank_rows, batch.f32, self.a.values, self.workspace, batch.rows, self.hidden, self.rank);
+        try self.blas.matmulF32WeightF32OutWithWorkspace(self.ctx, self.delta, self.rank_rows, self.b.values, self.workspace, batch.rows, self.rank, self.vocab);
+        try self.loss.lossAndVjp(self.ctx, self.delta, self.loss_rows, self.base_logits, batch.targets, batch.rows, self.vocab, self.cap);
+        const host = self.host.bytes()[0 .. @as(usize, batch.rows) * 4];
+        try self.loss_rows.copyToHost(self.ctx, host);
+        try self.ctx.synchronize();
+        var total: f64 = 0;
+        for (std.mem.bytesAsSlice(f32, host)) |nll| {
+            if (!std.math.isFinite(nll)) return error.NonFiniteTrainingLoss;
+            total += nll;
+        }
+        return total / @as(f64, @floatFromInt(batch.rows));
+    }
+
+    fn adapterAdjoint(self: *const Trainer, batch: Batch) linear_lora.Adjoint {
+        return .{
+            .shape = .{ .rows = batch.rows, .input_width = self.hidden, .output_width = self.vocab, .rank = self.rank },
+            .state = .{ .input = batch.f32, .rank_values = self.rank_rows, .a = self.a.values, .b = self.b.values },
+            .upstream = self.delta,
+            .rank_gradient = self.rank_gradient,
+            .workspace = self.workspace,
+        };
+    }
+
+    /// Seed the decoder backward pass with the feature cotangent of the
+    /// supervised vocabulary loss. The frozen BF16 contraction reads rounded
+    /// logit gradients and accumulates to F32. The LoRA branch stays F32.
+    pub fn seedFeatureGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
+        return self.featureAdjoint(batch, output, false);
+    }
+
+    pub fn seedTrainingGradient(self: *Trainer, batch: Batch, output: Buffer) !f64 {
+        return self.featureAdjoint(batch, output, true);
+    }
+
+    fn featureAdjoint(self: *Trainer, batch: Batch, output: Buffer, train_head: bool) !f64 {
+        const count = try std.math.mul(u32, batch.rows, self.hidden);
+        const logit_count = try std.math.mul(u32, batch.rows, self.vocab);
+        try cuda.validateRegions(3, .{ batch.bf16, batch.f32, output }, .{
+            @as(usize, count) * 2, @as(usize, count) * 4, @as(usize, count) * 4,
+        }, .{ 2, 4, 4 }, 2);
+        const loss = try self.evaluate(batch);
+        const rounded = try self.base_logits.borrowRange(0, @as(usize, logit_count) * 2);
+        var adapter = try Buffer.alloc(self.ctx, @as(usize, count) * 4);
+        defer adapter.free(self.ctx);
+        errdefer self.ctx.synchronize() catch {};
+        try self.loss.convertF32(self.ctx, rounded, self.delta, logit_count);
+        _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(
+            self.ctx,
+            output,
+            rounded,
+            self.head,
+            self.workspace,
+            batch.rows,
+            self.hidden,
+            self.vocab,
+            .{},
+        );
+        var backward = self.adapterAdjoint(batch);
+        backward.input = adapter;
+        if (train_head) backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
+        try linear_lora.backward(self.ctx, self.blas, backward);
+        try self.loss.accumulateF32(self.ctx, output, adapter, count);
+        try self.ctx.synchronize();
+        return loss;
+    }
+
+    pub fn train(self: *Trainer, batch: Batch, step: u32, rate: f64) !struct { loss: f64, gradient_norm: f64 } {
+        if (step == 0 or step > 16777216 or !std.math.isFinite(rate) or rate <= 0) return error.InvalidOptimizerState;
+        const loss = try self.evaluate(batch);
+        var backward = self.adapterAdjoint(batch);
+        backward.weights = .{ .a = self.a.gradient, .b = self.b.gradient };
+        try linear_lora.backward(self.ctx, self.blas, backward);
+        const norm = try self.gradientNorm();
+        try self.update(step, rate);
+        try self.ctx.synchronize();
+        return .{ .loss = loss, .gradient_norm = norm };
+    }
+
+    pub fn gradientNorm(self: *Trainer) !f64 {
+        for ([_]Parameter{ self.a, self.b }, 0..) |p, i| {
+            const count = p.gradient.len / 4;
+            const chunks = (count - 1) / 65536 + 1;
+            try self.math.launchNorm(self.ctx, .chunks, self.norm_partial, p.gradient, count);
+            try self.math.launchNorm(self.ctx, .finish, try self.norms.borrowRange(i * 4, 4), self.norm_partial, chunks);
+        }
+        const host = self.host.bytes()[0..8];
+        try self.norms.copyToHost(self.ctx, host);
+        try self.ctx.synchronize();
+        const norms = std.mem.bytesAsSlice(f32, host);
+        const norm = @sqrt(@as(f64, norms[0]) * norms[0] + @as(f64, norms[1]) * norms[1]);
+        if (!std.math.isFinite(norm)) return error.NonFiniteTrainingGradient;
+        return norm;
+    }
+
+    pub fn update(self: *Trainer, step: u32, rate: f64) !void {
+        try self.a.update(self.ctx, &self.math, step, rate);
+        try self.b.update(self.ctx, &self.math, step, rate);
+    }
+
+    pub fn weights(self: *const Trainer) [2]Buffer {
+        return .{ self.a.values, self.b.values };
+    }
+
+    pub fn replaceWeights(self: *Trainer, weights_a: []const u8, weights_b: []const u8) !void {
+        if (weights_a.len != self.a.values.len or weights_b.len != self.b.values.len) return error.InvalidShape;
+        errdefer self.ctx.synchronize() catch {};
+        try self.a.values.copyFromHost(self.ctx, weights_a);
+        try self.b.values.copyFromHost(self.ctx, weights_b);
+        try self.ctx.synchronize();
+    }
+};

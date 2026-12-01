@@ -42,6 +42,9 @@ pub const Query = @import("../paged_relative_attention.zig").Query;
 
 pub const relative_width = 16;
 pub const wide_query_rows = 128;
+const global_query_rows = 192;
+const global_prefill_min_queries = 2048;
+const global_prefill_min_position = 32768;
 
 pub const RelativeProjection = struct {
     query: DeviceBuffer,
@@ -124,11 +127,15 @@ pub const Module = struct {
     use_page_rows: bool = true,
     pipeline_shared_memory: bool = false,
     relative_shared_memory: bool = false,
+    pipeline_relative_shared_memory: bool = false,
+    global_relative_shared_memory: bool = false,
 
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.program.deinit(ctx);
         self.pipeline_shared_memory = false;
         self.relative_shared_memory = false;
+        self.pipeline_relative_shared_memory = false;
+        self.global_relative_shared_memory = false;
     }
 
     pub fn appendReplay(self: *Module, ctx: *Context, binding: cache.StagedView, positions: DeviceBuffer, ids: DeviceBuffer, source: cache.Planes, kv_heads: u32, window: u32) !void {
@@ -183,14 +190,14 @@ pub const Module = struct {
             ctx.info.compute_minor == 1 and rows >= wide_query_rows and kv_heads != 0 and query_heads / kv_heads >= 2;
     }
 
-    fn launchWithShared(ctx: *Context, function: @import("driver.zig").CUfunction, grid_x: u32, grid_y: u32, shared_bytes: u32, configured: *bool, args: []?*anyopaque) !void {
+    fn launchWithShared(ctx: *Context, function: @import("driver.zig").CUfunction, grid_x: u32, grid_y: u32, threads: u32, shared_bytes: u32, configured: *bool, args: []?*anyopaque) !void {
         if (!configured.*) {
             const set_attribute = ctx.driver.fns.cuFuncSetAttribute orelse return error.CudaKernelUnavailable;
             const max_dynamic_shared_size_bytes = 8;
             try ctx.driver.check(set_attribute(function, max_dynamic_shared_size_bytes, @intCast(shared_bytes)));
             configured.* = true;
         }
-        try ctx.launchKernel(function, grid_x, grid_y, 1, wide_query_rows * 2, 1, 1, shared_bytes, ctx.stream, args.ptr, null);
+        try ctx.launchKernel(function, grid_x, grid_y, 1, threads, 1, 1, shared_bytes, ctx.stream, args.ptr, null);
         ctx.noteKernelLaunch();
     }
 
@@ -248,20 +255,29 @@ pub const Module = struct {
         const tuned = !self.use_serial_chunks and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
         const parallel = tuned and q.rows == 1 and g.key_tile <= keys_per_split;
         const eager_sm121 = tuned and ctx.info.compute_minor == 1 and replay_bytes == 0;
+        // Initial-window capture plans from the window bound. At replay the
+        // kernel still derives the live key range from the device position.
+        const initial_shared_replay = replay_bytes != 0 and range.visible_start == 0 and
+            q.start < shared_decode_window and q.start + 1 >= shared_decode_window / 2;
         const shared_decode = tuned and ctx.info.compute_minor == 1 and q.rows == 1 and
-            q.start >= (if (replay_bytes == 0) @as(u32, shared_decode_min_position) else shared_decode_replay_min_position) and
+            (initial_shared_replay or
+                q.start >= (if (replay_bytes == 0) @as(u32, shared_decode_min_position) else shared_decode_replay_min_position)) and
             page_tokens == 16 and q.q_heads / q.kv_heads == 3 and (q.window == 0 or q.window == shared_decode_window);
         if (replay_bytes != 0 and !shared_decode and range.visible_start != 0) return error.InvalidAttentionGeometry;
         const page_rows = eager_sm121 and self.use_page_rows and page_tokens == 16 and q.rows >= page_rows_min_queries and q.start >= page_rows_min_position and
             q.rows % shared_query_rows == 0;
         const share_rows = eager_sm121 and q.window == 0 and q.start >= shared_query_min_position and q.rows % shared_query_rows == 0;
         const mma = r.use_native_prefill and eager_sm121 and page_tokens == 16 and q.rows >= wide_query_rows and (r.query.ptr | r.kv.planes.key.ptr | r.kv.planes.value.ptr) % 16 == 0;
-        if (fuse_relative and (!mma or q.window == 0 or q.relative_extent == 0 or
+        if (fuse_relative and (!mma or q.relative_extent == 0 or
             !self.supportsRelativeProjection(ctx, q.rows, q.q_heads, q.kv_heads))) return error.InvalidAttentionGeometry;
         if (mma) {
-            const tile_rows = wide_query_rows / (q.q_heads / q.kv_heads);
             const max_splits: u32 = if (q.rows < 512) 2 else 1;
             params.splits = if (q.window != 0) 1 else @min(g.splits, max_splits);
+            const wide_global = fuse_relative and q.window == 0 and params.splits == 1 and
+                q.q_heads == 24 and q.kv_heads == 8 and q.relative_extent == 1024 and
+                q.rows >= global_prefill_min_queries and q.start >= global_prefill_min_position;
+            const matrix_rows: u32 = if (wide_global) global_query_rows else wide_query_rows;
+            const tile_rows = matrix_rows / (q.q_heads / q.kv_heads);
             var query_rows = q.rows;
             var mma_args = [_]?*anyopaque{ &params, &query_rows };
             const grid_x = (q.rows - 1) / tile_rows + 1;
@@ -269,11 +285,25 @@ pub const Module = struct {
             if (fuse_relative) {
                 var addresses = [_]u64{ projection.query.ptr, projection.basis.ptr };
                 var fused_args = mma_args ++ [_]?*anyopaque{ &addresses[0], &addresses[1] };
-                const shared_bytes = (2 * 64 * head_dim + wide_query_rows * 72) * @sizeOf(u16);
-                try launchWithShared(ctx, self.program.function(.page16_m128n64_fused_relative), grid_x, grid_y, shared_bytes, &self.relative_shared_memory, &fused_args);
+                const global = q.window == 0;
+                const kv_tiles: u32 = if (global) 4 else 2;
+                const shared_bytes = (kv_tiles * 64 * head_dim + matrix_rows * 72) * @sizeOf(u16);
+                const entry: Program.Entry = if (wide_global)
+                    .page16_m192n64_pipeline_fused_relative
+                else if (global)
+                    .page16_m128n64_pipeline_fused_relative
+                else
+                    .page16_m128n64_fused_relative;
+                const configured = if (wide_global)
+                    &self.global_relative_shared_memory
+                else if (global)
+                    &self.pipeline_relative_shared_memory
+                else
+                    &self.relative_shared_memory;
+                try launchWithShared(ctx, self.program.function(entry), grid_x, grid_y, matrix_rows * 2, shared_bytes, configured, &fused_args);
             } else if (q.window == 0) {
                 const shared_bytes = 4 * 64 * head_dim * @sizeOf(u16);
-                try launchWithShared(ctx, self.program.function(.page16_m128n64_pipeline), grid_x, grid_y, shared_bytes, &self.pipeline_shared_memory, &mma_args);
+                try launchWithShared(ctx, self.program.function(.page16_m128n64_pipeline), grid_x, grid_y, wide_query_rows * 2, shared_bytes, &self.pipeline_shared_memory, &mma_args);
             } else {
                 try self.program.launch(ctx, .page16_m128n64_chunks, grid_x, grid_y, wide_query_rows * 2, &mma_args);
             }

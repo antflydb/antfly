@@ -17,6 +17,7 @@
 const std = @import("std");
 const checkpoint = @import("inkling2_checkpoint.zig");
 const MmapRegion = @import("../util/c_file.zig").MmapRegion;
+const safetensors = @import("../models/safetensors.zig");
 const attention = @import("inkling2_attention_cuda.zig");
 const moe = @import("inkling2_moe_cuda.zig");
 const dspark = @import("inkling2_dspark_cuda.zig");
@@ -31,11 +32,13 @@ const cache = @import("../ops/cuda/hybrid_paged_kv.zig");
 const convolution = @import("../ops/cuda/causal_depthwise4_bf16.zig");
 const relative = @import("../ops/cuda/paged_relative_attention.zig");
 const residual = @import("../ops/cuda/residual_block_mix_bf16.zig");
+const training = @import("inkling2_training_cuda.zig");
 const DeviceBuffer = buffer.DeviceBuffer;
 const HostBuffer = buffer.HostBuffer;
 
 const streams = 4;
-const block_slots = 5;
+const block_slots = training.block_slots;
+pub const training_readout_sources = block_slots;
 const page_tokens = 16;
 pub const prefill_chunk_rows = 16;
 pub const max_prefill_chunk_rows = attention.max_relative_rows;
@@ -43,6 +46,8 @@ pub const native_prefill_min_rows = relative.wide_query_rows;
 pub const decode_batch_rows = 4;
 const wide_prefill_min_tokens = 8192;
 const narrow_prefill_prefix_tokens = 64;
+pub const floodgates_proposal_rows = dspark.proposal_rows;
+pub const floodgates_default_width = 4;
 
 pub fn preferredPrefillRows(prompt_tokens: usize, wide_supported: bool) u32 {
     return if (wide_supported and prompt_tokens >= wide_prefill_min_tokens) max_prefill_chunk_rows else prefill_chunk_rows;
@@ -163,6 +168,7 @@ pub const Decoder = struct {
     blas: Blas,
     text: checkpoint.TextConfig,
     schedule: [checkpoint.visit_count]checkpoint.Visit,
+    training_graph: bool = false,
     expert_activation_precision: moe.ActivationPrecision = .block_scaled,
     layers: [checkpoint.layer_count]Layer = undefined,
     loaded_layers: usize = 0,
@@ -178,12 +184,21 @@ pub const Decoder = struct {
     pub const LoadOptions = struct {
         quantized_expert_activations: bool = false,
         pack_attention_weights: bool = false,
+        attention_pack_mode: dense_matvec.PackMode = .lossless_bf16,
         retain_raw_head: bool = false,
         prepare_greedy: bool = false,
+        /// Keep the raw expert layouts for the differentiable FFN forward.
+        training_graph: bool = false,
     };
 
     pub fn load(allocator: std.mem.Allocator, ctx: *Context, source: *const checkpoint.Checkpoint, options: LoadOptions) !Decoder {
-        var model: Decoder = .{ .ctx = ctx, .blas = try Blas.openWithAllocator(allocator, ctx), .text = source.config.value.text_config, .schedule = source.schedule };
+        var model: Decoder = .{
+            .ctx = ctx,
+            .blas = try Blas.openWithAllocator(allocator, ctx),
+            .text = source.config.value.text_config,
+            .schedule = source.schedule,
+            .training_graph = options.training_graph,
+        };
         // The packed BF16 expert path is qualified on GB10.
         if (!options.quantized_expert_activations and ctx.info.compute_major == 12 and ctx.info.compute_minor == 1)
             model.expert_activation_precision = .bf16;
@@ -205,15 +220,16 @@ pub const Decoder = struct {
         for (&model.layers, 0..) |*layer, i| {
             layer.* = try Layer.load(allocator, ctx, source, &arena, i);
             model.loaded_layers += 1;
-            try model.ffn.prepareResident(ctx, model.text, &layer.ffn);
+            if (!options.training_graph) try model.ffn.prepareResident(ctx, model.text, &layer.ffn);
         }
-        model.packed_head = try model.matvec.tryPack(ctx, model.weight(.unembed), model.text.hidden_size, model.text.unpadded_vocab_size, .f32);
+        if (!options.training_graph)
+            model.packed_head = try model.matvec.tryPack(ctx, model.weight(.unembed), model.text.hidden_size, model.text.unpadded_vocab_size, .f32);
         if (options.prepare_greedy and model.text.final_logit_softcapping >= 0x1p-16 and model.text.final_logit_softcapping <= 0x1p16) {
             model.head_shortlist = try model.matvec.tryPrepareShortlist(ctx, model.weight(.unembed), model.packed_head);
         }
         if (model.packed_head.storage.ptr != 0 and !options.retain_raw_head) model.weights[@backingInt(ModelWeight.unembed)].free(ctx);
         if (options.pack_attention_weights) {
-            for (&model.layers) |*layer| try layer.attn.preparePackedWeights(ctx, &model.matvec, model.text);
+            for (&model.layers) |*layer| try layer.attn.preparePackedWeights(ctx, &model.matvec, model.text, options.attention_pack_mode);
         }
         return model;
     }
@@ -230,6 +246,239 @@ pub const Decoder = struct {
         for (self.layers[0..self.loaded_layers]) |*layer| layer.deinit(ctx);
         for (&self.weights) |*allocation| allocation.free(ctx);
         self.blas.deinit();
+    }
+
+    /// Raw, frozen BF16 vocabulary projection for supervised training.
+    /// Load with retain_raw_head and borrow only the unpadded vocabulary rows.
+    pub fn trainingHead(self: *const Decoder) !DeviceBuffer {
+        const head = self.weight(.unembed);
+        if (head.ptr == 0) return error.InvalidInkling2TrainingHead;
+        return sub(head, 0, @as(usize, self.text.unpadded_vocab_size) * self.text.hidden_size * 2);
+    }
+
+    /// Backpropagate the final block mixer into the retained decoder stack.
+    /// Inputs are source-major BF16 blocks, and each output plane is F32.
+    pub fn trainingReadoutVjp(self: *Decoder, rows: u32, blocks: DeviceBuffer, upstream: DeviceBuffer, gradients: DeviceBuffer) !void {
+        const values = try std.math.mul(usize, rows, self.text.hidden_size);
+        const bytes = try std.math.mul(usize, values, 2);
+        try self.mix.mixInputVjp(self.ctx, .{
+            .shape = .{ .rows = rows, .width = self.text.hidden_size },
+            .blocks = blocks,
+            .last = try blocks.borrowRange((block_slots - 1) * bytes, bytes),
+            .sources = block_slots,
+            .query = self.weight(.output_query),
+            .gamma = self.weight(.final_norm),
+            .epsilon = self.text.rms_norm_eps,
+            .upstream = upstream,
+            .output = gradients,
+        });
+    }
+
+    pub fn trainingQueryNormalizationVjp(self: *Decoder, ordinal: usize, rows: u32, raw: DeviceBuffer, upstream: DeviceBuffer, output: DeviceBuffer) !void {
+        if (ordinal >= self.schedule.len) return error.InvalidInkling2Layer;
+        const visit = self.schedule[ordinal];
+        try self.attn.queryNormalizationVjp(self.ctx, self.text, &self.layers[visit.weight_layer].attn, rows, 0, raw, upstream, output);
+    }
+
+    pub fn trainingAttentionVjp(self: *Decoder, ordinal: usize, workspace: *@import("inkling2_attention_backward_cuda.zig").Workspace, request: @import("inkling2_attention_backward_cuda.zig").Request) !void {
+        if (ordinal >= self.schedule.len or workspace.ctx != self.ctx) return error.InvalidInkling2Layer;
+        try workspace.run(&self.blas, &self.layers[self.schedule[ordinal].weight_layer].attn, request);
+    }
+
+    fn controllerQuery(self: *const Decoder, layer_id: usize, stream: Stream) DeviceBuffer {
+        const key: ModelWeight = if (stream == .k or stream == .v) .cross_kv_queries else .cross_queries;
+        const lane: usize = @intFromBool(stream == .v or stream == .mlp);
+        return row(self.weight(key), 2 * (layer_id - self.text.loop_config.core_start) + lane, @as(usize, self.text.hidden_size) * 4);
+    }
+
+    fn trainingControllerVjp(self: *Decoder, tape: *training.Tape, id: usize, stream: Stream, bank: [2]usize, gamma: DeviceBuffer, upstream: DeviceBuffer) !DeviceBuffer {
+        const ctx = self.ctx;
+        const shape: residual.Shape = .{ .rows = tape.rows, .width = tape.width };
+        const bytes = @as(usize, tape.values) * 4;
+        const rank = self.text.loop_config.gate_rank;
+        const query = self.controllerQuery(id, stream);
+        const first = tape.residualValue(bank[0]);
+        const second = tape.residualValue(bank[1]);
+        const weights = self.layers[id].controllers[@backingInt(stream)];
+        const down = weights[@backingInt(ControllerWeight.down)];
+        const gate = weights[@backingInt(ControllerWeight.gain_forget)];
+        const dest = tape.get(.mix);
+        const message = tape.get(.message);
+        const pair = tape.get(.pair);
+        const hidden = tape.get(.rank);
+        const blas = tape.get(.blas);
+        try self.mix.mixPair(ctx, shape, first, second, query, dest, message, pair);
+        try self.blas.matmulBf16WeightBf16Out(ctx, hidden, pair, down, blas, tape.rows, 2 * @as(usize, tape.width), rank);
+        const weight_elements: u32 = tape.width * rank;
+        for (0..2) |lane| {
+            try self.blas.matmulBf16WeightF32Out(ctx, row(tape.get(.gates), lane, bytes), hidden, row(gate, lane, @as(usize, weight_elements) * 2), blas, tape.rows, rank, tape.width);
+        }
+        const d_dest = tape.get(.mix_grad);
+        const d_message = tape.get(.message_grad);
+        const dg = [2]DeviceBuffer{ row(tape.get(.gate_grads), 0, bytes), row(tape.get(.gate_grads), 1, bytes) };
+        try self.mix.blendInputVjp(ctx, .{
+            .shape = shape,
+            .input = dest,
+            .message = message,
+            .gain = row(tape.get(.gates), 0, bytes),
+            .forget = row(tape.get(.gates), 1, bytes),
+            .gamma = gamma,
+            .epsilon = self.text.rms_norm_eps,
+            .upstream = upstream,
+            .output = .{ d_dest, d_message, dg[0], dg[1] },
+        });
+        const d_rank = tape.get(.rank_grad);
+        const d_rank_alt = tape.get(.rank_extra);
+        for (dg, [_]DeviceBuffer{ d_rank, d_rank_alt }, 0..) |source_grad, output, lane| {
+            const matrix = tape.get(.gate_weights);
+            try tape.math.convertBf16(ctx, matrix, row(gate, lane, @as(usize, weight_elements) * 2), weight_elements);
+            try self.blas.matmulAttentionStridedTyped(ctx, output, source_grad, matrix, blas, tape.rows, rank, tape.width, tape.width, rank, rank, 1, 0, 0, 0, false, false, true, 1, .f32);
+        }
+        const rank_values = tape.rows * rank;
+        try tape.math.accumulateF32(ctx, d_rank, d_rank_alt, rank_values);
+        try tape.math.convertF32(ctx, tape.get(.rank_bf16), d_rank, rank_values);
+        const d_pair = tape.get(.pair_grad);
+        _ = try self.blas.matmulBf16WeightInputGradientF32OutWithTuning(ctx, d_pair, tape.get(.rank_bf16), down, blas, tape.rows, 2 * @as(usize, tape.width), rank, .{});
+        try self.mix.accumulatePairInputVjp(ctx, shape, .{ dest, message }, d_pair, .{ d_dest, d_message });
+        const d_bank = tape.get(.mixed_grads);
+        try self.mix.mixInputVjp(ctx, .{
+            .shape = shape,
+            .blocks = first,
+            .last = second,
+            .sources = 2,
+            .query = query,
+            .upstream = d_message,
+            .output = d_bank,
+        });
+        for (bank, 0..) |index, lane| try tape.addResidualGradient(index, row(d_bank, lane, bytes));
+        return d_dest;
+    }
+
+    const TrainingMix = struct {
+        prefix: []const usize,
+        last: DeviceBuffer,
+        addend: ?usize = null,
+        query: DeviceBuffer,
+        gamma: DeviceBuffer,
+        track_last: ?usize = null,
+    };
+
+    fn trainingMixVjp(self: *Decoder, tape: *training.Tape, visit: checkpoint.Visit, captured: *const training.Visit, stream: Stream, mix: TrainingMix, upstream: DeviceBuffer) !DeviceBuffer {
+        const shape: residual.Shape = .{ .rows = tape.rows, .width = tape.width };
+        const bytes = @as(usize, tape.values) * 4;
+        const blocks = try tape.gatherStack(mix.prefix);
+        const add = if (mix.addend) |index| tape.residualValue(index) else DeviceBuffer{};
+        const count: u32 = @intCast(mix.prefix.len + 1);
+        var incoming = upstream;
+        var gamma = mix.gamma;
+        if (visit.pass > 0) {
+            try self.mix.mix(self.ctx, shape, blocks, mix.last, add, count, mix.query, tape.get(.mix));
+            incoming = try self.trainingControllerVjp(tape, visit.weight_layer, stream, captured.bank, gamma, upstream);
+            gamma = .{};
+        }
+        const grads = tape.get(.mixed_grads);
+        try self.mix.mixInputVjp(self.ctx, .{
+            .shape = shape,
+            .blocks = blocks,
+            .last = mix.last,
+            .addend = add,
+            .sources = count,
+            .query = mix.query,
+            .gamma = gamma,
+            .epsilon = self.text.rms_norm_eps,
+            .upstream = incoming,
+            .output = grads,
+        });
+        for (mix.prefix, 0..) |source, slot| try tape.addResidualGradient(source, row(grads, slot, bytes));
+        const last = row(grads, mix.prefix.len, bytes);
+        if (mix.track_last) |source| try tape.addResidualGradient(source, last);
+        if (mix.addend) |source| try tape.addResidualGradient(source, last);
+        return last;
+    }
+
+    /// Backpropagate the seeded vocabulary loss through the saved residual
+    /// versions and tied visits. Each stored adapter is written once, then
+    /// additional visits add into that same gradient before the optimizer.
+    pub fn trainingGraphVjp(self: *Decoder, tape: *training.Tape) !void {
+        if (!self.training_graph or !tape.ready or tape.ctx != self.ctx or tape.width != self.text.hidden_size)
+            return error.InvalidInkling2TrainingState;
+        tape.ready = false;
+        const ctx = self.ctx;
+        const bytes = @as(usize, tape.values) * 4;
+        const residual_grads = tape.get(.residual_grads);
+        try tape.math.zeroF32(ctx, residual_grads, @intCast(residual_grads.len / 4));
+        const stack = try tape.gatherStack(&tape.stack);
+        const seed = tape.get(.mixed_grads);
+        try self.trainingReadoutVjp(tape.rows, stack, tape.get(.feature_grad), seed);
+        for (tape.stack, 0..) |source, slot| try tape.addResidualGradient(source, row(seed, slot, bytes));
+
+        var visited: [checkpoint.layer_count]bool = @splat(false);
+        var ordinal: usize = self.schedule.len;
+        while (ordinal != 0) {
+            ordinal -= 1;
+            const visit = self.schedule[ordinal];
+            const id = visit.weight_layer;
+            const layer = &self.layers[id];
+            const captured = &tape.visits[ordinal];
+            const depth = captured.depth;
+            const boundary = id % self.text.n_layers_per_attn_res_block == 0;
+            const previous = if (boundary) null else captured.stack[depth];
+            const d_block = try tape.residualGradient(ordinal + 1);
+            const d_ffn = tape.get(.ffn_grad);
+            const d_ffn_input = tape.get(.attention_grad);
+            const conv_scale = 1.0 / @sqrt(@as(f32, 5.0));
+            if (previous) |source| try tape.addResidualGradient(source, d_block);
+            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.mlp_taps), d_block, d_ffn);
+            try tape.traceBackward(ordinal, .ffn_output, d_ffn);
+            try tape.ffn.run(&self.blas, &layer.ffn, captured.ffn_input, d_ffn, d_ffn_input);
+            try tape.traceBackward(ordinal, .ffn_input, d_ffn_input);
+            const d_attn = try self.trainingMixVjp(tape, visit, captured, .mlp, .{
+                .prefix = captured.stack[0 .. depth + @as(usize, @intFromBool(boundary))],
+                .last = captured.convolved_attention,
+                .addend = previous,
+                .query = layer.weight(.mlp_query),
+                .gamma = layer.weight(.mlp_norm),
+            }, d_ffn_input);
+            try tape.math.accumulateF32(ctx, d_attn, d_block, tape.values);
+            try tape.traceBackward(ordinal, .attention_stencil, d_attn);
+            const d_proj = tape.get(.attention_grad);
+            try self.conv.staticInputVjp(ctx, tape.rows, tape.width, conv_scale, layer.weight(.attn_taps), d_attn, d_proj);
+            try tape.traceBackward(ordinal, .attention_projected, d_proj);
+            const partials = try tape.pendingAdapters(id, visited[id]);
+            const d_q = tape.get(.q_grad);
+            const d_k = tape.get(.k_grad);
+            const d_v = tape.get(.v_grad);
+            try self.trainingAttentionVjp(ordinal, &tape.attention_backward, .{
+                .capture = captured.attention,
+                .upstream = d_proj,
+                .adapters = partials,
+                .inputs = .{ .q = d_q, .k = d_k, .v = d_v },
+            });
+            if (visited[id]) try tape.addAdapterGradients(id, partials);
+            visited[id] = true;
+            if (id == 0) continue;
+
+            const partial = captured.stack[depth];
+            const query_bytes = @as(usize, tape.width) * 4;
+            const shared = layer.attn.local and visit.pass == 0;
+            if (shared) {
+                try tape.math.accumulateF32(ctx, d_q, d_k, tape.values);
+                try tape.math.accumulateF32(ctx, d_q, d_v, tape.values);
+            }
+            const streams_and_norms = [_]struct { Stream, LayerWeight, DeviceBuffer }{
+                .{ .attn, .q_norm, d_q }, .{ .k, .k_norm, d_k }, .{ .v, .v_norm, d_v },
+            };
+            for (streams_and_norms[0..if (shared) 1 else 3], 0..) |stream, lane| {
+                const query = row(layer.weight(.attn_query), if (layer.attn.local) 0 else lane, query_bytes);
+                _ = try self.trainingMixVjp(tape, visit, captured, stream[0], .{
+                    .prefix = captured.stack[0..depth],
+                    .last = tape.residualValue(partial),
+                    .track_last = partial,
+                    .query = query,
+                    .gamma = layer.weight(if (layer.attn.local) .q_norm else stream[1]),
+                }, stream[2]);
+            }
+        }
     }
 
     pub fn sharedDraftWeights(self: *const Decoder) dspark.SharedWeights {
@@ -276,13 +525,15 @@ pub const RequestPlan = struct {
     shortlist_bytes: usize,
     temp_bytes: std.EnumArray(Temp, usize),
     replay_enabled: bool,
+    rolling_replay: bool,
 
     pub fn init(model: *Decoder, max_tokens: u32, chunk_rows: u32) !RequestPlan {
         const text = model.text;
         if (max_tokens == 0 or max_tokens > text.model_max_length or chunk_rows == 0 or
             chunk_rows > @min(max_prefill_chunk_rows, max_tokens)) return error.InvalidInkling2Context;
         const ctx = model.ctx;
-        const short_replay = max_tokens >= 5 and max_tokens <= text.sliding_window_size;
+        const short_replay = @min(max_tokens, text.sliding_window_size) >= 5 and
+            (max_tokens <= text.sliding_window_size or ctx.info.compute_minor == 1);
         const long_replay = ctx.info.compute_minor == 1 and max_tokens > relative.shared_decode_replay_min_position and
             text.sliding_window_size == relative.shared_decode_window and text.num_attention_heads == 3 * text.num_key_value_heads;
         const replay_enabled = ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1 and (short_replay or long_replay);
@@ -305,6 +556,7 @@ pub const RequestPlan = struct {
             .logits_bytes = @as(usize, text.unpadded_vocab_size) * 4,
             .shortlist_bytes = model.head_shortlist.workspaceBytes(),
             .replay_enabled = replay_enabled,
+            .rolling_replay = long_replay,
             .temp_bytes = .initDefault(0, .{
                 .stack = block_slots * activation_bytes,
                 .prelude = activation_bytes,
@@ -370,6 +622,45 @@ fn relativeScratchBytes(text: checkpoint.TextConfig, max_tokens: u32, chunk_rows
     return relative_bytes;
 }
 
+/// Offline Floodgates adapter exported as merged BF16 projections and a
+/// learned mask embedding. It borrows the resident decoder weights.
+pub const Floodgates = struct {
+    model: *Decoder,
+    projections: [checkpoint.layer_count]attention.DraftProjections = @splat(.{}),
+    deep_visits: [checkpoint.layer_count]cache.Visit = undefined,
+    mask: DeviceBuffer = .{},
+    experts: u8,
+
+    pub fn load(allocator: std.mem.Allocator, model: *Decoder, path: []const u8, experts: u8) !Floodgates {
+        if (experts == 0 or experts > model.text.num_experts_per_tok) return error.InvalidInkling2FloodgatesExperts;
+        const ctx = model.ctx;
+        var reader = try safetensors.MMapReader.openFileAbsolute(allocator, path);
+        defer reader.deinit();
+        try safetensors.validateReader(allocator, &reader);
+        const meta = reader.header.tensors.get("mask_embedding") orelse return error.InvalidInkling2FloodgatesWeights;
+        if (meta.dtype != .bf16 or !std.mem.eql(i64, meta.shape, &.{model.text.hidden_size})) return error.InvalidInkling2FloodgatesWeights;
+        var result: Floodgates = .{ .model = model, .experts = experts };
+        errdefer result.deinit();
+        var arena: Arena = .{};
+        defer arena.deinit(ctx);
+        errdefer ctx.synchronize() catch {};
+        result.mask = try arena.uploadWeight(ctx, try reader.rawTensorBytes("mask_embedding"));
+        for (&result.projections, 0..) |*layer, index| layer.* = try attention.DraftProjections.load(ctx, &arena, &reader, model.text, index);
+        // The last visit is the deepest committed K/V for each weight layer.
+        // Keep the first visit's convolution history, matching the adapter's
+        // training layout.
+        for (model.schedule) |visit| result.deep_visits[visit.weight_layer] = .{ .group = visit.group, .slot = visit.slot };
+        try ctx.synchronize();
+        return result;
+    }
+
+    pub fn deinit(self: *Floodgates) void {
+        const ctx = self.model.ctx;
+        for (&self.projections) |*layer| layer.deinit(ctx);
+        self.mask.free(ctx);
+    }
+};
+
 pub const Request = struct {
     model: *Decoder,
     kv: cache.Cache = undefined,
@@ -378,16 +669,24 @@ pub const Request = struct {
     max_tokens: u32 = 0,
     pages: HostBuffer = .{},
     replay_position: HostBuffer = .{},
-    replay_graphs: [2]cuda_graph.CapturedGraph = @splat(.{}),
+    replay_graphs: [2][2]cuda_graph.CapturedGraph = @splat(@splat(.{})),
     replay_enabled: bool = false,
+    rolling_replay: bool = false,
     single_row_prepared: bool = false,
     logits: HostBuffer = .{},
     shortlist_workspace: DeviceBuffer = .{},
     history: DeviceBuffer = .{},
     verification_history: DeviceBuffer = .{},
     record_history: bool = false,
+    attention_trace: ?struct {
+        visit: usize,
+        capture: attention.TrainingCapture,
+        adapters: ?attention.TrainingAdapters,
+    } = null,
+    training_tape: ?*training.Tape = null,
     batched_verification: bool = false,
     draft: ?*dspark.Draft = null,
+    floodgates_drafting: ?*const Floodgates = null,
     temps: Weights(Temp) = @splat(.{}),
     history_side: usize = 0,
     /// Opt in to a different BF16 dot-product reduction order.
@@ -412,6 +711,7 @@ pub const Request = struct {
             .max_tokens = plan.max_tokens,
             .append_capacity = plan.chunk_rows,
             .replay_enabled = plan.replay_enabled,
+            .rolling_replay = plan.rolling_replay,
         };
         try self.kv.init(allocator, ctx, plan.kv);
         errdefer self.kv.deinit() catch {};
@@ -440,7 +740,7 @@ pub const Request = struct {
     pub fn deinit(self: *Request) !void {
         const ctx = self.model.ctx;
         try ctx.synchronize();
-        for (&self.replay_graphs) |*owner| try owner.deinitChecked(ctx);
+        for (&self.replay_graphs) |*phase| for (phase) |*owner| try owner.deinitChecked(ctx);
         try self.kv.deinit();
         self.freeBuffers();
         self.workspace.deinit(self.model.ctx);
@@ -474,8 +774,14 @@ pub const Request = struct {
         }
         self.batched_verification = verification == .batched and speculativeBlockContextSupported(text, self.max_tokens);
         if (self.batched_verification)
-            self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(text), .command_workspace);
+            try self.prepareVerificationHistory();
         self.draft = draft;
+    }
+
+    pub fn prepareVerificationHistory(self: *Request) !void {
+        if (self.verification_history.ptr != 0) return;
+        const text = self.model.text;
+        self.verification_history = try DeviceBuffer.allocWithPurpose(self.model.ctx, verificationHistoryBytes(text), .command_workspace);
     }
 
     pub fn position(self: *const Request) usize {
@@ -572,13 +878,6 @@ pub const Request = struct {
         return ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1;
     }
 
-    fn controllerQuery(self: *const Request, layer_id: usize, stream: Stream) DeviceBuffer {
-        const text = self.model.text;
-        const key: ModelWeight = if (stream == .k or stream == .v) .cross_kv_queries else .cross_queries;
-        const lane: usize = @intFromBool(stream == .v or stream == .mlp);
-        return row(self.model.weight(key), 2 * (layer_id - text.loop_config.core_start) + lane, @as(usize, text.hidden_size) * 4);
-    }
-
     fn projectControllerDown(self: *Request, layer: *const Layer, stream: Stream, pair: DeviceBuffer, hidden: DeviceBuffer) !void {
         const m = self.model;
         const weights = layer.controllers[@backingInt(stream)];
@@ -616,7 +915,7 @@ pub const Request = struct {
         const msg = self.get(.message);
         const pair = self.get(.pair);
         const gate = self.get(.gain_forget);
-        try m.mix.mixPair(m.ctx, self.shape(), row(bank, 0, bytes), row(bank, 1, bytes), self.controllerQuery(layer_id, stream), input, msg, pair);
+        try m.mix.mixPair(m.ctx, self.shape(), row(bank, 0, bytes), row(bank, 1, bytes), m.controllerQuery(layer_id, stream), input, msg, pair);
         try self.projectController(layer, stream, pair, gate);
         try m.mix.blend(m.ctx, self.shape(), input, msg, row(gate, 0, bytes * 2), row(gate, 1, bytes * 2), gamma, m.text.rms_norm_eps, output);
     }
@@ -631,7 +930,7 @@ pub const Request = struct {
         const gates = self.get(.gain_forget);
         const attention_streams = [_]Stream{ .attn, .k, .v };
         var queries: [3]DeviceBuffer = undefined;
-        for (attention_streams, &queries) |stream, *query| query.* = self.controllerQuery(layer_id, stream);
+        for (attention_streams, &queries) |stream, *query| query.* = m.controllerQuery(layer_id, stream);
         const group: residual.RowGroup = .{ .width = m.text.hidden_size, .broadcast_destination = layer.attn.local };
         try m.mix.mixThreePairs(m.ctx, group, row(bank, 0, bytes), row(bank, 1, bytes), queries, dest, messages, pairs);
         if (self.use_dense and m.text.loop_config.gate_rank == 64) {
@@ -678,7 +977,7 @@ pub const Request = struct {
         try m.mix.blendThree(m.ctx, group, dest, messages, gates, gammas, m.text.rms_norm_eps, self.get(.inputs));
     }
 
-    fn prepareAttention(self: *Request, visit: checkpoint.Visit, ordinal: usize, stack_depth: usize, replay: DeviceBuffer, raw_heads: ?DeviceBuffer) !void {
+    fn prepareAttention(self: *Request, visit: checkpoint.Visit, ordinal: usize, stack_depth: usize, replay: ?attention.Replay, raw_heads: ?DeviceBuffer) !void {
         const m = self.model;
         const ctx = m.ctx;
         const text = m.text;
@@ -689,7 +988,7 @@ pub const Request = struct {
         const bytes = self.blockBytes();
         const query_bytes = @as(usize, text.hidden_size) * 4;
         const eps = text.rms_norm_eps;
-        const grouped = looped and self.workspace.rows == 1 and !self.use_separate_controllers and supportsGroupedControllers(ctx);
+        const grouped = looped and self.workspace.rows == 1 and !self.use_separate_controllers and self.training_tape == null and supportsGroupedControllers(ctx);
         var input: [3]DeviceBuffer = undefined;
         var gammas: [3]DeviceBuffer = undefined;
         for ([_]Stream{ .attn, .k, .v }, [_]LayerWeight{ .q_norm, .k_norm, .v_norm }, 0..) |stream, norm_key, channel| {
@@ -719,8 +1018,22 @@ pub const Request = struct {
         if (grouped) try self.groupControllers(layer, i, gammas);
         const old = self.histories(ordinal, self.history_side);
         const next = self.histories(ordinal, 1 - self.history_side);
-        try m.attn.run(ctx, &m.blas, text, &layer.attn, .{
-            .matvec = if (self.use_dense) &m.matvec else null,
+        const draft = self.floodgates_drafting;
+        var draft_weights: attention.Layer = undefined;
+        const attn_weights = if (draft) |active| blk: {
+            draft_weights = active.projections[i].bind(layer.attn);
+            break :blk &draft_weights;
+        } else &layer.attn;
+        const trace = if (self.attention_trace != null and self.attention_trace.?.visit == ordinal) self.attention_trace else null;
+        const tape = self.training_tape;
+        try m.attn.run(ctx, &m.blas, text, attn_weights, .{
+            .training_capture = if (tape) |active| active.visits[ordinal].attention else if (trace) |capture| capture.capture else null,
+            .training_adapters = if (tape) |active| active.attention_backward.forwardAdapters(active.adapters[i]) else if (trace) |capture| capture.adapters else null,
+            .training_attention = if (tape) |active| if (active.attention_backward.tape.bf16_probability_context) .{
+                .module = &active.attention_backward.gqa,
+                .tape = &active.attention_backward.tape,
+            } else null else null,
+            .matvec = if (self.use_dense and draft == null) &m.matvec else null,
             .use_packed = self.use_packed_weights,
             .use_native_prefill = self.use_native_prefill and self.workspace.rows >= native_prefill_min_rows,
             .input = .{ .q = input[0], .k = input[1], .v = input[2] },
@@ -730,9 +1043,9 @@ pub const Request = struct {
             .blas_space = self.get(.blas),
             .attention_space = self.get(.relative),
             .cache_owner = &self.kv,
-            .visit = .{ .group = visit.group, .slot = visit.slot },
+            .visit = if (draft) |active| active.deep_visits[i] else .{ .group = visit.group, .slot = visit.slot },
             .page_ids_device = self.pageTable(visit.group),
-            .replay_position = replay,
+            .replay = replay,
             .old_history = .{ .key = old[0], .value = old[1] },
             .next_history = .{ .key = next[0], .value = next[1] },
         });
@@ -782,11 +1095,29 @@ pub const Request = struct {
         try m.mix.sum(ctx, self.shape(), previous, self.get(.attn), self.get(.mlp), self.block(completed));
     }
 
-    fn runVisit(self: *Request, visit: checkpoint.Visit, ordinal: usize, stack_depth: usize, replay: DeviceBuffer) !usize {
+    fn runVisit(self: *Request, visit: checkpoint.Visit, ordinal: usize, stack_depth: usize, replay: ?attention.Replay) !usize {
         try self.prepareAttention(visit, ordinal, stack_depth, replay, null);
         const completed = try self.prepareFfn(visit, ordinal, stack_depth, self.get(.raw), self.get(.normalized));
         const m = self.model;
-        try m.ffn.run(m.ctx, &m.blas, m.text, &m.layers[visit.weight_layer].ffn, self.workspace.rows, self.get(.normalized), self.get(.raw), .{
+        if (self.training_tape) |tape| {
+            const dst = &tape.visits[ordinal];
+            const ffn_input = self.get(.normalized);
+            const output = self.get(.raw);
+            const bytes = self.blockBytes();
+            dst.stack = tape.stack;
+            dst.depth = stack_depth;
+            dst.bank = tape.bank;
+            try dst.ffn_input.copyFromDevice(m.ctx, ffn_input, bytes);
+            try dst.convolved_attention.copyFromDevice(m.ctx, self.get(.attn), bytes);
+            try tape.ffn.forward(&m.blas, &m.layers[visit.weight_layer].ffn, ffn_input, output);
+            try self.finishVisit(visit, ordinal, completed, output);
+            try dst.residual.copyFromDevice(m.ctx, self.block(completed), bytes);
+            tape.stack[completed] = ordinal + 1;
+            return completed;
+        }
+        var text = m.text;
+        if (self.floodgates_drafting) |active| text.num_experts_per_tok = active.experts;
+        try m.ffn.run(m.ctx, &m.blas, text, &m.layers[visit.weight_layer].ffn, self.workspace.rows, self.get(.normalized), self.get(.raw), .{
             .logits = self.get(.router),
             .blas = self.get(.blas),
             .routed = self.get(.routed),
@@ -849,7 +1180,7 @@ pub const Request = struct {
             const layer = &m.layers[visit.weight_layer];
             for (requests, cursors, 0..) |request, *cursor, lane| {
                 try request.advanceVisit(visit, ordinal, cursor);
-                try request.prepareAttention(visit, ordinal, cursor.depth, .{}, row(heads, lane, head_bytes));
+                try request.prepareAttention(visit, ordinal, cursor.depth, null, row(heads, lane, head_bytes));
             }
             try attention.Forward.projectOutputBatch(&m.matvec, &m.blas, ctx, text, &layer.attn, @intCast(requests.len), heads, outputs, leader.get(.blas));
             for (requests, cursors, 0..) |request, *cursor, lane| {
@@ -916,6 +1247,45 @@ pub const Request = struct {
     }
 
     /// Commit contiguous BF16 vision embeddings in decoder row order.
+    /// Queue the same final normalized features used by the inference head.
+    /// The caller owns the destination through the append's stream fence.
+    pub fn appendTrainingFeatures(self: *Request, tokens: []const u32, destination: DeviceBuffer) !void {
+        try self.appendTrainingReadout(tokens, destination, .{});
+    }
+
+    /// Optionally retain the five pre-normalization residual sources for the VJP.
+    pub fn appendTrainingReadout(self: *Request, tokens: []const u32, features: DeviceBuffer, blocks: DeviceBuffer) !void {
+        if (tokens.len == 0 or tokens.len > self.append_capacity) return error.InvalidInkling2Context;
+        const bytes = tokens.len * self.model.text.hidden_size * 2;
+        const stack_bytes = if (blocks.ptr == 0) 0 else block_slots * bytes;
+        try buffer.validateRegions(4, .{ self.get(.normalized), self.get(.stack), features, blocks }, .{ bytes, stack_bytes, bytes, stack_bytes }, @splat(2), 2);
+        try self.run(.{ .tokens = tokens }, @intCast(tokens.len), .{ .features = .{ .output = features, .blocks = blocks } });
+    }
+
+    /// Full-sequence replay of one stored attention visit's training operands.
+    /// The visit ordinal distinguishes passes even when their weights are tied.
+    pub fn appendTrainingTrace(self: *Request, tokens: []const u32, features: DeviceBuffer, blocks: DeviceBuffer, visit: usize, capture: attention.TrainingCapture, adapters: ?attention.TrainingAdapters) !void {
+        if (self.position() != 0 or self.draft != null or visit >= self.model.schedule.len) return error.InvalidInkling2Context;
+        self.attention_trace = .{ .visit = visit, .capture = capture, .adapters = adapters };
+        defer self.attention_trace = null;
+        try self.appendTrainingReadout(tokens, features, blocks);
+    }
+
+    /// Record the differentiable full-sequence forward in the actual visit
+    /// schedule. The request, tape, and adapters share one CUDA stream.
+    pub fn appendTrainingGraph(self: *Request, tokens: []const u32, tape: *training.Tape) !void {
+        if (!self.model.training_graph or self.position() != 0 or self.draft != null or self.floodgates_drafting != null or
+            self.attention_trace != null or tape.ctx != self.model.ctx or tape.rows != tokens.len or tape.width != self.model.text.hidden_size)
+            return error.InvalidInkling2TrainingState;
+        tape.ready = false;
+        tape.stack = @splat(0);
+        tape.bank = @splat(0);
+        self.training_tape = tape;
+        defer self.training_tape = null;
+        try self.appendTrainingFeatures(tokens, tape.features);
+        tape.ready = true;
+    }
+
     pub fn appendEmbeddings(self: *Request, embeddings: DeviceBuffer, rows: u32) !void {
         return self.appendEmbeddingsWithControl(embeddings, rows, null);
     }
@@ -936,7 +1306,13 @@ pub const Request = struct {
     }
 
     const Input = union(enum) { tokens: []const u32, embedding: DeviceBuffer };
-    const Output = union(enum) { none, logits, greedy, verify: *Verification };
+    const Output = union(enum) {
+        none,
+        logits,
+        greedy,
+        features: struct { output: DeviceBuffer, blocks: DeviceBuffer },
+        verify: *Verification,
+    };
 
     pub const Verification = struct {
         ids: [dspark.block_rows]u32,
@@ -946,16 +1322,56 @@ pub const Request = struct {
     /// The final returned token is the continuation after the last accepted
     /// input. It has not been appended to the cache.
     pub fn verifyDraft(self: *Request, anchor: u32, proposed: []const u32) !Verification {
-        if (self.draft == null or proposed.len == 0 or proposed.len >= dspark.block_rows or
+        if (self.draft == null) return error.InvalidInkling2DraftContext;
+        return self.verifyProposals(anchor, proposed, self.batched_verification);
+    }
+
+    /// Greedy rows are the exact oracle. Block verification uses the same
+    /// accepted-prefix transaction as DSpark and is available for comparison.
+    pub fn verifyProposals(self: *Request, anchor: u32, proposed: []const u32, use_block: bool) !Verification {
+        if (proposed.len == 0 or proposed.len >= dspark.block_rows or
             proposed.len >= self.append_capacity) return error.InvalidInkling2DraftContext;
         var tokens: [dspark.block_rows]u32 = undefined;
         tokens[0] = anchor;
         @memcpy(tokens[1..][0..proposed.len], proposed);
         const input = tokens[0 .. proposed.len + 1];
-        if (!self.batched_verification) return self.verifyDraftGreedy(input);
+        if (!use_block) return self.verifyDraftGreedy(input);
+        if (self.verification_history.ptr == 0 or
+            !speculativeBlockContextSupported(self.model.text, self.max_tokens)) return error.InvalidInkling2DraftContext;
         var result: Verification = undefined;
         try self.run(.{ .tokens = input }, @intCast(input.len), .{ .verify = &result });
         return result;
+    }
+
+    pub fn proposeFloodgates(self: *Request, draft: *const Floodgates, anchor: u32, count: u32) ![dspark.block_rows]u32 {
+        const m = self.model;
+        if (draft.model != m or self.draft != null or self.use_native_prefill or self.shortlist_workspace.ptr == 0 or
+            !self.use_packed_weights or self.use_reference_head or count == 0 or count > floodgates_proposal_rows or
+            count > self.append_capacity or self.position() == 0 or anchor >= m.text.unpadded_vocab_size)
+            return error.InvalidInkling2DraftContext;
+        self.workspace.rows = count;
+        defer self.workspace.rows = 1;
+        self.floodgates_drafting = draft;
+        defer self.floodgates_drafting = null;
+
+        // Stage into the uncommitted suffix of the same page table. All
+        // speculative writes go beyond the visible target prefix. Aborting
+        // returns temporary pages to the pool and leaves history uncommitted.
+        try self.kv.prepareAppend(count);
+        errdefer self.abortAppend();
+        try self.publishPages();
+        const text = m.text;
+        const bytes = @as(usize, text.hidden_size) * 2;
+        const one_row: residual.Shape = .{ .width = text.hidden_size };
+        const input = self.block(0);
+        try m.mix.norm(m.ctx, one_row, row(m.weight(.embed), anchor, bytes), .bf16, m.weight(.embed_norm), text.rms_norm_eps, row(input, 0, bytes));
+        // The learned mask was trained in the already-normalized embedding space.
+        for (1..count) |index| try row(input, index, bytes).copyFromDevice(m.ctx, draft.mask, bytes);
+        const depth = try self.runVisits(null);
+        try self.normalizeOutput(depth);
+        const proposed = try self.selectGreedyRows(count);
+        try self.kv.abort();
+        return proposed;
     }
 
     fn verifyDraftGreedy(self: *Request, tokens: []const u32) !Verification {
@@ -985,12 +1401,17 @@ pub const Request = struct {
             .save => {
                 cursor.prelude_depth = cursor.depth;
                 try self.get(.prelude).copyFromDevice(m.ctx, self.block(cursor.depth), hidden);
+                if (self.training_tape) |tape| tape.prelude = tape.stack[cursor.depth];
             },
             .restore => {
                 std.debug.assert(cursor.depth == cursor.prelude_depth + 2);
                 try self.get(.bank).copyFromDevice(m.ctx, sub(self.get(.stack), (cursor.prelude_depth + 1) * hidden, 2 * hidden), 2 * hidden);
                 cursor.depth = cursor.prelude_depth;
                 try self.block(cursor.depth).copyFromDevice(m.ctx, self.get(.prelude), hidden);
+                if (self.training_tape) |tape| {
+                    tape.bank = .{ tape.stack[cursor.depth + 1], tape.stack[cursor.depth + 2] };
+                    tape.stack[cursor.depth] = tape.prelude;
+                }
             },
         }
         if (self.draft) |draft| {
@@ -1001,19 +1422,22 @@ pub const Request = struct {
         }
     }
 
-    fn runVisits(self: *Request, replay: DeviceBuffer) !usize {
+    fn runVisits(self: *Request, replay: ?attention.Replay) !usize {
         var cursor: VisitCursor = .{};
+        if (self.training_tape) |tape|
+            try tape.input.copyFromDevice(self.model.ctx, self.block(0), self.blockBytes());
         for (self.model.schedule, 0..) |visit, ordinal| {
+            if (self.floodgates_drafting != null and visit.pass != 0) continue;
             try self.advanceVisit(visit, ordinal, &cursor);
             cursor.depth = try self.runVisit(visit, ordinal, cursor.depth, replay);
         }
         return cursor.depth;
     }
 
-    fn captureVisits(self: *Request) !cuda_graph.CapturedGraph {
+    fn captureVisits(self: *Request, end: u32) !cuda_graph.CapturedGraph {
         const ctx = self.model.ctx;
         try cuda_graph.beginCapture(ctx);
-        const depth = self.runVisits(self.get(.position)) catch |err| {
+        const depth = self.runVisits(.{ .position = self.get(.position), .end = end }) catch |err| {
             cuda_graph.discardRecording(ctx);
             return err;
         };
@@ -1027,13 +1451,15 @@ pub const Request = struct {
     fn replayVisits(self: *Request, output: Output) !bool {
         // Batched prefill may reach decoding before the row-one BLAS plans exist.
         if (!self.replay_enabled or !self.single_row_prepared or self.workspace.rows != 1 or self.position() < 3) return false;
-        if (self.max_tokens > self.model.text.sliding_window_size and
-            (self.position() < relative.shared_decode_replay_min_position or output != .greedy or
-                !self.use_dense or self.use_native_prefill or self.draft != null)) return false;
+        const window = self.model.text.sliding_window_size;
+        const rolling = self.position() >= window;
+        if (self.max_tokens > window and (output != .greedy or !self.use_dense or
+            self.use_native_prefill or self.draft != null)) return false;
+        if (rolling and (!self.rolling_replay or self.position() < relative.shared_decode_replay_min_position)) return false;
         const ctx = self.model.ctx;
-        const owner = &self.replay_graphs[self.history_side];
+        const owner = &self.replay_graphs[@intFromBool(rolling)][self.history_side];
         if (owner.exec == null) {
-            owner.* = self.captureVisits() catch |err| {
+            owner.* = self.captureVisits(if (rolling) self.max_tokens else @min(self.max_tokens, window)) catch |err| {
                 std.log.warn("Inkling CUDA graph capture unavailable: {s}", .{@errorName(err)});
                 self.replay_enabled = false;
                 return false;
@@ -1076,8 +1502,18 @@ pub const Request = struct {
         const hidden = @as(usize, text.hidden_size) * 2;
         try self.publishPages();
         switch (input) {
-            .tokens => |tokens| for (tokens, 0..) |token, index| {
-                try m.mix.norm(ctx, .{ .width = text.hidden_size }, row(m.weight(.embed), token, hidden), .bf16, m.weight(.embed_norm), text.rms_norm_eps, row(self.block(0), index, hidden));
+            .tokens => |tokens| {
+                if (self.use_native_prefill and tokens.len >= native_prefill_min_rows) {
+                    // The logits host buffer and attention scratch are available until their first consumers.
+                    const ids = std.mem.sliceAsBytes(tokens);
+                    const staging = self.logits.bytes()[0..ids.len];
+                    @memcpy(staging, ids);
+                    const device_ids = sub(self.get(.relative), 0, ids.len);
+                    try device_ids.copyFromHost(ctx, staging);
+                    try m.mix.gatherNorm(ctx, self.shape(), m.weight(.embed), text.unpadded_vocab_size, device_ids, m.weight(.embed_norm), text.rms_norm_eps, self.block(0));
+                } else for (tokens, 0..) |token, index| {
+                    try m.mix.norm(ctx, .{ .width = text.hidden_size }, row(m.weight(.embed), token, hidden), .bf16, m.weight(.embed_norm), text.rms_norm_eps, row(self.block(0), index, hidden));
+                }
             },
             .embedding => |embedding| try self.block(0).copyFromDevice(ctx, embedding, self.blockBytes()),
         }
@@ -1090,7 +1526,7 @@ pub const Request = struct {
     }
 
     fn run(self: *Request, input: Input, rows: u32, output: Output) !void {
-        std.debug.assert(rows > 0 and rows <= self.append_capacity and (rows == 1 or output == .none or output == .verify));
+        std.debug.assert(rows > 0 and rows <= self.append_capacity and (rows == 1 or output == .none or output == .features or output == .verify));
         try self.validateInput(input, rows);
         self.workspace.rows = rows;
         defer self.workspace.rows = 1;
@@ -1099,7 +1535,7 @@ pub const Request = struct {
         try self.kv.prepareAppend(rows);
         errdefer self.abortAppend();
         try self.stageInput(input);
-        const depth = if (try self.replayVisits(output)) block_slots - 1 else try self.runVisits(.{});
+        const depth = if (try self.replayVisits(output)) block_slots - 1 else try self.runVisits(null);
         try self.finishAppend(input, rows, output, depth);
         if (rows == 1) self.single_row_prepared = true;
     }
@@ -1113,6 +1549,13 @@ pub const Request = struct {
         var committed = rows;
         switch (output) {
             .none => {},
+            .features => |capture| {
+                try capture.output.copyFromDevice(ctx, normalized, self.blockBytes());
+                if (capture.blocks.ptr != 0) {
+                    if (depth + 1 != block_slots) return error.InvalidInkling2Layer;
+                    try capture.blocks.copyFromDevice(ctx, self.get(.stack), block_slots * self.blockBytes());
+                }
+            },
             .greedy => try self.submitGreedy(),
             .logits => {
                 const logits = self.get(.logits);
@@ -1121,7 +1564,7 @@ pub const Request = struct {
                 try logits.copyToHost(ctx, self.logits.bytes());
             },
             .verify => |verification| {
-                const best = try self.draft.?.selectTarget(&m.blas, normalized, rows);
+                const best = if (self.draft) |draft| try draft.selectTarget(&m.blas, normalized, rows) else try self.selectGreedyRows(rows);
                 committed = 1;
                 while (committed < rows and best[committed - 1] == input.tokens[committed]) : (committed += 1) {}
                 verification.* = .{ .ids = best, .count = committed };
@@ -1143,6 +1586,22 @@ pub const Request = struct {
     fn submitGreedy(self: *Request) !void {
         const m = self.model;
         try m.matvec.runGreedy(m.ctx, self.get(.normalized), m.packed_head, m.head_shortlist, self.shortlist_workspace, self.logits.bytes()[0..4], m.text.final_logit_softcapping);
+    }
+
+    fn selectGreedyRows(self: *Request, rows: u32) ![dspark.block_rows]u32 {
+        const m = self.model;
+        if (self.shortlist_workspace.ptr == 0 or !self.use_packed_weights or self.use_reference_head)
+            return error.InvalidInkling2DraftContext;
+        const hidden = @as(usize, m.text.hidden_size) * 2;
+        const host = self.logits.bytes();
+        for (0..rows) |index| try m.matvec.runGreedy(m.ctx, row(self.get(.normalized), index, hidden), m.packed_head, m.head_shortlist, self.shortlist_workspace, host[index * 4 ..][0..4], m.text.final_logit_softcapping);
+        try m.ctx.synchronize();
+        var ids: [dspark.block_rows]u32 = @splat(0);
+        for (ids[0..rows], 0..) |*id, index| {
+            id.* = std.mem.readInt(u32, host[index * 4 ..][0..4], .little);
+            if (id.* >= m.text.unpadded_vocab_size) return error.NonFiniteInkling2Logit;
+        }
+        return ids;
     }
 
     fn commitAppend(self: *Request, committed: u32) !void {

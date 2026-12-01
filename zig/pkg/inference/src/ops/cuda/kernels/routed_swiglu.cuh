@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cuda_bf16.h>
+#include <math.h>
 
 namespace antfly_routed_swiglu {
 
@@ -28,6 +29,17 @@ __device__ inline __nv_bfloat16 weighted(__nv_bfloat16 gate_word, __nv_bfloat16 
     const float up = __bfloat162float(up_word);
     const float value = ((softcap(gate, gate_cap) * sigmoid(gate)) * softcap(up, up_cap)) * route_weight;
     return __float2bfloat16_rn(value);
+}
+
+__device__ inline float2 input_adjoint(float gate, float up, float grad, float gate_cap, float up_cap) {
+    const float g = tanhf(gate / gate_cap);
+    const float u = tanhf(up / up_cap);
+    const float s = sigmoid(gate);
+    const float gate_value = gate_cap * g;
+    return make_float2(
+        grad * (up_cap * u) * (s * (1.0f - g * g) + gate_value * s * (1.0f - s)),
+        grad * (gate_value * s) * (1.0f - u * u)
+    );
 }
 
 } // namespace antfly_routed_swiglu

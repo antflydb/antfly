@@ -245,6 +245,17 @@ const GroupedRoutes = struct {
     width: u32 = routes_per_group,
 };
 
+pub const RouteRequest = struct {
+    logits: DeviceBuffer,
+    bias: DeviceBuffer,
+    ids: DeviceBuffer,
+    weights: DeviceBuffer,
+    rows: u32,
+    experts: u32,
+    topk: u32,
+    scale: f32,
+};
+
 pub const Module = struct {
     program: Program = .{},
     matvec: Matvec = .{},
@@ -253,6 +264,25 @@ pub const Module = struct {
     pub fn deinit(self: *Module, ctx: *Context) void {
         self.matvec.deinit(ctx);
         self.program.deinit(ctx);
+    }
+
+    pub fn selectRoutes(self: *Module, ctx: *Context, r: RouteRequest) !void {
+        if (r.rows == 0 or r.experts == 0 or r.experts > 256 or r.topk == 0 or r.topk > @min(8, r.experts) or
+            !std.math.isFinite(r.scale) or r.scale <= 0) return error.InvalidShape;
+        const route_count = try std.math.mul(u32, r.rows, r.topk);
+        if (route_count > 65535) return error.InvalidShape;
+        try buffer.validateRegions(4, .{ r.logits, r.bias, r.ids, r.weights }, .{
+            @as(usize, r.rows) * r.experts * 4, @as(usize, r.experts) * 4, @as(usize, route_count) * 4, @as(usize, route_count) * 4,
+        }, @splat(4), 2);
+        if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
+        try self.program.init(ctx);
+        var ptrs = [_]u64{ r.ids.ptr, r.weights.ptr, r.logits.ptr, r.bias.ptr };
+        var experts = r.experts;
+        var topk = r.topk;
+        var scale = r.scale;
+        var args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &experts, &topk, &scale };
+        const route_threads: u32 = if (r.experts == 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1) 32 else 256;
+        try self.program.launch(ctx, .route, r.rows, 1, route_threads, &args);
     }
 
     /// Repeat each BF16 token for the selected-route layout. For NVFP4,
@@ -356,8 +386,9 @@ pub const Module = struct {
                 const fp4 = r.format == .nvfp4;
                 const pipelined = r.use_pipelined_projection and fp4 and grouped.width == routes_per_large_group and
                     r.rows >= 8192 and r.out_dim % 64 == 0 and (r.activation.ptr | r.weight.ptr | r.output.ptr) % 16 == 0;
+                const banded = pipelined and ctx.info.compute_minor == 1 and r.in_dim == 1152 and r.out_dim == 2304;
                 const more_columns = grouped.width == routes_per_large_group and r.out_dim % 32 == 0;
-                const entry: Matvec.Entry = if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
+                const entry: Matvec.Entry = if (banded) .nvfp4_routes64_cols64_band16 else if (pipelined) .nvfp4_routes64_cols64_pipelined else switch (grouped.width) {
                     routes_per_group => if (fp4) .nvfp4_routes8 else .mxfp8_routes8,
                     routes_per_wide_group => if (fp4) .nvfp4_routes32 else .mxfp8_routes32,
                     routes_per_large_group => if (more_columns)
@@ -370,7 +401,9 @@ pub const Module = struct {
                 var grouped_args = args ++ [_]?*anyopaque{&count};
                 const columns: u32 = if (pipelined) 64 else if (more_columns) 32 else 16;
                 const block_threads: u32 = if (pipelined) 256 else threads;
-                try self.matvec.launch(ctx, entry, r.out_dim / columns, @intCast(grouped.table.len / groupBytes(grouped.width)), block_threads, &grouped_args);
+                const groups = grouped.table.len / groupBytes(grouped.width);
+                const grid_y = if (banded) std.mem.alignForward(usize, groups, 16) else groups;
+                try self.matvec.launch(ctx, entry, r.out_dim / columns, @intCast(grid_y), block_threads, &grouped_args);
             }
             return;
         }
@@ -418,6 +451,7 @@ pub const Module = struct {
         if (fp4 and r.weights.scales.ptr % 4 != 0) return error.InvalidShape;
         try self.matvec.init(ctx);
         const share_weights = grouped.table.ptr != 0;
+        const stream = !share_weights and ctx.info.compute_minor == 1 and rows == 8 and r.out_dim == 2304;
         const routing = if (share_weights) grouped.table.ptr else r.expert_ids.ptr;
         var ptrs = [_]u64{ r.output.ptr, r.input.ptr, r.weights.values.ptr, r.weights.scales.ptr, routing, r.weights.amax.ptr, r.weights.denominator.ptr };
         var k = r.in_dim;
@@ -432,7 +466,10 @@ pub const Module = struct {
             var gate_cap = activation.gate_cap;
             var up_cap = activation.up_cap;
             var fused_args = args[0..11].* ++ [_]?*anyopaque{ &weights, &gate_cap, &up_cap };
-            try self.matvec.launch(ctx, if (fp4) .nvfp4_bf16_swiglu else .mxfp8_bf16_swiglu, r.out_dim / 16, rows, threads, &fused_args);
+            const entry: Matvec.Entry = if (stream and r.in_dim == 2304)
+                if (fp4) .nvfp4_bf16_stream_swiglu else .mxfp8_bf16_stream_swiglu
+            else if (fp4) .nvfp4_bf16_swiglu else .mxfp8_bf16_swiglu;
+            try self.matvec.launch(ctx, entry, r.out_dim / 16, rows, threads, &fused_args);
         } else if (share_weights) {
             const entry: Matvec.Entry = switch (grouped.width) {
                 routes_per_group => if (fp4) .nvfp4_bf16_grouped else .mxfp8_bf16_grouped,
@@ -442,7 +479,10 @@ pub const Module = struct {
             };
             try self.matvec.launch(ctx, entry, r.out_dim / 16, @intCast(grouped.table.len / groupBytes(grouped.width)), threads, &args);
         } else {
-            try self.matvec.launch(ctx, if (fp4) .nvfp4_bf16 else .mxfp8_bf16, r.out_dim / 16, rows, threads, args[0..11]);
+            const entry: Matvec.Entry = if (stream and r.in_dim == 1152)
+                if (fp4) .nvfp4_bf16_stream else .mxfp8_bf16_stream
+            else if (fp4) .nvfp4_bf16 else .mxfp8_bf16;
+            try self.matvec.launch(ctx, entry, r.out_dim / 16, rows, threads, args[0..11]);
         }
     }
 
@@ -497,6 +537,42 @@ pub const Module = struct {
         }
     }
 
+    fn quantizeNvfp4Wide(self: *Module, ctx: *Context, r: QuantizeRequest) !void {
+        const entry: Matvec.Entry = if (r.width == 2304) .quantize_nvfp4_w2304_compact8 else .quantize_nvfp4_w1152_quad;
+        var pointers = [_]u64{
+            r.activation.ptr, r.activation_block_scale.ptr, r.row_outer_scale.ptr,    r.input.ptr,
+            r.expert_ids.ptr, r.weight_amax.ptr,            r.weight_denominator.ptr,
+        };
+        var experts = r.expert_count;
+        var args = [_]?*anyopaque{ &pointers[0], &pointers[1], &pointers[2], &pointers[3], &pointers[4], &pointers[5], &pointers[6], &experts };
+        try self.matvec.launch(ctx, entry, r.input_rows, 1, 128, &args);
+    }
+
+    fn projectGateUpWide(self: *Module, ctx: *Context, r: Request, grouped: GroupedRoutes, output: DeviceBuffer, swiglu: WeightedSwiGlu) !void {
+        var pointers = [_]u64{
+            output.ptr,            r.activation.ptr,         r.activation_block_scale.ptr,
+            r.weight.ptr,          r.weight_block_scale.ptr, grouped.table.ptr,
+            r.row_outer_scale.ptr, grouped.count.ptr,        swiglu.route_weights.ptr,
+        };
+        var k = r.in_dim;
+        var n = r.out_dim;
+        var experts = r.expert_count;
+        var gate_cap = swiglu.gate_cap;
+        var up_cap = swiglu.up_cap;
+        var args = [_]?*anyopaque{
+            &pointers[0], &pointers[1], &pointers[2], &pointers[3], &pointers[4], &pointers[5], &pointers[6],
+            &k,           &n,           &experts,     &pointers[7], &pointers[8], &gate_cap,    &up_cap,
+        };
+        const fp4 = r.format == .nvfp4;
+        const group_band: usize = if (fp4) 8 else 16;
+        const groups = grouped.table.len / groupBytes(grouped.width);
+        const grid_y = std.mem.alignForward(usize, groups, group_band);
+        const entry: Matvec.Entry = if (fp4) .nvfp4_routes64_cols64_compact8_swiglu else .mxfp8_routes64_cols48_compact8_swiglu;
+        const columns: u32 = if (fp4) 64 else 48;
+        const block_threads: u32 = if (fp4) 256 else threads;
+        try self.matvec.launch(ctx, entry, r.out_dim / columns, @intCast(grid_y), block_threads, &args);
+    }
+
     /// Routed FFN for checkpoint-native packed weights. Router
     /// logits are supplied in F32 by the caller's BF16 projection.
     pub fn runFfn(self: *Module, ctx: *Context, r: FfnRequest) !void {
@@ -520,8 +596,6 @@ pub const Module = struct {
             amax_bytes,                        denominator_bytes,                  row_bytes,
             layout.bytes,
         }, .{ 2, 4, 4, 1, 1, 4, 4, 1, 1, 4, 4, 2, 16 }, 11);
-        if (ctx.info.compute_major < 8) return error.UnsupportedCudaDevice;
-        try self.program.init(ctx);
 
         const ids = layout.ids.view(r.scratch);
         const route_weights = layout.route_weights.view(r.scratch);
@@ -531,13 +605,18 @@ pub const Module = struct {
         const gate_up = layout.gate_up.view(r.scratch);
         const activated = layout.activated.view(r.scratch);
         const down = layout.down.view(r.scratch);
-        var route_ptrs = [4]u64{ ids.ptr, route_weights.ptr, r.logits.ptr, r.router_bias.ptr };
+        try self.selectRoutes(ctx, .{
+            .logits = r.logits,
+            .bias = r.router_bias,
+            .ids = ids,
+            .weights = route_weights,
+            .rows = r.rows,
+            .experts = r.experts,
+            .topk = r.topk,
+            .scale = r.route_scale,
+        });
         var experts = r.experts;
         var topk = r.topk;
-        var route_scale = r.route_scale;
-        var args = [_]?*anyopaque{ &route_ptrs[0], &route_ptrs[1], &route_ptrs[2], &route_ptrs[3], &experts, &topk, &route_scale };
-        const route_threads: u32 = if (r.experts == 128 and ctx.info.compute_major == 12 and ctx.info.compute_minor <= 1) 32 else 256;
-        try self.program.launch(ctx, .route, r.rows, 1, route_threads, &args);
         const grouped = try self.groupRoutes(ctx, r, layout, ids);
         const swiglu: ?WeightedSwiGlu = if (!self.use_single_route and r.activation_precision == .bf16 and
             r.rows == 1 and sm120(ctx) and ctx.info.compute_minor == 1)
@@ -575,7 +654,27 @@ pub const Module = struct {
             .out_dim = r.intermediate * 2,
             .expert_count = r.experts,
         };
-        try self.projectFfn(ctx, r.activation_precision, projection, quantize_request, r.gate_up, grouped, swiglu);
+        const fused_gate_up = r.use_pipelined_projection and r.activation_precision == .block_scaled and
+            sm120(ctx) and ctx.info.compute_minor == 1 and grouped.width == routes_per_large_group and
+            layout.routed_rows >= 8192 and r.hidden == 2304 and r.intermediate == 1152 and r.topk == 8 and
+            (r.gate_up.values.ptr | r.gate_up.scales.ptr) % 16 == 0;
+        if (fused_gate_up) {
+            try self.matvec.init(ctx);
+            if (fp4) {
+                try self.quantizeNvfp4Wide(ctx, quantize_request);
+            } else {
+                var compact = quantize_request;
+                compact.repeat = 1;
+                try self.quantize(ctx, compact);
+            }
+            try self.projectGateUpWide(ctx, projection, grouped, activated, .{
+                .route_weights = route_weights,
+                .gate_cap = r.gate_cap,
+                .up_cap = r.up_cap,
+            });
+        } else {
+            try self.projectFfn(ctx, r.activation_precision, projection, quantize_request, r.gate_up, grouped, swiglu);
+        }
         var activation_ptrs = [3]u64{ activated.ptr, gate_up.ptr, route_weights.ptr };
         var intermediate = r.intermediate;
         var routed_rows = layout.routed_rows;
@@ -583,12 +682,12 @@ pub const Module = struct {
         var up_cap = r.up_cap;
         const fuse = !self.use_single_route and r.activation_precision == .block_scaled and sm120(ctx) and
             r.rows >= min_grouped_input_rows and r.intermediate == 1152;
-        if (fuse) {
+        if (fuse and !fused_gate_up) {
             try self.matvec.init(ctx);
             var ptrs = [_]u64{ encoded.ptr, block_scale.ptr, outer_scale.ptr, gate_up.ptr, route_weights.ptr, ids.ptr, r.down.amax.ptr, r.down.denominator.ptr };
             var fused_args = [_]?*anyopaque{ &ptrs[0], &ptrs[1], &ptrs[2], &ptrs[3], &ptrs[4], &ptrs[5], &ptrs[6], &ptrs[7], &experts, &gate_cap, &up_cap };
             try self.matvec.launch(ctx, if (fp4) .activate_nvfp4_1152 else .activate_mxfp8_1152, layout.routed_rows, 1, if (fp4) 256 else threads, &fused_args);
-        } else if (swiglu == null) {
+        } else if (!fused_gate_up and swiglu == null) {
             var activation_args = [_]?*anyopaque{ &activation_ptrs[0], &activation_ptrs[1], &activation_ptrs[2], &intermediate, &routed_rows, &gate_cap, &up_cap };
             try self.program.launch(ctx, .activate, (r.intermediate - 1) / threads + 1, layout.routed_rows, threads, &activation_args);
         }
@@ -605,6 +704,9 @@ pub const Module = struct {
         projection.output = down;
         projection.in_dim = r.intermediate;
         projection.out_dim = r.hidden;
+        if (fused_gate_up) {
+            if (fp4) try self.quantizeNvfp4Wide(ctx, quantize_request) else try self.quantize(ctx, quantize_request);
+        }
         if (fuse) try self.projectBlockScaled(ctx, projection, grouped) else try self.projectFfn(ctx, r.activation_precision, projection, quantize_request, r.down, grouped, null);
         var output = r.output.ptr;
         var routed_output = down.ptr;

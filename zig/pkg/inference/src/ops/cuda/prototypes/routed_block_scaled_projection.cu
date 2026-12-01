@@ -259,3 +259,107 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_projection_bf16(
 ) {
     project<false>(out, a, as, w, ws, ids, scale, k, n, expert_count);
 }
+
+
+// Grouped training matrices preserve the original route index in order[].
+extern "C" __global__ void antfly_pack_routed_input_and_adjoint_bf16(
+    __nv_bfloat16* inputs, __nv_bfloat16* adjoints, const __nv_bfloat16* x,
+    const float* dy, const uint32_t* order, const float* weights, unsigned width, unsigned topk
+) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const unsigned route = order[blockIdx.y];
+    const size_t row = (size_t)(route / topk) * width + c;
+    const size_t output = (size_t)blockIdx.y * width + c;
+    inputs[output] = x[row];
+    if (dy) adjoints[output] = __float2bfloat16_rn(dy[row] * weights[route]);
+}
+
+extern "C" __global__ void antfly_combine_weighted_routed_outputs_bf16(
+    __nv_bfloat16* out, const __nv_bfloat16* expert, const float* weights,
+    const uint32_t* inverse, unsigned width, unsigned topk
+) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const size_t base = (size_t)blockIdx.y * topk;
+    float sum = 0;
+    for (unsigned k = 0; k < topk; ++k) {
+        const float v = __bfloat162float(expert[(size_t)inverse[base + k] * width + c]);
+        sum += v * weights[base + k];
+    }
+    out[(size_t)blockIdx.y * width + c] = __float2bfloat16_rn(sum);
+}
+
+extern "C" __global__ void antfly_softcapped_swiglu_split_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, unsigned width, float gate_cap, float up_cap
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column >= width) return;
+    const size_t base = (size_t)blockIdx.y * width * 2 + column;
+    output[(size_t)blockIdx.y * width + column] =
+        antfly_routed_swiglu::weighted(input[base], input[base + width], 1.0f, gate_cap, up_cap);
+}
+
+extern "C" __global__ void antfly_softcapped_swiglu_split_input_vjp_bf16(
+    __nv_bfloat16* output, const __nv_bfloat16* input, const float* upstream, unsigned width,
+    float gate_cap, float up_cap
+) {
+    const unsigned column = blockIdx.x * blockDim.x + threadIdx.x;
+    if (column >= width) return;
+    const size_t i = (size_t)blockIdx.y * width + column;
+    const size_t base = (size_t)blockIdx.y * width * 2 + column;
+    const float gradient = __bfloat162float(__float2bfloat16_rn(upstream[i]));
+    const float2 dx = antfly_routed_swiglu::input_adjoint(
+        __bfloat162float(input[base]), __bfloat162float(input[base + width]), gradient, gate_cap, up_cap);
+    output[base] = __float2bfloat16_rn(dx.x);
+    output[base + width] = __float2bfloat16_rn(dx.y);
+}
+
+extern "C" __global__ void antfly_routed_output_weight_input_vjp_bf16_f32(
+    float* dweights, const __nv_bfloat16* outputs, const float* dy, const uint32_t* order,
+    unsigned width, unsigned topk
+) {
+    const unsigned route = order[blockIdx.x];
+    const size_t token_offset = (size_t)(route / topk) * width;
+    const size_t expert_offset = (size_t)blockIdx.x * width;
+    float sum = 0.0f;
+    for (unsigned c = threadIdx.x; c < width; c += 32)
+        sum = __fmaf_rn(__bfloat162float(outputs[expert_offset + c]), dy[token_offset + c], sum);
+    sum = antfly_row_warp_sum(sum);
+    if (threadIdx.x == 0) dweights[route] = sum;
+}
+
+extern "C" __global__ void antfly_normalized_sigmoid_topk_input_vjp_f32(
+    float* dx, const float* logits, const uint32_t* ids, const float* weights,
+    const float* dweights, unsigned experts, unsigned topk, float scale
+) {
+    const size_t base = (size_t)blockIdx.x * topk;
+    float center = 0.0f;
+    for (unsigned k = 0; k < topk; ++k) center = __fmaf_rn(weights[base + k], dweights[base + k], center);
+    center /= scale;
+    for (unsigned expert = threadIdx.x; expert < experts; expert += blockDim.x) {
+        const size_t index = (size_t)blockIdx.x * experts + expert;
+        float grad = 0.0f;
+        for (unsigned k = 0; k < topk; ++k) {
+            if (ids[base + k] == expert) {
+                const float log_sigmoid = stable_log_sigmoid(logits[index]);
+                grad = weights[base + k] * (1.0f - expf(log_sigmoid)) * (dweights[base + k] - center);
+            }
+        }
+        dx[index] = grad;
+    }
+}
+
+extern "C" __global__ void antfly_accumulate_routed_input_adjoints_f32(
+    float* dx, const float* expert, const uint32_t* inverse, unsigned width, unsigned topk
+) {
+    const unsigned c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= width) return;
+    const size_t base = (size_t)blockIdx.y * topk;
+    float sum = dx[(size_t)blockIdx.y * width + c];
+    for (unsigned k = 0; k < topk; ++k) {
+        const float value = expert[(size_t)inverse[base + k] * width + c];
+        sum += __bfloat162float(__float2bfloat16_rn(value));
+    }
+    dx[(size_t)blockIdx.y * width + c] = sum;
+}

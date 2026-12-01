@@ -18,6 +18,7 @@
 #include <math.h>
 
 #include "../kernels/row_program.cuh"
+#include "../kernels/causal_relative_gqa.cuh"
 
 struct PagedRelativeAttentionParams {
     const __nv_bfloat16* query;
@@ -61,7 +62,7 @@ struct Chunk {
 __device__ Chunk chunk_range(const PagedRelativeAttentionParams& p, unsigned split, unsigned row) {
     const unsigned position = (p.replay_position ? *p.replay_position : p.query_start) + row;
     const unsigned prefix = position + 1;
-    const unsigned local_first = p.window != 0 && prefix > p.window ? prefix - p.window : 0u;
+    const unsigned local_first = antfly_relative_gqa_begin(prefix, p.window);
     const unsigned first = p.replay_position ? local_first : max(p.visible_start, local_first);
     const unsigned splits = p.replay_position ? min(p.splits, (prefix - first - 1) / 128 + 1) : p.splits;
     const unsigned tile = p.replay_position ? (prefix - first - 1) / splits + 1 : p.key_tile;
@@ -116,8 +117,7 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_chunks(
             dot = __fmaf_rn(q[i], __bfloat162float(row_k[i * 32u + lane]), dot);
         dot = antfly_row_warp_sum(dot);
         const unsigned distance = chunk.position - key_pos;
-        const float bias = distance < p.relative_extent ? __bfloat162float(rel[distance]) : 0.0f;
-        const float score = __shfl_sync(0xffffffffu, dot, 0) * p.score_scale + bias;
+        const float score = antfly_relative_gqa_score(__shfl_sync(0xffffffffu, dot, 0), p.score_scale, rel, p.relative_extent, distance);
         const float updated_max = fmaxf(score, maximum);
         const float prev = expf(maximum - updated_max);
         const float next = expf(score - updated_max);
@@ -319,6 +319,18 @@ __device__ void load_matrix_pair(const __nv_bfloat16* source, uint32_t& a, uint3
     }
 }
 
+template<bool Transpose>
+__device__ void load_matrix_quad(const __nv_bfloat16* source, uint32_t (&b)[4]) {
+    const uint32_t offset = __cvta_generic_to_shared(source);
+    if constexpr (Transpose) {
+        asm("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
+            : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(offset));
+    } else {
+        asm("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];"
+            : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3]) : "r"(offset));
+    }
+}
+
 __device__ void copy_cache_vector(__nv_bfloat16* dst, const __nv_bfloat16* src, bool valid) {
     const uint32_t offset = __cvta_generic_to_shared(dst);
     const unsigned size = valid ? 16 : 0;
@@ -337,17 +349,18 @@ __device__ uint32_t cache_page16(const PagedRelativeAttentionParams& p, unsigned
 
 using RelativeTile = __nv_bfloat16[mma_keys][head_dim];
 
+template<unsigned Threads, bool WideGlobal>
 __device__ void prefetch_kv_tile(const PagedRelativeAttentionParams& p,
                                   unsigned tile, unsigned end, unsigned kv_head,
                                   RelativeTile& keys, RelativeTile& values, uint32_t* page_cache) {
     #pragma unroll
-    for (unsigned index = threadIdx.x * mma_vector; index < mma_keys * head_dim; index += 256 * mma_vector) {
+    for (unsigned index = threadIdx.x * mma_vector; index < mma_keys * head_dim; index += Threads * mma_vector) {
         const unsigned row = index / head_dim;
         const unsigned feature = index % head_dim;
         const unsigned page = cache_page16(p, tile + row);
         if (feature == 0 && row % 16 == 0) page_cache[row / 16] = page;
         const bool present = page != UINT32_MAX && tile + row < end;
-        const size_t offset = present ? ((size_t(page) * 16 + row % 16) * p.kv_heads + kv_head) * head_dim + feature : 0;
+        const size_t offset = present ? ((size_t(page) * 16 + row % 16) * (WideGlobal ? 8u : p.kv_heads) + kv_head) * head_dim + feature : 0;
         const unsigned column = cache_tile_column(row, feature);
         copy_cache_vector(&keys[row][column], p.keys + offset, present);
         copy_cache_vector(&values[row][column], p.values + offset, present);
@@ -394,22 +407,23 @@ __device__ ProbabilityPair probability_pair(const float (&prob)[4], unsigned i) 
     return {high, low};
 }
 
-template<bool Pipeline = false, bool FusedRelative = false>
+template<bool Pipeline = false, bool FusedRelative = false, bool WideGlobal = false>
 __device__ __forceinline__ void paged_relative_tile(
     const PagedRelativeAttentionParams& p, unsigned query_rows,
     const __nv_bfloat16* relative_query = nullptr, const __nv_bfloat16* basis = nullptr
 ) {
-    constexpr unsigned Rows = 128;
+    // The wide tile has 12 warps and fits 64 queries at three heads per KV head.
+    constexpr unsigned Rows = WideGlobal ? 192 : 128;
     constexpr unsigned threads = Rows * 2;
     const unsigned lane = threadIdx.x % 32;
     const unsigned warp = threadIdx.x / 32;
     const unsigned quad = lane / 4;
     const unsigned pair = (lane % 4) * 2;
-    const unsigned gqa = p.q_heads / p.kv_heads;
+    const unsigned gqa = WideGlobal ? 3u : p.q_heads / p.kv_heads;
     const unsigned tile_rows = Rows / gqa;
     const unsigned first_row = blockIdx.x * tile_rows;
-    const unsigned kv_head = blockIdx.y % p.kv_heads;
-    const unsigned split = blockIdx.y / p.kv_heads;
+    const unsigned kv_head = WideGlobal ? blockIdx.y : blockIdx.y % p.kv_heads;
+    const unsigned split = WideGlobal ? 0u : blockIdx.y / p.kv_heads;
     const unsigned row_pair[2] = {warp * 16 + quad, warp * 16 + quad + 8};
     unsigned pos[2];
     size_t query_head[2];
@@ -418,7 +432,7 @@ __device__ __forceinline__ void paged_relative_tile(
     for (unsigned r = 0; r < 2; ++r) {
         const unsigned row = first_row + row_pair[r] / gqa;
         pos[r] = p.query_start + row;
-        query_head[r] = size_t(row) * p.q_heads + kv_head * gqa + row_pair[r] % gqa;
+        query_head[r] = size_t(row) * (WideGlobal ? 24u : p.q_heads) + kv_head * gqa + row_pair[r] % gqa;
         valid[r] = row < query_rows && row_pair[r] < tile_rows * gqa;
     }
 
@@ -453,28 +467,28 @@ __device__ __forceinline__ void paged_relative_tile(
     const unsigned warp_first = p.query_start + first_row + warp * 16 / gqa;
     const unsigned first = p.query_start + first_row;
     const unsigned end = p.query_start + min(query_rows, first_row + tile_rows);
-    const unsigned lower = p.window && first + 1 > p.window ? first + 1 - p.window : 0;
+    const unsigned lower = !WideGlobal && p.window && first + 1 > p.window ? first + 1 - p.window : 0;
     const unsigned begin = max(lower, p.visible_start);
     float maximum[2] = {-INFINITY, -INFINITY};
     float denom[2] = {};
     float output[head_dim / 8][4] = {};
     const unsigned first_tile = (begin & ~(mma_keys - 1)) + split * mma_keys;
-    const unsigned stride = p.splits * mma_keys;
+    const unsigned stride = (WideGlobal ? 1u : p.splits) * mma_keys;
     unsigned buffer = 0;
     if constexpr (Pipeline) {
-        if (first_tile < end) prefetch_kv_tile(p, first_tile, end, kv_head, double_buffer[0], double_buffer[1], pipeline_pages[0]);
+        if (first_tile < end) prefetch_kv_tile<threads, WideGlobal>(p, first_tile, end, kv_head, double_buffer[0], double_buffer[1], pipeline_pages[0]);
     }
     for (unsigned tile = first_tile; tile < end; tile += stride) {
         auto& keys = (Pipeline || FusedRelative) ? double_buffer[buffer * 2] : single_keys;
         auto& values = (Pipeline || FusedRelative) ? double_buffer[buffer * 2 + 1] : single_values;
         const unsigned tile_last = tile + mma_keys - 1;
-        const bool distant = p.window == 0 && tile >= begin &&
-            tile_last <= first && p.relative_extent <= first - tile_last;
+        const bool distant = (WideGlobal || p.window == 0) && tile >= begin &&
+            tile_last <= first && (WideGlobal ? 1024u : p.relative_extent) <= first - tile_last;
         if constexpr (Pipeline) {
             const unsigned next_tile = tile + stride;
             if (next_tile < end) {
                 const unsigned next_buffer = (buffer ^ 1) * 2;
-                prefetch_kv_tile(p, next_tile, end, kv_head, double_buffer[next_buffer], double_buffer[next_buffer + 1], pipeline_pages[buffer ^ 1]);
+                prefetch_kv_tile<threads, WideGlobal>(p, next_tile, end, kv_head, double_buffer[next_buffer], double_buffer[next_buffer + 1], pipeline_pages[buffer ^ 1]);
                 asm volatile("cp.async.wait_group 1;" ::: "memory");
             } else {
                 asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -500,13 +514,25 @@ __device__ __forceinline__ void paged_relative_tile(
         float scores[mma_keys / 8][4] = {};
         #pragma unroll
         for (unsigned d = 0; d < head_dim / 16; ++d) {
-            #pragma unroll
-            for (unsigned n = 0; n < mma_keys / 8; ++n) {
-                uint32_t b0, b1;
-                const unsigned row = n * 8 + (lane & 7);
-                const unsigned feature = d * 16 + (lane & 8);
-                load_matrix_pair<false>(&keys[row][cache_tile_column(row, feature)], b0, b1);
-                relative_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], b0, b1);
+            if constexpr (WideGlobal) {
+                #pragma unroll
+                for (unsigned n = 0; n < mma_keys / 8; n += 2) {
+                    uint32_t packed[4];
+                    const unsigned row = n * 8 + (lane & 7) + (lane >> 4) * 8;
+                    const unsigned feature = d * 16 + (lane & 8);
+                    load_matrix_quad<false>(&keys[row][cache_tile_column(row, feature)], packed);
+                    relative_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], packed[0], packed[1]);
+                    relative_mma(scores[n + 1], q[d][0], q[d][1], q[d][2], q[d][3], packed[2], packed[3]);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned n = 0; n < mma_keys / 8; ++n) {
+                    uint32_t b0, b1;
+                    const unsigned row = n * 8 + (lane & 7);
+                    const unsigned feature = d * 16 + (lane & 8);
+                    load_matrix_pair<false>(&keys[row][cache_tile_column(row, feature)], b0, b1);
+                    relative_mma(scores[n], q[d][0], q[d][1], q[d][2], q[d][3], b0, b1);
+                }
             }
         }
         if constexpr (FusedRelative) {
@@ -516,7 +542,7 @@ __device__ __forceinline__ void paged_relative_tile(
                 // then shifts the column index by each query's position in the warp.
                 for (unsigned n = 0; n < relative_columns / 8; ++n) {
                     const int distance = int(warp_first) - int(tile + n * 8 + quad) + 8;
-                    const bool present = unsigned(distance) < p.relative_extent;
+                    const bool present = unsigned(distance) < (WideGlobal ? 1024u : p.relative_extent);
                     const auto* base = basis + (present ? size_t(distance) * rel_width : 0);
                     const uint32_t b0 = present ? read_pair(base, pair) : 0;
                     const uint32_t b1 = present ? read_pair(base, pair + 8) : 0;
@@ -531,28 +557,43 @@ __device__ __forceinline__ void paged_relative_tile(
             }
         }
         float next_max[2] = {maximum[0], maximum[1]};
-        #pragma unroll
-        for (unsigned n = 0; n < mma_keys / 8; ++n) {
-            const unsigned key = tile + n * 8 + pair;
-            const bool present = (Pipeline ? pipeline_pages[buffer][n / 2] : pages[n / 2]) != UINT32_MAX;
+        // A distant tile is wholly causal and outside the relative-bias range.
+        if (Pipeline && distant) {
             #pragma unroll
-            for (unsigned r = 0; r < 2; ++r) {
-                if constexpr (FusedRelative) {
-                    #pragma unroll
-                    for (unsigned i = 0; i < 2; ++i) {
-                        const unsigned col = key + i;
-                        const unsigned distance = pos[r] - col;
-                        const bool allowed = valid[r] && present && col >= begin &&
-                            (distant || (col <= pos[r] && (!p.window || distance < p.window)));
-                        const float rel = !distant && distance < p.relative_extent ?
-                            __bfloat162float(bias[row_pair[r]][n * 8 + pair + i + 8 - (pos[r] - warp_first)]) : 0.0f;
-                        scores[n][2 * r + i] = allowed ? scores[n][2 * r + i] * p.score_scale + rel : -INFINITY;
-                    }
-                } else {
-                    scores[n][2 * r] = query_score(scores[n][2 * r], p, query_head[r], pos[r], key, valid[r] && present && key >= begin, distant);
-                    scores[n][2 * r + 1] = query_score(scores[n][2 * r + 1], p, query_head[r], pos[r], key + 1, valid[r] && present && key + 1 >= begin, distant);
+            for (unsigned n = 0; n < mma_keys / 8; ++n) {
+                const bool present = pipeline_pages[buffer][n / 2] != UINT32_MAX;
+                #pragma unroll
+                for (unsigned r = 0; r < 2; ++r) {
+                    const bool allowed = valid[r] && present;
+                    scores[n][2 * r] = allowed ? scores[n][2 * r] * p.score_scale + 0.0f : -INFINITY;
+                    scores[n][2 * r + 1] = allowed ? scores[n][2 * r + 1] * p.score_scale + 0.0f : -INFINITY;
+                    next_max[r] = fmaxf(next_max[r], fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
                 }
-                next_max[r] = fmaxf(next_max[r], fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
+            }
+        } else {
+            #pragma unroll
+            for (unsigned n = 0; n < mma_keys / 8; ++n) {
+                const unsigned key = tile + n * 8 + pair;
+                const bool present = (Pipeline ? pipeline_pages[buffer][n / 2] : pages[n / 2]) != UINT32_MAX;
+                #pragma unroll
+                for (unsigned r = 0; r < 2; ++r) {
+                    if constexpr (FusedRelative) {
+                        #pragma unroll
+                        for (unsigned i = 0; i < 2; ++i) {
+                            const unsigned col = key + i;
+                            const unsigned distance = pos[r] - col;
+                            const bool allowed = valid[r] && present && col >= begin &&
+                                (distant || (col <= pos[r] && (WideGlobal || !p.window || distance < p.window)));
+                            const float rel = !distant && distance < (WideGlobal ? 1024u : p.relative_extent) ?
+                                __bfloat162float(bias[row_pair[r]][n * 8 + pair + i + 8 - (pos[r] - warp_first)]) : 0.0f;
+                            scores[n][2 * r + i] = allowed ? scores[n][2 * r + i] * p.score_scale + rel : -INFINITY;
+                        }
+                    } else {
+                        scores[n][2 * r] = query_score(scores[n][2 * r], p, query_head[r], pos[r], key, valid[r] && present && key >= begin, distant);
+                        scores[n][2 * r + 1] = query_score(scores[n][2 * r + 1], p, query_head[r], pos[r], key + 1, valid[r] && present && key + 1 >= begin, distant);
+                    }
+                    next_max[r] = fmaxf(next_max[r], fmaxf(scores[n][2 * r], scores[n][2 * r + 1]));
+                }
             }
         }
 
@@ -589,13 +630,27 @@ __device__ __forceinline__ void paged_relative_tile(
             const ProbabilityPair p1 = probability_pair(scores[n], 2);
             const ProbabilityPair p2 = probability_pair(scores[n + 1], 0);
             const ProbabilityPair p3 = probability_pair(scores[n + 1], 2);
-            #pragma unroll
-            for (unsigned d = 0; d < head_dim / 8; ++d) {
-                uint32_t b0, b1;
-                const unsigned row = n * 8 + (lane & 15);
-                load_matrix_pair<true>(&values[row][cache_tile_column(row, d * 8)], b0, b1);
-                relative_mma(output[d], p0.high, p1.high, p2.high, p3.high, b0, b1);
-                relative_mma(output[d], p0.low, p1.low, p2.low, p3.low, b0, b1);
+            if constexpr (WideGlobal) {
+                #pragma unroll
+                for (unsigned d = 0; d < head_dim / 8; d += 2) {
+                    uint32_t packed[4];
+                    const unsigned row = n * 8 + (lane & 15);
+                    const unsigned feature = (d + (lane >> 4)) * 8;
+                    load_matrix_quad<true>(&values[row][cache_tile_column(row, feature)], packed);
+                    relative_mma(output[d], p0.high, p1.high, p2.high, p3.high, packed[0], packed[1]);
+                    relative_mma(output[d], p0.low, p1.low, p2.low, p3.low, packed[0], packed[1]);
+                    relative_mma(output[d + 1], p0.high, p1.high, p2.high, p3.high, packed[2], packed[3]);
+                    relative_mma(output[d + 1], p0.low, p1.low, p2.low, p3.low, packed[2], packed[3]);
+                }
+            } else {
+                #pragma unroll
+                for (unsigned d = 0; d < head_dim / 8; ++d) {
+                    uint32_t b0, b1;
+                    const unsigned row = n * 8 + (lane & 15);
+                    load_matrix_pair<true>(&values[row][cache_tile_column(row, d * 8)], b0, b1);
+                    relative_mma(output[d], p0.high, p1.high, p2.high, p3.high, b0, b1);
+                    relative_mma(output[d], p0.low, p1.low, p2.low, p3.low, b0, b1);
+                }
             }
         }
         __syncthreads();
@@ -605,7 +660,7 @@ __device__ __forceinline__ void paged_relative_tile(
     #pragma unroll
     for (unsigned r = 0; r < 2; ++r) {
         if (!valid[r]) continue;
-        if (p.splits == 1) {
+        if (WideGlobal || p.splits == 1) {
             const float sink = __bfloat162float(p.sinks[query_head[r]]);
             const float center = fmaxf(sink, maximum[r]);
             const float mass = expf(maximum[r] - center);
@@ -656,6 +711,22 @@ void antfly_paged_relative_gqa_d128_bf16_page16_m128n64_fused_relative(
     const __nv_bfloat16* relative_query, const __nv_bfloat16* relative_basis
 ) {
     paged_relative_tile<false, true>(p, query_rows, relative_query, relative_basis);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_paged_relative_gqa_d128_bf16_page16_m128n64_pipeline_fused_relative(
+    const __grid_constant__ PagedRelativeAttentionParams p, unsigned query_rows,
+    const __nv_bfloat16* relative_query, const __nv_bfloat16* relative_basis
+) {
+    paged_relative_tile<true, true>(p, query_rows, relative_query, relative_basis);
+}
+
+extern "C" __global__ __launch_bounds__(384, 1)
+void antfly_paged_relative_gqa_d128_bf16_page16_m192n64_pipeline_fused_relative(
+    const __grid_constant__ PagedRelativeAttentionParams p, unsigned query_rows,
+    const __nv_bfloat16* relative_query, const __nv_bfloat16* relative_basis
+) {
+    paged_relative_tile<true, true, true>(p, query_rows, relative_query, relative_basis);
 }
 
 extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_parallel_chunks(
@@ -727,7 +798,7 @@ extern "C" __global__ void antfly_paged_relative_gqa_d128_bf16_parallel_chunks(
 }
 
 // Each block shares a paged K/V tile across three query heads.
-template<unsigned tile_keys, unsigned warps, bool HeadsFirst>
+template<unsigned tile_keys, unsigned warps, bool HeadsFirst, bool StreamKv = false>
 __device__ __forceinline__ void page16_shared_decode(const PagedRelativeAttentionParams& p) {
     constexpr unsigned heads = 3;
     const unsigned lane = threadIdx.x & 31;
@@ -764,8 +835,17 @@ __device__ __forceinline__ void page16_shared_decode(const PagedRelativeAttentio
             #pragma unroll
             for (unsigned j = 0; j < 4; ++j) {
                 const unsigned component = j * 32 + lane;
-                const float key = __bfloat162float(p.keys[base + component]);
-                values[i][component] = p.values[base + component];
+                __nv_bfloat16 key_value;
+                if constexpr (StreamKv) {
+                    const auto* keys = reinterpret_cast<const uint16_t*>(p.keys);
+                    const auto* vals = reinterpret_cast<const uint16_t*>(p.values);
+                    key_value = __ushort_as_bfloat16(__ldcs(keys + base + component));
+                    values[i][component] = __ushort_as_bfloat16(__ldcs(vals + base + component));
+                } else {
+                    key_value = p.keys[base + component];
+                    values[i][component] = p.values[base + component];
+                }
+                const float key = __bfloat162float(key_value);
                 #pragma unroll
                 for (unsigned h = 0; h < heads; ++h) dot[h] = __fmaf_rn(q[h][j], key, dot[h]);
             }
@@ -824,7 +904,7 @@ __device__ __forceinline__ void page16_shared_decode(const PagedRelativeAttentio
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_global_decode_chunks(
     const __grid_constant__ PagedRelativeAttentionParams p
 ) {
-    page16_shared_decode<48, 12, true>(p);
+    page16_shared_decode<48, 12, true, true>(p);
 }
 
 extern "C" __global__ void antfly_paged_relative_gqa3_d128_bf16_page16_sliding_decode_chunks(

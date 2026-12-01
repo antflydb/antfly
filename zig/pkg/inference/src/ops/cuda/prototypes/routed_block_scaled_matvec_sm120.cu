@@ -15,6 +15,7 @@
 
 #include <cuda_bf16.h>
 #include <stdint.h>
+#include <type_traits>
 #include "../kernels/quantize_bf16_nvfp4.cuh"
 #include "../kernels/quantize_bf16_mxfp8.cuh"
 #include "../kernels/routed_swiglu.cuh"
@@ -120,11 +121,12 @@ __device__ void project(
     }
 }
 
-template<bool FP4, unsigned Routes, unsigned OutputTiles = 1>
+template<bool FP4, unsigned Routes, unsigned OutputTiles = 1, bool SwiGlu = false>
 __device__ void project_quantized_group(
     __nv_bfloat16* output, const uint8_t* act, const uint8_t* act_scales,
     const uint8_t* weights, const uint8_t* weight_scales, const ExpertRouteGroup<Routes>* groups,
-    const float* row_outer, uint32_t k, uint32_t n, uint32_t expert_count, const uint32_t* group_count
+    const float* row_outer, uint32_t k, uint32_t n, uint32_t expert_count, const uint32_t* group_count,
+    const float* route_weights = nullptr, float gate_cap = 0.0f, float up_cap = 0.0f
 ) {
     constexpr unsigned step = FP4 ? 64 : 32;
     constexpr unsigned scale_bytes = FP4 ? 4 : 1;
@@ -134,15 +136,18 @@ __device__ void project_quantized_group(
     const unsigned warp = tid / warp_size;
     const unsigned quad = tid % warp_size / 4;
     const unsigned quad_lane = tid % 4;
-    const unsigned work = blockIdx.y;
+    constexpr unsigned band = SwiGlu ? 16 : 1;
+    const unsigned linear = (blockIdx.y % band) * gridDim.x + blockIdx.x;
+    const unsigned work = blockIdx.y / band * band + linear % band;
+    const unsigned column_tile = linear / band;
     if (work >= *group_count) return;
     const auto& group = groups[work];
     const unsigned expert = group.expert;
-    const unsigned column = blockIdx.x * output_columns;
+    const unsigned column = column_tile * output_columns;
     __shared__ float partial[k_partitions][Routes][output_columns];
     if (expert < expert_count) {
         const unsigned tiles = k / step;
-        const size_t tile_base = ((size_t)expert * (n / output_tile) + blockIdx.x * OutputTiles) * tiles;
+        const size_t tile_base = ((size_t)expert * (n / output_tile) + column_tile * OutputTiles) * tiles;
         const uint4* values = reinterpret_cast<const uint4*>(weights) + tile_base * warp_size;
         const uint8_t* scales = weight_scales + tile_base * output_tile * scale_bytes;
         const uint32_t* a[matrices];
@@ -151,6 +156,7 @@ __device__ void project_quantized_group(
         for (unsigned i = 0; i < matrices; ++i) {
             unsigned row = group.rows[i * routes_per_group + quad];
             if (row == UINT32_MAX) row = group.rows[0];
+            if constexpr (SwiGlu) row /= 8;
             a[i] = reinterpret_cast<const uint32_t*>(act + size_t(row) * tiles * 32);
             as[i] = act_scales + size_t(row) * tiles * scale_bytes;
         }
@@ -192,21 +198,43 @@ __device__ void project_quantized_group(
         }
         __syncthreads();
     }
-    #pragma unroll
-    for (unsigned index = tid; index < Routes * output_columns; index += k_partitions * warp_size) {
-        const unsigned slot = index / output_columns;
-        const unsigned feature = index % output_columns;
-        const unsigned row = group.rows[slot];
-        if (row == UINT32_MAX) continue;
-        float value = 0.0f;
-        if (expert < expert_count) {
-            value = (partial[0][slot][feature] + partial[1][slot][feature]) +
-                    (partial[2][slot][feature] + partial[3][slot][feature]);
-            if constexpr (FP4) value *= row_outer[row];
+    if constexpr (SwiGlu) {
+        constexpr unsigned width = output_columns / 2;
+        #pragma unroll
+        for (unsigned index = tid; index < Routes * width; index += k_partitions * warp_size) {
+            const unsigned slot = index / width;
+            const unsigned feature = (index % width) * 2;
+            const unsigned row = group.rows[slot];
+            if (row == UINT32_MAX) continue;
+            float gate = 0.0f, up = 0.0f;
+            if (expert < expert_count) {
+                gate = (partial[0][slot][feature] + partial[1][slot][feature]) +
+                       (partial[2][slot][feature] + partial[3][slot][feature]);
+                up = (partial[0][slot][feature + 1] + partial[1][slot][feature + 1]) +
+                     (partial[2][slot][feature + 1] + partial[3][slot][feature + 1]);
+            }
+            output[size_t(row) * (n / 2) + (column + feature) / 2] =
+                antfly_routed_swiglu::weighted(__float2bfloat16_rn(gate), __float2bfloat16_rn(up),
+                                              route_weights[row], gate_cap, up_cap);
         }
-        output[size_t(row) * n + column + feature] = __float2bfloat16_rn(value);
+    } else {
+        #pragma unroll
+        for (unsigned index = tid; index < Routes * output_columns; index += k_partitions * warp_size) {
+            const unsigned slot = index / output_columns;
+            const unsigned feature = index % output_columns;
+            const unsigned row = group.rows[slot];
+            if (row == UINT32_MAX) continue;
+            float value = 0.0f;
+            if (expert < expert_count) {
+                value = (partial[0][slot][feature] + partial[1][slot][feature]) +
+                        (partial[2][slot][feature] + partial[3][slot][feature]);
+                if constexpr (FP4) value *= row_outer[row];
+            }
+            output[size_t(row) * n + column + feature] = __float2bfloat16_rn(value);
+        }
     }
 }
+
 template<bool FP4, bool Grouped>
 __device__ uint32_t dequantized_bf16_pair(uint32_t packet, unsigned shift, float block_scale, float outer) {
     const uint32_t code = packet >> shift;
@@ -228,6 +256,15 @@ __device__ uint32_t dequantized_bf16_pair(uint32_t packet, unsigned shift, float
     return (uint32_t)bf16.x | ((uint32_t)bf16.y << 16);
 }
 
+__device__ uint32_t dequantized_fp4_scaled_half_pair(uint32_t packet, unsigned shift, __half2 block_scale, float outer) {
+    const uint32_t code = (packet >> shift) & 255u;
+    const __half2 weight = static_cast<__half2>(__nv_cvt_fp4x2_to_halfraw2(code, __NV_E2M1));
+    // E2M1 times finite E4M3 is exact in F16. Apply the outer factor in F32.
+    const float2 scaled = __half22float2(__hmul2(weight, block_scale));
+    const __nv_bfloat162_raw bf16 = __floats2bfloat162_rn(scaled.x * outer, scaled.y * outer);
+    return (uint32_t)bf16.x | ((uint32_t)bf16.y << 16);
+}
+
 __device__ float e8m0_weight_scale(uint32_t exponent) {
     if (exponent == 255u) return __uint_as_float(0x7fc00000u);
     return __uint_as_float(exponent == 0u ? 0x00400000u : exponent << 23);
@@ -240,7 +277,7 @@ __device__ void bf16_mma(float (&sum)[4], uint32_t a0, uint32_t a1, uint32_t a2,
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
 }
 
-template<bool FP4, unsigned Routes = 0, bool SwiGlu = false>
+template<bool FP4, unsigned Routes = 0, bool SwiGlu = false, bool Stream = false>
 __device__ void project_bf16(
     __nv_bfloat16* output, const uint32_t* act,
     const uint4* weights, const uint8_t* weight_scales, const uint32_t* ids,
@@ -252,6 +289,7 @@ __device__ void project_bf16(
 ) {
     constexpr bool grouped = Routes != 0;
     static_assert(!SwiGlu || !grouped, "fused activation requires one route per block");
+    static_assert(!Stream || !grouped, "streaming weights are for the single-route schedule");
     constexpr unsigned route_matrices = grouped ? Routes / routes_per_group : 1;
     constexpr unsigned step = FP4 ? 64 : 32;
     constexpr unsigned scale_bytes = FP4 ? 4 : 1;
@@ -303,10 +341,16 @@ __device__ void project_bf16(
     const float outer = FP4 ? __fdiv_rn(weight_amax[expert], *denominator) : 1.0f;
     float sum[route_matrices][4] = {};
     for (unsigned t = warp; t < tiles; t += k_partitions) {
-        const uint4 packed = packed_tiles[(size_t)t * warp_size + lane];
+        const uint4* packet = packed_tiles + (size_t)t * warp_size + lane;
+        const uint4 packed = Stream ? __ldcs(packet) : *packet;
         const uint8_t* sw = scale_tiles + ((size_t)t * output_tile + quad) * scale_bytes;
-        const uint32_t sw0 = FP4 ? *reinterpret_cast<const uint32_t*>(sw) : *sw;
-        const uint32_t sw1 = FP4 ? *reinterpret_cast<const uint32_t*>(sw + 8 * scale_bytes) : sw[8];
+        using ScalePacket = typename std::conditional<FP4, uint32_t, uint8_t>::type;
+        const auto* scale0 = reinterpret_cast<const ScalePacket*>(sw);
+        const auto* scale1 = reinterpret_cast<const ScalePacket*>(sw + 8 * scale_bytes);
+        // Stream the scale packets along with weights for the longer
+        // fused gate/up projection.
+        const uint32_t sw0 = Stream && SwiGlu ? __ldcs(scale0) : *scale0;
+        const uint32_t sw1 = Stream && SwiGlu ? __ldcs(scale1) : *scale1;
         #pragma unroll
         for (unsigned part = 0; part < step / 16; ++part) {
             const unsigned source = (part % 2) * 2;
@@ -332,10 +376,27 @@ __device__ void project_bf16(
             }
             const unsigned pair_shift = FP4 ? quad_lane * 8 : (quad_lane % 2) * 16;
             const unsigned b = t * (step / 2) + part * 8 + quad_lane;
-            const uint32_t w_lo0 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(lo0, pair_shift, s0, outer);
-            const uint32_t w_lo1 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(lo1, pair_shift, s1, outer);
-            const uint32_t w_hi0 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(hi0, pair_shift, s0, outer);
-            const uint32_t w_hi1 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(hi1, pair_shift, s1, outer);
+            uint32_t w_lo0;
+            uint32_t w_lo1;
+            uint32_t w_hi0;
+            uint32_t w_hi1;
+            if constexpr (FP4 && !grouped) {
+                // Convert both E4M3 scale codes together, then broadcast each half.
+                const uint16_t code0 = (sw0 >> (8 * part)) & 255u;
+                const uint16_t code1 = (sw1 >> (8 * part)) & 255u;
+                const __half2 decoded = static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(code0 | code1 << 8, __NV_E4M3));
+                const __half2 h0 = __half2half2(__low2half(decoded));
+                const __half2 h1 = __half2half2(__high2half(decoded));
+                w_lo0 = dequantized_fp4_scaled_half_pair(lo0, pair_shift, h0, outer);
+                w_lo1 = dequantized_fp4_scaled_half_pair(lo1, pair_shift, h1, outer);
+                w_hi0 = dequantized_fp4_scaled_half_pair(hi0, pair_shift, h0, outer);
+                w_hi1 = dequantized_fp4_scaled_half_pair(hi1, pair_shift, h1, outer);
+            } else {
+                w_lo0 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(lo0, pair_shift, s0, outer);
+                w_lo1 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(lo1, pair_shift, s1, outer);
+                w_hi0 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(hi0, pair_shift, s0, outer);
+                w_hi1 = dequantized_bf16_pair<FP4, grouped || SwiGlu>(hi1, pair_shift, s1, outer);
+            }
             #pragma unroll
             for (unsigned i = 0; i < route_matrices; ++i) {
                 bf16_mma(sum[i], w_lo0, w_lo1, w_hi0, w_hi1, a[i][b], a[i][b + 4]);
@@ -457,6 +518,115 @@ extern "C" __global__ void antfly_quantize_bf16_tokens_e2m1_e4m3_routes_sm120(
         outer[row] = expert < expert_count ? (maximum * weight_amax[expert]) *
             __frcp_rn(1536.0f * *weight_denominator) : 0.0f;
     }
+}
+
+namespace {
+
+// Four lanes encode a 16-element block. The tree matches the scalar candidate.
+constexpr unsigned quant_lanes = 4;
+
+__device__ float nvfp4_quad_candidate(
+    uint32_t& packed, const float (&input)[4], float inverse, float scale, float outer
+) {
+    uint8_t bytes[2];
+    float error = antfly_nvfp4::quantize_e2m1_candidate<true, 4>(bytes, input, inverse, scale, outer);
+    error += __shfl_xor_sync(0xffffffffu, error, 1, quant_lanes);
+    error += __shfl_xor_sync(0xffffffffu, error, 2, quant_lanes);
+    packed = uint32_t(bytes[0]) | (uint32_t(bytes[1]) << 8);
+    return error;
+}
+
+template<unsigned Width, unsigned Repeat>
+__device__ void quantize_nvfp4_compact(
+    uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
+    const uint32_t* ids, const float* weight_amax, const float* weight_denominator,
+    unsigned expert_count
+) {
+    constexpr unsigned threads = 128;
+    constexpr unsigned groups = Width / 16;
+    constexpr unsigned group_stride = threads / quant_lanes;
+    constexpr unsigned slots = (groups + group_stride - 1) / group_stride;
+    constexpr unsigned features = 16 / quant_lanes;
+    const unsigned row = blockIdx.x;
+    const unsigned tid = threadIdx.x;
+    const unsigned lane = tid % warp_size;
+    const unsigned sublane = lane % quant_lanes;
+    const auto* source = input + size_t(row) * Width;
+    __shared__ float warp_maxima[threads / warp_size];
+    float rows[slots][features], blocks[slots];
+    float maximum = 0.0f;
+
+    #pragma unroll
+    for (unsigned i = 0; i < slots; ++i) {
+        const unsigned group = tid / quant_lanes + i * group_stride;
+        float block_max = 0.0f;
+        #pragma unroll
+        for (unsigned j = 0; j < features; ++j) {
+            const unsigned index = group * 16 + sublane * features + j;
+            rows[i][j] = group < groups ? __bfloat162float(source[index]) : 0.0f;
+            block_max = fmaxf(block_max, fabsf(rows[i][j]));
+        }
+        blocks[i] = block_max;
+        maximum = fmaxf(maximum, block_max);
+    }
+    maximum = antfly_row_warp_max(maximum);
+    if (lane == 0) warp_maxima[tid / warp_size] = maximum;
+    __syncthreads();
+    maximum = antfly_row_warp_max(lane < threads / warp_size ? warp_maxima[lane] : 0.0f);
+    maximum = __shfl_sync(0xffffffffu, maximum, 0);
+    const float encoder = fminf(__fdiv_rn(1536.0f, maximum), FLT_MAX);
+    const float decoder = __frcp_rn(encoder);
+    const float row_outer = maximum * (1.0f / 1536.0f);
+    #pragma unroll
+    for (unsigned i = 0; i < slots; ++i) {
+        const unsigned group = tid / quant_lanes + i * group_stride;
+        float block_max = blocks[i];
+        #pragma unroll
+        for (unsigned stride = quant_lanes / 2; stride != 0; stride /= 2)
+            block_max = fmaxf(block_max, __shfl_xor_sync(0xffffffffu, block_max, stride, quant_lanes));
+        const uint8_t code6 = __nv_cvt_float_to_fp8(fminf(block_max * (encoder * (1.0f / 6.0f)), 448.0f), __NV_SATFINITE, __NV_E4M3);
+        const uint8_t code4 = __nv_cvt_float_to_fp8(fminf(block_max * (encoder * 0.25f), 448.0f), __NV_SATFINITE, __NV_E4M3);
+        const uint16_t codes = uint16_t(code6) | (uint16_t(code4) << 8);
+        const float2 scale = __half22float2(static_cast<__half2>(__nv_cvt_fp8x2_to_halfraw2(codes, __NV_E4M3)));
+        uint32_t v6, v4;
+        const float error6 = nvfp4_quad_candidate(v6, rows[i], fminf(__frcp_rn(scale.x * decoder), FLT_MAX), scale.x, row_outer);
+        const float error4 = nvfp4_quad_candidate(v4, rows[i], fminf(__frcp_rn(scale.y * decoder), FLT_MAX), scale.y, row_outer);
+        const bool choose4 = error4 < error6;
+        const uint32_t fragment = choose4 ? v4 : v6;
+        uint64_t packed = 0;
+        #pragma unroll
+        for (unsigned j = 0; j < quant_lanes; ++j)
+            packed |= uint64_t(__shfl_sync(0xffffffffu, fragment, j, quant_lanes)) << (j * features * 4);
+        if (sublane == 0 && group < groups) {
+            const size_t index = size_t(row) * groups + group;
+            reinterpret_cast<uint64_t*>(values)[index] = packed;
+            scales[index] = choose4 ? code4 : code6;
+        }
+    }
+    // Each route retains its own expert-dependent outer scale.
+    if (tid < Repeat) {
+        const size_t routed = size_t(row) * Repeat + tid;
+        const unsigned expert = ids[routed];
+        outer[routed] = expert < expert_count ? (maximum * weight_amax[expert]) * __frcp_rn(1536.0f * *weight_denominator) : 0.0f;
+    }
+}
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(128)
+void antfly_quantize_bf16_w2304_e2m1_e4m3_compact8_sm120(
+    uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
+    const uint32_t* ids, const float* weight_amax, const float* weight_denominator, unsigned experts
+) {
+    quantize_nvfp4_compact<2304, 8>(values, scales, outer, input, ids, weight_amax, weight_denominator, experts);
+}
+
+extern "C" __global__ __launch_bounds__(128)
+void antfly_quantize_bf16_w1152_e2m1_e4m3_quad_sm120(
+    uint8_t* values, uint8_t* scales, float* outer, const __nv_bfloat16* input,
+    const uint32_t* ids, const float* weight_amax, const float* weight_denominator, unsigned experts
+) {
+    quantize_nvfp4_compact<1152, 1>(values, scales, outer, input, ids, weight_amax, weight_denominator, experts);
 }
 
 extern "C" __global__ void antfly_weighted_swiglu_1152_e2m1_e4m3_sm120(
@@ -620,6 +790,38 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_swiglu_m16n8k16_sm
 ) {
     project_bf16<false, 0, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat,
                                nullptr, nullptr, route_weights, gate_cap, up_cap);
+}
+
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_m16n8k16_sm120(
+    __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
+    const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
+) {
+    project_bf16<true, 0, false, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
+}
+
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_m16n8k16_sm120(
+    __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
+    const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat
+) {
+    project_bf16<false, 0, false, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat);
+}
+
+extern "C" __global__ void antfly_routed_e2m1_e4m3_bf16_input_stream_swiglu_m16n8k16_sm120(
+    __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
+    const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
+    const float* route_weights, float gate_cap, float up_cap
+) {
+    project_bf16<true, 0, true, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat,
+                                     nullptr, nullptr, route_weights, gate_cap, up_cap);
+}
+
+extern "C" __global__ void antfly_routed_e4m3_e8m0_bf16_input_stream_swiglu_m16n8k16_sm120(
+    __nv_bfloat16* out, const uint32_t* a, const uint4* w, const uint8_t* ws, const uint32_t* ids,
+    const float* amax, const float* denominator, uint32_t k, uint32_t n, uint32_t experts, uint32_t repeat,
+    const float* route_weights, float gate_cap, float up_cap
+) {
+    project_bf16<false, 0, true, true>(out, a, w, ws, ids, amax, denominator, k, n, experts, repeat,
+                                      nullptr, nullptr, route_weights, gate_cap, up_cap);
 }
 
 template<unsigned RouteLimit, typename Index = unsigned, unsigned Routes = routes_per_group, unsigned Warps = 8>
@@ -829,6 +1031,16 @@ extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols32_k32_bf16_sm12
     project_quantized_group<false, routes_per_large_group, 2>(out, a, as, w, ws, groups, row_outer, k, n, experts, count);
 }
 
+extern "C" __global__ void antfly_routed_e4m3_e8m0_routes64_cols48_compact8_swiglu_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint8_t* as,
+    const uint8_t* weights, const uint8_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
+    const float* route_weights, float gate_cap, float up_cap
+) {
+    project_quantized_group<false, routes_per_large_group, 3, true>(
+        output, act, as, weights, ws, groups, scale, k, n, experts, count, route_weights, gate_cap, up_cap);
+}
+
 namespace {
 
 struct Nvfp4ExpertTile {
@@ -845,6 +1057,7 @@ __device__ void prefetch_fragment16(uint4* target, const uint4* source, bool val
         :: "r"(offset), "l"(source), "r"(size) : "memory");
 }
 
+template<unsigned RouteRepeat>
 __device__ void prefetch_nvfp4_expert_tile(
     Nvfp4ExpertTile& stage, const LargeRouteGroup& group,
     const uint8_t* act, const uint32_t* as, const uint4* w, const uint32_t* ws,
@@ -862,23 +1075,22 @@ __device__ void prefetch_nvfp4_expert_tile(
         const unsigned slot = tid / 2;
         const unsigned row = group.rows[slot];
         const bool valid = row != UINT32_MAX;
-        const size_t index = valid ? size_t(row) * tiles + t : 0;
+        const size_t index = valid ? size_t(row / RouteRepeat) * tiles + t : 0;
         prefetch_fragment16(&stage.activation[slot][tid % 2], reinterpret_cast<const uint4*>(act) + index * 2 + tid % 2, valid);
         if ((tid & 1) == 0) stage.activation_scale[slot] = valid ? as[index] : 0;
     }
     asm volatile("cp.async.commit_group;" ::: "memory");
 }
 
-} // namespace
-
 // Double-buffer a 64-column expert tile. Each warp keeps the full K sum for
 // its 32 routed activations. The split-K program remains available to callers
 // requiring its F32 summation order.
-extern "C" __global__ __launch_bounds__(256)
-void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
+template<bool SwiGlu, unsigned GroupBand>
+__device__ __forceinline__ void project_nvfp4_expert_tile(
     __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
     const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
-    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
+    const float* route_weights = nullptr, float gate_cap = 0.0f, float up_cap = 0.0f
 ) {
     constexpr unsigned warps = 8;
     constexpr unsigned panel_rows = routes_per_large_group / 2;
@@ -890,22 +1102,26 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
     const unsigned side = lane % 4;
     const unsigned first = warp / 4 * panel_rows;
     const unsigned tile_col = warp % 4;
-    if (blockIdx.y >= *count) return;
-    const auto& group = groups[blockIdx.y];
+    // Put output tiles for nearby route groups adjacent to reuse expert weights.
+    const unsigned linear = (blockIdx.y % GroupBand) * gridDim.x + blockIdx.x;
+    const unsigned group_index = (blockIdx.y / GroupBand) * GroupBand + linear % GroupBand;
+    const unsigned column_tile = linear / GroupBand;
+    if (group_index >= *count) return;
+    const auto& group = groups[group_index];
     const unsigned expert = group.expert;
     __shared__ Nvfp4ExpertTile stages[2];
     __shared__ __align__(16) __nv_bfloat16 published[routes_per_large_group][64];
     float sums[panels][4] = {};
     if (expert < experts) {
         const unsigned tiles = k / 64;
-        const size_t base = (size_t(expert) * (n / 16) + blockIdx.x * 4) * tiles;
+        const size_t base = (size_t(expert) * (n / 16) + column_tile * 4) * tiles;
         const uint4* w = reinterpret_cast<const uint4*>(weights) + base * warp_size;
         const uint32_t* s = ws + base * output_tile;
-        prefetch_nvfp4_expert_tile(stages[0], group, act, as, w, s, tiles, 0);
+        prefetch_nvfp4_expert_tile<SwiGlu ? 8 : 1>(stages[0], group, act, as, w, s, tiles, 0);
         unsigned buffer = 0;
         for (unsigned t = 0; t < tiles; ++t) {
             if (t + 1 < tiles) {
-                prefetch_nvfp4_expert_tile(stages[buffer ^ 1], group, act, as, w, s, tiles, t + 1);
+                prefetch_nvfp4_expert_tile<SwiGlu ? 8 : 1>(stages[buffer ^ 1], group, act, as, w, s, tiles, t + 1);
                 asm volatile("cp.async.wait_group 1;" ::: "memory");
             } else {
                 asm volatile("cp.async.wait_group 0;" ::: "memory");
@@ -938,10 +1154,61 @@ void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
         }
     }
     __syncthreads();
-    for (unsigned i = tid * 8; i < routes_per_large_group * 64; i += warps * warp_size * 8) {
-        const unsigned row = group.rows[i / 64];
-        if (row == UINT32_MAX) continue;
-        auto* dst = reinterpret_cast<uint4*>(output + size_t(row) * n + blockIdx.x * 64u + i % 64);
-        *dst = *reinterpret_cast<const uint4*>(&published[i / 64][i % 64]);
+    if constexpr (SwiGlu) {
+        // The two projection values have already rounded to BF16 in published.
+        // Keep that precision boundary and store only the weighted activation.
+        for (unsigned i = tid * 4; i < routes_per_large_group * 32; i += warps * warp_size * 4) {
+            const unsigned slot = i / 32;
+            const unsigned column = i % 32;
+            const unsigned row = group.rows[slot];
+            if (row == UINT32_MAX) continue;
+            const float routing = route_weights[row];
+            __align__(8) __nv_bfloat16 values[4];
+            #pragma unroll
+            for (unsigned j = 0; j < 4; ++j) {
+                const unsigned pair = (column + j) * 2;
+                values[j] = antfly_routed_swiglu::weighted(published[slot][pair], published[slot][pair + 1],
+                                                          routing, gate_cap, up_cap);
+            }
+            auto* dst = reinterpret_cast<uint2*>(output + size_t(row) * (n / 2) + column_tile * 32u + column);
+            *dst = *reinterpret_cast<const uint2*>(values);
+        }
+    } else {
+        for (unsigned i = tid * 8; i < routes_per_large_group * 64; i += warps * warp_size * 8) {
+            const unsigned row = group.rows[i / 64];
+            if (row == UINT32_MAX) continue;
+            auto* dst = reinterpret_cast<uint4*>(output + size_t(row) * n + column_tile * 64u + i % 64);
+            *dst = *reinterpret_cast<const uint4*>(&published[i / 64][i % 64]);
+        }
     }
+}
+} // namespace
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_routed_e2m1_e4m3_routes64_cols64_pipelined_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
+) {
+    project_nvfp4_expert_tile<false, 1>(output, act, as, weights, ws, groups, scale, k, n, experts, count);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_routed_e2m1_e4m3_routes64_cols64_band16_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count
+) {
+    project_nvfp4_expert_tile<false, 16>(output, act, as, weights, ws, groups, scale, k, n, experts, count);
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void antfly_routed_e2m1_e4m3_routes64_cols64_compact8_swiglu_bf16_sm120(
+    __nv_bfloat16* output, const uint8_t* act, const uint32_t* as,
+    const uint8_t* weights, const uint32_t* ws, const LargeRouteGroup* groups,
+    const float* scale, uint32_t k, uint32_t n, uint32_t experts, const uint32_t* count,
+    const float* route_weights, float gate_cap, float up_cap
+) {
+    project_nvfp4_expert_tile<true, 8>(output, act, as, weights, ws, groups, scale, k, n, experts, count,
+                                    route_weights, gate_cap, up_cap);
 }
