@@ -36,6 +36,40 @@ multiple filters as a union. `-Druntime-test-filter=true` deliberately compiles 
 expensive. Require named cases and nonzero runtime matches; declaration-wrapper
 checks alone do not establish numerical or policy coverage.
 
+### LightOnOCR-3-0.8B single-page parity
+
+The full-resolution EFTA00000830 page distinguishes two CUDA decoder prefill
+routes. Render at 150 DPI using PDF-declared sampling. The 1801 × 1278 PNG's
+SHA-256 is `f9e23875d7cf9568f89e1b5d2ef684657ef06f76f09d9d442545b583d7ee3ea0`.
+Use checkpoint `36d8636925327c671bd8e479c517a004f7566bd9` and compare the
+entire greedy output with `EFTA00000830`. The Transformers BF16 reference
+selected the first token `E` over its runner-up by 0.125 logit. The former
+automatic CUDA tensor-core prefill selected that runner-up and the document
+read reached its output cap. Lossless re-encoding the page reproduced the
+failure. Changing only the CUDA prefill profile recovered the reference text.
+
+Two successive native HTTP reads per backend used the same PNG, default OCR
+prompt and 32-token output limit. All six reads returned the exact identifier
+with 2,254 prompt and 10 completion tokens. Times include HTTP and page
+processing. The first read also includes model loading.
+
+| Backend | Host | First read | Second read |
+| --- | --- | ---: | ---: |
+| Native CPU | DGX Spark | 46.76 s | 39.84 s |
+| CUDA, cooperative prefill | DGX Spark GB10 | 4.40 s | 1.87 s |
+| Metal | Apple M4 Max, 36 GiB | 6.83 s | 1.56 s |
+
+In a separate single-output-token comparison on the Spark, median warm
+request time was 1.773 s with cooperative prefill and 1.251 s with the former
+tensor-core route. The faster route produced the wrong first token. These
+measurements cover one page and one stream. L4/A100 throughput and corpus-wide
+accuracy require separate measurements.
+
+For the opt-in `LightOnOCR3 real checkpoint transcribes the invoice fixture`
+test, set `ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR`, `ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH`
+and `ANTFLY_TEST_LIGHTONOCR3_EXPECTED_TEXT` to assert exact output with a
+locally available checkpoint and page.
+
 ## Reader execution and completeness
 
 1. Run the placement, recurrent numerical oracle, ownership, and admission
