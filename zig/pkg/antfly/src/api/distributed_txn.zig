@@ -1286,7 +1286,14 @@ test "distributed txn local participant prepare preserves the guarded catalog ro
 
 pub const ExecuteResult = contract.ExecuteResult;
 
+/// The routed owner can materialize authority votes after the source phase.
+pub const DagVotePlanner = struct {
+    ptr: *anyopaque,
+    plan: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, db_mod.types.DagDomainPrepare) anyerror!db_mod.types.DagDomainPrepare,
+};
+
 pub const ExecuteOptions = struct {
+    dag_vote_planner: ?DagVotePlanner = null,
     external_deadline_ns: ?u64 = null,
     completion: ?@import("completion_admission.zig").Coordinator = null,
     completion_context: @import("antfly_local_sources").api_operation.RequestContext = .{},
@@ -2686,6 +2693,7 @@ fn executeMultiTableCommitOnce(
     trace_writer: ?tracing.AntflyTraceWriter,
     options: ExecuteOptions,
 ) !CommitOutcome {
+    if (options.dag_vote_planner != null and options.completion != null) return error.InvalidTxnRequest;
     for (tables) |table| if (table.document_revision_handoffs.len != 0) return error.ExternalTransactionDecisionRequired;
     var participants: std.ArrayListUnmanaged(ParticipantTxn) = .empty;
     defer {
@@ -3498,18 +3506,37 @@ const PrepareFanoutTask = struct {
         participant: *const ParticipantTxn,
         txn_id: db_mod.types.TxnId,
         slot: *ParticipantFanoutSlot,
+        planner: ?DagVotePlanner,
     ) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
         const alloc = arena.allocator();
+        var request = participant.intentRequest();
+        if (planner) |port| if (request.dag_domains.len != 0) {
+            request.dag_domains = planVotes(alloc, port, participant, txn_id) catch |err| {
+                slot.err = err;
+                return;
+            };
+        };
         worker.prepareGroup(alloc, participant.group_id, participant.table_name, .{
             .route_fence = participant.route_fence,
             .txn_id = txn_id,
             .topology_epoch = participant.topology_epoch,
-            .req = participant.intentRequest(),
+            .req = request,
         }) catch |err| {
             slot.err = err;
         };
+    }
+
+    fn planVotes(alloc: std.mem.Allocator, planner: DagVotePlanner, participant: *const ParticipantTxn, txn_id: db_mod.types.TxnId) ![]db_mod.types.DagDomainPrepare {
+        const fence = participant.route_fence orelse return error.CatalogRouteFenceRequired;
+        const votes = try alloc.alloc(db_mod.types.DagDomainPrepare, participant.dag_domains.len);
+        for (participant.dag_domains, votes) |template, *vote| {
+            vote.* = try planner.plan(planner.ptr, alloc, participant.table_name, fence, txn_id, template);
+            if (!std.mem.eql(u8, &vote.domain, &template.domain) or !std.mem.eql(u8, &vote.attempt.transaction, &txn_id))
+                return error.GraphConstraintAttemptConflict;
+        }
+        return votes;
     }
 };
 
@@ -3538,14 +3565,14 @@ fn runPrepareFanout(
                 var group: std.Io.Group = .init;
                 for (start..end) |i| {
                     if ((participants[i].dag_domains.len != 0) != authority_phase) continue;
-                    group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i] }) catch
-                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+                    group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner }) catch
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner);
                 }
                 awaitFanout(&group, io);
             } else {
                 for (start..end) |i| {
                     if ((participants[i].dag_domains.len != 0) == authority_phase)
-                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i], options.dag_vote_planner);
                 }
             }
             if (firstFanoutError(slots[start..end]) != null) return;

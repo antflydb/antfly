@@ -16369,6 +16369,28 @@ pub const DataServer = struct {
         return source;
     }
 
+    pub const DagVotePlanning = struct {
+        server: *DataServer,
+        table: []const u8,
+        source_routes: []const DagActivationRoute,
+        cancellation: antfly.db.types.CancellationToken = .none,
+
+        pub fn planner(self_plan: *@This()) @import("../api/distributed_txn.zig").DagVotePlanner {
+            return .{ .ptr = self_plan, .plan = plan };
+        }
+
+        fn plan(ptr: *anyopaque, scratch: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, template: antfly.db.types.DagDomainPrepare) !antfly.db.types.DagDomainPrepare {
+            const self_plan: *@This() = @ptrCast(@alignCast(ptr));
+            if (!std.mem.eql(u8, table, self_plan.table)) return error.TopologyChanged;
+            const identity = fence.route.identity_namespace;
+            var namespace: [24]u8 = undefined;
+            std.mem.writeInt(u64, namespace[0..8], identity.table_id, .big);
+            std.mem.writeInt(u64, namespace[8..16], identity.shard_id, .big);
+            std.mem.writeInt(u64, namespace[16..24], identity.range_id, .big);
+            return self_plan.server.planDagAuthorityVote(scratch, table, .{ .namespace = namespace, .fence = fence }, template.domain, transaction, self_plan.source_routes, self_plan.cancellation);
+        }
+    };
+
     /// Build an authority vote from the complete source roster frozen by the
     /// coordinator. The returned vote borrows the caller's preparation arena.
     pub fn planDagAuthorityVote(
@@ -52434,6 +52456,9 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
+            var planning: DataServer.DagVotePlanning = .{ .server = &server, .table = "docs", .source_routes = &.{} };
+            const planner = planning.planner();
+            try std.testing.expectError(error.TopologyChanged, planner.plan(planner.ptr, std.testing.allocator, "other", undefined, @splat(4), undefined));
             try std.testing.expectError(error.InvalidDagMutation, server.planDagAuthorityVote(
                 std.testing.allocator,
                 "docs",
