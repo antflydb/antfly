@@ -6769,6 +6769,7 @@ pub const CudaCompute = struct {
     lighton_cuda_burst_max_width: u64 = 0,
     lighton_activation: @import("bf16_fusions.zig").Module = .{},
     lighton_fused_ffn_calls: usize = 0,
+    lighton_dense_gate_observed: [2][2]u32 = @splat(@splat(0)),
     ocr_pinned_inputs_enabled: bool = false,
     ocr_pinned_input: @import("pinned_input_arena.zig").Arena = .{},
     ocr_pinned_input_uploads: usize = 0,
@@ -17028,6 +17029,17 @@ fn lightOnFfnBf16Down(self: *CudaCompute, sources: LightOnActivationSources, dow
     return output.intoTensor();
 }
 
+fn observeDenseFfnGateUp(self: *CudaCompute, rows: usize, hidden: usize, intermediate: usize, joined: bool) void {
+    if (rows == 0 or rows > 16 or hidden != 1024 or intermediate != 3584) return;
+    const capture = self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active;
+    const seen = &self.lighton_dense_gate_observed[@intFromBool(capture)][@intFromBool(joined)];
+    const mask = @as(u32, 1) << @intCast(rows);
+    if (seen.* & mask != 0) return;
+    seen.* |= mask;
+    if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+        std.debug.print("LIGHTONOCR3 cuda_dense_gate_up_rows={d} joined={d} capture={d}\n", .{ rows, @intFromBool(joined), @intFromBool(capture) });
+}
+
 // Both storage policies use the same original RMS/GEMM/activation sequence.
 fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockRequest, input: *const CudaTensor, norm: *const CudaTensor, weights: [3]*const CudaTensor, normalized: buffer_mod.DeviceBuffer, projections: buffer_mod.DeviceBuffer, up_offset: usize, workspace: ?buffer_mod.DeviceBuffer) !LightOnActivationSources {
     const rows = request.rows;
@@ -17056,11 +17068,13 @@ fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockR
         try plan.submit(self);
         self.stats.bf16_cublaslt_linear_calls += 1;
         self.lighton_fused_ffn_calls += 1;
+        observeDenseFfnGateUp(self, rows, hidden, intermediate, true);
         return .{ .joined = projections };
     }
     if (!try runCublasLtBf16Matmul(self, gate, normalized, weights[0].buffer, current_workspace, rows, hidden, intermediate) or
         !try runCublasLtBf16Matmul(self, up, normalized, weights[1].buffer, current_workspace, rows, hidden, intermediate)) return error.CublasLtError;
     self.stats.bf16_cublaslt_linear_calls += 2;
+    observeDenseFfnGateUp(self, rows, hidden, intermediate, false);
     return .{ .separate = .{ .gate = gate, .up = up } };
 }
 
