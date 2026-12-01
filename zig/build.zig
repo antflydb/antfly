@@ -688,6 +688,19 @@ pub fn create(b: *std.Build) ?Artifacts {
     const webp_bench = image_build.addWebpBenchmark(b, b.path("lib/image"), target);
     b.step("lib-image-webp-bench", "Build the bounded WebP decode batch benchmark").dependOn(&b.addInstallArtifact(webp_bench, .{}).step);
 
+    // libwebp is an optional qualification dependency of this executable only.
+    const codec_module = b.createModule(.{
+        .root_source_file = b.path("lib/image/src/ocr_encode_bench.zig"),
+        .target = target,
+        .optimize = .fast,
+        .link_libc = true,
+    });
+    codec_module.addImport("antfly_image", image_build.createModule(b, b.path("lib/image"), target, .fast, hash_bench_mod));
+    codec_module.addCSourceFile(.{ .file = b.path("lib/image/src/ocr_webp_bench.c") });
+    codec_module.linkSystemLibrary("webp", .{ .use_pkg_config = .force });
+    const codec_bench = b.addExecutable(.{ .name = "ocr-encode-bench", .root_module = codec_module });
+    b.step("ocr-encode-bench", "Compare raster encoders for OCR transport (requires libwebp)").dependOn(&b.addInstallArtifact(codec_bench, .{}).step);
+
     const pdf_bench_optimize = b.option(std.lang.Optimize, "pdf-optimize", "Optimization for the isolated PDF executable") orelse .fast;
     const pdf_bench_hash = if (pdf_bench_optimize == .fast) hash_bench_mod else if (pdf_bench_optimize == optimize) hash_mod else b.createModule(.{
         .root_source_file = b.path("lib/hash/src/mod.zig"),
