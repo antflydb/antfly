@@ -20,7 +20,30 @@ const std = @import("std");
 pub const Coverage = struct {
     failed: bool = false,
     retryable: bool = false,
+    retry_error: anyerror = error.ReadTransientFailure,
 };
+
+/// Unit warnings may include remediation after the error code. Never use
+/// diagnostic prose as the identity stored in a retry ticket or repair issue.
+pub fn unitFailureCode(message: []const u8) []const u8 {
+    const delimiter = " failed: ";
+    const name = if (std.mem.indexOf(u8, message, delimiter)) |at| message[at + delimiter.len ..] else message;
+    return name[0 .. std.mem.indexOfScalar(u8, name, ';') orelse name.len];
+}
+
+pub fn isUnitFailureCode(name: []const u8) bool {
+    if (name.len == 0 or name.len > 96 or !std.ascii.isAlphabetic(name[0])) return false;
+    for (name[1..]) |byte| if (!std.ascii.isAlphanumeric(byte) and byte != '_') return false;
+    return true;
+}
+
+// Only reproduce known request-owned retry errors from durable input.
+// Unknown codes retain the ordinary bounded request retry policy.
+pub fn retryErrorForName(name: []const u8) anyerror {
+    inline for (.{ error.RenderWorkerMemoryLimitExceeded, error.RenderBatchAdmissionExceeded, error.PdfRenderTimeout, error.RemoteCapabilityDiscoveryTransient, error.RemoteCapabilitySelectorAbsent, error.InferenceTransportUnavailable, error.InferenceUpstreamRateLimited, error.ReadTransientFailure }) |err|
+        if (std.mem.eql(u8, name, @errorName(err))) return err;
+    return error.ReadTransientFailure;
+}
 
 // Decode only the completion header. Unknown child ranges, merge operations
 // and retained unit bodies are skipped by the typed streaming JSON parser.
@@ -38,8 +61,9 @@ const ManifestHeader = struct {
     retryable_incomplete_unit_count: u64 = 0,
     ocr_failed_count: u64 = 0,
     ocr_retryable_failed_count: u64 = 0,
+    retryable_unit_error: ?[]const u8 = null,
     ocr_failed_page_numbers: []const u64 = &.{},
-    ocr_failure_details: []const struct { retryable: bool = false } = &.{},
+    ocr_failure_details: []const struct { retryable: bool = false, error_code: ?[]const u8 = null, error_message: ?[]const u8 = null } = &.{},
 
     fn coverage(self: @This()) Coverage {
         var value: Coverage = .{
@@ -49,7 +73,13 @@ const ManifestHeader = struct {
                 self.ocr_failed_page_numbers.len != 0 or self.ocr_failure_details.len != 0,
             .retryable = self.retryable_incomplete_unit_count != 0 or self.ocr_retryable_failed_count != 0,
         };
-        for (self.ocr_failure_details) |detail| value.retryable = value.retryable or detail.retryable;
+        for (self.ocr_failure_details) |detail| {
+            if (!detail.retryable) continue;
+            value.retryable = true;
+            value.retry_error = retryErrorForName(detail.error_code orelse unitFailureCode(detail.error_message orelse ""));
+            break;
+        }
+        if (self.retryable_unit_error) |name| value.retry_error = retryErrorForName(name);
         return value;
     }
 
@@ -249,4 +279,18 @@ test "retained OCR backfill requires complete matching pre-table state" {
     try std.testing.expect(try retainedOcrRoute(a, pending, manifest, "file-and-recipe") == null);
     try std.testing.expect(try retainedOcrRoute(a, state, manifest, "changed-source") == null);
     try std.testing.expect(try retainedOcrRoute(a, state, "{}", "file-and-recipe") == null);
+}
+
+test "retry reporting preserves the selected retryable failure independently of terminal windows" {
+    const a = std.testing.allocator;
+    const mixed = try inspect(a,
+        \\{"ocr_failure_details":[{"retryable":false,"error_message":"ocr_text failed: RenderedPageOutputTooLarge; inspect render policy"},{"retryable":true,"error_message":"ocr_text failed: RenderWorkerMemoryLimitExceeded"}]}
+    );
+    try std.testing.expectEqual(error.RenderWorkerMemoryLimitExceeded, mixed.retry_error);
+    const unsampled = try inspect(a,
+        \\{"retryable_incomplete_unit_count":1,"retryable_unit_error":"RemoteCapabilitySelectorAbsent"}
+    );
+    try std.testing.expectEqual(error.RemoteCapabilitySelectorAbsent, unsampled.retry_error);
+    try std.testing.expectEqualStrings("ReadOutputTruncated", unitFailureCode("ocr_text failed: ReadOutputTruncated; detail: retry"));
+    try std.testing.expectEqual(error.ReadTransientFailure, retryErrorForName("OutOfMemory"));
 }
