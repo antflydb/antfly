@@ -348,3 +348,13 @@ kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer
     else
         antfly_bf16_gemv_vec4<1,1>(x,wa,wa,ba,ba,ya,dims[0],dims[1],group,lane);
 }
+// native-program:entry antfly_bf16_projection_pair_split_k8
+// native-program:indent 11
+kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+    antfly_project_bf16_pair_split_k<8>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
+}
+// native-program:entry antfly_bf16_projection_pair_split_k16
+// native-program:indent 11
+kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {
+    antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);
+}

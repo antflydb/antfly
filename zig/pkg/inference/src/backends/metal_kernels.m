@@ -11475,6 +11475,30 @@ static NSString *termite_metal_shader_source(void) {
            "DB(1) DB(2) DB(3) DB(4) DB(5) DB(6) DB(7) DB(8)\n"
            "#undef DB\n"
            "#undef DS\n"
+           "template<uint Splits> inline void antfly_project_bf16_pair_split_k(\n"
+           "    device const float *x, device const ushort *w, device const float *b, device float *y,\n"
+           "    constant termite_lightonocr3_local_params &p, uint group, uint sg, uint lane, uint tid,\n"
+           "    threadgroup float *scratch) {\n"
+           "    switch(p.rows) {\n"
+           "    case 2: termite_lightonocr3_recurrent_gate_body<2,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 3: termite_lightonocr3_recurrent_gate_body<3,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 4: termite_lightonocr3_recurrent_gate_body<4,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 5: termite_lightonocr3_recurrent_gate_body<5,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 6: termite_lightonocr3_recurrent_gate_body<6,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 7: termite_lightonocr3_recurrent_gate_body<7,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    case 8: termite_lightonocr3_recurrent_gate_body<8,Splits,32,1>(x,w,b,y,p,group,sg,lane,tid,scratch); break;\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:begin projection.direct.27 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_bf16_projection_pair_split_k8(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {\n"
+           "    antfly_project_bf16_pair_split_k<8>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.27 family
+           // tile-codegen:begin projection.direct.28 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_bf16_projection_pair_split_k16(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant termite_lightonocr3_local_params &p [[buffer(7)]], uint2 group [[threadgroup_position_in_grid]], uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint tid [[thread_index_in_threadgroup]], threadgroup float *scratch [[threadgroup(0)]]) {\n"
+           "    antfly_project_bf16_pair_split_k<16>(x,group.y ? wb : wa,group.y ? bb : ba,group.y ? yb : ya,p,group.x,sg,lane,tid,scratch);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.28 family
            "template<uint B,uint SN,uint TM> inline void termite_lightonocr3_decode_body(device const float*x,device const ushort*w,device const float*b,device float*y,constant termite_lightonocr3_local_params&p,uint2 group,uint sg,uint lane){\n"
            " const uint start=group.y*B,col=((group.x*4+sg)*(32/SN)+lane/SN)*TM;\n"
            " float acc[B][TM];\n"
@@ -37395,7 +37419,7 @@ int termite_metal_decode_runtime_qwen35_core_batch_begin(termite_metal_decode_ru
     runtime->qwen35_core_batch_active = true;
     runtime->qwen35_core_batch_expected = rows;
     runtime->qwen35_core_batch_count = 0;
-    if (rows > 16) {
+    if (rows >= 8) {
         memset(runtime->qwen35_core_batch_interval_heads,0,sizeof(runtime->qwen35_core_batch_interval_heads));
         runtime->qwen35_core_batch_interval_count=0;
     }
@@ -37729,7 +37753,7 @@ int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runt
 }
 
 // An exact interval index avoids the quadratic cross-page alias scan in
-// wide batches. Each row is checked entirely before any of its ranges are
+// batches of eight or more. Each row is checked entirely before any of its ranges are
 // inserted, preserving the generic core's supported within-row aliases.
 static size_t termite_metal_qwen35_core_interval_bucket(void *buffer) {
     const uint64_t key=(uint64_t)(uintptr_t)buffer;
@@ -37769,9 +37793,9 @@ static int termite_metal_qwen35_core_collect_intervals(termite_metal_decode_runt
     }
     return 0;
 }
-int termite_metal_decode_runtime_qwen35_core_device(
+static int antfly_metal_encode_recurrent_core(
     termite_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
-    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized
+    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized, bool frame_resources_held
 ) {
     if(runtime==NULL||handles==NULL||offsets==NULL)return -1;
     if(seq==0||seq>UINT32_MAX||key_heads==0||key_heads>64||value_heads==0||value_heads>64||value_heads%key_heads!=0||dim!=128||kernel!=4)return -2;
@@ -37789,12 +37813,12 @@ int termite_metal_decode_runtime_qwen35_core_device(
         bool frame_owned=true;
         id<MTLCommandBuffer> cb=termite_metal_decode_runtime_command_buffer(runtime,__func__,&frame_owned);
         if(cb==nil)return -6;
-        if(!frame_owned)for(size_t i=0;i<15;i++)if(termite_metal_decode_runtime_retain_frame_resource(runtime,buffers[i])!=0)return -7;
+        if(!frame_owned && !frame_resources_held)for(size_t i=0;i<15;i++)if(termite_metal_decode_runtime_retain_frame_resource(runtime,buffers[i])!=0)return -7;
         struct { uint32_t seq,key_heads,value_heads,dim,kernel,initialized; } params={(uint32_t)seq,(uint32_t)key_heads,(uint32_t)value_heads,(uint32_t)dim,(uint32_t)kernel,initialized!=0};
         if (runtime->qwen35_core_batch_active) {
             const size_t row = runtime->qwen35_core_batch_count;
             if (seq != 1 || frame_owned || row >= runtime->qwen35_core_batch_expected) return -10;
-            if(runtime->qwen35_core_batch_expected>16) {
+            if(runtime->qwen35_core_batch_expected>=8) {
                 const int aliases=termite_metal_qwen35_core_collect_intervals(runtime,handles,offsets,counts);
                 if(aliases)return aliases;
             } else {
@@ -37894,6 +37918,14 @@ int termite_metal_decode_runtime_qwen35_core_device(
         if (shared_encoder) [shared endEncoding];
         return termite_metal_decode_runtime_finish_command_buffer(cb,frame_owned,-9);
     }
+}
+
+int termite_metal_decode_runtime_qwen35_core_device(
+    termite_metal_decode_runtime *runtime, void *const *handles, const size_t *offsets,
+    size_t seq, size_t key_heads, size_t value_heads, size_t dim, size_t kernel, int initialized
+) {
+    return antfly_metal_encode_recurrent_core(runtime, handles, offsets, seq, key_heads,
+        value_heads, dim, kernel, initialized, false);
 }
 
 int termite_metal_decode_runtime_apply_mrope_device(
@@ -43528,18 +43560,21 @@ int termite_metal_decode_runtime_apply_linear_multi_row_device(
     size_t output_offset
 );
 
+static bool antfly_metal_small_bf16_projection_enabled(termite_metal_decode_runtime *r) {
+    return termite_metal_lightonocr3_fast_projections(r) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_LOCAL_KERNELS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) &&
+        !termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_LIGHTONOCR3_BF16_ACTIVATIONS);
+}
 static int termite_metal_try_lightonocr3_local_projection(termite_metal_decode_runtime *r, size_t slot,
                                                           id<MTLBuffer> input, size_t input_offset,
                                                           size_t rows, size_t in, size_t out,
                                                           id<MTLBuffer> output, size_t output_offset) {
-    if (rows < 1 || rows > 8 || !termite_metal_lightonocr3_fast_projections(r) || input_offset % 16 ||
-        output_offset % 4 || r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_LOCAL_KERNELS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_BATCH_PROJECTIONS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_TILED_PROJECTIONS) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_DISABLE_LIGHTONOCR3_MPP) ||
-        termite_metal_frame_env_enabled(r, TERMITE_METAL_FRAME_LIGHTONOCR3_BF16_ACTIVATIONS))
-        return 0;
+    if (rows < 1 || rows > 8 || input_offset % 16 || output_offset % 4 ||
+        r->linear_weight_dtypes[slot] != TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 ||
+        !antfly_metal_small_bf16_projection_enabled(r)) return 0;
     const bool recurrent_gate = (in == 1024 && out == 16) || (in == 2560 && out == 32);
     if (rows == 1 && !recurrent_gate)
         return 0;
@@ -76002,21 +76037,42 @@ int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *in
 // Prepared Qwen3.5 recurrent decoder block. Slot identities and vector weights
 // are retained by the model backend; frame-safe persistent workspace replaces transient
 // tensor wrappers. Dispatches and F32 state math reuse the canonical operators.
-// A sealed, one-row block with two originally qualified one-column BF16
-// GEMVs. Both projections share the activation load where their rows overlap.
-static int antfly_metal_try_bf16_gemv_pair(
+// Preserve the two original BF16 schedules. A singleton shares activation
+// loads between unequal projections. Small split-K batches keep both complete
+// threadgroup grids and select their independent weight/output by grid plane.
+static int antfly_metal_try_bf16_projection_pair(
     termite_metal_decode_runtime *runtime, const size_t slots[2], void *input_handle,
-    size_t input_offset, size_t in, const size_t widths[2], void *const outputs[2],
+    size_t input_offset, size_t rows, size_t in, const size_t widths[2], void *const outputs[2],
     const size_t output_offsets[2]
 ) {
-    id<MTLComputePipelineState> pipeline = runtime->bf16_gemv_pair_asymmetric_pipeline;
     id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
-    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 32 ||
-        encoder == nil || widths[0] < widths[1]) return 0;
-    for (size_t i = 0; i < 2; ++i) {
-        size_t columns = 0;
-        if (termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in, widths[i], &columns) == nil ||
-            columns != 1) return 0;
+    if (encoder == nil || widths[0] < widths[1]) return 0;
+    id<MTLComputePipelineState> pipeline;
+    size_t threads = 32, scratch = 0, planes = 1;
+    uint32_t dims[4] = {(uint32_t)in, (uint32_t)widths[0], (uint32_t)widths[1], 0};
+    if (rows == 1) {
+        pipeline = runtime->bf16_gemv_pair_asymmetric_pipeline;
+        if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 32) return 0;
+        for (size_t i = 0; i < 2; ++i) {
+            size_t columns = 0;
+            if (termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in, widths[i], &columns) == nil ||
+                columns != 1) return 0;
+        }
+    } else {
+        if (rows < 2 || rows > 8 || widths[0] != widths[1] ||
+            !((in == 1024 && widths[0] == 16) || (in == 2560 && widths[0] == 32)) ||
+            input_offset % 16 || (output_offsets[0] | output_offsets[1]) % 4 ||
+            !antfly_metal_small_bf16_projection_enabled(runtime)) return 0;
+        const size_t model = in == 2560, splits = model ? 16 : 8;
+        pipeline = model ? runtime->bf16_projection_pair_split_k16_pipeline : runtime->bf16_projection_pair_split_k8_pipeline;
+        threads = splits * 32;
+        scratch = splits * 8 * sizeof(float);
+        if (!termite_metal_lightonocr3_local_pipeline_valid(runtime, runtime->lightonocr3_recurrent_gate_vectors[model][rows - 1], threads, scratch) ||
+            !termite_metal_lightonocr3_local_pipeline_valid(runtime, pipeline, threads, scratch)) return 0;
+        planes = 2;
+        dims[0] = (uint32_t)rows;
+        dims[1] = (uint32_t)in;
+        dims[2] = (uint32_t)widths[0];
     }
     // Slots, BF16 dtype, dimensions and independent carriers were validated
     // by the block. Register the joint access before encoding either output.
@@ -76026,9 +76082,14 @@ static int antfly_metal_try_bf16_gemv_pair(
         runtime->linear_bias_buffers[slots[0]], runtime->linear_bias_buffers[slots[1]],
         (__bridge id<MTLBuffer>)outputs[0], (__bridge id<MTLBuffer>)outputs[1],
     };
+    for (size_t i = 0; i < 7; ++i) {
+        if (buffers[i] == nil) return -2;
+        if (i < 5 && (buffers[i] == buffers[5] || buffers[i] == buffers[6])) return -2;
+    }
+    if (buffers[5] == buffers[6]) return -2;
     const NSUInteger offsets[7] = {input_offset, 0, 0, 0, 0, output_offsets[0], output_offsets[1]};
-    const size_t bytes[7] = {in * 4, in * widths[0] * 2, in * widths[1] * 2,
-                             widths[0] * 4, widths[1] * 4, widths[0] * 4, widths[1] * 4};
+    const size_t bytes[7] = {rows * in * 4, in * widths[0] * 2, in * widths[1] * 2,
+                             widths[0] * 4, widths[1] * 4, rows * widths[0] * 4, rows * widths[1] * 4};
     termite_metal_planned_encoder_range ranges[7];
     for (size_t i = 0; i < 7; ++i) {
         if (termite_metal_planned_range_make(buffers[i], offsets[i], bytes[i],
@@ -76038,11 +76099,11 @@ static int antfly_metal_try_bf16_gemv_pair(
         termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[5]) ||
         termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[6])) return -2;
     if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, ranges, 7, -2)) return -2;
-    const uint32_t dims[3] = {(uint32_t)in, (uint32_t)widths[0], (uint32_t)widths[1]};
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBuffers:buffers offsets:offsets withRange:NSMakeRange(0, 7)];
     [encoder setBytes:dims length:sizeof(dims) atIndex:7];
-    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(widths[0], 1, 1), MTLSizeMake(32, 1, 1));
+    if (scratch) [encoder setThreadgroupMemoryLength:scratch atIndex:0];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(widths[0], planes, 1), MTLSizeMake(threads, 1, 1));
     return 1;
 }
 
@@ -76093,15 +76154,34 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
     termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_ATTENTION);
     LIGHTON_DO(termite_metal_decode_runtime_apply_rms_norm_weight_device(runtime, input_handle, input_offset,
         norms[0], norm_offsets[0], rows, hidden, 1e-6f, buffers[0], offsets[0]));
-    int paired = rows == 1 ? antfly_metal_try_bf16_gemv_pair(runtime, slots, buffers[0], offsets[0],
-        hidden, &outs[0], &buffers[1], &offsets[1]) : 0;
+    int paired = rows == 1 ? antfly_metal_try_bf16_projection_pair(runtime, slots, buffers[0], offsets[0],
+        rows, hidden, &outs[0], &buffers[1], &offsets[1]) : 0;
     if (paired < 0) { rc = paired; goto done; }
     if (!paired) {
         LIGHTON_LINEAR(0, buffers[0], offsets[0], 1);
         LIGHTON_LINEAR(1, buffers[0], offsets[0], 2);
     }
-    LIGHTON_LINEAR(2, buffers[0], offsets[0], 3);
-    LIGHTON_LINEAR(3, buffers[0], offsets[0], 4);
+    paired = rows > 1 ? antfly_metal_try_bf16_projection_pair(runtime, &slots[2], buffers[0], offsets[0],
+        rows, hidden, &outs[2], &buffers[3], &offsets[3]) : 0;
+    if (paired < 0) { rc = paired; goto done; }
+    if (!paired) {
+        LIGHTON_LINEAR(2, buffers[0], offsets[0], 3);
+        LIGHTON_LINEAR(3, buffers[0], offsets[0], 4);
+    }
+    // Every row borrows slices of the same eight activation buffers. Pin
+    // those once and each real page state until this actual frame completes.
+    // Distinct side weights remain independently retained.
+    {
+        ANTFLY_METAL_RETIREMENT_SCOPE(runtime);
+        for (size_t i = 1; i <= 8; ++i) {
+            if (termite_metal_decode_runtime_retain_frame_resource_locked(runtime, (__bridge id)buffers[i])) { rc = -7; goto done; }
+        }
+        for (size_t row = 0; row < rows; ++row) for (size_t i = 0; i < 7; ++i) {
+            void *handle = states[row * 7 + i];
+            if (row && handle == states[i]) continue;
+            if (termite_metal_decode_runtime_retain_frame_resource_locked(runtime, (__bridge id)handle)) { rc = -7; goto done; }
+        }
+    }
     size_t core_group_rows = termite_metal_decode_runtime_lighton_recurrent_group_rows(runtime);
     for (size_t row = 1; core_group_rows > 16 && row < rows; row++)
         for (size_t weight = 3; weight < 7; weight++)
@@ -76123,7 +76203,7 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
         size_t off[15] = {offsets[1]+row*channels*4,so[3],offsets[3]+row*value_heads*4,offsets[4]+row*value_heads*4,
             so[4],so[5],so[0],so[1],so[2],offsets[5]+row*channels*4,offsets[6]+row*value_heads*8,
             offsets[7]+row*value_width*4,offsets[2]+row*value_width*4,so[6],offsets[8]+row*value_width*4};
-        LIGHTON_DO(termite_metal_decode_runtime_qwen35_core_device(runtime, handles, off, 1, 16, value_heads, 128, 4, 1));
+        LIGHTON_DO(antfly_metal_encode_recurrent_core(runtime, handles, off, 1, 16, value_heads, 128, 4, 1, true));
         if (collecting && ((row + 1) % core_group_rows == 0 || row + 1 == rows)) {
             LIGHTON_DO(termite_metal_decode_runtime_qwen35_core_batch_end(runtime));
             collecting = false;

@@ -238,6 +238,8 @@
     X(lightonocr3_norm_cached2560_pipeline, @"termite_lightonocr3_norm_cached2560", library, 190, 194, ALWAYS)
 
 #define ANTFLY_METAL_PIPELINE_GROUP_11(X) \
+    X(bf16_projection_pair_split_k8_pipeline, @"antfly_bf16_projection_pair_split_k8", library, 461, 461, ALWAYS) \
+    X(bf16_projection_pair_split_k16_pipeline, @"antfly_bf16_projection_pair_split_k16", library, 462, 462, ALWAYS) \
     X(bf16_gemv_pair_asymmetric_pipeline, @"antfly_bf16_gemv_pair_asymmetric_vec4", library, 460, 460, ALWAYS) \
     X(lightonocr3_gemv_pipeline, @"termite_lightonocr3_gemv_vec4", library, 205, 52, ALWAYS) \
     X(lightonocr3_gemv_rows2_pipeline, @"termite_lightonocr3_gemv_vec4_rows2", library, 206, 53, ALWAYS) \

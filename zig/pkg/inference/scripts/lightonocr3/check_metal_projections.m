@@ -876,7 +876,7 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             buffers[1][page][j]=packed_inputs[k];handles[1][page][j]=(__bridge void*)packed_inputs[k];offsets[1][page][j]=offset;
         }
     }
-    if(pages>16) for(size_t alias=0;alias<4;alias++) {
+    if(pages>=7) for(size_t alias=0;alias<4;alias++) {
         if(termite_metal_decode_runtime_begin_frame(r)||termite_metal_decode_runtime_qwen35_core_batch_begin(r,pages)!=1)return 67;
         if(termite_metal_decode_runtime_qwen35_core_device(r,handles[1][0],offsets[1][0],1,kh,vh,128,4,1))return 68;
         void *bad[15];size_t off[15];memcpy(bad,handles[1][1],sizeof(bad));memcpy(off,offsets[1][1],sizeof(off));
@@ -4404,7 +4404,7 @@ int main(int argc, const char **argv) {
             setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT","1",1);
             setenv("TERMITE_METAL_ENABLE_PIPELINED_DECODE_FRAME","1",1);
             setenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL","1",1);
-            const size_t pages[]={2,16,17,24,28,29,31,32,48,63,64};
+            const size_t pages[]={2,7,8,16,17,24,28,29,31,32,48,63,64};
             for(size_t heads=16;heads<=32;heads+=16)for(size_t i=0;i<sizeof(pages)/sizeof(pages[0]);i++) {
                 int rc=wide_batch_core_check(r,16,heads,pages[i]);
                 if(rc){fprintf(stderr,"WIDE_RECURRENT_FAIL pages=%zu heads=%zu rc=%d\n",pages[i],heads,rc);return rc;}

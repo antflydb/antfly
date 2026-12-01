@@ -127,6 +127,44 @@ static void qualify_projection_pair(id<MTLDevice> device, id<MTLCommandQueue> qu
         printf("{\"kind\":\"correctness\",\"case\":\"asymmetric_bf16_gemv_pair\",\"mode\":%u,\"input_width\":%u,\"pass\":true}\n", mode, dims[0]);
     }
 }
+// The dispatch adds a plane dimension to the old narrow split-K program.
+static void qualify_split_projection_pair(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                          id<MTLLibrary> original, id<MTLLibrary> candidate, unsigned mode) {
+    for (unsigned model = 0; model < 2; ++model) @autoreleasepool {
+        const unsigned splits = model ? 16 : 8, width = model ? 2560 : 1024, out = model ? 32 : 16;
+        NSString *name = [NSString stringWithFormat:@"antfly_bf16_projection_pair_split_k%u", splits];
+        id<MTLComputePipelineState> pair = [device newComputePipelineStateWithFunction:[candidate newFunctionWithName:name] error:nil];
+        require_family(pair != nil, "paired split-K pipeline");
+        id<MTLBuffer> weights[2], bias[2];
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            weights[plane] = family_buffer(device, width * out * sizeof(uint16_t));
+            bias[plane] = floats(device, out, plane ? 0.3f : -0.2f);
+            for (unsigned i = 0; i < width * out; ++i) {
+                const float w = 0.02f * sample_value(i + 43 * plane);
+                uint32_t bits;
+                memcpy(&bits, &w, sizeof(w));
+                ((uint16_t *)weights[plane].contents)[i] = bits >> 16;
+            }
+        }
+        for (unsigned rows = 2; rows <= 8; ++rows) @autoreleasepool {
+            const uint32_t dims[4] = {rows, width, out, 0};
+            NSString *single_name = [NSString stringWithFormat:@"termite_lightonocr3_recurrent_gate_%u_%u_32_1", rows, splits];
+            id<MTLComputePipelineState> single = [device newComputePipelineStateWithFunction:[original newFunctionWithName:single_name] error:nil];
+            require_family(single != nil, "original split-K pipeline");
+            id<MTLBuffer> x = floats(device, width * rows, rows % 2 ? 0.9f : -0.7f);
+            id<MTLBuffer> actual[2] = {floats(device, rows * out + 8, 13), floats(device, rows * out + 8, 17)};
+            dispatch_family(queue, pair, @[x, weights[0], weights[1], bias[0], bias[1], actual[0], actual[1]],
+                            dims, sizeof(dims), 7, MTLSizeMake(out, 2, 1), splits * 32, 1, splits * 8 * sizeof(float));
+            for (unsigned plane = 0; plane < 2; ++plane) {
+                id<MTLBuffer> expected = floats(device, rows * out + 8, plane ? 17 : 13);
+                dispatch_family(queue, single, @[x, weights[plane], bias[plane], expected], dims, sizeof(dims), 4,
+                                MTLSizeMake(out, 1, 1), splits * 32, 1, splits * 8 * sizeof(float));
+                require_family(!memcmp(expected.contents, actual[plane].contents, expected.length), "paired split-K rows and canaries");
+            }
+        }
+        printf("{\"kind\":\"correctness\",\"case\":\"paired_split_k_bf16\",\"mode\":%u,\"input_width\":%u,\"pass\":true}\n", mode, width);
+    }
+}
 static void qualify_family(id<MTLDevice>d,id<MTLCommandQueue>q,id<MTLLibrary>a,id<MTLLibrary>b,NSString*name,
     NSArray<id<MTLBuffer>>*input,const void*params,size_t size,unsigned pi,MTLSize groups,unsigned threads,
     NSIndexSet*changed,bool bench,unsigned mode,unsigned shape,unsigned scratch,NSDictionary<NSNumber*,NSData*>*references){
@@ -185,6 +223,7 @@ int main(int argc,const char**argv){@autoreleasepool{
         id<MTLLibrary>a=[d newLibraryWithSource:baseline_termite_metal_shader_source() options:o error:&error];require_family(a!=nil,"baseline library");
         id<MTLLibrary>b=[d newLibraryWithSource:termite_metal_shader_source() options:o error:&error];require_family(b!=nil,"candidate library");
         qualify_projection_pair(d, q, a, b, mode);
+        qualify_split_projection_pair(d, q, a, b, mode);
         id<MTLLibrary>ar=[d newLibraryWithSource:baseline_termite_metal_lightonocr3_recurrent_source() options:o error:&error];require_family(ar!=nil,"baseline recurrent library");
         id<MTLLibrary>br=[d newLibraryWithSource:termite_metal_gated_delta_source() options:o error:&error];require_family(br!=nil,"candidate recurrent library");
         for(unsigned shape=0;shape<4;shape++){
