@@ -2659,7 +2659,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     void *alias = (__bridge_retained void *)((__bridge id<MTLBuffer>)first);
     termite_metal_decode_runtime_release_buffer(r, first);
     termite_metal_decode_runtime_release_buffer(r, alias);
-    if (termite_metal_decode_runtime_submit_frame(r) || r->lighton_activation_bytes == 0 ||
+    if (termite_metal_decode_runtime_submit_frame(r) || r->activation_storage.bytes == 0 ||
         termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) != -2 ||
         termite_metal_lighton_activation_take(r, bytes) != NULL) return 5;
     // Encode another producer while the first frame's cache entry is fenced.
@@ -2672,7 +2672,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     void *reused = termite_metal_buffer_alloc(r, bytes, 1);
     void *distinct = termite_metal_buffer_alloc(r, bytes, 1);
     if (!distinct || distinct == reused) return 21;
-    if ((uintptr_t)reused != first_identity || r->lighton_activation_hits != 1 ||
+    if ((uintptr_t)reused != first_identity || r->activation_storage.hits != 1 ||
         termite_metal_buffer_copy(r, inflight, 0, reused, 0, bytes) ||
         termite_metal_buffer_copy(r, reused, 0, (__bridge void *)output[1], 0, bytes)) return 9;
     termite_metal_decode_runtime_release_buffer(r, inflight);
@@ -2680,9 +2680,9 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
     termite_metal_decode_runtime_release_buffer(r, distinct);
     if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 10;
     for (size_t i = 0; i < 2; i++) if (memcmp(source[i].contents, output[i].contents, bytes)) return 11;
-    if (r->lighton_activation_bytes > 65536 || r->lighton_activation_peak > 65536 ||
-        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->lighton_activation_bytes != 0) return 12;
-    for (size_t i = 0; i < 128; i++) if (r->lighton_activation_buffers[i] != nil || r->lighton_activation_fences[i] != nil) return 13;
+    if (r->activation_storage.bytes > 65536 || r->lighton_activation_peak > 65536 ||
+        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->activation_storage.bytes != 0) return 12;
+    for (size_t i = 0; i < 128; i++) if (r->activation_storage.buffers[i] != nil || r->activation_storage.fences[i] != nil) return 13;
     // Prefill stays outside the retained decode cache; cancelled buffers never
     // acquire a completed-frame lease.
     if (termite_metal_decode_runtime_set_lighton_activation_pool(r, 65536)) return 14;
@@ -2695,7 +2695,7 @@ static int activation_pool_check(termite_metal_decode_runtime *r) {
         if (mode == 0) {
             if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 17;
         } else if (termite_metal_decode_runtime_cancel_frame(r)) return 18;
-        if (r->lighton_activation_bytes != 0 || r->lighton_activation_hits != 0) return 19;
+        if (r->activation_storage.bytes != 0 || r->activation_storage.hits != 0) return 19;
     }
     if (termite_metal_decode_runtime_set_lighton_activation_pool(r, 0)) return 20;
     r->whisper_pipelined_frames = pipelined;
@@ -2727,7 +2727,7 @@ static int prefill_activation_pool_check(termite_metal_decode_runtime *r) {
     void *alias = (__bridge_retained void *)((__bridge id<MTLBuffer>)first);
     termite_metal_decode_runtime_release_buffer(r, first);
     termite_metal_decode_runtime_release_buffer(r, alias);
-    if (termite_metal_decode_runtime_submit_frame(r) || r->lighton_activation_bytes < bytes ||
+    if (termite_metal_decode_runtime_submit_frame(r) || r->activation_storage.bytes < bytes ||
         termite_metal_decode_runtime_set_lighton_prefill_activation_pool(r, 0) != -2 ||
         termite_metal_lighton_activation_take(r, bytes) != NULL) return 5;
     if (termite_metal_decode_runtime_begin_frame(r) ||
@@ -2750,18 +2750,18 @@ static int prefill_activation_pool_check(termite_metal_decode_runtime *r) {
     termite_metal_decode_runtime_release_buffer(r, distinct);
     if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 10;
     for (size_t i = 0; i < 2; i++) if (memcmp(source[i].contents, output[i].contents, bytes)) return 11;
-    if (r->lighton_activation_peak > limit || r->lighton_activation_bytes > limit ||
+    if (r->lighton_activation_peak > limit || r->activation_storage.bytes > limit ||
         r->lighton_activation_duplicate_retirements != 1 || r->lighton_activation_peak <= 8u * 1024u * 1024u) return 12;
     if (termite_metal_decode_runtime_begin_frame(r) ||
         termite_metal_decode_runtime_set_active_frame_regime(r, TERMITE_METAL_FRAME_REGIME_PREFILL)) return 13;
     void *cancelled = termite_metal_buffer_alloc(r, bytes, 1);
     if (!cancelled) return 14;
-    const size_t retained_before_cancel = r->lighton_activation_bytes;
+    const size_t retained_before_cancel = r->activation_storage.bytes;
     termite_metal_decode_runtime_release_buffer(r, cancelled);
-    if (termite_metal_decode_runtime_cancel_frame(r) || r->lighton_activation_bytes != retained_before_cancel ||
-        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->lighton_activation_bytes != 0 ||
+    if (termite_metal_decode_runtime_cancel_frame(r) || r->activation_storage.bytes != retained_before_cancel ||
+        termite_metal_decode_runtime_set_lighton_activation_pool(r, 0) || r->activation_storage.bytes != 0 ||
         r->lighton_activation_prefill) return 15;
-    for (size_t i = 0; i < 128; i++) if (r->lighton_activation_buffers[i] || r->lighton_activation_fences[i]) return 16;
+    for (size_t i = 0; i < 128; i++) if (r->activation_storage.buffers[i] || r->activation_storage.fences[i]) return 16;
     r->whisper_pipelined_frames = pipelined;
     fprintf(stderr, "prefill_activation_pool_check full_bytes=%zu two_frames=pass inflight_isolation=pass distinct_owners=pass bounds=pass cancellation=pass teardown=pass\n", bytes);
     return 0;
@@ -4294,7 +4294,9 @@ static int frame_staging_lifetime_check(void) {
             if (!zero || !output || !bias_pipeline) return 2;
             for (int frame = 0; frame < 2; frame++) {
                 if (termite_metal_decode_runtime_begin_frame(runtime)) return 3;
-                if (termite_metal_decode_runtime_ensure_host_staging_buffer(runtime, false, 8u * 1024u * 1024u)) return 4;
+                termite_metal_host_staging_slice staging;
+                if (termite_metal_decode_runtime_reserve_host_staging(runtime, 8u * 1024u * 1024u, false, &staging) ||
+                    staging.offset != 0 || staging.buffer != runtime->active_frame_host_staging_buffer) return 4;
                 size_t index = runtime->frame_host_staging_index & 1u;
                 slots[index] = runtime->active_frame_host_staging_buffer;
                 if (!slots[index]) return 5;
@@ -4329,12 +4331,14 @@ static int partial_runtime_ownership_check(void) {
     @autoreleasepool {
         termite_metal_decode_runtime *runtime = calloc(1, sizeof(*runtime));
         if (runtime == NULL) return 1;
+        antfly_metal_binding_generations_init(runtime);
         termite_metal_jit_exact_dispatch_stats_init(runtime);
         termite_metal_paged_kv_slot_leases_init(runtime);
         id pipeline = [NSObject new];
         witness = pipeline;
         runtime->q3_k_pipeline = pipeline;
-        runtime->optional_dummy_buffer = [NSObject new];
+        id dummy = [NSObject new];
+        runtime->optional_dummy_buffer = dummy;
         termite_metal_decode_runtime_destroy(runtime);
     }
     if (witness != nil) {
