@@ -2616,7 +2616,13 @@ test "Metal grouped F16 KV append preserves scalar rows, private COW targets and
     }
     std.mem.reverse(contracts.KvBatchView, &views);
     const original = views[0].kv_cache.sequence_id;
-    const shared = try storage.attachSequenceWithRetainedBlocks(storage.poolId(), storage.blockTable(original).?.blocks.items, 1);
+    // A retained prefix contains only complete pages. Materialize the
+    // second row before sharing, then truncate the writer to a partial page.
+    try storage.appendTokens(original, 1);
+    const saved_tail = storage_runtime.DeviceKvRef{ .handle = src, .byte_offset = width * 4, .byte_len = width * 4 };
+    for (0..2) |layer| try storage.writeLayerKvSuffixDevice(.{ .sequence_id = original, .layer_index = layer, .total_token_count = 2, .suffix_token_count = 1, .position_offset = 0, .num_kv_heads = 1, .head_dim = width }, saved_tail, saved_tail);
+    const shared = try storage.attachSequenceWithRetainedBlocks(storage.poolId(), storage.blockTable(original).?.blocks.items, 2);
+    _ = try storage.truncateSequence(original, 1);
     const old_id = storage.blockTable(shared).?.last().?;
     try storage.reserveTokenCapacity(original, 4);
     for (0..2) |layer| try owner.reserveSlotCapacity(owner.global_layer_slots.get(@intCast(layer)).?, 2 * (n + 3), 2, 0, width * 2, width);
@@ -2646,6 +2652,8 @@ test "Metal grouped F16 KV append preserves scalar rows, private COW targets and
         var expected: [width]f16 = undefined;
         try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, old_id * 2 * width * 2, &got, @sizeOf(@TypeOf(got))));
         for (got, input[0..width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime.termite_metal_buffer_download(raw, result, (old_id * 2 + 1) * width * 2, &got, @sizeOf(@TypeOf(got))));
+        for (got, input[width .. 2 * width]) |x, y| try std.testing.expectEqual(@as(f16, @floatCast(y)), x);
         for (views, 0..) |view, row| {
             const physical_page = storage.blockTable(view.kv_cache.sequence_id).?.last().?;
             const off = (physical_page * 2 + 1) * width * 2;

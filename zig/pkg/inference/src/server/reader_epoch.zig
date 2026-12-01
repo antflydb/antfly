@@ -2404,7 +2404,7 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
     inline for (.{ true, false }) |unpublished| {
         var peer = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 5 }, false);
         defer peer.release();
-        var increment = try factory.acquirePageResource(.{ .backend_class = .gpu, .limits = .{}, .amounts = .{ .backend_scratch_bytes = 5 } }, false);
+        var increment = try factory.acquirePageResource(.{ .backend_class = .gpu, .limits = .{}, .amounts = .{ .host_scratch_bytes = 5 } }, false);
         defer increment.release();
         factory.denied_refill = .none;
         try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, unpublished));
