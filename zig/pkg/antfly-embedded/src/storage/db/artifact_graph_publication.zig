@@ -257,6 +257,9 @@ test "ordered artifact inventory graph publication validates guards generations 
             var read = try store.beginReadTxn();
             defer read.abort();
             try std.testing.expectEqual(@as(u64, 1), (try dag.Storage.load(&read, request.domain)).revision);
+            const active = try inventory.activeDagDomains(alloc, &read, command.namespace);
+            defer alloc.free(active);
+            try std.testing.expectEqualDeep(@as([]const inventory.ActiveDagDomain, &.{.{ .id = request.domain, .owner_epoch = 1, .revision = 1 }}), active);
             try std.testing.expectEqualSlices(u8, edge, try read.get(edge_key));
         }
         {

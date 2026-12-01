@@ -16342,6 +16342,24 @@ pub const DataServer = struct {
         });
     }
 
+    /// Discover the currently active producer domains on a pinned authority
+    /// root. The caller supplies the authority route from the catalog.
+    pub fn discoverDagAuthorityPlan(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, route: DagActivationRoute, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken) !?@import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+        const domains = try self.readDagActivationControl(scratch, table_name, cancellation, []const DagInventory.ActiveDagDomain, route, .{
+            .mode = @as(enum { dag_active_domains }, .dag_active_domains),
+            .dag_active_namespace = route.namespace,
+        });
+        if (domains.len == 0) return null;
+        if (domains.len > 64) return error.GraphConstraintCapacity;
+        const votes = try scratch.alloc(antfly.db.types.DagDomainPrepare, domains.len);
+        for (domains, votes, 0..) |domain, *vote, index| {
+            if (domain.owner_epoch == 0 or (index != 0 and std.mem.order(u8, &domains[index - 1].id, &domain.id) != .lt))
+                return error.InvalidDagAuthority;
+            vote.* = antfly.db.types.DagDomainPrepare.fromSourceEffects(domain.id, domain.owner_epoch, domain.revision, transaction, @splat(0), &.{});
+        }
+        return .{ .fence = route.fence, .domains = votes };
+    }
+
     pub fn readAcceptedDagVote(
         self: *DataServer,
         scratch: std.mem.Allocator,

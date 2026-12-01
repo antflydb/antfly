@@ -536,6 +536,45 @@ pub fn stageOrdered(alloc: std.mem.Allocator, txn: anytype, command: Command, ap
     try @import("artifact_catalog_activation.zig").stage(alloc, txn, command);
 }
 
+pub const ActiveDagDomain = struct {
+    id: [32]u8,
+    owner_epoch: u64,
+    revision: u64,
+};
+
+/// Resolve domains from the current producer generations and their durable
+/// bindings. Catalog refreshes need not repeat the activation certificates.
+pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]ActiveDagDomain {
+    const binding = @import("artifact_publication.zig").LocalDagBinding;
+    if (!try binding.hasBindings(txn)) return &.{};
+    const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
+    defer ordered.deinit();
+    if (!std.mem.eql(u8, &ordered.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
+
+    if (ordered.value.command.catalogs.indexes.len == 0) return &.{};
+    var result: std.ArrayList(ActiveDagDomain) = .empty;
+    errdefer result.deinit(scratch);
+    const dag = @import("../../graph/dag_authority.zig");
+    var indexes = try @import("artifact_catalog_view.zig").Iterator.init(ordered.value.command.catalogs.indexes);
+    while (try indexes.next()) |index| {
+        if (index.kind != 3) continue;
+        const producer = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
+        defer producer.deinit();
+        for (producer.value.edge_types) |edge_type| {
+            if (result.items.len == 64) return error.GraphConstraintCapacity;
+            const id = try dag.domain(producer.value.table_identity, index.generation, index.name, edge_type);
+            const state = try dag.Storage.requireActive(txn, id);
+            try result.append(scratch, .{ .id = id, .owner_epoch = state.owner_epoch, .revision = state.revision });
+        }
+    }
+    std.mem.sort(ActiveDagDomain, result.items, {}, struct {
+        fn less(_: void, left: ActiveDagDomain, right: ActiveDagDomain) bool {
+            return std.mem.order(u8, &left.id, &right.id) == .lt;
+        }
+    }.less);
+    return result.toOwnedSlice(scratch);
+}
+
 fn checkDagCatalog(alloc: std.mem.Allocator, txn: anytype, command: Command, activations: []const DagActivation, comptime install: bool) !void {
     if (command.catalogs.indexes.len == 0) {
         if (activations.len != 0) return error.InvalidArtifactCatalogCommand;
