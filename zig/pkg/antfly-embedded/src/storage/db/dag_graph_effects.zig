@@ -328,24 +328,29 @@ pub const PreparedSource = struct {
             if (raw.len > max_packet_bytes) return error.InvalidDagAuthority;
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
-            var start: usize = 0;
-            for (acceptances) |acceptance| {
-                const vote = acceptance.vote;
-                if (start == prepared.changes.len or !std.mem.eql(u8, &prepared.changes[start].domain, &vote.domain))
-                    return error.GraphConstraintAttemptConflict;
-                var end = start + 1;
-                while (end < prepared.changes.len and std.mem.eql(u8, &prepared.changes[end].domain, &vote.domain)) : (end += 1) {}
-                const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
-                var selected = prepared;
-                selected.changes = prepared.changes[start..end];
-                try selected.requireAcceptedVote(vote, receipt);
-                start = end;
-            }
-            if (start != prepared.changes.len) return error.GraphConstraintNotReady;
+            try prepared.requireAcceptances(txn, acceptances);
             break :blk prepared.image();
         } else null;
         try txn.delete(&key);
         return expected;
+    }
+
+    /// Require one exact authority acceptance for every changed domain.
+    pub fn requireAcceptances(self: PreparedSource, txn: anytype, acceptances: []const Acceptance) !void {
+        var start: usize = 0;
+        for (acceptances) |acceptance| {
+            const vote = acceptance.vote;
+            if (start == self.changes.len or !std.mem.eql(u8, &self.changes[start].domain, &vote.domain))
+                return error.GraphConstraintAttemptConflict;
+            var end = start + 1;
+            while (end < self.changes.len and std.mem.eql(u8, &self.changes[end].domain, &vote.domain)) : (end += 1) {}
+            const receipt = acceptance.remote_receipt orelse try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
+            var selected = self;
+            selected.changes = self.changes[start..end];
+            try selected.requireAcceptedVote(vote, receipt);
+            start = end;
+        }
+        if (start != self.changes.len) return error.GraphConstraintNotReady;
     }
 
     /// Verify that this source's contribution is covered by the exact vote

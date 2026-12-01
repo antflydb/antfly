@@ -1476,6 +1476,22 @@ pub const PreparedEffects = struct {
         txn.artifact_inputs.dag_publication = prepared_digest;
     }
 
+    /// Join a generated publication to accepted authority votes before
+    /// allowing its physical writer to install artifacts and coverage.
+    /// Remote receipts must come from a trusted, route-fenced authority read.
+    pub fn bindAcceptedDagPublication(self: *const @This(), txn: anytype, command: Command, source: @import("dag_graph_effects.zig").PreparedSource, acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance) !void {
+        const effects = @import("dag_graph_effects.zig");
+        if (command.mode != .publish or command.producer_kind != .graph or
+            !std.mem.eql(u8, &source.transaction, &effects.publicationTransaction(command.publication_digest)) or
+            !std.mem.eql(u8, &source.namespace, &command.namespace))
+            return error.GraphConstraintAttemptConflict;
+        if (txn.artifact_inputs.dag_expected_source != null) return error.GraphConstraintAttemptConflict;
+        try source.requireAcceptances(txn, acceptances);
+        try self.bindDagPublication(txn, command);
+        if (txn.artifact_inputs.dag_publication == null) return error.GraphConstraintNotReady;
+        txn.artifact_inputs.dag_expected_source = source.image();
+    }
+
     pub fn deinit(self: *@This()) void {
         self.arena.deinit();
         self.* = undefined;
