@@ -1950,6 +1950,7 @@ typedef struct termite_metal_decode_runtime {
     // Model-scoped encoder policy, configured only under the provider lease.
     BOOL embeddinggemma2_rms_norm_enabled;
     BOOL qwen35_ocr_vector_loads_enabled;
+    uint64_t gated_delta_strict_columns4_calls;
     BOOL lightonocr3_projections_enabled;
     BOOL lightonocr3_local_initialization_attempted;
     bool lighton_vision_mpp_required;
@@ -18320,6 +18321,55 @@ static NSString *termite_metal_shader_source(void) {
            "    state[base]=values.x;state[base+32*128]=values.y;state[base+64*128]=values.z;state[base+96*128]=values.w;\n"
            "}\n"
            // tile-codegen:end recurrence.direct.6 family
+           // tile-codegen:begin recurrence.direct.7 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_gated_delta_f32_strict_columns4(\n"
+           "    device float *state [[buffer(8)]], device const float *conv [[buffer(9)]],\n"
+           "    device const float *gates [[buffer(10)]], device float *output [[buffer(11)]],\n"
+           "    constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]],\n"
+           "    ushort lane [[thread_index_in_simdgroup]]) {\n"
+           "    const uint group = gid / 32u;\n"
+           "    const uint head = group / 32u;\n"
+           "    if (head >= p.value_heads) return;\n"
+           "    const uint column = (group % 32u) * 4u;\n"
+           "    const uint key_head = head / (p.value_heads / p.key_heads);\n"
+           "    const uint channels = (2u * p.key_heads + p.value_heads) * 128u;\n"
+           "    const uint base = head * 128u * 128u + uint(lane) * 128u + column;\n"
+           "    float4 values[4];\n"
+           "#pragma unroll\n"
+           "    for (uint c = 0; c < 4; ++c) {\n"
+           "        values[c] = p.initialized ? float4(state[base+c], state[base+32u*128u+c],\n"
+           "                                          state[base+64u*128u+c], state[base+96u*128u+c]) : float4(0);\n"
+           "    }\n"
+           "    for (uint t = 0; t < p.seq; ++t) {\n"
+           "        const uint qb = t * channels + key_head * 128u + uint(lane);\n"
+           "        const uint kb = qb + p.key_heads * 128u;\n"
+           "        const float4 q = float4(conv[qb], conv[qb+32u], conv[qb+64u], conv[qb+96u]);\n"
+           "        const float4 k = float4(conv[kb], conv[kb+32u], conv[kb+64u], conv[kb+96u]);\n"
+           "        const uint gate = (t * p.value_heads + head) * 2u;\n"
+           "        const float decay = gates[gate], beta = gates[gate+1u];\n"
+           "        const uint vb = t * channels + (2u * p.key_heads + head) * 128u + column;\n"
+           "        const uint ob = (t * p.value_heads + head) * 128u + column;\n"
+           "        // Keep the four key coordinates and SIMD reduction of the one-column schedule.\n"
+           "        // Each independent value column consumes the same lane's Q, K and gate loads.\n"
+           "#pragma unroll\n"
+           "        for (uint c = 0; c < 4; ++c) {\n"
+           "            values[c] *= decay;\n"
+           "            const float memory = simd_sum(dot(values[c], k));\n"
+           "            const float delta = (conv[vb+c] - memory) * beta;\n"
+           "            values[c] += k * delta;\n"
+           "            const float out = simd_sum(dot(values[c], q));\n"
+           "            if (lane == 0) output[ob+c] = out;\n"
+           "        }\n"
+           "    }\n"
+           "#pragma unroll\n"
+           "    for (uint c = 0; c < 4; ++c) {\n"
+           "        state[base+c] = values[c].x;\n"
+           "        state[base+32u*128u+c] = values[c].y;\n"
+           "        state[base+64u*128u+c] = values[c].z;\n"
+           "        state[base+96u*128u+c] = values[c].w;\n"
+           "    }\n"
+           "}\n"
+           // tile-codegen:end recurrence.direct.7 family
            // tile-codegen:begin reduce.gated_delta_norm.0 family (do not edit; run: zig build tile-kernel-codegen -- --write)
         ANTFLY_MSL_GDN_NORM(termite_qwen35_norm, termite_qwen35_params, 1, p.seq*p.value_heads, "", "0")
            // tile-codegen:end reduce.gated_delta_norm.0 family
@@ -34483,6 +34533,8 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q8_0_pair_activation_mm_sg_v2_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2");
         runtime->q8_0_pair_activation_mm_sg_v2_f16_output_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2_out_f16");
         termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_interpolated_grid_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
+        if (runtime->precise_library_safe && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4")))
+            termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -35063,7 +35115,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_interpolated_grid_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_gated_delta_strict_columns4_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -37875,6 +37927,18 @@ static int antfly_metal_encode_recurrent_core(
             runtime->qwen35_recurrent_columns4_pipeline.maxTotalThreadsPerThreadgroup >= 32) {
             pipelines[3] = runtime->qwen35_recurrent_columns4_pipeline;
             grids[3] /= 4;
+        } else if (seq > 2048 && seq <= 4096 && dim == 128 && key_heads == 16 &&
+                   (value_heads == 16 || value_heads == 32) && kernel == 4 &&
+                   runtime->qwen35_ocr_vector_loads_enabled &&
+                   !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_DISABLE_QWEN35_PREFILL_COLUMNS) &&
+                   runtime->gated_delta_strict_columns4_pipeline != nil &&
+                   runtime->gated_delta_strict_columns4_pipeline.threadExecutionWidth == 32 &&
+                   runtime->gated_delta_strict_columns4_pipeline.maxTotalThreadsPerThreadgroup >= 32) {
+            pipelines[3] = runtime->gated_delta_strict_columns4_pipeline;
+            grids[3] /= 4;
+            if (++runtime->gated_delta_strict_columns4_calls == 1 &&
+                termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+                fprintf(stderr, "LIGHTONOCR3 recurrent_strict_columns4=1 seq=%zu value_heads=%zu\n", seq, value_heads);
         }
         const bool prefill_norm = seq >= 2 && seq <= 2048 && key_heads == 16 &&
             (value_heads == 16 || value_heads == 32) && runtime->lightonocr3_projections_enabled &&
@@ -37913,7 +37977,8 @@ static int antfly_metal_encode_recurrent_core(
                 [encoder setBytes:&params length:sizeof(params) atIndex:15];
             }
             size_t width=stage==3?(seq==1?64:128):(parallel_norm && (stage==2 || stage==4) ? 32 : termite_metal_thread_width(pipelines[stage],grids[stage]));
-            if (stage == 3 && pipelines[stage] == runtime->qwen35_recurrent_columns4_pipeline) width = 32;
+            if (stage == 3 && (pipelines[stage] == runtime->qwen35_recurrent_columns4_pipeline ||
+                               pipelines[stage] == runtime->gated_delta_strict_columns4_pipeline)) width = 32;
             antfly_metal_dispatch_threads(encoder, MTLSizeMake(grids[stage],1,1), MTLSizeMake(width,1,1));
             if (shared_encoder && stage < 4) [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             if (!shared_encoder) [encoder endEncoding];

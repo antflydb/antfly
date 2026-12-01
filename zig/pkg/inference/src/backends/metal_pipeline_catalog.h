@@ -538,7 +538,8 @@
     X(rope_regular_pipeline, @"termite_apply_rope", precise_library, 456, 456, ALWAYS) \
     X(rope_broadcast_pipeline, @"termite_apply_rope", precise_library, 457, 457, ALWAYS) \
     X(add_mul_scalar_pipeline, @"termite_apply_add_mul_scalar_1x", precise_library, 458, 458, ALWAYS) \
-    X(interpolated_grid_pipeline, @"antfly_add_interpolated_grid_f32", precise_library, 459, 459, ALWAYS)
+    X(interpolated_grid_pipeline, @"antfly_add_interpolated_grid_f32", precise_library, 459, 459, ALWAYS) \
+    X(gated_delta_strict_columns4_pipeline, @"antfly_gated_delta_f32_strict_columns4", precise_library, 460, 460, ALWAYS)
 
 #define ANTFLY_METAL_PIPELINES(X) \
     ANTFLY_METAL_PIPELINE_GROUP_0(X) \

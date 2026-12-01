@@ -217,3 +217,52 @@ kernel void termite_qwen35_recurrent(device float *state [[buffer(8)]], device c
     }
     state[base]=values.x;state[base+32*128]=values.y;state[base+64*128]=values.z;state[base+96*128]=values.w;
 }
+// native-program:entry antfly_gated_delta_f32_strict_columns4
+// native-program:indent 11
+kernel void antfly_gated_delta_f32_strict_columns4(
+    device float *state [[buffer(8)]], device const float *conv [[buffer(9)]],
+    device const float *gates [[buffer(10)]], device float *output [[buffer(11)]],
+    constant termite_qwen35_params &p [[buffer(15)]], uint gid [[thread_position_in_grid]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+    const uint group = gid / 32u;
+    const uint head = group / 32u;
+    if (head >= p.value_heads) return;
+    const uint column = (group % 32u) * 4u;
+    const uint key_head = head / (p.value_heads / p.key_heads);
+    const uint channels = (2u * p.key_heads + p.value_heads) * 128u;
+    const uint base = head * 128u * 128u + uint(lane) * 128u + column;
+    float4 values[4];
+#pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+        values[c] = p.initialized ? float4(state[base+c], state[base+32u*128u+c],
+                                          state[base+64u*128u+c], state[base+96u*128u+c]) : float4(0);
+    }
+    for (uint t = 0; t < p.seq; ++t) {
+        const uint qb = t * channels + key_head * 128u + uint(lane);
+        const uint kb = qb + p.key_heads * 128u;
+        const float4 q = float4(conv[qb], conv[qb+32u], conv[qb+64u], conv[qb+96u]);
+        const float4 k = float4(conv[kb], conv[kb+32u], conv[kb+64u], conv[kb+96u]);
+        const uint gate = (t * p.value_heads + head) * 2u;
+        const float decay = gates[gate], beta = gates[gate+1u];
+        const uint vb = t * channels + (2u * p.key_heads + head) * 128u + column;
+        const uint ob = (t * p.value_heads + head) * 128u + column;
+        // Keep the four key coordinates and SIMD reduction of the one-column schedule.
+        // Each independent value column consumes the same lane's Q, K and gate loads.
+#pragma unroll
+        for (uint c = 0; c < 4; ++c) {
+            values[c] *= decay;
+            const float memory = simd_sum(dot(values[c], k));
+            const float delta = (conv[vb+c] - memory) * beta;
+            values[c] += k * delta;
+            const float out = simd_sum(dot(values[c], q));
+            if (lane == 0) output[ob+c] = out;
+        }
+    }
+#pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+        state[base+c] = values[c].x;
+        state[base+32u*128u+c] = values[c].y;
+        state[base+64u*128u+c] = values[c].z;
+        state[base+96u*128u+c] = values[c].w;
+    }
+}

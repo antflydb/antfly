@@ -2559,6 +2559,44 @@ static int wide_gate_up_check(termite_metal_decode_runtime *r, size_t rows, size
     }
 }
 
+static int compare_gpu_duration(const void *left, const void *right) {
+    const uint64_t a = *(const uint64_t *)left, b = *(const uint64_t *)right;
+    return (a > b) - (a < b);
+}
+
+// Time the recurrence alone using the same conv, gates, state and output buffers.
+// A reset dispatch ignores the preceding state. Pair order alternates after warmup.
+static int time_dense_recurrence(termite_metal_decode_runtime *r, id<MTLBuffer> __strong *buffers,
+                                 const size_t *offsets, size_t seq, size_t heads) {
+    id<MTLComputePipelineState> pipelines[2] = {r->qwen35_recurrent_pipeline, r->gated_delta_strict_columns4_pipeline};
+    if (!pipelines[0] || !pipelines[1]) return 1;
+    uint32_t params[] = {(uint32_t)seq, 16, (uint32_t)heads, 128, 4, 0};
+    enum { pairs = 8 };
+    uint64_t ns[2][pairs] = {0};
+    for (size_t trial = 0; trial <= pairs; ++trial) {
+        for (size_t order = 0; order < 2; ++order) {
+            size_t mode = order ^ (trial & 1);
+            if (termite_metal_decode_runtime_begin_frame(r)) return 2;
+            id<MTLComputeCommandEncoder> encoder = [r->active_frame_cb computeCommandEncoder];
+            if (!encoder) return 2;
+            [encoder setComputePipelineState:pipelines[mode]];
+            for (size_t i = 8; i <= 11; ++i) [encoder setBuffer:buffers[i] offset:offsets[i] atIndex:i];
+            [encoder setBytes:params length:sizeof(params) atIndex:15];
+            [encoder dispatchThreads:MTLSizeMake(heads * 128 * 32 / (mode ? 4 : 1), 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(mode ? 32 : 128, 1, 1)];
+            [encoder endEncoding];
+            if (termite_metal_decode_runtime_submit_frame(r) || termite_metal_decode_runtime_wait_frame(r)) return 2;
+            if (r->last_frame_gpu_nanos == 0) return 3;
+            if (trial != 0) ns[mode][trial-1] = r->last_frame_gpu_nanos;
+        }
+    }
+    for (size_t mode = 0; mode < 2; ++mode) qsort(ns[mode], pairs, sizeof(uint64_t), compare_gpu_duration);
+    const double a = ((double)ns[0][3] + (double)ns[0][4]) / 2000.0;
+    const double b = ((double)ns[1][3] + (double)ns[1][4]) / 2000.0;
+    fprintf(stderr, "dense_recurrence seq=%zu value_heads=%zu pairs=%d scalar_p50_gpu_us=%.2f strict4_p50_gpu_us=%.2f speedup=%.4f\n", seq, heads, pairs, a, b, a / b);
+    return b < a ? 0 : 4;
+}
+
 static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, size_t vh) {
     @autoreleasepool {
         size_t channels = (32 + vh) * 128;
@@ -2592,21 +2630,25 @@ static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, si
                     setenv("TERMITE_METAL_DISABLE_QWEN35_PREFILL_COLUMNS", "1", 1);
                 else
                     unsetenv("TERMITE_METAL_DISABLE_QWEN35_PREFILL_COLUMNS");
-                id<MTLComputePipelineState> saved = r->qwen35_recurrent_columns4_pipeline;
-                if (mode == 1 && step == 2)
-                    r->qwen35_recurrent_columns4_pipeline = nil;
+                id<MTLComputePipelineState> __strong *selected = seq > 2048 ?
+                    &r->gated_delta_strict_columns4_pipeline : &r->qwen35_recurrent_columns4_pipeline;
+                id<MTLComputePipelineState> saved = *selected;
+                uint64_t calls = r->gated_delta_strict_columns4_calls;
+                if (mode == 1 && step == 2) *selected = nil;
                 if (termite_metal_decode_runtime_begin_frame(r) ||
                     termite_metal_decode_runtime_qwen35_core_device(r, handles[mode], offsets, seq, 16, vh,
                                                                     128, 4, step != 0) ||
                     termite_metal_decode_runtime_submit_frame(r) ||
                     termite_metal_decode_runtime_wait_frame(r))
                     return 2;
-                r->qwen35_recurrent_columns4_pipeline = saved;
+                *selected = saved;
+                if (seq > 2048 && r->gated_delta_strict_columns4_calls != calls + (mode == 1 && step != 2)) return 6;
             }
             const size_t changed[] = {7, 8, 9, 10, 11, 14};
             for (size_t k = 0; k < 6; k++) {
                 size_t j = changed[k];
                 float *gold = (float *)b[0][j].contents + 4, *got = (float *)b[1][j].contents + 4;
+                if (seq > 2048 && memcmp(gold, got, counts[j] * sizeof(float)) != 0) return 7;
                 for (size_t i = 0; i < counts[j]; i++) {
                     if (!isfinite(got[i]))
                         return 3;
@@ -2633,7 +2675,8 @@ static int prefill_columns_check(termite_metal_decode_runtime *r, size_t seq, si
                 "prefill_columns seq=%zu value_heads=%zu cold_continue_missing=pass canaries=pass offset=16 "
                 "max_abs=%g\n",
                 seq, vh, worst);
-        return worst > 2e-5f ? 5 : 0;
+        if (worst > 2e-5f) return 5;
+        return seq > 2048 ? time_dense_recurrence(r, b[0], offsets, seq, vh) : 0;
     }
 }
 
@@ -4399,6 +4442,8 @@ int main(int argc, const char **argv) {
         if (argc == 2 && strcmp(argv[1], "--check-partial-runtime-ownership") == 0) return 0;
         if (argc == 2 && strcmp(argv[1], "--check-device-policy") == 0) return device_policy_check();
         if (argc == 2 && strcmp(argv[1], "--check-frame-staging-lifetime") == 0) return frame_staging_lifetime_check();
+        const bool dense_recurrence = argc == 2 && strcmp(argv[1], "--check-dense-prefill-columns") == 0;
+        if (dense_recurrence) setenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4", "1", 1);
         termite_metal_decode_runtime *r = termite_metal_decode_runtime_create();
         if (!r)
             return 1;
@@ -4412,6 +4457,16 @@ int main(int argc, const char **argv) {
             return 2;
         }
         termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(r, 1);
+        if (dense_recurrence) {
+            int rc = 0;
+            for (size_t heads = 16; heads <= 32; heads *= 2) {
+                const int result = prefill_columns_check(r, 4029, heads);
+                fprintf(stderr, "dense_prefill_columns heads=%zu rc=%d\n", heads, result);
+                if (result != 0) rc = result;
+            }
+            termite_metal_decode_runtime_destroy(r);
+            return rc;
+        }
         if (argc == 2 && strcmp(argv[1], "--check-wide-recurrent") == 0) {
             unsetenv("TERMITE_METAL_ENABLE_LIGHTONOCR3_WIDE_RECURRENT");
             if(termite_metal_decode_runtime_begin_frame(r))return 145;
