@@ -328,15 +328,26 @@ pub const PreparedSource = struct {
             if (raw.len > max_packet_bytes) return error.InvalidDagAuthority;
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
-            try prepared.requireAcceptances(txn, acceptances);
+            try prepared.requireAcceptanceCoverage(txn, acceptances);
             break :blk prepared.image();
         } else null;
         try txn.delete(&key);
         return expected;
     }
 
+    fn requireDigest(self: PreparedSource) !void {
+        const digest = try preparedSourceDigest(self.transaction, self.namespace, self.changes);
+        if (!std.mem.eql(u8, &digest, &self.digest)) return error.GraphConstraintAttemptConflict;
+    }
+
     /// Require one exact authority acceptance for every changed domain.
     pub fn requireAcceptances(self: PreparedSource, txn: anytype, acceptances: []const Acceptance) !void {
+        _ = try self.encodedSize();
+        try self.requireDigest();
+        try self.requireAcceptanceCoverage(txn, acceptances);
+    }
+
+    fn requireAcceptanceCoverage(self: PreparedSource, txn: anytype, acceptances: []const Acceptance) !void {
         var start: usize = 0;
         for (acceptances) |acceptance| {
             const vote = acceptance.vote;
@@ -424,8 +435,7 @@ pub const PreparedSource = struct {
 
     pub fn encode(self: PreparedSource, alloc: A) ![]u8 {
         const size = try self.encodedSize();
-        const digest = try preparedSourceDigest(self.transaction, self.namespace, self.changes);
-        if (!std.mem.eql(u8, &digest, &self.digest)) return error.GraphConstraintAttemptConflict;
+        try self.requireDigest();
 
         const bytes = try alloc.alloc(u8, size);
         var cursor = bytes;
@@ -548,9 +558,8 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
                 remaining_bytes -= target.len;
             }
         }
-        const digest = try preparedSourceDigest(transaction, source.namespace, source.changes);
-        if (!std.mem.eql(u8, &digest, &source.digest)) return error.GraphConstraintAttemptConflict;
-        versions.update(&digest);
+        try source.requireDigest();
+        versions.update(&source.digest);
         for (source.changes) |change| {
             if (!std.mem.eql(u8, &change.domain, &domain)) continue;
             try replacements.append(alloc, change.replacement);
