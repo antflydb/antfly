@@ -16366,6 +16366,22 @@ pub const DataServer = struct {
         return .{ .fence = route.fence, .domains = votes };
     }
 
+    /// Read authority identities on the affected source only. Unrelated
+    /// ranges need no probes before the catalog resolves these identities.
+    pub fn readDagSourceBindings(self: *DataServer, scratch: std.mem.Allocator, table_name: []const u8, source_route: DagActivationRoute, cancellation: antfly.db.types.CancellationToken) ![]const DagInventory.BoundDagDomain {
+        const domains = try self.readDagActivationControl(scratch, table_name, cancellation, []const DagInventory.BoundDagDomain, source_route, .{
+            .mode = @as(enum { dag_bound_domains }, .dag_bound_domains),
+            .dag_active_namespace = source_route.namespace,
+        });
+        if (domains.len > 64) return error.GraphConstraintCapacity;
+        for (domains, 0..) |entry, index| {
+            if (!std.mem.eql(u8, entry.authority_namespace[0..8], source_route.namespace[0..8]) or
+                (index != 0 and std.mem.order(u8, &domains[index - 1].id, &entry.id) != .lt))
+                return error.InvalidDagAuthority;
+        }
+        return domains;
+    }
+
     pub fn readAcceptedDagVote(
         self: *DataServer,
         scratch: std.mem.Allocator,

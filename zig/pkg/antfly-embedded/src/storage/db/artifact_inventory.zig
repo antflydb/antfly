@@ -542,9 +542,11 @@ pub const ActiveDagDomain = struct {
     revision: u64,
 };
 
+pub const BoundDagDomain = struct { id: [32]u8, authority_namespace: [24]u8 };
+
 /// Resolve domains from the current producer generations and their durable
 /// bindings. Catalog refreshes need not repeat the activation certificates.
-pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]ActiveDagDomain {
+pub fn boundDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]BoundDagDomain {
     const binding = @import("artifact_publication.zig").LocalDagBinding;
     if (!try binding.hasBindings(txn)) return &.{};
     const ordered = (try load(scratch, txn)) orelse return error.GraphConstraintNotReady;
@@ -552,7 +554,7 @@ pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24
     if (!std.mem.eql(u8, &ordered.value.command.namespace, &namespace)) return error.GraphConstraintRevisionChanged;
 
     if (ordered.value.command.catalogs.indexes.len == 0) return &.{};
-    var result: std.ArrayList(ActiveDagDomain) = .empty;
+    var result: std.ArrayList(BoundDagDomain) = .empty;
     errdefer result.deinit(scratch);
     const dag = @import("../../graph/dag_authority.zig");
     var indexes = try @import("artifact_catalog_view.zig").Iterator.init(ordered.value.command.catalogs.indexes);
@@ -560,19 +562,35 @@ pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24
         if (index.kind != 3) continue;
         const producer = (try binding.readForProducer(scratch, txn, namespace, index.name, index.generation)) orelse continue;
         defer producer.deinit();
-        if (producer.value.authority_namespace != null) continue;
+        const authority_namespace = producer.value.authority_namespace orelse namespace;
         for (producer.value.edge_types) |edge_type| {
             if (result.items.len == 64) return error.GraphConstraintCapacity;
             const id = try dag.domain(producer.value.table_identity, index.generation, index.name, edge_type);
-            const state = try dag.Storage.requireActive(txn, id);
-            try result.append(scratch, .{ .id = id, .owner_epoch = state.owner_epoch, .revision = state.revision });
+            try result.append(scratch, .{ .id = id, .authority_namespace = authority_namespace });
         }
     }
-    std.mem.sort(ActiveDagDomain, result.items, {}, struct {
-        fn less(_: void, left: ActiveDagDomain, right: ActiveDagDomain) bool {
+    std.mem.sort(BoundDagDomain, result.items, {}, struct {
+        fn less(_: void, left: BoundDagDomain, right: BoundDagDomain) bool {
             return std.mem.order(u8, &left.id, &right.id) == .lt;
         }
     }.less);
+    for (result.items, 0..) |entry, index| {
+        if (index != 0 and std.mem.eql(u8, &result.items[index - 1].id, &entry.id)) return error.InvalidDagAuthority;
+    }
+    return result.toOwnedSlice(scratch);
+}
+
+pub fn activeDagDomains(scratch: std.mem.Allocator, txn: anytype, namespace: [24]u8) ![]ActiveDagDomain {
+    const bindings = try boundDagDomains(scratch, txn, namespace);
+    defer scratch.free(bindings);
+    var result: std.ArrayList(ActiveDagDomain) = .empty;
+    errdefer result.deinit(scratch);
+    const dag = @import("../../graph/dag_authority.zig");
+    for (bindings) |binding| {
+        if (!std.mem.eql(u8, &binding.authority_namespace, &namespace)) continue;
+        const state = try dag.Storage.requireActive(txn, binding.id);
+        try result.append(scratch, .{ .id = binding.id, .owner_epoch = state.owner_epoch, .revision = state.revision });
+    }
     return result.toOwnedSlice(scratch);
 }
 

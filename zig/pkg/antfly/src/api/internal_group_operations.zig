@@ -1216,7 +1216,8 @@ pub const Operations = struct {
                     std.mem.eql(u8, mode, "dag_activation_job_plan") or
                     std.mem.eql(u8, mode, "dag_activation_pending_jobs") or std.mem.eql(u8, mode, "dag_authority_revision") or
                     std.mem.eql(u8, mode, "dag_prepared_source") or std.mem.eql(u8, mode, "dag_authority_receipt") or
-                    std.mem.eql(u8, mode, "dag_accepted_vote") or std.mem.eql(u8, mode, "dag_active_domains"))
+                    std.mem.eql(u8, mode, "dag_accepted_vote") or std.mem.eql(u8, mode, "dag_active_domains") or
+                    std.mem.eql(u8, mode, "dag_bound_domains"))
                 {
                     if (!dag_activation.isLookupControl(input.options.relational_topology_json) or
                         input.key.len != 0 or input.consistency != .read_index or input.options.restore_staging_scope != null or
