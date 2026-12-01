@@ -5431,6 +5431,14 @@ pub const Node = struct {
         return manifest_mod.loadBoundFromDir(allocator, io, path, publication, listing);
     }
 
+    fn readAdmissionManifest(self: *Node, allocator: std.mem.Allocator, selected: ResolvedModel, supplied: InferenceExecutionControl) !manifest_mod.ModelManifest {
+        const control = self.bindModelSelection(selected, supplied);
+        // Managed readers can use the generator's immutable publication during
+        // admission. Unmanaged directories may change without a new generation.
+        if (selected.publication != null) return self.generationAdmissionManifest(allocator, selected.path, control);
+        return self.loadBoundManifest(allocator, selected.path, false, control);
+    }
+
     fn embeddingManifestSelected(self: *Node, allocator: std.mem.Allocator, selected: ResolvedModel, supplied: ?InferenceExecutionControl) !manifest_mod.ModelManifest {
         const control = self.bindModelSelection(selected, supplied);
         if (try self.model_manager.copyCachedEmbeddingGemma2ManifestWithControl(allocator, selected.path, control)) |manifest| return manifest;
@@ -11195,7 +11203,7 @@ pub const Node = struct {
 
         control = model_path_selection.bind(control);
         defer self.allocator.free(model_path);
-        var admission_manifest = try self.loadBoundManifest(allocator, model_path, false, self.bindModelSelection(model_path_selection, control));
+        var admission_manifest = try self.readAdmissionManifest(allocator, model_path_selection, control);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
 
@@ -24860,7 +24868,7 @@ pub const Node = struct {
         const model_path = model_path_selection.path;
         execution_control = model_path_selection.bind(execution_control);
         defer ctx.allocator.free(model_path);
-        var admission_manifest = self.loadBoundManifest(ctx.allocator, model_path, false, self.bindModelSelection(model_path_selection, execution_control)) catch |err|
+        var admission_manifest = self.readAdmissionManifest(ctx.allocator, model_path_selection, execution_control) catch |err|
             return modelLoadFailureResponse(ctx, err);
         defer admission_manifest.deinit();
         const is_qwen3vl = isGenerativeReadModel(&admission_manifest);
@@ -59532,6 +59540,7 @@ test "model selection pins survive receipt rollback before acquisition" {
     try std.testing.expectError(error.ModelArtifactsChanging, readers_mod.LoadedReader.acquireExecutionFence(selected.path, &node.model_manager, bound));
     try std.testing.expectError(error.ModelArtifactsChanging, node.model_manager.acquireLoadedModelWithControl(selected.path, bound));
     try std.testing.expectError(error.ModelArtifactsChanging, node.manifestForSelection(a, selected));
+    try std.testing.expectError(error.ModelArtifactsChanging, node.readAdmissionManifest(a, selected, bound));
     try std.testing.expectError(error.ModelArtifactsChanging, node.model_manager.acquireCompositeRuntime(selected.path, &.{}, .whisper_metadata, bound));
     try std.testing.expectError(error.ModelArtifactsChanging, readers_mod.LoadedReader.loadFromDirWithControl(a, selected.path, &node.session_manager, &node.model_manager, bound));
     // Nested dispatch cannot replace B's proof with A after re-resolution.
