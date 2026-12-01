@@ -174453,8 +174453,13 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
         var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = &db, .now = Clock.now } };
         var preview_arena = std.heap.ArenaAllocator.init(a);
         defer preview_arena.deinit();
-        const preview = try local_mutation.previewPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget);
+        const preview = try local_mutation.sealPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget);
         try std.testing.expectEqual(@as(usize, 0), preview.changes.len);
+        var read = try db.core.store.beginReadTxn();
+        defer read.abort();
+        const stored = (try transactions_mod.TxnManager.readPreparedDagSourcePacket(&read, txn_id)).?;
+        const decoded = try @import("dag_graph_effects.zig").PreparedSource.decode(preview_arena.allocator(), stored);
+        try std.testing.expectEqual(preview.digest, decoded.digest);
         try std.testing.expect((try db.get(a, "left")) == null);
     }
     try db.commitTransaction(txn_id, 200);

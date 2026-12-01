@@ -3002,6 +3002,36 @@ pub const TxnManager = struct {
         return DagPreparedSource.readPacket(read, txn_id);
     }
 
+    /// Seal a preview while the DB apply fence still pins its physical
+    /// preimages. Check the revision again in the accepting writer.
+    pub fn sealDagSource(self: *TxnManager, source: DagPreparedSource, expected_revision: u64) !void {
+        var writer = try self.store.beginBatch();
+        errdefer writer.abort();
+        const raw = try writer.get(&makeRecordKey(source.transaction));
+        const record = try decodeRecord(raw);
+        if (record.status != .pending or !record.prepared_known or !record.prepared or record.intents_resolved or
+            record.intent_revision != expected_revision)
+            return error.IntentSnapshotChanged;
+        const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
+        try source.stage(self.alloc, &writer);
+        if (already_sealed) {
+            writer.abort();
+            return;
+        }
+        const admission_key = makeSidecarKey(intent_admission_prefix, source.transaction);
+        const admission = try writer.get(&admission_key);
+        if (admission.len != 16 and admission.len != 32) return error.InvalidTxnRecord;
+        var storage: [32]u8 = undefined;
+        const updated = storage[0..admission.len];
+        @memcpy(updated, admission);
+        const bytes = try source.encodedSize();
+        const old_bytes = std.mem.readInt(u64, updated[8..16], .little);
+        const next_bytes = std.math.add(u64, old_bytes, bytes + DagPreparedSource.storage_prefix.len + @sizeOf(TxnId)) catch return error.TransactionTooLarge;
+        std.mem.writeInt(u64, updated[8..16], next_bytes, .little);
+        try writer.put(&admission_key, updated);
+        try writer.commit();
+    }
+
     pub fn isResolvedDagSource(read: anytype, txn_id: TxnId, owner: ExternalDecisionOwner, commit_version: u64) !bool {
         const raw = read.get(&makeRecordKey(txn_id)) catch |err| if (err == error.NotFound) return false else return err;
         const record = try decodeRecord(raw);

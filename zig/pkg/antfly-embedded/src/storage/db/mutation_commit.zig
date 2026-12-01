@@ -3772,13 +3772,17 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (opts.dag_source_preview) |preview| {
                 const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
                 if (resolution.status != .committed or preview.result.* != null) return error.InvalidBatchRequest;
-                preview.result.* = try S.ownerField(self, "core").*.store.previewDagSourceImage(
+                const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
                     preview.scratch,
                     resolution.txn_id,
                     write_buffers.store_writes.items,
                     write_buffers.delete_keys.items,
                     preview.budget,
                 );
+                var manager = try S.ownerField(self, "core").*.initTxnManager();
+                defer manager.deinit();
+                try manager.sealDagSource(source, resolution.expected_intent_revision);
+                preview.result.* = source;
                 return;
             }
 
@@ -6206,7 +6210,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}, null) catch |err| return preparation.mapError(err);
         }
 
-        pub fn previewPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget) !@import("dag_graph_effects.zig").PreparedSource {
+        pub fn sealPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget) !@import("dag_graph_effects.zig").PreparedSource {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
