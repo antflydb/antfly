@@ -62795,7 +62795,7 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
         {
             const table = try cb.getWeight("grid");
             defer cb.free(table);
-            const zeros = [_]f32{0} ** (4 * 2 * 4);
+            const zeros: [4 * 2 * 4]f32 = @splat(0);
             const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&zeros, &.{ 8, 4 }));
             defer cb.free(input);
             const Coordinate = struct {
