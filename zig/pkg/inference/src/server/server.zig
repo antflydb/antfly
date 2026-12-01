@@ -60656,13 +60656,9 @@ test "reader prompt planning includes pinned model residency before formatting" 
         const content = try a.alloc(u8, 16 * 1024);
         defer a.free(content);
         @memset(content, 'x');
-        {
-            var preparation = try node.inferencePreparation();
-            defer preparation.deinit();
-            var binding = try Node.bindPreparationModelResidency(&preparation, &model);
-            defer if (binding) |*held| held.deinit();
-            try std.testing.expectError(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, Node.prepareDirectPrompt(&preparation, "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, false, false, .{}, null));
-        }
+        var binding = try Node.bindPreparationModelResidency(&preparation, &model);
+        defer if (binding) |*held| held.deinit();
+        try std.testing.expectError(if (contended) error.ResourceTemporarilyUnavailable else error.ResourceLimitExceeded, Node.prepareDirectPrompt(&preparation, "unused", &model, .{}, &.{.{ .role = "user", .content = content }}, 1, false, false, .{}, null));
     }
 }
 
