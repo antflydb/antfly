@@ -5267,7 +5267,6 @@ pub const IndexManager = struct {
             (vector_block_store_mod.BaseBuildOptions{}).shard_count,
             (vector_block_store_mod.BaseBuildOptions{}).spool_buffer_bytes,
             if (self.resource_manager) |manager| .fromAtomic(&manager.physical_maintenance_stopping) else .none,
-            .cold_sequential,
         )) orelse return false;
         defer build.deinit();
 

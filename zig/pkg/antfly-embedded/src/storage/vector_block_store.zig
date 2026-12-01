@@ -2583,10 +2583,19 @@ pub const Opened = struct {
         target_shard_count: u32,
         spool_buffer_bytes: usize,
     ) !?StagedBaseBuild {
-        return self.stageDeltasToBaseCancellable(target_shard_count, spool_buffer_bytes, .none, .cold_sequential);
+        return self.stageDeltasToBaseCancellable(target_shard_count, spool_buffer_bytes, .none);
     }
 
     pub fn stageDeltasToBaseCancellable(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+    ) !?StagedBaseBuild {
+        return self.stageDeltasToBaseWithCacheIntent(target_shard_count, spool_buffer_bytes, cancellation, .cold_sequential);
+    }
+
+    pub fn stageDeltasToBaseWithCacheIntent(
         self: *Opened,
         target_shard_count: u32,
         spool_buffer_bytes: usize,
