@@ -195,7 +195,8 @@ pub const BoundReplacement = struct {
 /// replacements. The scratch arena owns the result and decoded bindings.
 pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, changes: []const ArtifactChange, budget: *validation.Budget) ![]BoundReplacement {
     const Binding = @import("artifact_publication.zig").LocalDagBinding;
-    const Generations = std.AutoHashMapUnmanaged(u64, ?Binding);
+    const Domains = std.StringHashMapUnmanaged(authority.Digest);
+    const Generations = std.AutoHashMapUnmanaged(u64, Domains);
     var catalog_bindings: std.StringHashMapUnmanaged(Generations) = .empty;
     var entries: std.ArrayList(BoundReplacement) = .empty;
     for (changes) |change| {
@@ -209,24 +210,25 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
                 if (!cached.found_existing) {
                     try budget.consume(.requests, 1);
                     // The writer scratch arena owns the parsed configuration.
-                    const binding = try Binding.readForProducer(alloc, txn, namespace, parsed.index_name, generation);
-                    cached.value_ptr.* = if (binding) |value| value.value else null;
-                }
-                if (cached.value_ptr.*) |binding| {
-                    for (binding.edge_types) |edge_type| {
-                        if (!std.mem.eql(u8, edge_type, parsed.edge_type)) continue;
-                        const id = try authority.domain(binding.table_identity, generation, parsed.index_name, edge_type);
-                        const replacement = try relationshipReplacement(alloc, .{
-                            .index_name = parsed.index_name,
-                            .edge_type = parsed.edge_type,
-                            .source = parsed.source_node orelse parsed.doc_key,
-                            .target = parsed.target_doc_key,
-                            .owner = parsed.doc_key,
-                            .edge_id = parsed.edge_id,
-                        }, present);
-                        try entries.append(alloc, .{ .domain = id, .replacement = replacement });
-                        break;
+                    cached.value_ptr.* = .empty;
+                    if (try Binding.readForProducer(alloc, txn, namespace, parsed.index_name, generation)) |binding| {
+                        try cached.value_ptr.ensureTotalCapacity(alloc, @intCast(binding.value.edge_types.len));
+                        for (binding.value.edge_types) |edge_type| {
+                            const id = try authority.domain(binding.value.table_identity, generation, parsed.index_name, edge_type);
+                            cached.value_ptr.putAssumeCapacityNoClobber(edge_type, id);
+                        }
                     }
+                }
+                if (cached.value_ptr.get(parsed.edge_type)) |id| {
+                    const replacement = try relationshipReplacement(alloc, .{
+                        .index_name = parsed.index_name,
+                        .edge_type = parsed.edge_type,
+                        .source = parsed.source_node orelse parsed.doc_key,
+                        .target = parsed.target_doc_key,
+                        .owner = parsed.doc_key,
+                        .edge_id = parsed.edge_id,
+                    }, present);
+                    try entries.append(alloc, .{ .domain = id, .replacement = replacement });
                 }
             }
         }
