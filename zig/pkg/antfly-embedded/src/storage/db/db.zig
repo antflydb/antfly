@@ -35089,10 +35089,11 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_prepared_source, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_authority_receipt, dag_prepared_source, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_authority: ?@import("dag_activation_contract.zig").AuthorityRevisionRequest = null,
             dag_prepared: ?@import("dag_activation_contract.zig").PreparedSourceRequest = null,
+            dag_receipt: ?@import("dag_activation_contract.zig").AuthorityReceiptRequest = null,
             dag_source_page: ?@import("dag_activation_contract.zig").ScanRequest = null,
             dag_job: ?struct { namespace: [24]u8, attempt: [32]u8 } = null,
             dag_pending: ?struct { namespace: [24]u8, after: ?[32]u8 = null } = null,
@@ -35107,6 +35108,7 @@ pub const DB = struct {
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
+        if ((request.value.mode == .dag_authority_receipt) != (request.value.dag_receipt != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_prepared_source) != (request.value.dag_prepared != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_revision) != (request.value.dag_authority != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_checkpoint) != (request.value.dag_scan != null)) return error.InvalidBatchRequest;
@@ -35319,6 +35321,15 @@ pub const DB = struct {
                 const encoded = try alloc.alloc(u8, encoder.calcSize(packet.len));
                 defer alloc.free(encoded);
                 try stream.write(encoder.encode(encoded, packet));
+            },
+            .dag_authority_receipt => {
+                const query = request.value.dag_receipt.?;
+                if (!std.mem.eql(u8, &query.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+                    return error.GraphConstraintRevisionChanged;
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const receipt = try @import("../../graph/dag_authority.zig").Storage.requireAccepted(&read, query.domain, query.base_revision, query.attempt);
+                try @import("relational/integrity/json.zig").write(receipt, &stream);
             },
             .dag_authority_revision => {
                 const authority = request.value.dag_authority.?;
@@ -174389,7 +174400,7 @@ test "db ordered DAG source fence persists with the apply receipt" {
     try std.testing.expect((try dag.SourceFence.read(&read)) == null);
 }
 
-test "db DAG authority prepare commits through the native transaction path" {
+test "db transaction DAG authority prepare commits and exposes durable receipts" {
     const a = std.testing.allocator;
     const dag = @import("../../graph/dag_authority.zig");
     var directory = try TestDirectory.init("dag-authority-prepare");
@@ -174444,6 +174455,27 @@ test "db DAG authority prepare commits through the native transaction path" {
     const revision = try std.json.parseFromSlice(contract.AuthorityRevision, a, response.json, .{});
     defer revision.deinit();
     try std.testing.expectEqualDeep(contract.AuthorityRevision{ .owner_epoch = 1, .revision = 1 }, revision.value);
+
+    var receipt_control = .{
+        .mode = @as(enum { dag_authority_receipt }, .dag_authority_receipt),
+        .dag_receipt = contract.AuthorityReceiptRequest{
+            .namespace = namespace,
+            .domain = domain,
+            .base_revision = 0,
+            .attempt = .{ .id = @splat(4), .transaction = txn_id, .candidate = dag.Contributions.candidate(producer_versions, replacements) },
+        },
+    };
+    const receipt_query = try std.json.Stringify.valueAlloc(a, receipt_control, .{ .emit_strings_as_arrays = true });
+    defer a.free(receipt_query);
+    var receipt_response = (try db.lookup(a, "", .{ .relational_topology_json = receipt_query })).?;
+    defer receipt_response.deinit(a);
+    const receipt = try std.json.parseFromSlice(dag.Receipt, a, receipt_response.json, .{});
+    defer receipt.deinit();
+    try std.testing.expectEqualDeep(dag.Receipt{ .domain = domain, .attempt = receipt_control.dag_receipt.attempt, .outcome = .accepted, .revision = 1 }, receipt.value);
+    receipt_control.dag_receipt.attempt.candidate[0] ^= 1;
+    const wrong_receipt = try std.json.Stringify.valueAlloc(a, receipt_control, .{ .emit_strings_as_arrays = true });
+    defer a.free(wrong_receipt);
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, db.lookup(a, "", .{ .relational_topology_json = wrong_receipt }));
 
     const Source = @import("dag_graph_effects.zig").PreparedSource;
     const source_id = try db.beginTransaction(300);

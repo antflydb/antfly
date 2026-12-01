@@ -16340,6 +16340,31 @@ pub const DataServer = struct {
         });
     }
 
+    /// Read an accepted terminal decision for the exact authority vote.
+    pub fn readDagAuthorityReceipt(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        vote: antfly.db.types.DagDomainPrepare,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !DagAuthority.Receipt {
+        const receipt = try self.readDagActivationControl(alloc, table_name, cancellation, DagAuthority.Receipt, route, .{
+            .mode = @as(enum { dag_authority_receipt }, .dag_authority_receipt),
+            .dag_receipt = DagEffects.AuthorityReceiptRequest{
+                .namespace = route.namespace,
+                .domain = vote.domain,
+                .base_revision = vote.revision,
+                .attempt = vote.attempt,
+            },
+        });
+        const revision = std.math.add(u64, vote.revision, 1) catch return error.GraphConstraintRevisionChanged;
+        if (receipt.outcome != .accepted or receipt.revision != revision or
+            !std.meta.eql(receipt.attempt, vote.attempt) or !std.mem.eql(u8, &receipt.domain, &vote.domain))
+            return error.GraphConstraintAttemptConflict;
+        return receipt;
+    }
+
     /// Fetch the durable packet through a route-fenced read-index lookup.
     /// The returned replacement slices belong to the caller's arena.
     fn readDagPreparedSource(
