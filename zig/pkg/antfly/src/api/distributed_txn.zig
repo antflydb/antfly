@@ -9049,7 +9049,7 @@ fn consumerTests() type {
                 try std.testing.expectEqual(@as(usize, 2), recorder.resolves.items.len);
                 for (recorder.resolves.items) |status| try std.testing.expectEqual(db_mod.types.TxnStatus.aborted, status);
             }
-            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.GraphCycle, error.GraphConstraintNotReady, error.GraphConstraintCapacity }) |failure| {
+            for ([_]anyerror{ error.RowPolicyDenied, error.RowPolicyAuthenticationRequired, error.GraphCycle, error.GraphConstraintNotReady, error.GraphConstraintCapacity, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged }) |failure| {
                 recorder.prepare_failure = failure;
                 recorder.abort_failure = false;
                 recorder.observed_status = .aborted;
@@ -9058,7 +9058,7 @@ fn consumerTests() type {
                     error.RowPolicyDenied => error.TransactionPrepareAbortedRowPolicyDenied,
                     error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
                     error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
-                    error.GraphConstraintNotReady => error.TransactionPrepareAbortedGraphUnavailable,
+                    error.GraphConstraintNotReady, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => error.TransactionPrepareAbortedGraphUnavailable,
                     else => failure,
                 };
                 try std.testing.expectError(expected, executeMultiTableCommit(std.testing.allocator, FakeCatalog.iface(), recorder.worker(), txn_id, 10_000, 10_001, &tables, .write, null));
