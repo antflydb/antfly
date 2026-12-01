@@ -3409,8 +3409,58 @@ with the same inference production code as main `28eaa2adb5`, its
 median was 345.151/344.982 ms and its p95 was 347.712/347.410 ms.
 The comparison used 16 measurements per side with matching responses
 and passing same-build controls. The two controls answer different
-questions. External-engine throughput and latency need their own
-matched workloads.
+questions.
+
+In a separate batch-one HTTP comparison on GB10, the native server and
+vLLM 0.34.0 read the same LightOnOCR-3-0.8B safetensors and invoice PNG.
+Both processed 432 prompt tokens and returned the complete identical
+invoice. Native reported 21 completion tokens and vLLM reported 22,
+including EOS. The native/vLLM/vLLM/native runs each used one pilot,
+16 warmups and 12 timed requests. Startup and acknowledged cache resets
+were outside the timer. Pooled median/p95 was 346.75/348.80 ms for
+native and 230.46/236.49 ms for vLLM. Both within-engine controls
+passed. The 50.5% median gap applies to single-page HTTP latency.
+
+The same Spark also repeated the official Gemma 4 E4B QAT comparison,
+using Q4_0 GGUF on native CUDA and W4A16 compressed tensors on vLLM.
+Each prompt length below was verified on both servers. Both
+same-engine stability controls passed for each row. The text-generation
+checks require the task answer and generation length. The video answers
+were “Red, blue” and “red blue”, each with three reported completion tokens.
+The separate audio comparison pinned both servers to the same ten
+higher-capacity CPU cores on the Spark.
+
+| E4B HTTP request | Native median / p95, ms | vLLM median / p95, ms |
+| --- | ---: | ---: |
+| Short text, 12 prompt tokens | 201.23 / 202.93 | 204.54 / 206.23 |
+| 32-token response, 18 prompt tokens | 612.81 / 614.14 | 633.47 / 635.27 |
+| 4,037 prompt tokens | 1,149.96 / 1,153.64 | 1,318.22 / 1,322.35 |
+| 8,133 prompt tokens | 1,876.57 / 1,906.08 | 2,108.79 / 2,116.44 |
+| Image, 294 prompt tokens | 229.39 / 231.11 | 231.18 / 234.37 |
+| Audio, 85 prompt tokens | 266.39 / 271.20 | 266.32 / 283.70 |
+| Video, 319 prompt tokens | 183.10 / 185.55 | 190.15 / 191.86 |
+
+The E2B comparison used the corresponding Google QAT checkpoints in the
+same two formats. The engines returned identical visible answers for all
+four requests and used the same number of prompt tokens. Each vLLM stop
+count included one additional EOS token. Both same-engine controls passed
+for the rows below. The first audio run showed 10.3% drift between vLLM
+phases, so the table uses the repeat with identical CPU affinity.
+
+| E2B HTTP request | Native median / p95, ms | vLLM median / p95, ms |
+| --- | ---: | ---: |
+| Short text, 12 prompt tokens | 113.93 / 114.31 | 118.01 / 120.33 |
+| Image, 294 prompt tokens | 164.40 / 165.88 | 168.94 / 171.53 |
+| Audio, 85 prompt tokens | 166.58 / 171.82 | 179.51 / 197.85 |
+| Video, 319 prompt tokens | 128.23 / 130.09 | 158.60 / 163.45 |
+
+On the same integrated executable the M4 Max returned matching native
+CPU results for all 14 released requests. Across the initial paired
+HTTP check and subsequent model-isolated reruns, both binaries returned
+matching results on Metal for all 17 cases. The initial run timed out
+on a cold Inkling request and some latency phases returned capacity
+refusals. The subsequent Metal Inkling comparisons passed the task and
+latency checks for the short text prompt and both image prompts.
 
 | Original requirement | Production ownership and remaining boundary |
 | --- | --- |
