@@ -3523,20 +3523,34 @@ fn runPrepareFanout(
     std.debug.assert(participants.len == slots.len);
     for (slots) |*slot| slot.reset();
     const width = fanoutWidth(options, participants.len);
-    var start: usize = 0;
-    while (start < participants.len) : (start += width) {
-        const end = @min(start + width, participants.len);
-        if (options.fanout_io) |io| {
-            var group: std.Io.Group = .init;
-            for (start..end) |i| {
-                group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i] }) catch
-                    PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+    // Authority votes depend on the prepared source images. Keep the
+    // participant roster and outcome slots in their original order.
+    for ([_]bool{ false, true }) |authority_phase| {
+        var start: usize = 0;
+        while (start < participants.len) {
+            var end = start;
+            var selected: usize = 0;
+            while (end < participants.len and selected < width) : (end += 1) {
+                if ((participants[end].dag_domains.len != 0) == authority_phase) selected += 1;
             }
-            awaitFanout(&group, io);
-        } else {
-            for (start..end) |i| PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+            if (selected == 0) break;
+            if (options.fanout_io) |io| {
+                var group: std.Io.Group = .init;
+                for (start..end) |i| {
+                    if ((participants[i].dag_domains.len != 0) != authority_phase) continue;
+                    group.concurrent(io, PrepareFanoutTask.run, .{ worker, &participants[i], txn_id, &slots[i] }) catch
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+                }
+                awaitFanout(&group, io);
+            } else {
+                for (start..end) |i| {
+                    if ((participants[i].dag_domains.len != 0) == authority_phase)
+                        PrepareFanoutTask.run(worker, &participants[i], txn_id, &slots[i]);
+                }
+            }
+            if (firstFanoutError(slots[start..end]) != null) return;
+            start = end;
         }
-        if (firstFanoutError(slots[start..end]) != null) break;
     }
 }
 
@@ -7565,6 +7579,7 @@ fn consumerTests() type {
                 active: std.atomic.Value(usize) = .init(0),
                 peak: std.atomic.Value(usize) = .init(0),
                 calls: std.atomic.Value(usize) = .init(0),
+                source_votes: std.atomic.Value(usize) = .init(0),
 
                 fn worker(self: *@This()) ParticipantWorker {
                     return .{ .ptr = self, .vtable = &.{
@@ -7583,13 +7598,15 @@ fn consumerTests() type {
                 }
 
                 fn begin(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnBeginRequest) !void {}
-                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnPrepareRequest) !void {
+                fn prepare(ptr: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, request: TxnPrepareRequest) !void {
                     const self: *@This() = @ptrCast(@alignCast(ptr));
+                    if (request.req.dag_domains.len != 0) try std.testing.expectEqual(@as(usize, 2), self.source_votes.load(.acquire));
                     const current = self.active.fetchAdd(1, .acq_rel) + 1;
                     self.updatePeak(current);
                     _ = self.calls.fetchAdd(1, .monotonic);
                     sleepNs(10 * std.time.ns_per_ms);
                     _ = self.active.fetchSub(1, .acq_rel);
+                    if (request.req.dag_domains.len == 0) _ = self.source_votes.fetchAdd(1, .release);
                 }
                 fn resolve(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: TxnResolveRequest) !void {}
                 fn status(_: *anyopaque, _: std.mem.Allocator, _: u64, _: []const u8, _: db_mod.types.TxnId) !db_mod.types.TxnStatus {
@@ -7598,10 +7615,11 @@ fn consumerTests() type {
             };
 
             var recorder = Recorder{};
+            const vote = db_mod.types.DagDomainPrepare.fromSourceEffects(@splat(1), 1, 0, @splat(2), @splat(3), &.{});
             const participants = [_]ParticipantTxn{
-                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7001, .topology_epoch = 1, .dag_domains = &.{vote} },
                 .{ .table_name = "docs", .group_id = 7002, .topology_epoch = 1 },
-                .{ .table_name = "docs", .group_id = 7003, .topology_epoch = 1 },
+                .{ .table_name = "docs", .group_id = 7003, .topology_epoch = 1, .dag_domains = &.{vote} },
                 .{ .table_name = "docs", .group_id = 7004, .topology_epoch = 1 },
             };
             var slots: [participants.len]ParticipantFanoutSlot = undefined;
