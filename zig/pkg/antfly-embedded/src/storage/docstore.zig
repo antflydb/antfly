@@ -3372,9 +3372,16 @@ pub const DocStore = struct {
         budget: *@import("../graph/dag_validation.zig").Budget,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
         const effects = @import("db/dag_graph_effects.zig");
-        if (command.mode != .publish or command.producer_kind != .graph or
-            !std.mem.eql(u8, &command.digest(), &command.publication_digest)) return error.InvalidBatchRequest;
-        try budget.consume(.requests, command.mutations.len);
+        const publication = @import("db/artifact_publication.zig");
+        if (command.mode != .publish or command.producer_kind != .graph) return error.InvalidBatchRequest;
+        if (command.mutations.len > publication.max_mutations or command.sources.len > publication.max_source_documents or
+            command.artifact_sources.len > publication.max_source_documents or
+            command.mutation_preconditions.len > publication.max_source_documents - command.artifact_sources.len)
+            return error.GraphConstraintCapacity;
+        try budget.consume(.requests, command.mutations.len + command.sources.len + command.artifact_sources.len + command.mutation_preconditions.len);
+        const encoded_size = try @import("db/artifact_publication_transport_codec.zig").encodedLength(command);
+        try budget.consume(.bytes, encoded_size);
+        if (!std.mem.eql(u8, &command.digest(), &command.publication_digest)) return error.InvalidBatchRequest;
         var writes: std.ArrayList(KVPair) = .empty;
         defer writes.deinit(scratch);
         var deletes: std.ArrayList([]const u8) = .empty;
