@@ -9227,7 +9227,7 @@ pub const DataServer = struct {
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
         // Reuse the Raft host's transport unless the caller supplied one.
-        if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
+        if (api_server_cfg.dag_preparation == null) api_server_cfg.dag_preparation = .{ .ptr = self, .discover = .{ .ptr = self, .discover = discoverExternalDagOwners }, .seal = sealExternalDagSource, .plan = planExternalDagVotes };
         if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
@@ -16388,7 +16388,7 @@ pub const DataServer = struct {
         self: *DataServer,
         scratch: std.mem.Allocator,
         table_name: []const u8,
-        snapshot: @import("../api/table_catalog.zig").RoutedSpanSnapshot,
+        snapshot: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot,
         source_groups: []const u64,
         transaction: antfly.db.types.TxnId,
         cancellation: antfly.db.types.CancellationToken,
@@ -16396,12 +16396,13 @@ pub const DataServer = struct {
         const Owner = @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare;
         if (source_groups.len == 0) return &.{};
         try cancellation.check();
+        if (!snapshot.coversKeyspace() or snapshot.execution != .raft) return error.GraphConstraintNotReady;
         const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
         var groups: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-        for (snapshot.routes, 0..) |route, index| {
+        for (snapshot.ranges, 0..) |range, index| {
             if (deadline.timedOut()) return error.GraphConstraintCapacity;
             try cancellation.check();
-            const entry = try groups.getOrPut(scratch, route.group_id);
+            const entry = try groups.getOrPut(scratch, range.group_id);
             if (entry.found_existing) return error.TopologyChanged;
             entry.value_ptr.* = index;
         }
@@ -16412,7 +16413,7 @@ pub const DataServer = struct {
             const index = groups.get(group_id) orelse return error.TopologyChanged;
             if ((try visited.getOrPut(scratch, group_id)).found_existing) continue;
             if (visited.count() > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
-            const source = activationRouteForFence(snapshot.fenceAt(index));
+            const source = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(snapshot.ranges[index])));
             const bindings = try self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
                 return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err);
             for (bindings) |binding| {
@@ -16428,11 +16429,11 @@ pub const DataServer = struct {
         }
         if (requested.count() == 0) return &.{};
         var owners: std.ArrayList(Owner) = .empty;
-        for (snapshot.routes, 0..) |_, index| {
+        for (snapshot.ranges) |range| {
             if (authorities.count() == 0) break;
             if (deadline.timedOut()) return error.GraphConstraintCapacity;
             try cancellation.check();
-            const route = activationRouteForFence(snapshot.fenceAt(index));
+            const route = activationRouteForFence(snapshot.fenceForRoute(snapshot.routeForRange(range)));
             if (!authorities.remove(route.namespace)) continue;
             const plan = (try self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
                 return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err)) orelse return error.GraphConstraintNotReady;
@@ -16449,6 +16450,11 @@ pub const DataServer = struct {
         if (authorities.count() != 0) return error.TopologyChanged;
         if (requested.count() != 0) return error.GraphConstraintNotReady;
         return owners.toOwnedSlice(scratch);
+    }
+
+    fn discoverExternalDagOwners(ptr: *anyopaque, a: std.mem.Allocator, table: []const u8, cut: @import("../api/table_catalog.zig").AuthoritativeTableRoutingSnapshot, groups: []const u64, transaction: antfly.db.types.TxnId, cancellation: antfly.db.types.CancellationToken) ![]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        return self.discoverDagOwnersForWrite(a, table, cut, groups, transaction, cancellation);
     }
 
     pub fn readAcceptedDagVote(

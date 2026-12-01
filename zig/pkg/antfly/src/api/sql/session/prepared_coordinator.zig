@@ -1272,6 +1272,14 @@ pub fn retirePopulationRead(server: *http.ApiHttpServer, user: ?http.Authenticat
     return completeScoped(server, user, context, id, &.{}, false, true);
 }
 
+fn dagDiscovery(server: *http.ApiHttpServer, transaction: sql_session.Id, context: local.api_operation.RequestContext) distributed.DagOwnerDiscovery.Request {
+    return .{
+        .port = if (server.cfg.dag_preparation) |preparation| preparation.discover else null,
+        .transaction = transaction,
+        .cancellation = context.cancellation,
+    };
+}
+
 fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity, context: local.api_operation.RequestContext, id: sql_session.Id, tables: []const distributed.TableCommitRequest, abort: bool, retire_read: bool) !sql_session.CommitResult {
     const frame = context.sql_command_fence orelse return error.InvalidLockScope;
     if (abort and tables.len != 0) return error.InvalidTxnRequest;
@@ -1293,7 +1301,7 @@ fn completeScoped(server: *http.ApiHttpServer, user: ?http.AuthenticatedIdentity
     var source: Registry = .{ .server = server, .context = context, .database_id = try databaseIdentity(&root, a) };
     if (source.database_id != frame.database) return error.InvalidLockScope;
     const captured_tables = try @import("../catalog/relation_lifetimes.zig").attachOwnerMinters(server, a, context, tables);
-    var cohort = distributed.ExternalPreparation.init(a, server.catalogSource(), captured_tables) catch |err| {
+    var cohort = distributed.ExternalPreparation.initWithDagDiscovery(a, server.catalogSource(), captured_tables, dagDiscovery(server, id, context)) catch |err| {
         diagnoseScopedFailure(.cohort, err, @errorReturnTrace());
         return err;
     };
@@ -1594,7 +1602,7 @@ pub fn execute(root: *execution.Adapter, session: *sql_session.Session, coordina
     var prepared = try server.preparePublicCommitWithIntegrity(scratch, tables, commit_context);
     defer prepared.deinit();
     const signed = try server.signCurrentRowPolicyMutationParticipants(scratch, prepared.tables, commit_context);
-    var cohort = try distributed.ExternalPreparation.init(scratch, server.catalogSource(), signed);
+    var cohort = try distributed.ExternalPreparation.initWithDagDiscovery(scratch, server.catalogSource(), signed, dagDiscovery(server, id, commit_context));
     defer cohort.deinit(scratch);
     try @import("data_locks.zig").attachPreparation(server, scratch, root.context, id, &cohort);
     var transport: ParticipantTransport = undefined;

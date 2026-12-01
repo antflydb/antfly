@@ -107,6 +107,7 @@ fn cloneTableMode(alloc: std.mem.Allocator, record: TableRecord, publication: bo
         .full_text_read_index = full_text_read_index,
         .storage = record.storage,
         .routing_storage_binding = record.routing_storage_binding,
+        .routing_has_dag = record.routing_has_dag,
         .object_storage_generation = record.object_storage_generation,
         .object_storage_identity = record.object_storage_identity,
         .lake_index_catalog_json = lake_index_catalog_json,

@@ -1292,8 +1292,20 @@ pub const DagVotePlanner = struct {
     plan: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, db_mod.types.DagDomainPrepare) anyerror!db_mod.types.DagDomainPrepare,
 };
 
+pub const DagOwnerDiscovery = struct {
+    ptr: *anyopaque,
+    discover: *const fn (*anyopaque, std.mem.Allocator, []const u8, table_catalog.AuthoritativeTableRoutingSnapshot, []const u64, db_mod.types.TxnId, db_mod.types.CancellationToken) anyerror![]const contract.DagOwnerPrepare,
+
+    pub const Request = struct {
+        port: ?DagOwnerDiscovery,
+        transaction: db_mod.types.TxnId,
+        cancellation: db_mod.types.CancellationToken,
+    };
+};
+
 pub const ExternalDagPreparation = struct {
     ptr: *anyopaque,
+    discover: ?DagOwnerDiscovery = null,
     seal: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void,
     plan: *const fn (*anyopaque, std.mem.Allocator, ExternalParticipant, db_mod.types.TxnId, []const ExternalParticipant) anyerror![]const db_mod.types.DagDomainPrepare,
 };
@@ -1436,8 +1448,12 @@ pub const ExternalPreparation = struct {
     history: ?history_completion = null,
 
     pub fn init(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest) !ExternalPreparation {
+        return initWithDagDiscovery(a, catalog, tables, null);
+    }
+
+    pub fn initWithDagDiscovery(a: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, discovery: ?DagOwnerDiscovery.Request) !ExternalPreparation {
         if (try contract.transactionProducer(tables) == .legacy_cdc) return error.ChangefeedCapabilityUnsupported;
-        const participants = try buildParticipantTxns(a, catalog, tables, true);
+        const participants = try buildParticipantTxnsWithDiscovery(a, catalog, tables, true, discovery);
         // The metadata decision owner supplies provenance for this lane.
         // Ordered-history producer flags belong to data-owned completion.
         for (participants.items) |*participant| participant.source_producer = .unlabelled;
@@ -2393,6 +2409,10 @@ const ParticipantRouting = struct {
 };
 
 fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool) !std.ArrayListUnmanaged(ParticipantTxn) {
+    return buildParticipantTxnsWithDiscovery(alloc, catalog, tables, freeze_routes, null);
+}
+
+fn buildParticipantTxnsWithDiscovery(alloc: std.mem.Allocator, catalog: table_catalog.CatalogSource, tables: []const TableCommitRequest, freeze_routes: bool, discovery: ?DagOwnerDiscovery.Request) !std.ArrayListUnmanaged(ParticipantTxn) {
     const producer = try contract.transactionProducer(tables);
     for (tables) |table| if (table.source_admission != null) return error.UnsupportedOperation;
     var reserved_tables = std.StringHashMapUnmanaged(void).empty;
@@ -2523,7 +2543,26 @@ fn buildParticipantTxns(alloc: std.mem.Allocator, catalog: table_catalog.Catalog
             const participant = try ensureParticipantTxn(alloc, alloc, &participants, groups, table.table_name, group_id, topology_epoch);
             try participant.integrity_commands.append(alloc, command);
         }
-        for (table.dag_owners) |owner| {
+        const dag_owners = owners: {
+            if (table.dag_owners.len != 0) break :owners table.dag_owners;
+            const cut = routing.compact orelse break :owners &.{};
+            if (!cut.has_dag) break :owners &.{};
+            var source_groups: std.ArrayList(u64) = .empty;
+            defer source_groups.deinit(alloc);
+            for (groups.values()) |index| {
+                const source = &participants.items[index];
+                if (source.writes.items.len != 0 or source.deletes.items.len != 0 or source.transforms.items.len != 0 or
+                    source.graph_writes.items.len != 0 or source.graph_deletes.items.len != 0)
+                    try source_groups.append(alloc, source.group_id);
+            }
+            if (source_groups.items.len == 0) break :owners &.{};
+            const request = discovery orelse return error.GraphConstraintNotReady;
+            const port = request.port orelse return error.GraphConstraintNotReady;
+            const discovered = try port.discover(port.ptr, alloc, table.table_name, cut, source_groups.items, request.transaction, request.cancellation);
+            if (discovered.len == 0) return error.GraphConstraintNotReady;
+            break :owners discovered;
+        };
+        for (dag_owners) |owner| {
             if (owner.domains.len == 0 or owner.domains.len > 64 or table.restore_staging_scope != null) return error.InvalidTxnRequest;
             const fence = owner.fence;
             if (routing.metadata_group_id != fence.metadata_group_id or
