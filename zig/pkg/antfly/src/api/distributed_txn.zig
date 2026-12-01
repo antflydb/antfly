@@ -3103,7 +3103,7 @@ fn executeMultiTableCommitOnce(
                 return switch (reason) {
                     error.GraphCycle => error.TransactionPrepareAbortedGraphCycle,
                     error.GraphConstraintCapacity => error.TransactionPrepareAbortedGraphCapacity,
-                    error.GraphConstraintNotReady, error.GraphConstraintBusy => error.TransactionPrepareAbortedGraphUnavailable,
+                    error.GraphConstraintNotReady, error.GraphConstraintBusy, error.GraphConstraintOwnerChanged, error.GraphConstraintRevisionChanged => error.TransactionPrepareAbortedGraphUnavailable,
                     else => reason,
                 };
             }

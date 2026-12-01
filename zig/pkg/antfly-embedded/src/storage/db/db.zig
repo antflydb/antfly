@@ -37374,7 +37374,11 @@ pub const DB = struct {
         _ = self.core.store.putBatchWithPromotionsReplayAndBuiltWrite(batch_ctx.io, writes.items, deletes.items, &.{}, .{ .sequence = sequence, .payload = replay }, null, .{ .ptr = &guard, .validate = Guard.validate }) catch |err| switch (err) {
             error.GraphCycle => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_cycle, &apply_held),
             error.GraphConstraintCapacity => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_capacity, &apply_held),
-            error.GraphConstraintBusy, error.GraphConstraintNotReady => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held),
+            error.GraphConstraintBusy,
+            error.GraphConstraintNotReady,
+            error.GraphConstraintOwnerChanged,
+            error.GraphConstraintRevisionChanged,
+            => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .graph_constraint_pending, &apply_held),
             error.EnrichmentSourceChanged => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .stale_source, &apply_held),
             error.ArtifactCoverageBaselinePending, error.ArtifactPublicationPending => return self.rejectArtifactPublicationAssumeApply(command, opts, replication_payload, .baseline_pending, &apply_held),
             else => return err,
