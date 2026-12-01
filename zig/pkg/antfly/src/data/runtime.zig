@@ -16596,8 +16596,17 @@ pub const DataServer = struct {
     }
 
     fn classifyDagEvidenceError(budget: *const GraphReadDeadline, err: anyerror) anyerror {
+        // Once a proposal may have reached Raft, preserve its outcome class.
+        // A deadline is only proof of capacity exhaustion at a timed wait.
+        switch (err) {
+            error.Timeout, error.ReadIndexTimeout, error.DeadlineExceeded, error.Cancelled, error.Canceled => {},
+            else => return err,
+        }
         const classified = budget.classify(err);
-        return if (classified == error.Timeout) error.GraphConstraintCapacity else classified;
+        return switch (classified) {
+            error.Timeout, error.DeadlineExceeded => error.GraphConstraintCapacity,
+            else => classified,
+        };
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
