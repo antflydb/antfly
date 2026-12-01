@@ -115,6 +115,25 @@ pub const Record = struct {
     result_parts: u32 = 0,
     result_digest: []const u8 = "",
 
+    pub fn jsonStringify(self: Record, writer: anytype) !void {
+        try writer.beginObject();
+        inline for (@typeInfo(Record).@"struct".field_names) |name| emit: {
+            // Older document owners strictly decode the shared envelope.
+            if (comptime std.mem.eql(u8, name, "delegation")) {
+                if (self.delegation == null) break :emit;
+            } else if (comptime std.mem.eql(u8, name, "lease_term")) {
+                if (self.lease_term == 0) break :emit;
+            } else if (comptime std.mem.eql(u8, name, "result_parts")) {
+                if (self.result_parts == 0) break :emit;
+            } else if (comptime std.mem.eql(u8, name, "result_digest")) {
+                if (self.result_digest.len == 0) break :emit;
+            }
+            try writer.objectField(name);
+            try writer.write(@field(self, name));
+        }
+        try writer.endObject();
+    }
+
     pub fn terminal(self: Record) bool {
         return switch (self.state) {
             .succeeded, .failed, .cancelled => true,
@@ -159,13 +178,12 @@ const ResultChunk = struct {
 /// Replicated agent results larger than one metadata value are split.
 const result_chunk_bytes: usize = 256 * 1024;
 pub const max_result_bytes: usize = 16 * result_chunk_bytes;
-pub const agent_research_prefix = "documents/agents:research:";
-pub const agent_retrieval_prefix = "documents/agents:retrieval:";
-pub fn isAgentStateKey(key: []const u8) bool {
-    return std.mem.startsWith(u8, key, "documents/agents:");
-}
+const job_state = @import("../metadata/job_state.zig");
+pub const agent_research_prefix = job_state.agent_key_prefix ++ "research:";
+pub const agent_retrieval_prefix = job_state.agent_key_prefix ++ "retrieval:";
 /// Metadata job rows need a non-empty owner.
 const auth_disabled_owner = "service:auth-disabled";
+const escaped_owner = "user:";
 
 pub const Begin = union(enum) {
     /// The caller owns this attempt and must call finish with the record.
@@ -205,14 +223,14 @@ pub const Store = struct {
     document_write_failed: bool = false,
     /// job_id -> encoded Record, owned by `alloc`.
     jobs: std.StringHashMapUnmanaged([]u8) = .empty,
-    /// Stable inventory for O(1) bounded document scheduler/GC slices. Document
-    /// tombstones retain their keys; ordinary research jobs never enter it.
-    document_keys: std.ArrayList([]const u8) = .empty,
+    agent_cursor: usize = 0,
+    cleanup_cursor: usize = 0,
+    job_keys: std.ArrayList([]const u8) = .empty,
     /// job_id -> owner and activity, kept beside `jobs` so quota checks do
     /// not re-parse every record. Keys are borrowed from `jobs`.
     meta: std.StringHashMapUnmanaged(Meta) = .empty,
 
-    const Meta = struct { owner: []u8, active: bool };
+    const Meta = struct { owner: []u8, active: bool, runnable_at: ?u64, expires_at: u64 };
 
     fn keyPrefix(self: *const Store) []const u8 {
         return switch (self.cfg.namespace) {
@@ -292,7 +310,7 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         if (self.replicated_page) |*page| page.deinit();
         if (self.replicated_after) |after| self.alloc.free(after);
-        self.document_keys.deinit(self.alloc);
+        self.job_keys.deinit(self.alloc);
         var meta_it = self.meta.valueIterator();
         while (meta_it.next()) |meta| self.alloc.free(meta.owner);
         self.meta.deinit(self.alloc);
@@ -314,47 +332,51 @@ pub const Store = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         if (self.replicated) |source| {
-            if (self.replicated_page == null or self.replicated_page_cursor >= self.replicated_page.?.value.rows.len) {
-                if (self.replicated_page) |*page| page.deinit();
-                self.replicated_page = null;
-                const encoded = try source.scan(self.alloc, self.replicated_after);
-                defer self.alloc.free(encoded);
-                var parsed = try std.json.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
-                errdefer parsed.deinit();
-                if (parsed.value.rows.len > @import("../metadata/job_state.zig").max_page_rows) return error.InvalidDocumentCheckpoint;
-                const after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
-                if (self.replicated_after) |old| {
-                    if (after) |next| if (std.mem.order(u8, next, old) != .gt) {
-                        self.alloc.free(next);
-                        return error.InvalidDocumentCheckpoint;
-                    };
-                    self.alloc.free(old);
-                }
-                self.replicated_after = after;
-                self.replicated_page = parsed;
-                self.replicated_page_cursor = 0;
-            }
+            try self.refreshPageLocked(source);
             const page = &self.replicated_page.?.value;
             while (self.replicated_page_cursor < page.rows.len) {
                 const row = page.rows[self.replicated_page_cursor];
                 self.replicated_page_cursor += 1;
-                if (!std.mem.startsWith(u8, row.key, "documents/") or isAgentStateKey(row.key)) continue;
+                if (!std.mem.startsWith(u8, row.key, "documents/") or job_state.isAgentStateKey(row.key)) continue;
                 const encoded = (try source.get(a, row.key)) orelse continue;
                 return try std.json.parseFromSliceLeaky(Record, a, encoded, .{ .allocate = .alloc_always });
             }
             return null;
         }
-        if (self.document_keys.items.len == 0) return null;
-        cursor.* %= self.document_keys.items.len;
-        const key = self.document_keys.items[cursor.*];
+        if (self.job_keys.items.len == 0) return null;
+        cursor.* %= self.job_keys.items.len;
+        const key = self.job_keys.items[cursor.*];
         cursor.* += 1;
         const bytes = self.jobs.get(key) orelse return error.InvalidDocumentCheckpoint;
         return try std.json.parseFromSliceLeaky(Record, a, bytes, .{ .allocate = .alloc_always });
     }
+    fn refreshPageLocked(self: *Store, source: @import("../metadata/job_state.zig").Persistence) !void {
+        if (self.replicated_page == null or self.replicated_page_cursor >= self.replicated_page.?.value.rows.len) {
+            if (self.replicated_page) |*page| page.deinit();
+            self.replicated_page = null;
+            const encoded = try source.scan(self.alloc, self.replicated_after);
+            defer self.alloc.free(encoded);
+            var parsed = try std.json.parseFromSlice(@import("../metadata/job_state.zig").Page, self.alloc, encoded, .{ .allocate = .alloc_always });
+            errdefer parsed.deinit();
+            if (parsed.value.rows.len > @import("../metadata/job_state.zig").max_page_rows) return error.InvalidDocumentCheckpoint;
+            const after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
+            if (self.replicated_after) |old| {
+                if (after) |next| if (std.mem.order(u8, next, old) != .gt) {
+                    self.alloc.free(next);
+                    return error.InvalidDocumentCheckpoint;
+                };
+                self.alloc.free(old);
+            }
+            self.replicated_after = after;
+            self.replicated_page = parsed;
+            self.replicated_page_cursor = 0;
+        }
+    }
+
     pub fn documentCount(self: *Store) usize {
         lock(&self.mutex);
         defer self.mutex.unlock();
-        return if (self.replicated != null) @import("../metadata/job_state.zig").max_page_rows else self.document_keys.items.len;
+        return if (self.replicated != null) @import("../metadata/job_state.zig").max_page_rows else self.job_keys.items.len;
     }
     pub fn retentionMillis(self: *const Store) u64 {
         return self.cfg.retention_ms orelse 7 * 86_400_000;
@@ -403,9 +425,9 @@ pub const Store = struct {
         if (self.opened_store) |opened| try opened.docstore.putBatch(&.{}, &.{durable_key});
         if (self.runtime) |runtime| try deleteRuntime(runtime, durable_key);
         const stable_key = self.jobs.getKey(id).?;
-        for (self.document_keys.items, 0..) |entry, index| {
+        for (self.job_keys.items, 0..) |entry, index| {
             if (entry.ptr == stable_key.ptr) {
-                _ = self.document_keys.swapRemove(index);
+                _ = self.job_keys.swapRemove(index);
                 break;
             }
         }
@@ -440,7 +462,7 @@ pub const Store = struct {
             return;
         }
         // Migrate only on the first authority attachment. Never import a stale
-        // mirror again after a handoff; tombstones are permanent at the source.
+        // mirror again after a handoff or process restart.
         if (!self.replicated_migrated) {
             var it = self.jobs.iterator();
             while (it.next()) |entry| {
@@ -454,6 +476,11 @@ pub const Store = struct {
                 record.not_before_ms = run.not_before_ms;
                 record.phase = if (run.retired) "document-retired" else "document";
                 _ = try source.compareExchange(try std.fmt.bufPrint(&key_buf, "documents/{s}", .{entry.key_ptr.*}), null, try std.json.Stringify.valueAlloc(a, record, .{}), term);
+                // Both CAS outcomes establish an authoritative row. Discard
+                // the migration input before a later collection can remove it.
+                const local_key = try std.mem.concat(a, u8, &.{ self.keyPrefix(), entry.key_ptr.* });
+                if (self.opened_store) |opened| try opened.docstore.putBatch(&.{}, &.{local_key});
+                if (self.runtime) |runtime| try deleteRuntime(runtime, local_key);
             }
         }
         var replacement = Store.init(self.alloc, self.cfg);
@@ -467,7 +494,7 @@ pub const Store = struct {
         self.replicated_after = null;
         std.mem.swap(@TypeOf(self.jobs), &self.jobs, &replacement.jobs);
         std.mem.swap(@TypeOf(self.meta), &self.meta, &replacement.meta);
-        std.mem.swap(@TypeOf(self.document_keys), &self.document_keys, &replacement.document_keys);
+        std.mem.swap(@TypeOf(self.job_keys), &self.job_keys, &replacement.job_keys);
         self.replicated_term.store(term, .release);
         self.replicated_migrated = true;
         self.document_write_failed = false;
@@ -622,7 +649,7 @@ pub const Store = struct {
             record.state = .cancelled;
             record.last_error = "cancel_requested";
             record.updated_at_ms = now;
-            if (!try self.publishLocked(arena, record, snapshot.prior, term)) return .{ .busy = record };
+            if (!try self.publishLocked(arena, record, snapshot.prior, term)) return .{ .busy = ((try self.readLocked(arena, job_id)) orelse return null).record };
             return .{ .terminal = record };
         }
         record.state = .running;
@@ -668,7 +695,7 @@ pub const Store = struct {
         record.lease_until_ms = 0;
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
-        if (!try self.publishLocked(arena, record, snapshot.prior, claimed.lease_term)) {
+        if (!try self.publishOutcomeLocked(arena, &record, snapshot, claimed.lease_term)) {
             return ((try self.readLocked(arena, claimed.job_id)) orelse return error.NotFound).record;
         }
         return record;
@@ -692,8 +719,25 @@ pub const Store = struct {
         record.lease_until_ms = now +| lease_ms;
         record.updated_at_ms = now;
         record.expires_at_ms = now + self.retentionMillis();
-        if (!try self.publishLocked(arena, record, snapshot.prior, claimed.lease_term)) return null;
+        if (!try self.publishOutcomeLocked(arena, &record, snapshot, claimed.lease_term)) return null;
         return record;
+    }
+
+    fn publishOutcomeLocked(self: *Store, arena: std.mem.Allocator, record: *Record, snapshot: Snapshot, term: u64) !bool {
+        return self.publishLocked(arena, record.*, snapshot.prior, term) catch |err| switch (err) {
+            error.AgentJobStateTooLarge, error.AgentJobResultTooLarge => blk: {
+                record.state = if (record.cancel_requested) .cancelled else .failed;
+                record.last_error = if (record.cancel_requested) "cancel_requested" else @errorName(err);
+                record.request = "{}";
+                record.result = null;
+                record.result_parts = 0;
+                record.result_digest = "";
+                record.query = "";
+                record.lease_until_ms = 0;
+                break :blk try self.publishLocked(arena, record.*, snapshot.prior, term);
+            },
+            else => return err,
+        };
     }
 
     pub fn requestCancel(self: *Store, arena: std.mem.Allocator, job_id: []const u8, owner: []const u8) !?Record {
@@ -726,12 +770,14 @@ pub const Store = struct {
         lock(&self.mutex);
         defer self.mutex.unlock();
         var out: std.ArrayListUnmanaged(Record) = .empty;
-        var it = self.jobs.valueIterator();
-        while (it.next()) |encoded| {
+        for (0..@min(self.job_keys.items.len, @max(limit, 32))) |_| {
             if (out.items.len >= limit) break;
-            const record = std.json.parseFromSliceLeaky(Record, arena, try arena.dupe(u8, encoded.*), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch continue;
-            if (record.delegation == null or record.terminal() or record.not_before_ms > now) continue;
-            if (record.state == .running and now < record.lease_until_ms) continue;
+            self.agent_cursor %= self.job_keys.items.len;
+            const key = self.job_keys.items[self.agent_cursor];
+            self.agent_cursor += 1;
+            const meta = self.meta.get(key).?;
+            if ((meta.runnable_at orelse continue) > now or meta.expires_at <= now) continue;
+            const record = try std.json.parseFromSliceLeaky(Record, arena, self.jobs.get(key).?, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
             try out.append(arena, record);
         }
         return out.toOwnedSlice(arena);
@@ -748,37 +794,44 @@ pub const Store = struct {
         const source = self.agentSource() orelse return null;
         const term = try self.currentTerm();
         for (0..2) |_| {
-            if (self.replicated_page == null or self.replicated_page_cursor >= self.replicated_page.?.value.rows.len) {
-                if (self.replicated_page) |*page| page.deinit();
-                self.replicated_page = null;
-                const encoded = try source.scan(self.alloc, self.replicated_after);
-                defer self.alloc.free(encoded);
-                var parsed = try std.json.parseFromSlice(contract.Page, self.alloc, encoded, .{ .allocate = .alloc_always });
-                errdefer parsed.deinit();
-                if (parsed.value.rows.len > contract.max_page_rows) return error.InvalidDocumentCheckpoint;
-                if (self.replicated_after) |old| self.alloc.free(old);
-                self.replicated_after = if (parsed.value.next) |next| try self.alloc.dupe(u8, next) else null;
-                self.replicated_page = parsed;
-                self.replicated_page_cursor = 0;
-            }
+            try self.refreshPageLocked(source);
             const page = &self.replicated_page.?.value;
             while (self.replicated_page_cursor < page.rows.len) {
                 const row = page.rows[self.replicated_page_cursor];
                 self.replicated_page_cursor += 1;
                 if (!std.mem.startsWith(u8, row.key, self.agentPrefix())) continue;
-                const bytes = (try source.get(arena, row.key)) orelse continue;
-                const state = contract.ownerState(arena, bytes) catch continue;
+                var scratch = std.heap.ArenaAllocator.init(self.alloc);
+                defer scratch.deinit();
+                const work = scratch.allocator();
+                const bytes = row.value;
+                const state = try contract.ownerState(work, bytes);
                 const now = nowMillis();
-                if (!contract.active(state) and state.expires_at_ms != 0 and state.expires_at_ms <= now) {
+                if (state.expires_at_ms != 0 and state.expires_at_ms <= now and
+                    !(state.state == .running and state.lease_until_ms > now))
+                {
+                    if (contract.active(state)) {
+                        // Release the owner quota even if a client never polls again.
+                        // A concurrent claim or renewal invalidates this snapshot.
+                        var expired = try std.json.parseFromSliceLeaky(Record, work, bytes, .{ .ignore_unknown_fields = true });
+                        expired.state = .cancelled;
+                        expired.last_error = "expired";
+                        expired.lease_until_ms = 0;
+                        const retired = try std.json.Stringify.valueAlloc(work, expired, .{});
+                        const previous = contract.digest(bytes);
+                        if (try source.compareExchange(row.key, &previous, retired, term))
+                            try expireReplicatedRow(work, source, row.key, retired, term, now);
+                        continue;
+                    }
                     // Retention ended. Agent job ids are random and never
                     // reused, so nothing needs the row as a fence: delete it
                     // (main rows and result chunks expire independently).
-                    try expireReplicatedRow(arena, source, row.key, bytes, term, now);
+                    try expireReplicatedRow(work, source, row.key, bytes, term, now);
                     continue;
                 }
                 if (std.mem.indexOf(u8, row.key[self.agentPrefix().len..], ":") != null) continue; // result chunk
                 if (!contract.active(state)) continue;
-                const record = try self.decodeReplicated(arena, source, bytes);
+                var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+                decodeAgentOwner(&record);
                 return record;
             }
             if (self.replicated_after == null) return null;
@@ -795,26 +848,23 @@ pub const Store = struct {
         const now = nowMillis();
         lock(&self.mutex);
         defer self.mutex.unlock();
-        var expired = std.ArrayListUnmanaged([]const u8).empty;
-        defer expired.deinit(self.alloc);
-        var it = self.jobs.iterator();
-        while (it.next()) |entry| {
-            // A record that no longer parses can never be served, counted or
-            // expired normally; remove it rather than keep it forever.
-            var parsed = std.json.parseFromSlice(Record, self.alloc, entry.value_ptr.*, .{ .ignore_unknown_fields = true }) catch {
-                expired.append(self.alloc, entry.key_ptr.*) catch {};
-                continue;
-            };
-            defer parsed.deinit();
-            if (parsed.value.expires_at_ms > now) continue;
-            if (parsed.value.state == .running and now < parsed.value.lease_until_ms) continue;
-            expired.append(self.alloc, entry.key_ptr.*) catch continue;
-        }
-        for (expired.items) |job_id| {
+        for (0..@min(self.job_keys.items.len, 32)) |_| {
+            if (self.job_keys.items.len == 0) break;
+            self.cleanup_cursor %= self.job_keys.items.len;
+            const index = self.cleanup_cursor;
+            self.cleanup_cursor += 1;
+            const job_id = self.job_keys.items[index];
+            if (self.meta.get(job_id).?.expires_at > now) {
+                if (std.json.parseFromSlice(Record, self.alloc, self.jobs.get(job_id).?, .{ .ignore_unknown_fields = true })) |parsed| {
+                    parsed.deinit();
+                    continue;
+                } else |err| if (err == error.OutOfMemory) continue;
+            }
             const key = std.fmt.allocPrint(self.alloc, "{s}{s}", .{ self.keyPrefix(), job_id }) catch continue;
             defer self.alloc.free(key);
-            if (self.opened_store) |opened| opened.docstore.putBatch(&.{}, &.{key}) catch {};
-            if (self.runtime) |runtime| deleteRuntime(runtime, key) catch {};
+            if (self.opened_store) |opened| opened.docstore.putBatch(&.{}, &.{key}) catch continue;
+            if (self.runtime) |runtime| deleteRuntime(runtime, key) catch continue;
+            _ = self.job_keys.swapRemove(index);
             if (self.meta.fetchRemove(job_id)) |removed| self.alloc.free(removed.value.owner);
             if (self.jobs.fetchRemove(job_id)) |removed| {
                 self.alloc.free(removed.value);
@@ -855,8 +905,11 @@ pub const Store = struct {
         return std.fmt.bufPrint(buf, "{s}{s}", .{ self.agentPrefix(), job_id });
     }
 
-    fn chunkKey(self: *const Store, buf: []u8, job_id: []const u8, index: usize) ![]const u8 {
-        return std.fmt.bufPrint(buf, "{s}{s}:r{d}", .{ self.agentPrefix(), job_id, index });
+    fn chunkKey(self: *const Store, buf: []u8, job_id: []const u8, result_digest: []const u8, index: usize) ![]const u8 {
+        // Earlier rows used a hex digest and fixed chunk slots. Keep them
+        // readable while new generations own distinct, immutable payloads.
+        if (result_digest.len == 64) return std.fmt.bufPrint(buf, "{s}{s}:r{d}", .{ self.agentPrefix(), job_id, index });
+        return std.fmt.bufPrint(buf, "{s}{s}:{s}:{d}", .{ self.agentPrefix(), job_id, result_digest, index });
     }
 
     /// Zero outside replicated mode. In replicated mode a store that has not
@@ -872,7 +925,7 @@ pub const Store = struct {
         if (self.agentSource()) |source| {
             var key_buf: [160]u8 = undefined;
             const bytes = (try source.get(arena, try self.agentKey(&key_buf, job_id))) orelse return null;
-            const record = (try self.decodeReplicated(arena, source, bytes)) orelse return null;
+            const record = try self.decodeReplicated(arena, source, bytes);
             return .{ .record = record, .prior = bytes };
         }
         const encoded = self.jobs.get(job_id) orelse return null;
@@ -880,21 +933,30 @@ pub const Store = struct {
         return .{ .record = record, .prior = null };
     }
 
+    fn decodeAgentOwner(record: *Record) void {
+        if (std.mem.eql(u8, record.owner, auth_disabled_owner)) {
+            record.owner = "";
+        } else if (std.mem.startsWith(u8, record.owner, escaped_owner) and (std.mem.eql(u8, record.owner[escaped_owner.len..], auth_disabled_owner) or std.mem.startsWith(u8, record.owner[escaped_owner.len..], escaped_owner))) {
+            record.owner = record.owner[escaped_owner.len..];
+        }
+    }
+
     /// Decode a replicated row and hydrate its result chunks. Tombstones and
     /// rows whose chunks no longer match the recorded digest read as absent
     /// result (the record itself stays readable).
-    fn decodeReplicated(self: *Store, arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, bytes: []const u8) !?Record {
-        var record = std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return null;
-        if (std.mem.eql(u8, record.owner, auth_disabled_owner)) record.owner = "";
+    fn decodeReplicated(self: *Store, arena: std.mem.Allocator, source: @import("../metadata/job_state.zig").Persistence, bytes: []const u8) !Record {
+        var record = try std.json.parseFromSliceLeaky(Record, arena, bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always });
+        decodeAgentOwner(&record);
         if (record.result_parts == 0) return record;
         var joined: std.ArrayListUnmanaged(u8) = .empty;
         for (0..record.result_parts) |index| {
             var key_buf: [192]u8 = undefined;
-            const chunk_bytes = (try source.get(arena, try self.chunkKey(&key_buf, record.job_id, index))) orelse {
+            const chunk_bytes = (try source.get(arena, try self.chunkKey(&key_buf, record.job_id, record.result_digest, index))) orelse {
                 record.result = null;
                 return record;
             };
-            const chunk = std.json.parseFromSliceLeaky(ResultChunk, arena, chunk_bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+            const chunk = std.json.parseFromSliceLeaky(ResultChunk, arena, chunk_bytes, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| {
+                if (err == error.OutOfMemory) return err;
                 record.result = null;
                 return record;
             };
@@ -912,7 +974,9 @@ pub const Store = struct {
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(joined.items, &digest, .{});
         const hex = std.fmt.bytesToHex(digest, .lower);
-        record.result = if (std.mem.eql(u8, &hex, record.result_digest)) joined.items else null;
+        var compact: [43]u8 = undefined;
+        const encoded = std.base64.url_safe_no_pad.Encoder.encode(&compact, &digest);
+        record.result = if (std.mem.eql(u8, &hex, record.result_digest) or std.mem.eql(u8, encoded, record.result_digest)) joined.items else null;
         return record;
     }
 
@@ -928,14 +992,27 @@ pub const Store = struct {
         const contract = @import("../metadata/job_state.zig");
         if (term == 0 or term != self.replicated_term.load(.acquire)) return error.NotLeader;
         var stored = record;
-        if (stored.owner.len == 0) stored.owner = auth_disabled_owner;
+        if (stored.owner.len == 0) {
+            stored.owner = auth_disabled_owner;
+        } else if (std.mem.eql(u8, stored.owner, auth_disabled_owner) or std.mem.startsWith(u8, stored.owner, escaped_owner)) {
+            stored.owner = try std.mem.concat(arena, u8, &.{ escaped_owner, stored.owner });
+        }
         stored.result_parts = 0;
         stored.result_digest = "";
         if (record.result) |result| if (result.len > 2) {
+            if (result.len <= result_chunk_bytes) {
+                const inline_record = try std.json.Stringify.valueAlloc(arena, stored, .{});
+                if (inline_record.len <= contract.max_value_bytes) return self.publishRoot(source, stored.job_id, inline_record, prior, term);
+            }
             if (result.len > max_result_bytes) return error.AgentJobResultTooLarge;
             var digest: [32]u8 = undefined;
             std.crypto.hash.sha2.Sha256.hash(result, &digest, .{});
-            stored.result_digest = try arena.dupe(u8, &std.fmt.bytesToHex(digest, .lower));
+            var compact: [43]u8 = undefined;
+            stored.result_digest = try arena.dupe(u8, std.base64.url_safe_no_pad.Encoder.encode(&compact, &digest));
+            stored.result_parts = @intCast(std.math.divCeil(usize, result.len, result_chunk_bytes) catch unreachable);
+            stored.result = null;
+            const root = try std.json.Stringify.valueAlloc(arena, stored, .{});
+            if (root.len > contract.max_value_bytes) return error.AgentJobStateTooLarge;
             var index: usize = 0;
             var offset: usize = 0;
             while (offset < result.len) : (index += 1) {
@@ -949,20 +1026,31 @@ pub const Store = struct {
                     .data = data,
                 }, .{});
                 var key_buf: [192]u8 = undefined;
-                const key = try self.chunkKey(&key_buf, record.job_id, index);
+                const key = try self.chunkKey(&key_buf, record.job_id, stored.result_digest, index);
                 const existing = try source.get(arena, key);
+                if (existing) |bytes| {
+                    const previous = try std.json.parseFromSliceLeaky(ResultChunk, arena, bytes, .{ .ignore_unknown_fields = true });
+                    if (previous.expires_at_ms >= stored.expires_at_ms and std.mem.eql(u8, previous.data, data)) {
+                        offset = end;
+                        continue;
+                    }
+                }
                 const existing_digest: ?[32]u8 = if (existing) |bytes| contract.digest(bytes) else null;
                 if (!try source.compareExchange(key, if (existing_digest) |*value| value else null, chunk, term)) return false;
                 offset = end;
             }
-            stored.result_parts = @intCast(index);
-            stored.result = null;
+            return self.publishRoot(source, stored.job_id, root, prior, term);
         };
         const encoded = try std.json.Stringify.valueAlloc(arena, stored, .{});
         if (encoded.len > contract.max_value_bytes) return error.AgentJobStateTooLarge;
+        return self.publishRoot(source, stored.job_id, encoded, prior, term);
+    }
+
+    fn publishRoot(self: *Store, source: @import("../metadata/job_state.zig").Persistence, job_id: []const u8, encoded: []const u8, prior: ?[]const u8, term: u64) !bool {
+        const contract = @import("../metadata/job_state.zig");
         var key_buf: [160]u8 = undefined;
         const prior_digest: ?[32]u8 = if (prior) |bytes| contract.digest(bytes) else null;
-        return source.compareExchange(try self.agentKey(&key_buf, record.job_id), if (prior_digest) |*value| value else null, encoded, term);
+        return source.compareExchange(try self.agentKey(&key_buf, job_id), if (prior_digest) |*value| value else null, encoded, term);
     }
 
     const Publication = union(enum) { local, compare: struct { expected: ?[]const u8, term: u64 } };
@@ -984,7 +1072,7 @@ pub const Store = struct {
         errdefer self.alloc.free(owner);
         try self.meta.ensureUnusedCapacity(self.alloc, 1);
         const existing = self.jobs.getKey(record.job_id);
-        if (existing == null and self.cfg.namespace == .documents) try self.document_keys.ensureUnusedCapacity(self.alloc, 1);
+        if (existing == null) try self.job_keys.ensureUnusedCapacity(self.alloc, 1);
         var new_key: ?[]u8 = null;
         defer if (new_key) |key| self.alloc.free(key);
         const stable_key = existing orelse key: {
@@ -1014,12 +1102,12 @@ pub const Store = struct {
             entry.value_ptr.* = encoded;
         } else {
             self.jobs.putAssumeCapacity(stable_key, encoded);
-            if (self.cfg.namespace == .documents) self.document_keys.appendAssumeCapacity(stable_key);
+            self.job_keys.appendAssumeCapacity(stable_key);
             new_key = null;
         }
         const slot = self.meta.getOrPutAssumeCapacity(stable_key);
         if (slot.found_existing) self.alloc.free(slot.value_ptr.owner);
-        slot.value_ptr.* = .{ .owner = owner, .active = !record.terminal() };
+        slot.value_ptr.* = .{ .owner = owner, .active = !record.terminal(), .runnable_at = if (record.delegation != null and !record.terminal()) @max(record.not_before_ms, record.lease_until_ms) else null, .expires_at = @max(record.expires_at_ms, if (record.state == .running) record.lease_until_ms else 0) };
         return true;
     }
 };
@@ -1215,6 +1303,7 @@ pub fn advanceClaimed(
         if (last) return store.finish(arena, claimed, outcome);
         current = (try store.checkpoint(arena, claimed, outcome, lease_ms)) orelse
             return store.finish(arena, claimed, outcome);
+        if (current.terminal()) return current;
     }
 }
 
@@ -1520,9 +1609,27 @@ test "research job replicated store fences a superseded leader, chunks results a
     try std.testing.expectEqualSlices(u8, large, loaded.result.?);
     try std.testing.expect((try new_leader.load(arena, "rsj_handoff", "mallory")) == null);
 
+    // Losing the root CAS after writing a different generation must leave
+    // the committed checkpoint readable, including all of its original chunks.
+    var stale = loaded;
+    const alternate = try arena.dupe(u8, large);
+    alternate[1] = 'y';
+    stale.result = alternate;
+    try std.testing.expect(!try new_leader.publishLocked(arena, stale, "stale root", 2));
+    try std.testing.expectEqualSlices(u8, large, (try new_leader.load(arena, loaded.job_id, "alice")).?.result.?);
+
+    a.free(try new_leader.create(a, "rsj_oversized", "alice", "q", "{}"));
+    const oversized = (try new_leader.begin(arena, "rsj_oversized", "alice", 60000)).?.started;
+    const failed = try new_leader.finish(arena, oversized, .{ .state = .succeeded, .phase = "done", .request = "{}", .result = try arena.alloc(u8, max_result_bytes + 1) });
+    try std.testing.expectEqual(JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("AgentJobResultTooLarge", failed.last_error.?);
+
     // An auth-disabled owner is stored under a service owner and read back.
     a.free(try new_leader.create(a, "rsj_anonymous", "", "q", "{}"));
     try std.testing.expectEqualStrings("", (try new_leader.load(arena, "rsj_anonymous", "")).?.owner);
+    a.free(try new_leader.create(a, "rsj_named", auth_disabled_owner, "q", "{}"));
+    try std.testing.expect((try new_leader.load(arena, "rsj_named", "")) == null);
+    try std.testing.expectEqualStrings(auth_disabled_owner, (try new_leader.load(arena, "rsj_named", auth_disabled_owner)).?.owner);
 }
 
 test "research job replicated rows are deleted at expiry, or deferred while deletion is unsupported" {
@@ -1542,7 +1649,7 @@ test "research job replicated rows are deleted at expiry, or deferred while dele
     try store.attachReplicated(backend.capability());
     try store.prepareReplicatedLeadership(1);
     a.free(try store.create(a, "rsj_expiring", "alice", "q", "{}"));
-    _ = (try store.requestCancel(arena, "rsj_expiring", "alice")).?;
+    // An abandoned queued job must release its active quota at expiry.
     const deadline = nowMillis() + 50;
     while (nowMillis() <= deadline and nowMillis() < (try store.loadForDriver(arena, "rsj_expiring")).?.expires_at_ms + 1) {}
     try std.testing.expect((try store.nextDue(arena)) == null);

@@ -527,7 +527,10 @@ pub fn visibleSkillsAlloc(arena: std.mem.Allocator, options: CatalogOptions, ext
             if (member.object_kind != .skill) continue;
             if (!std.mem.eql(u8, member.extension_name, installed.name)) continue;
             if (!(try extensionMemberVisible(arena, installed, member, ctx.permissions))) continue;
-            var skill = parseExtensionSkillDescriptor(arena, installed, member) catch continue;
+            var skill = parseExtensionSkillDescriptor(arena, installed, member) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
             if (!extensionSkillAllowedAndMatches(options, installed, member, skill, null, null)) {
                 skill.deinit();
                 continue;
@@ -555,7 +558,10 @@ fn skillNameSegmentAlloc(arena: std.mem.Allocator, raw: []const u8) !?[]const u8
     var pending_hyphen = false;
     for (raw) |byte| {
         if (std.ascii.isAlphanumeric(byte)) {
-            if (pending_hyphen and out.items.len > 0) try out.append(arena, '-');
+            if (pending_hyphen and out.items.len > 0) {
+                if (out.items.len == 63) break;
+                try out.append(arena, '-');
+            }
             pending_hyphen = false;
             try out.append(arena, std.ascii.toLower(byte));
         } else pending_hyphen = true;

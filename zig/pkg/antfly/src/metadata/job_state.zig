@@ -22,6 +22,11 @@ const A = std.mem.Allocator;
 pub const max_value_bytes = 512 * 1024;
 pub const max_page_rows = 32;
 pub const max_active_per_owner: u64 = 16;
+pub const agent_key_prefix = "documents/agents:";
+pub fn isAgentStateKey(key: []const u8) bool {
+    return std.mem.startsWith(u8, key, agent_key_prefix);
+}
+
 /// A compare-and-swap of a `documents/` row to this value deletes the row
 /// (`remove_job_state_if_matches`): backends translate it before proposing
 /// and never store it. Only inactive rows are removed, and only once every
@@ -124,7 +129,10 @@ fn check(status: errors.Status) !void {
 
 pub const OwnerState = struct { owner: []const u8, state: enum { queued, running, succeeded, failed, cancelled }, expires_at_ms: u64 = 0, lease_until_ms: u64 = 0, created_at_ms: u64 = 0, not_before_ms: u64 = 0, maintenance_not_before_ms: u64 = 0 };
 pub fn ownerState(a: A, value: []const u8) !OwnerState {
-    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return error.InvalidDocumentCheckpoint;
+    const state = std.json.parseFromSliceLeaky(OwnerState, a, value, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return error.InvalidDocumentCheckpoint,
+    };
     if (state.owner.len == 0 or state.owner.len > 4096) return error.InvalidDocumentCheckpoint;
     return state;
 }

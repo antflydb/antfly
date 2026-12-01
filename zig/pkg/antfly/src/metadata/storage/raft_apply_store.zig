@@ -41573,7 +41573,7 @@ pub const RaftApplyStore = struct {
                 const contract = @import("../job_state.zig");
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
                 defer scratch.deinit();
-                const state = contract.ownerState(scratch.allocator(), current) catch return;
+                const state = try contract.ownerState(scratch.allocator(), current);
                 if (contract.active(state)) return;
                 var schedule_buf: [320]u8 = undefined;
                 if (try jobScheduleKeyForGroup(&schedule_buf, group_id, record.key, state)) |schedule_key| {

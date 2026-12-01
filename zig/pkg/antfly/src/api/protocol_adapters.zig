@@ -152,7 +152,7 @@ const query_request_description_json =
 ;
 
 const mcp_capabilities_description_json =
-    \\{"protocol":"mcp","protocol_version":"2025-06-18","protocol_versions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"stateless_protocol_version":"2026-07-28","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false,"stateless_requests_ignore_sessions":true},"extensions":{"io.modelcontextprotocol/skills":{"skills":"built-in antfly-* skills and visible extension skills, served as skill:// resources"},"io.modelcontextprotocol/tasks":{"tools":["retrieval","research","restore"],"driver":"jobs admitted with a database user or API key run in the background on the metadata leader under that credential's live grants, limited to the admitted tables; jobs admitted with an upstream token advance while polled"}},"elicitation":{"form":["drop_table","drop_index","restore"]},"agents":{"retrieval":"durable retrieval job; task when supported, otherwise synchronous","research":"durable research job; requires the tasks extension"},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
+    \\{"protocol":"mcp","protocol_version":"2025-06-18","protocol_versions":["2026-07-28","2025-06-18"],"stateless_protocol_version":"2026-07-28","transport":"streamable_http","endpoint":"/mcp/v1","sessions":{"initialize_returns_session_id":true,"delete_closes_session":true,"last_event_id_cursor_supported":true,"historical_replay":false,"stateless_requests_ignore_sessions":true},"extensions":{"io.modelcontextprotocol/skills":{"skills":"built-in antfly-* skills and visible extension skills, served as skill:// resources"},"io.modelcontextprotocol/tasks":{"tools":["retrieval","research","restore"],"driver":"jobs admitted with a database user or API key run in the background on the metadata leader under that credential's live grants, limited to the admitted tables; jobs admitted with an upstream token advance while polled"}},"elicitation":{"form":["drop_table","drop_index","restore"]},"agents":{"retrieval":"durable retrieval job; task when supported, otherwise synchronous","research":"durable research job; requires the tasks extension"},"query_builder":"Use the A2A query-builder skill for agentic natural-language query planning. MCP stays focused on deterministic database tools and raw QueryRequest execution.","tools":{"deterministic":["list_tables","describe_table","list_indexes","describe_indexes","get_document","sample_documents","query","describe_query_request"],"write":["create_table","drop_table","create_index","drop_index","batch","backup","restore"],"schema_helpers":["describe_query_request","describe_mcp_capabilities"]},"query":{"raw_query_request":true,"raw_query_request_argument":"queryRequest","shorthand_arguments":["fullTextSearch","fullTextSearchField","fullTextIndex","semanticSearch","fields","limit","orderBy","indexes","filterPrefix"],"raw_mode_exclusive":true}}
 ;
 
 const mcp_tool_specs = [_]McpToolSpec{
@@ -378,8 +378,8 @@ pub const McpRequest = struct {
     last_event_id: ?[]const u8 = null,
     /// `MCP-Protocol-Version`, required on stateless (2026-07-28) POSTs.
     protocol_version: ?[]const u8 = null,
-    /// `Mcp-Method`, checked against the body when present.
     mcp_method: ?[]const u8 = null,
+    mcp_name: ?[]const u8 = null,
     body: []const u8 = "",
 };
 
@@ -739,21 +739,32 @@ fn executeMcpRequestFiltered(server_ptr: anytype, request: McpRequest, authentic
         input_schema_count += 1;
     }
 
+    var skill_arena = std.heap.ArenaAllocator.init(server_ptr.alloc);
+    defer skill_arena.deinit();
+    const SkillCatalog = struct {
+        server: Server,
+        arena: std.mem.Allocator,
+        snapshot: @TypeOf(snapshot_opt),
+        identity: @TypeOf(authenticated_identity),
+        extension: ?[]const u8,
+        fn load(raw: *anyopaque, protocol: *mcp.Server) !void {
+            const catalog: *@This() = @ptrCast(@alignCast(raw));
+            try registerVisibleSkills(catalog.server, catalog.arena, protocol, catalog.snapshot, catalog.identity, catalog.extension);
+        }
+    };
+    var catalog = SkillCatalog{ .server = server_ptr, .arena = skill_arena.allocator(), .snapshot = snapshot_opt, .identity = authenticated_identity, .extension = extension_name_filter };
     var task_provider = AgentTaskProvider(Server, @TypeOf(authenticated_identity)){ .server = server_ptr, .identity = authenticated_identity };
     var protocol_server = mcp.Server{
         .implementation = .{ .name = "antfly", .version = "1.0.0" },
         .instructions = if (extension_name_filter == null) mcp_server_instructions else null,
         .session_store = server_ptr.mcp_sessions.iface(),
+        .skill_loader = .{ .ptr = &catalog, .load = SkillCatalog.load },
         .task_provider = if (extension_name_filter == null) task_provider.iface() else null,
         .max_tool_result_bytes = server_ptr.cfg.mcp_max_tool_result_bytes,
         .tool_result_too_large_text = mcp_tool_result_too_large_text,
     };
     defer protocol_server.deinit(server_ptr.alloc);
 
-    // Skills follow the same visibility rules as ARD, from the same sources.
-    var skill_arena_impl = std.heap.ArenaAllocator.init(server_ptr.alloc);
-    defer skill_arena_impl.deinit();
-    try registerVisibleSkills(server_ptr, skill_arena_impl.allocator(), &protocol_server, snapshot_opt, authenticated_identity, extension_name_filter);
     if (extension_name_filter == null) {
         for (&contexts, mcp_tool_specs, 0..) |*ctx, spec, i| {
             if (!mcpToolVisibleForIdentity(spec, authenticated_identity)) continue;
@@ -916,7 +927,7 @@ fn executeMcpTransport(server_ptr: anytype, protocol_server: *mcp.Server, reques
         .post => protocol_server.handleStreamableHttpPostRequest(
             server_ptr.alloc,
             request.body,
-            .{ .session_id = request.session_id, .protocol_version = request.protocol_version, .method = request.mcp_method },
+            .{ .session_id = request.session_id, .protocol_version = request.protocol_version, .method = request.mcp_method, .name = request.mcp_name },
         ) catch |err| switch (err) {
             error.McpSessionCapacityExceeded => return try contextual_operations.textAlloc(server_ptr.alloc, 429, "MCP session capacity exceeded"),
             // Agent and restore jobs are replicated: followers send callers
@@ -997,7 +1008,11 @@ fn confirmDestructiveTool(
     context: mcp.CallContext,
     authenticated_identity: anytype,
 ) !?mcp.ToolOutcome {
-    if (!context.canElicitForm()) return null;
+    if (!context.canElicitForm()) {
+        if (context.input_responses != null or context.request_state != null)
+            return .{ .complete = try mcpError(alloc, "confirmation retry requires form elicitation") };
+        return null;
+    }
     const table_name = jsonStringArg(args, "tableName") orelse return null;
     const target_name = switch (spec.kind) {
         .drop_index => jsonStringArg(args, "indexName") orelse return null,
@@ -1008,7 +1023,7 @@ fn confirmDestructiveTool(
         .drop_index => "confirm-drop-index",
         else => "confirm-restore",
     };
-    const principal: []const u8 = if (authenticated_identity) |identity| identity.username else "";
+    const principal: []const u8 = if (authenticated_identity) |identity| (if (identity.credential_principal.len > 0) identity.credential_principal else identity.username) else "";
     const digest = try mcp.request_state.argumentsDigest(alloc, args);
     const sealer: mcp.request_state.Sealer = .{ .key = try server_ptr.mcpRequestStateKey(server_ptr.inferenceIo()) };
     const expected: mcp.request_state.Claims = .{ .principal = principal, .tool = spec.name, .arguments = &digest, .purpose = purpose, .expires_at_ms = 0 };
@@ -1087,6 +1102,8 @@ fn agentJobErrorText(err: anyerror) []const u8 {
         error.InvalidResearchState => "research_state was modified or issued by another server",
         error.Forbidden => "forbidden",
         error.TableNotFound, error.NotFound => "not found",
+        error.TableTopologyProtocolUpgradeRequired => "agent job storage requires a cluster upgrade",
+        error.AgentJobStateTooLarge => "agent job exceeds the storage limit",
         error.TooManyActiveJobs => "too many active agent jobs; wait for one to finish or cancel it",
         error.MissingGenerationConfig => "research requires a top-level generator or chain, or generators for plan, research and write",
         else => "invalid agent request",
@@ -1116,9 +1133,17 @@ fn runAgentJobTool(
         return .{ .task = try agentJobTask(server_ptr, alloc, kind, current) };
     }
     // Clients without tasks get the same durable job, run to completion now.
+    // A synchronous caller has no task id with which to resume or cancel.
+    var completed = false;
+    defer if (!completed) {
+        _ = server_ptr.cancelAgentJob(kind, alloc, created.job_id, authenticated_identity) catch |err| {
+            std.log.warn("agent job cancellation failed job={s} err={s}", .{ created.job_id, @errorName(err) });
+        };
+    };
     try server_ptr.runAgentJobPass(kind, created.job_id, authenticated_identity, 10);
     const finished = (try server_ptr.loadAgentJob(kind, alloc, created.job_id, authenticated_identity)) orelse created;
     if (!finished.terminal()) return .{ .complete = try mcpError(alloc, "the agent is busy; retry shortly") };
+    completed = true;
     return .{ .complete = try agentJobToolResult(alloc, finished) };
 }
 

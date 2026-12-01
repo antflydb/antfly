@@ -39,7 +39,7 @@ pub const protocol_version = "2025-06-18";
 pub const modern_protocol_version = "2026-07-28";
 pub const modern_protocol_versions = [_][]const u8{modern_protocol_version};
 /// Every revision this server answers, newest first.
-pub const supported_protocol_versions = [_][]const u8{ modern_protocol_version, "2025-11-25", protocol_version, "2025-03-26" };
+pub const supported_protocol_versions = [_][]const u8{ modern_protocol_version, protocol_version };
 pub const session_id_header = "Mcp-Session-Id";
 pub const protocol_version_header = "Mcp-Protocol-Version";
 pub const method_header = "Mcp-Method";
@@ -443,8 +443,8 @@ pub const HttpRequestInfo = struct {
     /// `MCP-Protocol-Version`; required on every 2026-07-28 POST and must
     /// match `params._meta`.
     protocol_version: ?[]const u8 = null,
-    /// `Mcp-Method`; when present it must equal the JSON-RPC method.
     method: ?[]const u8 = null,
+    name: ?[]const u8 = null,
 };
 
 const Dispatch = struct {
@@ -484,6 +484,9 @@ pub const Server = struct {
     /// Completed task results returned by `tasks/get` obey the same budget.
     max_tool_result_bytes: usize = 0,
     tool_result_too_large_text: []const u8 = "Tool result exceeds the configured MCP response budget. Reduce the result limit or requested fields and retry.",
+
+    /// Per-request hosts can defer skill rendering and hashing until discovery.
+    skill_loader: ?struct { ptr: *anyopaque, load: *const fn (*anyopaque, *Server) anyerror!void } = null,
 
     pub fn deinit(self: *Server, alloc: std.mem.Allocator) void {
         self.tools.deinit(alloc);
@@ -529,6 +532,9 @@ pub const Server = struct {
         const method = if (request == .object) stringField(request.object, "method") else null;
         const modern = request == .object and modernVersionField(request.object) != null;
 
+        if (!modern and std.mem.eql(u8, info.protocol_version orelse "", modern_protocol_version)) {
+            return httpJsonError(alloc, temp_alloc, 400, if (request == .object) idField(request.object) else .null, error_header_mismatch, "missing protocol version in params._meta");
+        }
         if (modern) {
             // Stateless revision: sessions are gone, but transport headers
             // must agree with the body so intermediaries can route on them.
@@ -539,10 +545,14 @@ pub const Server = struct {
                 return try httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "missing MCP-Protocol-Version header");
             if (!std.mem.eql(u8, header_version, meta_version))
                 return try httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "MCP-Protocol-Version header does not match params._meta");
-            if (info.method) |header_method| {
-                if (method == null or !std.mem.eql(u8, header_method, method.?))
-                    return try httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "Mcp-Method header does not match the request method");
-            }
+            if (method == null or info.method == null or !std.mem.eql(u8, info.method.?, method.?))
+                return httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "missing or mismatched Mcp-Method header");
+            const field: ?[]const u8 = if (std.mem.eql(u8, method.?, "resources/read")) "uri" else if (std.mem.eql(u8, method.?, "tools/call") or std.mem.eql(u8, method.?, "prompts/get")) "name" else null;
+            if (field) |key| {
+                const value = stringField(root.get("params").?.object, key);
+                if (value == null or info.name == null or !try headerNameMatches(temp_alloc, info.name.?, value.?))
+                    return httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "missing or mismatched Mcp-Name header");
+            } else if (info.name != null) return httpJsonError(alloc, temp_alloc, 400, id, error_header_mismatch, "unexpected Mcp-Name header");
         } else if (self.session_store) |store| {
             if (method) |name| {
                 if (!std.mem.eql(u8, name, "initialize")) {
@@ -573,7 +583,8 @@ pub const Server = struct {
             else
                 &.{};
             return .{
-                .status = dispatched.http_status,
+                .status = if (modern and response.object.get("error") != null and
+                    response.object.get("error").?.object.get("code").?.integer == error_missing_client_capability) 400 else dispatched.http_status,
                 .content_type = "application/json",
                 .headers = headers,
                 .body = response_body,
@@ -675,7 +686,15 @@ pub const Server = struct {
 
         if (std.mem.eql(u8, method, "notifications/initialized")) return .{ .response = null };
         if (std.mem.startsWith(u8, method, "notifications/") and root.get("id") == null) return .{ .response = null };
-        if (std.mem.eql(u8, method, "initialize")) {
+        if (self.skill_loader) |loader| {
+            if (std.mem.eql(u8, method, "initialize") or std.mem.eql(u8, method, "server/discover") or
+                std.mem.startsWith(u8, method, "skills/") or std.mem.startsWith(u8, method, "resources/"))
+            {
+                try loader.load(loader.ptr, self);
+                self.skill_loader = null;
+            }
+        }
+        if (std.mem.eql(u8, method, "initialize") and modernVersionField(root) == null) {
             return .{ .response = try successResponse(alloc, id, try self.initializeResult(alloc)) };
         }
 
@@ -747,7 +766,7 @@ pub const Server = struct {
                 return .{ .response = try self.taskMethod(alloc, id, method, params, provider) };
             }
         }
-        return .{ .response = try errorResponse(alloc, id, -32601, "method not found") };
+        return .{ .response = try errorResponse(alloc, id, -32601, "method not found"), .http_status = if (modern) 404 else 200 };
     }
 
     fn capabilitiesValue(self: *const Server, alloc: std.mem.Allocator) !std.json.Value {
@@ -866,8 +885,7 @@ pub const Server = struct {
         const outcome = try tool.handler.invoke(alloc, args, context);
         switch (outcome) {
             .complete => |called| {
-                var result = try self.budgetedToolResult(alloc, called);
-                if (modern) try result.object.put(alloc, "resultType", .{ .string = "complete" });
+                const result = try self.budgetedToolResult(alloc, called, modern);
                 return try successResponse(alloc, id, result);
             },
             .input_required => |required| {
@@ -894,15 +912,17 @@ pub const Server = struct {
         }
     }
 
-    fn budgetedToolResult(self: *const Server, alloc: std.mem.Allocator, called: CallToolResult) !std.json.Value {
-        const result = try callToolResultValue(alloc, called);
+    fn budgetedToolResult(self: *const Server, alloc: std.mem.Allocator, called: CallToolResult, modern: bool) !std.json.Value {
+        var result = try callToolResultValue(alloc, called);
+        if (modern) try result.object.put(alloc, "resultType", .{ .string = "complete" });
         if (self.max_tool_result_bytes > 0) {
             const encoded = try stringifyValue(alloc, result);
             if (encoded.len > self.max_tool_result_bytes) {
-                const replacement = try callToolResultValue(alloc, .{
+                var replacement = try callToolResultValue(alloc, .{
                     .is_error = true,
                     .text = self.tool_result_too_large_text,
                 });
+                if (modern) try replacement.object.put(alloc, "resultType", .{ .string = "complete" });
                 const replacement_encoded = try stringifyValue(alloc, replacement);
                 if (replacement_encoded.len > self.max_tool_result_bytes) {
                     return error.ToolResultBudgetTooSmall;
@@ -920,8 +940,8 @@ pub const Server = struct {
         if (std.mem.eql(u8, method, "tasks/get")) {
             const task = (try provider.get_fn(provider.ptr, alloc, task_id)) orelse return try errorResponse(alloc, id, -32602, "unknown task");
             const encoded_result = if (task.status == .completed) blk: {
-                const stored = task.result orelse break :blk try self.budgetedToolResult(alloc, .{ .is_error = true, .text = "task completed without a result" });
-                break :blk self.budgetedToolResult(alloc, .{ .is_error = stored.is_error, .text = stored.text, .structured = stored.structured }) catch |err| switch (err) {
+                const stored = task.result orelse tasks.ToolResult{ .is_error = true, .text = "task completed without a result" };
+                break :blk self.budgetedToolResult(alloc, .{ .is_error = stored.is_error, .text = stored.text, .structured = stored.structured }, false) catch |err| switch (err) {
                     error.ToolResultBudgetTooSmall => return try errorResponse(alloc, id, -32603, "configured tool result budget is too small"),
                     else => return err,
                 };
@@ -1078,6 +1098,23 @@ fn cursorOffset(params: std.json.Value) !usize {
     if (cursor == .null) return 0;
     if (cursor != .string) return error.InvalidParams;
     return std.fmt.parseUnsigned(usize, cursor.string, 10) catch error.InvalidParams;
+}
+
+fn headerNameMatches(alloc: std.mem.Allocator, header: []const u8, value: []const u8) !bool {
+    const prefix = "=?base64?";
+    if (std.mem.startsWith(u8, header, prefix) and std.mem.endsWith(u8, header, "?=") and header.len >= prefix.len + 2) {
+        const payload = header[prefix.len .. header.len - 2];
+        const decoder = std.base64.standard.Decoder;
+        const len = decoder.calcSizeForSlice(payload) catch return false;
+        if (len != value.len) return false;
+        const decoded = try alloc.alloc(u8, len);
+        defer alloc.free(decoded);
+        decoder.decode(decoded, payload) catch return false;
+        return std.mem.eql(u8, decoded, value);
+    }
+    if (std.mem.trim(u8, header, " \t").len != header.len) return false;
+    for (header) |c| if (c != '\t' and (c < 0x20 or c > 0x7e)) return false;
+    return std.mem.eql(u8, header, value);
 }
 
 fn modernVersionField(root: anytype) ?[]const u8 {
@@ -1629,7 +1666,7 @@ fn modernBody(comptime method: []const u8, comptime params_tail: []const u8, com
         "\"_meta\":{\"" ++ meta_protocol_version ++ "\":\"2026-07-28\",\"" ++ meta_client_capabilities ++ "\":" ++ capabilities ++ "}}}";
 }
 
-const modern_headers: HttpRequestInfo = .{ .protocol_version = modern_protocol_version };
+const modern_headers: HttpRequestInfo = .{ .protocol_version = modern_protocol_version, .method = "tools/list" };
 
 test "mcp server/discover advertises versions, capabilities and cache hints statelessly" {
     const alloc = std.testing.allocator;
@@ -1657,12 +1694,12 @@ test "mcp server/discover advertises versions, capabilities and cache hints stat
     try server.addSkill(alloc, .{ .path = "antfly-retrieval", .name = "antfly-retrieval", .description = "Retrieve", .body = "body" });
 
     // No session header: stateless requests skip legacy session enforcement.
-    var post = try server.handleStreamableHttpPostRequest(alloc, modernBody("server/discover", "", "{}"), modern_headers);
+    var post = try server.handleStreamableHttpPostRequest(alloc, modernBody("server/discover", "", "{}"), .{ .protocol_version = modern_protocol_version, .method = "server/discover" });
     defer post.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), post.status);
     try std.testing.expectEqual(@as(usize, 0), post.headers.len);
     try testing.expectResultSubset(alloc, post.body,
-        \\{"resultType":"complete","supportedVersions":["2026-07-28","2025-11-25","2025-06-18","2025-03-26"],"capabilities":{"tools":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":false},"io.modelcontextprotocol/tasks":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"antfly","version":"9"}},"instructions":"Use skills first.","ttlMs":60000,"cacheScope":"private"}
+        \\{"resultType":"complete","supportedVersions":["2026-07-28","2025-06-18"],"capabilities":{"tools":{},"resources":{},"extensions":{"io.modelcontextprotocol/skills":{"directoryRead":false},"io.modelcontextprotocol/tasks":{}}},"_meta":{"io.modelcontextprotocol/serverInfo":{"name":"antfly","version":"9"}},"instructions":"Use skills first.","ttlMs":60000,"cacheScope":"private"}
     );
 
     var tools = try server.handleStreamableHttpPostRequest(alloc, modernBody("tools/list", "", "{}"), modern_headers);
@@ -1684,10 +1721,21 @@ test "mcp stateless requests validate headers, versions and client capabilities"
     defer wrong_method.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), wrong_method.status);
 
+    const resource = modernBody("resources/read", "\"uri\":\"café\",", "{}");
+    for ([_]?[]const u8{ null, "other", "=?base64?invalid?=" }) |name| {
+        var rejected = try server.handleStreamableHttpPostRequest(alloc, resource, .{ .protocol_version = modern_protocol_version, .method = "resources/read", .name = name });
+        defer rejected.deinit(alloc);
+        try std.testing.expectEqual(@as(u16, 400), rejected.status);
+    }
+    var encoded_name = try server.handleStreamableHttpPostRequest(alloc, resource, .{ .protocol_version = modern_protocol_version, .method = "resources/read", .name = "=?base64?Y2Fmw6k=?=" });
+    defer encoded_name.deinit(alloc);
+    // Header validation succeeds; this server has no resource provider.
+    try std.testing.expectEqual(@as(u16, 404), encoded_name.status);
+
     const old_version =
         \\{"jsonrpc":"2.0","id":7,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"1900-01-01","io.modelcontextprotocol/clientCapabilities":{}}}}
     ;
-    var unsupported = try server.handleStreamableHttpPostRequest(alloc, old_version, .{ .protocol_version = "1900-01-01" });
+    var unsupported = try server.handleStreamableHttpPostRequest(alloc, old_version, .{ .protocol_version = "1900-01-01", .method = "tools/list" });
     defer unsupported.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), unsupported.status);
     var parsed = try testing.parseJsonRpcResponse(alloc, unsupported.body);

@@ -143,12 +143,8 @@ pub const Context = struct {
     }
     pub const Collection = struct { deleted: usize, more: bool, removed: bool = false };
 
-    /// How long a retired run keeps its metadata marker after retention ends.
-    /// `put` refuses to start an upload once retention has ended or the
-    /// lease is lost, leases last at most 30 minutes (`LeasePolicy`), and an
-    /// inference invocation has a 30-minute deadline, so an upload that was
-    /// already past its last authority check finishes well inside this
-    /// window. Sweeps keep collecting such uploads until then.
+    /// Delay before installing the artifact-store retirement fence and
+    /// collecting the marker. In-flight storage IO can outlast a worker lease.
     pub const late_upload_quarantine_ms: u64 = 2 * std.time.ms_per_hour;
 
     /// Called by the maintenance owner, with a bounded payload deletion budget.
@@ -183,6 +179,15 @@ pub const Context = struct {
             }
         };
         var collector: Collector = .{ .context = self, .domain = domain(id, owner), .cutoff = cutoff };
+        // An empty inventory cannot exclude an already authorized upload.
+        // Fence its attempt at the storage boundary before the final sweep.
+        const fenced = if (quarantined) blk: {
+            self.artifacts.retireScopedUploads(collector.domain, record.attempt, self.cancellation) catch |err| switch (err) {
+                error.ArtifactUploadRetirementUnsupported => break :blk false,
+                else => return err,
+            };
+            break :blk true;
+        } else false;
         var more = false;
         self.artifacts.visitScopedUploads(collector.domain, .{
             .ptr = &collector,
@@ -198,7 +203,7 @@ pub const Context = struct {
             try self.checkAuthority();
             try self.artifacts.cleanupRetiredScopedTemporaries(collector.domain, cutoff, self.cancellation);
             try self.artifacts.reclaimRetiredScopedInventory(collector.domain, 0, cutoff, self.cancellation);
-            if (quarantined and collector.deleted == 0) return .{ .deleted = 0, .more = false, .removed = try self.removeOrDefer(id, owner) };
+            if (fenced and collector.deleted == 0) return .{ .deleted = 0, .more = false, .removed = try self.removeOrDefer(id, owner) };
             try self.metadata.deferDocumentCollection(id, owner, self.leadership_term, self.now_fn() +| 60_000);
         }
         return .{ .deleted = collector.deleted, .more = more };
@@ -408,8 +413,15 @@ test "document artifact run retention collects bounded namespaces after restart 
         try std.testing.expect((try metadata.load(work, "expiring", "alice")) != null);
         // After it, an empty sweep deletes the marker; the id stays unusable.
         Clock.value = expires + Context.late_upload_quarantine_ms;
+        const full_store = context.artifacts;
+        var unfenced = full_store.vtable.*;
+        unfenced.retire_scoped_uploads = null;
+        context.artifacts.vtable = &unfenced;
+        try std.testing.expect(!(try context.collectExpired(work, "expiring", "alice", 1)).removed);
+        context.artifacts = full_store;
         const final = try context.collectExpired(work, "expiring", "alice", 1);
         try std.testing.expect(final.removed);
+        try std.testing.expectError(error.ArtifactUploadAttemptRetired, context.artifacts.putScoped(upload, "delayed", .none));
         try std.testing.expect((try metadata.load(work, "expiring", "alice")) == null);
         try std.testing.expectError(error.DocumentRunNotFound, store.claim(work, "expiring", "alice", identity, Clock.value, 1000));
     }

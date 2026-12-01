@@ -188,9 +188,16 @@ pub fn prepare(alloc: std.mem.Allocator, skill: Skill) PrepareError!PreparedSkil
     const last_segment = if (last_slash) |index| skill.path[index + 1 ..] else skill.path;
     if (!std.mem.eql(u8, last_segment, skill.name)) return error.InvalidSkillPath;
     if (skill.description.len == 0 or skill.description.len > max_description_len) return error.InvalidSkillDescription;
-    for (skill.extra_frontmatter) |field| if (!validFrontmatterKey(field.key)) return error.InvalidSkillFrontmatter;
+    var input_bytes = skill.body.len;
+    for (skill.extra_frontmatter) |field| {
+        if (!validFrontmatterKey(field.key)) return error.InvalidSkillFrontmatter;
+        input_bytes +|= field.key.len +| field.value.len;
+    }
+    if (input_bytes > max_bytes_per_skill) return error.SkillTooLarge;
     if (skill.files.len + 1 > max_resources_per_skill) return error.SkillTooLarge;
     for (skill.files, 0..) |file, i| {
+        input_bytes +|= file.content.len;
+        if (input_bytes > max_bytes_per_skill) return error.SkillTooLarge;
         if (!validRelativePath(file.path) or std.mem.eql(u8, file.path, skill_file_name) or file.mime_type.len == 0) return error.InvalidSkillFile;
         for (skill.files[0..i]) |earlier| if (std.mem.eql(u8, earlier.path, file.path)) return error.DuplicateSkillFile;
     }

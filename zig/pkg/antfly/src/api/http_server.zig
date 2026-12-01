@@ -5408,8 +5408,10 @@ pub const ApiHttpServer = struct {
             if (restore_owner_id != 0) runtime.durable_jobs.closeOwner(restore_owner_id);
             const documents_owner = self.document_job_owner_id.load(.acquire);
             if (documents_owner != 0) runtime.durable_jobs.closeOwner(documents_owner);
+            platform_sync.lockYielding(&self.agent_job_mutex);
             self.agent_jobs_closing.store(true, .release);
             const agent_owner = self.agent_job_owner_id.load(.acquire);
+            self.agent_job_mutex.unlock();
             if (agent_owner != 0) runtime.durable_jobs.closeOwner(agent_owner);
             if (self.session_maintenance_owner_id != 0) runtime.durable_jobs.closeOwner(self.session_maintenance_owner_id);
             if (self.lake_gc_owner_id != 0) runtime.durable_jobs.closeOwner(self.lake_gc_owner_id);
@@ -10999,13 +11001,13 @@ pub const ApiHttpServer = struct {
     /// internal services) and the job must stay request-driven.
     fn agentJobDelegation(self: *ApiHttpServer, arena: std.mem.Allocator, identity: ?AuthenticatedIdentity, tables: []const []const u8) !?research_jobs.Delegation {
         const value = identity orelse {
-            if (self.cfg.auth_enabled) return null;
+            if (self.cfg.auth_enabled or self.cfg.trusted_principal_secret != null) return null;
             return .{ .principal = stored_destination_authorization.auth_disabled_principal, .tables = tables };
         };
         if (value.is_internal_service) return null;
         const principal = value.credential_principal;
         if (!std.mem.startsWith(u8, principal, "basic:") and !std.mem.startsWith(u8, principal, "api-key:")) return null;
-        const instance = (sqlPrincipalInstance(self, identity) catch return null) orelse return null;
+        const instance = (try sqlPrincipalInstance(self, identity)) orelse return error.Unauthorized;
         return .{
             .principal = try arena.dupe(u8, principal),
             .username = try arena.dupe(u8, value.username),
@@ -11022,7 +11024,7 @@ pub const ApiHttpServer = struct {
     pub fn delegatedAgentIdentity(self: *ApiHttpServer, delegation: research_jobs.Delegation) !?AuthenticatedIdentity {
         const revoked = error.StoredDestinationAuthorizationRevoked;
         if (std.mem.eql(u8, delegation.principal, stored_destination_authorization.auth_disabled_principal)) {
-            if (!self.cfg.auth_enabled) return null;
+            if (!self.cfg.auth_enabled and self.cfg.trusted_principal_secret == null) return null;
             return revoked;
         }
         const manager = self.cfg.user_manager orelse return revoked;
@@ -11122,11 +11124,25 @@ pub const ApiHttpServer = struct {
 
     pub fn loadAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
         if (!research_jobs.validJobId(job_id)) return null;
-        return self.agentJobStore(kind).load(arena, job_id, agentJobOwner(identity));
+        const record = (try self.agentJobStore(kind).load(arena, job_id, agentJobOwner(identity))) orelse return null;
+        if (record.attribution) |expected| {
+            const current = (try agentJobAttribution(arena, queryEmbeddingSecurityScope(identity))) orelse return null;
+            if (!expected.matches(current)) return null;
+        }
+        if (record.delegation) |delegation| {
+            if (identity) |caller| {
+                if (!std.mem.eql(u8, caller.credential_principal, delegation.principal)) return null;
+                const instance = (sqlPrincipalInstance(self, identity) catch return null) orelse return null;
+                if (!std.mem.eql(u8, &std.fmt.bytesToHex(instance, .lower), delegation.instance)) return null;
+            } else if (self.cfg.auth_enabled or self.cfg.trusted_principal_secret != null or
+                !std.mem.eql(u8, delegation.principal, stored_destination_authorization.auth_disabled_principal)) return null;
+        }
+        return record;
     }
 
     pub fn cancelAgentJob(self: *ApiHttpServer, kind: AgentJobKind, arena: std.mem.Allocator, job_id: []const u8, identity: ?AuthenticatedIdentity) !?research_jobs.Record {
-        if (!research_jobs.validJobId(job_id)) return null;
+        // Credentials and incarnation are immutable for the lifetime of a job.
+        _ = (try self.loadAgentJob(kind, arena, job_id, identity)) orelse return null;
         return self.agentJobStore(kind).requestCancel(arena, job_id, agentJobOwner(identity));
     }
 
@@ -11180,6 +11196,7 @@ pub const ApiHttpServer = struct {
         const tenant = agentJobTenant(record);
         platform_sync.lockYielding(&self.agent_job_mutex);
         defer self.agent_job_mutex.unlock();
+        if (self.agent_jobs_closing.load(.acquire)) return false;
         var tenant_passes: usize = 0;
         for (self.scheduled_agent_jobs) |entry| if (entry) |scheduled| {
             if (std.mem.eql(u8, scheduled.job_id, record.job_id)) return false;
@@ -11412,6 +11429,11 @@ pub const ApiHttpServer = struct {
         return .{ .kind = kind, .job_id = rest };
     }
 
+    fn containsTable(tables: []const []const u8, name: []const u8) bool {
+        for (tables) |table| if (std.mem.eql(u8, table, name)) return true;
+        return false;
+    }
+
     /// Query runner for native agents executed by the server itself (A2A and
     /// durable agent jobs). Every query re-checks the identity's grants.
     pub const ServerAgentQueryRunner = struct {
@@ -11426,8 +11448,7 @@ pub const ApiHttpServer = struct {
 
         fn scopeAllows(runner: *const @This(), table_name: []const u8) bool {
             const tables = runner.scope_tables orelse return true;
-            for (tables) |table| if (std.mem.eql(u8, table, table_name)) return true;
-            return false;
+            return containsTable(tables, table_name);
         }
 
         pub fn iface(runner: *@This()) retrieval_agent.QueryRunner {
@@ -11488,7 +11509,8 @@ pub const ApiHttpServer = struct {
         ) !query_api.QueryResponse {
             const runner: *@This() = @ptrCast(@alignCast(ptr_inner));
             if (!runner.scopeAllows(logical_name)) return error.Forbidden;
-            return runner.server.executeCatalogRetrievalQuery(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, query_json, runner.authenticated_identity);
+            _ = try system_catalog.Target.literal(logical_name);
+            return runner.server.executeBoundRetrievalQuery(inner_alloc, .{ .deadline_ns = runner.deadline_ns }, logical_name, query_json, runner.authenticated_identity, null, runner.scope_tables);
         }
 
         fn scanKeyPage(
@@ -17769,12 +17791,25 @@ pub const ApiHttpServer = struct {
         borrowed_identity: ?AuthenticatedIdentity,
         delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
     ) !query_api.QueryResponse {
+        return self.executeBoundRetrievalQuery(alloc, context, logical_name, body, borrowed_identity, delivery, null);
+    }
+
+    fn executeBoundRetrievalQuery(
+        self: *ApiHttpServer,
+        alloc: std.mem.Allocator,
+        context: api_operation.RequestContext,
+        logical_name: []const u8,
+        body: []const u8,
+        borrowed_identity: ?AuthenticatedIdentity,
+        delivery: ?@import("antfly_local_sources").api_query_response.Delivery,
+        scope_tables: ?[]const []const u8,
+    ) !query_api.QueryResponse {
         _ = try system_catalog.Target.parse(logical_name);
         var identity = try cloneCatalogIdentity(self.alloc, borrowed_identity);
         defer if (identity) |*owned| owned.deinit(self.alloc);
         var catalog_arena = std.heap.ArenaAllocator.init(self.alloc);
         defer catalog_arena.deinit();
-        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator() };
+        var resolver = CatalogQueryResolver{ .arena = catalog_arena.allocator(), .scope_tables = scope_tables };
         var binding = try self.bindCatalogQuery(alloc, context, logical_name, body, &identity, &resolver);
         defer binding.deinit();
         const bound_body = binding.bound_body orelse body;
@@ -25988,6 +26023,7 @@ pub const ApiHttpServer = struct {
     }
 
     const CatalogQueryResolver = struct {
+        scope_tables: ?[]const []const u8 = null,
         query_embedding_retry_not_before_ns: u64 = 0,
         request_id: []const u8 = "",
         query_started_ns: ?u64 = null,
@@ -26074,6 +26110,24 @@ pub const ApiHttpServer = struct {
             if (!permissionsAllow(value.permissions, .table, primary_key, .read)) return error.Forbidden;
             if (join) |*value_join| try applyAuthenticatedIdentityToJoinRequest(a, value, &value_join.join);
         }
+        const graph_binding = @import("graph_primary_table_binding.zig");
+        var graph_document: ?std.json.Value = if (parsed_request.value.graph_queries != null)
+            try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false })
+        else
+            null;
+        const graph_qualifiers = if (graph_document) |*root| try graph_binding.qualifiersValueAlloc(a, root) else &.{};
+        if (shared_resolver) |resolver| if (resolver.scope_tables) |tables| {
+            // Enforce the admission scope before aliases are rewritten, also
+            // on local deployments that do not have a catalog resolver.
+            if (!containsTable(tables, logical)) return error.Forbidden;
+            if (join) |*value| {
+                var node: ?*distributed_join.SupportedJoinRequest = &value.join;
+                while (node) |rhs| : (node = rhs.nested_join) {
+                    if (!containsTable(tables, rhs.right_table)) return error.Forbidden;
+                }
+            }
+            for (graph_qualifiers) |name| if (!containsTable(tables, name)) return error.Forbidden;
+        };
         const label = try target.displayNameAlloc(a);
         if (self.source.vtable.system_catalog == null) {
             const owned_result_physical = try a.dupe(u8, logical);
@@ -26094,12 +26148,6 @@ pub const ApiHttpServer = struct {
             }
         }
         const join_target_count = targets.items.len;
-        const graph_binding = @import("graph_primary_table_binding.zig");
-        var graph_document: ?std.json.Value = if (parsed_request.value.graph_queries != null)
-            try std.json.parseFromSliceLeaky(std.json.Value, a, body, .{ .parse_numbers = false })
-        else
-            null;
-        const graph_qualifiers = if (graph_document) |*root| try graph_binding.qualifiersValueAlloc(a, root) else &.{};
         for (graph_qualifiers) |name| {
             // Existing internal qualifiers remain explicit native identities.
             if (std.mem.startsWith(u8, name, "table:")) continue;
@@ -44371,13 +44419,15 @@ test "api http server serves document lookup through mcp tool" {
     var table_write_source = table_writes.BoundTableWriteSource.init("docs", &db);
 
     const FakeSource = struct {
-        fn iface(_: *@This()) StatusSource {
+        tables: [1]metadata_table_manager.TableRecord = .{.{ .table_id = 1, .name = "docs", .placement_role = "data" }},
+        fn iface(self: *@This()) StatusSource {
             return .{
-                .ptr = undefined,
+                .ptr = self,
                 .vtable = &.{
                     .status = status,
                     .admin_snapshot = adminSnapshot,
                     .free_admin_snapshot = freeAdminSnapshot,
+                    .system_catalog = catalog,
                 },
             };
         }
@@ -44386,16 +44436,27 @@ test "api http server serves document lookup through mcp tool" {
             return .{ .metadata_group_id = 1, .metrics = .{}, .projected_stores = 1 };
         }
 
-        fn adminSnapshot(_: *anyopaque) !metadata_api.AdminSnapshot {
+        fn adminSnapshot(ptr: *anyopaque) !metadata_api.AdminSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
             return .{
                 .status = .{ .metadata_group_id = 1, .metrics = .{} },
-                .tables = @constCast((&[_]metadata_table_manager.TableRecord{.{ .table_id = 1, .name = "docs", .placement_role = "data" }})[0..]),
+                .tables = &self.tables,
                 .ranges = @constCast((&[_]metadata_table_manager.RangeRecord{.{ .group_id = 10, .table_id = 1, .start_key = "", .end_key = "" }})[0..]),
                 .stores = @constCast((&[_]metadata_table_manager.StoreRecord{})[0..]),
                 .placement_intents = @constCast((&[_]raft_reconciler.PlacementIntent{})[0..]),
                 .split_transitions = @constCast((&[_]metadata_transition_state.SplitTransitionRecord{})[0..]),
                 .merge_transitions = @constCast((&[_]metadata_transition_state.MergeTransitionRecord{})[0..]),
             };
+        }
+
+        fn catalog(ptr: *anyopaque, a: std.mem.Allocator, context: api_operation.RequestContext, input: @import("../system_catalog/server_call.zig").Call) ![]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            if (input == .resolve) {
+                const target = input.resolve;
+                const table = if (std.mem.eql(u8, target.table, "docs")) system_catalog.ResolvedTable.fromTable(self.tables[0]) else null;
+                return std.json.Stringify.valueAlloc(a, table, .{});
+            }
+            return SessionMaintenanceFixtureCatalog(@This()).call(ptr, a, context, input);
         }
 
         fn freeAdminSnapshot(_: *anyopaque, _: *metadata_api.AdminSnapshot) void {}
@@ -69308,10 +69369,14 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     var server = ApiHttpServer.init(std.testing.allocator, .{}, source.iface(), table_source.source(), table_write_source.source());
     defer server.deinit();
 
-    const stateless_headers = [_]http_common.RequestHeader{.{ .name = mcp.protocol_version_header, .value = mcp.modern_protocol_version }};
     const Call = struct {
-        fn post(s: *ApiHttpServer, headers: []const http_common.RequestHeader, body: []const u8) !http_common.HttpResponse {
-            return executeHttpxTestRequest(s, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .headers = headers, .content_type = "application/json", .body = body });
+        fn post(s: *ApiHttpServer, method: []const u8, name: ?[]const u8, body: []const u8) !http_common.HttpResponse {
+            const headers = [_]http_common.RequestHeader{
+                .{ .name = mcp.protocol_version_header, .value = mcp.modern_protocol_version },
+                .{ .name = mcp.method_header, .value = method },
+                .{ .name = mcp.name_header, .value = name orelse "" },
+            };
+            return executeHttpxTestRequest(s, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .headers = headers[0..if (name == null) @as(usize, 2) else 3], .content_type = "application/json", .body = body });
         }
         fn json(a: std.mem.Allocator, response: http_common.HttpResponse) !std.json.Parsed(std.json.Value) {
             return std.json.parseFromSlice(std.json.Value, a, response.body, .{});
@@ -69321,25 +69386,25 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     // Discovery needs no session and advertises both extensions.
     const discover_body = try statelessMcpBody(alloc, "server/discover", "", "{}");
     defer alloc.free(discover_body);
-    var discover = try Call.post(&server, &stateless_headers, discover_body);
+    var discover = try Call.post(&server, "server/discover", null, discover_body);
     defer discover.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 200), discover.status);
     try mcp.testing.expectResultSubset(alloc, discover.body, "{\"resultType\":\"complete\",\"capabilities\":{\"extensions\":{\"io.modelcontextprotocol/skills\":{},\"io.modelcontextprotocol/tasks\":{}}}}");
 
-    var missing_header = try Call.post(&server, &.{}, discover_body);
+    var missing_header = try executeHttpxTestRequest(&server, .{ .method = .POST, .uri = routes.Routes.mcp_v1, .content_type = "application/json", .body = discover_body });
     defer missing_header.deinit(alloc);
     try std.testing.expectEqual(@as(u16, 400), missing_header.status);
 
     // Built-in skills come from the ARD sources, with supporting files.
     const list_body = try statelessMcpBody(alloc, "skills/list", "", "{}");
     defer alloc.free(list_body);
-    var listed = try Call.post(&server, &stateless_headers, list_body);
+    var listed = try Call.post(&server, "skills/list", null, list_body);
     defer listed.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"skill://antfly/antfly-retrieval/SKILL.md\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, listed.body, "\"skill://antfly/antfly-research/SKILL.md\"") != null);
     const read_body = try statelessMcpBody(alloc, "resources/read", "\"uri\":\"skill://antfly/antfly-retrieval/references/hierarchy.md\",", "{}");
     defer alloc.free(read_body);
-    var read = try Call.post(&server, &stateless_headers, read_body);
+    var read = try Call.post(&server, "resources/read", "skill://antfly/antfly-retrieval/references/hierarchy.md", read_body);
     defer read.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, read.body, "hierarchy_cursor_stale") != null);
 
@@ -69348,7 +69413,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     const elicit = "{\"elicitation\":{}}";
     const drop_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"drop_table\",\"arguments\":{\"tableName\":\"docs\"},", elicit);
     defer alloc.free(drop_body);
-    var asked = try Call.post(&server, &stateless_headers, drop_body);
+    var asked = try Call.post(&server, "tools/call", "drop_table", drop_body);
     defer asked.deinit(alloc);
     try mcp.testing.expectResultSubset(alloc, asked.body, "{\"resultType\":\"input_required\",\"inputRequests\":{\"confirm\":{\"method\":\"elicitation/create\",\"params\":{\"mode\":\"form\"}}}}");
     var asked_json = try Call.json(alloc, asked);
@@ -69369,7 +69434,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     }) |case| {
         const retry_body = try Retry.body(alloc, case.state, case.response);
         defer alloc.free(retry_body);
-        var retried = try Call.post(&server, &stateless_headers, retry_body);
+        var retried = try Call.post(&server, "tools/call", "drop_table", retry_body);
         defer retried.deinit(alloc);
         try mcp.testing.expectResultSubset(alloc, retried.body, "{\"resultType\":\"complete\",\"isError\":true}");
         try std.testing.expect(std.mem.indexOf(u8, retried.body, case.text) != null);
@@ -69381,7 +69446,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     // REST alternative and creates nothing.
     const research_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"research\",\"arguments\":{\"query\":\"what is alpha\",\"tableName\":\"docs\"},", "{}");
     defer alloc.free(research_body);
-    var research_refused = try Call.post(&server, &stateless_headers, research_body);
+    var research_refused = try Call.post(&server, "tools/call", "research", research_body);
     defer research_refused.deinit(alloc);
     try std.testing.expect(std.mem.indexOf(u8, research_refused.body, "/db/v1/agents/research/jobs") != null);
 
@@ -69389,7 +69454,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     const tasks_caps = "{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}";
     const retrieval_body = try statelessMcpBody(alloc, "tools/call", "\"name\":\"retrieval\",\"arguments\":{\"query\":\"hello\",\"tableName\":\"docs\"},", tasks_caps);
     defer alloc.free(retrieval_body);
-    var created = try Call.post(&server, &stateless_headers, retrieval_body);
+    var created = try Call.post(&server, "tools/call", "retrieval", retrieval_body);
     defer created.deinit(alloc);
     var created_json = try Call.json(alloc, created);
     defer created_json.deinit();
@@ -69402,7 +69467,7 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
     defer alloc.free(get_tail);
     const get_body = try statelessMcpBody(alloc, "tasks/get", get_tail, tasks_caps);
     defer alloc.free(get_body);
-    var polled = try Call.post(&server, &stateless_headers, get_body);
+    var polled = try Call.post(&server, "tasks/get", null, get_body);
     defer polled.deinit(alloc);
     var polled_json = try Call.json(alloc, polled);
     defer polled_json.deinit();
@@ -69413,13 +69478,13 @@ test "api http server serves stateless mcp discovery skills tasks and confirmati
 
     const unknown_body = try statelessMcpBody(alloc, "tasks/get", "\"taskId\":\"retrieval:rsj_00000000000000000000000000000000\",", tasks_caps);
     defer alloc.free(unknown_body);
-    var unknown = try Call.post(&server, &stateless_headers, unknown_body);
+    var unknown = try Call.post(&server, "tasks/get", null, unknown_body);
     defer unknown.deinit(alloc);
     try mcp.testing.expectError(alloc, unknown.body, -32602, "unknown task");
 
     const cancel_body = try statelessMcpBody(alloc, "tasks/cancel", get_tail, tasks_caps);
     defer alloc.free(cancel_body);
-    var cancelled = try Call.post(&server, &stateless_headers, cancel_body);
+    var cancelled = try Call.post(&server, "tasks/cancel", null, cancel_body);
     defer cancelled.deinit(alloc);
     try mcp.testing.expectResultSubset(alloc, cancelled.body, "{\"resultType\":\"complete\"}");
 }
@@ -69490,6 +69555,11 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     const runner: ApiHttpServer.ServerAgentQueryRunner = .{ .server = &server, .deadline_ns = 0, .source = table_source.source(), .query_embedding_security_scope = queryEmbeddingSecurityScopeForTest(), .authenticated_identity = null, .scope_tables = delegation.tables };
     try std.testing.expect(runner.scopeAllows("docs"));
     try std.testing.expect(!runner.scopeAllows("payroll"));
+    var resolver = ApiHttpServer.CatalogQueryResolver{ .arena = arena, .scope_tables = delegation.tables };
+    var unfiltered: ?AuthenticatedIdentity = null;
+    try std.testing.expectError(error.Forbidden, server.bindCatalogQuery(arena, .{}, "docs",
+        \\{"join":{"right_table":"payroll","on":{"left_field":"id","right_field":"id"}}}
+    , &unfiltered, &resolver));
 
     // An upstream token cannot be rebuilt: its jobs stay request-driven.
     const token_identity: ?AuthenticatedIdentity = .{ .username = @constCast("bob"), .credential_principal = @constCast("trusted:bob"), .permissions = &permissions };
@@ -69510,6 +69580,10 @@ test "api agent jobs delegate only rebuildable credentials and stop when they ar
     var recreated = try auth.manager.createUser("alice", "password", &.{read_docs});
     defer recreated.deinit(a);
     try std.testing.expectError(error.StoredDestinationAuthorizationRevoked, server.delegatedAgentIdentity(basic_job.delegation.?));
+    var replacement = basic_identity.?;
+    replacement.user_instance_id = recreated.instance_id;
+    try std.testing.expect((try server.loadAgentJob(.retrieval, arena, basic_job.job_id, replacement)) == null);
+    try std.testing.expect((try server.cancelAgentJob(.retrieval, arena, basic_job.job_id, replacement)) == null);
 }
 
 fn queryEmbeddingSecurityScopeForTest() ApiHttpServer.QueryEmbeddingSecurityScope {

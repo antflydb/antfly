@@ -42,8 +42,8 @@ so an identical retry replays the first receipt. Grants are unchanged.
   - JSON-RPC 2.0 request/response handling.
   - Dual-era protocol. Legacy (`2025-06-18`) clients use `initialize` and sessions. Stateless (`2026-07-28`)
     requests carry `io.modelcontextprotocol/protocolVersion` and `.../clientCapabilities` in `params._meta`,
-    skip session enforcement, and must send a matching `MCP-Protocol-Version` header (and a matching
-    `Mcp-Method` header when present). `server/discover`, `ping`, `resultType`, `ttlMs`/`cacheScope` cache
+    skip session enforcement, and send matching `MCP-Protocol-Version` and `Mcp-Method` headers.
+    Named calls and resource reads also send `Mcp-Name`. `server/discover`, `ping`, `resultType`, `ttlMs`/`cacheScope` cache
     hints, and the `-32020`/`-32021`/`-32022` error codes follow that revision.
   - MCP `initialize`, `notifications/initialized`, `tools/list`, and `tools/call`.
   - Skills extension (`skills.zig`): `skills/list`, `skills/get`, `resources/list`, `resources/read` and an
@@ -126,9 +126,9 @@ Research and retrieval jobs run without a live request when Antfly can rebuild t
   voter advertises `job_state_delete_version` (263). Until then the leader pushes the row's next
   maintenance check out by an hour instead of writing anything else. Retired document runs use the same
   command: after retention ends their artifacts are swept every minute, and once
-  `late_upload_quarantine_ms` (2 hours, longer than the 30-minute lease and invocation bounds on a late
-  upload) has passed, a sweep that finds nothing deletes the run's metadata row. Run and job ids are
-  random and never reused, so no marker is needed afterwards.
+  the two-hour quarantine ends the collector fences earlier uploads at the artifact store. An empty
+  sweep can then remove the metadata row. Backends without upload fencing retain the marker and
+  continue collecting. Runs that were never claimed have no uploads to fence.
 - **Standalone.** A standalone node keeps both stores locally and always drives.
 - Antfly MCP elicitation
   - `drop_table`, `drop_index` and `restore` ask form-eliciting clients to type the target name. The

@@ -101,6 +101,7 @@ A `2026-07-28` client skips the handshake. Each request names the protocol versi
 ```bash
 curl -s -X POST http://127.0.0.1:8080/mcp/v1 \
   -H "Authorization: Bearer $ANTFLY_MCP_KEY" \
+  -H "Mcp-Method: server/discover" \
   -H "MCP-Protocol-Version: 2026-07-28" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
@@ -109,7 +110,7 @@ curl -s -X POST http://127.0.0.1:8080/mcp/v1 \
                             "io.modelcontextprotocol/clientCapabilities": {}}}}'
 ```
 
-The result lists the supported versions and the `io.modelcontextprotocol/skills` and `io.modelcontextprotocol/tasks` extensions described below. A missing or mismatched `MCP-Protocol-Version` header returns `400` with error `-32020`.
+The result lists the supported versions and the `io.modelcontextprotocol/skills` and `io.modelcontextprotocol/tasks` extensions described below. Send `Mcp-Method` on each request and `Mcp-Name` for a tool call or resource read. A missing or mismatched required header returns `400` with error `-32020`.
 
 ### 3. Add Antfly to Your Agent
 
