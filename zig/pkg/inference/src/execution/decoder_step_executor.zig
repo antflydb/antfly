@@ -561,7 +561,8 @@ pub const Executor = struct {
         try pending.wait();
         try M.readLightOnBurstTokens(self.context.cb, rest[(steps - 2) * claimed.len ..][0..claimed.len]);
         try self.context.cb.checkExecutionControl();
-        M.noteLightOnBurst(self.context.cb, self.context.cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits -| before_frames, M.argmaxOnFrameCount(self.context.cb) -| before_argmax, steps, claimed.len);
+        const after = M.decodeFrameCounts(self.context.cb);
+        M.noteLightOnBurst(self.context.cb, after.submits -| before_frames, after.argmaxes -| before_argmax, steps, claimed.len);
         return .{ .logits = null, .greedy_tokens = first, .second_greedy_tokens = rest, .max_query_seq_len = 1 };
     }
 
@@ -1768,8 +1769,7 @@ pub const Executor = struct {
                     if (frame.owns) {
                         try self.context.cb.decoderRuntimeSetActiveFrameRegime(.decode);
                         M.setLightOnExpectedStreamFrames(self.context.cb, 1);
-                        const before_frames = self.context.cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits;
-                        const before_argmax = M.argmaxOnFrameCount(self.context.cb);
+                        const before = M.decodeFrameCounts(self.context.cb);
                         // Keep the existing serial encoder across prepared blocks.
                         // The backend retains concurrent hazard barriers and resets
                         // scope suppression when this owned frame completes/cancels.
@@ -1781,7 +1781,7 @@ pub const Executor = struct {
                         defer self.context.cb.free(hidden);
                         const logits = try self.context.cb.linearNoBias(hidden, head, claimed.len, self.context.gpt_config.hidden_size, self.context.gpt_config.vocab_size);
                         defer self.context.cb.free(logits);
-                        if (burst_slot) |slot| return self.finishLightOnGpuTokenBurst(claimed, items, &frame, logits, head, slot, burst_steps, before_frames, before_argmax);
+                        if (burst_slot) |slot| return self.finishLightOnGpuTokenBurst(claimed, items, &frame, logits, head, slot, burst_steps, before.submits, before.argmaxes);
                         try M.ensureFrameArgmaxScope(self.context.cb);
                         // Never replay a forward after it has updated recurrent/KV
                         // state. A failure must fail this claimed step instead.
@@ -1790,8 +1790,9 @@ pub const Executor = struct {
                         if (self.context.cb.decoderRuntimeHasActiveFrame()) return error.ResidentImageOperationUnavailable;
                         frame.owns = false;
                         if (tokens.len != claimed.len) return error.InvalidBatchDecodeState;
-                        const frames = self.context.cb.debugTimingSnapshot().provider.decoder_runtime_frame_submits -| before_frames;
-                        const on_frame = M.argmaxOnFrameCount(self.context.cb) -| before_argmax;
+                        const after = M.decodeFrameCounts(self.context.cb);
+                        const frames = after.submits -| before.submits;
+                        const on_frame = after.argmaxes -| before.argmaxes;
                         if (self.gpu_greedy_stream_lighton_decode)
                             M.noteLightOnGpuGreedyStream(self.context.cb, frames, on_frame)
                         else

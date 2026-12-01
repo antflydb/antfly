@@ -2569,10 +2569,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return self.lighton_token_encoder_scope_steps;
     }
 
-    pub fn argmaxOnFrameCount(cb: *const ops.ComputeBackend) u64 {
-        if (cb.kind() != .metal) return 0;
+    pub const DecodeFrameCounts = struct { submits: u64 = 0, argmaxes: u64 = 0 };
+
+    /// Decode observes two counters per step. A full debug snapshot also
+    /// inventories all model buffers and samples process and device memory.
+    pub fn decodeFrameCounts(cb: *const ops.ComputeBackend) DecodeFrameCounts {
+        var counts = DecodeFrameCounts{};
+        if (cb.kind() != .metal) return counts;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
-        return metal_runtime_mod.termite_metal_decode_runtime_argmax_on_frame_calls(self.provider_impl.raw_decode_runtime);
+        metal_runtime_mod.antfly_metal_decode_frame_counts(self.provider_impl.raw_decode_runtime, &counts.submits, &counts.argmaxes);
+        return counts;
     }
 
     /// Linear implementations may close their own encoder while retaining the
@@ -4068,6 +4074,60 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (status != 0) return error.MetalKernelDispatchFailed;
         return true;
     }
+    /// Align-corners coordinate generation uses the caller's CPU reference.
+    /// Metal's inline parameter bank holds both axes, irrespective of channels.
+    pub fn addInterpolatedGrid(cb: *const ops.ComputeBackend, input: CT, table_ct: CT, grid_x: usize, grid_y: usize, merge: usize, side: usize, dim: usize, comptime coordinate: fn (usize, usize, usize) f32) !?CT {
+        if (!acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        const x = denseDeviceF32(input) orelse return null;
+        if (merge == 0 or grid_x == 0 or grid_y == 0 or side == 0 or dim == 0 or grid_x % merge != 0 or grid_y % merge != 0) return error.InvalidTensorShape;
+        var params: [1024]u32 = undefined;
+        if (grid_x > params.len - 6 or grid_y > params.len - 6 - grid_x) return null;
+        const rows = grid_x * grid_y;
+        const count = try std.math.mul(usize, rows, dim);
+        const table_rows = try std.math.mul(usize, side, side);
+        const table_count = try std.math.mul(usize, table_rows, dim);
+        if (count > std.math.maxInt(i32) or table_count > std.math.maxInt(i32)) return null;
+        if (!(try cb.tensorShapeMatches(input, &.{ @intCast(rows), @intCast(dim) }) orelse return null) or
+            !(try cb.tensorShapeMatches(table_ct, &.{ @intCast(table_rows), @intCast(dim) }) orelse return null)) return error.InvalidTensorShape;
+        const t = toBuf(table_ct);
+        if (hasHostView(t) or t.view_base_offset != 0 or t.lazy_multiply != null or bufHasAnyQuantizedStorage(t)) return null;
+        var table_handle: ?*anyopaque = null;
+        var table_offset: usize = 0;
+        var mapping: ?[*]const u8 = null;
+        var mapping_bytes: usize = 0;
+        const bf16 = if (t.metal_tensor) |device| device_table: {
+            if (!device.isDevice() or device.dtype != .f32) return null;
+            table_handle = device.deviceHandle();
+            table_offset = device.deviceByteOffset();
+            break :device_table false;
+        } else mapped: {
+            if (t.native_dense_dtype != .bf16 or t.native_dense_bytes_owned) return null;
+            const payload = t.native_dense_bytes orelse return null;
+            const map = self.modelEmbeddingMap(t.native_dense_mmap_source_bytes) orelse return null;
+            const span = metal_runtime_mod.mappedDenseRawSpan(payload, map, table_count * @sizeOf(u16), @alignOf(u16)) orelse return null;
+            table_offset = span.weight_offset;
+            mapping = span.base_ptr;
+            mapping_bytes = span.base_len;
+            break :mapped true;
+        };
+        params[0..6].* = .{ @intCast(count), @intCast(dim), @intCast(grid_x), @intCast(merge), @intCast(side), @intFromBool(bf16) };
+        for (0..grid_x) |i| params[6 + i] = @bitCast(coordinate(i, grid_x, side));
+        for (0..grid_y) |i| params[6 + grid_x + i] = @bitCast(coordinate(i, grid_y, side));
+        try cb.checkExecutionControl();
+        const output = (try cb.allocUninitF32Shape(&.{ @intCast(rows), @intCast(dim) })) orelse return null;
+        errdefer cb.free(output);
+        const target = denseDeviceF32(output).?;
+        const rc = metal_runtime_mod.antfly_metal_add_interpolated_grid(runtime, x.deviceHandle(), x.deviceByteOffset(), table_handle, table_offset, mapping, mapping_bytes, target.deviceHandle(), target.deviceByteOffset(), &params, 6 + grid_x + grid_y);
+        if (rc == 0) {
+            cb.free(output);
+            return null;
+        }
+        if (rc != 1) return error.MetalKernelDispatchFailed;
+        return output;
+    }
+
     pub fn videoPosition(cb: *const ops.ComputeBackend, input: CT, positions: CT, rows: usize, grid_x: usize, grid_y: usize, axis: usize) !?CT {
         if (cb.kind() != .metal) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
@@ -54492,10 +54552,15 @@ test "Metal OCR canonical quantized head frame matches singleton logits and supp
         const values = try logits.toHostSlice();
         for (reference_logits, values) |a, b| try std.testing.expectEqual(@as(u32, @bitCast(a)), @as(u32, @bitCast(b)));
         const before = metal_runtime.runtimeMemorySnapshot(runtime);
+        const before_counts = MetalCompute.decodeFrameCounts(&cb);
+        try std.testing.expectEqual(before.frame_submit_count, before_counts.submits);
         var tokens: [rows]i64 = undefined;
         if (!try compute.ocrCanonicalHeadFrame(input, 0, 0, width, vocab, 1e-6, &.{ 0, 1, 2048 }, &tokens)) return error.OcrHeadFixtureCohortUnavailable;
         try std.testing.expectEqualSlices(i64, &reference_tokens, &tokens);
-        try std.testing.expectEqual(before.frame_submit_count + 1, metal_runtime.runtimeMemorySnapshot(runtime).frame_submit_count);
+        const after_counts = MetalCompute.decodeFrameCounts(&cb);
+        try std.testing.expectEqual(before_counts.submits + 1, after_counts.submits);
+        try std.testing.expectEqual(before_counts.argmaxes + 1, after_counts.argmaxes);
+        try std.testing.expectEqual(metal_runtime.runtimeMemorySnapshot(runtime).frame_submit_count, after_counts.submits);
         try std.testing.expect(!metal_runtime.hasActiveFrame(runtime));
     }
 }
@@ -62676,7 +62741,7 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
     // Both real raw16 tables sit inside a full page of the canonical file.
     // Padding is a valid third tensor, rather than bytes outside the artifact.
     const header =
-        \\{"half":{"dtype":"F16","shape":[8,64],"data_offsets":[0,1024]},"brain":{"dtype":"BF16","shape":[8,64],"data_offsets":[1024,2048]},"padding":{"dtype":"U8","shape":[30208],"data_offsets":[2048,32256]}}
+        \\{"half":{"dtype":"F16","shape":[8,64],"data_offsets":[0,1024]},"brain":{"dtype":"BF16","shape":[8,64],"data_offsets":[1024,2048]},"grid":{"dtype":"BF16","shape":[4,4],"data_offsets":[2048,2080]},"padding":{"dtype":"U8","shape":[30176],"data_offsets":[2080,32256]}}
     ;
     const artifact = try a.alloc(u8, 32768);
     defer a.free(artifact);
@@ -62688,6 +62753,10 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
         std.mem.writeInt(u16, artifact[512 + index * 2 ..][0..2], 0x4000, .little);
         std.mem.writeInt(u16, artifact[1536 + index * 2 ..][0..2], 0x3f80, .little);
     }
+    for (0..16) |index| {
+        const bits: u32 = @bitCast(@as(f32, @floatFromInt(index)));
+        std.mem.writeInt(u16, artifact[2560 + index * 2 ..][0..2], @truncate(bits >> 16), .little);
+    }
     try std.Io.Dir.cwd().writeFile(compat.testingIo(), .{ .sub_path = path, .data = artifact });
     const concrete = try stores.SafetensorsStore.initAbsolute(a, path);
     const canonical = concrete.tensorStore();
@@ -62696,7 +62765,7 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
     initPrefetchQueue(&data, a);
     // The actual production closer is the final owner of descriptors and map.
     defer @import("../backends/compute_factory.zig").closeMetalWeights(a, &data);
-    for ([_][]const u8{ "half", "brain" }) |name| {
+    for ([_][]const u8{ "half", "brain", "grid" }) |name| {
         const key = try a.dupe(u8, name);
         errdefer a.free(key);
         var reference = try canonical.describeTensor(a, name);
@@ -62723,6 +62792,32 @@ test "Metal model mapped raw16 cache admits canonical roots and closes provider 
         try std.testing.expect(compute.modelEmbeddingMap(mapped) == null);
         data.tensor_store = canonical;
         try std.testing.expect(compute.modelEmbeddingMap(mapped) != null);
+        {
+            const table = try cb.getWeight("grid");
+            defer cb.free(table);
+            const zeros = [_]f32{0} ** (4 * 2 * 4);
+            const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&zeros, &.{ 8, 4 }));
+            defer cb.free(input);
+            const Coordinate = struct {
+                fn at(p: usize, grid: usize, side: usize) f32 {
+                    return @as(f32, @floatFromInt(p * (side - 1))) / @as(f32, @floatFromInt(grid - 1));
+                }
+            };
+            const before = @import("media_residency_test.zig").Transfers.snapshot(cb);
+            const output = (try MetalCompute.addInterpolatedGrid(&cb, input, table, 4, 2, 2, 2, 4, Coordinate.at)) orelse return error.ExpectedMappedGrid;
+            defer cb.free(output);
+            try before.expectUnchanged(cb);
+            const result = try cb.toFloat32(output, a);
+            defer a.free(result);
+            for (0..8) |row| {
+                const wx = Coordinate.at(row / 4 * 2 + row % 2, 4, 2);
+                const y = row % 4 / 2;
+                for (0..4) |ch| {
+                    const left: f32 = @floatFromInt(y * 8 + ch);
+                    try std.testing.expectEqual(left * (1 - wx) + (left + 4) * wx, result[row * 4 + ch]);
+                }
+            }
+        }
         const before = metal_runtime_mod.runtimeMemorySnapshot(compute.provider_impl.raw_decode_runtime);
         for ([_][]const u8{ "half", "brain" }, [_]f32{ 2, 1 }, 0..) |name, expected, index| {
             const weight = try cb.getWeight(name);

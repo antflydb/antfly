@@ -18064,6 +18064,26 @@ static NSString *termite_metal_shader_source(void) {
            "    output[gid]=input[gid]+(positions[x*768u+h]+positions[(p.w+y)*768u+h]);\n"
            "}\n"
            // tile-codegen:end elementwise.direct.13 family
+           // tile-codegen:begin elementwise.direct.14 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(0)]], device const uchar *table [[buffer(1)]], device float *output [[buffer(2)]], constant uint *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
+           "    #pragma clang fp contract(off)\n"
+           "    const uint count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];\n"
+           "    if (gid >= count) return;\n"
+           "    const uint row = gid / dim, channel = gid % dim, group = row / (merge * merge), inner = row % (merge * merge);\n"
+           "    const uint x = group % (width / merge) * merge + inner % merge;\n"
+           "    const uint y = group / (width / merge) * merge + inner / merge;\n"
+           "    const float fx = as_type<float>(p[6 + x]), fy = as_type<float>(p[6 + width + y]);\n"
+           "    const uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1, side - 1), y1 = min(y0 + 1, side - 1);\n"
+           "    const float wx = fx - float(x0), wy = fy - float(y0);\n"
+           "    const uint4 ids = (uint4(y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1) * dim) + channel;\n"
+           "    float4 values;\n"
+           "    for (uint i = 0; i < 4; ++i)\n"
+           "        values[i] = p[5] ? as_type<float>(uint(((device const ushort *)table)[ids[i]]) << 16) : ((device const float *)table)[ids[i]];\n"
+           "    const float top = values.x * (1.0f - wx) + values.y * wx;\n"
+           "    const float bottom = values.z * (1.0f - wx) + values.w * wx;\n"
+           "    output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));\n"
+           "}\n"
+           // tile-codegen:end elementwise.direct.14 family
            // tile-codegen:begin sequence.transforms.direct.4 family (do not edit; run: zig build tile-kernel-codegen -- --write)
            "kernel void termite_embed_absolute_position(device const float *token_embedding [[buffer(0)]], device const float *position_embedding [[buffer(1)]], device float *output [[buffer(2)]], constant termite_metal_embed_absolute_position_params &p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {\n"
            "    if (gid >= p.hidden_size) return;\n"
@@ -34425,7 +34445,7 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q8_0_pair_activation_mm_f16_output_pipeline = (disable_runtime_q8_mm || disable_runtime_q8_pair_activation_mm) ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_multiply_mm_out_f16");
         runtime->q8_0_pair_activation_mm_sg_v2_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2");
         runtime->q8_0_pair_activation_mm_sg_v2_f16_output_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2_out_f16");
-        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_add_mul_scalar_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_interpolated_grid_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);
         BOOL missing_requested_generated_pipeline =
             (termite_metal_env_flag_enabled(getenv("TERMITE_METAL_ENABLE_ATTENTION_1X_GENERATED")) && runtime->attention_1x_generated_pipeline == nil) ||
@@ -35006,7 +35026,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     memset(runtime->last_frame_blit_source_counts, 0, sizeof(runtime->last_frame_blit_source_counts));
     // The runtime is calloc/free storage: ARC does not destroy its strong
     // fields automatically. Retire these optional and shared-library PSOs too.
-    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_add_mul_scalar_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
+    termite_metal_clear_pipeline_catalog(runtime, antfly_metal_clear_index_compressed_attention_store_local_pipeline, antfly_metal_clear_index_interpolated_grid_pipeline - antfly_metal_clear_index_compressed_attention_store_local_pipeline + 1u);
     runtime->precise_library = nil;
     runtime->library = nil;
     runtime->queue = nil;
@@ -75915,6 +75935,50 @@ int antfly_metal_video_position(termite_metal_decode_runtime *r, void *input, si
         b, 3, params, sizeof(params), rows * 768u, 1, 256, __func__);
 }
 
+// The caller supplies a device table or a page-contained span of its canonical
+// model mapping. Only the Metal wrapper is frame-retained for a mapped table.
+int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *input, size_t io,
+    void *table, size_t to, const uint8_t *mapped, size_t mapped_bytes,
+    void *output, size_t oo, const uint32_t *p, size_t words) {
+    if (!r || !r->interpolated_grid_pipeline || !r->precise_library_safe) return 0;
+    if (!p || words < 8 || words > 1024 || !input || !output || input == output ||
+        (table != NULL) == (mapped != NULL) || (table && table == output)) return -1;
+    const size_t count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];
+    if (!dim || !width || !merge || !side || p[5] > 1 || words <= 6 + width) return -1;
+    const size_t height = words - 6 - width;
+    size_t elements, table_bytes;
+    if (width % merge || height % merge || !termite_metal_size_mul3(width, height, dim, &elements) ||
+        elements != count || !termite_metal_size_mul3(side, side, dim, &elements) || elements > UINT32_MAX ||
+        !termite_metal_size_mul3(elements, p[5] ? 2 : 4, 1, &table_bytes)) return -1;
+    if (io % 4 || oo % 4 || to % (p[5] ? 2 : 4)) return -1;
+    for (size_t i = 6; i < words; ++i) {
+        float coord;
+        memcpy(&coord, p + i, sizeof(coord));
+        if (!isfinite(coord) || coord < 0 || coord > side - 1) return -1;
+    }
+    @autoreleasepool {
+        id<MTLBuffer> x = (__bridge id<MTLBuffer>)input, y = (__bridge id<MTLBuffer>)output;
+        id<MTLBuffer> t = (__bridge id<MTLBuffer>)table;
+        if (mapped) {
+            if (to > mapped_bytes || table_bytes > mapped_bytes - to) return -1;
+            if (!termite_metal_can_make_no_copy_buffer(mapped, mapped_bytes)) return 0;
+            t = antfly_observe_metal_buffer([r->device newBufferWithBytesNoCopy:(void *)mapped length:mapped_bytes
+                    options:MTLResourceStorageModeShared deallocator:nil], ANTFLY_BUFFER_ALIAS);
+            if (!t) return 0;
+        }
+        if (!termite_metal_buffer_range_valid(x, io, count * sizeof(float)) ||
+            !termite_metal_buffer_range_valid(t, to, table_bytes) ||
+            !termite_metal_buffer_range_valid(y, oo, count * sizeof(float))) return -1;
+        if (r->active_frame_cb && (termite_metal_decode_runtime_retain_frame_resource(r, x) ||
+            termite_metal_decode_runtime_retain_frame_resource(r, t) || termite_metal_decode_runtime_retain_frame_resource(r, y))) return -2;
+        const termite_metal_gemma4_audio_binding b[] = {
+            {x, io, count * sizeof(float), false}, {t, to, table_bytes, false}, {y, oo, count * sizeof(float), true}};
+        const int rc = termite_metal_decode_runtime_gemma4_audio_dispatch(r, r->interpolated_grid_pipeline, b, 3,
+            p, words * sizeof(uint32_t), count, 0, 0, __func__);
+        return rc == 0 ? 1 : rc;
+    }
+}
+
 // Prepared Qwen3.5 recurrent decoder block. Slot identities and vector weights
 // are retained by the model backend; frame-safe persistent workspace replaces transient
 // tensor wrappers. Dispatches and F32 state math reuse the canonical operators.
@@ -76065,8 +76129,9 @@ uint64_t termite_metal_decode_runtime_lighton_wide_projection_tiles(termite_meta
     return runtime != NULL ? runtime->lightonocr3_wide_projection_tile_calls : 0;
 }
 
-uint64_t termite_metal_decode_runtime_argmax_on_frame_calls(termite_metal_decode_runtime *runtime) {
-    return runtime != NULL ? runtime->argmax_on_frame_calls : 0;
+void antfly_metal_decode_frame_counts(const termite_metal_decode_runtime *runtime, uint64_t *submits, uint64_t *argmaxes) {
+    *submits = runtime != NULL ? runtime->frame_submit_count : 0;
+    *argmaxes = runtime != NULL ? runtime->argmax_on_frame_calls : 0;
 }
 
 void termite_metal_decode_runtime_lighton_wide_mpp_stats(termite_metal_decode_runtime *runtime, uint64_t *values) {

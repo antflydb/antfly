@@ -2788,6 +2788,15 @@ fn addInterpolatedPositionsTensor(cb: *const ComputeBackend, allocator: std.mem.
             if (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnVisionPositions(cb, input, table, geometry.grid_x, geometry.grid_y, cfg.spatial_merge, cfg.image_size / cfg.patch_size, cfg.vision_hidden)) |positioned| return positioned;
         }
     }
+    if (comptime build_options.enable_metal) {
+        if (cb.kind() == .metal and cfg.is_qwen35 and weights.source == .resident) {
+            const table = try weights.weight("v.position_embd.weight");
+            if (try metal_compute_mod.MetalCompute.addInterpolatedGrid(cb, input, table, geometry.grid_x, geometry.grid_y, cfg.spatial_merge, cfg.image_size / cfg.patch_size, cfg.vision_hidden, interpolationCoordinate)) |positioned| {
+                if (qwen3VlProfileEnabled()) std.debug.print("qwen3vl-vision-position: backend=metal device_interpolation=true rows={d} dim={d}\n", .{ geometry.patchCount(), cfg.vision_hidden });
+                return positioned;
+            }
+        }
+    }
     const positions = try allocator.alloc(f32, geometry.patchCount() * cfg.vision_hidden);
     defer allocator.free(positions);
     @memset(positions, 0);
@@ -3466,6 +3475,46 @@ fn checkQwen3Residency(cb: ComputeBackend, reference: ComputeBackend) !void {
 test "media residency Qwen3 VL positions and prompt native parity" {
     const fixture = @import("../ops/media_residency_test.zig");
     try fixture.onNative(fixture.noWeights, checkQwen3Residency);
+}
+
+test "LightOnOCR3 Metal resident grid positions match the projector reference bitwise" {
+    const Fixture = @import("../ops/media_residency_test.zig");
+    const Case = struct {
+        fn run(cb: ComputeBackend, _: ComputeBackend) !void {
+            const allocator = std.testing.allocator;
+            for ([_]usize{ 768, 1024 }) |dim| {
+                const cfg = Config{ .is_qwen35 = true, .text_hidden = dim, .vision_hidden = dim, .intermediate = 4 * dim, .block_count = 1, .head_count = dim / 64, .image_size = 48 * 16, .patch_size = 16, .spatial_merge = 2, .layer_norm_eps = 1e-6, .image_mean = .{ 0, 0, 0 }, .image_std = .{ 1, 1, 1 } };
+                var resident = WeightCache.initResident(allocator, &cb, cfg);
+                defer resident.deinit();
+                var oracle = WeightCache.initResident(allocator, &cb, cfg);
+                defer oracle.deinit();
+                const table = try allocator.alloc(f32, 48 * 48 * dim);
+                oracle.position_f32 = table;
+                for (table, 0..) |*value, index| value.* = @as(f32, @floatFromInt(@as(i32, @intCast(index % 127)) - 63)) * 0.061;
+                const device_table = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(table, &.{ 48 * 48, @intCast(dim) }));
+                _ = resident.insert("weight:v.position_embd.weight", device_table) catch |err| {
+                    cb.free(device_table);
+                    return err;
+                };
+                const geometry = Geometry{ .width = 12 * 16, .height = 10 * 16, .grid_x = 12, .grid_y = 10, .merged_x = 6, .merged_y = 5 };
+                const values = try allocator.alloc(f32, geometry.patchCount() * dim);
+                defer allocator.free(values);
+                for (values, 0..) |*value, index| value.* = @as(f32, @floatFromInt(index % 33)) * -0.017;
+                const input = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(values, &.{ @intCast(geometry.patchCount()), @intCast(dim) }));
+                defer cb.free(input);
+                try addInterpolatedPositions(&oracle, values, cfg, geometry);
+                const before = Fixture.Transfers.snapshot(cb);
+                const output = try addInterpolatedPositionsTensor(&cb, allocator, &resident, input, cfg, geometry);
+                defer cb.free(output);
+                try std.testing.expect(resident.position_f32 == null);
+                try before.expectUnchanged(cb);
+                const actual = try cb.toFloat32(output, allocator);
+                defer allocator.free(actual);
+                try std.testing.expectEqualSlices(f32, values, actual);
+            }
+        }
+    };
+    try Fixture.onMetal(Fixture.noWeights, Case.run);
 }
 
 test "media residency Qwen3 VL positions and prompt Metal parity" {

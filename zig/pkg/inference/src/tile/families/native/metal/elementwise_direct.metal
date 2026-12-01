@@ -176,3 +176,23 @@ kernel void antfly_video_position(device const float *input [[buffer(0)]], devic
     if (gid >= p.x) return; uint row=gid/768u, h=gid%768u; uint x=row%p.y, y=(row/p.y)%p.z;
     output[gid]=input[gid]+(positions[x*768u+h]+positions[(p.w+y)*768u+h]);
 }
+// native-program:entry antfly_add_interpolated_grid_f32
+// native-program:indent 11
+kernel void antfly_add_interpolated_grid_f32(device const float *input [[buffer(0)]], device const uchar *table [[buffer(1)]], device float *output [[buffer(2)]], constant uint *p [[buffer(3)]], uint gid [[thread_position_in_grid]]) {
+    #pragma clang fp contract(off)
+    const uint count = p[0], dim = p[1], width = p[2], merge = p[3], side = p[4];
+    if (gid >= count) return;
+    const uint row = gid / dim, channel = gid % dim, group = row / (merge * merge), inner = row % (merge * merge);
+    const uint x = group % (width / merge) * merge + inner % merge;
+    const uint y = group / (width / merge) * merge + inner / merge;
+    const float fx = as_type<float>(p[6 + x]), fy = as_type<float>(p[6 + width + y]);
+    const uint x0 = uint(fx), y0 = uint(fy), x1 = min(x0 + 1, side - 1), y1 = min(y0 + 1, side - 1);
+    const float wx = fx - float(x0), wy = fy - float(y0);
+    const uint4 ids = (uint4(y0 * side + x0, y0 * side + x1, y1 * side + x0, y1 * side + x1) * dim) + channel;
+    float4 values;
+    for (uint i = 0; i < 4; ++i)
+        values[i] = p[5] ? as_type<float>(uint(((device const ushort *)table)[ids[i]]) << 16) : ((device const float *)table)[ids[i]];
+    const float top = values.x * (1.0f - wx) + values.y * wx;
+    const float bottom = values.z * (1.0f - wx) + values.w * wx;
+    output[gid] = input[gid] + (0.0f + (top * (1.0f - wy) + bottom * wy));
+}

@@ -25663,7 +25663,7 @@ const MappedQuantWeightSpan = struct {
     weight_len: usize,
 };
 
-fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize) ?MappedQuantWeightSpan {
+pub fn mappedDenseRawSpan(bytes: []const u8, mapped: []const u8, expected_bytes: usize, offset_alignment: usize) ?MappedQuantWeightSpan {
     if (expected_bytes == 0 or bytes.len < expected_bytes or mapped.len == 0) return null;
 
     const mapped_base = @intFromPtr(mapped.ptr);
@@ -50906,6 +50906,7 @@ test "embeddinggemma2 Metal multiplication plans retain full tiles tails and des
 
 pub extern fn antfly_metal_rotary_table(runtime: ?*RawMetalDecodeRuntime, output: ?*anyopaque, offset: usize, dim: u32, x: u32, y: u32, theta: f32, vision: u32) c_int;
 
+pub extern fn antfly_metal_add_interpolated_grid(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, table: ?*anyopaque, table_offset: usize, mapping: ?[*]const u8, mapping_bytes: usize, output: ?*anyopaque, output_offset: usize, params: [*]const u32, words: usize) c_int;
 pub extern fn antfly_metal_video_position(runtime: ?*RawMetalDecodeRuntime, input: ?*anyopaque, input_offset: usize, output: ?*anyopaque, output_offset: usize, rows: u32, grid_x: u32, grid_y: u32, axis: u32) c_int;
 
 test "compressed Metal formats preserve native tags odd rows and enum storage" {
@@ -50968,7 +50969,7 @@ pub extern fn termite_metal_decode_runtime_lighton_activation_pool_stats(runtime
 
 pub extern fn termite_metal_decode_runtime_lighton_wide_projection_tiles(runtime: ?*RawMetalDecodeRuntime) u64;
 
-pub extern fn termite_metal_decode_runtime_argmax_on_frame_calls(runtime: ?*RawMetalDecodeRuntime) u64;
+pub extern fn antfly_metal_decode_frame_counts(runtime: ?*RawMetalDecodeRuntime, submits: *u64, argmaxes: *u64) void;
 
 pub extern fn termite_metal_decode_runtime_lighton_wide_mpp_stats(runtime: ?*RawMetalDecodeRuntime, values: *[2]u64) void;
 pub extern fn termite_metal_decode_runtime_lighton_standalone_wide_head_calls(runtime: ?*RawMetalDecodeRuntime) u64;
