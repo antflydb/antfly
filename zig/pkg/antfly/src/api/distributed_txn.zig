@@ -1343,6 +1343,7 @@ const history_completion = completion_admission.Prepared;
 
 pub const ExternalAuthority = struct {
     ptr: *anyopaque,
+    dag_source_resolver: ?DagSourceResolver = null,
     read: *const fn (*anyopaque, std.mem.Allocator, [16]u8) anyerror!?ExternalRecord,
     admit: *const fn (*anyopaque, std.mem.Allocator, ExternalIdentity, []const ExternalParticipant) anyerror!ExternalRecord,
     advance: *const fn (*anyopaque, std.mem.Allocator, ExternalRecord, ExternalAction) anyerror!ExternalRecord,
@@ -1871,6 +1872,7 @@ const ExternalFanoutTask = struct {
 
 fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: ExternalFanoutTask.Operation, slots: *[external_registry.max_participants]ExternalFanoutTask.Slot, options: ExecuteOptions) !void {
     const owner = try record.identity.owner(a);
+    const dag_source_resolver = options.dag_source_resolver orelse authority.dag_source_resolver;
     for (slots) |*slot| slot.* = .{};
     const skip = switch (operation) {
         .vote => record.votes,
@@ -1910,8 +1912,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         for (start..end) |i| {
             if (skip & (@as(u64, 1) << @intCast(i)) != 0) continue;
             if (options.fanout_io) |io| {
-                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i]);
-            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i]);
+                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i]);
+            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
     }

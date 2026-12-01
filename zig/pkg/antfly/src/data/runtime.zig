@@ -9227,6 +9227,7 @@ pub const DataServer = struct {
         // Distributed session/publication routes may resolve to another data
         // owner, including a hidden initial-FK child not yet publicly listed.
         // Reuse the Raft host's transport unless the caller supplied one.
+        if (api_server_cfg.dag_source_resolver == null) api_server_cfg.dag_source_resolver = self.dagSourceResolver();
         if (api_server_cfg.session_router == null) api_server_cfg.session_router = self.dataReadGroupRouter();
         if (api_server_cfg.session_executor == null) {
             if (self.data_raft) |raft| {
@@ -16471,40 +16472,35 @@ pub const DataServer = struct {
         receipt: ?DagAuthority.Receipt = null,
     };
 
-    pub const DagSourceResolution = struct {
-        server: *DataServer,
-        cancellation: antfly.db.types.CancellationToken = .none,
+    fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
+        return .{ .ptr = self, .resolve = resolveDurableDagSource };
+    }
 
-        pub fn resolver(self_resolve: *@This()) @import("../api/distributed_txn.zig").DagSourceResolver {
-            return .{ .ptr = self_resolve, .resolve = resolve };
-        }
-
-        fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
-            const self_resolve: *@This() = @ptrCast(@alignCast(ptr));
-            var authorities: std.ArrayList(DagAuthorityVoteRoute) = .empty;
-            defer authorities.deinit(alloc);
-            for (participants) |participant| {
-                const dag = participant.dag orelse continue;
-                if (dag.role != .authority or !std.mem.eql(u8, table, participant.table_name)) continue;
-                const route = activationRouteForFence(participant.route);
-                for (dag.domains) |domain| {
-                    if (authorities.items.len == 64) return error.GraphConstraintCapacity;
-                    const saved = try self_resolve.server.readAcceptedDagVote(alloc, table, route, transaction, domain, self_resolve.cancellation);
-                    try authorities.append(alloc, .{
-                        .route = route,
-                        .vote = .{ .domain = domain, .epoch = saved.epoch, .revision = saved.base_revision, .attempt = saved.receipt.attempt, .producer_versions = saved.versions, .replacements = saved.replacements },
-                        .receipt = saved.receipt,
-                    });
-                }
+    fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
+        const self: *DataServer = @ptrCast(@alignCast(ptr));
+        var authorities: std.ArrayList(DagAuthorityVoteRoute) = .empty;
+        defer authorities.deinit(alloc);
+        for (participants) |participant| {
+            const dag = participant.dag orelse continue;
+            if (dag.role != .authority or !std.mem.eql(u8, table, participant.table_name)) continue;
+            const route = activationRouteForFence(participant.route);
+            for (dag.domains) |domain| {
+                if (authorities.items.len == 64) return error.GraphConstraintCapacity;
+                const saved = try self.readAcceptedDagVote(alloc, table, route, transaction, domain, .none);
+                try authorities.append(alloc, .{
+                    .route = route,
+                    .vote = .{ .domain = domain, .epoch = saved.epoch, .revision = saved.base_revision, .attempt = saved.receipt.attempt, .producer_versions = saved.versions, .replacements = saved.replacements },
+                    .receipt = saved.receipt,
+                });
             }
-            std.mem.sort(DagAuthorityVoteRoute, authorities.items, {}, struct {
-                fn less(_: void, left: DagAuthorityVoteRoute, right: DagAuthorityVoteRoute) bool {
-                    return std.mem.order(u8, &left.vote.domain, &right.vote.domain) == .lt;
-                }
-            }.less);
-            try self_resolve.server.resolveDagSourceOnRoutes(alloc, table, activationRouteForFence(fence), transaction, owner, commit_version, authorities.items, self_resolve.cancellation);
         }
-    };
+        std.mem.sort(DagAuthorityVoteRoute, authorities.items, {}, struct {
+            fn less(_: void, left: DagAuthorityVoteRoute, right: DagAuthorityVoteRoute) bool {
+                return std.mem.order(u8, &left.vote.domain, &right.vote.domain) == .lt;
+            }
+        }.less);
+        try self.resolveDagSourceOnRoutes(alloc, table, activationRouteForFence(fence), transaction, owner, commit_version, authorities.items, .none);
+    }
 
     fn activationRouteForFence(fence: antfly.metadata_api.CatalogRouteFence) DagActivationRoute {
         const identity = fence.route.identity_namespace;
@@ -52699,8 +52695,7 @@ fn consumerTests() type {
                 .roots = &.{.{ .namespace = @splat(3), .index_name = "g", .edge_type = "R", .generation = 1 }},
             }}, @splat(3), @splat(4));
             var server: DataServer = undefined;
-            var source_resolution: DataServer.DagSourceResolution = .{ .server = &server };
-            _ = source_resolution.resolver();
+            _ = server.dagSourceResolver();
             try std.testing.expectError(error.InvalidBatchRequest, server.sealDagSourceOnRoute(
                 std.testing.allocator,
                 "docs",
