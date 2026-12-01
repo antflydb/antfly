@@ -68,7 +68,12 @@ accuracy require separate measurements.
 For the opt-in `LightOnOCR3 real checkpoint transcribes the invoice fixture`
 test, set `ANTFLY_TEST_LIGHTONOCR3_MODEL_DIR`, `ANTFLY_TEST_LIGHTONOCR3_IMAGE_PATH`
 and `ANTFLY_TEST_LIGHTONOCR3_EXPECTED_TEXT` to assert exact output with a
-locally available checkpoint and page.
+locally available checkpoint and page. To reproduce the CUDA comparison, build
+the test binary with `-Dcuda=true` and run it with
+`ANTFLY_INFERENCE_PREFERRED_BACKEND=cuda`, `ANTFLY_INFERENCE_REQUIRED_BACKEND=cuda`
+and `ANTFLY_TEST_LIGHTONOCR3_MAX_TOKENS=32`. Requiring the backend makes CUDA
+initialization failure visible. For the Metal and CPU controls, set both
+backend variables to `metal` and `native`, respectively.
 
 ## Reader execution and completeness
 
