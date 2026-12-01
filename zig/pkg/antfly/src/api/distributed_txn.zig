@@ -1896,7 +1896,7 @@ const ExternalFanoutTask = struct {
                     // Private commits separate durable row resolution from
                     // asynchronous index visibility. Only the second barrier
                     // can classify an index failure as terminal repair debt.
-                    .sync_level = if (operation == .resolve and record.identity.kind == .session_commit) .write else record.decision.?.sync_level,
+                    .sync_level = if (operation == .resolve and record.identity.autoCommit()) .write else record.decision.?.sync_level,
                     // Native enlistment and the exact immutable decision owner
                     // authorize phase two. Never replan a durable decision or
                     // wait on a mutable full-catalog projection to deliver it.
