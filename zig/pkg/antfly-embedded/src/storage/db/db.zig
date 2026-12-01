@@ -178,6 +178,9 @@ const json_helpers = @import("../../api/json_helpers.zig");
 
 test {
     _ = durable_outbox;
+    _ = @import("artifact_seed_plan.zig");
+    _ = @import("artifact_seed_chunks.zig");
+    _ = @import("../../capi/batch_wire.zig");
     _ = durable_outbox_store;
     _ = apply_receipts;
     _ = graph_edge_ttl_expiration;
@@ -252,7 +255,7 @@ fn copyContextSplitState(alloc: Allocator, source: *docstore_mod.DocStore, dest:
 }
 
 /// Context dependency state a range merge brings from its donor for the
-/// documents in `byte_range` (the same bounds `mergeDocumentsPage` copies):
+/// documents in `byte_range`:
 /// per-document dependency state, lineage history and change shadows,
 /// their subscription/impact/debounce hints and publish intents, every
 /// unapplied inbox notice and spec-wide pivot (the receiver applies them to
@@ -268,7 +271,7 @@ pub fn copyContextMergeState(alloc: Allocator, donor: *docstore_mod.DocStore, re
     var writes = std.ArrayListUnmanaged(docstore_mod.KVPair).empty;
     {
         const lower = try internal_keys.documentRangeLowerAlloc(a, byte_range.start);
-        const upper = if (byte_range.end.len > 0) try internal_keys.documentRangeUpperAlloc(a, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(a, byte_range.end);
         var txn = try donor.beginReadTxn();
         defer txn.abort();
         var cursor = try txn.openCursor();
@@ -7022,6 +7025,10 @@ pub const DB = struct {
             self.ttl_owner.deinit(self.runtime_alloc);
             self.ttl_runtime = null;
             self.ttl_cleanup_context = null;
+            if (self.async_context.query_recovery_factory) |factory| factory.release(factory.ptr);
+            self.async_context.query_recovery_factory = null;
+            self.async_context.query_recovery_runtime = null;
+            self.query_recovery_owner.deinit(self.runtime_alloc);
             self.enrichment_owner.deinit(self.runtime_alloc);
             publishEnrichmentOwner(self);
             if (self.retained_recovery_config) |*config| deinitOwnedEnrichmentConfig(self.runtime_alloc, config);
@@ -8000,6 +8007,8 @@ pub const DB = struct {
         });
         defer db.close();
         const backend = db.core.primary_store_owner.lsmBackend().?;
+        // A fresh open briefly defers optional compaction (`finishOwnerOpen`).
+        backend.optional_compaction_resume_ns = 0;
         try backend.flushBufferedWritesWithOptions(.{ .compact = false, .flush = true });
         const initial_runs = backend.snapshotMaintenanceStats().l0_runs;
         for (0..5) |i| {
@@ -8749,12 +8758,237 @@ pub const DB = struct {
     /// Capture normalized source mutations and producer outputs without commit.
     pub const validatePreparedEnrichments = local_mutation.validatePreparedEnrichments;
 
+    /// Validation-only artifact seed planning (#1791). Runs the write's exact
+    /// producer preparation and returns `{"seeds":[{key,name,outcome,
+    /// existing_origin?}]}` without committing anything.
+    pub fn planArtifactSeeds(self: *DB, alloc: Allocator, req: struct {
+        writes: []const types.BatchWrite = &.{},
+        transforms: []const types.DocumentTransform = &.{},
+        deletes: []const []const u8 = &.{},
+        predicates: []const types.TransactionVersionPredicate = &.{},
+    }) ![]u8 {
+        var capture = execution_resources.SeedPlanCapture{ .alloc = alloc };
+        errdefer if (capture.json) |json| alloc.free(json);
+        try self.batchInternal(.{ .writes = req.writes, .transforms = req.transforms, .deletes = req.deletes, .predicates = req.predicates }, null, .{ .seed_plan = &capture, .wait_for_sync_level = false });
+        return capture.json orelse try alloc.dupe(u8, "{\"seeds\":[]}");
+    }
+
+    /// `batch` that returns the per-item outcomes of the seeds it carried
+    /// (`[{key, name, outcome, existing_origin?}]`, owned by `alloc`), or
+    /// null when it carried none. Conflicts under `keep` keep the accepted
+    /// output and are reported here; the rest of the write commits.
+    pub fn batchReportingSeeds(self: *DB, alloc: Allocator, req: types.BatchRequest) !?[]u8 {
+        var capture = execution_resources.SeedPlanCapture{ .alloc = alloc };
+        errdefer if (capture.json) |json| alloc.free(json);
+        try self.batchInternal(req, null, .{ .seed_report = &capture });
+        return capture.json;
+    }
+
+    /// Migration progress (#1791): per-enrichment output counts by origin over
+    /// one page of documents, starting at `from_key` (inclusive). Counts are
+    /// exact for the page; callers page with `next` until it is null and sum.
+    /// `seeded` outputs were accepted from seeds for their current input,
+    /// `generated` ones were produced, `external` ones are externally
+    /// maintained or authored vectors, and `pending` outputs wait for a seed
+    /// (`on_missing: pending`). Returns
+    /// `{"documents":n,"next":key|null,"enrichments":[{name,kind,seeded,generated,external,pending}]}`.
+    pub fn artifactOriginCountsJson(self: *DB, alloc: Allocator, from_key: []const u8, limit: u32) ![]u8 {
+        return self.artifactOriginCountsRangeJson(alloc, from_key, "", limit);
+    }
+
+    fn embeddingOriginsForDocument(alloc: Allocator, txn: *docstore_mod.DocStore.Txn, document: []const u8, name: []const u8, upstream: []const u8) !std.EnumSet(@import("artifact_seeds.zig").Origin) {
+        var origins: std.EnumSet(@import("artifact_seeds.zig").Origin) = .empty;
+        const prefix = if (upstream.len == 0)
+            try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, document, name)
+        else
+            try internal_keys.artifactNamedPrefixAlloc(alloc, document, "chunk", upstream);
+        defer alloc.free(prefix);
+        var cursor = try txn.openPhysicalKeyCursorAdapter();
+        defer cursor.close();
+        var next = try cursor.seekAtOrAfter(prefix);
+        while (next) |entry| : (next = try cursor.next()) {
+            if (!std.mem.startsWith(u8, entry.key, prefix)) break;
+            if (upstream.len != 0) {
+                if (!internal_keys.matchesDerivedEmbeddingArtifactName(entry.key, name)) continue;
+                const base = internal_keys.derivedEmbeddingBaseKey(entry.key) orelse continue;
+                if (try @import("artifact_chunk_generation.zig").readMember(alloc, txn, base) == null) continue;
+            }
+            const header = enrichment_artifact_codec.decodeHeaderPrefix(try txn.get(entry.key)) catch continue;
+            origins.insert(if (header.flags.authored) .external else if (header.flags.seeded) .seeded else .generated);
+        }
+        return origins;
+    }
+
+    /// `artifactOriginCountsJson` over documents in `[from_key, end_key)`
+    /// (`end_key` empty: unbounded), so a range owner never counts residue
+    /// outside its range.
+    pub fn artifactOriginCountsRangeJson(self: *DB, alloc: Allocator, from_key: []const u8, end_key: []const u8, limit: u32) ![]u8 {
+        const enrichment_catalog = @import("catalog/enrichment_catalog.zig");
+        const seed_records = @import("artifact_seed_chunks.zig");
+        var arena = std.heap.ArenaAllocator.init(alloc);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const Count = struct {
+            name: []const u8,
+            kind: []const u8,
+            external_asset: bool,
+            chunk: ?enrichment_catalog.EnrichmentConfig,
+            upstream_text_asset: bool,
+            mapping: []const u8,
+            upstream: []const u8,
+            seeded: u64 = 0,
+            generated: u64 = 0,
+            external: u64 = 0,
+            pending: u64 = 0,
+        };
+        if (limit == 0 or limit > 100_000) return error.InvalidArgument;
+        var read = try self.core.store.beginReadTxnWithBlockCacheAdmission(.transient);
+        defer read.abort();
+        var counts = std.ArrayListUnmanaged(Count).empty;
+        const declarations = try @import("artifact_inventory.zig").enrichmentDeclarations(a, &read);
+        const seed_view = @import("artifact_seed_view.zig");
+        const text_assets = try seed_view.textAssetNames(a, declarations);
+        for (declarations) |entry| {
+            try counts.append(a, .{ .name = entry.name, .chunk = if (entry.kind == .chunk) entry else null, .upstream_text_asset = text_assets.contains(entry.source_artifact_name), .kind = @tagName(entry.kind), .external_asset = enrichment_catalog.externallyMaintained(entry), .mapping = entry.seed_json, .upstream = entry.source_artifact_name });
+        }
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const Visitor = struct {
+            txn: *docstore_mod.DocStore.Txn,
+            scratch: *std.heap.ArenaAllocator,
+            alloc: Allocator,
+            per_output: *std.heap.ArenaAllocator,
+            counts: []Count,
+            limit: u32,
+            documents: u32 = 0,
+            next: ?[]const u8 = null,
+            end: []const u8,
+
+            fn visit(raw: ?*anyopaque, document: types.ScanVisitEntry) !void {
+                const ctx: *@This() = @ptrCast(@alignCast(raw.?));
+                if (ctx.end.len != 0 and std.mem.order(u8, document.id, ctx.end) != .lt) return;
+                if (ctx.documents == ctx.limit) {
+                    ctx.next = try ctx.alloc.dupe(u8, document.id);
+                    return;
+                }
+                ctx.documents += 1;
+                _ = ctx.scratch.reset(.retain_capacity);
+                var primary: seed_view.SourceDocument = .{ .allocator = ctx.scratch.allocator(), .raw = document.document_json, .stream = document.document_stream };
+                const txn = ctx.txn;
+                for (ctx.counts) |*count| {
+                    _ = ctx.per_output.reset(.retain_capacity);
+                    const temp = ctx.per_output.allocator();
+                    if (std.mem.eql(u8, count.kind, "embedding")) {
+                        var origins = try embeddingOriginsForDocument(temp, txn, document.id, count.name, "");
+                        if (count.upstream.len != 0) origins.setUnion(try embeddingOriginsForDocument(temp, txn, document.id, count.name, count.upstream));
+                        if (origins.contains(.seeded)) count.seeded += 1;
+                        if (origins.contains(.generated)) count.generated += 1;
+                        if (origins.contains(.external)) count.external += 1;
+                        if (origins.count() == 0 and count.mapping.len != 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, try primary.json())) count.pending += 1;
+                        continue;
+                    }
+                    const Origin = @import("artifact_seeds.zig").Origin;
+                    const origin: ?Origin = origin: {
+                        if (std.mem.eql(u8, count.kind, "asset")) {
+                            const key = try internal_keys.artifactNamedPrefixAlloc(temp, document.id, "asset", count.name);
+                            _ = txn.get(key) catch |err| if (err == error.NotFound) break :origin null else return err;
+                            if (count.external_asset) break :origin .external;
+                            const extraction = try seed_records.extractionKeyAlloc(temp, document.id, count.name);
+                            if (txn.get(extraction)) |_| break :origin .seeded else |err| if (err != error.NotFound) return err;
+                            const marker_key = try seed_records.assetKeyAlloc(temp, document.id, count.name);
+                            const marker = txn.get(marker_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
+                            const state_key = try assetStateKeyAlloc(temp, document.id, count.name);
+                            const state = txn.get(state_key) catch |err| if (err == error.NotFound) break :origin .generated else return err;
+                            break :origin if (std.mem.eql(u8, marker, &seed_records.assetStateDigest(state))) .seeded else .generated;
+                        }
+                        if (count.chunk) |cfg| {
+                            if (try seed_view.currentChunkSeed(temp, txn, document.id, &primary, cfg, count.upstream_text_asset) != null) break :origin .seeded;
+                            if (try seed_view.hasCurrentUnitSeed(temp, txn, document.id, cfg)) break :origin .seeded;
+                            var chunks = try @import("artifact_chunk_cursor.zig").Cursor(docstore_mod.DocStore.Txn).openNamed(temp, txn, document.id, count.name);
+                            defer chunks.close();
+                            break :origin if (try chunks.next() != null) .generated else null;
+                        }
+                        unreachable;
+                    };
+                    if (origin) |found| switch (found) {
+                        .seeded => count.seeded += 1,
+                        .generated => count.generated += 1,
+                        .external => count.external += 1,
+                    } else if (count.mapping.len != 0 and try @import("artifact_seeds.zig").pendingMappingUnsatisfied(temp, count.mapping, try primary.json())) count.pending += 1;
+                }
+            }
+        };
+        var per_output = std.heap.ArenaAllocator.init(alloc);
+        defer per_output.deinit();
+        var context = Visitor{ .txn = &read, .per_output = &per_output, .scratch = &scratch, .alloc = a, .counts = counts.items, .limit = limit, .end = end_key };
+        const needs_document = for (counts.items) |count| {
+            if (count.mapping.len != 0 or (count.chunk != null and count.upstream.len == 0)) break true;
+        } else false;
+        try self.scanVisitNative(alloc, from_key, end_key, .{ .limit = limit + 1, .inclusive_from = true, .exclusive_to = true, .include_documents = needs_document }, .{ .context = &context, .visit = Visitor.visit, .borrow_documents = true }, null, &read);
+        const Entry = struct { name: []const u8, kind: []const u8, seeded: u64, generated: u64, external: u64, pending: u64 };
+        const entries = try a.alloc(Entry, counts.items.len);
+        for (counts.items, entries) |count, *entry| entry.* = .{ .name = count.name, .kind = count.kind, .seeded = count.seeded, .generated = count.generated, .external = count.external, .pending = count.pending };
+        return try std.json.Stringify.valueAlloc(alloc, .{ .documents = context.documents, .next = context.next, .enrichments = entries }, .{});
+    }
+
+    /// `planArtifactSeeds` for the `{inserts, deletes, transforms}` subset of a public
+    /// batch (`artifact_seed_plan.zig`), as routed through private lookups.
+    pub fn planArtifactSeedsJson(self: *DB, alloc: Allocator, plan_json: []const u8) ![]u8 {
+        var request = try @import("artifact_seed_plan.zig").parse(alloc, plan_json);
+        defer request.deinit();
+        return self.planArtifactSeeds(alloc, .{ .writes = request.writes, .deletes = request.deletes, .transforms = request.transforms, .predicates = request.predicates });
+    }
+
+    /// Leader seed preparation for an ordinary (non-transactional) write:
+    /// runs its preparation exactly as a commit would, under the apply lock
+    /// and without inference, and returns the `seeds` packet
+    /// (`PreparedEnrichments.mode`) to propose as the write's
+    /// `prepared_enrichments_json`. Replicas then apply the accepted output
+    /// instead of accepting the seeds against their own embedder, and the
+    /// packet's `seeds` are the per-item outcomes for the proposer. Unseeded
+    /// outputs stay pending for the leader's worker, as for any write.
+    pub fn prepareSeedEnrichments(self: *DB, alloc: Allocator, req: types.BatchRequest) ![]u8 {
+        if (req.commit_requires == .direct_enrichments or req.prepared_enrichments_json != null) return error.InvalidBatchRequest;
+        const digest = try execution_resources.PreparedEnrichments.requestDigest(alloc, req);
+        var prepared_req = req;
+        if (req.transaction) |control| {
+            // A 2PC participant's PREPARE: its packet is persisted with the
+            // prepared intents and replayed at resolution, as for a direct
+            // packet. A retried PREPARE returns the packet it already holds.
+            if (control != .prepare) return error.InvalidBatchRequest;
+            var manager = try self.core.initTxnManager();
+            defer manager.deinit();
+            if (try manager.loadPreparedEnrichments(alloc, control.prepare.txn_id)) |bytes| {
+                errdefer alloc.free(bytes);
+                var packet = try std.json.parseFromSlice(execution_resources.PreparedEnrichments, alloc, bytes, .{});
+                defer packet.deinit();
+                if (packet.value.mode != .seeds or !std.mem.eql(u8, &packet.value.request_digest, &digest)) return error.VersionConflict;
+                return bytes;
+            }
+            prepared_req.transaction = null;
+        }
+        // Preparation never runs inference. An enrichment-level sync level
+        // is prepared like a `write`: the packet carries the seeded output
+        // and leaves the unseeded outputs pending for the leader's worker.
+        switch (req.sync_level) {
+            .enrichments, .full_index => prepared_req.sync_level = .write,
+            .propose, .write, .full_text => {},
+        }
+        var output = execution_resources.PreparationCapture{ .alloc = alloc, .request_digest = digest };
+        errdefer if (output.json) |json| alloc.free(json);
+        try self.batchInternal(prepared_req, null, .{ .seed_preparation = &output });
+        return output.json orelse error.InvalidBatchRequest;
+    }
+
     pub fn prepareDirectEnrichments(self: *DB, alloc: Allocator, req: types.BatchRequest) ![]u8 {
         return self.prepareDirectEnrichmentsWithContext(alloc, req, null);
     }
 
     pub fn prepareDirectEnrichmentsWithContext(self: *DB, alloc: Allocator, req: types.BatchRequest, context: ?@import("antfly_inference_execution_context").RequestContext) ![]u8 {
         if (context) |control| try control.check();
+        // An ordinary write carrying artifact seeds is prepared without
+        // inference; see `prepareSeedEnrichments`.
+        if (req.commit_requires != .direct_enrichments and req.prepared_enrichments_json == null) return self.prepareSeedEnrichments(alloc, req);
         if (req.commit_requires != .direct_enrichments or req.prepared_enrichments_json != null) return error.InvalidBatchRequest;
         try @import("commit_requirements.zig").validateRequestBounds(req);
         const digest = try execution_resources.PreparedEnrichments.requestDigest(alloc, req);
@@ -8806,6 +9040,19 @@ pub const DB = struct {
         marker: ?apply_receipts.OutcomeMarker,
         hook: ?execution_resources.WriterLaneReleaseHook,
     ) anyerror!void {
+        return self.batchTrackedReportingSeeds(req, primary_committed, marker, hook, null);
+    }
+
+    /// `batchTrackedWithMarkerAndWriterLaneHook` that also captures the
+    /// per-item outcomes of the write's artifact seeds into `seed_report`.
+    pub fn batchTrackedReportingSeeds(
+        self: *DB,
+        req: types.BatchRequest,
+        primary_committed: *bool,
+        marker: ?apply_receipts.OutcomeMarker,
+        hook: ?execution_resources.WriterLaneReleaseHook,
+        seed_report: ?*execution_resources.SeedPlanCapture,
+    ) anyerror!void {
         primary_committed.* = false;
         var marker_key: [apply_receipts.outcome_marker_key_len]u8 = undefined;
         var marker_value: [apply_receipts.outcome_marker_value_len]u8 = undefined;
@@ -8818,7 +9065,7 @@ pub const DB = struct {
         const previous = backend_types.commit_progress;
         backend_types.commit_progress = &progress;
         defer backend_types.commit_progress = previous;
-        self.batchTrackedProfiled(req, primary_committed, marker_write, hook) catch |err| {
+        self.batchTrackedProfiled(req, primary_committed, marker_write, hook, seed_report) catch |err| {
             if (progress.maybe_applied and !primary_committed.* and !isOutcomeUnknownError(err)) {
                 std.log.warn("batch failed after its write may have applied: {s}", .{@errorName(err)});
                 return error.OutcomeUnknown;
@@ -8884,11 +9131,13 @@ pub const DB = struct {
         primary_committed: *bool,
         marker_write: ?docstore_mod.KVPair,
         writer_lane_release_before_wait: ?execution_resources.WriterLaneReleaseHook,
+        seed_report: ?*execution_resources.SeedPlanCapture,
     ) anyerror!void {
         const opts: BatchExecutionOptions = .{
             .primary_committed = primary_committed,
             .outcome_marker_write = marker_write,
             .writer_lane_release_before_wait = writer_lane_release_before_wait,
+            .seed_report = seed_report,
         };
         if (benchMetricsEnabled()) {
             var profile = BatchProfile{};
@@ -18677,6 +18926,7 @@ pub const DB = struct {
         previous_active_relative_path: ?[]const u8 = null,
         replace_previous_active_path: bool = false,
         candidate_applied_sequence: ?u64 = null,
+        build_floor_sequence: ?u64 = null,
         build_resume_key: ?[]const u8 = null,
         replace_build_resume_key: bool = false,
         build_reprocessed: ?u64 = null,
@@ -18938,6 +19188,12 @@ pub const DB = struct {
             replacement_previous_active_path_owned = false;
         }
         if (update.candidate_applied_sequence) |value| entry.intent.candidate_applied_sequence = value;
+        // A resumed build only moves its cut forward. The replay pin keeps the
+        // original one, so every record after either cut is still retained.
+        if (update.build_floor_sequence) |value| {
+            if (value < entry.intent.build_floor_sequence) return error.InvalidIndexRepairState;
+            entry.intent.build_floor_sequence = value;
+        }
         if (update.replace_build_resume_key) {
             if (entry.intent.build_resume_key) |value| alloc.free(value);
             entry.intent.build_resume_key = replacement_build_resume_key;
@@ -23070,6 +23326,7 @@ pub const DB = struct {
         var resume_building = false;
         var resume_requires_ready_manifest = false;
         var persisted_build_floor_sequence: u64 = 0;
+        var persisted_build_cut_moved = false;
         var build_source_guard: ?@import("artifact_source_gap.zig").Guard = null;
         var persisted_build_reprocessed: u64 = 0;
         var build_resume_key: ?[]u8 = null;
@@ -23108,6 +23365,7 @@ pub const DB = struct {
                 resume_building = entry.intent.phase == .building;
                 resume_requires_ready_manifest = entry.intent.phase == .ready or entry.intent.phase == .waiting_for_convergence;
                 persisted_build_floor_sequence = entry.intent.build_floor_sequence;
+                persisted_build_cut_moved = if (entry.pin) |pin| pin.retain_after_sequence != entry.intent.build_floor_sequence else true;
                 persisted_build_reprocessed = entry.intent.build_reprocessed;
                 build_resume_key = if (entry.intent.build_resume_key) |key| try alloc.dupe(u8, key) else null;
             } else {
@@ -23281,6 +23539,8 @@ pub const DB = struct {
         else
             0;
         var expected_snapshot_coverage: ?u64 = null;
+        // Scanned rows equal live rows only when every slice read one cut.
+        var build_cut_moved = persisted_build_cut_moved;
         const completed_snapshot_build = !resume_candidate or resume_building;
         const rebuilt: u64 = if (resume_candidate and !resume_building) 0 else switch (cfg.kind) {
             .dense_vector, .sparse_vector, .graph, .full_text, .algebraic => rebuilt_blk: {
@@ -23306,6 +23566,30 @@ pub const DB = struct {
                     pinned.build_floor_sequence
                 else
                     try self.core.store.lastReplaySequenceFromTxn(snapshot_txn, 0);
+                if (resume_building and cfg.kind == .dense_vector) {
+                    // Writes since the last slice moved the source. Replay the
+                    // partial candidate to the cut this slice will read, so it
+                    // is exact there for every key behind the cursor; keys past
+                    // it are scanned at that same cut.
+                    const cut = try self.core.store.lastReplaySequenceFromTxn(snapshot_txn, 0);
+                    if (cut < build_floor_sequence) return error.RepairSourceChanged;
+                    if (cut > build_floor_sequence) {
+                        const index_ref = index_manager_mod.ManagedIndexRef{ .name = cfg.name, .kind = cfg.kind };
+                        try self.saveShadowReplacementAppliedSequence(alloc, &shadow_manager, index_ref, build_floor_sequence);
+                        const advanced = try self.catchUpShadowReplacement(alloc, &shadow_manager, index_ref, cut, effective_options, null, 0, .partial_build);
+                        build_floor_sequence = advanced.applied_sequence;
+                        build_cut_moved = true;
+                        if (durable_repair_id) |repair_id| try self.updateIndexRepairIntent(alloc, repair_id, .{
+                            .phase = .building,
+                            .build_floor_sequence = build_floor_sequence,
+                            .failure_streak = 0,
+                            .next_retry_at_ms = 0,
+                            .replace_last_error = true,
+                        });
+                        candidate_reopenable = durable_repair_id != null;
+                        if (build_floor_sequence < cut) return .{ .reprocessed = 0, .yielded = true };
+                    }
+                }
                 shadow_ctx.repair_sequence = build_floor_sequence;
                 shadow_ctx.snapshot_read_txn = snapshot_txn;
                 defer shadow_ctx.snapshot_read_txn = null;
@@ -23342,8 +23626,11 @@ pub const DB = struct {
                             // The complete pinned primary scan counts raw and
                             // stripped/artifact-backed values exactly once.
                             // Verify before catch-up, which can change count.
-                            expected_snapshot_coverage = count;
-                            if (!denseCoverageMatchesTarget(completed_dense.index.stats().active_count, count)) return error.RepairSourceCoverageIncomplete;
+                            expected_snapshot_coverage = if (build_cut_moved)
+                                try countDirectFieldVectorsAtCut(&shadow_ctx, completed_dense)
+                            else
+                                count;
+                            if (!denseCoverageMatchesTarget(completed_dense.index.stats().active_count, expected_snapshot_coverage.?)) return error.RepairSourceCoverageIncomplete;
                         } else if (cooperative_snapshot_build) {
                             // A count observed between slices is not a stable
                             // coverage assertion. Require the durable,
@@ -24002,6 +24289,24 @@ pub const DB = struct {
         deadline_ns: ?u64,
         observed_ns_per_sequence: u64,
     ) !ShadowCatchUpResult {
+        return self.catchUpShadowReplacement(alloc, shadow_manager, index_ref, target_sequence, options, deadline_ns, observed_ns_per_sequence, .complete);
+    }
+
+    /// `.partial_build` replays a candidate whose snapshot scan has not
+    /// finished. Its cardinality proves nothing yet, so a visited tail with no
+    /// work for this index advances by itself; the completed candidate's
+    /// coverage is still validated before activation.
+    fn catchUpShadowReplacement(
+        self: *DB,
+        alloc: Allocator,
+        shadow_manager: *index_manager_mod.IndexManager,
+        index_ref: index_manager_mod.ManagedIndexRef,
+        target_sequence: u64,
+        options: types.ArtifactRepairRunOptions,
+        deadline_ns: ?u64,
+        observed_ns_per_sequence: u64,
+        candidate: enum { complete, partial_build },
+    ) !ShadowCatchUpResult {
         if (target_sequence == 0) return .{ .applied_sequence = 0 };
         // Cooperative yielding is only valid before activation fencing. Final
         // replay has its own hard deadline and must either reach that target or
@@ -24077,6 +24382,12 @@ pub const DB = struct {
                 }
             }
             const advanced = catch_up_stats.appliedSequenceAdvance(applied) orelse blk: {
+                if (candidate == .partial_build) {
+                    if (!catch_up_stats.shouldTryTargetAdvance(applied, target_sequence)) break :blk applied;
+                    // No matching record left means the tail was all visited.
+                    if (catch_up_stats.last_sequence <= applied) break :blk target_sequence;
+                    break :blk catch_up_stats.targetAdvanceFromSequence(applied, target_sequence);
+                }
                 if (catch_up_stats.shouldTryTargetAdvance(applied, target_sequence) and
                     try canAdvanceDerivedReplayTargetContext(&batch_ctx, index_ref, applied, target_sequence, catch_up_stats.targetAdvanceFromSequence(applied, target_sequence)))
                 {
@@ -25364,6 +25675,19 @@ pub const DB = struct {
             try @import("restore_staging.zig").requireScope(alloc, &staging_read, opts.restore_staging_scope, false);
         }
         if (opts.group_source_query_json.len != 0) return self.lookupGroupSource(alloc, opts.group_source_query_json);
+        if (opts.seed_plan_json.len != 0) {
+            // Origin counts share the private seed-plan lookup (#1791):
+            // `{"origin_counts":{"from","end","limit"}}`.
+            if (std.mem.startsWith(u8, opts.seed_plan_json, "{\"origin_counts\":")) {
+                const Request = struct { origin_counts: struct { from: []const u8 = "", end: []const u8 = "", limit: u32 = 1000 } };
+                const parsed = std.json.parseFromSlice(Request, alloc, opts.seed_plan_json, .{}) catch return error.InvalidArgument;
+                defer parsed.deinit();
+                const request = parsed.value.origin_counts;
+                if (request.limit == 0 or request.limit > 100_000) return error.InvalidArgument;
+                return .{ .json = try self.artifactOriginCountsRangeJson(alloc, request.from, request.end, request.limit) };
+            }
+            return .{ .json = try self.planArtifactSeedsJson(alloc, opts.seed_plan_json) };
+        }
         if (std.mem.eql(u8, opts.relational_topology_json, @import("native_empty_origin.zig").finalization_selector) and
             !@import("native_empty_origin.zig").finalizationLookupMatches(key, opts)) return error.RestoreStagingScopeChanged;
         if (opts.relational_topology_json.len != 0) return self.lookupRelationalTopology(alloc, opts.relational_topology_json, opts);
@@ -25527,6 +25851,7 @@ pub const DB = struct {
                 .open_embeddings = openEmbeddingStreamCallback,
                 .load_embeddings_compact = loadEmbeddingFieldsCallback,
                 .load_artifacts = loadArtifactFieldValueCallback,
+                .load_seed_view = loadSeedViewCallback,
             }, if (prepared) |plans| try plans.getPlain() else null);
         };
         errdefer output.free(stored);
@@ -25858,7 +26183,7 @@ pub const DB = struct {
         const byte_range = self.getRange();
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         const internal_key = self.core.findMedianStoreKey(alloc, lower, if (upper) |buf| buf else "", .{
@@ -27993,7 +28318,7 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         const lower = if (after_key) |key| try internal_keys.documentKeyAlloc(alloc, key) else try documentRangeLowerAlloc(alloc, byte_range.start);
         defer alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
         defer if (upper) |key| alloc.free(key);
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
@@ -28097,7 +28422,7 @@ pub const DB = struct {
         defer self.core.unlockApplyShared();
         const lower = try documentRangeLowerAlloc(alloc, byte_range.start);
         defer alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+        const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
         defer if (upper) |key| alloc.free(key);
         var txn = try self.core.store.beginReadTxn();
         defer txn.abort();
@@ -28292,10 +28617,7 @@ pub const DB = struct {
 
         const store_lower = try documentRangeLowerAlloc(self.alloc, byte_range.start);
         defer self.alloc.free(store_lower);
-        const store_upper = if (byte_range.end.len > 0)
-            try documentRangeUpperAlloc(self.alloc, byte_range.end)
-        else
-            null;
+        const store_upper = try internal_keys.documentRangeEndAlloc(self.alloc, byte_range.end);
         defer if (store_upper) |key| self.alloc.free(key);
         const donor_rows = try donor.core.scanStoreRange(
             self.alloc,
@@ -33208,7 +33530,10 @@ pub const DB = struct {
         defer if (packet) |*value| value.deinit();
         if (req.commit_requires == .direct_enrichments and packet == null) return error.InvalidBatchRequest;
         if (packet) |value| {
-            if (req.commit_requires != .direct_enrichments) return error.InvalidBatchRequest;
+            // A seeds packet (the leader's seed preparation, #1791) serves an
+            // ordinary write; a direct packet only its requirement.
+            const seeds_packet = value.value.mode == .seeds;
+            if (seeds_packet == (req.commit_requires == .direct_enrichments)) return error.InvalidBatchRequest;
             const digest = try execution_resources.PreparedEnrichments.requestDigest(preparation_alloc, transactionPreparationRequest(req));
             if (!std.mem.eql(u8, &digest, &value.value.request_digest)) return error.InvalidBatchRequest;
             {
@@ -33239,13 +33564,23 @@ pub const DB = struct {
             req.transforms = &.{};
             req.graph_writes = value.value.graph_writes;
             req.graph_deletes = value.value.graph_deletes;
-            // Reuse the capture-only admission pipeline to authenticate the
-            // closed producer set and physical key scopes without inference.
-            var capture: execution_resources.PreparationCapture = .{ .alloc = preparation_alloc };
-            defer if (capture.json) |bytes| preparation_alloc.free(bytes);
-            var capture_req = transactionPreparationRequest(req);
-            capture_req.prepared_enrichments_json = req.prepared_enrichments_json;
-            try self.batchInternal(capture_req, null, .{ .preparation_capture = &capture, .wait_for_sync_level = false, .row_policy_principal = row_policy_principal, .row_policy_lease = row_policy_lease });
+            if (seeds_packet) {
+                // Bind the packet to the state it was prepared against now:
+                // resolution replays it after the decision, unvalidated.
+                var plan = try self.core.index_manager.acquireWritePlanSnapshot();
+                defer plan.release();
+                try self.validatePreparedEnrichments(preparation_alloc, value.value, plan.plan());
+                var restored = try local_mutation.restoreSeedPreparation(preparation_alloc, transactionPreparationRequest(req), plan.plan(), value.value);
+                restored.deinit(preparation_alloc);
+            } else {
+                // Reuse the capture-only admission pipeline to authenticate the
+                // closed producer set and physical key scopes without inference.
+                var capture: execution_resources.PreparationCapture = .{ .alloc = preparation_alloc };
+                defer if (capture.json) |bytes| preparation_alloc.free(bytes);
+                var capture_req = transactionPreparationRequest(req);
+                capture_req.prepared_enrichments_json = req.prepared_enrichments_json;
+                try self.batchInternal(capture_req, null, .{ .preparation_capture = &capture, .wait_for_sync_level = false, .row_policy_principal = row_policy_principal, .row_policy_lease = row_policy_lease });
+            }
         }
         defer if (packet != null) preparation_alloc.free(req.writes);
         if (req.relational_index_maintenance != null and
@@ -34335,7 +34670,7 @@ pub const DB = struct {
                 var specials = std.json.ObjectMap.empty;
                 defer specials.deinit(scratch);
                 const root = row.parsedValue();
-                for ([_][]const u8{ "_edges", "_embeddings" }) |field|
+                for ([_][]const u8{ "_edges", "_embeddings", "_artifacts", "_chunks" }) |field|
                     if (root.object.get(field)) |special| try specials.put(scratch, field, special);
                 const sidecar = try std.json.Stringify.valueAlloc(ctx.alloc, std.json.Value{ .object = specials }, .{});
                 intent.prepared_row = row.takePackedRow();
@@ -47499,8 +47834,12 @@ pub const DB = struct {
                 // LEANN has no HBC posting/capture certificate. Its own
                 // committed graph (plus exact pending buffer) is the serving
                 // authority, including for replicated graph publication.
-                if (item.projection_checkpoint_published_count) |certified| {
-                    if (certified != item.doc_count) return false;
+                // Records reach a replicated graph by log position, not source
+                // sequence, so its last checkpoint count may trail the graph.
+                if (!entry.index.leann.?.isReplicated()) {
+                    if (item.projection_checkpoint_published_count) |certified| {
+                        if (certified != item.doc_count) return false;
+                    }
                 }
                 // Source replay can queue newer replicated records while the
                 // committed generation remains admitted and searchable. That
@@ -51317,7 +51656,7 @@ pub const DB = struct {
     fn scanPrimaryDocCount(self: *DB, byte_range: types.ByteRange) !u64 {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         var doc_count: u64 = 0;
@@ -51465,7 +51804,7 @@ pub const DB = struct {
     fn scanPrimaryDocIdentityCoverage(self: *DB, byte_range: types.ByteRange) !DocIdentityCoverage {
         const lower = try self.core.documentRangeLowerAlloc(byte_range.start);
         defer self.core.alloc.free(lower);
-        const upper = if (byte_range.end.len > 0) try self.core.documentRangeUpperAlloc(byte_range.end) else null;
+        const upper = try self.core.documentRangeEndAlloc(byte_range.end);
         defer if (upper) |buf| self.core.alloc.free(buf);
 
         var doc_ids = std.ArrayListUnmanaged([]u8).empty;
@@ -52268,6 +52607,10 @@ pub const DB = struct {
     /// Shared native scan over either a new read transaction or a retained
     /// graph statement root. Projection/filtering use the same stored bytes.
     pub fn scanVisitAtCypherSnapshot(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor, cut: ?*CypherPinnedSnapshot) !void {
+        return self.scanVisitNative(alloc, from_key, to_key, opts, visitor, cut, null);
+    }
+
+    fn scanVisitNative(self: *DB, alloc: Allocator, from_key: []const u8, to_key: []const u8, opts: types.ScanOptions, visitor: types.ScanVisitor, cut: ?*CypherPinnedSnapshot, document_cut: ?*docstore_mod.DocStore.Txn) !void {
         if (self.local_execution.initial_child_hidden.load(.acquire)) return error.InitialChildNotPublished;
         try self.checkNativeRestoreServing();
         var privacy_arena = std.heap.ArenaAllocator.init(alloc);
@@ -52293,6 +52636,7 @@ pub const DB = struct {
         const projection_plan = db_query_projection.buildLookupFieldSelectionPlan(.{
             .fields = opts.fields,
             .include_all_fields = opts.include_all_fields,
+            .artifact_view = opts.artifact_view,
         });
         const needs_catalog_projection = opts.include_documents and projection_plan.special.all_artifacts;
         // Briefly pin immutable request state. The storage transaction below,
@@ -52347,7 +52691,7 @@ pub const DB = struct {
             ordinalProjectionFields(opts.fields, opts.include_all_fields)
         else
             null;
-        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else try self.core.store.beginReadTxn();
+        var read_txn = if (cut) |pinned| try pinned.primary.forkRead() else if (document_cut) |read| try read.forkRead() else try self.core.store.beginReadTxn();
         defer read_txn.abort();
         var projection_context = TransactionProjectionContext{
             .source = .{ .core = self.core },
@@ -52673,6 +53017,7 @@ pub const DB = struct {
                                 .cypher_presence_fields = state.opts.cypher_presence_fields,
                                 .cypher_projection_json = state.opts.cypher_projection_json,
                                 .include_all_fields = state.opts.include_all_fields,
+                                .artifact_view = state.opts.artifact_view,
                             })
                     else
                         try projectLookupStoredBytesTxn(state.projection_context, state.alloc, raw_key, logical_value.?, .{
@@ -52680,6 +53025,7 @@ pub const DB = struct {
                             .cypher_presence_fields = state.opts.cypher_presence_fields,
                             .cypher_projection_json = state.opts.cypher_projection_json,
                             .include_all_fields = state.opts.include_all_fields,
+                            .artifact_view = state.opts.artifact_view,
                         })
                 else
                     null;
@@ -61028,6 +61374,7 @@ fn projectLookupStoredBytes(self: *DB, alloc: Allocator, doc_key: []const u8, ra
         .open_embeddings = openEmbeddingStreamCallback,
         .load_embeddings_compact = loadEmbeddingFieldsCallback,
         .load_artifacts = loadArtifactFieldValueCallback,
+        .load_seed_view = loadSeedViewCallback,
     });
 }
 
@@ -61042,6 +61389,7 @@ fn projectStoredBytesForSearch(self: *DB, alloc: Allocator, req: types.SearchReq
         .open_embeddings = openEmbeddingStreamCallback,
         .load_embeddings_compact = loadEmbeddingFieldsCallback,
         .load_artifacts = loadArtifactFieldValueCallback,
+        .load_seed_view = loadSeedViewCallback,
     });
 }
 
@@ -61056,6 +61404,7 @@ fn projectOwnedStoredBytesForSearch(self: *DB, alloc: Allocator, req: types.Sear
         .open_embeddings = openEmbeddingStreamCallback,
         .load_embeddings_compact = loadEmbeddingFieldsCallback,
         .load_artifacts = loadArtifactFieldValueCallback,
+        .load_seed_view = loadSeedViewCallback,
     });
 }
 
@@ -61345,6 +61694,7 @@ fn loadStoredSearchDocumentsMany(
                     .open_embeddings = openEmbeddingStreamCallback,
                     .load_embeddings_compact = loadEmbeddingFieldsCallback,
                     .load_artifacts = loadArtifactFieldValueCallback,
+                    .load_seed_view = loadSeedViewCallback,
                 })
             else
                 try alloc.dupe(u8, safe);
@@ -61407,6 +61757,11 @@ fn loadArtifactFieldValueCallback(
 ) anyerror!?std.json.Value {
     const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
     return try loadArtifactFieldValue(self, alloc, doc_key);
+}
+
+fn loadSeedViewCallback(ctx: ?*anyopaque, alloc: Allocator, doc_key: []const u8, document: []const u8) anyerror!?std.json.Value {
+    const self: *DB = @ptrCast(@alignCast(ctx orelse return error.InvalidArgument));
+    return try read_projection.loadSeedViewTxn(.{ .core = self.core }, alloc, doc_key, document, null);
 }
 
 const TransactionProjectionContext = read_projection.TransactionProjectionContext;
@@ -63314,7 +63669,7 @@ fn testEmbeddingArtifactOrigins(alloc: Allocator) !void {
             try std.testing.expectEqual(origin == .authored, header.flags.authored);
             try std.testing.expectEqual(switch (origin) {
                 .authored => @as(?u64, null),
-                .generated, .generated_text => |hash| hash,
+                .generated, .generated_text, .seeded => |hash| hash,
             }, try enrichment_artifact_codec.sourceHash(write.value));
         }
     }
@@ -71647,7 +72002,7 @@ fn rebuildGraphTtlDueIndexInRange(
 
     const lower = try documentRangeLowerAlloc(alloc, byte_range.start);
     defer alloc.free(lower);
-    const upper = if (byte_range.end.len > 0) try documentRangeUpperAlloc(alloc, byte_range.end) else null;
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, byte_range.end);
     defer if (upper) |key| alloc.free(key);
     const Build = struct {
         alloc: Allocator,
@@ -71927,7 +72282,7 @@ fn reconcileRelationalIndexRange(self: *DB, store: *docstore_mod.DocStore, byte_
 fn collectSplitFrontierDocKeys(alloc: Allocator, store: *docstore_mod.DocStore, lower: []const u8, upper: []const u8) ![][]u8 {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -71986,7 +72341,7 @@ fn streamRangeIntoSplitDestinationDirect(
 
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try src.core.scanStoreRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72123,7 +72478,7 @@ fn collectEmbeddingArtifactKeysInRangeAlloc(
 ) ![][]const u8 {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72314,7 +72669,7 @@ fn applySplitGraphArtifactsStreaming(
 ) !void {
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
     const effective_batch_size = @max(batch_size, 1);
 
@@ -72766,7 +73121,7 @@ fn indexExistingSplitDestinationDirect(
 
     const store_lower = try documentRangeLowerAlloc(alloc, lower);
     defer alloc.free(store_lower);
-    const store_upper = if (upper.len > 0) try documentRangeUpperAlloc(alloc, upper) else null;
+    const store_upper = try internal_keys.documentRangeEndAlloc(alloc, upper);
     defer if (store_upper) |buf| alloc.free(buf);
 
     const scanned = try dest_store.scanRange(alloc, store_lower, if (store_upper) |buf| buf else "");
@@ -72862,10 +73217,7 @@ fn retireSplitEntitySourcedEdgesLocked(self: *DB, split_state: shard_mod.SplitSt
     const alloc = self.alloc;
     const lower = try documentRangeLowerAlloc(alloc, split_state.split_key);
     defer alloc.free(lower);
-    const upper = if (split_state.original_range_end.len > 0)
-        try documentRangeUpperAlloc(alloc, split_state.original_range_end)
-    else
-        null;
+    const upper = try internal_keys.documentRangeEndAlloc(alloc, split_state.original_range_end);
     defer if (upper) |key| alloc.free(key);
 
     const State = struct {
@@ -73014,10 +73366,7 @@ fn markSplitOffDocumentArtifactChildRangesLocked(
     const parent_lower = try documentRangeLowerAlloc(self.alloc, self.core.byteRange().start);
     defer self.alloc.free(parent_lower);
     const parent_upper = split_lower;
-    const split_upper = if (split_state.original_range_end.len > 0)
-        try documentRangeUpperAlloc(self.alloc, split_state.original_range_end)
-    else
-        null;
+    const split_upper = try internal_keys.documentRangeEndAlloc(self.alloc, split_state.original_range_end);
     defer if (split_upper) |upper| self.alloc.free(upper);
 
     const scanned = try self.core.scanStoreRange(self.alloc, parent_lower, parent_upper);
@@ -74581,6 +74930,48 @@ fn rebuildDenseIndexFromPrimaryVectorsSliceAssumeApplyLocked(
     const owned_resume_key = state.resume_key;
     state.resume_key = null;
     return .{ .rebuilt = state.rebuilt, .resume_key = owned_resume_key };
+}
+
+/// Live rows of a direct-field index at the pinned cut, by the same rule the
+/// rebuild scan uses. A build whose slices read different cuts cannot use the
+/// number of rows it scanned.
+fn countDirectFieldVectorsAtCut(ctx: *AsyncContext, entry: *const index_manager_mod.IndexManager.DenseIndex) !u64 {
+    const source_read = ctx.snapshot_read_txn orelse return error.RepairSourceCoverageIncomplete;
+    const Count = struct {
+        ctx: *AsyncContext,
+        entry: *const index_manager_mod.IndexManager.DenseIndex,
+        source_read: *docstore_mod.DocStore.Txn,
+        rows: u64 = 0,
+
+        fn scanEntry(scan_ctx: ?*anyopaque, key: []const u8, value: []const u8) anyerror!docstore_mod.DocStore.ScanAction {
+            const state: *@This() = @ptrCast(@alignCast(scan_ctx orelse return error.InvalidArgument));
+            if (!isPrimaryDocumentStoreKey(key)) return .@"continue";
+            try checkAsyncRepairCancelled(state.ctx);
+            const alloc = state.ctx.alloc;
+            const logical = try state.ctx.index_manager.materializeStoredValueAlloc(alloc, key, value);
+            defer alloc.free(logical);
+            if (try mapper.extractDenseVectorField(alloc, logical, state.entry.field_name, state.entry.dims)) |vector| {
+                alloc.free(vector);
+                state.rows += 1;
+                return .@"continue";
+            }
+            const doc_key = (try internal_keys.decodeStoredDocumentRowKeyAlloc(alloc, key)) orelse return error.InvalidBatchRequest;
+            defer alloc.free(doc_key);
+            const artifact_key = try internal_keys.embeddingArtifactKeyForDocumentAlloc(alloc, doc_key, state.entry.config.name);
+            defer alloc.free(artifact_key);
+            _ = state.source_read.get(artifact_key) catch |err| switch (err) {
+                error.NotFound => return .@"continue",
+                else => return err,
+            };
+            state.rows += 1;
+            return .@"continue";
+        }
+    };
+    const lower = try documentRangeLowerAlloc(ctx.alloc, "");
+    defer ctx.alloc.free(lower);
+    var count = Count{ .ctx = ctx, .entry = entry, .source_read = source_read };
+    try ctx.store.scanReadTxnWithContext(source_read, lower, "", .{}, &count, Count.scanEntry);
+    return count.rows;
 }
 
 fn finishDenseRepairSessionContext(ctx: *AsyncContext, index_name: []const u8, resumable: bool, source_read: *docstore_mod.DocStore.Txn) !void {
@@ -99436,13 +99827,14 @@ test "db document extraction completes image OCR with reader producer" {
     });
     defer db.close();
 
-    try db.addEnrichment(.{
+    var cfg = types.EnrichmentConfig{
         .name = "document_units_v1",
         .kind = .asset,
         .field = "url",
         .content_type = "application/json",
         .producer_json = "{\"type\":\"document_extraction\",\"config\":{\"source\":{\"filename_field\":\"filename\",\"content_type_field\":\"mime_type\"},\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"test-reader\"}}}}",
-    });
+    };
+    try db.addEnrichment(cfg);
 
     try db.batch(.{
         .writes = &.{.{
@@ -99468,6 +99860,20 @@ test "db document extraction completes image OCR with reader producer" {
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"extraction_status\":\"completed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"ocr_used\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, unit_payload, "\"text\":\"recognized image text\"") != null);
+    // Revisit the same image through a real document write after each policy
+    // change. One byte is smaller than the image that was already accepted.
+    for ([_]u64{ 16777216, 1 }, 0..) |cap, revision| {
+        cfg.execution = .{ .max_encoded_bytes_per_attachment = cap };
+        _ = try db.upsertEnrichment(cfg);
+        const value = try std.json.Stringify.valueAlloc(alloc, .{ .filename = "scan.png", .mime_type = "image/png", .url = "data:image/png;base64,iVBORw0KGgppbWFnZSBieXRlcw==", .unrelated = revision }, .{});
+        defer alloc.free(value);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:image-ocr", .value = value }}, .sync_level = .enrichments });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(@as(usize, 1), fake.reader_calls);
+        const retained = try db.core.store.get(alloc, unit_key);
+        defer alloc.free(retained);
+        try std.testing.expectEqualStrings(unit_payload, retained);
+    }
 }
 
 test "db document extraction attempts forced OCR for a scanned PDF" {
@@ -101242,7 +101648,7 @@ test "db execution policy retains legacy local asset publications" {
     // Simulate a receipt accepted by the released policy-dependent writer.
     const old = local.encode(local.legacyRecipe(db.core.index_manager.getEnrichment(.asset, "summary").?), "unchanged input", output);
     try db.core.store.put(receipt_key, &old);
-    cfg.execution = .{ .max_output_tokens_per_item = 8192 };
+    cfg.execution = .{ .max_output_tokens_per_item = 8192, .max_encoded_bytes_per_attachment = 16777216 };
     _ = try db.upsertEnrichment(cfg);
     db.close();
     db_open = false;
@@ -101251,6 +101657,9 @@ test "db execution policy retains legacy local asset publications" {
     var restored = (try db.getEnrichment(a, .asset, "summary")).?;
     defer restored.deinit(a);
     try std.testing.expectEqual(@as(?u32, 8192), restored.execution.?.max_output_tokens_per_item);
+    try std.testing.expectEqual(@as(?u64, 16777216), restored.execution.?.max_encoded_bytes_per_attachment);
+    cfg.execution.?.max_encoded_bytes_per_attachment = 1;
+    _ = try db.upsertEnrichment(cfg);
     try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"unchanged input\",\"unrelated\":1}" }}, .sync_level = .enrichments });
     try db.runUntilIdle();
     try std.testing.expectEqual(calls, fake.generator_calls);
@@ -108905,6 +109314,1862 @@ fn testDenseSourceHashReuse(settings: table_storage_mod.Settings, sync_level: ty
     try std.testing.expectEqual(stats.enrichment.dense_artifact_bytes_written, stats.enrichment.artifact_bytes_written);
 }
 
+fn addSeededDenseTestIndex(db: *DB) !void {
+    try db.addIndex(.{
+        .name = "dv_v1",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
+    });
+}
+
+fn expectSeededDenseVector(alloc: Allocator, db: *DB, doc_key: []const u8, source: []const u8, expected: []const f32) !void {
+    const artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, doc_key, "body_dense_v1");
+    defer alloc.free(artifact_key);
+    const artifacts = try db.core.store.scanPrefix(alloc, artifact_key);
+    defer docstore_mod.DocStore.freeResults(alloc, artifacts);
+    try std.testing.expectEqual(@as(usize, 1), artifacts.len);
+    // The seed carries exactly the identity a generated vector would, so
+    // every reuse check accepts it for this input.
+    try expectDenseEmbeddingArtifactValue(alloc, artifacts[0].value, enrichment_artifact_codec.hashSource(source), expected.len);
+    try std.testing.expect((try enrichment_artifact_codec.decodeHeader(artifacts[0].value)).flags.seeded);
+    const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, artifacts[0].value);
+    defer alloc.free(vector);
+    try std.testing.expectEqualSlices(f32, expected, vector);
+}
+
+test "db artifact seeds publish a document vector without invoking its producer" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .dense_embedder = counting.interface(),
+        },
+    });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+
+    for ([_]types.SyncLevel{ .write, .enrichments }) |sync_level| {
+        try db.batch(.{
+            .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\",\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[0.5,0.25,1],\"provenance\":{\"producer\":\"legacy\"}}}}" }},
+            .sync_level = sync_level,
+        });
+        try db.runUntilIdle();
+        try std.testing.expectEqual(@as(usize, 0), counting.calls);
+        try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 0.5, 0.25, 1 });
+    }
+    try std.testing.expectEqual(@as(u64, 1), db.core.index_manager.denseIndex("dv_v1").?.index.metadata.active_count);
+
+    // Seeds never reach the primary row.
+    const stored = (try db.get(alloc, "doc:a")).?;
+    defer alloc.free(stored);
+    try std.testing.expect(std.mem.indexOf(u8, stored, "_artifacts") == null);
+
+    // An unrelated edit keeps the accepted seed.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"changed\",\"body\":\"same source\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+    try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 0.5, 0.25, 1 });
+
+    // A `source.source_hash` copied from a read must name this same input.
+    {
+        const bound = try std.fmt.allocPrint(alloc, "{{\"title\":\"changed\",\"body\":\"same source\",\"_artifacts\":{{\"body_dense_v1\":{{\"value\":[0.5,0.25,1],\"source\":{{\"source_hash\":\"xxh64:{x}\"}}}}}}}}", .{enrichment_artifact_codec.hashSource("same source")});
+        defer alloc.free(bound);
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = bound }}, .sync_level = .write });
+        try db.runUntilIdle();
+        try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 0.5, 0.25, 1 });
+        const stale = "{\"title\":\"changed\",\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[0.5,0.25,1],\"source\":{\"source_hash\":\"xxh64:1\"}}}}";
+        if (db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = stale }}, .sync_level = .write })) |_|
+            return error.TestUnexpectedResult
+        else |err|
+            try std.testing.expect(err == error.ArtifactSeedSourceMismatch);
+        try std.testing.expectEqual(@as(usize, 0), counting.calls);
+    }
+
+    // A changed input invalidates it like generated output.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"changed\",\"body\":\"new source\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+}
+
+test "db artifact seeds bind through transforms and reject unusable seeds" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{
+        .enrichment = .{
+            .owner_id = "worker-a",
+            .dense_embedder = counting.interface(),
+        },
+    });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    const doc_a_version = try documentVersionForTest(alloc, &db, "doc:a");
+
+    // Generated output for the same input is kept by default (reported as a
+    // conflict, never applied); a seed-only transform replaces it only with
+    // `replace`.
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{
+            .transforms = &.{.{ .key = "doc:a", .operations = &.{.{ .op = .set, .path = "_artifacts.body_dense_v1", .value_json = "{\"value\":[1,2,3]}" }} }},
+            .predicates = &.{.{ .key = "doc:a", .expected_version = doc_a_version }},
+            .sync_level = .write,
+        })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"outcome\":\"conflict\",\"existing_origin\":\"generated\"") != null);
+        var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer view.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, view.json, "[1,2,3]") == null);
+    }
+    try db.batch(.{
+        .transforms = &.{.{ .key = "doc:a", .operations = &.{
+            .{ .op = .set, .path = "_artifacts.body_dense_v1", .value_json = "{\"value\":[1,2,3]}" },
+            .{ .op = .set, .path = "_seed_conflict", .value_json = "\"replace\"" },
+        } }},
+        .predicates = &.{.{ .key = "doc:a", .expected_version = doc_a_version }},
+        .sync_level = .write,
+    });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 1, 2, 3 });
+    // Seed-only writes leave the document's version as it was.
+    try std.testing.expectEqual(doc_a_version, try documentVersionForTest(alloc, &db, "doc:a"));
+
+    const rejected = [_]struct { value: []const u8, err: anyerror }{
+        // Wrong dimensions for the embedding contract.
+        .{ .value = "{\"body\":\"x\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2]}}}", .err = error.InvalidArtifactSeed },
+        // A name that no enrichment declares.
+        .{ .value = "{\"body\":\"x\",\"_artifacts\":{\"missing_v1\":{\"value\":[1,2,3]}}}", .err = error.UnknownArtifactSeed },
+        // The right name through the wrong reserved field.
+        .{ .value = "{\"body\":\"x\",\"_chunks\":{\"body_dense_v1\":[]}}", .err = error.UnknownArtifactSeed },
+        // A descriptive read shape is not a write shape.
+        .{ .value = "{\"body\":\"x\",\"_artifacts\":{\"body_dense_v1\":{\"value\":null,\"dims\":3}}}", .err = error.InvalidArtifactSeed },
+        // No source to bind to.
+        .{ .value = "{\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}", .err = error.InvalidArtifactSeed },
+    };
+    for (rejected) |case| {
+        if (db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = case.value }}, .sync_level = .write })) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expect(err == case.err or err == error.InvalidBatchRequest);
+    }
+    try std.testing.expect((try db.get(alloc, "doc:b")) == null);
+    // There are no pending seeds: a seed for a missing document is reported.
+    if (db.batch(.{
+        .transforms = &.{.{ .key = "doc:missing", .upsert = true, .operations = &.{.{ .op = .set, .path = "_artifacts.body_dense_v1", .value_json = "{\"value\":[1,2,3]}" }} }},
+        .sync_level = .write,
+    })) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err == error.ArtifactSeedDocumentNotFound or err == error.InvalidBatchRequest);
+    try std.testing.expect((try db.get(alloc, "doc:missing")) == null);
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+}
+
+test "db artifact seeds ride a direct enrichment packet" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+    // One seeded and one generated document in a direct write.
+    const req: types.BatchRequest = .{ .writes = &.{
+        .{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" },
+        .{ .key = "doc:b", .value = "{\"body\":\"generated source\"}" },
+    }, .sync_level = .write, .commit_requires = .direct_enrichments };
+    const packet = try db.prepareDirectEnrichments(alloc, req);
+    defer alloc.free(packet);
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try db.batch(prepared);
+    try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 1, 2, 3 });
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+}
+
+test "db artifact origin counts report seeded, generated, external and pending outputs" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = counting.interface() } });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+    try db.addEnrichment(.{
+        .name = "summary_v1",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        .seed_json = "{\"field\":\"legacy_summary\",\"format\":\"text\",\"on_missing\":\"pending\"}",
+    });
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    try db.batch(.{
+        .writes = &.{
+            // Seeded vector and summary, external note.
+            .{ .key = "doc:a", .value = "{\"body\":\"alpha\",\"legacy_summary\":\"a\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]},\"notes\":{\"value\":\"n\"}}}" },
+            // Generated vector; summary waits for its seed.
+            .{ .key = "doc:b", .value = "{\"body\":\"beta\"}" },
+            // Generated vector; summary seeded through its mapping.
+            .{ .key = "doc:c", .value = "{\"body\":\"gamma\",\"legacy_summary\":\"c\"}" },
+        },
+        .sync_level = .write,
+    });
+    try db.runUntilIdle();
+
+    try std.testing.expectError(error.InvalidArgument, db.artifactOriginCountsJson(alloc, "", std.math.maxInt(u32)));
+    // Paged: two documents, then the rest.
+    const first = try db.artifactOriginCountsJson(alloc, "", 2);
+    defer alloc.free(first);
+    try std.testing.expect(std.mem.indexOf(u8, first, "\"documents\":2,\"next\":\"doc:c\"") != null);
+    const all = try db.artifactOriginCountsJson(alloc, "", 10);
+    defer alloc.free(all);
+    for ([_][]const u8{
+        "{\"name\":\"body_dense_v1\",\"kind\":\"embedding\",\"seeded\":1,\"generated\":2,\"external\":0,\"pending\":0}",
+        "{\"name\":\"summary_v1\",\"kind\":\"asset\",\"seeded\":2,\"generated\":0,\"external\":0,\"pending\":1}",
+        "{\"name\":\"notes\",\"kind\":\"asset\",\"seeded\":0,\"generated\":0,\"external\":1,\"pending\":0}",
+    }) |expected| {
+        if (std.mem.indexOf(u8, all, expected) == null) {
+            std.debug.print("counts {s} lack {s}\n", .{ all, expected });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, all, "\"documents\":3,\"next\":null") != null);
+
+    // Range owners count only their range, through the private lookup.
+    {
+        var bounded = (try db.lookup(alloc, "", .{ .seed_plan_json = "{\"origin_counts\":{\"from\":\"\",\"end\":\"doc:b\",\"limit\":10}}", .include_all_fields = false })).?;
+        defer bounded.deinit(alloc);
+        if (std.mem.indexOf(u8, bounded.json, "\"documents\":1,\"next\":null") == null) {
+            std.debug.print("bounded counts {s}\n", .{bounded.json});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectError(error.InvalidArgument, db.lookup(alloc, "", .{ .seed_plan_json = "{\"origin_counts\":{\"limit\":0}}", .include_all_fields = false }));
+}
+
+fn documentVersionForTest(alloc: Allocator, db: *DB, key: []const u8) !u64 {
+    var result = (try db.lookup(alloc, key, .{ .include_primary_digest = true })).?;
+    defer result.deinit(alloc);
+    return result.version orelse error.TestUnexpectedResult;
+}
+
+fn expectSeedPlanOutcome(alloc: Allocator, db: *DB, plan_json: []const u8, expected: []const u8) !void {
+    const plan = try db.planArtifactSeedsJson(alloc, plan_json);
+    defer alloc.free(plan);
+    if (std.mem.indexOf(u8, plan, expected) == null) {
+        std.debug.print("seed plan {s} lacks {s}\n", .{ plan, expected });
+        return error.TestUnexpectedResult;
+    }
+}
+
+test "db artifact seed planning reports outcomes and conflicts follow the policy" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+
+    // Planning a new document neither commits it nor invokes a producer.
+    try expectSeedPlanOutcome(alloc, &db,
+        \\{"inserts":{"doc:a":{"body":"same source","_artifacts":{"body_dense_v1":{"value":[1,2,3]}}}}}
+    , "\"outcome\":\"accepted\"");
+    try std.testing.expect((try db.get(alloc, "doc:a")) == null);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+
+    // Resumed imports are idempotent: the same value is unchanged.
+    const same = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}";
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ same ++ "}}", "\"outcome\":\"unchanged\",\"existing_origin\":\"seeded\"");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = same }}, .sync_level = .write });
+
+    // A different value for the same input conflicts under the default
+    // `keep`: never dropped silently, and the accepted output stays.
+    const differing = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[3,2,1]}}}";
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ differing ++ "}}", "\"outcome\":\"conflict\",\"existing_origin\":\"seeded\"");
+    {
+        // The write commits; the conflicting seed is reported, not applied.
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = differing }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"key\":\"doc:a\",\"name\":\"body_dense_v1\",\"outcome\":\"conflict\",\"existing_origin\":\"seeded\"") != null);
+    }
+    try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 1, 2, 3 });
+
+    // `replace` overwrites it and reports the replacement.
+    const replacing = "{\"body\":\"same source\",\"_seed_conflict\":\"replace\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[3,2,1]}}}";
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ replacing ++ "}}", "\"outcome\":\"replaced\"");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = replacing }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeededDenseVector(alloc, &db, "doc:a", "same source", &.{ 3, 2, 1 });
+
+    // Output for another input is stale, not a conflict.
+    try expectSeedPlanOutcome(alloc, &db,
+        \\{"inserts":{"doc:a":{"body":"new source","_artifacts":{"body_dense_v1":{"value":[1,1,1]}}}}}
+    , "\"outcome\":\"accepted\"");
+
+    // Generated output conflicts the same way and names its origin.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"generated source\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+    {
+        // A seed-only transform binds to the version it was planned against.
+        const plan_json = try std.fmt.allocPrint(alloc,
+            \\{{"transforms":[{{"key":"doc:b","expected_version":"{d}","operations":[{{"op":"$set","path":"_artifacts.body_dense_v1","value":{{"value":[9,9,9]}}}}]}}]}}
+        , .{try documentVersionForTest(alloc, &db, "doc:b")});
+        defer alloc.free(plan_json);
+        try expectSeedPlanOutcome(alloc, &db, plan_json, "\"outcome\":\"conflict\",\"existing_origin\":\"generated\"");
+        try std.testing.expectError(error.ArtifactSeedSourceBindingRequired, db.planArtifactSeedsJson(alloc,
+            \\{"transforms":[{"key":"doc:b","operations":[{"op":"$set","path":"_artifacts.body_dense_v1","value":{"value":[9,9,9]}}]}]}
+        ));
+    }
+    try expectSeedPlanOutcome(alloc, &db,
+        \\{"inserts":{"doc:b":{"body":"generated source","_artifacts":{"body_dense_v1":null}}}}
+    , "\"outcome\":\"deleted\"");
+    try std.testing.expectEqual(@as(usize, 1), counting.calls);
+}
+
+fn seededDenseArtifactBytesForTest(alloc: Allocator, db: *DB, doc_key: []const u8) ![]u8 {
+    const artifact_key = try expectedDocumentEmbeddingArtifactKeyAlloc(alloc, doc_key, "body_dense_v1");
+    defer alloc.free(artifact_key);
+    const artifacts = try db.core.store.scanPrefix(alloc, artifact_key);
+    defer docstore_mod.DocStore.freeResults(alloc, artifacts);
+    try std.testing.expectEqual(@as(usize, 1), artifacts.len);
+    return try alloc.dupe(u8, artifacts[0].value);
+}
+
+test "db artifact seed preparation on the leader replicates without the replica's embedder" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var reference_tmp = try TestDirectory.init("db");
+    defer reference_tmp.cleanup();
+    const reference_path = reference_tmp.path().ptr;
+    defer cleanupTempDir(reference_path);
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" }}, .sync_level = .write };
+
+    // Apply-time acceptance, as on a node with the embedder configured.
+    var reference_counting = CountingDenseEmbedder{};
+    var reference = try DB.open(alloc, std.mem.span(reference_path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = reference_counting.interface() } });
+    defer reference.close();
+    try addSeededDenseTestIndex(&reference);
+    try reference.batch(req);
+    const reference_bytes = try seededDenseArtifactBytesForTest(alloc, &reference, "doc:a");
+    defer alloc.free(reference_bytes);
+
+    // The leader prepares the write. Preparation stages nothing and reports
+    // the outcomes for the proposer.
+    var counting = CountingDenseEmbedder{};
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+        defer leader.close();
+        try addSeededDenseTestIndex(&leader);
+        const packet = try leader.prepareSeedEnrichments(alloc, req);
+        errdefer alloc.free(packet);
+        try std.testing.expect((try leader.get(alloc, "doc:a")) == null);
+        break :packet packet;
+    };
+    defer alloc.free(packet);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "\"mode\":\"seeds\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "\"key\":\"doc:a\",\"name\":\"body_dense_v1\",\"outcome\":\"accepted\"") != null);
+
+    // A replica of the same state with no embedder configured: accepting the
+    // seed itself could not even identify the embedding contract, but it
+    // applies the leader's accepted bytes exactly.
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a" } });
+    defer replica.close();
+    try std.testing.expectError(error.ArtifactSeedNotAccepted, replica.batch(req));
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try replica.batch(prepared);
+    try expectSeededDenseVector(alloc, &replica, "doc:a", "same source", &.{ 1, 2, 3 });
+    const replica_bytes = try seededDenseArtifactBytesForTest(alloc, &replica, "doc:a");
+    defer alloc.free(replica_bytes);
+    try std.testing.expectEqualSlices(u8, reference_bytes, replica_bytes);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+    try std.testing.expectEqual(@as(usize, 0), reference_counting.calls);
+
+    // The packet binds the state it was prepared against.
+    try std.testing.expectError(error.VersionConflict, replica.batch(prepared));
+    // A seeds packet never stands in for a direct requirement.
+    var direct = prepared;
+    direct.commit_requires = .direct_enrichments;
+    try std.testing.expectError(error.InvalidBatchRequest, replica.batch(direct));
+}
+
+test "db artifact seed preparation travels with a transaction's prepared intents" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const writes: []const types.TransactionWrite = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" }};
+
+    // The participant leader prepares its PREPARE without inference.
+    var counting = CountingDenseEmbedder{};
+    var txn: types.TxnId = undefined;
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+        defer leader.close();
+        try addSeededDenseTestIndex(&leader);
+        txn = try leader.beginTransaction(100);
+        const req: types.BatchRequest = .{ .writes = @ptrCast(writes), .sync_level = .write, .transaction = .{ .prepare = .{ .txn_id = txn, .topology_epoch = 0 } } };
+        // Never a direct requirement, and never a resolution.
+        var direct = req;
+        direct.commit_requires = .direct_enrichments;
+        try std.testing.expectError(error.InvalidBatchRequest, leader.prepareSeedEnrichments(alloc, direct));
+        var resolve = req;
+        resolve.transaction = .{ .resolve = .{ .txn_id = txn, .status = .committed, .commit_version = 1 } };
+        try std.testing.expectError(error.InvalidBatchRequest, leader.prepareSeedEnrichments(alloc, resolve));
+        break :packet try leader.prepareSeedEnrichments(alloc, req);
+    };
+    defer alloc.free(packet);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "\"mode\":\"seeds\"") != null);
+
+    // A replica with no embedder votes with the packet and resolves it.
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a" } });
+    defer replica.close();
+    try std.testing.expectError(error.InvalidBatchRequest, replica.writeTransaction(txn, .{ .writes = writes, .prepared_enrichments_json = packet, .commit_requires = .direct_enrichments }));
+    try std.testing.expectError(error.InvalidBatchRequest, replica.writeTransaction(txn, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"other\"}" }}, .prepared_enrichments_json = packet }));
+    try replica.writeTransaction(txn, .{ .writes = writes, .prepared_enrichments_json = packet });
+    try std.testing.expect((try replica.get(alloc, "doc:a")) == null);
+    // A retried vote is idempotent; a retried preparation returns the
+    // packet already prepared with the vote.
+    try replica.writeTransaction(txn, .{ .writes = writes, .prepared_enrichments_json = packet });
+    {
+        const again = try replica.prepareSeedEnrichments(alloc, .{ .writes = @ptrCast(writes), .transaction = .{ .prepare = .{ .txn_id = txn, .topology_epoch = 0 } } });
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(packet, again);
+        try std.testing.expectError(error.VersionConflict, replica.prepareSeedEnrichments(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"other\"}" }}, .transaction = .{ .prepare = .{ .txn_id = txn, .topology_epoch = 0 } } }));
+    }
+    try replica.commitTransaction(txn, 200);
+    try expectSeededDenseVector(alloc, &replica, "doc:a", "same source", &.{ 1, 2, 3 });
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+}
+
+test "db artifact seed preparation serves enrichment sync levels without inference" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" }}, .sync_level = .enrichments };
+    var counting = CountingDenseEmbedder{};
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+        defer leader.close();
+        try addSeededDenseTestIndex(&leader);
+        break :packet try leader.prepareSeedEnrichments(alloc, req);
+    };
+    defer alloc.free(packet);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a" } });
+    defer replica.close();
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try replica.batch(prepared);
+    try expectSeededDenseVector(alloc, &replica, "doc:a", "same source", &.{ 1, 2, 3 });
+    // The packet binds the request's digest, not its sync level.
+    var full_index = req;
+    full_index.sync_level = .full_index;
+    try std.testing.expectEqualSlices(u8, &(try execution_resources.PreparedEnrichments.requestDigest(alloc, req)), &(try execution_resources.PreparedEnrichments.requestDigest(alloc, full_index)));
+}
+
+test "db artifact seed preparation leaves unseeded outputs to the enrichments sync wait" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\",\"_artifacts\":{\"body_dense_v1\":{\"value\":[1,2,3]}}}" }}, .sync_level = .enrichments };
+    var counting = CountingDenseEmbedder{};
+    var leader_producer = TestAssetProducer{};
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface(), .asset_producer = leader_producer.producer() } });
+        defer leader.close();
+        try addSeededDenseTestIndex(&leader);
+        try leader.addEnrichment(.{ .name = "summary", .kind = .asset, .field = "body", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"g\"}}" });
+        break :packet try leader.prepareSeedEnrichments(alloc, req);
+    };
+    defer alloc.free(packet);
+    // Preparation ran no producer: the summary is planned, not generated.
+    try std.testing.expectEqual(@as(usize, 0), counting.calls);
+    try std.testing.expectEqual(@as(usize, 0), leader_producer.calls);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "\"artifact_name\":\"summary\"") != null);
+
+    // Applying the packet at `enrichments` returns only once the unseeded
+    // summary exists; the seeded vector is never embedded.
+    var producer = TestAssetProducer{};
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = producer.producer() } });
+    defer replica.close();
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try replica.batch(prepared);
+    try expectSeededDenseVector(alloc, &replica, "doc:a", "same source", &.{ 1, 2, 3 });
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary");
+    defer alloc.free(key);
+    const summary = try replica.core.store.get(alloc, key);
+    defer alloc.free(summary);
+    try std.testing.expectEqual(@as(usize, 1), producer.generator_calls);
+}
+
+test "db artifact seeds maintain an external asset with no producer" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    // No producer and no input: maintained outside Antfly.
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    try db.addEnrichment(.{ .name = "labels", .kind = .asset, .content_type = "application/json", .seed_json = "{\"field\":\"legacy_labels\",\"format\":\"json\",\"on_missing\":\"generate\"}" });
+    try std.testing.expectError(error.InvalidEnrichmentConfig, db.addEnrichment(.{ .name = "bad", .kind = .asset, .content_type = "text/plain", .full_text_index = true }));
+
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"x\",\"legacy_labels\":{\"tags\":[\"a\"]},\"_artifacts\":{\"notes\":{\"value\":\"human note\"}}}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"notes\",\"outcome\":\"accepted\",\"via\":\"explicit\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"labels\",\"outcome\":\"accepted\",\"via\":\"mapping\"") != null);
+    }
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes", "human note");
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "labels", "{\"tags\":[\"a\"]}");
+
+    // Identical is unchanged; a different value always replaces it, even
+    // under `keep`: an external system owns it.
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"human note\"}}}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"notes\",\"outcome\":\"unchanged\",\"existing_origin\":\"external\"") != null);
+    }
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"edited note\"}}}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"notes\",\"outcome\":\"replaced\",\"existing_origin\":\"external\"") != null);
+    }
+
+    // It binds to no input: source rewrites keep it, and no producer runs.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes", "edited note");
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "labels", "{\"tags\":[\"a\"]}");
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    // A seed-only transform needs no expected_version for it, and keeps the
+    // document's version, also through leader preparation.
+    const version_before = try documentVersionForTest(alloc, &db, "doc:a");
+    const transform_ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{\"value\":\"from transform\"}" }};
+    try db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &transform_ops }}, .sync_level = .write });
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes", "from transform");
+    try std.testing.expectEqual(version_before, try documentVersionForTest(alloc, &db, "doc:a"));
+    {
+        const prepared_ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{\"value\":\"prepared transform\"}" }};
+        const transform_req: types.BatchRequest = .{ .transforms = &.{.{ .key = "doc:a", .operations = &prepared_ops }}, .sync_level = .write };
+        const transform_packet = try db.prepareSeedEnrichments(alloc, transform_req);
+        defer alloc.free(transform_packet);
+        try std.testing.expect(std.mem.indexOf(u8, transform_packet, "\"seed_only_documents\":[\"doc:a\"]") != null);
+        var applied = transform_req;
+        applied.prepared_enrichments_json = transform_packet;
+        try db.batch(applied);
+        try expectStoredAssetForTest(alloc, &db, "doc:a", "notes", "prepared transform");
+        try std.testing.expectEqual(version_before, try documentVersionForTest(alloc, &db, "doc:a"));
+    }
+    try db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &transform_ops }}, .sync_level = .write });
+
+    // Reads report it as external, and the seed view exports it.
+    {
+        var result = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false })).?;
+        defer result.deinit(alloc);
+        if (std.mem.indexOf(u8, result.json, "\"notes\"") == null or std.mem.indexOf(u8, result.json, "\"external\"") == null) {
+            std.debug.print("descriptive view {s}\n", .{result.json});
+            return error.TestUnexpectedResult;
+        }
+        var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer view.deinit(alloc);
+        if (std.mem.indexOf(u8, view.json, "\"notes\":{\"value\":\"from transform\"}") == null) {
+            std.debug.print("seed view {s}\n", .{view.json});
+            return error.TestUnexpectedResult;
+        }
+    }
+
+    // `null` removes it.
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\",\"_artifacts\":{\"notes\":null}}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"notes\",\"outcome\":\"deleted\"") != null);
+    }
+    const notes_key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "notes");
+    defer alloc.free(notes_key);
+    try std.testing.expect((try db.core.getStoreValue(alloc, notes_key)) == null);
+
+    // Leader preparation carries it like any seed.
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"y\",\"_artifacts\":{\"notes\":{\"value\":\"prepared note\"}}}" }}, .sync_level = .write };
+    const packet = try db.prepareSeedEnrichments(alloc, req);
+    defer alloc.free(packet);
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try db.batch(prepared);
+    try expectStoredAssetForTest(alloc, &db, "doc:b", "notes", "prepared note");
+
+    // Deleting the document removes its outputs.
+    try db.batch(.{ .deletes = &.{"doc:b"}, .sync_level = .write });
+    try db.runUntilIdle();
+    const doc_b_notes = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:b", "asset", "notes");
+    defer alloc.free(doc_b_notes);
+    try std.testing.expect((try db.core.getStoreValue(alloc, doc_b_notes)) == null);
+}
+
+test "db artifact asset producers consume an external asset's seeded bytes" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    // It binds to the seeded bytes; no producer receipt exists.
+    try db.addEnrichment(.{ .name = "notes_summary", .kind = .asset, .source_artifact_name = "notes", .content_type = "text/plain", .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"g\"}}" });
+
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes_summary", "generator:silver submarine");
+    try std.testing.expectEqual(@as(usize, 1), fake.generator_calls);
+
+    // Source rewrites keep the asset and its consumer.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes_summary", "generator:silver submarine");
+    try std.testing.expectEqual(@as(usize, 1), fake.generator_calls);
+
+    // A new seed regenerates it, also through a seed-only transform.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\",\"_artifacts\":{\"notes\":{\"value\":\"copper kettle\"}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes_summary", "generator:copper kettle");
+    const ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{\"value\":\"golden whale\"}" }};
+    try db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &ops }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "notes_summary", "generator:golden whale");
+    try std.testing.expectEqual(@as(usize, 3), fake.generator_calls);
+}
+
+test "db artifact chunks of an external asset follow its seeds" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = embedder.interface() } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "notes", .kind = .asset, .content_type = "text/plain" });
+    // Its chunks bind to the seeded bytes; no producer receipt exists.
+    try db.addEnrichment(.{ .name = "notes_chunks", .kind = .chunk, .source_artifact_name = "notes", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "notes_dense", .kind = .embedding, .field = "text", .source_artifact_name = "notes_chunks", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "notes_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"notes_dense\"}" });
+
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"x\",\"_artifacts\":{\"notes\":{\"value\":\"silver submarine\"}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "notes_chunks", &.{ "silver s", "ubmarine" });
+
+    // Source rewrites keep the asset and its chunks.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "notes_chunks", &.{ "silver s", "ubmarine" });
+
+    // A new seed regenerates them.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"rewritten\",\"_artifacts\":{\"notes\":{\"value\":\"copper kettle\"}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "notes_chunks", &.{ "copper k", "ettle" });
+
+    // Also through a seed-only transform.
+    const ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.notes", .value_json = "{\"value\":\"golden whale\"}" }};
+    try db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &ops }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "notes_chunks", &.{ "golden w", "hale" });
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expect(embedder.calls > 0);
+    try std.testing.expectEqual(@as(u64, 2), db.core.index_manager.denseIndex("notes_vectors").?.index.metadata.active_count);
+}
+
+test "db artifact seed-only transforms still require expected_version for bound outputs" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var counting = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = counting.interface() } });
+    defer db.close();
+    try addSeededDenseTestIndex(&db);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"same source\"}" }}, .sync_level = .write });
+    const ops = [_]types.TransformOp{.{ .op = .set, .path = "_artifacts.body_dense_v1", .value_json = "{\"value\":[1,2,3]}" }};
+    try std.testing.expectError(error.ArtifactSeedSourceBindingRequired, db.batch(.{ .transforms = &.{.{ .key = "doc:a", .operations = &ops }}, .sync_level = .write }));
+    try db.batch(.{
+        .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"new source\"}" }},
+        .transforms = &.{.{ .key = "doc:b", .operations = &ops }},
+        .sync_level = .write,
+    });
+}
+
+fn expectStoredAssetForTest(alloc: Allocator, db: *DB, doc_key: []const u8, name: []const u8, expected: []const u8) !void {
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, doc_key, "asset", name);
+    defer alloc.free(key);
+    const stored = try db.core.store.get(alloc, key);
+    defer alloc.free(stored);
+    try std.testing.expectEqualStrings(expected, stored);
+}
+
+test "db artifact seed field mappings accept existing record results before generating" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "summary_v1",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        .seed_json = "{\"field\":\"legacy.summary\",\"format\":\"text\",\"on_missing\":\"generate\"}",
+    });
+    try db.addEnrichment(.{
+        .name = "labels_v1",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        .seed_json = "{\"field\":\"legacy_labels\",\"format\":\"json\",\"on_missing\":\"fail\"}",
+    });
+
+    // Mapped record fields are accepted without invoking a producer, at the
+    // ordinary write level, and remain ordinary document fields.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"report\",\"legacy\":{\"summary\":\"short\"},\"legacy_labels\":{\"tags\":[\"x\"]}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", "short");
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "labels_v1", "{\"tags\":[\"x\"]}");
+
+    // Both the plain mapped insert and an ordinary field transform inherit
+    // the public request policy before the owner resolves its declarations.
+    for ([_][]const u8{
+        \\{"seed_conflict":"replace","inserts":{"doc:a":{"body":"report","legacy":{"summary":"replacement"},"legacy_labels":{"tags":["x"]}}}}
+        ,
+        \\{"seed_conflict":"replace","transforms":[{"key":"doc:a","operations":[{"op":"$set","path":"legacy.summary","value":"transformed"}]}]}
+    }, [_][]const u8{ "replacement", "transformed" }) |json, expected| {
+        var batch = try @import("../../api/batch_internal.zig").parseBatchRequest(alloc, json);
+        defer batch.deinit(alloc);
+        try db.batch(batch.req);
+        try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", expected);
+    }
+
+    // An explicit seed in the same write wins over the mapping; the empty
+    // string is a complete result, distinct from missing.
+    {
+        // Each item reports which one was used.
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"memo\",\"legacy\":{\"summary\":\"mapped\"},\"legacy_labels\":[],\"_artifacts\":{\"summary_v1\":{\"value\":\"\"}}}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"summary_v1\",\"outcome\":\"accepted\",\"via\":\"explicit\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"labels_v1\",\"outcome\":\"accepted\",\"via\":\"mapping\"") != null);
+    }
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+    try expectStoredAssetForTest(alloc, &db, "doc:b", "summary_v1", "");
+
+    // `on_missing: fail` rejects the write visibly instead of generating.
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:c", .value = "{\"body\":\"memo\"}" }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.ArtifactSeedMissing);
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+
+    // `on_missing: generate` runs the producer for the unmapped output.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:d", .value = "{\"body\":\"memo\",\"legacy_labels\":[]}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), fake.generator_calls);
+}
+
+test "db artifact seed field mappings can leave missing outputs pending" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "summary_v1",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        .seed_json = "{\"field\":\"legacy.summary\",\"format\":\"text\",\"on_missing\":\"pending\"}",
+    });
+    const key = try internal_keys.artifactNamedPrefixAlloc(alloc, "doc:a", "asset", "summary_v1");
+    defer alloc.free(key);
+
+    // No mapped result: nothing generates it, and the write says so.
+    {
+        const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"report\"}" }}, .sync_level = .write })).?;
+        defer alloc.free(report);
+        try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"summary_v1\",\"outcome\":\"pending\",\"via\":\"mapping\"") != null);
+    }
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+    try std.testing.expect((try db.core.getStoreValue(alloc, key)) == null);
+    // Later edits keep waiting rather than generating.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"report v2\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+    try std.testing.expect((try db.core.getStoreValue(alloc, key)) == null);
+
+    // The result arrives through the mapping, or explicitly.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"report v2\",\"legacy\":{\"summary\":\"short\"}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", "short");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"memo\",\"_artifacts\":{\"summary_v1\":{\"value\":\"explicit\"}}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectStoredAssetForTest(alloc, &db, "doc:b", "summary_v1", "explicit");
+    try std.testing.expectEqual(@as(usize, 0), fake.generator_calls);
+}
+
+test "db artifact partial extraction seeds record their pages and defer extraction" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "extracted", .kind = .asset, .field = "url", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" });
+    const partial_key = try @import("artifact_seed_chunks.zig").partialExtractionKeyAlloc(alloc, "doc:a", "extracted");
+    defer alloc.free(partial_key);
+
+    // Page 2 of a document is seeded; the producer extracts the rest on
+    // replay (PDF extraction itself is not compiled into unit tests).
+    const partial =
+        \\{"url":"gs://bucket/report.pdf","_artifacts":{"extracted":{"value":{"partial":true,"units":[{"text":"Seeded second page.","page_number":2,"page_label":"ii"}]}}}}
+    ;
+    const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = partial }}, .sync_level = .write })).?;
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"extracted\",\"outcome\":\"accepted\"") != null);
+    {
+        const record = (try db.core.getStoreValue(alloc, partial_key)).?;
+        defer alloc.free(record);
+        const seed = @import("artifact_seed_chunks.zig").partialExtractionSeed(record, "gs://bucket/report.pdf", "{}").?;
+        try std.testing.expect(std.mem.indexOf(u8, seed, "Seeded second page.") != null);
+        try std.testing.expect(@import("artifact_seed_chunks.zig").partialExtractionSeed(record, "gs://bucket/other.pdf", "{}") == null);
+    }
+    // Nothing was extracted in the write.
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    // Leader preparation carries the record to replicas.
+    {
+        const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:d", .value = "{\"url\":\"gs://bucket/d.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{\"partial\":true,\"units\":[{\"text\":\"d1\",\"page_number\":1}]}}}}" }}, .sync_level = .write };
+        const packet = try db.prepareSeedEnrichments(alloc, req);
+        defer alloc.free(packet);
+        var prepared = req;
+        prepared.prepared_enrichments_json = packet;
+        try db.batch(prepared);
+        const d_key = try @import("artifact_seed_chunks.zig").partialExtractionKeyAlloc(alloc, "doc:d", "extracted");
+        defer alloc.free(d_key);
+        const record = (try db.core.getStoreValue(alloc, d_key)).?;
+        alloc.free(record);
+    }
+
+    // Unit chunks of pages not yet extracted cannot bind in that write.
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .field = "text", .source_artifact_name = "extracted", .chunk_size = 64 });
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:b", .value =
+        \\{"url":"gs://bucket/b.pdf","_artifacts":{"extracted":{"value":{"partial":true,"units":[{"text":"p1","page_number":1}]}}},
+        \\ "_chunks":{"passages":[{"_chunk_id":0,"_content":"p1","_start_char":0,"_end_char":2,"_parent_unit_id":"page:000001"}]}}
+    }}, .sync_level = .write })) |_| return error.TestUnexpectedResult else |err| try std.testing.expect(err == error.ArtifactSeedNotAccepted);
+
+    // A complete seed replaces the partial one.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value =
+        \\{"url":"gs://bucket/report.pdf","_artifacts":{"extracted":{"value":{"units":[{"text":"Whole page one.","page_number":1},{"text":"Whole page two.","page_number":2}]}}}}
+    }}, .sync_level = .write });
+    try std.testing.expect((try db.core.getStoreValue(alloc, partial_key)) == null);
+
+    // Partial seeds name pages, each at most once.
+    for ([_][]const u8{
+        "{\"url\":\"x\",\"_artifacts\":{\"extracted\":{\"value\":{\"partial\":true,\"units\":[{\"text\":\"no page\"}]}}}}",
+        "{\"url\":\"x\",\"_artifacts\":{\"extracted\":{\"value\":{\"partial\":true,\"units\":[{\"text\":\"a\",\"page_number\":1},{\"text\":\"b\",\"page_number\":1}]}}}}",
+        "{\"url\":\"x\",\"_artifacts\":{\"extracted\":{\"value\":{\"partial\":\"yes\",\"units\":[{\"text\":\"a\",\"page_number\":1}]}}}}",
+    }) |bad| {
+        if (db.batch(.{ .writes = &.{.{ .key = "doc:c", .value = bad }}, .sync_level = .write })) |_| return error.TestUnexpectedResult else |_| {}
+    }
+}
+
+test "db artifact partial extraction pages replace the producer's own pages as units stream" {
+    const alloc = std.testing.allocator;
+    const extraction = @import("enrichment/document_extraction.zig");
+    const Collect = struct {
+        texts: std.ArrayListUnmanaged([]u8) = .empty,
+        offsets: std.ArrayListUnmanaged([2]u32) = .empty,
+        methods: std.ArrayListUnmanaged([]u8) = .empty,
+        fn begin(_: *anyopaque, _: extraction.StreamInfo) anyerror!void {}
+        fn unit(ptr: *anyopaque, value: *extraction.Unit) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            try self.texts.append(std.testing.allocator, try std.testing.allocator.dupe(u8, value.text));
+            try self.methods.append(std.testing.allocator, try std.testing.allocator.dupe(u8, value.method));
+            try self.offsets.append(std.testing.allocator, .{ value.char_start.?, value.char_end.? });
+            if (value.extraction_status != null) return error.TestUnexpectedResult;
+            value.deinit(std.testing.allocator);
+        }
+        fn end(_: *anyopaque) anyerror!void {}
+    };
+    var collected = Collect{};
+    defer {
+        for (collected.texts.items, collected.methods.items) |text, method| {
+            alloc.free(text);
+            alloc.free(method);
+        }
+        collected.texts.deinit(alloc);
+        collected.methods.deinit(alloc);
+        collected.offsets.deinit(alloc);
+    }
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
+        \\{"partial":true,"units":[{"text":"Seeded two.","page_number":2}]}
+    , .{});
+    defer parsed.deinit();
+    const seeds_mod = @import("artifact_seeds.zig");
+    const pages = try seeds_mod.decodeExtractionUnitsAlloc(alloc, parsed.value);
+    defer seeds_mod.freeExtractionUnits(alloc, pages);
+    var overlay = @import("enrichment/seeded_extraction_units.zig").SeededPagesSink{ .alloc = alloc, .pages = pages, .inner = .{ .ptr = &collected, .on_begin = Collect.begin, .on_unit = Collect.unit, .on_end = Collect.end } };
+    const sink = overlay.sink();
+    try sink.on_begin(sink.ptr, .{ .content_type = "application/pdf", .route_type = "pdf" });
+    for ([_][]const u8{ "native one", "", "native three" }, 1..) |text, page| {
+        // Page 2 is a scanned page awaiting OCR natively.
+        var unit = extraction.Unit{
+            .unit_id = try std.fmt.allocPrint(alloc, "page:{d:0>6}", .{page}),
+            .unit_type = try alloc.dupe(u8, "page"),
+            .text = try alloc.dupe(u8, text),
+            .method = try alloc.dupe(u8, if (page == 2) "pdf_ocr_pending" else "pdf_text"),
+            .extraction_status = if (page == 2) try alloc.dupe(u8, "pending_ocr") else null,
+            .page_number = @intCast(page),
+        };
+        try sink.on_unit(sink.ptr, &unit);
+    }
+    try sink.on_end(sink.ptr);
+    try std.testing.expectEqual(@as(usize, 1), overlay.replaced);
+    try std.testing.expectEqualStrings("Seeded two.", collected.texts.items[1]);
+    try std.testing.expectEqualStrings("seeded", collected.methods.items[1]);
+    // Offsets run over the combined text.
+    try std.testing.expectEqual([2]u32{ 10, 21 }, collected.offsets.items[1]);
+    try std.testing.expectEqual([2]u32{ 21, 33 }, collected.offsets.items[2]);
+}
+
+test "db artifact seeds accept extracted text for document extraction without fetching or OCR" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "extracted_text",
+        .kind = .asset,
+        .template = "{{url}}",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+
+    // The source is unreachable: any fetch, OCR or transcription would fail.
+    const seeded =
+        \\{"url":"https://example.invalid/report.pdf","_artifacts":{"extracted_text":{"value":{"text":"Previously extracted text about quarterly revenue."},"source":{"generation":"1712345678901234"},"provenance":{"producer":"legacy-ocr","model":"tesseract-5"}}}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    var result = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false })).?;
+    defer result.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"extracted_text\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, result.json, "\"last_error\"") == null);
+    // The seed view exports the extracted text in its write shape.
+    var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{ "url", "_artifacts" }, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, view.json, "\"extracted_text\":{\"value\":{\"text\":\"Previously extracted text about quarterly revenue.\"}}") != null);
+
+    // Resumed imports are idempotent, and planning reports them unchanged.
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ seeded ++ "}}", "\"outcome\":\"unchanged\"");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    // Unrelated edits replay the document, synchronously or in the worker;
+    // the accepted extraction is reused for its unchanged source, never
+    // fetched (the source is unreachable).
+    for ([_]types.SyncLevel{ .write, .enrichments }) |sync_level| {
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"url\":\"https://example.invalid/report.pdf\",\"title\":\"edited\"}" }}, .sync_level = sync_level });
+        try db.runUntilIdle();
+        var edited = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer edited.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, edited.json, "Previously extracted text about quarterly revenue.") != null);
+    }
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+}
+
+fn seedViewChunkContentsForTest(alloc: Allocator, db: *DB, doc_key: []const u8, name: []const u8) ![][]u8 {
+    var view = (try db.lookup(alloc, doc_key, .{ .fields = &.{"_chunks"}, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(alloc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, view.json, .{});
+    defer parsed.deinit();
+    const chunks = parsed.value.object.get("_chunks") orelse return error.TestUnexpectedResult;
+    const items = (chunks.object.get(name) orelse return error.TestUnexpectedResult).array.items;
+    const out = try alloc.alloc([]u8, items.len);
+    var initialized: usize = 0;
+    errdefer {
+        for (out[0..initialized]) |content| alloc.free(content);
+        alloc.free(out);
+    }
+    for (items, out) |item, *content| {
+        content.* = try alloc.dupe(u8, item.object.get("_content").?.string);
+        initialized += 1;
+    }
+    return out;
+}
+
+fn expectSeedViewChunksForTest(alloc: Allocator, db: *DB, doc_key: []const u8, name: []const u8, expected: []const []const u8) !void {
+    const contents = try seedViewChunkContentsForTest(alloc, db, doc_key, name);
+    defer {
+        for (contents) |content| alloc.free(content);
+        alloc.free(contents);
+    }
+    try std.testing.expectEqual(expected.len, contents.len);
+    for (expected, contents) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "db artifact seeded chunk collections above the atomic write bound publish on replay" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = embedder.interface() } });
+    defer db.close();
+    try addSeedRoundTripTestIndexes(&db);
+
+    // One seeded chunk per character, more than one write can publish.
+    const count = @import("artifact_seeds.zig").max_seed_chunks + 905;
+    var body = std.ArrayListUnmanaged(u8).empty;
+    defer body.deinit(alloc);
+    for (0..count) |i| try body.append(alloc, "abcdefghijklmnopqrstuvwxyz"[i % 26]);
+    var json = std.ArrayListUnmanaged(u8).empty;
+    defer json.deinit(alloc);
+    try json.print(alloc, "{{\"title\":\"big\",\"body\":\"{s}\",\"_chunks\":{{\"body_chunks_v1\":[", .{body.items});
+    for (0..count) |i| {
+        if (i != 0) try json.append(alloc, ',');
+        try json.print(alloc, "{{\"_chunk_id\":{d},\"_content\":\"{c}\",\"_start_char\":{d},\"_end_char\":{d}}}", .{ i, body.items[i], i, i + 1 });
+    }
+    try json.appendSlice(alloc, "]}}");
+
+    const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = json.items }}, .sync_level = .write })).?;
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"body_chunks_v1\",\"outcome\":\"accepted\"") != null);
+    try db.runUntilIdle();
+    {
+        const contents = try seedViewChunkContentsForTest(alloc, &db, "doc:a", "body_chunks_v1");
+        defer {
+            for (contents) |content| alloc.free(content);
+            alloc.free(contents);
+        }
+        try std.testing.expectEqual(count, contents.len);
+        try std.testing.expectEqualStrings("a", contents[0]);
+        try std.testing.expectEqualStrings(body.items[count - 1 ..], contents[count - 1]);
+    }
+    try std.testing.expectEqual(@as(u64, count), db.core.index_manager.denseIndex("dv_chunks").?.index.metadata.active_count);
+
+    // An unrelated edit keeps the accepted set.
+    const edited = try std.fmt.allocPrint(alloc, "{{\"title\":\"edited\",\"body\":\"{s}\"}}", .{body.items});
+    defer alloc.free(edited);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = edited }}, .sync_level = .write });
+    try db.runUntilIdle();
+    {
+        const contents = try seedViewChunkContentsForTest(alloc, &db, "doc:a", "body_chunks_v1");
+        defer {
+            for (contents) |content| alloc.free(content);
+            alloc.free(contents);
+        }
+        try std.testing.expectEqual(count, contents.len);
+    }
+}
+
+test "db artifact vector seeds of staged chunk collections publish on replay" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = embedder.interface() } });
+    defer db.close();
+    try addSeedRoundTripTestIndexes(&db);
+
+    const count = @import("artifact_seeds.zig").max_seed_chunks + 5;
+    var body = std.ArrayListUnmanaged(u8).empty;
+    defer body.deinit(alloc);
+    for (0..count) |i| try body.append(alloc, "abcdefghijklmnopqrstuvwxyz"[i % 26]);
+    const DocJson = struct {
+        fn build(a: Allocator, text: []const u8, vectors: []const u8) ![]u8 {
+            var json = std.ArrayListUnmanaged(u8).empty;
+            errdefer json.deinit(a);
+            try json.print(a, "{{\"title\":\"big\",\"body\":\"{s}\",\"_chunks\":{{\"body_chunks_v1\":[", .{text});
+            for (0..text.len) |i| {
+                if (i != 0) try json.append(a, ',');
+                try json.print(a, "{{\"_chunk_id\":{d},\"_content\":\"{c}\",\"_start_char\":{d},\"_end_char\":{d}}}", .{ i, text[i], i, i + 1 });
+            }
+            try json.print(a, "]}},\"_artifacts\":{{\"chunk_dense_v1\":{s}}}}}", .{vectors});
+            return json.toOwnedSlice(a);
+        }
+    };
+    const last = count - 1;
+    const vectors = try std.fmt.allocPrint(alloc, "{{\"value\":[{{\"chunk_id\":0,\"vector\":[1,0,0]}},{{\"chunk_id\":{d},\"vector\":[0,0,1]}}]}}", .{last});
+    defer alloc.free(vectors);
+    const doc = try DocJson.build(alloc, body.items, vectors);
+    defer alloc.free(doc);
+
+    const report = (try db.batchReportingSeeds(alloc, .{ .writes = &.{.{ .key = "doc:a", .value = doc }}, .sync_level = .write })).?;
+    defer alloc.free(report);
+    try std.testing.expect(std.mem.indexOf(u8, report, "\"name\":\"chunk_dense_v1\",\"outcome\":\"accepted\"") != null);
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(u64, count), db.core.index_manager.denseIndex("dv_chunks").?.index.metadata.active_count);
+    for ([_]struct { id: u32, vector: []const f32 }{ .{ .id = 0, .vector = &.{ 1, 0, 0 } }, .{ .id = @intCast(last), .vector = &.{ 0, 0, 1 } } }) |expected| {
+        const member = try internal_keys.chunkArtifactKeyAlloc(alloc, "doc:a", "body_chunks_v1", expected.id);
+        defer alloc.free(member);
+        const key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(alloc, member, "chunk_dense_v1");
+        defer alloc.free(key);
+        const stored = try db.core.store.get(alloc, key);
+        defer alloc.free(stored);
+        try std.testing.expect((try enrichment_artifact_codec.decodeHeaderPrefix(stored)).flags.seeded);
+        const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, stored);
+        defer alloc.free(vector);
+        try std.testing.expectEqualSlices(f32, expected.vector, vector);
+    }
+    {
+        // An unseeded chunk was embedded and stored as generated output.
+        const member = try internal_keys.chunkArtifactKeyAlloc(alloc, "doc:a", "body_chunks_v1", 1);
+        defer alloc.free(member);
+        const key = try internal_keys.derivedEmbeddingArtifactKeyAlloc(alloc, member, "chunk_dense_v1");
+        defer alloc.free(key);
+        const stored = try db.core.store.get(alloc, key);
+        defer alloc.free(stored);
+        try std.testing.expect(!(try enrichment_artifact_codec.decodeHeaderPrefix(stored)).flags.seeded);
+    }
+
+    // Vectors must name chunks of the collection, whole.
+    const unknown = try std.fmt.allocPrint(alloc, "{{\"value\":[{{\"chunk_id\":{d},\"vector\":[1,0,0]}}]}}", .{count + 10});
+    defer alloc.free(unknown);
+    const unknown_doc = try DocJson.build(alloc, body.items, unknown);
+    defer alloc.free(unknown_doc);
+    try std.testing.expectError(error.InvalidArtifactSeed, db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = unknown_doc }}, .sync_level = .write }));
+    const windowed_doc = try DocJson.build(alloc, body.items, "{\"value\":[{\"chunk_id\":0,\"window_index\":0,\"vector\":[1,0,0]}]}");
+    defer alloc.free(windowed_doc);
+    try std.testing.expectError(error.ArtifactSeedNotAccepted, db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = windowed_doc }}, .sync_level = .write }));
+}
+
+test "db artifact seed view exports an accepted empty chunk collection" {
+    const a = std.testing.allocator;
+    var tmp = try TestDirectory.init("db");
+    defer tmp.cleanup();
+    const path = tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var db = try DB.open(a, std.mem.span(path), .{ .enrichment = .{ .owner_id = "chunk-worker" } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "parts", .kind = .chunk, .field = "body", .chunk_size = 8 });
+    try db.addIndex(.{ .name = "text", .kind = .full_text, .config_json = "{\"chunk_name\":\"parts\"}" });
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"body\":\"first input\",\"_chunks\":{\"parts\":[]}}" }} });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(a, &db, "doc", "parts", &.{});
+    try db.batch(.{ .writes = &.{.{ .key = "doc", .value = "{\"different\":true}" }} });
+    try db.runUntilIdle();
+    var view = (try db.lookup(a, "doc", .{ .fields = &.{"_chunks"}, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(a);
+    try std.testing.expect(std.mem.indexOf(u8, view.json, "\"parts\"") == null);
+}
+
+test "db chunk seed deletion transfers keys across preparation allocation failures" {
+    const Check = struct {
+        fn run(alloc: Allocator, db: *DB) !void {
+            var deletes = execution_resources.PreparedArtifactDeletes{};
+            defer {
+                for (deletes.items) |key| alloc.free(key);
+                deletes.deinit(alloc);
+            }
+            var cache = std.ArrayListUnmanaged(ChunkCacheEntry).empty;
+            defer {
+                for (cache.items) |entry| {
+                    alloc.free(entry.key);
+                    chunker_mod.freeChunks(alloc, entry.chunks);
+                }
+                cache.deinit(alloc);
+            }
+            try local_mutation.installGeneratedChunks(alloc, db, "{}", .{
+                .kind = .chunk_text,
+                .index_name = "pieces",
+                .doc_key = "doc",
+                .source_field = "body",
+            }, &cache, &deletes);
+            try std.testing.expectEqual(@as(usize, 1), deletes.items.len);
+        }
+    };
+    const alloc = std.testing.allocator;
+    var directory = try TestDirectory.init("db");
+    defer directory.cleanup();
+    var db = try DB.open(alloc, directory.path(), .{});
+    defer db.close();
+    try @import("antfly_platform").allocator.checkAllAllocationFailures(alloc, Check.run, .{&db});
+}
+
+test "db artifact seeded chunk collections survive unrelated edits and replays of the same input" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = embedder.interface() } });
+    defer db.close();
+    try addSeedRoundTripTestIndexes(&db);
+
+    const seeded =
+        \\{"title":"a","body":"abcdefghijklmno","_chunks":{"body_chunks_v1":[{"_chunk_id":0,"_content":"abcdefghij","_start_char":0,"_end_char":10},{"_chunk_id":1,"_content":"klmno","_start_char":10,"_end_char":15}]}}
+    ;
+    const seeded_contents = [_][]const u8{ "abcdefghij", "klmno" };
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "body_chunks_v1", &seeded_contents);
+
+    // Unrelated edits, synchronous or replayed, keep the accepted set: the
+    // chunker does not run again for the same input.
+    for ([_]types.SyncLevel{ .write, .enrichments }) |sync_level| {
+        try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"b\",\"body\":\"abcdefghijklmno\"}" }}, .sync_level = sync_level });
+        try db.runUntilIdle();
+        try expectSeedViewChunksForTest(alloc, &db, "doc:a", "body_chunks_v1", &seeded_contents);
+    }
+
+    // A changed input is chunked again.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"b\",\"body\":\"abcdefghijklmnop\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    {
+        const contents = try seedViewChunkContentsForTest(alloc, &db, "doc:a", "body_chunks_v1");
+        defer {
+            for (contents) |content| alloc.free(content);
+            alloc.free(contents);
+        }
+        try std.testing.expect(contents.len > 0);
+        try std.testing.expect(!std.mem.eql(u8, contents[0], "abcdefghij"));
+    }
+
+    // Seeding again, then `null`, returns to the chunker in that same write.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "body_chunks_v1", &seeded_contents);
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"c\",\"body\":\"abcdefghijklmno\",\"_chunks\":{\"body_chunks_v1\":null}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    {
+        const contents = try seedViewChunkContentsForTest(alloc, &db, "doc:a", "body_chunks_v1");
+        defer {
+            for (contents) |content| alloc.free(content);
+            alloc.free(contents);
+        }
+        try std.testing.expect(contents.len > 0);
+        try std.testing.expect(!std.mem.eql(u8, contents[0], "abcdefghij"));
+    }
+}
+
+test "db artifact seeds chain an upstream asset, its chunks and their vectors in one write" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var embedder = CountingDenseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = embedder.interface() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "summary_v1",
+        .kind = .asset,
+        .field = "body",
+        .content_type = "text/plain",
+        .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+    });
+    try db.addEnrichment(.{ .name = "summary_chunks", .kind = .chunk, .source_artifact_name = "summary_v1", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "summary_dense", .kind = .embedding, .field = "text", .source_artifact_name = "summary_chunks", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "summary_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"summary_dense\"}" });
+
+    // Extraction-to-vectors migration: the upstream output, the chunks of
+    // that output and their vectors are all accepted in one write.
+    const chained =
+        \\{"body":"memo","_artifacts":{"summary_v1":{"value":"silver submarine"},"summary_dense":{"value":[{"chunk_id":0,"vector":[1,0,0]},{"chunk_id":1,"vector":[0,1,0]}]}},
+        \\ "_chunks":{"summary_chunks":[{"_chunk_id":0,"_content":"silver ","_start_char":0,"_end_char":7},{"_chunk_id":1,"_content":"submarine","_start_char":7,"_end_char":16}]}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = chained }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+    try expectStoredAssetForTest(alloc, &db, "doc:a", "summary_v1", "silver submarine");
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "summary_chunks", &.{ "silver ", "submarine" });
+    try std.testing.expectEqual(@as(u64, 2), db.core.index_manager.denseIndex("summary_vectors").?.index.metadata.active_count);
+
+    const origins = try db.artifactOriginCountsJson(alloc, "", 10);
+    defer alloc.free(origins);
+    try std.testing.expect(std.mem.indexOf(u8, origins, "\"name\":\"summary_dense\",\"kind\":\"embedding\",\"seeded\":1") != null);
+
+    // Replays of the same input keep the whole chain.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"memo\",\"title\":\"edited\"}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+    try expectSeedViewChunksForTest(alloc, &db, "doc:a", "summary_chunks", &.{ "silver ", "submarine" });
+
+    // A chunk seed needs its upstream output in the same write.
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = "{\"body\":\"memo\",\"_chunks\":{\"summary_chunks\":[{\"_chunk_id\":0,\"_content\":\"x\"}]}}" }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.ArtifactSeedNotAccepted);
+}
+
+test "db artifact seed preparation carries a chained migration to a replica without producers" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const chained =
+        \\{"body":"memo","_artifacts":{"summary_v1":{"value":"silver submarine"},"summary_dense":{"value":[{"chunk_id":0,"vector":[1,0,0]},{"chunk_id":1,"vector":[0,1,0]}]}},
+        \\ "_chunks":{"summary_chunks":[{"_chunk_id":0,"_content":"silver ","_start_char":0,"_end_char":7},{"_chunk_id":1,"_content":"submarine","_start_char":7,"_end_char":16}]}}
+    ;
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:a", .value = chained }}, .sync_level = .write };
+    var fake = TestAssetProducer{};
+    var embedder = CountingDenseEmbedder{};
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = embedder.interface() } });
+        defer leader.close();
+        try leader.addEnrichment(.{
+            .name = "summary_v1",
+            .kind = .asset,
+            .field = "body",
+            .content_type = "text/plain",
+            .producer_json = "{\"type\":\"generator\",\"config\":{\"provider\":\"antfly\",\"model\":\"test-generator\"}}",
+        });
+        try leader.addEnrichment(.{ .name = "summary_chunks", .kind = .chunk, .source_artifact_name = "summary_v1", .field = "text", .chunk_size = 8, .chunk_overlap = 0 });
+        try leader.addEnrichment(.{ .name = "summary_dense", .kind = .embedding, .field = "text", .source_artifact_name = "summary_chunks", .expected_dims = 3 });
+        try leader.addIndex(.{ .name = "summary_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"summary_dense\"}" });
+        break :packet try leader.prepareSeedEnrichments(alloc, req);
+    };
+    defer alloc.free(packet);
+    for ([_][]const u8{ "\"name\":\"summary_v1\",\"outcome\":\"accepted\"", "\"name\":\"summary_chunks\",\"outcome\":\"accepted\"", "\"name\":\"summary_dense\",\"outcome\":\"accepted\"" }) |expected|
+        try std.testing.expect(std.mem.indexOf(u8, packet, expected) != null);
+
+    // The replica has neither the producer nor the embedder.
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a" } });
+    defer replica.close();
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try replica.batch(prepared);
+    try replica.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+    try expectStoredAssetForTest(alloc, &replica, "doc:a", "summary_v1", "silver submarine");
+    try expectSeedViewChunksForTest(alloc, &replica, "doc:a", "summary_chunks", &.{ "silver ", "submarine" });
+    try std.testing.expectEqual(@as(u64, 2), replica.core.index_manager.denseIndex("summary_vectors").?.index.metadata.active_count);
+}
+
+test "db artifact seeds accept extracted units with pages, transcripts and unit-scoped chunks" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "extracted",
+        .kind = .asset,
+        .template = "{{url}}",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "extracted", .field = "text", .chunk_size = 64, .chunk_overlap = 0 });
+
+    // A page with its layout, and a diarized transcript, extracted elsewhere;
+    // the chunks of each unit, with their speaker, come along unchanged.
+    const seeded =
+        \\{"url":"https://example.invalid/interview.pdf",
+        \\ "_artifacts":{"extracted":{"value":{"units":[
+        \\   {"text":"Quarterly revenue grew.","page_number":3,"page_label":"iii","page_bbox":[0,0,612,792],
+        \\    "text_regions":[{"span":[0,17],"bbox":[72,700,180,712],"font_size":11},{"span":[18,23],"bbox":[182,700,215,712]}],
+        \\    "text_blocks":[{"span":[0,23],"bbox":[72,700,215,712],"bold":true}]},
+        \\   {"text":"Hello there. Hi.","spans":[{"char_start":0,"char_end":12,"start_ms":0,"end_ms":900,"speaker":"SPEAKER_00"},{"char_start":13,"char_end":16,"start_ms":1000,"end_ms":1400,"speaker":"SPEAKER_01"}]}]},
+        \\   "source":{"generation":"42"}}},
+        \\ "_chunks":{"passages":[
+        \\   {"_chunk_id":0,"_content":"Quarterly revenue","_start_char":0,"_end_char":17,"_parent_unit_id":"page:000001"},
+        \\   {"_chunk_id":1,"_content":"grew.","_start_char":18,"_end_char":23,"_parent_unit_id":"page:000001"},
+        \\   {"_chunk_id":0,"_content":"Hello there.","_start_char":0,"_end_char":12,"_start_time_ms":0,"_end_time_ms":900,"_parent_unit_id":"transcript:000002","_speaker":"SPEAKER_00"},
+        \\   {"_chunk_id":1,"_content":"Hi.","_start_char":13,"_end_char":16,"_start_time_ms":1000,"_end_time_ms":1400,"_parent_unit_id":"transcript:000002","_speaker":"SPEAKER_01"}]}}
+    ;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+
+    var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{ "_artifacts", "_chunks" }, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(alloc);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, view.json, .{});
+        defer parsed.deinit();
+        const units = parsed.value.object.get("_artifacts").?.object.get("extracted").?.object.get("value").?.object.get("units").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), units.len);
+        try std.testing.expectEqual(@as(i64, 3), units[0].object.get("page_number").?.integer);
+        try std.testing.expectEqualStrings("iii", units[0].object.get("page_label").?.string);
+        try std.testing.expectEqualStrings("transcript", units[1].object.get("unit_type").?.string);
+        // Layout and transcript phrases export in their write shapes.
+        const regions = units[0].object.get("text_regions").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), regions.len);
+        try std.testing.expectEqual(@as(i64, 18), regions[1].object.get("span").?.array.items[0].integer);
+        try std.testing.expect(regions[1].object.get("font_size") == null);
+        const blocks = units[0].object.get("text_blocks").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), blocks.len);
+        try std.testing.expect(blocks[0].object.get("bold").?.bool);
+        try std.testing.expect(blocks[0].object.get("reading_order") == null);
+        const spans = units[1].object.get("spans").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), spans.len);
+        try std.testing.expectEqual(@as(i64, 1), spans[1].object.get("speaker").?.integer);
+        const chunks = parsed.value.object.get("_chunks").?.object.get("passages").?.array.items;
+        try std.testing.expectEqual(@as(usize, 4), chunks.len);
+        var speakers: usize = 0;
+        for (chunks) |chunk| {
+            try std.testing.expect(chunk.object.get("_parent_unit_id") != null);
+            if (chunk.object.get("_speaker")) |speaker| {
+                speakers += 1;
+                const content = chunk.object.get("_content").?.string;
+                try std.testing.expectEqualStrings(if (std.mem.eql(u8, content, "Hi.")) "SPEAKER_01" else "SPEAKER_00", speaker.string);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 2), speakers);
+        var contents = std.ArrayListUnmanaged([]const u8).empty;
+        defer contents.deinit(alloc);
+        for (chunks) |chunk| try contents.append(alloc, chunk.object.get("_content").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, view.json, "\"Quarterly revenue\"") != null);
+    }
+
+    // The export imports into another table unchanged, and re-importing it
+    // here is a no-op.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    var again = (try db.lookup(alloc, "doc:a", .{ .fields = &.{ "_artifacts", "_chunks" }, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer again.deinit(alloc);
+    try std.testing.expectEqualStrings(view.json, again.json);
+
+    // Unit chunks must name an extracted unit, and need the extraction seed.
+    const orphan =
+        \\{"url":"https://example.invalid/b.pdf","_artifacts":{"extracted":{"value":{"units":[{"text":"x"}]}}},
+        \\ "_chunks":{"passages":[{"_chunk_id":0,"_content":"x","_parent_unit_id":"page:000009"}]}}
+    ;
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = orphan }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.InvalidArtifactSeed);
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:c", .value = "{\"url\":\"https://example.invalid/c.pdf\",\"_chunks\":{\"passages\":[{\"_chunk_id\":0,\"_content\":\"x\",\"_parent_unit_id\":\"text:000001\"}]}}" }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.ArtifactSeedNotAccepted);
+}
+
+test "db artifact unit-scoped chunk seeds above the atomic write bound publish" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer() } });
+    defer db.close();
+    try db.addEnrichment(.{ .name = "extracted", .kind = .asset, .template = "{{url}}", .content_type = "application/json", .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}" });
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "extracted", .field = "text", .chunk_size = 64, .chunk_overlap = 0 });
+
+    // Three pages whose unit chunks together exceed one write's bound.
+    const per_unit = 1500;
+    const units = 3;
+    var json = std.ArrayListUnmanaged(u8).empty;
+    defer json.deinit(alloc);
+    try json.appendSlice(alloc, "{\"url\":\"https://example.invalid/big.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{\"units\":[");
+    for (0..units) |unit| {
+        if (unit != 0) try json.append(alloc, ',');
+        try json.print(alloc, "{{\"page_number\":{d},\"text\":\"", .{unit + 1});
+        for (0..per_unit) |i| try json.append(alloc, "abcdefghijklmnopqrstuvwxyz"[i % 26]);
+        try json.appendSlice(alloc, "\"}");
+    }
+    try json.appendSlice(alloc, "]}}},\"_chunks\":{\"passages\":[");
+    for (0..units) |unit| for (0..per_unit) |i| {
+        if (unit != 0 or i != 0) try json.append(alloc, ',');
+        try json.print(alloc, "{{\"_chunk_id\":{d},\"_content\":\"{c}\",\"_start_char\":{d},\"_end_char\":{d},\"_parent_unit_id\":\"page:{d:0>6}\"}}", .{ i, "abcdefghijklmnopqrstuvwxyz"[i % 26], i, i + 1, unit + 1 });
+    };
+    try json.appendSlice(alloc, "]}}");
+    try std.testing.expect(units * per_unit > @import("artifact_seeds.zig").max_seed_chunks);
+
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = json.items }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_chunks"}, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(alloc);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, view.json, .{});
+    defer parsed.deinit();
+    const chunks = parsed.value.object.get("_chunks").?.object.get("passages").?.array.items;
+    try std.testing.expectEqual(@as(usize, units * per_unit), chunks.len);
+    try std.testing.expectEqualStrings("page:000003", chunks[chunks.len - 1].object.get("_parent_unit_id").?.string);
+}
+
+test "db artifact seed preparation carries extracted units and their chunk vectors to a replica" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    const units =
+        \\"units":[{"text":"Quarterly revenue grew.","page_number":1},{"text":"Margins improved.","page_number":2}]
+    ;
+    const seeded = "{\"url\":\"https://example.invalid/report.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{" ++ units ++ "}}," ++
+        "\"passages_dense\":{\"value\":[{\"unit_id\":\"page:000001\",\"chunk_id\":0,\"vector\":[1,0,0]},{\"unit_id\":\"page:000002\",\"chunk_id\":0,\"vector\":[0,1,0]}]}," ++
+        "\"passages_sparse\":{\"value\":[{\"unit_id\":\"page:000001\",\"chunk_id\":0,\"indices\":[1,2],\"values\":[0.5,0.5]},{\"unit_id\":\"page:000002\",\"chunk_id\":0,\"indices\":[3],\"values\":[1]}]}}}";
+    const req: types.BatchRequest = .{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write };
+    var fake = TestAssetProducer{};
+    var embedder = CountingDenseEmbedder{};
+    var sparse = CountingSparseEmbedder{};
+    const packet = packet: {
+        var leader = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = embedder.interface(), .sparse_embedder = sparse.interface() } });
+        defer leader.close();
+        try leader.addEnrichment(.{
+            .name = "extracted",
+            .kind = .asset,
+            .template = "{{url}}",
+            .content_type = "application/json",
+            .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+        });
+        try leader.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "extracted", .field = "text", .chunk_size = 64, .chunk_overlap = 0 });
+        try leader.addEnrichment(.{ .name = "passages_dense", .kind = .embedding, .field = "text", .source_artifact_name = "passages", .expected_dims = 3 });
+        try leader.addIndex(.{ .name = "passages_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"passages_dense\"}" });
+        try leader.addEnrichment(.{ .name = "passages_sparse", .kind = .embedding, .field = "text", .source_artifact_name = "passages" });
+        try leader.addIndex(.{ .name = "passages_terms", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"embedding_name\":\"passages_sparse\"}" });
+        break :packet try leader.prepareSeedEnrichments(alloc, req);
+    };
+    defer alloc.free(packet);
+    try std.testing.expect(std.mem.indexOf(u8, packet, "\"name\":\"passages_dense\",\"outcome\":\"accepted\"") != null);
+
+    var replica = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a" } });
+    defer replica.close();
+    var prepared = req;
+    prepared.prepared_enrichments_json = packet;
+    try replica.batch(prepared);
+    try replica.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+    try std.testing.expectEqual(@as(usize, 0), sparse.calls);
+    try std.testing.expectEqual(@as(u64, 2), replica.core.index_manager.denseIndex("passages_vectors").?.index.metadata.active_count);
+    var view = (try replica.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer view.deinit(alloc);
+    try std.testing.expect(std.mem.indexOf(u8, view.json, "Margins improved.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, view.json, "\"passages_sparse\"") != null);
+}
+
+test "db artifact seeds accept vectors of extraction unit chunks without embedding them" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var fake = TestAssetProducer{};
+    var embedder = CountingDenseEmbedder{};
+    var sparse = CountingSparseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .asset_producer = fake.producer(), .dense_embedder = embedder.interface(), .sparse_embedder = sparse.interface() } });
+    defer db.close();
+    try db.addEnrichment(.{
+        .name = "extracted",
+        .kind = .asset,
+        .template = "{{url}}",
+        .content_type = "application/json",
+        .producer_json = "{\"type\":\"document_extraction\",\"config\":{}}",
+    });
+    try db.addEnrichment(.{ .name = "passages", .kind = .chunk, .source_artifact_name = "extracted", .field = "text", .chunk_size = 64, .chunk_overlap = 0 });
+    try db.addEnrichment(.{ .name = "passages_dense", .kind = .embedding, .field = "text", .source_artifact_name = "passages", .expected_dims = 3 });
+    try db.addIndex(.{ .name = "passages_vectors", .kind = .dense_vector, .config_json = "{\"field\":\"dense\",\"dims\":3,\"embedding_name\":\"passages_dense\"}" });
+    try db.addEnrichment(.{ .name = "passages_sparse", .kind = .embedding, .field = "text", .source_artifact_name = "passages" });
+    try db.addIndex(.{ .name = "passages_terms", .kind = .sparse_vector, .config_json = "{\"field\":\"sparse\",\"embedding_name\":\"passages_sparse\"}" });
+
+    const units =
+        \\"units":[{"text":"Quarterly revenue grew.","page_number":1},{"text":"Margins improved.","page_number":2}]
+    ;
+    const seeded = "{\"url\":\"https://example.invalid/report.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{" ++ units ++ "}}," ++
+        "\"passages_dense\":{\"value\":[{\"parent_unit_id\":\"page:000001\",\"chunk_id\":0,\"vector\":[1,0,0]},{\"parent_unit_id\":\"page:000002\",\"chunk_id\":0,\"vector\":[0,1,0]}]}," ++
+        "\"passages_sparse\":{\"value\":[{\"parent_unit_id\":\"page:000001\",\"chunk_id\":0,\"indices\":[1,2],\"values\":[0.5,0.5]},{\"parent_unit_id\":\"page:000002\",\"chunk_id\":0,\"indices\":[3],\"values\":[1]}]}}}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+    try std.testing.expectEqual(@as(usize, 0), sparse.calls);
+    try std.testing.expectEqual(@as(u64, 2), db.core.index_manager.denseIndex("passages_vectors").?.index.metadata.active_count);
+
+    // The seed view exports them with their unit.
+    {
+        var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer view.deinit(alloc);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, view.json, .{});
+        defer parsed.deinit();
+        const vectors = parsed.value.object.get("_artifacts").?.object.get("passages_dense").?.object.get("value").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), vectors.len);
+        try std.testing.expectEqualStrings("page:000001", vectors[0].object.get("parent_unit_id").?.string);
+        try std.testing.expect(vectors[0].object.get("window_index") == null);
+        const terms = parsed.value.object.get("_artifacts").?.object.get("passages_sparse").?.object.get("value").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), terms.len);
+        try std.testing.expectEqualStrings("page:000002", terms[1].object.get("parent_unit_id").?.string);
+        try std.testing.expectEqual(@as(i64, 3), terms[1].object.get("indices").?.array.items[0].integer);
+    }
+
+    // Resuming the same import is unchanged and embeds nothing.
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ seeded ++ "}}", "\"name\":\"passages_dense\",\"outcome\":\"unchanged\"");
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ seeded ++ "}}", "\"name\":\"passages_sparse\",\"outcome\":\"unchanged\"");
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), embedder.calls);
+
+    // Partial seeding embeds only the unseeded chunk.
+    const partial = "{\"url\":\"https://example.invalid/partial.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{" ++ units ++ "}}," ++
+        "\"passages_dense\":{\"value\":[{\"parent_unit_id\":\"page:000001\",\"chunk_id\":0,\"vector\":[1,0,0]}]}}}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = partial }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), embedder.calls);
+    try std.testing.expectEqual(@as(usize, 2), sparse.calls);
+    try std.testing.expectEqual(@as(u64, 4), db.core.index_manager.denseIndex("passages_vectors").?.index.metadata.active_count);
+
+    // `null` drops the accepted vectors: the embedder produces them again,
+    // in this same write, with the units it materializes.
+    const regenerated = "{\"url\":\"https://example.invalid/report.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{" ++ units ++ "}},\"passages_dense\":null}}";
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ regenerated ++ "}}", "\"name\":\"passages_dense\",\"outcome\":\"deleted\"");
+    const before_regeneration = embedder.calls;
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = regenerated }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(before_regeneration + 2, embedder.calls);
+    {
+        var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer view.deinit(alloc);
+        try std.testing.expect(std.mem.indexOf(u8, view.json, "[1,0,0]") == null);
+    }
+
+    // A vector must name a chunk of an extracted unit, and needs the
+    // extraction seed in the same write.
+    const orphan = "{\"url\":\"https://example.invalid/c.pdf\",\"_artifacts\":{\"extracted\":{\"value\":{" ++ units ++ "}}," ++
+        "\"passages_dense\":{\"value\":[{\"parent_unit_id\":\"page:000001\",\"chunk_id\":7,\"vector\":[1,0,0]}]}}}";
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:c", .value = orphan }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.InvalidArtifactSeed);
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:d", .value = "{\"url\":\"https://example.invalid/d.pdf\",\"_artifacts\":{\"passages_dense\":{\"value\":[{\"parent_unit_id\":\"page:000001\",\"chunk_id\":0,\"vector\":[1,0,0]}]}}}" }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.ArtifactSeedNotAccepted);
+}
+
+test "db artifact seeds accept chunk-derived sparse vectors per chunk" {
+    const alloc = std.testing.allocator;
+    var path_tmp = try TestDirectory.init("db");
+    defer path_tmp.cleanup();
+    const path = path_tmp.path().ptr;
+    defer cleanupTempDir(path);
+    var sparse = CountingSparseEmbedder{};
+    var db = try DB.open(alloc, std.mem.span(path), .{ .enrichment = .{ .owner_id = "worker-a", .sparse_embedder = sparse.interface() } });
+    defer db.close();
+    try db.addIndex(.{
+        .name = "sv_chunks",
+        .kind = .sparse_vector,
+        .config_json = "{\"field\":\"sparse_embedding\",\"generator\":{\"kind\":\"sparse_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":8,\"chunk_overlap\":2,\"embedding_name\":\"chunk_sparse_v1\"}}",
+    });
+    const chunks =
+        \\"_chunks":{"body_chunks_v1":[{"_chunk_id":0,"_content":"abcdefghij","_start_char":0,"_end_char":10},{"_chunk_id":1,"_content":"klmno","_start_char":10,"_end_char":15}]}
+    ;
+    const seeded = "{\"body\":\"abcdefghijklmno\"," ++ chunks ++ ",\"_artifacts\":{\"chunk_sparse_v1\":{\"value\":[{\"chunk_id\":0,\"indices\":[1,7],\"values\":[0.5,0.25]},{\"chunk_id\":1,\"indices\":[9],\"values\":[1]}]}}}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = seeded }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), sparse.calls);
+    {
+        var view = (try db.lookup(alloc, "doc:a", .{ .fields = &.{"_artifacts"}, .include_all_fields = false, .artifact_view = .seed })).?;
+        defer view.deinit(alloc);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, view.json, .{});
+        defer parsed.deinit();
+        const vectors = parsed.value.object.get("_artifacts").?.object.get("chunk_sparse_v1").?.object.get("value").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), vectors.len);
+        try std.testing.expectEqual(@as(i64, 9), vectors[1].object.get("indices").?.array.items[0].integer);
+    }
+    try expectSeedPlanOutcome(alloc, &db, "{\"inserts\":{\"doc:a\":" ++ seeded ++ "}}", "\"name\":\"chunk_sparse_v1\",\"outcome\":\"unchanged\"");
+
+    // Partial seeding embeds the rest; a seed must name a chunk.
+    const partial = "{\"body\":\"abcdefghijklmno\"," ++ chunks ++ ",\"_artifacts\":{\"chunk_sparse_v1\":{\"value\":[{\"chunk_id\":0,\"indices\":[1],\"values\":[1]}]}}}";
+    try db.batch(.{ .writes = &.{.{ .key = "doc:b", .value = partial }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 1), sparse.calls);
+    const orphan = "{\"body\":\"abcdefghijklmno\"," ++ chunks ++ ",\"_artifacts\":{\"chunk_sparse_v1\":{\"value\":[{\"chunk_id\":5,\"indices\":[1],\"values\":[1]}]}}}";
+    if (db.batch(.{ .writes = &.{.{ .key = "doc:c", .value = orphan }}, .sync_level = .write })) |_|
+        return error.TestUnexpectedResult
+    else |err|
+        try std.testing.expect(err == error.InvalidArtifactSeed);
+
+    // `null` embeds the chunks again in the same write.
+    try db.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"body\":\"abcdefghijklmno\"," ++ chunks ++ ",\"_artifacts\":{\"chunk_sparse_v1\":null}}" }}, .sync_level = .write });
+    try db.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 3), sparse.calls);
+}
+
+fn addSeedRoundTripTestIndexes(db: *DB) !void {
+    try db.addIndex(.{
+        .name = "dv_doc",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"embedding_name\":\"body_dense_v1\"}}",
+    });
+    try db.addIndex(.{
+        .name = "dv_chunks",
+        .kind = .dense_vector,
+        .config_json = "{\"field\":\"embedding\",\"dims\":3,\"generator\":{\"kind\":\"dense_embedding\",\"source_field\":\"body\",\"chunk_name\":\"body_chunks_v1\",\"chunk_size\":8,\"chunk_overlap\":2,\"embedding_name\":\"chunk_dense_v1\"}}",
+    });
+}
+
+fn collectEmbeddingArtifactsForTest(alloc: Allocator, db: *DB, doc_key: []const u8) !std.StringArrayHashMapUnmanaged([]f32) {
+    var out = std.StringArrayHashMapUnmanaged([]f32).empty;
+    errdefer {
+        for (out.keys(), out.values()) |key, vector| {
+            alloc.free(key);
+            alloc.free(vector);
+        }
+        out.deinit(alloc);
+    }
+    for ([_][]const u8{ "embedding", "chunk" }) |family| {
+        const prefix = try internal_keys.artifactTypePrefixAlloc(alloc, doc_key, family);
+        defer alloc.free(prefix);
+        const rows = try db.core.store.scanPrefix(alloc, prefix);
+        defer docstore_mod.DocStore.freeResults(alloc, rows);
+        for (rows) |row| {
+            const header = enrichment_artifact_codec.decodeHeader(row.value) catch continue;
+            if (header.kind != .dense_embedding) continue;
+            const vector = try enrichment_artifact_codec.decodeDenseEmbeddingAlloc(alloc, row.value);
+            errdefer alloc.free(vector);
+            const key = try alloc.dupe(u8, row.key);
+            errdefer alloc.free(key);
+            try out.put(alloc, key, vector);
+        }
+    }
+    return out;
+}
+
+fn freeEmbeddingArtifactsForTest(alloc: Allocator, map: *std.StringArrayHashMapUnmanaged([]f32)) void {
+    for (map.keys(), map.values()) |key, vector| {
+        alloc.free(key);
+        alloc.free(vector);
+    }
+    map.deinit(alloc);
+}
+
+test "db artifact seed view exports outputs that import into another table without inference" {
+    const alloc = std.testing.allocator;
+    var source_tmp = try TestDirectory.init("db");
+    defer source_tmp.cleanup();
+    const source_path = source_tmp.path().ptr;
+    defer cleanupTempDir(source_path);
+    var target_tmp = try TestDirectory.init("db");
+    defer target_tmp.cleanup();
+    const target_path = target_tmp.path().ptr;
+    defer cleanupTempDir(target_path);
+
+    var source_embedder = CountingDenseEmbedder{};
+    var source = try DB.open(alloc, std.mem.span(source_path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = source_embedder.interface() } });
+    defer source.close();
+    try addSeedRoundTripTestIndexes(&source);
+    try source.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\",\"body\":\"abcdefghijklmno\"}" }}, .sync_level = .write });
+    try source.runUntilIdle();
+    try std.testing.expect(source_embedder.calls > 0);
+
+    var exported = (try source.lookup(alloc, "doc:a", .{
+        .fields = &.{ "title", "body", "_artifacts", "_chunks" },
+        .include_all_fields = false,
+        .artifact_view = .seed,
+    })).?;
+    defer exported.deinit(alloc);
+    // The seed view carries vectors and nothing descriptive or internal.
+    for ([_][]const u8{ "artifact_id", "status", "source_hash", "_parent_doc_key", "_artifact_name", "\"dims\"" }) |forbidden|
+        try std.testing.expect(std.mem.indexOf(u8, exported.json, forbidden) == null);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, exported.json, .{});
+        defer parsed.deinit();
+        const artifacts = parsed.value.object.get("_artifacts").?.object;
+        try std.testing.expectEqual(@as(usize, 3), artifacts.get("body_dense_v1").?.object.get("value").?.array.items.len);
+        try std.testing.expect(artifacts.get("chunk_dense_v1").?.object.get("value").?.array.items.len > 0);
+    }
+
+    var target_embedder = CountingDenseEmbedder{};
+    var target = try DB.open(alloc, std.mem.span(target_path), .{ .enrichment = .{ .owner_id = "worker-a", .dense_embedder = target_embedder.interface() } });
+    defer target.close();
+    try addSeedRoundTripTestIndexes(&target);
+    try target.batch(.{ .writes = &.{.{ .key = "doc:a", .value = exported.json }}, .sync_level = .write });
+    try target.runUntilIdle();
+    try std.testing.expectEqual(@as(usize, 0), target_embedder.calls);
+
+    var expected = try collectEmbeddingArtifactsForTest(alloc, &source, "doc:a");
+    defer freeEmbeddingArtifactsForTest(alloc, &expected);
+    var actual = try collectEmbeddingArtifactsForTest(alloc, &target, "doc:a");
+    defer freeEmbeddingArtifactsForTest(alloc, &actual);
+    try std.testing.expect(expected.count() > 1);
+    try std.testing.expectEqual(expected.count(), actual.count());
+    for (expected.keys(), expected.values()) |key, vector| try std.testing.expectEqualSlices(f32, vector, actual.get(key).?);
+    try std.testing.expectEqual(@as(u64, 1), target.core.index_manager.denseIndex("dv_doc").?.index.metadata.active_count);
+
+    // A second export of the imported table is identical: the round trip is
+    // stable, so resumed migrations converge.
+    var reexported = (try target.lookup(alloc, "doc:a", .{ .fields = &.{ "title", "body", "_artifacts", "_chunks" }, .include_all_fields = false, .artifact_view = .seed })).?;
+    defer reexported.deinit(alloc);
+    try std.testing.expectEqualStrings(exported.json, reexported.json);
+
+    // A `null` seed drops accepted chunk-derived vectors; the producer
+    // regenerates them through ordinary replay.
+    try target.batch(.{ .writes = &.{.{ .key = "doc:a", .value = "{\"title\":\"alpha\",\"body\":\"abcdefghijklmno\",\"_artifacts\":{\"chunk_dense_v1\":null}}" }}, .sync_level = .write });
+    try target.runUntilIdle();
+    try std.testing.expect(target_embedder.calls > 0);
+    var regenerated = try collectEmbeddingArtifactsForTest(alloc, &target, "doc:a");
+    defer freeEmbeddingArtifactsForTest(alloc, &regenerated);
+    try std.testing.expectEqual(expected.count(), regenerated.count());
+}
+
 test "db dense enrichment republishes unchanged source hash from cached artifact after index reset" {
     const alloc = std.testing.allocator;
 
@@ -112715,7 +114980,7 @@ fn testSupersededEmbeddingCompletion(sparse: bool, initial_reprocesses: usize, r
     var directory = try TestDirectory.init("late-A-generation");
     defer directory.cleanup();
     var probe = Probe{ .hold_at = initial_reprocesses + 1, .rollback = rollback, .sparse = sparse, .recreate = recreate };
-    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision } } });
+    var db = try DB.open(a, directory.path(), .{ .start_optional_runtime_workers = false, .start_index_workers = false, .enrichment = .{ .owner_id = "late-A", .inline_retry_max_attempts = 1, .worker_retry_max_attempts = 1, .dense_embedder = .{ .ptr = &probe, .dense_embed_fn = Probe.embed, .dense_embed_batch_planned_fn = Probe.planned, .capabilities_fn = Probe.caps }, .sparse_embedder = .{ .ptr = &probe, .sparse_embed_fn = Probe.embedSparse, .sparse_embed_batch_planned_fn = Probe.sparsePlanned, .cache_revision_fn = Probe.revision, .foreground_bounded = true } } });
     defer db.close();
     probe.db = &db;
     if (relational) try db.setSchemaJson(a,
@@ -113345,7 +115610,7 @@ test "db managed index repair keeps failed OCR manifests as debt" {
 
         // A subsequent successful producer publication can retire the same debt.
         try db.core.store.put(artifact_key,
-            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
+            \\{"manifest_version":1,"generation":2,"artifact_id":"empty-but-successful","source_url":"data:text/plain;base64,","source_fingerprint":"new-fingerprint","content_type":"text/plain","route_type":"text","merge_status":"converged","unit_count":0,"chunk_count":0,"ocr_failed_count":0}
         );
         completion.completed_sequence = issue.sequence;
         encodeArtifactRepairCompletionState(&encoded, completion);
@@ -125165,21 +127430,6 @@ test "db dense repair durably yields and resumes a reopenable building candidate
         try std.testing.expectEqual(@as(u64, 1), intent.build_reprocessed);
         try std.testing.expectEqual(@as(u32, 0), intent.failure_streak);
         candidate_path = try std.fmt.allocPrint(alloc, "{s}/{s}", .{ std.mem.span(path), intent.candidate_relative_path.? });
-
-        // Mutate both sides of the saved source cursor. The new key sorts
-        // before the first artifact slice and must arrive through replay; the
-        // deleted key sorts after it and may disappear from a later snapshot.
-        // Final fenced coverage must still converge without restarting the
-        // candidate from zero.
-        try db.batch(.{
-            .writes = &.{.{ .key = "doc:0", .value = "{\"title\":\"zero\",\"_embeddings\":{\"dense_idx\":[1,0,1]}}" }},
-            .sync_level = .write,
-        });
-        try db.batch(.{
-            .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"bravo-updated\",\"_embeddings\":{\"dense_idx\":[0,1,1]}}" }},
-            .sync_level = .write,
-        });
-        try db.batch(.{ .deletes = &.{"doc:d"}, .sync_level = .write });
     }
     defer alloc.free(candidate_path);
 
@@ -125204,6 +127454,67 @@ test "db dense repair durably yields and resumes a reopenable building candidate
             .ttl_cleanup = .{ .enabled = false },
         });
         defer reopened.close();
+
+        // With no source change the saved cursor resumes the same candidate.
+        const resumed = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
+        try std.testing.expect(resumed.busy and !resumed.repaired);
+        try std.testing.expectEqual(@as(u64, 1), resumed.documents_reprocessed);
+        documents_reprocessed += resumed.documents_reprocessed;
+        {
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            try std.testing.expectEqual(@as(u64, 2), state.intent.build_reprocessed);
+            try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
+        }
+
+        // Mutate both sides of the saved source cursor. The new key sorts before
+        // the scanned slices and must arrive through replay; the deleted key
+        // sorts after them. The candidate replays to the new cut and resumes
+        // there instead of restarting.
+        try reopened.batch(.{
+            .writes = &.{.{ .key = "doc:0", .value = "{\"title\":\"zero\",\"_embeddings\":{\"dense_idx\":[1,0,1]}}" }},
+            .sync_level = .write,
+        });
+        try reopened.batch(.{
+            .writes = &.{.{ .key = "doc:b", .value = "{\"title\":\"bravo-updated\",\"_embeddings\":{\"dense_idx\":[0,1,1]}}" }},
+            .sync_level = .write,
+        });
+        try reopened.batch(.{ .deletes = &.{"doc:d"}, .sync_level = .write });
+        var floor: u64 = 0;
+        {
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            floor = state.intent.build_floor_sequence;
+        }
+        for (0..8) |_| {
+            const replayed = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
+            documents_reprocessed += replayed.documents_reprocessed;
+            try std.testing.expect(replayed.busy and !replayed.repaired and !replayed.terminal);
+            var state = try reopened.loadIndexRepairEntryById(alloc, repair_id);
+            defer state.deinit(alloc);
+            try std.testing.expect(std.mem.endsWith(u8, candidate_path, state.intent.candidate_relative_path.?));
+            try std.testing.expect(state.intent.build_floor_sequence >= floor);
+            floor = state.intent.build_floor_sequence;
+            if (floor == reopened.core.nextDerivedSequence()) break;
+        } else return error.TestUnexpectedResult;
+
+        // Writes after the completed snapshot arrive through replay instead,
+        // one independently durable record per cooperative turn.
+        const LateWrites = struct {
+            fn afterSnapshot(_: *anyopaque, db: *DB, _: []const u8, _: u64) !void {
+                try db.batch(.{
+                    .writes = &.{.{ .key = "doc:e", .value = "{\"title\":\"echo\",\"_embeddings\":{\"dense_idx\":[1,0,0.5]}}" }},
+                    .sync_level = .write,
+                });
+                try db.batch(.{
+                    .writes = &.{.{ .key = "doc:f", .value = "{\"title\":\"foxtrot\",\"_embeddings\":{\"dense_idx\":[0.5,0,1]}}" }},
+                    .sync_level = .write,
+                });
+            }
+        };
+        var hook_context: u8 = 0;
+        reopened.shadow_index_repair_hook = .{ .ptr = &hook_context, .after_snapshot_build = LateWrites.afterSnapshot };
+        defer reopened.shadow_index_repair_hook = null;
         for (0..16) |_| {
             const step = try reopened.advanceIndexRepairIntent(alloc, repair_id, options);
             documents_reprocessed += step.documents_reprocessed;
@@ -125241,22 +127552,21 @@ test "db dense repair durably yields and resumes a reopenable building candidate
         try std.testing.expect(!step.terminal);
     }
     try std.testing.expect(repaired);
-    // Three source artifacts were scanned (the fourth was concurrently
-    // deleted); doc:0 arrived through replay and is intentionally not counted
-    // as snapshot-reprocessed work.
+    // Only live source rows were scanned: doc:a, doc:b and doc:c. doc:0, doc:e
+    // and doc:f arrived through replay, which is not snapshot work.
     try std.testing.expectEqual(@as(u64, 3), documents_reprocessed);
     try std.testing.expect(!try final_reopened.hasPendingIndexRepairIntents(alloc));
 
     var result = try final_reopened.search(alloc, .{
         .index_name = cfg.name,
-        .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 4 } },
-        .limit = 4,
+        .query = .{ .dense_knn = .{ .vector = &.{ 1, 0, 0 }, .k = 8 } },
+        .limit = 8,
     });
     defer result.deinit();
-    try std.testing.expectEqual(@as(u32, 4), result.total_hits);
+    try std.testing.expectEqual(@as(u32, 6), result.total_hits);
     var found_replayed_insert = false;
     for (result.hits) |hit| {
-        found_replayed_insert = found_replayed_insert or std.mem.eql(u8, hit.id, "doc:0");
+        found_replayed_insert = found_replayed_insert or std.mem.eql(u8, hit.id, "doc:f");
         try std.testing.expect(!std.mem.eql(u8, hit.id, "doc:d"));
     }
     try std.testing.expect(found_replayed_insert);
@@ -138929,7 +141239,11 @@ test "db manual text producers merge capacity without optional workers" {
     try db.addIndex(.{ .name = "ft_v1", .kind = .full_text, .config_json = "{}" });
     const runtime = db.text_merge_runtime orelse return error.TestUnexpectedResult;
     try std.testing.expect(!runtime.isStarted());
-    for (0..30) |i| {
+    // Stop at capacity, so a later request must wait for a merge.
+    var written: usize = 0;
+    while (written < 30 or db.core.index_manager.textActiveSegmentCountSnapshot("ft_v1") < 12) : (written += 1) {
+        if (written == 60) return error.TestUnexpectedResult;
+        const i = written;
         var key_buffer: [32]u8 = undefined;
         const key = try std.fmt.bufPrint(&key_buffer, "doc:{d}", .{i});
         const fields = [_]introducer_mod.TextField{.{ .field_name = "body", .text = "manual merge admission" }};
@@ -138949,7 +141263,7 @@ test "db manual text producers merge capacity without optional workers" {
     {
         // Work held by a different turn cannot be serviced by this producer.
         // Assistance must retain the bounded refusal instead of spinning.
-        var held = (try db.core.index_manager.beginTextMergeTask()) orelse return error.TestUnexpectedResult;
+        var held = (try db.core.index_manager.beginTextMergeTaskWithPressure(0, true)) orelse return error.TestUnexpectedResult;
         defer held.deinit(alloc);
         defer db.core.index_manager.cancelTextMergeTask(&held);
         try std.testing.expectError(error.TextMergeBackpressureTimeout, runtime.acquireProducerPermit("ft_v1", 6, 0));
@@ -138966,9 +141280,9 @@ test "db manual text producers merge capacity without optional workers" {
     }
     var result = try db.searchTextKernel(alloc, "ft_v1", .{
         .term = .{ .field = "body", .term = "manual" },
-    }, .{ .limit = 40 });
+    }, .{ .limit = 80 });
     defer result.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 30), result.hits.len);
+    try std.testing.expectEqual(written, result.hits.len);
 }
 
 test "db text merge stop does not deadlock against a producer's assisted fallback" {
@@ -142432,7 +144746,7 @@ test "db scan includes chunk artifacts when _chunks is requested" {
     try std.testing.expect(chunks[0].object.get("_artifact_name") == null);
 }
 
-test "db lookup does not load chunks for nested _chunks projection without explicit include-all selector" {
+test "db lookup loads chunks for a named nested _chunks projection" {
     const alloc = std.testing.allocator;
 
     var path_tmp = try TestDirectory.init("db");
@@ -142459,7 +144773,9 @@ test "db lookup does not load chunks for nested _chunks projection without expli
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.json, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("_chunks") == null);
+    const chunks = parsed.value.object.get("_chunks").?.object.get("body_chunks_v1").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), chunks.len);
+    try std.testing.expectEqualStrings("hello", chunks[0].object.get("_content").?.string);
 }
 
 test "db lookup loads chunks for _chunks.* selector and allows nested projection" {
@@ -142606,7 +144922,7 @@ test "db scan includes embedding artifacts when _embeddings is requested" {
     try std.testing.expectEqual(@as(usize, 2), vector.len);
 }
 
-test "db lookup does not load embeddings for nested _embeddings projection without explicit include-all selector" {
+test "db lookup loads embeddings for a named _embeddings projection" {
     const alloc = std.testing.allocator;
 
     var path_tmp = try TestDirectory.init("db");
@@ -142633,7 +144949,8 @@ test "db lookup does not load embeddings for nested _embeddings projection witho
 
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, result.json, .{});
     defer parsed.deinit();
-    try std.testing.expect(parsed.value.object.get("_embeddings") == null);
+    const vector = parsed.value.object.get("_embeddings").?.object.get("body_dense_v1").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), vector.len);
 }
 
 test "db lookup loads embeddings for _embeddings.* selector and allows nested projection" {
@@ -142668,14 +144985,15 @@ test "db lookup loads embeddings for _embeddings.* selector and allows nested pr
     try expectJsonNumber(vector[0], 1);
 }
 
-test "db field selection plan only enables chunk special field for explicit include-all selectors" {
-    const none = db_query_projection.buildFieldSelectionPlan(&.{"_chunks.body_chunks_v1.0._content"}, false);
-    try std.testing.expect(!none.special.all_artifacts);
-    try std.testing.expect(!none.special.all_chunks);
-    try std.testing.expect(!none.special.all_embeddings);
+test "db field selection plan hydrates each reserved field for named and include-all selectors" {
+    // A named collection (`_chunks.<name>`, `_embeddings.<index>`) loads its
+    // reserved field exactly like the include-all forms (#1791).
+    const named = db_query_projection.buildFieldSelectionPlan(&.{"_chunks.body_chunks_v1.0._content"}, false);
+    try std.testing.expect(!named.special.all_artifacts);
+    try std.testing.expect(named.special.all_chunks);
+    try std.testing.expect(!named.special.all_embeddings);
 
-    // Named artifact projections request hydration directly. The legacy
-    // chunk/embedding aliases still require their explicit include-all form.
+    // Named artifact projections request hydration directly.
     const artifacts_nested = db_query_projection.buildFieldSelectionPlan(&.{"_artifacts.body_chunks_v1.items.0.value"}, false);
     try std.testing.expect(artifacts_nested.special.all_artifacts);
     try std.testing.expect(!artifacts_nested.special.all_chunks);
@@ -142702,10 +145020,10 @@ test "db field selection plan only enables chunk special field for explicit incl
     try std.testing.expect(!all_wildcard.special.all_embeddings);
     try std.testing.expectEqual(@as(usize, 2), all_wildcard.projection.fields.len);
 
-    const embedding_none = db_query_projection.buildFieldSelectionPlan(&.{"_embeddings.body_dense_v1"}, false);
-    try std.testing.expect(!embedding_none.special.all_artifacts);
-    try std.testing.expect(!embedding_none.special.all_chunks);
-    try std.testing.expect(!embedding_none.special.all_embeddings);
+    const embedding_named = db_query_projection.buildFieldSelectionPlan(&.{"_embeddings.body_dense_v1"}, false);
+    try std.testing.expect(!embedding_named.special.all_artifacts);
+    try std.testing.expect(!embedding_named.special.all_chunks);
+    try std.testing.expect(embedding_named.special.all_embeddings);
 
     const embedding_plain = db_query_projection.buildFieldSelectionPlan(&.{"_embeddings"}, false);
     try std.testing.expect(!embedding_plain.special.all_artifacts);
@@ -154013,9 +156331,14 @@ test "source vector table retains artifacts after dropping last consumer and reb
     const relative = (try db.core.index_manager.captureActiveIndexRootPointer("replacement")) orelse return error.TestUnexpectedResult;
     defer alloc.free(relative);
     const candidate_root = std.fs.path.dirname(std.fs.path.dirname(relative).?).?;
-    const map_root = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
-    defer alloc.free(map_root);
-    var map = try @import("../vector_block_store.zig").Store.openReadOnlyWithBlocks(alloc, db.core.index_manager.vector_block_storage.?, map_root);
+    const candidate_map = try std.fmt.allocPrint(alloc, "{s}/{s}/vector-blocks", .{ std.mem.span(path), candidate_root });
+    defer alloc.free(candidate_map);
+    const block_storage = db.core.index_manager.vector_block_storage.?;
+    const block_store = @import("../vector_block_store.zig").Store;
+    try std.testing.expectError(error.MissingVectorBlockManifest, block_store.openReadOnlyWithBlocks(alloc, block_storage, candidate_map));
+    const table_map = try std.fmt.allocPrint(alloc, "{s}/vector-blocks", .{std.mem.span(path)});
+    defer alloc.free(table_map);
+    var map = try block_store.openReadOnlyWithBlocks(alloc, block_storage, table_map);
     defer map.deinit();
     try std.testing.expectEqual(.artifact_reference, map.baseEncoding());
 }
@@ -160776,8 +163099,8 @@ test "lite bounded reader integration publishes full text mappings through db" {
         const payload: [40 * 1024]u8 = @splat('x');
         const fields = [_]@import("../../introducer.zig").TypedFieldValue{.{ .field_name = "large", .value_type = .bytes_val, .value = .{ .bytes_val = &payload } }};
         _ = try db.core.index_manager.indexTextKernelDocuments("text", &.{
-            .{ .id = "kernel-c", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 3 },
-            .{ .id = "kernel-d", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 4 },
+            .{ .id = "kernel-c", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 3, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 0) },
+            .{ .id = "kernel-d", .stored_data = "{}", .text_fields = &.{}, .typed_fields = &fields, .doc_ordinal = 4, .doc_version = try persistent_mod.DocVersion.of(1 << 20, 1) },
         });
         const snapshot = entry.persistent.acquireSnapshot();
         defer snapshot.release();
@@ -164681,7 +167004,7 @@ test "analyzed contributions workload survives reordered sparse updates and comp
         defer read.abort();
         const schema_storage = @import("../schema.zig");
         const encoded = try read.get(schema_storage.schema_key);
-        try std.testing.expectEqual(@as(u32, 25), std.mem.readInt(u32, encoded[4..8], .little));
+        try std.testing.expectEqual(schema_storage.storage_format_version, std.mem.readInt(u32, encoded[4..8], .little));
         for (seeds) |seed| {
             const physical = try internal_keys.documentKeyAlloc(a, seed.key);
             defer a.free(physical);
@@ -166478,7 +168801,8 @@ test "privacy ordered apply preflight defers contended readers and preserves rep
     {
         db.core.lockApplyShared();
         defer db.core.unlockApplyShared();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(entry));
+        // Replay inspection is read-only and shares with readers; mutation does not.
+        try std.testing.expect(!try db.orderedMutationAlreadyApplied(entry));
         try std.testing.expectError(error.WriterLocked, db.tryLockApplyForPortableRuntime());
         try std.testing.expectError(error.WriterLocked, db.applyOrderedCommittedMutation(.{ .writes = &.{.{ .key = "doc", .value = "{}" }} }, entry, true));
     }
@@ -166487,7 +168811,7 @@ test "privacy ordered apply preflight defers contended readers and preserves rep
     {
         db.core.lockApplyExclusive();
         defer db.core.unlockApplyExclusive();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(entry));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.orderedMutationAlreadyApplied(entry));
     }
     try std.testing.expect(try db.orderedMutationAlreadyApplied(entry));
     try std.testing.expect(!try db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 2 }));
@@ -166508,7 +168832,7 @@ test "privacy readiness metadata writes share primary admission and release on c
     {
         var write = try store.beginWriteTxn();
         errdefer write.abort();
-        try std.testing.expectError(error.WriterLocked, db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 1 }));
+        try std.testing.expectError(error.RaftApplyWriterUnavailable, db.orderedMutationAlreadyApplied(.{ .term = 1, .index = 1 }));
         try write.put("readiness-admission", "committed");
         try write.commit();
     }

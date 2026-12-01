@@ -294,6 +294,8 @@ pub const Entry = struct {
     /// process's own in-memory bookkeeping, never the real kernel lock a
     /// foreign process's own attempt still has to contend with.
     blocking_shared_count: usize = 0,
+    /// Finish yielding the old writer's kernel lock after its live grants exit.
+    writer_handoff_pending: bool = false,
     /// When `state` last transitioned, or was last confirmed still wanted
     /// by the fairness probe in `maybeReleaseAssumeLocked`. Read from the
     /// caller's own `io`'s clock at call time, not a stored one, since
@@ -1041,17 +1043,18 @@ fn releaseOn(entry: *Entry, io: Io, mode: Mode, blocks_exclusive: bool) void {
             .exclusive => {
                 std.debug.assert(entry.exclusive_count != 0);
                 entry.exclusive_count -= 1;
-                if (entry.exclusive_count == 0 and entry.shared_count != 0 and entry.state == .exclusive) {
-                    // Atomic, no release window: lets a foreign shared
-                    // reader in without the probe dance below, and
-                    // without ever leaving the fd briefly unlocked.
-                    if (entry.fd) |fd| fd.downgradeLock(io) catch {};
-                    entry.state = .shared;
-                }
             },
         }
         debugRemoveAcquire(entry, mode);
-        if (entry.shared_count == 0 and entry.exclusive_count == 0) maybeReleaseAssumeLocked(entry, io);
+        if (entry.writer_handoff_pending) {
+            finishWriterHandoffLocked(entry, io);
+        } else if (entry.exclusive_count == 0) {
+            if (entry.shared_count == 0) {
+                maybeReleaseAssumeLocked(entry, io);
+            } else if (mode == .exclusive) {
+                downgradeForReadersLocked(entry, io);
+            }
+        }
     }
     unrefAndMaybeDestroy(entry, io);
 }
@@ -1135,11 +1138,50 @@ fn maybeReleaseAssumeLocked(entry: *Entry, io: Io) void {
 pub fn cedeParked(entry: *Entry, io: Io) void {
     entry.mutex.lockUncancelable(io);
     defer entry.mutex.unlock(io);
+    cedeParkedLocked(entry, io);
+}
+
+fn cedeParkedLocked(entry: *Entry, io: Io) void {
     if (entry.shared_count != 0 or entry.exclusive_count != 0 or entry.state == .none) return;
     const fd = entry.fd orelse return;
     fd.unlock(io);
     entry.state = .none;
     entry.last_transition_ns = Io.Clock.awake.now(io).nanoseconds;
+}
+
+fn downgradeForReadersLocked(entry: *Entry, io: Io) void {
+    if (entry.state != .exclusive) return;
+    const fd = entry.fd orelse return;
+    fd.downgradeLock(io) catch return;
+    entry.state = .shared;
+}
+
+fn finishWriterHandoffLocked(entry: *Entry, io: Io) void {
+    if (entry.exclusive_count != 0) return;
+    if (entry.shared_count != 0) {
+        downgradeForReadersLocked(entry, io);
+        return;
+    }
+    cedeParkedLocked(entry, io);
+    entry.writer_handoff_pending = false;
+}
+
+/// The next writer can need a shared data-file fence before it can return
+/// its writer lease. Never park an exclusive flock across that handoff.
+pub fn cedeForWriterHandoff(entry: *Entry, io: Io) void {
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    entry.writer_handoff_pending = true;
+    finishWriterHandoffLocked(entry, io);
+}
+
+/// `cedeParked` once the lock has been parked for a fairness quantum. The
+/// release-time probe never runs in a process that has gone idle, so its
+/// background turn bounds how long a foreign process can be kept out.
+pub fn cedeIdle(entry: *Entry, io: Io) void {
+    entry.mutex.lockUncancelable(io);
+    defer entry.mutex.unlock(io);
+    if (Io.Clock.awake.now(io).nanoseconds - entry.last_transition_ns >= fairness_quantum_ns) cedeParkedLocked(entry, io);
 }
 
 fn ensureFd(entry: *Entry, io: Io) !Io.File {
@@ -1164,6 +1206,35 @@ test "inode_lock separates equal inodes on different devices" {
     defer unref(again, io);
     try std.testing.expect(first != second);
     try std.testing.expect(first == again);
+}
+
+test "an idle process cedes its parked lock after the fairness quantum" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const path = try std.fmt.allocPrint(std.testing.allocator, ".zig-cache/tmp/{s}/idle-cede.data", .{tmp.sub_path});
+    defer std.testing.allocator.free(path);
+    // A second descriptor conflicts exactly as another process's would.
+    const foreign = try Io.Dir.cwd().createFile(io, path, .{ .read = true });
+    defer foreign.close(io);
+    const entry = try openIdentity(io, path, try file_identity.nativeFileIdentity(foreign.handle));
+    defer unref(entry, io);
+
+    const held = try acquire(entry, io, .exclusive, false, false, "test");
+    entry.last_transition_ns -= fairness_quantum_ns;
+    cedeIdle(entry, io);
+    try std.testing.expect(!try foreign.tryLock(io, .shared)); // Still in use.
+    entry.last_transition_ns = Io.Clock.awake.now(io).nanoseconds;
+    held.release(io);
+    cedeIdle(entry, io);
+    try std.testing.expect(!try foreign.tryLock(io, .shared)); // Parked, not yet idle.
+    entry.last_transition_ns -= fairness_quantum_ns;
+    cedeIdle(entry, io);
+    try std.testing.expect(try foreign.tryLock(io, .shared));
+    try std.testing.expectError(error.WouldBlock, acquire(entry, io, .exclusive, false, false, "test"));
+    foreign.unlock(io);
+    const again = try acquire(entry, io, .exclusive, false, false, "test");
+    again.release(io);
 }
 
 test "ensureRegion opens the shared lock region once and shares it across references" {

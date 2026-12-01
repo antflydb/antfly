@@ -886,12 +886,24 @@ pub const Store = struct {
     };
 
     pub fn beginStreamingBlock(self: *Store, generation: u64, sequence: u64, shard: u32, shards: u32, encoding: Encoding) !StreamingBlock {
+        return self.beginStreamingBlockWithCacheIntent(generation, sequence, shard, shards, encoding, .cold_sequential);
+    }
+
+    fn beginStreamingBlockWithCacheIntent(
+        self: *Store,
+        generation: u64,
+        sequence: u64,
+        shard: u32,
+        shards: u32,
+        encoding: Encoding,
+        cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+    ) !StreamingBlock {
         if (self.poisoned) return error.VectorBlockStoreRequiresReopen;
         const path = try self.blockPathAlloc(generation, shard);
         defer self.alloc.free(path);
         var sink = try self.storage.beginAtomicWrite(self.alloc, path);
         errdefer sink.abort();
-        sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else .cold_sequential);
+        sink.setCacheIntent(if (warmVectorWritePolicy("all")) .normal else cache_intent);
         var writer = try vector_block.StreamingWriter.init(self.alloc, &sink, generation, shard, shards, sequence, encoding);
         writer.cluster_projections = @import("dense_perf_experiments.zig").enabled("ANTFLY_EXPERIMENT_PROJECTION_CLUSTERING");
         return .{ .sink = sink, .writer = writer };
@@ -2580,6 +2592,16 @@ pub const Opened = struct {
         spool_buffer_bytes: usize,
         cancellation: CancellationToken,
     ) !?StagedBaseBuild {
+        return self.stageDeltasToBaseWithCacheIntent(target_shard_count, spool_buffer_bytes, cancellation, .cold_sequential);
+    }
+
+    pub fn stageDeltasToBaseWithCacheIntent(
+        self: *Opened,
+        target_shard_count: u32,
+        spool_buffer_bytes: usize,
+        cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
+    ) !?StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (target_shard_count == 0 or target_shard_count > vector_manifest.max_shards or
             !std.math.isPowerOfTwo(target_shard_count) or spool_buffer_bytes == 0)
@@ -2588,7 +2610,7 @@ pub const Opened = struct {
         }
         try cancellation.check();
         if (target_shard_count != manifest.shard_count) {
-            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation);
+            return try self.stageDeltasToReshardedBase(target_shard_count, spool_buffer_bytes, cancellation, output_cache_intent);
         }
         const shard_count: usize = @intCast(manifest.shard_count);
         if (!self.store.wal_has_mutations and manifest.segments.len == baseSegmentCount(manifest)) return null;
@@ -2626,12 +2648,13 @@ pub const Opened = struct {
             var merge = try CompactionMerge.init(self, shard, wal_by_shard[shard].items, generation);
             defer merge.deinit();
 
-            var output = try self.store.beginStreamingBlock(
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 manifest.shard_count,
                 encoding,
+                output_cache_intent,
             );
             defer output.deinit();
             var records: usize = 0;
@@ -2670,6 +2693,7 @@ pub const Opened = struct {
         target_shard_count: u32,
         spool_buffer_bytes: usize,
         cancellation: CancellationToken,
+        output_cache_intent: lsm_backend.storage_io.AtomicWriteCacheIntent,
     ) !StagedBaseBuild {
         const manifest = self.store.manifest orelse return error.MissingVectorBlockManifest;
         if (builtin.is_test) _ = test_native_base_build_attempts.fetchAdd(1, .monotonic);
@@ -2871,12 +2895,13 @@ pub const Opened = struct {
             var entries = try parseSpoolEntries(self.store.alloc, spool_bytes, encoding);
             defer entries.deinit(self.store.alloc);
             std.mem.sortUnstable(SpoolEntry, entries.items, {}, SpoolEntry.lessThan);
-            var output = try self.store.beginStreamingBlock(
+            var output = try self.store.beginStreamingBlockWithCacheIntent(
                 generation,
                 self.store.covered_source_sequence,
                 @intCast(shard),
                 target_shard_count,
                 encoding,
+                output_cache_intent,
             );
             defer output.deinit();
             const writer = &output.writer.page;

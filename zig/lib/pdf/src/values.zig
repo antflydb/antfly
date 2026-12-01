@@ -376,6 +376,21 @@ pub const PatternRun = struct {
     }
 };
 
+pub const RuledGridShape = struct {
+    rows: usize,
+    columns: usize,
+    // Bounds of the rule pixels, normalized to PDF's bottom-left coordinate system.
+    bounds: PageBox,
+
+    pub fn placedBounds(self: RuledGridShape, image: PageBox) PageBox {
+        const w = image.max_x - image.min_x;
+        const h = image.max_y - image.min_y;
+        return .{ .min_x = image.min_x + self.bounds.min_x * w, .max_x = image.min_x + self.bounds.max_x * w, .min_y = image.min_y + self.bounds.min_y * h, .max_y = image.min_y + self.bounds.max_y * h };
+    }
+};
+
+pub const EmptyRuledGrid = struct { shape: RuledGridShape, image_box: PageBox, text_chars: usize };
+
 pub const PageBox = struct {
     min_x: f64,
     min_y: f64,
@@ -551,8 +566,39 @@ pub const RenderedPagePng = struct {
     quality: RenderQuality = .native,
     diagnostics: ?PageRenderDiagnostics = null,
 
+    pub fn intoEncoded(self: @This()) RenderedPageImage {
+        return .{ .encoded = self.png, .width = self.width, .height = self.height, .requested_dpi = self.requested_dpi, .effective_dpi = self.effective_dpi, .quality = self.quality, .diagnostics = self.diagnostics };
+    }
+
     pub fn deinit(self: *RenderedPagePng, alloc: Allocator) void {
         alloc.free(self.png);
+        self.* = undefined;
+    }
+};
+
+pub const RenderedPageImage = struct {
+    pub const MimeType = enum { png, webp };
+
+    encoded: []u8,
+    mime_type: MimeType = .png,
+    resized_for_output: bool = false,
+
+    requested_dpi: u16,
+    effective_dpi: u16,
+    width: u32,
+    height: u32,
+    quality: RenderQuality = .native,
+    diagnostics: ?PageRenderDiagnostics = null,
+
+    pub fn mime(self: @This()) []const u8 {
+        return switch (self.mime_type) {
+            .png => "image/png",
+            .webp => "image/webp",
+        };
+    }
+
+    pub fn deinit(self: *RenderedPageImage, alloc: Allocator) void {
+        alloc.free(self.encoded);
         self.* = undefined;
     }
 };
@@ -636,6 +682,12 @@ pub const RenderProfile = enum {
 pub const RenderResolutionPolicy = enum { requested_dpi, model_input };
 
 pub const PageRenderRequest = struct {
+    pub const Codecs = enum { png, adaptive, webp };
+
+    /// Explicitly negotiated for encoded OCR. The default keeps PNG-only callers compatible.
+    codecs: Codecs = .png,
+    /// Borrowed for this synchronous batch. A collision only changes trial order.
+    codec_hint: ?*u32 = null,
     page_number: usize,
     sampling: ImageSamplingPolicy = .auto,
     requested_dpi: u16 = 150,
@@ -693,7 +745,9 @@ pub const RenderScratchGrowth = struct {
 
 pub const PageRenderResult = struct {
     page_number: usize,
-    rendered: ?RenderedPagePng = null,
+    /// Effective encoded ceiling for this page, including failed attempts.
+    max_output_bytes: ?usize = null,
+    rendered: ?RenderedPageImage = null,
     failure: ?anyerror = null,
     /// Wall-clock time spent inside the page worker's render operation. This
     /// excludes wave preparation, admission, and start-gate wait time.

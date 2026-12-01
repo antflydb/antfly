@@ -4136,6 +4136,7 @@ pub const Runtime = struct {
         }
         var transport = try protocol.Owner.init(a, http.io, binding.view(), bytes);
         defer transport.deinit();
+        transport.retry_after_ms = self.retry_after_ms;
         var response = http.requestToWriter(.POST, url, .{
             .headers = headers[0..count],
             .remaining_timeout_header = "X-Antfly-Inference-Timeout-Ms",
@@ -5171,6 +5172,7 @@ pub const Runtime = struct {
             },
             .{
                 .credential_manager = self.googleCredentialManager(),
+                .max_encoded_bytes_per_attachment = request.max_encoded_bytes_per_attachment,
                 .resolved_audio = if (request.media.len == 1) request.media[0].bytes else null,
                 .resolved_audio_content_type = if (request.media.len == 1) request.media[0].mime_type else null,
                 .source_table = self.execution.routing.source_table,
@@ -10925,6 +10927,7 @@ test "index document checkpoint producer uses duplex remote execution with table
                 try ctx.setHeader("Retry-After", "17");
                 return ctx.status(503).json(.{ .@"error" = "SERVICE_UNAVAILABLE", .reason = "inference_admission", .retryable = true });
             }
+            if (rejection == 429) try ctx.setHeader("Retry-After", "23");
             if (rejection != 0) return ctx.status(rejection).text("document execution rejected");
             try std.testing.expectEqualStrings("source_table", ctx.header("X-Antfly-Source-Table").?);
             try std.testing.expectEqualStrings("agent", ctx.header("X-Antfly-Document-Model").?);
@@ -11002,6 +11005,10 @@ test "index document checkpoint producer uses duplex remote execution with table
     peer.reject_status.store(405, .release);
     try std.testing.expectError(error.DocumentStorageNotConfigured, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, null), delay);
+    peer.reject_status.store(429, .release);
+    try std.testing.expectError(error.InferenceUpstreamRateLimited, producer.produce(a, request));
+    try std.testing.expectEqual(@as(?u64, 23_000), delay);
+    delay = null;
     peer.reject_status.store(503, .release);
     try std.testing.expectError(error.InferenceCapacityUnavailable, producer.produce(a, request));
     try std.testing.expectEqual(@as(?u64, 17000), delay);
@@ -11017,7 +11024,7 @@ test "index document checkpoint producer uses duplex remote execution with table
     const replay = try producer.produce(a, request);
     defer a.free(replay);
     try std.testing.expectEqualStrings("remote page", replay);
-    try std.testing.expectEqual(@as(usize, 6), peer.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 7), peer.calls.load(.acquire));
 }
 
 test "index document checkpoint producer preserves source part prompt and locator precedence" {

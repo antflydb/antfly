@@ -15,7 +15,6 @@
 
 const server_group_metadata = @import("../storage/server_group_metadata.zig");
 const server_coordinated_ttl = @import("../storage/server_coordinated_ttl.zig");
-const replication_ingress = @import("antfly_local_sources").storage_db_replication_ingress;
 const hot_standby_publisher_adapter = @import("../storage/hot_standby/db_commit.zig");
 const std = @import("std");
 const store_report_update = @import("../metadata/store_report_update.zig");
@@ -389,6 +388,34 @@ const DataRaftMutationDiscovery = enum {
         return self == .catalog;
     }
 };
+
+/// Reports the `seeds` outcomes of an applied seed preparation packet to the
+/// write's process-local sink (#1791). Best effort: a malformed packet or an
+/// allocation failure only omits the report, never the committed write.
+fn reportPreparedSeedOutcomes(alloc: std.mem.Allocator, sink: ?antfly.db.types.SeedReportSink, packet_json: ?[]const u8) void {
+    const receiver = sink orelse return;
+    const packet = packet_json orelse return;
+    reportSeedsMember(alloc, receiver, packet);
+}
+
+/// Relays the `seeds` member of a forwarded leader's batch response.
+fn reportForwardedSeedOutcomes(alloc: std.mem.Allocator, sink: ?antfly.db.types.SeedReportSink, body: []const u8) void {
+    const receiver = sink orelse return;
+    if (std.mem.indexOf(u8, body, "\"seeds\"") == null) return;
+    reportSeedsMember(alloc, receiver, body);
+}
+
+fn reportSeedsMember(alloc: std.mem.Allocator, receiver: antfly.db.types.SeedReportSink, json: []const u8) void {
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const Seeds = struct { seeds: ?std.json.Value = null };
+    const parsed = std.json.parseFromSliceLeaky(Seeds, a, json, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch return;
+    const seeds = parsed.seeds orelse return;
+    if (seeds != .array) return;
+    const encoded = std.json.Stringify.valueAlloc(a, seeds, .{}) catch return;
+    receiver.report(receiver.ptr, encoded);
+}
 
 const DataRaftBatchRoute = struct {
     admission_deadline_ns: ?u64 = null,
@@ -1398,8 +1425,22 @@ const RaftTableApplyStateMachine = struct {
         SourceCheckpointConflict,
         SourceTransactionIdentityConflict,
         SourceAlreadyCommitted,
+        // Artifact seeds (#1791) are validated against the committed catalog
+        // and stored outputs in deterministic apply; a rejection advances the
+        // entry on every replica alike.
+        InvalidArtifactSeed,
+        UnknownArtifactSeed,
+        ArtifactSeedNotAccepted,
+        ArtifactSeedDocumentNotFound,
+        ArtifactSeedSourceBindingRequired,
+        ArtifactSeedConflict,
+        ArtifactSeedMissing,
+        ArtifactSeedSourceMismatch,
 
         fn fromError(err: anyerror) ?ExpectedApplyFailure {
+            inline for (@typeInfo(@import("antfly_local_sources").storage_db_artifact_seeds.Error).error_set.error_names.?) |field| {
+                if (err == @field(@import("antfly_local_sources").storage_db_artifact_seeds.Error, field)) return @field(ExpectedApplyFailure, field);
+            }
             inline for (@typeInfo(@import("antfly_local_sources").storage_db_online_source_contract.Rejection).error_set.error_names.?) |field| {
                 if (err == @field(@import("antfly_local_sources").storage_db_online_source_contract.Rejection, field)) return @field(ExpectedApplyFailure, field);
             }
@@ -1474,6 +1515,9 @@ const RaftTableApplyStateMachine = struct {
         }
 
         fn toError(self: ExpectedApplyFailure) anyerror {
+            inline for (@typeInfo(@import("antfly_local_sources").storage_db_artifact_seeds.Error).error_set.error_names.?) |name| {
+                if (self == @field(ExpectedApplyFailure, name)) return @field(@import("antfly_local_sources").storage_db_artifact_seeds.Error, name);
+            }
             inline for (@typeInfo(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection).error_set.error_names.?) |name| {
                 if (self == @field(ExpectedApplyFailure, name)) return @field(@import("antfly_local_sources").storage_pessimistic_lock_control.Rejection, name);
             }
@@ -16482,6 +16526,56 @@ pub const DataServer = struct {
         return legacy_req;
     }
 
+    fn hasExplicitSeedMembers(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
+        const local = @import("antfly_local_sources");
+        for (req.writes) |write| if (try local.storage_db_artifact_seeds.documentHasSeedMember(alloc, write.value)) return true;
+        for (req.transforms) |transform| for (transform.operations) |operation| {
+            const reserved = (local.storage_db_transform.reservedProjectionPath(operation.path) catch null) orelse continue;
+            if (reserved.field == .artifacts or reserved.field == .chunks or reserved.field == .seed_conflict) return true;
+        };
+        return false;
+    }
+
+    pub fn seedPreparationEligible(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !bool {
+        return seedPreparationCandidate(req) and try hasExplicitSeedMembers(alloc, req);
+    }
+
+    /// The request shapes a leader may prepare seeds for. Seeds that come only
+    /// from enrichment field mappings need the table's mapping signal too
+    /// (`ProvisionedKernelOwnerSource.hasSeedMappings`).
+    pub fn seedPreparationCandidate(req: antfly.db.types.BatchRequest) bool {
+        if (req.prepared_enrichments_json != null or req.commit_requires == .direct_enrichments) return false;
+        if (req.writes.len == 0 and req.transforms.len == 0) return false;
+        // The trigger proof signs the encoded body, packet included
+        // (`trigger_native_admission.scope`): nothing may join it afterwards.
+        if (req.trigger_receipts.len != 0) return false;
+        // A packet's guards can fail at apply. `propose` acknowledges before
+        // that, so the write would be dropped with no one left to retry it.
+        if (req.sync_level == .propose) return false;
+        if (req.transaction) |control| switch (control) {
+            // Source-pipeline and publication-capture votes bind digests of
+            // their exact intent; they keep apply-time acceptance.
+            .prepare => |prepare| if (prepare.replication_source_permit != null or prepare.publication_capture != null or
+                prepare.source_purpose != null or prepare.source_scope != null or prepare.source_checkpoint != null) return false,
+            else => return false,
+        };
+        return true;
+    }
+
+    /// A table without a resident owner here keeps apply-time acceptance:
+    /// leader preparation is an optimization, never a write's requirement.
+    fn seedMappingsSignal(self: *DataServer, group_id: u64, table_name: []const u8) bool {
+        const owner_source = self.ensureKernelOwnerSource() catch return false;
+        return owner_source.hasSeedMappings(group_id, table_name) catch false;
+    }
+
+    /// Whether the proposal carries a leader's seed preparation. Packet
+    /// members are top-level JSON keys; document bytes inside it are escaped.
+    fn carriesSeedPreparation(req: antfly.db.types.BatchRequest) bool {
+        const json = req.prepared_enrichments_json orelse return false;
+        return @import("antfly_local_sources").storage_db_artifact_seeds.seedsPacket(json);
+    }
+
     fn preferredRaftBatchProtocolVersion(req: antfly.db.types.BatchRequest, minimum: u16, active: u16, probe_after_ns: u64, now_ns: u64) u16 {
         // Establish a command's mandatory floor first. An optional v27 probe
         // must not reject a v23 command that a mixed v26/v27 group can admit.
@@ -16527,6 +16621,8 @@ pub const DataServer = struct {
     pub fn requiredRaftBatchProtocolVersion(alloc: std.mem.Allocator, req: antfly.db.types.BatchRequest) !u16 {
         const forwarding = @import("../api/internal_batch_forwarding.zig");
         var required = try baseRequiredRaftBatchProtocolVersion(alloc, req);
+        if (carriesSeedPreparation(req) or antfly.db.types.requiresCatalogEffectProtocol(req, @import("antfly_local_sources").storage_db_artifact_inventory.artifact_seed_protocol) or try hasExplicitSeedMembers(alloc, req))
+            required = @max(required, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
         if (forwarding.graphTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.externalTransactionProtocol(req)) |version| required = @max(required, version);
         if (forwarding.retirementControlProtocol(req)) |version| required = @max(required, version);
@@ -18112,6 +18208,46 @@ pub const DataServer = struct {
         }
     }
 
+    /// One proposal's leader seed preparation (#1791).
+    const SeedPreparationAttempt = struct {
+        /// Cleared for the last attempt, which accepts the seeds at apply.
+        allowed: bool = true,
+        /// This server started preparing the write as its leader.
+        started: bool = false,
+        /// The preparation itself is running: nothing has been proposed.
+        preparing: bool = false,
+        /// The attempt's leader deadline, kept across retries.
+        deadline_ns: ?u64 = null,
+
+        /// A seed packet binds the state it was prepared against, so another
+        /// write or a catalog change can invalidate it before it applies.
+        /// Nothing was written: these are definite rejections.
+        fn raced(err: anyerror) bool {
+            return switch (err) {
+                error.VersionConflict,
+                error.PreparedGenerationChanged,
+                error.PreparedReadSetChanged,
+                error.PreparedSchemaChanged,
+                error.ArtifactCatalogDrift,
+                error.EnrichmentSourceChanged,
+                => true,
+                else => false,
+            };
+        }
+
+        /// The owner cannot prepare now (a catalog publication or reopen is in
+        /// progress). Replicas accept the seeds at apply instead.
+        fn unavailable(err: anyerror) bool {
+            const abi = @import("antfly_runtime_abi").error_abi;
+            const code = abi.statusFromError(err).code;
+            return code == @backingInt(abi.Code.retryable) or code == @backingInt(abi.Code.unavailable);
+        }
+    };
+
+    /// Leader seed preparation is an optimization, never a precondition of the
+    /// write: a write whose preparation lost a race is prepared again, then
+    /// proposed without a packet so its seeds are accepted at apply. A
+    /// conflict the request itself asked for repeats there and is reported.
     fn proposeRaftBatchGroupWithLeaderWait(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -18121,10 +18257,43 @@ pub const DataServer = struct {
         route: DataRaftBatchRoute,
         leader_wait_ns: u64,
     ) !void {
+        const max_seed_preparations = 2;
+        var attempts: usize = 0;
+        var can_prepare = true;
+        // The first attempt reads the clock only after its admission checks.
+        var deadline_ns: ?u64 = null;
+        while (true) : (attempts += 1) {
+            var seeds: SeedPreparationAttempt = .{ .allowed = can_prepare and attempts < max_seed_preparations };
+            const remaining_ns = if (deadline_ns) |deadline| deadline -| self.dataRaftMonotonicNs() else leader_wait_ns;
+            return self.proposeRaftBatchGroupAttempt(alloc, group_id, table_name, incoming_req, route, remaining_ns, &seeds) catch |err| {
+                const unavailable = seeds.preparing and SeedPreparationAttempt.unavailable(err);
+                if (unavailable) can_prepare = false;
+                if (!unavailable and (!seeds.started or !SeedPreparationAttempt.raced(err))) return err;
+                try ensureDataRaftBatchRouteActive(route);
+                deadline_ns = seeds.deadline_ns;
+                continue;
+            };
+        }
+    }
+
+    fn proposeRaftBatchGroupAttempt(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        group_id: u64,
+        table_name: []const u8,
+        incoming_req: antfly.db.types.BatchRequest,
+        route: DataRaftBatchRoute,
+        leader_wait_ns: u64,
+        seeds: *SeedPreparationAttempt,
+    ) !void {
         var req = incoming_req;
         const source_permit = req.replicationSourcePermit();
         var prepared_json: ?[]u8 = null;
         defer if (prepared_json) |bytes| alloc.free(bytes);
+        // Leader seed preparation (#1791) for explicit seeds, or for any
+        // document write to a table whose enrichments map fields to seeds.
+        // Decided once, on the preflighted leader.
+        var seed_preparation: ?bool = null;
         try @import("../api/sql/execution/graph_vote.zig").require(alloc, self.write_source.catalog, table_name, req, platform_time.monotonicNs() +| leader_wait_ns);
         try @import("antfly_local_sources").storage_db_artifact_publication.validateRequest(alloc, req);
         try @import("antfly_local_sources").storage_db_artifact_publication_transport.validateBatchRequest(req);
@@ -18175,6 +18344,7 @@ pub const DataServer = struct {
         var required_protocol_version = minimum_protocol_version;
         if (minimum_protocol_version > data_raft_batch.protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
         const deadline_ns = @min(route.admission_deadline_ns orelse std.math.maxInt(u64), self.dataRaftMonotonicNs() +| leader_wait_ns);
+        seeds.deadline_ns = deadline_ns;
         const completion_command = @import("antfly_local_sources").api_internal_batch.requiresCompletionProtocol(req);
         if (completion_command) {
             if (!linked_storage or req.restore_staging_scope != null or route.initial_child_bootstrap != null) return error.ChangefeedCapabilityUnsupported;
@@ -18335,6 +18505,13 @@ pub const DataServer = struct {
                 }
                 const activation_entry = try self.dataRaftProtocolActivationEntry(group_id);
                 required_protocol_version = preferredRaftBatchProtocolVersion(req, minimum_protocol_version, activation_entry.protocol_version.load(.acquire), activation_entry.revision_probe_after_ns.load(.acquire), self.dataRaftMonotonicNs());
+                // Leader seed preparation is an optional upgrade: without it
+                // every replica accepts the seeds at apply, as before.
+                if (comptime linked_storage) {
+                    if (seed_preparation == null) seed_preparation = seeds.allowed and (try seedPreparationEligible(alloc, req) or (seedPreparationCandidate(req) and seedMappingsSignal(self, group_id, table_name)));
+                    if (seed_preparation.?)
+                        required_protocol_version = @max(required_protocol_version, @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version);
+                }
                 protocol_activation_entry = activation_entry;
                 if (activation_entry.protocol_version.load(.acquire) >= required_protocol_version) {
                     protocol_preflight.activatable_version = activation_entry.protocol_version.load(.acquire);
@@ -18448,6 +18625,30 @@ pub const DataServer = struct {
                     try ensureDataRaftBatchRouteActive(route);
                     if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
                 }
+                // Leader seed preparation (#1791): accept the write's seeds once,
+                // here, without inference, and propose the accepted output.
+                // Only when every applying peer decodes the packet; otherwise
+                // replicas keep accepting the seeds at apply.
+                if (comptime linked_storage) if (seed_preparation orelse false) if (req.prepared_enrichments_json == null) if (protocol_activation_entry) |activation| {
+                    const seed_version = @import("../common/data_raft_protocol.zig").batch_seed_preparation_protocol_version;
+                    if (activation.protocol_version.load(.acquire) >= seed_version or protocol_preflight.activatable_version >= seed_version or activation.pending_version.load(.acquire) >= seed_version) {
+                        if (batchMutatesDocuments(req)) req.document_version_scheme = .revision_v1;
+                        if (protocol_activation_lock_owned) {
+                            activation.activation_mutex.unlock();
+                            protocol_activation_lock_owned = false;
+                        }
+                        const remaining_ns = deadline_ns -| self.dataRaftMonotonicNs();
+                        if (remaining_ns == 0) return error.LeaderUnavailable;
+                        const native_deadline_ns = platform_time.monotonicNs() +| remaining_ns;
+                        seeds.started = true;
+                        seeds.preparing = true;
+                        prepared_json = try (try self.ensureKernelOwnerSource()).prepareEnrichments(alloc, group_id, table_name, req, native_deadline_ns, if (route.cancellation) |signal| signal.token() else route.visibility_cancellation);
+                        seeds.preparing = false;
+                        req.prepared_enrichments_json = prepared_json;
+                        try ensureDataRaftBatchRouteActive(route);
+                        if (self.dataRaftMonotonicNs() >= deadline_ns) return error.LeaderUnavailable;
+                    }
+                };
                 const admission_source = if (self.data_raft_apply) |apply_sm| &apply_sm.write_source else &self.write_source;
                 if (req.restore_staging_scope) |scope| {
                     if (comptime linked_storage) {
@@ -18622,6 +18823,7 @@ pub const DataServer = struct {
                             }
                         }
                         if (active_protocol_version < minimum_protocol_version) {
+                            if (minimum_protocol_version == protocol.batch_seed_preparation_protocol_version) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("antfly_local_sources").api_internal_batch.requiresDocumentVersionsEnvelope(req)) return error.UnsupportedRaftBatchProtocolVersion;
                             if (@import("../api/internal_batch_forwarding.zig").graphTransactionProtocol(req) != null) return error.UnsupportedRaftBatchProtocolVersion;
                             if (req.relational_index_owner_control != null) return error.UnsupportedNativeIndexOwner;
@@ -18899,6 +19101,9 @@ pub const DataServer = struct {
                     .log_index = index,
                     .table_name = table_name,
                 }) catch return error.RaftBatchWriteOutcomeUnknown;
+                // The applied packet's outcomes are this write's (guards fail
+                // the entry on any change since preparation).
+                reportPreparedSeedOutcomes(alloc, incoming_req.seed_report, proposal_req.prepared_enrichments_json);
                 return;
             }
 
@@ -19024,6 +19229,7 @@ pub const DataServer = struct {
                                         .terminal => return err,
                                     }
                                 };
+                                reportForwardedSeedOutcomes(alloc, incoming_req.seed_report, response.body);
                                 response.deinit(alloc);
                                 self.reachDataRequestLifecycle(.{
                                     .phase = .remote_forward_completed,
@@ -19241,6 +19447,7 @@ pub const DataServer = struct {
                 .terminal => return err,
             }
         };
+        reportForwardedSeedOutcomes(alloc, req.seed_report, response.body);
         response.deinit(alloc);
         self.reachDataRequestLifecycle(.{
             .phase = .remote_forward_completed,
@@ -23359,12 +23566,15 @@ pub const DataServer = struct {
 
     fn qualifyReplicatedMergeCutover(self: *DataServer, op: @FieldType(antfly.metadata.TransitionAction, "finalize_merge")) !bool {
         const store = self.localTransitionApplyStore() orelse return error.MissingMergeSourceStore;
-        var receipt = (try store.currentMergeReceiverState(self.alloc, op.receiver_group_id)) orelse
-            return error.MergeReceiverProjectionNotReady;
+        // The receiver's leader can commit its finalize before this donor's
+        // receiver replica applies it. Qualification waits for a later dispatch:
+        // the transition is observed as cutover-ready until it is recorded.
+        var receipt = (try store.currentMergeReceiverState(self.alloc, op.receiver_group_id)) orelse return false;
         defer receipt.deinit(self.alloc);
-        if (receipt.phase != .finalized or receipt.transition_id != op.transition_id or
+        if (receipt.transition_id != op.transition_id or
             receipt.donor_group_id != op.donor_group_id or receipt.receiver_group_id != op.receiver_group_id)
             return error.MergeReceiverProjectionNotReady;
+        if (receipt.phase != .finalized) return false;
         if (receipt.cutover_qualified) return false;
         if (!try self.mergeHistoryRetirementReady(op.donor_group_id, op.receiver_group_id, op.transition_id, op.table_contract))
             return false;
@@ -60879,7 +61089,7 @@ fn implementationTests() type {
                 _ = standby.write_source.withReplicaRetirementOwnership(standby.replicaRetirementOwnership());
                 try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io_impl.io(), canceled_root, .{}));
                 try standby.write_source.clearWriteCache();
-                try replication_ingress.applyRecord(&standby, cancel_record);
+                try standby.applyHotStandbyReplicationRecord(cancel_record);
                 const canceled_registry_root = try standby.hotStandbyRestoreOwnerMetadataRoot(scratch);
                 var canceled_registry = try @import("../storage/hot_standby/restore_owner_registry.zig").load(alloc, io_impl.io(), canceled_registry_root);
                 defer canceled_registry.deinit();
@@ -60976,7 +61186,7 @@ fn implementationTests() type {
                     wrong_cancel.payload = try antfly.hot_standby.effects.encodeBatchMutationRequestAlloc(scratch, .{ .restore_staging = .{ .finish = .{ .scope = active_descriptor.scope.digest(), .phase = .canceled } } });
                     try std.testing.expectError(error.RestoreStagingScopeChanged, next_standby.applyHotStandbyReplicationRecord(wrong_cancel));
                     wrong_cancel.payload = try antfly.hot_standby.effects.encodeBatchMutationRequestAlloc(scratch, .{ .writes = &.{.{ .key = "resurrect", .value = "{}" }}, .restore_staging = .{ .finish = .{ .scope = scope.digest(), .phase = .canceled } } });
-                    try std.testing.expectError(error.InvalidBatchRequest, replication_ingress.applyRecord(&next_standby, wrong_cancel));
+                    try std.testing.expectError(error.InvalidBatchRequest, next_standby.applyHotStandbyReplicationRecord(wrong_cancel));
                     var terminal_view = try (try next_standby.hotStandbyRestoreTerminalLedger()).snapshot();
                     defer terminal_view.deinit();
                     const canceled = (try terminal_view.get(88)).?;

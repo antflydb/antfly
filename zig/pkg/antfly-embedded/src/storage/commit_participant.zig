@@ -626,9 +626,13 @@ test "view putIndexCatalog reports unsupported when the host transaction has no 
 }
 
 test "view delete and openCursor report unsupported when the host transaction has neither" {
-    var txn = TestTxn{};
-    defer txn.deinit();
-
+    const MinimalTxn = struct {
+        pub fn get(_: *@This(), _: []const u8) ![]const u8 {
+            return error.NotFound;
+        }
+        pub fn put(_: *@This(), _: []const u8, _: []const u8) !void {}
+    };
+    var txn = MinimalTxn{};
     const view = View.from(&txn);
     try std.testing.expectError(error.DeleteUnsupported, view.delete("\x00\x00k"));
     try std.testing.expectError(error.CursorUnsupported, view.openCursor());

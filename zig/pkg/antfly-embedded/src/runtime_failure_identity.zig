@@ -53,6 +53,15 @@ test "SQL relation persistence native failures preserve every stable boundary id
     }
 }
 
+test "artifact seed rejections keep their identity across the storage owner boundary" {
+    const errors = [_]anyerror{ error.InvalidArtifactSeed, error.UnknownArtifactSeed, error.ArtifactSeedNotAccepted, error.ArtifactSeedDocumentNotFound, error.ArtifactSeedSourceBindingRequired, error.ArtifactSeedConflict, error.ArtifactSeedMissing, error.ArtifactSeedSourceMismatch };
+    for (errors, 1128..) |err, number| {
+        const status = statusFromError(err);
+        try std.testing.expectEqual(@as(u32, @intCast(number)), @backingInt(status));
+        try std.testing.expectError(err, statusToError(status));
+    }
+}
+
 const mappings = [_]Mapping{
     .{ .status = .invalid_changefeed, .err = error.InvalidChangefeed },
     .{ .status = .changefeed_corrupt, .err = error.ChangefeedCorrupt },
@@ -1108,6 +1117,15 @@ const mappings = [_]Mapping{
     .{ .status = .sql_ambiguous_function, .err = error.SqlAmbiguousFunction },
     .{ .status = .sql_undefined_procedure, .err = error.SqlUndefinedProcedure },
     .{ .status = .catalog_source_untracked, .err = error.CatalogSourceUntracked },
+    // Artifact seeds (#1791): deterministic rejections of one write.
+    .{ .status = .invalid_artifact_seed, .err = error.InvalidArtifactSeed },
+    .{ .status = .unknown_artifact_seed, .err = error.UnknownArtifactSeed },
+    .{ .status = .artifact_seed_not_accepted, .err = error.ArtifactSeedNotAccepted },
+    .{ .status = .artifact_seed_document_not_found, .err = error.ArtifactSeedDocumentNotFound },
+    .{ .status = .artifact_seed_source_binding_required, .err = error.ArtifactSeedSourceBindingRequired },
+    .{ .status = .artifact_seed_conflict, .err = error.ArtifactSeedConflict },
+    .{ .status = .artifact_seed_missing, .err = error.ArtifactSeedMissing },
+    .{ .status = .artifact_seed_source_mismatch, .err = error.ArtifactSeedSourceMismatch },
 };
 
 pub fn statusFromError(err: anyerror) abi.Status {

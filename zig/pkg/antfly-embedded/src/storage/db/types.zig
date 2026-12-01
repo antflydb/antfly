@@ -297,7 +297,30 @@ pub const TransactionMutation = union(enum) {
 /// decode as legacy. The admission timestamp is separate from the revision.
 pub const DocumentVersionScheme = enum { legacy, revision_v1, admit_current };
 
+/// Process-local receiver of a write's per-item seed outcomes (#1791). The
+/// proposing Raft leader reports the outcomes of its seed preparation packet
+/// (`{"seeds":[...]}` items, as JSON) through it, and a forwarding receiver
+/// relays them. Borrowed for the synchronous call: never serialized (it
+/// encodes as null and refuses a non-null decode).
+pub const SeedReportSink = struct {
+    ptr: *anyopaque,
+    report: *const fn (ptr: *anyopaque, seeds_json: []const u8) void,
+
+    pub fn jsonStringify(_: @This(), jw: anytype) !void {
+        try jw.write(null);
+    }
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        try source.skipValue();
+        return error.UnexpectedToken;
+    }
+    pub fn jsonParseFromValue(_: std.mem.Allocator, _: std.json.Value, _: std.json.ParseOptions) !@This() {
+        return error.UnexpectedToken;
+    }
+};
+
 pub const BatchRequest = struct {
+    /// See `SeedReportSink`; set only on a single-group public write.
+    seed_report: ?SeedReportSink = null,
     graph_preparation: ?@import("prepared_graph_effects.zig").Admission = null,
     /// Private owner-leader checked lock control; never public batch JSON.
     sql_lock: ?@import("../pessimistic_lock/control.zig").Command = null,
@@ -533,6 +556,8 @@ pub const BatchRequest = struct {
     pub fn jsonStringify(self: @This(), jw: anytype) !void {
         try jw.beginObject();
         inline for (comptime std.meta.fieldNames(@This())) |reflected_name| {
+            // Process-local; the wire carries no field for it.
+            if (comptime std.mem.eql(u8, reflected_name, "seed_report")) continue;
             try jw.objectField(reflected_name);
             if (comptime std.mem.eql(u8, reflected_name, "relational_integrity_generation_set") or std.mem.eql(u8, reflected_name, "restore_staging_scope") or std.mem.eql(u8, reflected_name, "restore_staging_plan_id")) {
                 if (@field(self, reflected_name)) |digest| {
@@ -813,15 +838,18 @@ pub const EnrichmentConfig = struct {
     /// objects are canonicalized into this form at the API edge.
     context_sources_json: []const u8 = "",
     execution: ?EnrichmentExecutionConfig = null,
+    /// Canonical artifact seed field mapping (`artifact_seeds.Mapping`); the
+    /// public `seed` object is canonicalized into this form at the API edge.
+    seed_json: []const u8 = "",
 
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| @field(out, field) = "";
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| @field(out, field) = "";
         out.source = null;
         out.prior_context = null;
         out.neighbor_context = null;
         errdefer out.deinit(alloc);
-        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json" }) |field| {
+        inline for (.{ "name", "field", "template", "source_artifact_name", "vector_space", "chunker_json", "content_type", "producer_json", "context_sources_json", "seed_json" }) |field| {
             const value = @field(cfg, field);
             if (value.len > 0) @field(out, field) = try alloc.dupe(u8, value);
         }
@@ -843,6 +871,7 @@ pub const EnrichmentConfig = struct {
         if (self.content_type.len > 0) alloc.free(self.content_type);
         if (self.producer_json.len > 0) alloc.free(self.producer_json);
         if (self.context_sources_json.len > 0) alloc.free(self.context_sources_json);
+        if (self.seed_json.len > 0) alloc.free(self.seed_json);
         if (self.neighbor_context) |*context| context.deinit(alloc);
         self.* = undefined;
     }
@@ -888,6 +917,7 @@ pub const EnrichmentNeighborContextConfig = struct {
 };
 
 pub const EnrichmentExecutionConfig = struct {
+    max_encoded_bytes_per_attachment: ?u64 = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?u32 = null,
     batch_bytes: ?u64 = null,
@@ -1589,6 +1619,17 @@ pub fn supportsIntegrityReadProof(include_primary_digest: bool, jobs_json: []con
     return include_primary_digest or jobs_json.len != 0;
 }
 
+/// Rendering of reserved artifact fields on reads. `seed` emits exactly the
+/// `_artifacts`/`_chunks` write shapes (`artifact_seed_view.zig`).
+pub const ArtifactView = enum {
+    descriptive,
+    seed,
+
+    pub fn parse(text: []const u8) ?ArtifactView {
+        return std.meta.stringToEnum(ArtifactView, text);
+    }
+};
+
 pub const LookupOptions = struct {
     /// Borrowed trusted preparation authority. Routing binds it to the exact
     /// captured native descriptor; it is never serialized on lookup wires.
@@ -1644,6 +1685,13 @@ pub const LookupOptions = struct {
     generation_handoff_install_read_index_certified: bool = false,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    /// How selected `_artifacts`/`_chunks` render: descriptive metadata, or
+    /// the seed write shapes (vectors included) that round-trip as a write.
+    artifact_view: ArtifactView = .descriptive,
+    /// Private seed planning request (`artifact_seed_plan.zig`): the owner
+    /// plans the batch subset and answers with per-seed outcomes instead of a
+    /// document. Public lookup parsers never populate it.
+    seed_plan_json: []const u8 = "",
     /// Internal, absolute monotonic deadline used by routed lookups. It is not
     /// part of the public lookup projection contract and is never serialized.
     execution_deadline_ns: ?u64 = null,
@@ -1815,6 +1863,7 @@ pub const ScanOptions = struct {
     limit: u32 = 0,
     fields: []const []const u8 = &.{},
     include_all_fields: bool = true,
+    artifact_view: ArtifactView = .descriptive,
     filter_query_json: []const u8 = "",
     /// Internal Cypher visitation only. Reserved document identities consume
     /// progress but must not be decoded by a user row filter. Never serialized.
@@ -6025,9 +6074,12 @@ pub const IndexTargetVisibility = struct {
 /// though it uses the existing batch envelope. A catalog with the new floor
 /// must pass the same all-member barrier before any opaque upload can use it.
 pub fn requiresScalarWindowRetirementProtocol(req: BatchRequest) bool {
-    const floor = @import("artifact_inventory.zig").scalar_window_retirement_protocol;
-    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.artifact_publication) |publication| if (publication.execution_identity != null and publication.mutations.len > 1) return true;
+    return requiresCatalogEffectProtocol(req, @import("artifact_inventory.zig").scalar_window_retirement_protocol);
+}
+
+pub fn requiresCatalogEffectProtocol(req: BatchRequest, floor: u16) bool {
+    if (req.artifact_catalog) |catalog| if (catalog.binding.effect_protocol >= floor) return true;
     if (req.online_source) |source| if (source == .admit) {
         if (source.admit.artifact_catalog) |catalog| if (catalog.effect_protocol >= floor) return true;
     };

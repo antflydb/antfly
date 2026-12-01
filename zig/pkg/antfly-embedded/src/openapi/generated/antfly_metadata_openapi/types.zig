@@ -1501,6 +1501,46 @@ pub const ArtifactRepairReason = enum {
     }
 };
 
+/// An already computed result for a named enrichment, written as `_artifacts.<name>` in a document or transform. The enrichment defines the output contract (content type, dimensions, vector space); the seed does not repeat it. `"<name>": null` drops the accepted output so its producer regenerates it; omitting a name leaves it unchanged. `value` by enrichment kind: - Text asset: a string (`""` is a valid, complete empty result), or `{ "text": "..." }`. - JSON asset: any JSON value. - Document extraction asset: `{ "text": "..." }`, the already extracted plain text, or `{ "units": [ExtractionUnitSeed] }`, the extracted units themselves with their pages, layout and transcript phrases. No fetch, OCR or transcription runs; `source` identifies the remote object it was extracted from. With `"partial": true` the units are some pages of the document (each with its `page_number`, once): the producer extracts the document after the write and uses these pages in place of its own, so only the other pages are extracted, OCRed or transcribed. Unit-scoped chunks and vectors cannot be seeded in that write. - Document embedding: an array of finite numbers. - Chunk-derived embedding: an array of `ChunkVectorSeed`. - Sparse embedding: `{ "indices": [...], "values": [...] }` with unique indices. - Chunk-derived sparse embedding: an array of `SparseChunkVectorSeed`. For chunk-derived vectors (dense or sparse, including those of a document extraction's unit chunks), `null` embeds the chunks again in the same write; an embedder must be configured. Descriptive read fields (`artifact_id`, `artifact_ref`, `kind`, `status`, `dims`, `items`, `content_type`) and internal routing fields are rejected.
+pub const ArtifactSeed = struct {
+    /// The seeded result; its shape follows the enrichment kind.
+    value: std.json.Value,
+    /// Optional identity of the remote content the result was computed from.
+    source: ?std.json.Value = null,
+    /// Optional caller assertion about the producer; never proof that Antfly ran it.
+    provenance: ?std.json.Value = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "value", "value", false },
+        .{ "source", "source", true },
+        .{ "provenance", "provenance", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("value");
+        try jw.write(self.value);
+        if (self.source) |value| {
+            try jw.objectField("source");
+            try jw.write(value);
+        }
+        if (self.provenance) |value| {
+            try jw.objectField("provenance");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// Whether artifact-backed index mutations are accepted now, temporarily fenced during a distributed rolling upgrade, or permanently unsupported by this deployment.
 pub const ArtifactSourcesCapabilityState = enum {
     available,
@@ -1525,6 +1565,32 @@ pub const ArtifactSourcesCapabilityState = enum {
             .{ "available", .available },
             .{ "upgrade_pending", .upgrade_pending },
             .{ "unsupported", .unsupported },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+/// Rendering of selected `_artifacts` and `_chunks`. `seed` emits exactly the artifact seed write shapes, vectors included, and omits descriptive and internal fields. Document extraction assets export their extracted text. Outputs without a seed write shape (explicit external vectors, unit-scoped extraction children) are omitted.
+pub const ArtifactView = enum {
+    descriptive,
+    seed,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .descriptive => "descriptive",
+            .seed => "seed",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "descriptive", .descriptive },
+            .{ "seed", .seed },
         });
         return map.get(s) orelse error.UnexpectedToken;
     }
@@ -1837,12 +1903,15 @@ pub const BatchCommittedFailure = struct {
 
 /// Batch insert, delete, and transform operations in a single request. **Atomicity**: - **Single shard**: Operations are atomic within shard boundaries - **Multiple shards**: Uses distributed 2-phase commit (2PC) for atomic cross-shard writes **How distributed transactions work**: 1. Metadata server allocates HLC timestamp and selects coordinator shard 2. Coordinator writes transaction record, participants write intents 3. After all intents succeed, coordinator commits transaction 4. Participants are notified asynchronously to resolve intents 5. Recovery loop ensures notifications complete even after coordinator failure **Performance**: - Single-shard batches: < 5ms latency - Cross-shard transactions: ~20ms latency - Intent resolution: < 30 seconds worst-case (via recovery loop) **Guarantees**: - All writes succeed or all fail (atomicity across all shards) - Coordinator failure is recoverable (new leader resumes notifications) - Idempotent resolution (duplicate notifications are safe) **Benefits**: - Reduces network overhead compared to individual requests - More efficient indexing (updates are batched) - Automatic distributed transactions when operations span shards The inserts are upserts - existing keys are overwritten, new keys are created.
 pub const BatchRequest = struct {
-    /// Map of document IDs to document objects. Each key is the unique identifier for the document. Best practices: - Use consistent key naming schemes (e.g., "user:123", "article:456") - Key length affects storage and performance - keep them reasonably short - Keys are sorted lexicographically, so choose prefixes that support range scans
+    /// Map of document IDs to document objects. Each key is the unique identifier for the document. Best practices: - Use consistent key naming schemes (e.g., "user:123", "article:456") - Key length affects storage and performance - keep them reasonably short - Keys are sorted lexicographically, so choose prefixes that support range scans Artifact seeds: a document may carry existing results for its named enrichments beside its source fields, under `_artifacts.<name>` (assets and embeddings, see `ArtifactSeed`) and `_chunks.<name>` (chunk collections, an array of `ChunkSeed`). Seeds are stripped from the stored document, bound atomically to this source version, and published as that enrichment's accepted output without invoking its producer. Unseeded outputs are generated as usual. Invalid seeds, names that match no enrichment of the document, and seeds a producer cannot accept reject the batch; they never fall back to inference silently. A document carrying only seeds is rejected; use a transform with `expected_version` to seed an existing document. Chains seed in one write: an asset, the chunks of that asset (bound to the seeded output) and the vectors of those chunks are all accepted together, as are a document extraction and the unit-scoped chunks of its units.
     inserts: ?std.json.ArrayHashMap(std.json.ArrayHashMap(std.json.Value)) = null,
     /// Array of document IDs to delete. Documents are removed from all indexes. Notes: - Non-existent keys are silently ignored - Deletions take precedence over inserts for the same key in one batch - Keys are permanently removed from storage and indexes
     deletes: ?[]const []const u8 = null,
     /// Array of transform operations for in-place document updates using MongoDB-style operators. Transform operations allow you to modify documents without read-modify-write races: - Operations are applied atomically on the server - Multiple operations per document are applied in sequence - Supports numeric and set-like operations ($inc, $min, $max, $addToSet, $pull) Common use cases: - Increment counters (views, likes, votes) - Update timestamps ($set) - Add or remove array values ($addToSet, $pull) - Update nested fields without overwriting the entire document
     transforms: ?[]const Transform = null,
+    seed_conflict: ?SeedConflictPolicy = null,
+    /// Plan the batch's artifact seeds without writing anything. Each seeded insert or transform is planned by its owning shard with the write's exact producer preparation; the response (200, `SeedPlanResponse`) reports one outcome per seeded output, and items the write would reject are reported as `rejected` with the error instead of failing the request.
+    validate_only: ?bool = null,
     commit_requires: ?CommitRequires = null,
     sync_level: ?SyncLevel = null,
 
@@ -1851,6 +1920,8 @@ pub const BatchRequest = struct {
         .{ "inserts", "inserts", true },
         .{ "deletes", "deletes", true },
         .{ "transforms", "transforms", true },
+        .{ "seed_conflict", "seed_conflict", true },
+        .{ "validate_only", "validate_only", true },
         .{ "commit_requires", "commit_requires", true },
         .{ "sync_level", "sync_level", true },
     };
@@ -1877,6 +1948,14 @@ pub const BatchRequest = struct {
             try jw.objectField("transforms");
             try jw.write(value);
         }
+        if (self.seed_conflict) |value| {
+            try jw.objectField("seed_conflict");
+            try jw.write(value);
+        }
+        if (self.validate_only) |value| {
+            try jw.objectField("validate_only");
+            try jw.write(value);
+        }
         if (self.commit_requires) |value| {
             try jw.objectField("commit_requires");
             try jw.write(value);
@@ -1899,6 +1978,8 @@ pub const BatchResponse = struct {
     /// Number of documents successfully transformed
     transformed: ?i64 = null,
     failure: ?BatchCommittedFailure = null,
+    /// Per-item outcomes of the artifact seeds the batch carried, when any did. Serverless tables and embedded databases report them. A distributed table reports them for a single-shard write whose seeds the Raft leader prepared (all replicas decode seed preparation). Multi-shard transactions, `sync_level: propose`, standalone servers, and writes whose preparation kept losing races accept seeds at apply and omit `seeds` (plan those with `validate_only`).
+    seeds: ?[]const SeedOutcome = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
@@ -1907,6 +1988,7 @@ pub const BatchResponse = struct {
         .{ "deleted", "deleted", true },
         .{ "transformed", "transformed", true },
         .{ "failure", "failure", true },
+        .{ "seeds", "seeds", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -1937,6 +2019,10 @@ pub const BatchResponse = struct {
         }
         if (self.failure) |value| {
             try jw.objectField("failure");
+            try jw.write(value);
+        }
+        if (self.seeds) |value| {
+            try jw.objectField("seeds");
             try jw.write(value);
         }
         try jw.endObject();
@@ -2240,6 +2326,125 @@ pub const ChatGPTOutcome = struct {
             try jw.objectField("error");
             try jw.write(value);
         }
+        try jw.endObject();
+    }
+};
+
+/// One chunk of a seeded chunk collection (`_chunks.<name>`), the plain shape a `_chunks` read returns minus internal fields. Chunk ids must be unique and ascending; character spans must lie within the source text. Chunks of a document extraction's chunk consumer are unit-scoped: each names its unit with `_parent_unit_id` (ids ascend within a unit) and may carry its `_speaker`. They are accepted together with the extraction seed in the same write and must name one of its units. A collection is either entirely unit-scoped or not at all. The accepted collection is kept for its input: later edits and replays that leave the source text (or unit text) and the chunker configuration unchanged keep it; a changed input is chunked again.
+pub const ChunkSeed = struct {
+    /// Chunk ordinal. `_id` is accepted as an alias and must agree.
+    _chunk_id: ?i64 = null,
+    _content: []const u8,
+    _start_char: ?i64 = null,
+    _end_char: ?i64 = null,
+    _start_time_ms: ?f64 = null,
+    _end_time_ms: ?f64 = null,
+    /// The extraction unit this chunk belongs to, e.g. `page:000003`.
+    _parent_unit_id: ?[]const u8 = null,
+    /// Diarized speaker, `SPEAKER_NN` as reads label it, or its index.
+    _speaker: ?std.json.Value = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "_chunk_id", "_chunk_id", true },
+        .{ "_content", "_content", false },
+        .{ "_start_char", "_start_char", true },
+        .{ "_end_char", "_end_char", true },
+        .{ "_start_time_ms", "_start_time_ms", true },
+        .{ "_end_time_ms", "_end_time_ms", true },
+        .{ "_parent_unit_id", "_parent_unit_id", true },
+        .{ "_speaker", "_speaker", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self._chunk_id) |value| {
+            try jw.objectField("_chunk_id");
+            try jw.write(value);
+        }
+        try jw.objectField("_content");
+        try jw.write(self._content);
+        if (self._start_char) |value| {
+            try jw.objectField("_start_char");
+            try jw.write(value);
+        }
+        if (self._end_char) |value| {
+            try jw.objectField("_end_char");
+            try jw.write(value);
+        }
+        if (self._start_time_ms) |value| {
+            try jw.objectField("_start_time_ms");
+            try jw.write(value);
+        }
+        if (self._end_time_ms) |value| {
+            try jw.objectField("_end_time_ms");
+            try jw.write(value);
+        }
+        if (self._parent_unit_id) |value| {
+            try jw.objectField("_parent_unit_id");
+            try jw.write(value);
+        }
+        if (self._speaker) |value| {
+            try jw.objectField("_speaker");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// One seeded vector of a chunk-derived embedding. An entry without `window_index` is the chunk's only vector, stored unsplit (window 0). If any entry for a chunk has a `window_index`, that chunk's windows must be supplied contiguously from 0. Chunks without a seeded vector are embedded as usual. Vectors of a document extraction's unit chunks name their unit with `unit_id` or its alias `parent_unit_id` (every entry, no `window_index`: unit chunks are embedded whole) and are accepted with the extraction seed in the same write; each must name a text chunk of an extracted unit.
+pub const ChunkVectorSeed = struct {
+    /// The extraction unit of the chunk, e.g. `page:000003`.
+    unit_id: ?[]const u8 = null,
+    /// Alias of `unit_id`; both may appear only when equal.
+    parent_unit_id: ?[]const u8 = null,
+    chunk_id: i64,
+    window_index: ?i64 = null,
+    vector: []const f32,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "unit_id", "unit_id", true },
+        .{ "parent_unit_id", "parent_unit_id", true },
+        .{ "chunk_id", "chunk_id", false },
+        .{ "window_index", "window_index", true },
+        .{ "vector", "vector", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.unit_id) |value| {
+            try jw.objectField("unit_id");
+            try jw.write(value);
+        }
+        if (self.parent_unit_id) |value| {
+            try jw.objectField("parent_unit_id");
+            try jw.write(value);
+        }
+        try jw.objectField("chunk_id");
+        try jw.write(self.chunk_id);
+        if (self.window_index) |value| {
+            try jw.objectField("window_index");
+            try jw.write(value);
+        }
+        try jw.objectField("vector");
+        try jw.write(self.vector);
         try jw.endObject();
     }
 };
@@ -4838,6 +5043,155 @@ pub const EmbedderProvider = antfly_embeddings_openapi.EmbedderProvider;
 
 pub const Embedding = std.json.Value;
 
+/// Enrichment output counts by origin over one page of documents, for migration and readiness. Counts are exact for the page; page with `next` and sum. They are not a snapshot across ranges.
+pub const EnrichmentCounts = struct {
+    /// Documents counted in this page.
+    documents: u64,
+    /// Key to resume from, or null when the walk is complete.
+    next: OpenApiOptionalNullable([]const u8) = .absent,
+    enrichments: []const EnrichmentOriginCount,
+    /// Serverless only. The published version counted.
+    head_version: ?u64 = null,
+    /// Serverless only. Documents awaiting named enrichment generation (table-wide).
+    pending_documents: ?u64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "documents", "documents", false },
+        .{ "next", "next", false },
+        .{ "enrichments", "enrichments", false },
+        .{ "head_version", "head_version", true },
+        .{ "pending_documents", "pending_documents", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("documents");
+        try jw.write(self.documents);
+        switch (self.next) {
+            .absent => {},
+            .null_value => {
+                try jw.objectField("next");
+                try jw.write(@as(?u8, null));
+            },
+            .value => |value| {
+                try jw.objectField("next");
+                try jw.write(value);
+            },
+        }
+        try jw.objectField("enrichments");
+        try jw.write(self.enrichments);
+        if (self.head_version) |value| {
+            try jw.objectField("head_version");
+            try jw.write(value);
+        }
+        if (self.pending_documents) |value| {
+            try jw.objectField("pending_documents");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+/// One page of an enrichment output count walk.
+pub const EnrichmentCountsRequest = struct {
+    /// Document key to resume from (a previous response's `next`); empty starts at the first key.
+    from: ?[]const u8 = null,
+    /// Documents to count in this page.
+    limit: ?u32 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "from", "from", true },
+        .{ "limit", "limit", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        if (self.from) |value| {
+            try jw.objectField("from");
+            try jw.write(value);
+        }
+        if (self.limit) |value| {
+            try jw.objectField("limit");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const EnrichmentOriginCount = struct {
+    name: []const u8,
+    /// `asset`, `chunk` or `embedding`.
+    kind: []const u8,
+    /// Outputs accepted from artifact seeds for their current input.
+    seeded: u64,
+    /// Outputs Antfly's producers generated.
+    generated: u64,
+    /// Externally maintained assets and authored vectors.
+    external: u64,
+    /// Outputs held waiting for a seed (`on_missing: pending`), or, on serverless tables, awaiting generation.
+    pending: u64,
+    /// Serverless only. Outputs whose generation failed its bounded retries for the current input.
+    failed: ?u64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "name", "name", false },
+        .{ "kind", "kind", false },
+        .{ "seeded", "seeded", false },
+        .{ "generated", "generated", false },
+        .{ "external", "external", false },
+        .{ "pending", "pending", false },
+        .{ "failed", "failed", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("kind");
+        try jw.write(self.kind);
+        try jw.objectField("seeded");
+        try jw.write(self.seeded);
+        try jw.objectField("generated");
+        try jw.write(self.generated);
+        try jw.objectField("external");
+        try jw.write(self.external);
+        try jw.objectField("pending");
+        try jw.write(self.pending);
+        if (self.failed) |value| {
+            try jw.objectField("failed");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 pub const Error = antfly_usermgr_openapi.Error;
 
 pub const ExactSortError = struct {
@@ -4982,6 +5336,83 @@ pub const ExternalIoProtocol = enum {
             .{ "http", .http },
         });
         return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+/// One unit of a rich document extraction seed. Only data the caller has is recorded; nothing absent (coordinates, timing) is fabricated. Unit ids are `<unit_type>:<ordinal>`, numbered from 000001 in order.
+pub const ExtractionUnitSeed = struct {
+    text: []const u8,
+    /// Defaults to `page` with a page number, `transcript` with spans, else `document` (the plain text route's unit).
+    unit_type: ?[]const u8 = null,
+    page_number: ?i64 = null,
+    page_label: ?[]const u8 = null,
+    page_bbox: ?[]const f64 = null,
+    page_rotation: ?i64 = null,
+    /// Ordered, disjoint transcript phrases in unit text coordinates.
+    spans: ?[]const TranscriptSpanSeed = null,
+    /// Grounded text regions (citations, highlights), ordered by span start. Requires `page_bbox`.
+    text_regions: ?[]const TextBoxSeed = null,
+    /// Reading-order text blocks, listed in reading order (an explicit `reading_order` must equal the position). Requires `page_bbox`.
+    text_blocks: ?[]const TextBoxSeed = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "text", "text", false },
+        .{ "unit_type", "unit_type", true },
+        .{ "page_number", "page_number", true },
+        .{ "page_label", "page_label", true },
+        .{ "page_bbox", "page_bbox", true },
+        .{ "page_rotation", "page_rotation", true },
+        .{ "spans", "spans", true },
+        .{ "text_regions", "text_regions", true },
+        .{ "text_blocks", "text_blocks", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("text");
+        try jw.write(self.text);
+        if (self.unit_type) |value| {
+            try jw.objectField("unit_type");
+            try jw.write(value);
+        }
+        if (self.page_number) |value| {
+            try jw.objectField("page_number");
+            try jw.write(value);
+        }
+        if (self.page_label) |value| {
+            try jw.objectField("page_label");
+            try jw.write(value);
+        }
+        if (self.page_bbox) |value| {
+            try jw.objectField("page_bbox");
+            try jw.write(value);
+        }
+        if (self.page_rotation) |value| {
+            try jw.objectField("page_rotation");
+            try jw.write(value);
+        }
+        if (self.spans) |value| {
+            try jw.objectField("spans");
+            try jw.write(value);
+        }
+        if (self.text_regions) |value| {
+            try jw.objectField("text_regions");
+            try jw.write(value);
+        }
+        if (self.text_blocks) |value| {
+            try jw.objectField("text_blocks");
+            try jw.write(value);
+        }
+        try jw.endObject();
     }
 };
 
@@ -15652,6 +16083,7 @@ pub const ScanKeysRequest = struct {
     exclusive_to: ?bool = null,
     /// List of fields to include in each result. If not specified, only returns the key. Supports: - Simple fields: "title", "author" - Nested paths: "user.address.city" - Wildcards: "_chunks.*" - Exclusions: "-_chunks.*._embedding" - Special fields: "_embeddings", "_summaries", "_chunks"
     fields: ?[]const []const u8 = null,
+    artifact_view: ?ArtifactView = null,
     /// Structured subset of the Antfly query AST used to filter a primary-key scan. Only documents matching this query are included in results. Because scans do not open a text index, text-index-only variants such as phrase and multi-match queries are rejected with a validation error instead of being evaluated with slower stored-document semantics. Examples: - Status filtering: `{"term":{"path":"/status","value":"published"}}` - Date ranges: `{"range":{"/created_at":{"gte":"2023-01-01"}}}` - Field existence: `{"exists":{"path":"/category"}}`
     filter_query: ?RawQuery = null,
     /// Maximum number of results to return. If not specified, returns all matching keys in the range. Useful for pagination or sampling.
@@ -15664,6 +16096,7 @@ pub const ScanKeysRequest = struct {
         .{ "inclusive_from", "inclusive_from", true },
         .{ "exclusive_to", "exclusive_to", true },
         .{ "fields", "fields", true },
+        .{ "artifact_view", "artifact_view", true },
         .{ "filter_query", "filter_query", true },
         .{ "limit", "limit", true },
     };
@@ -15696,6 +16129,10 @@ pub const ScanKeysRequest = struct {
         }
         if (self.fields) |value| {
             try jw.objectField("fields");
+            try jw.write(value);
+        }
+        if (self.artifact_view) |value| {
+            try jw.objectField("artifact_view");
             try jw.write(value);
         }
         if (self.filter_query) |value| {
@@ -16176,6 +16613,91 @@ pub const SecretWriteRequest = struct {
     value: []const u8,
 };
 
+/// What a seed does when the enrichment already has accepted output for the same input (same source version, producer and configuration) that differs from the seed. `keep` leaves the accepted output in place and the rest of the write commits; the item is reported as `conflict` with the existing output's origin. Identical output is reported `unchanged`. `replace` publishes the seed. Embedded and Lite batches return these outcomes in the batch response (`seeds`); on a server, plan the batch with `validate_only` to see them before writing. A document or transform may set its own policy with the reserved `_seed_conflict` member, which wins over the request. During distributed transaction resolution a conflict never fails: the existing output is kept.
+pub const SeedConflictPolicy = enum {
+    keep,
+    replace,
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        const s = switch (self) {
+            .keep => "keep",
+            .replace => "replace",
+        };
+        try jw.write(s);
+    }
+
+    pub fn jsonParse(_: std.mem.Allocator, source: anytype, _: std.json.ParseOptions) !@This() {
+        const s = switch (try source.next()) {
+            .string => |v| v,
+            else => return error.UnexpectedToken,
+        };
+        const map = std.StaticStringMap(@This()).initComptime(.{
+            .{ "keep", .keep },
+            .{ "replace", .replace },
+        });
+        return map.get(s) orelse error.UnexpectedToken;
+    }
+};
+
+pub const SeedOutcome = struct {
+    key: []const u8,
+    /// Enrichment name. Absent for items rejected as a whole.
+    name: ?[]const u8 = null,
+    /// - `accepted`: the seed becomes the output. - `unchanged`: identical output is already accepted for this input. - `conflict`: different output is already accepted (kept). - `replaced`: different output is replaced by the seed. - `deleted`: a `null` seed drops the accepted output. - `missing`: no seed was supplied; the producer will run. - `pending`: no seed was supplied and the field mapping waits for one (`on_missing: pending`); nothing generates it. - `rejected`: the write would fail with `error`.
+    outcome: []const u8,
+    existing_origin: ?[]const u8 = null,
+    /// Where the seed came from: an explicit `_artifacts`/`_chunks` seed in the write, which wins, or the enrichment's field mapping. Absent for `missing` and `rejected`.
+    via: ?[]const u8 = null,
+    @"error": ?[]const u8 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "key", "key", false },
+        .{ "name", "name", true },
+        .{ "outcome", "outcome", false },
+        .{ "existing_origin", "existing_origin", true },
+        .{ "via", "via", true },
+        .{ "error", "error", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("key");
+        try jw.write(self.key);
+        if (self.name) |value| {
+            try jw.objectField("name");
+            try jw.write(value);
+        }
+        try jw.objectField("outcome");
+        try jw.write(self.outcome);
+        if (self.existing_origin) |value| {
+            try jw.objectField("existing_origin");
+            try jw.write(value);
+        }
+        if (self.via) |value| {
+            try jw.objectField("via");
+            try jw.write(value);
+        }
+        if (self.@"error") |value| {
+            try jw.objectField("error");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
+pub const SeedPlanResponse = struct {
+    seeds: []const SeedOutcome,
+};
+
 pub const ShardConfig = struct {
     byte_range: ByteRange,
 };
@@ -16436,6 +16958,52 @@ pub const SortProfile = struct {
             try jw.objectField("sort_rejection_field");
             try jw.write(value);
         }
+        try jw.endObject();
+    }
+};
+
+/// One seeded sparse vector of a chunk. Sparse chunk vectors are never windowed. Vectors of a document extraction's unit chunks name their unit with `unit_id` or its alias `parent_unit_id` (every entry) and are accepted with the extraction seed in the same write; plain chunk vectors must not name one. Every entry must name a chunk of this revision; chunks without a seeded vector are embedded as usual.
+pub const SparseChunkVectorSeed = struct {
+    chunk_id: i64,
+    unit_id: ?[]const u8 = null,
+    /// Alias of `unit_id`; both may appear only when equal.
+    parent_unit_id: ?[]const u8 = null,
+    indices: []const i64,
+    values: []const f64,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "chunk_id", "chunk_id", false },
+        .{ "unit_id", "unit_id", true },
+        .{ "parent_unit_id", "parent_unit_id", true },
+        .{ "indices", "indices", false },
+        .{ "values", "values", false },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("chunk_id");
+        try jw.write(self.chunk_id);
+        if (self.unit_id) |value| {
+            try jw.objectField("unit_id");
+            try jw.write(value);
+        }
+        if (self.parent_unit_id) |value| {
+            try jw.objectField("parent_unit_id");
+            try jw.write(value);
+        }
+        try jw.objectField("indices");
+        try jw.write(self.indices);
+        try jw.objectField("values");
+        try jw.write(self.values);
         try jw.endObject();
     }
 };
@@ -18343,6 +18911,60 @@ pub const TablespaceCatalogRecord = struct {
     placement_policy_json: []const u8,
 };
 
+/// Geometry of a span of unit text on its page. `span` holds UTF-8 byte offsets into the unit text on character boundaries. `bbox` is `[x0, y0, x1, y1]` in the page's own coordinate space, the space of `page_bbox` (source page points, as native extraction records them), and lies within the page box.
+pub const TextBoxSeed = struct {
+    span: []const i64,
+    bbox: []const f64,
+    font_size: ?f64 = null,
+    bold: ?bool = null,
+    italic: ?bool = null,
+    /// Blocks only; must equal the block's position.
+    reading_order: ?i64 = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "span", "span", false },
+        .{ "bbox", "bbox", false },
+        .{ "font_size", "font_size", true },
+        .{ "bold", "bold", true },
+        .{ "italic", "italic", true },
+        .{ "reading_order", "reading_order", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("span");
+        try jw.write(self.span);
+        try jw.objectField("bbox");
+        try jw.write(self.bbox);
+        if (self.font_size) |value| {
+            try jw.objectField("font_size");
+            try jw.write(value);
+        }
+        if (self.bold) |value| {
+            try jw.objectField("bold");
+            try jw.write(value);
+        }
+        if (self.italic) |value| {
+            try jw.objectField("italic");
+            try jw.write(value);
+        }
+        if (self.reading_order) |value| {
+            try jw.objectField("reading_order");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// The table topology changed while a query was running after Antfly's bounded internal retry.
 pub const TopologyChangedError = struct {
     status: i32,
@@ -19150,20 +19772,66 @@ pub const TransactionWriteError = struct {
     }
 };
 
+pub const TranscriptSpanSeed = struct {
+    char_start: i64,
+    char_end: i64,
+    start_ms: i64,
+    end_ms: i64,
+    /// `SPEAKER_NN` or a speaker index.
+    speaker: ?std.json.Value = null,
+
+    /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
+    pub const openApiFieldMetadata = .{
+        .{ "char_start", "char_start", false },
+        .{ "char_end", "char_end", false },
+        .{ "start_ms", "start_ms", false },
+        .{ "end_ms", "end_ms", false },
+        .{ "speaker", "speaker", true },
+    };
+
+    pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObject(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonParseFromValue(allocator: std.mem.Allocator, source: std.json.Value, options: std.json.ParseOptions) !@This() {
+        return try openApiParseObjectFromValue(@This(), openApiFieldMetadata, allocator, source, options);
+    }
+
+    pub fn jsonStringify(self: @This(), jw: anytype) !void {
+        try jw.beginObject();
+        try jw.objectField("char_start");
+        try jw.write(self.char_start);
+        try jw.objectField("char_end");
+        try jw.write(self.char_end);
+        try jw.objectField("start_ms");
+        try jw.write(self.start_ms);
+        try jw.objectField("end_ms");
+        try jw.write(self.end_ms);
+        if (self.speaker) |value| {
+            try jw.objectField("speaker");
+            try jw.write(value);
+        }
+        try jw.endObject();
+    }
+};
+
 /// In-place document transformation using MongoDB-style operators. Transforms are applied atomically at the storage layer, eliminating read-modify-write races. **Important:** Transform results are NOT validated against the table schema. This improves performance but means it's possible to create invalid documents. Use with care and ensure your operations maintain schema compliance.
 pub const Transform = struct {
     /// Document key (must be a string, not an object like inserts)
     key: []const u8,
     /// List of operations to apply in sequence
     operations: []const TransformOp,
-    /// If true, create document if it doesn't exist (like MongoDB upsert)
+    /// If true, create document if it doesn't exist (like MongoDB upsert). A transform that only writes artifact seeds never creates a document: it is rejected for a missing key with or without `upsert`.
     upsert: ?bool = null,
+    /// Optional precondition: the document's current version, as returned in the `X-Antfly-Version` header of a lookup. The whole batch is rejected when the stored version differs. Required for a transform whose operations only write artifact seeds (`_artifacts.<name>`, `_chunks.<name>`), which binds those seeds to the source version they were computed from.
+    expected_version: ?[]const u8 = null,
 
     /// OpenAPI wire names and nullability consumed by compatible typed JSON parsers.
     pub const openApiFieldMetadata = .{
         .{ "key", "key", false },
         .{ "operations", "operations", false },
         .{ "upsert", "upsert", true },
+        .{ "expected_version", "expected_version", true },
     };
 
     pub fn jsonParse(allocator: std.mem.Allocator, source: anytype, options: std.json.ParseOptions) !@This() {
@@ -19184,13 +19852,17 @@ pub const Transform = struct {
             try jw.objectField("upsert");
             try jw.write(value);
         }
+        if (self.expected_version) |value| {
+            try jw.objectField("expected_version");
+            try jw.write(value);
+        }
         try jw.endObject();
     }
 };
 
 pub const TransformOp = struct {
     op: TransformOpType,
-    /// JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name")
+    /// JSONPath to field (e.g., "$.user.name", "$.tags", or "user.name"). Reserved DB-owned paths take exactly two segments and accept only `$set` and `$unset` (`$unset` deletes, like a `null` value in an insert); every other operator is rejected: - `_embeddings.<index>`: explicit vectors for an external index. - `_artifacts.<name>`: an artifact seed for an asset or embedding enrichment (see `ArtifactSeed`). - `_chunks.<name>`: an artifact seed for a chunk enrichment. `_edges.<index>.<type>` accepts `$push`, `$pull` and `$addToSet`.
     path: []const u8,
     /// Value for operation (not required for $unset). Type depends on the supported operator. `$pull` removes every array element exactly equal to this JSON value; projected graph-edge values identify the relationship by `target`.
     value: OpenApiOptionalNullable(std.json.Value) = .absent,

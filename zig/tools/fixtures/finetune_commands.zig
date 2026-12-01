@@ -92,6 +92,8 @@ pub fn build(b: *std.Build) void {
         @panic("finetune aggregate does not compile command checks");
     if (std.mem.indexOfScalar(*std.Build.Step, tests.step.dependencies.items, &checks.step) == null)
         @panic("finetune aggregate does not compile command checks");
+    const tile = checks.step.dependencies.items[0].cast(std.Build.Step.Compile).?.root_module.import_table.get("antfly_tile") orelse
+        @panic("missing command check tile kernel owner");
     const runtime_abi = checks.step.dependencies.items[0].cast(std.Build.Step.Compile).?.root_module.import_table.get("antfly_runtime_abi") orelse
         @panic("missing command check runtime ABI");
     const document_runs = checks.step.dependencies.items[0].cast(std.Build.Step.Compile).?.root_module.import_table.get("antfly_document_runs") orelse
@@ -114,8 +116,11 @@ pub fn build(b: *std.Build) void {
         const module = actual.fetchRemove(path) orelse
             std.debug.panic("finetune aggregate does not compile {s}", .{spec.name});
         var expected = std.StringHashMap(void).init(b.allocator);
+        expected.put("antfly_tile", {}) catch @panic("OOM");
         expected.put("antfly_runtime_abi", {}) catch @panic("OOM");
         expected.put("antfly_document_runs", {}) catch @panic("OOM");
+        if (module.value.import_table.get("antfly_tile") != tile)
+            @panic("command lost its shared tile kernel identity");
         if (module.value.import_table.get("antfly_runtime_abi") != runtime_abi)
             @panic("command lost its shared runtime ABI identity");
         if (module.value.import_table.get("antfly_document_runs") != document_runs)

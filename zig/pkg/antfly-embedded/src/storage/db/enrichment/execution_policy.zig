@@ -17,6 +17,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const ExecutionPolicy = struct {
+    max_encoded_bytes_per_attachment: ?usize = null,
     max_output_tokens_per_item: ?u32 = null,
     batch_items: ?usize = null,
     batch_bytes: ?usize = null,
@@ -38,6 +39,9 @@ pub fn parseExecutionPolicyValue(value: std.json.Value) !ExecutionPolicy {
         if (std.mem.eql(u8, entry.key_ptr.*, "max_output_tokens_per_item")) {
             if (entry.value_ptr.* == .null) continue;
             out.max_output_tokens_per_item = std.math.cast(u32, try parsePositiveExecutionInteger(entry.value_ptr.*)) orelse return error.InvalidEnrichmentExecutionConfig;
+        } else if (std.mem.eql(u8, entry.key_ptr.*, "max_encoded_bytes_per_attachment")) {
+            if (entry.value_ptr.* == .null) continue;
+            out.max_encoded_bytes_per_attachment = try parsePositiveExecutionInteger(entry.value_ptr.*);
         } else if (std.mem.eql(u8, entry.key_ptr.*, "batch_items")) {
             if (entry.value_ptr.* == .null) continue;
             out.batch_items = try parsePositiveExecutionInteger(entry.value_ptr.*);

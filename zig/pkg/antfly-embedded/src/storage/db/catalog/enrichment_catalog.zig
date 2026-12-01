@@ -51,15 +51,37 @@ pub const EnrichmentConfig = struct {
     /// producer consumes no cross-document context.
     context_sources_json: []const u8 = "",
     execution_json: []const u8 = "",
+    /// Canonical artifact seed field mapping (`artifact_seeds.Mapping`).
+    seed_json: []const u8 = "",
     /// Graph shorthand owns this producer until explicitly upserted. Only
     /// unreferenced producers with this provenance may be removed with a graph.
     graph_inline_managed: ?bool = null,
 
+    /// Older readers reject unknown fields and catalog identities bind the
+    /// encoded bytes. Preserve their encoding when no seed mapping is present.
+    pub fn jsonStringify(self: EnrichmentConfig, out: *std.json.Stringify) std.json.Stringify.Error!void {
+        try out.beginObject();
+        inline for (@typeInfo(EnrichmentConfig).@"struct".field_names) |field| {
+            const value = @field(self, field);
+            const emit = if (comptime std.mem.eql(u8, field, "seed_json"))
+                value.len != 0
+            else if (@typeInfo(@TypeOf(value)) == .optional)
+                value != null or out.options.emit_null_optional_fields
+            else
+                true;
+            if (emit) {
+                try out.objectField(field);
+                try out.write(value);
+            }
+        }
+        try out.endObject();
+    }
+
     pub fn clone(alloc: Allocator, cfg: EnrichmentConfig) !EnrichmentConfig {
         var out = cfg;
-        inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json" }) |field| @field(out, field) = "";
+        inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json", "seed_json" }) |field| @field(out, field) = "";
         errdefer out.deinit(alloc);
-        inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json" }) |field| {
+        inline for (.{ "name", "source_field", "source_template", "source_artifact_name", "group_source_json", "prior_context_json", "vector_space", "chunker_json", "content_type", "producer_json", "neighbor_context_json", "context_sources_json", "execution_json", "seed_json" }) |field| {
             const value = @field(cfg, field);
             if (value.len > 0) @field(out, field) = try alloc.dupe(u8, value);
         }
@@ -80,7 +102,40 @@ pub const EnrichmentConfig = struct {
         if (self.neighbor_context_json.len > 0) alloc.free(@constCast(self.neighbor_context_json));
         if (self.context_sources_json.len > 0) alloc.free(@constCast(self.context_sources_json));
         if (self.execution_json.len > 0) alloc.free(@constCast(self.execution_json));
+        if (self.seed_json.len > 0) alloc.free(@constCast(self.seed_json));
         self.* = undefined;
+    }
+};
+
+/// Owned definitions used by seed preparation outside the catalog lock.
+pub const SeedCatalog = struct {
+    by_kind: [@typeInfo(EnrichmentType).@"enum".field_names.len]std.StringArrayHashMapUnmanaged(EnrichmentConfig) = @splat(.empty),
+    external_assets: std.ArrayListUnmanaged(EnrichmentConfig) = .empty,
+
+    pub fn init(alloc: Allocator, configs: []const EnrichmentConfig) !SeedCatalog {
+        var result = SeedCatalog{};
+        errdefer result.deinit(alloc);
+        for (configs) |cfg| {
+            const table = &result.by_kind[@backingInt(cfg.kind)];
+            try table.ensureUnusedCapacity(alloc, 1);
+            if (externallyMaintained(cfg)) try result.external_assets.ensureUnusedCapacity(alloc, 1);
+            const owned = try EnrichmentConfig.clone(alloc, cfg);
+            table.putAssumeCapacityNoClobber(owned.name, owned);
+            if (externallyMaintained(cfg)) result.external_assets.appendAssumeCapacity(owned);
+        }
+        return result;
+    }
+
+    pub fn deinit(self: *SeedCatalog, alloc: Allocator) void {
+        self.external_assets.deinit(alloc);
+        for (&self.by_kind) |*table| {
+            for (table.values()) |*cfg| cfg.deinit(alloc);
+            table.deinit(alloc);
+        }
+    }
+
+    pub fn getEnrichment(self: *const SeedCatalog, kind: EnrichmentType, name: []const u8) ?*const EnrichmentConfig {
+        return self.by_kind[@backingInt(kind)].getPtr(name);
     }
 };
 
@@ -97,6 +152,16 @@ pub fn serializeCatalog(alloc: Allocator, enrichments: []const EnrichmentConfig)
         }
     }
     return try std.json.Stringify.valueAlloc(alloc, normalized orelse enrichments, .{ .emit_null_optional_fields = false });
+}
+
+/// An asset with no producer and no input (no field, template or upstream
+/// artifact) is maintained outside Antfly: only seeds write it (#1791). They
+/// bind to no input, are accepted unconditionally and survive source
+/// rewrites, like `_embeddings` on an external index.
+pub fn externallyMaintained(cfg: anytype) bool {
+    return cfg.kind == .asset and cfg.producer_json.len == 0 and cfg.source_field.len == 0 and cfg.source_template.len == 0 and
+        cfg.source_artifact_name.len == 0 and cfg.group_source_json.len == 0 and cfg.prior_context_json.len == 0 and
+        cfg.neighbor_context_json.len == 0 and cfg.context_sources_json.len == 0;
 }
 
 pub fn deserializeCatalog(alloc: Allocator, data: []const u8) ![]EnrichmentConfig {

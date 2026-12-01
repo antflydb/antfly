@@ -624,6 +624,9 @@ comptime {
     _ = @import("antfly_local_sources").storage_db_artifact_stream_checkpoint;
     _ = @import("antfly_local_sources").storage_db_artifact_stream_observation;
     _ = @import("antfly_local_sources").storage_db_artifact_stream_progress;
+    _ = @import("antfly_local_sources").storage_db_artifact_seed_chunks;
+    _ = @import("antfly_local_sources").storage_db_artifact_seed_plan;
+    _ = @import("antfly_local_sources").storage_db_artifact_seeds;
     _ = @import("antfly_local_sources").storage_db_artifact_unit_dispatch;
     _ = @import("antfly_local_sources").storage_db_artifact_unit_jobs;
     _ = @import("antfly_local_sources").storage_db_artifact_unit_progress;
