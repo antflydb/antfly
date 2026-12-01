@@ -562,8 +562,10 @@ pub const RenderedPagePng = struct {
 };
 
 pub const RenderedPageImage = struct {
+    pub const MimeType = enum { png, webp };
+
     encoded: []u8,
-    mime_type: enum { png, webp } = .png,
+    mime_type: MimeType = .png,
     resized_for_output: bool = false,
 
     requested_dpi: u16,
@@ -665,8 +667,10 @@ pub const RenderProfile = enum {
 pub const RenderResolutionPolicy = enum { requested_dpi, model_input };
 
 pub const PageRenderRequest = struct {
+    pub const Codecs = enum { png, adaptive, webp };
+
     /// Explicitly negotiated for encoded OCR. The default keeps PNG-only callers compatible.
-    codecs: enum { png, adaptive, webp } = .png,
+    codecs: Codecs = .png,
     /// Borrowed for this synchronous batch. A collision only changes trial order.
     codec_hint: ?*u32 = null,
     page_number: usize,

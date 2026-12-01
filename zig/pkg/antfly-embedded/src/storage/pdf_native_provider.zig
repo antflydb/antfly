@@ -167,7 +167,7 @@ pub const Ops = struct {
         defer batch.deinit(a);
         const results = try a.alloc(c.PngResult, batch.results.len);
         for (results, batch.results, 0..) |*out, *value, index| {
-            out.* = .{ .page_number = value.page_number, .rendered = value.rendered, .failure = if (value.failure) |err| lease.failure(err) else .{}, .render_elapsed_ns = value.render_elapsed_ns };
+            out.* = .{ .page_number = value.page_number, .max_output_bytes = value.max_output_bytes, .rendered = value.rendered, .failure = if (value.failure) |err| lease.failure(err) else .{}, .render_elapsed_ns = value.render_elapsed_ns };
             if (plans) |original| if (original[index].failure.ptr != null) {
                 out.failure = original[index].failure;
             };

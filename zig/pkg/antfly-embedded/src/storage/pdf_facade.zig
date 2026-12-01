@@ -283,7 +283,7 @@ fn batchPng(a: A, doc: *reader.Reader, plans: ?[]const c.Plan, requests: []const
     if (lease.decode(batch.failure)) |err| return err;
     const results = try a.alloc(PageRenderResult, batch.results.len);
     for (results, batch.results, 0..) |*out, *value, index| {
-        out.* = .{ .page_number = value.page_number, .rendered = value.rendered, .failure = if (local_plans != null and local_plans.?[index].failure != null) local_plans.?[index].failure else lease.decode(value.failure), .render_elapsed_ns = value.render_elapsed_ns };
+        out.* = .{ .page_number = value.page_number, .max_output_bytes = value.max_output_bytes, .rendered = value.rendered, .failure = if (local_plans != null and local_plans.?[index].failure != null) local_plans.?[index].failure else lease.decode(value.failure), .render_elapsed_ns = value.render_elapsed_ns };
         value.rendered = null;
     }
     return .{ .results = results, .requested_parallelism = batch.requested_parallelism, .peak_launched_workers = batch.peak_launched_workers, .peak_parallelism = batch.peak_parallelism, .peak_admitted_pixels = batch.peak_admitted_pixels, .peak_admitted_bytes = batch.peak_admitted_bytes, .peak_worker_scratch_bytes = batch.peak_worker_scratch_bytes, .thread_spawn_fallbacks = batch.thread_spawn_fallbacks };
