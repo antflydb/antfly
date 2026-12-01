@@ -2484,8 +2484,12 @@ pub const ProvisionedKernelOwnerSource = struct {
         // Decision, acknowledgement and GC entries consume the already prepared
         // state. Installing a newly declared graph there would wait on the
         // schema lease the decision itself must release.
+        // A generated publication can supply its complete graph replacement
+        // through a staged upload without carrying inline row mutations.
+        const generated_seal = if (req.transaction) |txn| txn == .prepare and txn.prepare.dag_publication_upload != null else false;
         const needs_index_catalog = req.graph_writes.len != 0 or req.graph_deletes.len != 0 or
-            req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0;
+            req.writes.len != 0 or req.deletes.len != 0 or req.transforms.len != 0 or
+            req.prepared_enrichments_json != null or generated_seal;
         var lease = if (!@import("builtin").is_test or self.apply_control_started.load(.acquire))
             try self.acquireApplyOnlyWithCatalog(group_id, table_name, descriptor, needs_index_catalog, .{ .term = raft_term, .index = raft_index })
         else blk: {
