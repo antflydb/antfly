@@ -174444,6 +174444,19 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
             .replacements = replacements,
         }},
     });
+    {
+        const Clock = struct {
+            fn now(_: *anyopaque) u64 {
+                return 0;
+            }
+        };
+        var budget: @import("../../graph/dag_validation.zig").Budget = .{ .clock = .{ .context = &db, .now = Clock.now } };
+        var preview_arena = std.heap.ArenaAllocator.init(a);
+        defer preview_arena.deinit();
+        const preview = try local_mutation.previewPreparedTransactionDagSource(&db, txn_id, 200, preview_arena.allocator(), &budget);
+        try std.testing.expectEqual(@as(usize, 0), preview.changes.len);
+        try std.testing.expect((try db.get(a, "left")) == null);
+    }
     try db.commitTransaction(txn_id, 200);
     const value = (try db.get(a, "left")).?;
     defer a.free(value);

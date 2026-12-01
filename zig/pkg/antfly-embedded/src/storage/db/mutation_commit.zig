@@ -1450,6 +1450,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     resolution.expected_intent_revision,
                 );
                 if (!intent_snapshot.has_intents) {
+                    if (opts.dag_source_preview != null) return error.IntentSnapshotChanged;
                     // Validate the requested decision while still avoiding mapper
                     // and index preparation on an idempotent resolve retry. Intent
                     // resolution does not advance the prepare revision, so another
@@ -3767,6 +3768,19 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, effects.deletes);
             }
             try write_buffers.delete_keys.appendSlice(S.ownerField(self, "alloc").*, write_buffers.identity_visibility_deletes.items);
+
+            if (opts.dag_source_preview) |preview| {
+                const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
+                if (resolution.status != .committed or preview.result.* != null) return error.InvalidBatchRequest;
+                preview.result.* = try S.ownerField(self, "core").*.store.previewDagSourceImage(
+                    preview.scratch,
+                    resolution.txn_id,
+                    write_buffers.store_writes.items,
+                    write_buffers.delete_keys.items,
+                    preview.budget,
+                );
+                return;
+            }
 
             // A synchronous hot-standby append can fail after the local transaction commit.
             // Persist the exact committed payloads in the same backend batch so an
@@ -6148,7 +6162,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances, null) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveTransactionIntentsPrepared(
@@ -6181,7 +6195,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             preparation: *PreparedRowAllocator,
             source_scope: ?@import("../source_scope.zig").Reference,
         ) !void {
-            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null, &.{});
+            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null, &.{}, null);
         }
 
         pub fn resolveClosedLegacyTerminalInternal(self: anytype, proof: transactions_mod.LegacyTerminalResolution, receipt: OrderedApplyReceipt, owner: @import("../transaction_completion.zig").RoutedOwner, outcome_write: docstore_mod.KVPair) !void {
@@ -6189,7 +6203,20 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}, null) catch |err| return preparation.mapError(err);
+        }
+
+        pub fn previewPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget) !@import("dag_graph_effects.zig").PreparedSource {
+            var preparation: RequestPreparationContext = undefined;
+            preparation.init(self);
+            defer preparation.deinit();
+            var packet: ?@import("dag_graph_effects.zig").PreparedSource = null;
+            try resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, .committed, commit_version, .write, .none, null, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, .{
+                .scratch = scratch,
+                .budget = budget,
+                .result = &packet,
+            });
+            return packet orelse error.GraphConstraintNotReady;
         }
 
         fn resolveTransactionIntentsPreparedScopedWithLegacy(
@@ -6210,6 +6237,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             external_decision_owner: ?transactions_mod.ExternalDecisionOwner,
             replication_resolution: ?transactions_mod.ReplicationOrderedPhase,
             dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance,
+            dag_source_preview: ?execution_resources.DagSourcePreview,
         ) !void {
             const alloc = preparation.allocator();
             // Ordered apply must never await work whose publication needs a
@@ -6226,6 +6254,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (!bypass_replication_write_gate) try self.enforceReplicationWriteGate();
             if (mirror_scoped_restore) try self.flushDurableReplicationOutboxes();
             if (status != .committed) {
+                if (dag_source_preview != null) return error.InvalidBatchRequest;
                 try self.lockApplyForPortableRuntime();
                 defer S.ownerField(self, "core").*.unlockApply();
                 var marker_value_buf: [ordered_apply_receipt_value_len]u8 = undefined;
@@ -6277,6 +6306,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 for (intents.writes, 0..) |write, i| intent_keys[i] = write.key;
                 for (intents.deletes, 0..) |key, i| intent_keys[intents.writes.len + i] = key;
                 if (intents.writes.len == 0 and intents.deletes.len == 0) {
+                    if (dag_source_preview != null) return error.GraphConstraintNotReady;
                     try self.lockApplyForPortableRuntime();
                     if (schema_namespace != S.ownerField(self, "core").*.schemaNamespaceGeneration()) {
                         S.ownerField(self, "core").*.unlockApply();
@@ -6387,6 +6417,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .source_producer = if (intents.ordinary_producer) .ordinary else if (intents.legacy_producer) .legacy_cdc else .unlabelled,
                     .durable_rows = &durable_rows,
                     .prepared_graph_indexes = required_graph_indexes,
+                    .dag_source_preview = dag_source_preview,
                     .transaction_resolution = .{
                         .prepared_graph_effects_checked = true,
                         .document_revision_references = intents.document_revision_references,

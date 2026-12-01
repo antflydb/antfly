@@ -1372,6 +1372,8 @@ pub const BatchExecutionOptions = struct {
     extra_store_deletes: []const []const u8 = &.{},
     merge_chunk_expected_progress: ?[32]u8 = null,
     transaction_resolution: ?TransactionResolution = null,
+    /// Internal consumer of the final graph artifact plan while apply is held.
+    dag_source_preview: ?DagSourcePreview = null,
     prepared_graph_indexes: []const @import("prepared_graph_effects.zig").Index = &.{},
     durable_rows: ?*const std.StringHashMapUnmanaged([]const u8) = null,
     /// lite-single-commit-write-path.md §3.3c. `.none` (default): a
@@ -1410,6 +1412,12 @@ pub const BatchExecutionOptions = struct {
 };
 
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
+
+pub const DagSourcePreview = struct {
+    scratch: std.mem.Allocator,
+    budget: *@import("../../graph/dag_validation.zig").Budget,
+    result: *?@import("dag_graph_effects.zig").PreparedSource,
+};
 
 pub const TransactionResolution = struct {
     dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
