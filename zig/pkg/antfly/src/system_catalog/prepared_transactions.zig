@@ -44,11 +44,17 @@ pub const Participant = struct {
     schema_version: ?u32 = null,
     sql_locks: ?local.storage_pessimistic_lock_participant.Admission = null,
     publication_capture: ?local.system_catalog_logical_replication_capture.DemandReference = null,
+    dag: ?DagParticipant = null,
+
+    pub const DagParticipant = struct {
+        role: enum { source, authority },
+        domains: []const [32]u8 = &.{},
+    };
 
     pub fn jsonStringify(self: Participant, writer: anytype) !void {
         try writer.beginObject();
         inline for (@typeInfo(Participant).@"struct".field_names) |field| {
-            const omitted = if (comptime std.mem.eql(u8, field, "sql_locks")) self.sql_locks == null else if (comptime std.mem.eql(u8, field, "publication_capture")) self.publication_capture == null else false;
+            const omitted = if (comptime std.mem.eql(u8, field, "sql_locks")) self.sql_locks == null else if (comptime std.mem.eql(u8, field, "publication_capture")) self.publication_capture == null else if (comptime std.mem.eql(u8, field, "dag")) self.dag == null else false;
             if (!omitted) {
                 try writer.objectField(field);
                 try writer.write(@field(self, field));
@@ -72,6 +78,15 @@ pub const Participant = struct {
             self.route.route.identity_namespace.table_id != self.route.table_id or
             self.route.metadata_incarnation == null or !std.mem.eql(u8, &self.route.metadata_incarnation.?, &incarnation)) return error.InvalidCatalogMutation;
         if (self.route.route.execution == .native_local and self.route.native_participant == null) return error.InvalidCatalogMutation;
+        if (self.dag) |dag| {
+            if (self.route.route.execution == .native_local or self.publication_capture != null or
+                dag.domains.len > 64 or (dag.role == .source) != (dag.domains.len == 0))
+                return error.InvalidCatalogMutation;
+            for (dag.domains, 0..) |domain, index| {
+                if (index != 0 and std.mem.order(u8, &dag.domains[index - 1], &domain) != .lt)
+                    return error.InvalidCatalogMutation;
+            }
+        }
         if (self.publication_capture) |reference| {
             try reference.validate();
             if (reference.realm.group_id != self.route.metadata_group_id or
@@ -2633,6 +2648,14 @@ test "SQL prepared native retirement preserves undecided identity and separates 
     const parts = [_]Participant{ .{ .table_name = "u", .route = route }, .{ .table_name = "p", .route = permanent } };
     const identity: Identity = .{ .gid = "survives_crash", .database_id = 1, .principal = .bootstrap, .txn_id = @splat(2), .operation_id = @splat(3), .metadata_incarnation = epoch, .begin_timestamp = 10, .expires_at_unix_ns = 1000, .plan_digest = try planDigest("[]"), .manifest_digest = try manifestDigest(a, &parts, epoch) };
     var record: Record = .{ .identity = identity, .participants = &parts, .phase = .prepared, .was_prepared = true, .votes = 3 };
+    var dag_parts = parts;
+    dag_parts[1].dag = .{ .role = .authority, .domains = &.{@splat(9)} };
+    const dag_digest = try manifestDigest(a, &dag_parts, epoch);
+    try std.testing.expect(!std.mem.eql(u8, &dag_digest, &identity.manifest_digest));
+    const dag_bytes = try std.json.Stringify.valueAlloc(a, dag_parts, .{});
+    const decoded_parts = try std.json.parseFromSliceLeaky([2]Participant, a, dag_bytes, .{});
+    try std.testing.expectEqualDeep(dag_parts[1].dag, decoded_parts[1].dag);
+    try std.testing.expectEqual(dag_digest, try manifestDigest(a, &decoded_parts, epoch));
     const owner = try identity.owner(a);
     try record.validate(a);
     const ordinary = try std.json.Stringify.valueAlloc(a, record, .{});

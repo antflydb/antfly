@@ -1482,6 +1482,22 @@ pub const ExternalPreparation = struct {
         self.* = undefined;
     }
 
+    /// Bind DAG roles before computing the external identity's manifest
+    /// digest. Recovery uses the same roles after a coordinator restart.
+    pub fn bindDagRoles(self: *ExternalPreparation, scratch: std.mem.Allocator, sealer: DagSourceSealer) !void {
+        for (self.participants.items, self.manifest) |participant, *entry| {
+            const source = try sealer.contains(sealer.ptr, entry.table_name, entry.route);
+            if (participant.dag_domains.len == 0) {
+                if (source) entry.dag = .{ .role = .source };
+                continue;
+            }
+            if (source) return error.GraphConstraintNotReady;
+            const domains = try scratch.alloc([32]u8, participant.dag_domains.len);
+            for (participant.dag_domains, domains) |vote, *domain| domain.* = vote.domain;
+            entry.dag = .{ .role = .authority, .domains = domains };
+        }
+    }
+
     pub fn attachLocks(self: *ExternalPreparation, a: std.mem.Allocator, spec: @import("antfly_local_sources").storage_pessimistic_lock_authority.Data.Spec, admission: @import("antfly_local_sources").storage_pessimistic_lock_participant.Admission) !void {
         if (spec.route.route.execution == .native_local and spec.route.native_participant == null) return error.SqlRelationRecoveryIncomplete;
         try spec.route.validate();
@@ -1621,6 +1637,21 @@ pub const ExternalPreparation = struct {
                 std.debug.print("SQL participant preparation failed phase={s}\n", .{@tagName(phase)});
         };
         if ((options.dag_source_sealer != null or options.dag_vote_planner != null) and identity.history_completion != null) return error.InvalidTxnRequest;
+        for (self.manifest, self.participants.items) |member, participant| {
+            if (member.dag) |dag| {
+                if (dag.role == .source) {
+                    const sealer = options.dag_source_sealer orelse return error.GraphConstraintNotReady;
+                    if (!try sealer.contains(sealer.ptr, member.table_name, member.route)) return error.TopologyChanged;
+                } else {
+                    if (options.dag_vote_planner == null or participant.dag_domains.len != dag.domains.len) return error.GraphConstraintNotReady;
+                    for (participant.dag_domains, dag.domains) |vote, domain| {
+                        if (!std.mem.eql(u8, &vote.domain, &domain)) return error.GraphConstraintAttemptConflict;
+                    }
+                }
+            } else if (options.dag_source_sealer) |sealer| {
+                if (try sealer.contains(sealer.ptr, member.table_name, member.route)) return error.GraphConstraintNotReady;
+            }
+        }
         try identity.validate();
         if (!std.mem.eql(u8, &identity.manifest_digest, &try external_registry.manifestDigest(a, self.manifest, identity.metadata_incarnation))) return error.InvalidCatalogMutation;
         const owner = try identity.owner(a);
@@ -1812,8 +1843,10 @@ const ExternalFanoutTask = struct {
             }),
             .resolve, .visibility => {
                 if (operation == .resolve and record.decision.?.status == .committed) {
+                    const durable_source = if (p.dag) |dag| dag.role == .source else false;
+                    if (durable_source and resolver == null) return error.GraphConstraintNotReady;
                     if (resolver) |port| {
-                        if (try port.contains(port.ptr, p.table_name, p.route))
+                        if (durable_source or try port.contains(port.ptr, p.table_name, p.route))
                             return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version);
                     }
                 }
@@ -1856,14 +1889,18 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .activate => record.activations,
         .resolve => mask: {
             var mask = record.resolutions;
-            if (record.decision.?.status == .committed) if (options.dag_source_resolver) |port| {
+            if (record.decision.?.status == .committed) {
                 var sources: u64 = 0;
                 for (record.participants, 0..) |participant, i| {
-                    if (try port.contains(port.ptr, participant.table_name, participant.route)) sources |= @as(u64, 1) << @intCast(i);
+                    const source = if (participant.dag) |dag| dag.role == .source else if (options.dag_source_resolver) |port|
+                        try port.contains(port.ptr, participant.table_name, participant.route)
+                    else
+                        false;
+                    if (source) sources |= @as(u64, 1) << @intCast(i);
                 }
                 // Finish all authorities before any source consumes a receipt.
                 if ((record.mask() & ~sources & ~record.resolutions) != 0) mask |= sources;
-            };
+            }
             break :mask mask;
         },
         .visibility => record.visibility,
