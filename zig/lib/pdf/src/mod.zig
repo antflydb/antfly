@@ -37,6 +37,7 @@ const Allocator = std.mem.Allocator;
 const minimum_direct_render_dpi: u16 = 1;
 const minimum_requested_render_dpi: u16 = 72;
 
+pub const RenderedPageImage = @import("pdf_values").RenderedPageImage;
 pub const RenderedPagePng = @import("pdf_values").RenderedPagePng;
 
 /// Physical layout of an unencoded page raster. Formats are deliberately
@@ -1425,7 +1426,7 @@ const PageRenderWorker = struct {
     shared_budget: *RenderBatchBudget,
     parsed: ?reader.Reader = null,
     output_kind: RenderBatchOutputKind,
-    rendered_png: ?RenderedPagePng = null,
+    rendered_png: ?RenderedPageImage = null,
     rendered_raster: ?RenderedPageRaster = null,
     failure: ?anyerror = null,
     failure_identity: ?image.work_control.Failure = null,
@@ -1629,16 +1630,23 @@ const PageRenderWorker = struct {
         const request = self.request;
         const scratch = self.scratch_heap.allocator();
         const output = self.output_budget.allocator();
-        const limit = request.max_output_bytes orelse {
-            self.rendered_png = renderParsedPagePngWithGeometryAllocators(scratch, output, &self.parsed.?, request.page_number, request.requested_dpi, request.max_pixels, self.planned_geometry, self.profile, self.compatibility_session) catch |err| return self.recordRenderFailure(err);
+        if (request.max_output_bytes == null and request.codecs != .webp) {
+            const page = renderParsedPagePngWithGeometryAllocators(scratch, output, &self.parsed.?, request.page_number, request.requested_dpi, request.max_pixels, self.planned_geometry, self.profile, self.compatibility_session) catch |err| return self.recordRenderFailure(err);
+            self.rendered_png = page.intoEncoded();
             return;
-        };
+        }
+        const limit = request.max_output_bytes orelse std.math.maxInt(usize);
         var raster = renderParsedPageRasterWithGeometryAllocators(scratch, scratch, &self.parsed.?, request.page_number, request.requested_dpi, request.max_pixels, self.planned_geometry, self.profile, self.compatibility_session) catch |err| return self.recordRenderFailure(err);
         defer raster.deinit(scratch);
-        const encoded = render.encodePageRgbaToLimit(scratch, output, raster.bytes, raster.width, raster.height, limit, @max(1, request.min_output_dimension), request.max_output_attempts, self.wave_control.probe()) catch |err| return self.recordRenderFailure(err);
+        const encoded = render.encodePageToLimit(scratch, output, raster.bytes, raster.width, raster.height, limit, @max(1, request.min_output_dimension), request.max_output_attempts, self.wave_control.probe(), switch (request.codecs) {
+            .png => .png,
+            .webp => .webp,
+            .adaptive => .adaptive,
+        }, request.codec_hint) catch |err| return self.recordRenderFailure(err);
         const dpi = (@as(u64, raster.effective_dpi) * @max(encoded.width, encoded.height)) / @max(raster.width, raster.height);
         self.rendered_png = .{
-            .png = encoded.png,
+            .encoded = encoded.bytes,
+            .mime_type = if (encoded.webp) .webp else .png,
             .width = encoded.width,
             .height = encoded.height,
             .effective_dpi = @intCast(@max(1, dpi)),
@@ -1996,15 +2004,16 @@ fn renderParsedPageWorkBatchAlloc(
             }
             if (output_kind == .png) {
                 const rendered = worker.rendered_png.?;
-                const next_retained = std.math.add(usize, retained_output_bytes, rendered.png.len) catch return error.RenderBatchRetainedBytesExceeded;
+                const next_retained = std.math.add(usize, retained_output_bytes, rendered.encoded.len) catch return error.RenderBatchRetainedBytesExceeded;
                 if (next_retained > options.max_retained_png_bytes) return error.RenderBatchRetainedBytesExceeded;
                 const owned_png = if (allocatorsEqual(alloc, worker.output_budget.backing)) blk: {
-                    worker.output_budget.detachOwned(rendered.png);
+                    worker.output_budget.detachOwned(rendered.encoded);
                     worker.rendered_png = null;
-                    break :blk rendered.png;
-                } else try alloc.dupe(u8, rendered.png);
+                    break :blk rendered.encoded;
+                } else try alloc.dupe(u8, rendered.encoded);
                 results[candidate.request_index].rendered = .{
-                    .png = owned_png,
+                    .encoded = owned_png,
+                    .mime_type = rendered.mime_type,
                     .requested_dpi = rendered.requested_dpi,
                     .effective_dpi = rendered.effective_dpi,
                     .width = rendered.width,
@@ -5005,7 +5014,7 @@ test "bounded render batch preserves order and isolates page failures" {
     try std.testing.expect(batch.peak_parallelism <= 2);
     try std.testing.expect(batch.peak_admitted_pixels > 0);
     try std.testing.expect(batch.peak_admitted_bytes > 0);
-    try std.testing.expect(!std.mem.eql(u8, batch.results[0].rendered.?.png, batch.results[2].rendered.?.png));
+    try std.testing.expect(!std.mem.eql(u8, batch.results[0].rendered.?.encoded, batch.results[2].rendered.?.encoded));
 }
 
 test "bounded raw raster batch preserves order, plans, and output byte limits" {
@@ -5109,7 +5118,7 @@ test "prepared page plans preserve batch output and reject another source" {
     for (prepared_batch.results, ordinary_batch.results) |prepared, ordinary| {
         try std.testing.expect(prepared.failure == null);
         try std.testing.expect(ordinary.failure == null);
-        try std.testing.expectEqualSlices(u8, prepared.rendered.?.png, ordinary.rendered.?.png);
+        try std.testing.expectEqualSlices(u8, prepared.rendered.?.encoded, ordinary.rendered.?.encoded);
     }
 
     const copied_fixture = try alloc.dupe(u8, fixture);
@@ -5156,7 +5165,7 @@ test "bounded render batch is byte stable across concurrency levels" {
     for (serial.results, parallel.results) |serial_result, parallel_result| {
         try std.testing.expect(serial_result.failure == null);
         try std.testing.expect(parallel_result.failure == null);
-        try std.testing.expectEqualSlices(u8, serial_result.rendered.?.png, parallel_result.rendered.?.png);
+        try std.testing.expectEqualSlices(u8, serial_result.rendered.?.encoded, parallel_result.rendered.?.encoded);
     }
 }
 
@@ -5236,7 +5245,7 @@ test "bounded render batch keeps results alive across fixed-executor scratch res
     try std.testing.expectEqual(@as(usize, 0), batch.thread_spawn_fallbacks);
     for (batch.results) |result| {
         try std.testing.expect(result.failure == null);
-        try std.testing.expect(result.rendered.?.png.len > 0);
+        try std.testing.expect(result.rendered.?.encoded.len > 0);
     }
 
     try std.testing.expectError(error.InvalidRenderBatchOptions, renderParsedPagesBatchAlloc(
@@ -5339,7 +5348,7 @@ test "bounded render batch downsizes pages before retaining outputs" {
 
     try std.testing.expect(batch.results[0].failure == null);
     const rendered = batch.results[0].rendered.?;
-    try std.testing.expect(rendered.png.len <= output_limit);
+    try std.testing.expect(rendered.encoded.len <= output_limit);
     try std.testing.expect(rendered.width < baseline.width or rendered.height < baseline.height);
 }
 
@@ -5371,7 +5380,7 @@ test "bounded render batch separates requested output overflow from scratch and 
             try std.testing.expect(result.rendered == null);
         } else {
             try std.testing.expect(result.failure == null);
-            try std.testing.expect(result.rendered.?.png.len <= cap);
+            try std.testing.expect(result.rendered.?.encoded.len <= cap);
             try std.testing.expect(result.rendered.?.effective_dpi < 150);
         }
     }
@@ -5775,6 +5784,6 @@ test "OCR sampling page overrides survive prepared batch rendering" {
     const exact = batch.results[0].rendered.?;
     const automatic = batch.results[1].rendered.?;
     const smooth = batch.results[2].rendered.?;
-    try std.testing.expect(!std.mem.eql(u8, exact.png, automatic.png));
-    try std.testing.expectEqualSlices(u8, automatic.png, smooth.png);
+    try std.testing.expect(!std.mem.eql(u8, exact.encoded, automatic.encoded));
+    try std.testing.expectEqualSlices(u8, automatic.encoded, smooth.encoded);
 }

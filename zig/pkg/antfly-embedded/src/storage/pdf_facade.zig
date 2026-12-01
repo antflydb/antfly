@@ -19,6 +19,7 @@ const std = @import("std");
 const c = @import("pdf_native_contract");
 const pdf_values = c.pdf;
 const A = std.mem.Allocator;
+pub const RenderedPageImage = pdf_values.RenderedPageImage;
 pub const RenderedPagePng = pdf_values.RenderedPagePng;
 pub const RenderedPageRaster = pdf_values.RenderedPageRaster;
 pub const PixelFormat = pdf_values.PixelFormat;

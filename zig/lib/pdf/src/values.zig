@@ -551,8 +551,36 @@ pub const RenderedPagePng = struct {
     quality: RenderQuality = .native,
     diagnostics: ?PageRenderDiagnostics = null,
 
+    pub fn intoEncoded(self: @This()) RenderedPageImage {
+        return .{ .encoded = self.png, .width = self.width, .height = self.height, .requested_dpi = self.requested_dpi, .effective_dpi = self.effective_dpi, .quality = self.quality, .diagnostics = self.diagnostics };
+    }
+
     pub fn deinit(self: *RenderedPagePng, alloc: Allocator) void {
         alloc.free(self.png);
+        self.* = undefined;
+    }
+};
+
+pub const RenderedPageImage = struct {
+    encoded: []u8,
+    mime_type: enum { png, webp } = .png,
+
+    requested_dpi: u16,
+    effective_dpi: u16,
+    width: u32,
+    height: u32,
+    quality: RenderQuality = .native,
+    diagnostics: ?PageRenderDiagnostics = null,
+
+    pub fn mime(self: @This()) []const u8 {
+        return switch (self.mime_type) {
+            .png => "image/png",
+            .webp => "image/webp",
+        };
+    }
+
+    pub fn deinit(self: *RenderedPageImage, alloc: Allocator) void {
+        alloc.free(self.encoded);
         self.* = undefined;
     }
 };
@@ -636,6 +664,10 @@ pub const RenderProfile = enum {
 pub const RenderResolutionPolicy = enum { requested_dpi, model_input };
 
 pub const PageRenderRequest = struct {
+    /// Explicitly negotiated for encoded OCR. The default keeps PNG-only callers compatible.
+    codecs: enum { png, adaptive, webp } = .png,
+    /// Borrowed for this synchronous batch. A collision only changes trial order.
+    codec_hint: ?*u32 = null,
     page_number: usize,
     sampling: ImageSamplingPolicy = .auto,
     requested_dpi: u16 = 150,
@@ -693,7 +725,7 @@ pub const RenderScratchGrowth = struct {
 
 pub const PageRenderResult = struct {
     page_number: usize,
-    rendered: ?RenderedPagePng = null,
+    rendered: ?RenderedPageImage = null,
     failure: ?anyerror = null,
     /// Wall-clock time spent inside the page worker's render operation. This
     /// excludes wave preparation, admission, and start-gate wait time.

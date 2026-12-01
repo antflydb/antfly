@@ -265,19 +265,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const PageRenderExecutor = @import("antfly_pdf").PageRenderExecutor;
         pub const RenderResolutionPolicy = @import("antfly_pdf").RenderResolutionPolicy;
         pub const RenderScratchGrowth = @import("antfly_pdf").RenderScratchGrowth;
-        pub const PageRenderRequest = struct {
-            page_number: usize,
-            sampling: @import("antfly_pdf").ImageSamplingPolicy = .auto,
-            requested_dpi: u16 = 150,
-            resolution_policy: RenderResolutionPolicy = .requested_dpi,
-            max_pixels: u64 = 40_000_000,
-            max_dimension: u32 = 4096,
-            preferred_width: ?u32 = null,
-            preferred_height: ?u32 = null,
-            max_output_bytes: ?usize = null,
-            min_output_dimension: u32 = 1,
-            max_output_attempts: u8 = 8,
-        };
+        pub const PageRenderRequest = @import("antfly_pdf").PageRenderRequest;
         pub const PageRenderGeometry = struct {
             effective_dpi: u16,
             width: u32,
@@ -323,7 +311,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
         pub const default_render_bytes_per_pixel_reserve: usize = 12;
         pub const PageRenderResult = struct {
             page_number: usize,
-            rendered: ?RenderedPagePng = null,
+            rendered: ?@import("antfly_pdf").RenderedPageImage = null,
             failure: ?anyerror = null,
             render_elapsed_ns: u64 = 0,
             pub fn deinit(self: *@This(), alloc: Allocator) void {
@@ -343,7 +331,7 @@ const pdf = if (builtin.os.tag == .freestanding or builtin.os.tag == .wasi or bu
 
             pub fn deinit(self: *RenderedPageBatch, alloc: Allocator) void {
                 for (self.results) |result| {
-                    if (result.rendered) |rendered| alloc.free(rendered.png);
+                    if (result.rendered) |rendered| alloc.free(rendered.encoded);
                 }
                 alloc.free(self.results);
                 self.* = undefined;
