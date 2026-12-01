@@ -2679,7 +2679,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .aborted_dag_source = if (status == .aborted) txn_id else null }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -2898,6 +2898,7 @@ pub const TxnManager = struct {
             .previous = if (admission) |value| value.reservation() else 0,
             .next = 0,
             .dag_batch = dag_batch,
+            .aborted_dag_source = if (status == .aborted) txn_id else null,
             .terminal = if (was_terminal) null else publication_terminal_sink,
             .source_resolution = if (was_terminal or extra_batch.replication_resolution == null) null else .{
                 .input = extra_batch.replication_resolution.?,
@@ -5147,6 +5148,7 @@ pub const TxnManager = struct {
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
         dag_batch: ?DagBatch = null,
+        aborted_dag_source: ?TxnId = null,
         previous: u64,
         next: u64,
         capture: ?Capture = null,
@@ -5467,6 +5469,7 @@ pub const TxnManager = struct {
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
         };
+        if (reservation) |change| if (change.aborted_dag_source) |id| try DagPreparedSource.retireAfterAbort(batch, id);
         if (recording) {
             const view = @import("commit_participant.zig").View.from(&raw_batch);
             var journal: CommitGuard.GuardedView = .{ .original = view };
@@ -10491,6 +10494,9 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     const namespace: [24]u8 = @splat(3);
     const transaction: TxnId = @splat(4);
     const prepared = try DagPreparedSource.init(transaction, namespace, &.{});
+    var manager = try TxnManager.init(alloc, &store);
+    defer manager.deinit();
+    try manager.initTransaction(transaction, 100);
     {
         var writer = try store.beginWriteTxn();
         errdefer writer.abort();
@@ -10506,11 +10512,18 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
         try std.testing.expectError(error.GraphConstraintBusy, TxnManager.stageDagSourceFence(&writer, fence));
         try writer.commit();
     }
-    var read = try store.beginReadTxn();
-    defer read.abort();
-    const recovered = (try DagPreparedSource.load(arena.allocator(), &read, transaction, namespace)).?;
-    try std.testing.expectEqual(prepared.digest, recovered.digest);
-    try std.testing.expectError(error.GraphConstraintAttemptConflict, DagPreparedSource.load(arena.allocator(), &read, transaction, @splat(7)));
+    {
+        var read = try store.beginReadTxn();
+        defer read.abort();
+        const recovered = (try DagPreparedSource.load(arena.allocator(), &read, transaction, namespace)).?;
+        try std.testing.expectEqual(prepared.digest, recovered.digest);
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, DagPreparedSource.load(arena.allocator(), &read, transaction, @splat(7)));
+    }
+    try manager.resolveIntents(transaction, .aborted, 200);
+    var writer = try store.beginWriteTxn();
+    defer writer.abort();
+    try std.testing.expect(try DagPreparedSource.load(arena.allocator(), &writer, transaction, namespace) == null);
+    try TxnManager.stageDagSourceFence(&writer, .{ .activation = @splat(5), .snapshot = @splat(6) });
 }
 
 test "DAG co-located publication rolls back authority and output together" {

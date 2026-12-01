@@ -286,6 +286,14 @@ pub const PreparedSource = struct {
         try txn.put(&key, packet);
     }
 
+    /// Terminal source resolution owns packet retirement. Commit must apply
+    /// the frozen image under an accepted authority decision.
+    pub fn retireAfterAbort(txn: anytype, transaction: authority.TransactionId) !void {
+        const key = storageKey(transaction);
+        _ = txn.get(&key) catch |err| if (err == error.NotFound) return else return err;
+        try txn.delete(&key);
+    }
+
     /// Copy the packet into the arena because the next backend lookup can
     /// invalidate a borrowed get result.
     pub fn load(scratch: A, txn: anytype, transaction: authority.TransactionId, namespace: [24]u8) !?PreparedSource {
