@@ -496,9 +496,13 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         path = f"/tables/{table}"
 
         def ready():
-            response = session.get(
-                f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy", timeout=5
-            )
+            cluster.assert_processes_alive()
+            try:
+                response = session.get(
+                    f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy", timeout=5
+                )
+            except (requests.Timeout, requests.ConnectionError):
+                return None
             if response.status_code in (404, 503):
                 return None
             response.raise_for_status()
@@ -560,18 +564,21 @@ def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
         url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
 
         def write(documents):
-            response = session.post(url, json={"inserts": documents}, timeout=15)
-            if response.status_code == 503:
-                response.raise_for_status()
-            return (response,)
+            def attempt():
+                response = session.post(url, json={"inserts": documents}, timeout=15)
+                if response.status_code == 503:
+                    response.raise_for_status()
+                return response
 
-        (result,) = wait_until(lambda: write({last: {"parents": first}}), timeout_s=60)
+            result = wait_until(attempt, timeout_s=60, ready_when=lambda r: r is not None)
+            assert result is not None, cluster.debug_logs()
+            return result
+
+        result = write({last: {"parents": first}})
         assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
             result.text
         )
-        (result,) = wait_until(
-            lambda: write({middle: {}, last: {"parents": first}}), timeout_s=60
-        )
+        result = write({middle: {}, last: {"parents": first}})
         assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
 
 
