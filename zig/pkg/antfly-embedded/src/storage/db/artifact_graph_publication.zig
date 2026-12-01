@@ -283,6 +283,7 @@ test "ordered artifact inventory graph publication validates guards generations 
             try result.bindAcceptedDagPublication(&writer, command, preview, &.{.{ .vote = physical_vote }});
             try writer.put(edge_key, edge);
             try writer.commit();
+            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), command, &budget));
         }
         {
             var writer = try store.beginWriteTxn();

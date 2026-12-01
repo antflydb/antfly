@@ -3345,9 +3345,29 @@ pub const DocStore = struct {
         deletes: []const []const u8,
         budget: *@import("../graph/dag_validation.zig").Budget,
     ) !@import("db/dag_graph_effects.zig").PreparedSource {
+        return self.previewDagSourceImageWithPublication(scratch, transaction, writes, deletes, budget, null);
+    }
+
+    fn previewDagSourceImageWithPublication(
+        self: *DocStore,
+        scratch: Allocator,
+        transaction: [16]u8,
+        writes: []const KVPair,
+        deletes: []const []const u8,
+        budget: *@import("../graph/dag_validation.zig").Budget,
+        graph_publication: ?@import("db/artifact_publication.zig").Command,
+    ) !@import("db/dag_graph_effects.zig").PreparedSource {
         var batch = try self.beginWriteBatchWithOptions(.{});
         defer batch.abort();
         var txn = batch.asTxn();
+        if (graph_publication) |command| {
+            const publication = @import("db/artifact_publication.zig");
+            const namespace = try txn.get(&internal_keys.identity_namespace_key);
+            if (!std.mem.eql(u8, namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
+            try publication.requireUnrejectedGraphCandidate(&txn, command);
+            try publication.validateArtifactSources(scratch, &txn, command.namespace, command.sources, command.artifact_sources);
+            try publication.validateArtifactSources(scratch, &txn, command.namespace, command.sources, command.mutation_preconditions);
+        }
         for (deletes) |key| {
             try budget.checkpoint();
             if (internal_keys.isGraphEdgeArtifactKey(key))
@@ -3364,7 +3384,8 @@ pub const DocStore = struct {
 
     /// Preview the actual graph keys written by an authenticated generated
     /// publication. The caller holds the apply fence and validates the
-    /// publication guards before it can use the image as a source vote.
+    /// catalog and primary source guards before using the image as a vote.
+    /// Artifact dependency and mutation guards share the preview snapshot.
     pub fn previewDagPublicationImage(
         self: *DocStore,
         scratch: Allocator,
@@ -3393,7 +3414,7 @@ pub const DocStore = struct {
                 try writes.append(scratch, .{ .key = mutation.key, .value = value });
             } else try deletes.append(scratch, mutation.key);
         }
-        const image = try self.previewDagSourceImage(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget);
+        const image = try self.previewDagSourceImageWithPublication(scratch, effects.publicationTransaction(command.publication_digest), writes.items, deletes.items, budget, command);
         if (!std.mem.eql(u8, &image.namespace, &command.namespace)) return error.GraphConstraintOwnerChanged;
         return image;
     }
