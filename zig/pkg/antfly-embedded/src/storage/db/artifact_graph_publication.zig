@@ -211,6 +211,7 @@ test "ordered artifact inventory graph publication validates guards generations 
                 .edge_types = &.{"links"},
             }}, 1);
             const activations = ordered.dag_activations.?[0].proofs;
+            try writer.put(&keys.identity_namespace_key, &command.namespace);
             try @import("../source_authority.zig").bind(&writer, .native, command.namespace);
             var missing = ordered;
             missing.dag_activations = null;
@@ -327,6 +328,22 @@ test "ordered artifact inventory graph publication validates guards generations 
         {
             var writer = try store.beginWriteTxn();
             defer writer.abort();
+            try writer.put(reverse, edge);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            const validation = @import("../../graph/dag_validation.zig");
+            const Clock = struct {
+                fn now(_: *anyopaque) u64 {
+                    return 0;
+                }
+            };
+            var budget: validation.Budget = .{ .clock = .{ .context = &writer, .now = Clock.now } };
+            const prepared = try writer.artifact_inputs.prepareDagSource(scratch, &writer, request.attempt.transaction, &budget);
+            try std.testing.expectEqual(@as(usize, 1), prepared.changes.len);
+            try writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared, &budget);
+            try writer.delete(reverse);
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared, &budget));
             try writer.put(reverse, edge);
             try std.testing.expectError(error.GraphCycle, writer.commit());
         }

@@ -303,6 +303,27 @@ pub const Capture = struct {
         return dag_effects.collectBoundArtifactChanges(scratch, txn, namespace, changes, budget);
     }
 
+    /// Materialize a source vote from the same staged writer used to plan
+    /// the physical effects. The caller owns the arena and its snapshot.
+    pub fn prepareDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, transaction: [16]u8, budget: *@import("../graph/dag_validation.zig").Budget) !dag_effects.PreparedSource {
+        if (self.dag_fence_changed) return error.GraphConstraintBusy;
+        try DagSourceFence.requireWritable(txn);
+        const raw_namespace = try txn.get(&keys.identity_namespace_key);
+        if (raw_namespace.len != 24) return error.InvalidDagAuthority;
+        const namespace = raw_namespace[0..24].*;
+        const effects = try self.collectDagSourceEffects(scratch, txn, namespace, budget);
+        return dag_effects.PreparedSource.init(transaction, namespace, effects);
+    }
+
+    /// The committing writer must produce the entire frozen image, including
+    /// retirements and effects from other producers in the same transaction.
+    pub fn requirePreparedDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, prepared: dag_effects.PreparedSource, budget: *@import("../graph/dag_validation.zig").Budget) !void {
+        const actual = try self.prepareDagSource(scratch, txn, prepared.transaction, budget);
+        if (!std.mem.eql(u8, &actual.namespace, &prepared.namespace) or
+            !std.mem.eql(u8, &actual.digest, &prepared.digest))
+            return error.GraphConstraintAttemptConflict;
+    }
+
     /// Called after retained capture; its native clock advance, if any, is
     /// reused. The caller temporarily suppresses retained metadata observation
     /// while this helper stages only the revision sidecars and native clock.
