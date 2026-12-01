@@ -2382,7 +2382,7 @@ pub const Store = struct {
     /// Called with SourceLock held, and returns with it held on every path.
     /// One reserved generation excludes GC/checkpoint builders, but ordinary
     /// preparations can append while encoding and file I/O run on the cut.
-    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32, yield_to_writers: bool, maintenance_stop: ?*const std.atomic.Value(bool)) !void {
+    fn checkpointSnapshotLocked(self: *Store, base_shards: ?u32, online: bool, maintenance_stop: ?*const std.atomic.Value(bool)) !void {
         if (self.checkpoint_running) return;
         if (base_shards == null and !self.opened.store.wal_has_mutations) return;
         // Seal the cut so publication can retain later WAL extents without
@@ -2421,13 +2421,15 @@ pub const Store = struct {
         defer if (wal_build) |*build| build.deinit();
         // A primary writer can wait for bounded WAL admission while owning
         // DB.apply. Yield optional base work so the writer can make progress.
-        const stage: CheckpointStage = .{ .source = self, .yield_to_writers = yield_to_writers, .maintenance_stop = maintenance_stop };
-        const cancellation: @import("antfly_cancellation").CancellationToken = if (yield_to_writers or maintenance_stop != null)
+        const stage: CheckpointStage = .{ .source = self, .yield_to_writers = online, .maintenance_stop = maintenance_stop };
+        const cancellation: @import("antfly_cancellation").CancellationToken = if (online or maintenance_stop != null)
             .{ .ptr = &stage, .is_cancelled_fn = CheckpointStage.beforeWork }
         else
             .none;
         if (base_shards) |shards| {
-            base_build = try input.stageDeltasToBaseCancellable(shards, 1024 * 1024, cancellation);
+            // Searches resolve exact vectors from this base as soon as it is published.
+            // Let the kernel reclaim online output under normal memory pressure.
+            base_build = try input.stageDeltasToBaseWithCacheIntent(shards, 1024 * 1024, cancellation, if (online) .cached_sequential else .cold_sequential);
             if (base_build == null) return;
         } else {
             wal_build = try input.stageWalToDeltaWithPolicy(true, self.append_only);
@@ -4297,6 +4299,74 @@ test "source vector payloads collection retains lagging durable ANN versions and
         defer recovered.deinit();
         try std.testing.expectEqual(@as(u64, 1), recovered.statsSnapshot().retained_payloads);
         try std.testing.expectEqual(@as(u64, 1), source.stats.collection_mark_max_step_rows);
+    }
+}
+
+test "source vector payloads retain online consolidation output for serving" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        const io = lsm.storage_io;
+        var block_sink: io.AtomicWriteSink.VTable = undefined;
+        var normal: usize = 0;
+        var cold: usize = 0;
+        var cached: usize = 0;
+
+        fn begin(ptr: *anyopaque, allocator: Allocator, path: []const u8) !io.AtomicWriteSink {
+            const memory: *lsm.MemoryStorage = @ptrCast(@alignCast(ptr));
+            var sink = try memory.storage().beginAtomicWrite(allocator, path);
+            if (std.mem.endsWith(u8, path, ".afvb")) {
+                block_sink = sink.vtable.*;
+                block_sink.set_cache_intent = record;
+                sink.vtable = &block_sink;
+            }
+            return sink;
+        }
+
+        fn record(_: *anyopaque, intent: io.AtomicWriteCacheIntent) void {
+            switch (intent) {
+                .normal => normal += 1,
+                .cold_sequential => cold += 1,
+                .cached_sequential => cached += 1,
+            }
+        }
+    };
+
+    const override = if (@import("builtin").link_libc) std.c.getenv("ANTFLY_EXPERIMENT_VECTOR_WRITE_CACHE") else null;
+    const warm_all = if (override) |value| std.mem.eql(u8, std.mem.span(value), "all") else false;
+    const artifact = try codec.encodeDenseEmbeddingAlloc(alloc, 1, &.{ 1, 2, 3 });
+    defer alloc.free(artifact);
+    const ref = try payload.Reference.forArtifact("model", artifact);
+    for ([_]bool{ false, true }) |reshard| {
+        var memory = lsm.MemoryStorage.init(alloc);
+        defer memory.deinit();
+        var storage = memory.storage();
+        var vtable = storage.vtable.*;
+        vtable.begin_atomic_write = Probe.begin;
+        storage.vtable = &vtable;
+        var source = try Store.open(alloc, storage, "/online-base-cache", false);
+        defer source.deinit();
+        try Store.prepare(&source, &.{.{ .reference = ref, .artifact = artifact }});
+        const initial_shards = source.opened.store.manifest.?.shard_count;
+        const shards = if (reshard) 2 * initial_shards else initial_shards;
+        source.segment_sizing = .{ .target_bytes = 1, .min_shards = shards, .max_shards = shards };
+
+        Probe.normal = 0;
+        Probe.cold = 0;
+        Probe.cached = 0;
+        const stopping = std.atomic.Value(bool).init(false);
+        source.requestConsolidation();
+        try std.testing.expect(try source.runRequestedConsolidation(&stopping));
+        try std.testing.expectEqual(shards, source.opened.store.manifest.?.shard_count);
+        if (warm_all) {
+            try std.testing.expectEqual(@as(usize, shards) + 1, Probe.normal);
+            try std.testing.expectEqual(@as(usize, 0), Probe.cold + Probe.cached);
+        } else {
+            try std.testing.expectEqual(@as(usize, shards), Probe.cached);
+            try std.testing.expectEqual(@as(usize, 1), Probe.cold); // Initial intent for the WAL delta.
+        }
+        const resolved = try Store.resolve(&source, alloc, "model", ref);
+        defer alloc.free(resolved);
+        try std.testing.expectEqualSlices(u8, artifact, resolved);
     }
 }
 
