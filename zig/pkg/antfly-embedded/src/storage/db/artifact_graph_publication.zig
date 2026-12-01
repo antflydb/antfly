@@ -298,7 +298,7 @@ test "ordered artifact inventory graph publication validates guards generations 
         const reverse = try keys.graphEdgeArtifactKeyWithSourceAlloc(alloc, "owner", "g", "links", "entity", "target");
         defer alloc.free(reverse);
         {
-            var read = try store.beginReadTxn();
+            var read = try store.beginWriteTxn();
             defer read.abort();
             var arena = std.heap.ArenaAllocator.init(alloc);
             defer arena.deinit();
@@ -313,6 +313,11 @@ test "ordered artifact inventory graph publication validates guards generations 
                 .limits = .{ .requests = 1 },
                 .clock = .{ .context = &read, .now = Clock.now },
             };
+            var absent_authority: validation.Budget = .{ .clock = budget.clock };
+            try std.testing.expectError(error.GraphConstraintNotReady, effects.stageLocalArtifactChanges(arena.allocator(), &read, command.namespace, &.{.{
+                .domain = @splat(99),
+                .replacement = .{ .owner = @splat(1), .source = "target", .targets = &.{} },
+            }}, command.publication_digest, &absent_authority));
             const normalized = try effects.collectBoundArtifactChanges(arena.allocator(), &read, command.namespace, &.{
                 .{ .key = edge_key, .before = command.producer_generation, .after = null },
                 .{ .key = reverse, .before = null, .after = command.producer_generation },

@@ -557,25 +557,27 @@ pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: aut
 
 /// Stage all co-located contributions of a physical writer in their final
 /// state. Already staged producer decisions are recognized by their manifest.
-pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entries: []BoundReplacement, publication: ?authority.Digest, budget: *validation.Budget) !void {
+pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entries: []const BoundReplacement, publication: ?authority.Digest, budget: *validation.Budget) !void {
     if (entries.len == 0) return;
     const source_digest = try sourceChangesDigest(namespace, entries);
-    var len: usize = 0;
-    for (entries) |entry| {
-        try budget.consume(.requests, 1);
-        if (try authority.Contributions.matchesReplacement(alloc, txn, entry.domain, entry.replacement)) continue;
-        entries[len] = entry;
-        len += 1;
-    }
-    if (len == 0) return;
-    const replacements = try alloc.alloc(Replacement, len);
-    for (entries[0..len], replacements) |entry, *item| item.* = entry.replacement;
+    var replacements: std.ArrayList(Replacement) = .empty;
+    defer replacements.deinit(alloc);
     var start: usize = 0;
-    while (start < len) {
+    while (start < entries.len) {
         const domain = entries[start].domain;
         var end = start + 1;
-        while (end < len and std.mem.eql(u8, &domain, &entries[end].domain)) : (end += 1) {}
+        while (end < entries.len and std.mem.eql(u8, &domain, &entries[end].domain)) : (end += 1) {}
+        // An absent contribution is meaningful only at the certified owner.
+        // In particular, a removal on a remote source cannot be a local no-op.
         const state = try authority.Storage.requireActive(txn, domain);
+        replacements.clearRetainingCapacity();
+        for (entries[start..end]) |entry| {
+            try budget.consume(.requests, 1);
+            if (try authority.Contributions.matchesReplacement(alloc, txn, domain, entry.replacement)) continue;
+            try replacements.append(alloc, entry.replacement);
+        }
+        start = end;
+        if (replacements.items.len == 0) continue;
         var hash = std.crypto.hash.sha2.Sha256.init(.{});
         hash.update("antfly/dag-physical-writer/v2");
         hash.update(&source_digest);
@@ -585,18 +587,17 @@ pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entr
         hash.update(&revision);
         if (publication) |digest| hash.update(&digest);
         const version = hash.finalResult();
-        const candidate = authority.Contributions.candidate(version, replacements[start..end]);
+        const candidate = authority.Contributions.candidate(version, replacements.items);
         const vote: @import("../transactions.zig").DagDomainPrepare = .{
             .domain = domain,
             .epoch = state.owner_epoch,
             .revision = state.revision,
             .producer_versions = version,
             .attempt = .{ .id = candidate, .transaction = candidate[0..16].*, .candidate = candidate },
-            .replacements = replacements[start..end],
+            .replacements = replacements.items,
         };
         var witness: validation.Witness = .{};
         _ = try vote.stagePublication(alloc, txn, budget, &witness);
-        start = end;
     }
 }
 
