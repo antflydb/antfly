@@ -193,11 +193,11 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     # exactly one accepted orientation and a semantic rejection of its inverse.
     first = api._request("POST", path, {"inserts": {x: {"parents": y}}})
     second = api._request("POST", path, {"inserts": {y: {"parents": x}}})
-    assert sorted([first.status_code, second.status_code]) == [200, 409], [
-        first.text,
-        second.text,
-    ]
-    assert (second if first.ok else first).json()["code"] == "graph_cycle"
+    accepted, rejected = (first, second) if first.ok else (second, first)
+    assert accepted.status_code == 201, accepted.text
+    assert accepted.json()["status"] == "committed"
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["code"] == "graph_cycle"
 
     if api.supports_restart:
         api.restart_server()

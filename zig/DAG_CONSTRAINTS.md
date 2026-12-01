@@ -313,13 +313,25 @@ adjacency. The authority reservation benchmark reports busy rejections and
 median time per operation at 0, 1, 7, and 63 challengers per reservation.
 End-to-end network and durable publication costs require a running cluster.
 
-Production qualification remains necessary: opposing cross-shard writes,
-generated/generated and generated/explicit races, contribution ownership and
-source-precedence integration, invalid-candidate inspection and downstream
-blocking, crash injection at every publication boundary, active-owner changes,
-shard split/move/merge, resumable activation, backup/restore, runtime admission,
-authorization and HTTP/embedded parity. Primitive tests do not establish these
-acceptance criteria for issue #1637.
+The HTTP tests in `e2e/antfly/test_graph.py` start with documents on a
+two-shard Raft table. They exercise multi-parent activation, self-loops,
+cross-shard cycles, explicit relationships opposing field-derived ones, atomic
+reparenting, opposing simultaneous requests, and index retirement. A separate
+test checks that an existing cross-shard cycle produces a redacted terminal
+failure on both the individual and list index endpoints.
+
+The storage tests round-trip a native replica snapshot under the same source
+identity and reject a cycle after a term change. Two-root staged publication
+tests exercise owner votes, rejected candidate inspection, and recovery across
+reopen. The ordered-artifact suite checks downstream freshness after an invalid
+replacement crosses a catalog epoch. Historical restores and range-copy
+protocols that cannot enroll a successor source reject constrained roots.
+
+Remaining qualification includes simultaneous generated publications on a live
+cluster, fault injection across coordinator decisions and participant delivery,
+and coordinated split, merge, and historical restore with changed ownership.
+Standalone native and Lite catalog creation need a local activation driver
+before they can initiate an enforcing generation.
 
 ## Local kernel benchmark sample
 
