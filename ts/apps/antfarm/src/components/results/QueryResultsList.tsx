@@ -17,9 +17,10 @@ import ResultsToolbar, { type SortMode, type ViewMode } from "./ResultsToolbar";
 interface QueryResultsListProps {
   result: QueryResult;
   className?: string;
+  searchText?: string;
 }
 
-const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className }) => {
+const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className, searchText }) => {
   const [viewMode, setViewMode] = useState<ViewMode>("cards");
   const [sortMode, setSortMode] = useState<SortMode>("relevance");
   const [expandedItems, setExpandedItems] = useState<Set<number>>(new Set());
@@ -202,6 +203,7 @@ const QueryResultsList: React.FC<QueryResultsListProps> = ({ result, className }
                 isExpanded={expandedItems.has(index)}
                 onToggle={() => handleToggleItem(index)}
                 visibleFields={visibleFields}
+                searchText={searchText}
               />
             ))}
           </div>

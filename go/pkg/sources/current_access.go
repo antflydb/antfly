@@ -35,6 +35,7 @@ func (c *CollaborationConnector) checkDriveContentAccess(ctx context.Context, id
 // It never reads normalized blobs or downloads/extracts content, and it permits
 // remote edits while preserving the published content revision until the next sync.
 func (c *CollaborationConnector) AuthorizeInventory(ctx context.Context, r Request, inventory Inventory) error {
+
 	var policy struct {
 		TTL int `json:"permission_ttl_seconds"`
 	}
@@ -43,6 +44,9 @@ func (c *CollaborationConnector) AuthorizeInventory(ctx context.Context, r Reque
 	}
 	if policy.TTL == 0 {
 		policy.TTL = 900
+		if c.ProviderName == ProviderMicrosoft365 {
+			policy.TTL = 3600
+		}
 	}
 	if policy.TTL < 60 || policy.TTL > 86400 {
 		return ErrInvalidInput
@@ -93,6 +97,9 @@ func (c *CollaborationConnector) authorizeInventoryOnce(ctx context.Context, r R
 	config, err := decodeSourceConfig[CollaborationConfig](r.Config)
 	if err != nil {
 		return err
+	}
+	if c.ProviderName == ProviderMicrosoft365 {
+		return c.authorizeMicrosoft(microsoftAuditContext(ctx), r, config, inventory.Objects)
 	}
 	if c.ProviderName == ProviderGoogleWorkspace && config.Resource == "drive" {
 		client, _, err := driveContentClient(c.HTTPClient)

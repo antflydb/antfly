@@ -277,6 +277,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
   const [selectedIndex, setSelectedIndex] = useState<IndexStatus | null>(null);
   const [query, setQuery] = useState("");
   const [queryResult, setQueryResult] = useState<QueryResult | null>(null);
+  const [resultSearchText, setResultSearchText] = useState("");
   const [queryIndexes, setQueryIndexes] = useState<string[]>([]);
   const [fullTextIndex, setFullTextIndex] = useState("");
   const [filterQuery, setFilterQuery] = useState(JSON.stringify({}, null, 2));
@@ -672,6 +673,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
       )
         return;
       setQueryResult(response?.responses?.[0] || null);
+      setResultSearchText(queryMode === "builder" ? query : "");
     } catch (e) {
       if (
         controller.signal.aborted ||
@@ -690,6 +692,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
     client,
     tableName,
     queryMode,
+    query,
     parsedJsonQuery,
     semanticQueryRequest,
     artifactSelectionError,
@@ -1520,7 +1523,7 @@ const TableDetailsPage: React.FC<TableDetailsPageProps> = ({ currentSection = "o
                   <CardTitle>Query Results</CardTitle>
                 </CardHeader>
                 <CardContent>
-                  <QueryResultsList result={queryResult} />
+                  <QueryResultsList result={queryResult} searchText={resultSearchText} />
                 </CardContent>
               </Card>
             )}
