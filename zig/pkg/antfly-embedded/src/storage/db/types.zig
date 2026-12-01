@@ -5013,6 +5013,7 @@ pub const ExternalTransactionBegin = struct {
 };
 
 pub const ExternalTransactionResolution = struct {
+    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
     replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
     txn_id: TxnId,

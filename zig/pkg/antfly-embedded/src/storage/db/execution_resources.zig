@@ -1412,6 +1412,7 @@ pub const BatchExecutionOptions = struct {
 pub const OrderedApplyReceipt = types.OrderedApplyReceipt;
 
 pub const TransactionResolution = struct {
+    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
     replication_resolution: ?transactions_mod.ReplicationOrderedPhase = null,
     document_revision_references: []const @import("../document_revision_reservation.zig").Reference = &.{},
     prepared_graph_effects_checked: bool = false,

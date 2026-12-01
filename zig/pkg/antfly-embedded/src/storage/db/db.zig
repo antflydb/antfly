@@ -34815,6 +34815,9 @@ pub const DB = struct {
 
     pub fn resolveExternalTransaction(self: *DB, request: types.ExternalTransactionResolution) !void {
         if (comptime storage_engine.enabled) return storage_engine.call("resolveExternalTransaction", .{ self, request });
+        if (request.dag_source_acceptances.len != 0 and
+            (request.status != .committed or request.ordered_receipt == null))
+            return error.InvalidBatchRequest;
         try request.owner.validate();
         const replication_resolution: ?transactions_mod.ReplicationOrderedPhase = if (request.replication_source_permit) |permit| blk: {
             const position = request.ordered_receipt orelse return error.OrderedApplyRequired;
@@ -34825,7 +34828,7 @@ pub const DB = struct {
         if (request.completion_owner) |binding| {
             if (request.ordered_receipt == null or !std.mem.eql(u8, &request.owner.metadata_incarnation, &binding.metadata_incarnation)) return error.InvalidHistoryAdmission;
         }
-        try local_mutation.resolveExternalTransactionIntents(self, request.txn_id, request.status, request.commit_version, request.sync_level, request.visibility_cancellation, request.ordered_receipt, request.resolved_participant, request.owner, replication_resolution, request.completion_owner);
+        try local_mutation.resolveExternalTransactionIntents(self, request.txn_id, request.status, request.commit_version, request.sync_level, request.visibility_cancellation, request.ordered_receipt, request.resolved_participant, request.owner, replication_resolution, request.completion_owner, request.dag_source_acceptances);
     }
 
     fn activateExternalTransaction(self: *DB, txn_id: types.TxnId, req: types.TransactionIntentRequest, ordered: ?OrderedApplyReceipt) !void {
@@ -174501,6 +174504,14 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
     try decoder.decode(packet, encoded);
     const recovered = try Source.decode(scratch, packet);
     try std.testing.expectEqualDeep(source, recovered);
+    const source_vote = types.DagDomainPrepare.fromSourceEffects(domain, 1, 1, source_id, producer_versions, replacements);
+    try std.testing.expectError(error.InvalidBatchRequest, db.resolveExternalTransaction(.{
+        .txn_id = source_id,
+        .owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+        .status = .committed,
+        .commit_version = 400,
+        .dag_source_acceptances = &.{.{ .vote = source_vote }},
+    }));
     try db.abortTransaction(source_id, 400);
     try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = source_query }));
 }

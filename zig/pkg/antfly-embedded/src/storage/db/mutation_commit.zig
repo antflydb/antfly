@@ -1469,6 +1469,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .{
                             .external_decision_owner = resolution.external_decision_owner,
                             .replication_resolution = resolution.replication_resolution,
+                            .dag_source_acceptances = resolution.dag_source_acceptances,
                             .publication_ordered_position = if (opts.ordered_apply_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                             .source_purpose = resolution.source_purpose,
                             .source_scope = resolution.source_scope,
@@ -4742,6 +4743,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .{
                         .external_decision_owner = resolution.external_decision_owner,
                         .replication_resolution = resolution.replication_resolution,
+                        .dag_source_acceptances = resolution.dag_source_acceptances,
                         .publication_ordered_position = if (opts.ordered_apply_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                         .source_purpose = resolution.source_purpose,
                         .source_scope = resolution.source_scope,
@@ -6141,11 +6143,12 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             owner: transactions_mod.ExternalDecisionOwner,
             replication: ?transactions_mod.ReplicationOrderedPhase,
             completion_owner: ?@import("../transaction_completion.zig").RoutedOwner,
+            dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance,
         ) !void {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, cancellation, receipt, participant, null, completion_owner, &preparation.guard, null, null, null, owner, replication, dag_source_acceptances) catch |err| return preparation.mapError(err);
         }
 
         pub fn resolveTransactionIntentsPrepared(
@@ -6178,7 +6181,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             preparation: *PreparedRowAllocator,
             source_scope: ?@import("../source_scope.zig").Reference,
         ) !void {
-            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null);
+            return resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, status, commit_version, sync_level, visibility_cancellation, ordered_receipt, resolved_participant, source_purpose, completion_owner, preparation, source_scope, null, null, null, null, &.{});
         }
 
         pub fn resolveClosedLegacyTerminalInternal(self: anytype, proof: transactions_mod.LegacyTerminalResolution, receipt: OrderedApplyReceipt, owner: @import("../transaction_completion.zig").RoutedOwner, outcome_write: docstore_mod.KVPair) !void {
@@ -6186,7 +6189,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
-            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null) catch |err| return preparation.mapError(err);
+            resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}) catch |err| return preparation.mapError(err);
         }
 
         fn resolveTransactionIntentsPreparedScopedWithLegacy(
@@ -6206,6 +6209,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             legacy_outcome_write: ?docstore_mod.KVPair,
             external_decision_owner: ?transactions_mod.ExternalDecisionOwner,
             replication_resolution: ?transactions_mod.ReplicationOrderedPhase,
+            dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance,
         ) !void {
             const alloc = preparation.allocator();
             // Ordered apply must never await work whose publication needs a
@@ -6239,6 +6243,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                     .{
                         .external_decision_owner = external_decision_owner,
                         .replication_resolution = replication_resolution,
+                        .dag_source_acceptances = dag_source_acceptances,
                         .publication_ordered_position = if (ordered_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                         .source_purpose = source_purpose,
                         .source_scope = source_scope,
@@ -6302,6 +6307,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .{
                             .external_decision_owner = external_decision_owner,
                             .replication_resolution = replication_resolution,
+                            .dag_source_acceptances = dag_source_acceptances,
                             .publication_ordered_position = if (ordered_receipt) |cut| .{ .term = cut.term, .index = cut.index } else null,
                             .source_purpose = source_purpose,
                             .source_scope = source_scope,
@@ -6386,6 +6392,7 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                         .document_revision_references = intents.document_revision_references,
                         .external_decision_owner = external_decision_owner,
                         .replication_resolution = replication_resolution,
+                        .dag_source_acceptances = dag_source_acceptances,
                         .legacy_terminal = legacy_terminal,
                         .legacy_outcome_write = legacy_outcome_write,
                         .source_purpose = source_purpose,
