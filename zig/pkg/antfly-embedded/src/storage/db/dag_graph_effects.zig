@@ -286,11 +286,18 @@ pub const PreparedSource = struct {
         try txn.put(&key, packet);
     }
 
+    pub fn requireUnprepared(txn: anytype, transaction: authority.TransactionId) !void {
+        if (txn.get(&storageKey(transaction))) |_| {
+            return error.GraphConstraintAttemptConflict;
+        } else |err| if (err != error.NotFound) return err;
+    }
+
     /// Terminal source resolution owns packet retirement. Commit must apply
     /// the frozen image under an accepted authority decision.
-    pub fn retireAfterAbort(txn: anytype, transaction: authority.TransactionId) !void {
+    pub fn resolve(txn: anytype, transaction: authority.TransactionId, committed: bool) !void {
         const key = storageKey(transaction);
         _ = txn.get(&key) catch |err| if (err == error.NotFound) return else return err;
+        if (committed) return error.GraphConstraintNotReady;
         try txn.delete(&key);
     }
 
@@ -310,7 +317,7 @@ pub const PreparedSource = struct {
 
     /// The packet is an immutable prepare image. Its digest binds both the
     /// transaction and source namespace to the complete replacement sequence.
-    pub fn encode(self: PreparedSource, alloc: A) ![]u8 {
+    pub fn encodedSize(self: PreparedSource) !usize {
         var size: usize = magic.len + self.transaction.len + self.namespace.len + self.digest.len + 4;
         if (self.changes.len > limits.requests) return error.GraphConstraintCapacity;
         var targets_left = limits.edges;
@@ -322,6 +329,11 @@ pub const PreparedSource = struct {
             for (replacement.targets) |target| size +|= 4 +| target.len;
             if (size > limits.bytes) return error.GraphConstraintCapacity;
         }
+        return size;
+    }
+
+    pub fn encode(self: PreparedSource, alloc: A) ![]u8 {
+        const size = try self.encodedSize();
         const digest = try preparedSourceDigest(self.transaction, self.namespace, self.changes);
         if (!std.mem.eql(u8, &digest, &self.digest)) return error.GraphConstraintAttemptConflict;
 
