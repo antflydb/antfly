@@ -64788,7 +64788,8 @@ test "complete Metal training frame assigns GELU and LayerNorm gradients and the
     var result = try executable.run(a, .{ .host_inputs = &inputs, .prepared_routes = selected, .region_claims = &claims, .output_placement = .producer, .activation_readbacks = .forbidden, .collect_partition_stats = true });
     defer result.deinit(&executable.runtime);
     try std.testing.expectEqual(@as(u64, 1), result.stats.runtime_region_plan_dispatches);
-    try std.testing.expectEqual(@as(u64, 1), result.stats.assigned_kernel_dispatches);
+    // The physical frame records the LayerNorm region and the standalone GELU.
+    try std.testing.expectEqual(@as(u64, 2), result.stats.assigned_kernel_dispatches);
     try std.testing.expectEqual(@as(u64, 0), result.stats.graph_plan_slots_reserved);
     const expected = [_][]const f32{ &.{ -2, 0, 2, -4, 0, 4, 0, 0, 0, 3, 3, 3 }, &.{ 0.5, 0.5, 0.5, 1, 1, 1 } };
     for (result.outputs, expected) |out, want| {
