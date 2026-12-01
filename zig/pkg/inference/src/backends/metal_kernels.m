@@ -34532,7 +34532,7 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
         runtime->q8_0_pair_activation_mm_f16_output_pipeline = (disable_runtime_q8_mm || disable_runtime_q8_pair_activation_mm) ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_multiply_mm_out_f16");
         runtime->q8_0_pair_activation_mm_sg_v2_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2");
         runtime->q8_0_pair_activation_mm_sg_v2_f16_output_pipeline = disable_runtime_q8_pair_activation_sg_v2 ? nil : termite_metal_make_pipeline(device, library, @"termite_q8_0_pair_activation_mm_sg_v2_out_f16");
-        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_interpolated_grid_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
+        termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_q8_0_activation_multiply_reduce_pipeline, antfly_metal_index_bf16_projection_pair_split_k16_pipeline - antfly_metal_index_q8_0_activation_multiply_reduce_pipeline + 1u);
         if (runtime->precise_library_safe && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_RECURRENT_STRICT_COLUMNS4")))
             termite_metal_load_pipeline_catalog(runtime, device, library, precise_library, antfly_metal_index_gated_delta_strict_columns4_pipeline, 1);
         const BOOL missing_required_pipeline = termite_metal_missing_required_pipeline(runtime);

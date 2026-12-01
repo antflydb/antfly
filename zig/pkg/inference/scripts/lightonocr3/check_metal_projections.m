@@ -4420,6 +4420,12 @@ static int pipeline_preparation_check(void) {
     }
     termite_metal_decode_runtime *legacy = termite_metal_decode_runtime_create();
     if (legacy == NULL || legacy->pipeline_quant_formats != UINT16_MAX) return 5;
+    if (!legacy->bf16_gemv_pair_asymmetric_pipeline ||
+        !legacy->bf16_projection_pair_split_k8_pipeline ||
+        !legacy->bf16_projection_pair_split_k16_pipeline) {
+        fprintf(stderr, "production constructor did not prepare the paired BF16 projections\n");
+        return 8;
+    }
     for (size_t i = 0; i < ANTFLY_METAL_PIPELINE_COUNT; ++i) {
         if (termite_metal_prepare_catalog_entry(i, q8) &&
             *termite_metal_catalog_slot(selected, i) != *termite_metal_catalog_slot(legacy, i)) return 6;
