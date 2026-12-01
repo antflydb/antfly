@@ -16382,6 +16382,74 @@ pub const DataServer = struct {
         return domains;
     }
 
+    /// Enlist the authority roots named by the affected sources against the
+    /// same catalog generation that routed the writes.
+    pub fn discoverDagOwnersForWrite(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        snapshot: @import("../api/table_catalog.zig").RoutedSpanSnapshot,
+        source_groups: []const u64,
+        transaction: antfly.db.types.TxnId,
+        cancellation: antfly.db.types.CancellationToken,
+    ) ![]const @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare {
+        const Owner = @import("antfly_local_sources").api_distributed_txn_contract.DagOwnerPrepare;
+        if (source_groups.len == 0) return &.{};
+        const deadline = GraphReadDeadline.init(self, cancellation, 5_000);
+        var groups: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+        for (snapshot.routes, 0..) |route, index| {
+            if (deadline.timedOut()) return error.GraphConstraintCapacity;
+            try cancellation.check();
+            const entry = try groups.getOrPut(scratch, route.group_id);
+            if (entry.found_existing) return error.TopologyChanged;
+            entry.value_ptr.* = index;
+        }
+        var requested: std.AutoHashMapUnmanaged(DagAuthority.Digest, [24]u8) = .empty;
+        var authorities: std.AutoHashMapUnmanaged([24]u8, void) = .empty;
+        var visited: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        for (source_groups) |group_id| {
+            const index = groups.get(group_id) orelse return error.TopologyChanged;
+            if ((try visited.getOrPut(scratch, group_id)).found_existing) continue;
+            if (visited.count() > DagSourceEffects.PreparedSource.max_sources) return error.GraphConstraintCapacity;
+            const source = activationRouteForFence(snapshot.fenceAt(index));
+            const bindings = try self.readDagSourceBindings(scratch, table_name, source, deadline.token()) catch |err|
+                return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err);
+            for (bindings) |binding| {
+                const domain = try requested.getOrPut(scratch, binding.id);
+                if (domain.found_existing) {
+                    if (!std.mem.eql(u8, domain.value_ptr, &binding.authority_namespace)) return error.GraphConstraintOwnerChanged;
+                } else {
+                    domain.value_ptr.* = binding.authority_namespace;
+                    if (requested.count() > 64) return error.GraphConstraintCapacity;
+                }
+                try authorities.put(scratch, binding.authority_namespace, {});
+            }
+        }
+        if (requested.count() == 0) return &.{};
+        var owners: std.ArrayList(Owner) = .empty;
+        for (snapshot.routes, 0..) |_, index| {
+            if (authorities.count() == 0) break;
+            if (deadline.timedOut()) return error.GraphConstraintCapacity;
+            try cancellation.check();
+            const route = activationRouteForFence(snapshot.fenceAt(index));
+            if (!authorities.remove(route.namespace)) continue;
+            const plan = (try self.discoverDagAuthorityPlan(scratch, table_name, route, transaction, deadline.token()) catch |err|
+                return if (deadline.classify(err) == error.Timeout) error.GraphConstraintCapacity else deadline.classify(err)) orelse return error.GraphConstraintNotReady;
+            var votes: std.ArrayList(antfly.db.types.DagDomainPrepare) = .empty;
+            for (plan.domains) |vote| {
+                const namespace = requested.get(vote.domain) orelse continue;
+                if (!std.mem.eql(u8, &namespace, &route.namespace)) return error.GraphConstraintOwnerChanged;
+                try votes.append(scratch, vote);
+                _ = requested.remove(vote.domain);
+            }
+            if (votes.items.len == 0) return error.GraphConstraintNotReady;
+            try owners.append(scratch, .{ .fence = plan.fence, .domains = try votes.toOwnedSlice(scratch) });
+        }
+        if (authorities.count() != 0) return error.TopologyChanged;
+        if (requested.count() != 0) return error.GraphConstraintNotReady;
+        return owners.toOwnedSlice(scratch);
+    }
+
     pub fn readAcceptedDagVote(
         self: *DataServer,
         scratch: std.mem.Allocator,
