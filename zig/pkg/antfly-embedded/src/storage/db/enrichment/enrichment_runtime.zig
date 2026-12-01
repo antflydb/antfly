@@ -573,7 +573,11 @@ const generated_pdf_default_max_document_pages: usize = 2048;
 const generated_pdf_absolute_max_document_pages: usize = 16_384;
 const generated_pdf_artifact_scan_work_max_keys: usize = generated_pdf_absolute_max_document_pages * 8;
 const generated_pdf_stage_cleanup_page_keys: usize = 512;
-const maximum_pdf_page_inline_png_bytes: usize = 8 * 1024 * 1024;
+const attachment_limit = @import("attachment_limit.zig");
+// Historical v1 page identities include both the 8 MiB ceiling and its
+// transport-clamped value. Keep those slots stable across policy changes.
+const pdf_identity_v1_attachment_bytes: usize = 8 * 1024 * 1024;
+const default_pdf_attachment_bytes: usize = pdf_identity_v1_attachment_bytes;
 // PDF page identities and geometry are generated internally and bounded, but
 // reserve explicit serialization slack so admission never depends on the
 // decimal spelling of a page box or rotation.
@@ -1218,7 +1222,21 @@ test "PDF image embedding has a media-sized batch byte default" {
     try std.testing.expect(!requestCanBatchPlainDense(request));
 }
 
+const PdfCodecPolicy = @FieldType(document_extraction_mod.PdfPageRenderRequest, "codecs");
+
+fn pdfReaderCodecs(capabilities: anytype) ?PdfCodecPolicy {
+    const png = capabilities.acceptsMimeType("image/png");
+    if (capabilities.acceptsMimeType("image/webp")) return if (png) .adaptive else .webp;
+    return if (png) .png else null;
+}
+
+fn pdfPlanningMime(policy: PdfCodecPolicy) []const u8 {
+    return if (policy == .png) "image/png" else "image/webp";
+}
+
 const GeneratedTextBatchPolicy = struct {
+    pdf_codecs: PdfCodecPolicy = .png,
+    max_encoded_bytes_per_attachment: ?usize = null,
     retry_fingerprint: u64 = 0,
     max_items: usize,
     /// Only speculative windows defer scratch failures until their predecessor drains.
@@ -1230,18 +1248,24 @@ const GeneratedTextBatchPolicy = struct {
     preferred_image_width: ?u32 = null,
     preferred_image_height: ?u32 = null,
 
+    fn pdfAttachmentLimit(self: @This()) usize {
+        return self.max_encoded_bytes_per_attachment orelse default_pdf_attachment_bytes;
+    }
+
     fn collectionItems(self: @This()) usize {
         return self.render_items orelse self.max_items;
     }
 };
 
-fn requestGeneratedTextBatchPolicy(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest) GeneratedTextBatchPolicy {
+fn requestGeneratedTextBatchPolicy(alloc: Allocator, request: enrichment_types.GeneratedEnrichmentRequest) !GeneratedTextBatchPolicy {
     const operator_max_items = generatedOcrBatchMaxItems();
-    const requested_items = enrichment_types.executionBatchItemsOrDefault(alloc, request.execution_json, generatedOcrBatchItems());
+    const execution = try enrichment_types.parseExecutionPolicyJson(alloc, request.execution_json);
+    const requested_items = execution.batch_items orelse generatedOcrBatchItems();
     return .{
         .retry_fingerprint = requestFailureFingerprint(request),
         .max_items = @max(@as(usize, 1), @min(requested_items, operator_max_items)),
-        .max_bytes = enrichment_types.executionBatchBytesOrDefault(alloc, request.execution_json, generatedOcrBatchBytes()),
+        .max_bytes = execution.batch_bytes orelse generatedOcrBatchBytes(),
+        .max_encoded_bytes_per_attachment = execution.max_encoded_bytes_per_attachment,
     };
 }
 
@@ -3003,6 +3027,7 @@ fn enrichmentErrorDisposition(err: anyerror) EnrichmentErrorDisposition {
         error.ReadRequestFailed,
         error.ReadOutputTruncated,
         error.RenderedPageOutputTooLarge,
+        error.EncodedAttachmentTooLarge,
         error.ExtractionInvalidRequest,
         error.ExtractionUnauthorized,
         error.ExtractionForbidden,
@@ -7188,6 +7213,7 @@ const AssetProducerBatchItem = struct {
     /// e.g. on the local path before ordered authority was installed. The
     /// ordered flush publishes it instead of invoking the provider again.
     retained_output: ?[]u8 = null,
+    max_encoded_bytes_per_attachment: ?usize = null,
 
     fn asRequest(self: *const @This()) asset_producer_mod.Request {
         return .{
@@ -7196,6 +7222,7 @@ const AssetProducerBatchItem = struct {
             .source_text = self.source_text,
             .source_parts_json = self.source_parts_json,
             .content_type = self.request.content_type,
+            .max_encoded_bytes_per_attachment = self.max_encoded_bytes_per_attachment,
         };
     }
 };
@@ -9416,6 +9443,8 @@ const UnsupportedEnrichmentRuntime = struct {
     shared_vector_label_cache: ?*@import("vector_label_cache.zig").Cache = null,
     generated_publication: ?GeneratedPublicationPort = null,
     document_prefetch: ?*DocumentPreparationPipeline = null,
+    pdf_codec_hints: [64]u32 = @splat(0),
+    shared_pdf_codec_hints: ?*[64]u32 = null,
     shared_pdf_windows: ?*SharedPdfWindowScheduler = null,
     /// Borrowed from the owning DB, which stops and destroys this runtime
     /// before releasing BackendRuntime.
@@ -9957,6 +9986,8 @@ const PlatformEnrichmentRuntime = struct {
 
     alloc: Allocator,
     document_prefetch: ?*DocumentPreparationPipeline = null,
+    pdf_codec_hints: [64]u32 = @splat(0),
+    shared_pdf_codec_hints: ?*[64]u32 = null,
     shared_pdf_windows: ?*SharedPdfWindowScheduler = null,
     /// Borrowed from the owning DB, which stops and destroys this runtime
     /// before releasing BackendRuntime. Per-operation lane leases protect
@@ -13077,6 +13108,7 @@ const SharedPdfTransform = struct {
     height: ?u32,
     output_bytes: usize,
     raster: bool,
+    codecs: PdfCodecPolicy = .png,
     decode_stream_bytes: usize,
     decode_working_bytes: usize,
     render_pixels: u64,
@@ -13105,12 +13137,25 @@ const SharedPdfTransform = struct {
     /// Encoded owners cannot promise the original raster geometry: their
     /// output-byte policy may already have resized the page.
     fn canSupply(self: @This(), consumer: @This()) bool {
-        if (std.meta.eql(self, consumer)) return true;
-        if (!self.raster or consumer.raster) return false;
         var physical = consumer;
-        physical.raster = true;
-        physical.output_bytes = 0;
+        if (self.raster and !consumer.raster) {
+            // Shared rasters currently materialize full-resolution PNGs.
+            if (consumer.codecs == .webp) return false;
+            physical.raster = true;
+            physical.output_bytes = 0;
+        } else if (!self.raster and self.codecs != consumer.codecs and
+            self.codecs != .adaptive and consumer.codecs != .adaptive) return false;
+        physical.codecs = self.codecs;
         return std.meta.eql(self, physical);
+    }
+
+    fn canSupplyEncodedPage(self: @This(), consumer: @This(), result: anytype) bool {
+        if (self.codecs == consumer.codecs) return true;
+        // A failed or resized single-codec attempt cannot establish what a
+        // peer with another lossless option could retain at full resolution.
+        const page = result.rendered orelse return false;
+        if (consumer.codecs == .adaptive) return !page.resized_for_output;
+        return if (consumer.codecs == .png) page.mime_type == .png else page.mime_type == .webp;
     }
 };
 
@@ -13163,6 +13208,37 @@ test "shared PDF transform distinguishes geometry from lossless representation" 
     png.width = null;
     png.render_pixels -= 1;
     try std.testing.expect(!raw.canSupply(png));
+}
+
+test "shared PDF consumers keep independent codec and resolution choices" {
+    const png = SharedPdfTransform.init(.{}, 50_000, null, null, 1024, false);
+    var adaptive = png;
+    adaptive.codecs = .adaptive;
+    var webp = png;
+    webp.codecs = .webp;
+    const raster = SharedPdfTransform.init(.{}, 50_000, null, null, 1, true);
+    try std.testing.expect(!raster.canSupply(webp));
+    try std.testing.expect(raster.canSupply(adaptive));
+    try std.testing.expect(!png.canSupply(webp));
+    try std.testing.expect(png.canSupply(adaptive));
+    const Result = std.meta.Elem(@FieldType(document_extraction_mod.RenderedPdfPageBatch, "results"));
+    var result = Result{ .page_number = 1, .failure = error.RenderedPageOutputTooLarge };
+    try std.testing.expect(!png.canSupplyEncodedPage(adaptive, result));
+    result = .{ .page_number = 1, .rendered = .{
+        .encoded = &.{},
+        .width = 512,
+        .height = 512,
+        .requested_dpi = 150,
+        .effective_dpi = 72,
+    } };
+    // The original planned geometry can already have a low effective DPI.
+    try std.testing.expect(png.canSupplyEncodedPage(adaptive, result));
+    result.rendered.?.resized_for_output = true;
+    try std.testing.expect(!png.canSupplyEncodedPage(adaptive, result));
+    try std.testing.expect(adaptive.canSupplyEncodedPage(png, result));
+    result.rendered.?.mime_type = .webp;
+    try std.testing.expect(!adaptive.canSupplyEncodedPage(png, result));
+    try std.testing.expect(adaptive.canSupplyEncodedPage(webp, result));
 }
 
 /// Called only by the single-flight replay owner, after acquiring its lease
@@ -13411,6 +13487,7 @@ const SharedPdfWindowScheduler = struct {
         capabilities: inference_work.InferenceCapabilities = undefined,
         execution_lease: ?inference_work.CapabilityLease = null,
         transform: SharedPdfTransform = undefined,
+        legacy_embedding_identity_bytes: usize = 1,
         max_items: usize = 1,
         max_bytes: usize = 1,
         max_pages: usize = 0,
@@ -13547,7 +13624,10 @@ const SharedPdfWindowScheduler = struct {
             "image/png",
             request.expected_dims,
         ) catch |err| return embeddingInvocationFailure(self.runtime, self.runtime.active_provider_guard, embedder.part_request_context, err);
-        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try consumer.plans.items[1].attachment_transport.maxRawBytesForLimits("image/png".len, 1, consumer.max_bytes, std.math.maxInt(usize)));
+        const route_bytes = if (raster) 1 else try consumer.plans.items[1].attachment_transport.maxRawBytesForLimits("image/png".len, 1, consumer.max_bytes, std.math.maxInt(usize));
+        const limits = pdfEmbeddingAttachmentLimits(policy.max_encoded_bytes_per_attachment, route_bytes);
+        consumer.legacy_embedding_identity_bytes = limits.identity;
+        const page_bytes = limits.execution;
         consumer.transform = SharedPdfTransform.init(consumer.config, caps.renderPixelLimit(raster), if (caps.image_transform) |t| t.target_width else null, if (caps.image_transform) |t| t.target_height else null, page_bytes, raster);
         consumer.enabled = true;
     }
@@ -13694,10 +13774,17 @@ const SharedPdfWindowScheduler = struct {
                     // Never resize a shared representation or silently lower a
                     // peer's quality to satisfy a different wire-byte contract.
                     for (encoded.results, demand) |page, needed| {
-                        if (needed) if (page.rendered) |image| if (image.png.len > consumer.transform.output_bytes) break;
+                        if (needed) if (page.rendered) |image| if (image.encoded.len > consumer.transform.output_bytes) break;
                     } else break :blk PdfEmbeddingRenderedWindow{ .encoded = encoded };
                     continue;
                 } else rendered;
+                if (media == .encoded and transform.codecs != consumer.transform.codecs) {
+                    const compatible = for (media.encoded.results, 0..) |page, i| {
+                        if (pending_mask) |mask| if (!mask[i]) continue;
+                        if (!transform.canSupplyEncodedPage(consumer.transform, page)) break false;
+                    } else true;
+                    if (!compatible) continue;
+                }
                 const result = if (consumer.text)
                     self.consumeText(consumer, index, text_source.?, media, window_lease, pending_mask, &work.jobs)
                 else
@@ -14261,8 +14348,9 @@ const SharedPdfWindowScheduler = struct {
         };
         const caps = try assetProviderCapabilities(self.runtime, scoped, alloc, &.{prototype}) orelse return;
         const raster = try assetProducerBorrowedRasterBatchAvailableGuarded(self.runtime, scoped, alloc, &.{prototype});
-        if (!caps.supports(.{ .image = true }) or (!raster and !caps.acceptsMimeType("image/png"))) return;
-        const policy = requestGeneratedTextBatchPolicy(alloc, request);
+        if (!caps.supports(.{ .image = true })) return;
+        const codecs: PdfCodecPolicy = if (raster) .png else pdfReaderCodecs(caps) orelse return;
+        const policy = try requestGeneratedTextBatchPolicy(alloc, request);
         consumer.max_items = @min(policy.max_items, caps.batch.max_items);
         if (consumer.max_items == 0) return error.InvalidInferenceCapabilities;
         consumer.max_bytes = if (raster) policy.max_bytes else @min(policy.max_bytes, caps.batch.max_encoded_media_bytes orelse policy.max_bytes);
@@ -14271,10 +14359,11 @@ const SharedPdfWindowScheduler = struct {
         consumer.capabilities = caps;
         const memory = try assetProviderInvocationMemory(self.runtime, scoped, alloc, &.{prototype});
         consumer.transport = memory.attachment_transport;
-        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try memory.attachment_transport.maxRawBytesForLimits("image/png".len, 1, consumer.max_bytes, std.math.maxInt(usize)));
+        const page_bytes = if (raster) 1 else @min(policy.pdfAttachmentLimit(), try memory.attachment_transport.maxRawBytesForLimits(pdfPlanningMime(codecs).len, 1, consumer.max_bytes, std.math.maxInt(usize)));
         consumer.config.pdf_decode_limits.max_working_set_bytes = @min(consumer.config.pdf_decode_limits.max_working_set_bytes, consumer.config.pdf_render_max_inflight_bytes);
         consumer.config.pdf_decode_limits.max_decoded_stream_bytes = @min(consumer.config.pdf_decode_limits.max_decoded_stream_bytes, consumer.config.pdf_decode_limits.max_working_set_bytes);
         consumer.transform = SharedPdfTransform.init(consumer.config, caps.renderPixelLimit(raster), if (caps.image_transform) |t| t.target_width else null, if (caps.image_transform) |t| t.target_height else null, page_bytes, raster);
+        consumer.transform.codecs = codecs;
         consumer.text = true;
         consumer.enabled = true;
     }
@@ -14448,7 +14537,9 @@ const SharedPdfWindowScheduler = struct {
     }
 
     fn beginOcr(self: *@This(), source_url: []const u8, source: TextSource, page_count: usize, policy: GeneratedTextBatchPolicy, window: *RuntimePdfRenderWindow, prefetch: ?*PdfWindowPrefetchStart) !?*WindowWork {
-        if (self.precommit != null) return self.begin(PreparedDocumentSourceCache.sourceIdentity(source_url), source.fingerprint, self.raw_doc orelse return null, page_count, SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster), switch (window.batch) {
+        var transform = SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster);
+        transform.codecs = policy.pdf_codecs;
+        if (self.precommit != null) return self.begin(PreparedDocumentSourceCache.sourceIdentity(source_url), source.fingerprint, self.raw_doc orelse return null, page_count, transform, switch (window.batch) {
             .encoded => |batch| .{ .encoded = batch },
             .raster => |batch| .{ .raster = batch },
         }, source.config.credentials, source, window.lease, prefetch);
@@ -14457,7 +14548,7 @@ const SharedPdfWindowScheduler = struct {
         var borrowed = try cache.lookup(source_url, if (source.config.credentials.len > 0) source.config.credentials else null) orelse return null;
         defer borrowed.deinit();
         const prepared = borrowed.entry();
-        return try self.begin(prepared.source_identity, &prepared.content_sha256, self.raw_doc orelse return null, page_count, SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster), switch (window.batch) {
+        return try self.begin(prepared.source_identity, &prepared.content_sha256, self.raw_doc orelse return null, page_count, transform, switch (window.batch) {
             .encoded => |batch| .{ .encoded = batch },
             .raster => |batch| .{ .raster = batch },
         }, source.config.credentials, source, window.lease, prefetch);
@@ -14535,7 +14626,7 @@ const SharedPdfWindowScheduler = struct {
                 switch (rendered) {
                     .encoded => |batch| {
                         const page = batch.results[cursor].rendered orelse return error.DocumentExtractionWorkingSetTooLarge;
-                        media[count] = .{ .bytes = page.png, .mime_type = "image/png" };
+                        media[count] = .{ .bytes = page.encoded, .mime_type = page.mime() };
                         request.media = media[count .. count + 1];
                     },
                     .raster => |batch| {
@@ -14546,7 +14637,7 @@ const SharedPdfWindowScheduler = struct {
                 const request_bytes = runtimeGeneratedTextRequestBytes(request) +| (if (consumer.transform.raster) size.bytes else @as(usize, 0));
                 const pixel_cap = consumer.capabilities.renderPixelLimit(consumer.transform.raster);
                 if (request_bytes > consumer.max_bytes or size.pixels > pixel_cap) return error.DocumentExtractionWorkingSetTooLarge;
-                const candidate_bytes = if (consumer.transform.raster) bytes +| request_bytes else (bytes +| request_bytes -| (media_bytes +| size.bytes)) +| try consumer.transport.batchWireSizeUpperBound(media_bytes +| size.bytes, "image/png".len, count + 1);
+                const candidate_bytes = if (consumer.transform.raster) bytes +| request_bytes else (bytes +| request_bytes -| (media_bytes +| size.bytes)) +| try consumer.transport.batchWireSizeUpperBound(media_bytes +| size.bytes, pdfPlanningMime(consumer.transform.codecs).len, count + 1);
                 if (candidate_bytes > consumer.max_bytes or pixels +| size.pixels > pixel_cap) {
                     if (count == 0) return error.DocumentExtractionWorkingSetTooLarge;
                     break;
@@ -14581,7 +14672,7 @@ const SharedPdfWindowScheduler = struct {
             }
             if (requests.items.len == 0) continue;
             const memory = try assetProviderInvocationMemory(runtime, scoped, alloc, requests.items);
-            const transport = if (consumer.transform.raster) media_bytes else try memory.attachment_transport.batchPeakResidentSize(media_bytes, "image/png".len, requests.items.len);
+            const transport = if (consumer.transform.raster) media_bytes else try memory.attachment_transport.batchPeakResidentSize(media_bytes, pdfPlanningMime(consumer.transform.codecs).len, requests.items.len);
             const required = std.math.add(usize, transport -| media_bytes, memory.allocator_limit_bytes) catch return error.DocumentExtractionWorkingSetTooLarge;
             const manager = runtime.config.resource_manager orelse runtime.index_manager.resource_manager;
             if ((consumer.transform.raster or (scoped.batchMode(alloc, requests.items) catch |err| return assetProviderFailure(runtime, scoped, err)) != .none) and
@@ -14621,7 +14712,7 @@ const SharedPdfWindowScheduler = struct {
 
     fn renderedPageSize(rendered: PdfEmbeddingRenderedWindow, index: usize) struct { bytes: usize, pixels: u64 } {
         return switch (rendered) {
-            inline else => |batch| if (batch.results[index].rendered) |page| .{ .bytes = if (comptime @hasField(@TypeOf(page), "png")) page.png.len else page.bytes.len, .pixels = @as(u64, page.width) * page.height } else .{ .bytes = 0, .pixels = 0 },
+            inline else => |batch| if (batch.results[index].rendered) |page| .{ .bytes = if (comptime @hasField(@TypeOf(page), "encoded")) page.encoded.len else page.bytes.len, .pixels = @as(u64, page.width) * page.height } else .{ .bytes = 0, .pixels = 0 },
         };
     }
 
@@ -14670,7 +14761,7 @@ const SharedPdfWindowScheduler = struct {
         const runtime = self.runtime;
         const embedding_name = requestEmbeddingName(request);
         const pixel_cap = consumer.capabilities.renderPixelLimit(consumer.transform.raster);
-        const page_bytes = if (consumer.transform.raster) 1 else consumer.transform.output_bytes;
+        const page_bytes = consumer.legacy_embedding_identity_bytes;
         var first_error: ?anyerror = null;
         var writes = std.ArrayListUnmanaged(KVPair).empty;
         defer {
@@ -14716,7 +14807,7 @@ const SharedPdfWindowScheduler = struct {
         const runtime = self.runtime;
         const embedding_name = requestEmbeddingName(request);
         const pixel_cap = consumer.capabilities.renderPixelLimit(consumer.transform.raster);
-        const page_bytes = if (consumer.transform.raster) 1 else consumer.transform.output_bytes;
+        const page_bytes = consumer.legacy_embedding_identity_bytes;
         const generation_hash = pdfPageEmbeddingSourceHash(source_sha, 0, request.producer_json, consumer.config, pixel_cap, page_bytes, consumer.transform.raster, request.expected_dims, consumer.capabilities.image_transform, request.reprocess_generation);
         const stage_id = try std.fmt.allocPrint(runtime.alloc, "replay-{d}:epoch-{d}:sequence-{d}:source-{x}", .{
             replayWriteGeneration(runtime) orelse runtime.replayCut().generation, if (currentGeneratedWriteFence(runtime)) |fence| fence.epoch else 0, request.sequence, generation_hash,
@@ -14758,7 +14849,7 @@ const SharedPdfWindowScheduler = struct {
         const embedder = runtime.config.dense_embedder orelse return error.MissingDenseEmbedder;
         const embedding_name = requestEmbeddingName(request);
         const pixel_cap = consumer.capabilities.renderPixelLimit(consumer.transform.raster);
-        const page_bytes = if (consumer.transform.raster) 1 else consumer.transform.output_bytes;
+        const page_bytes = consumer.legacy_embedding_identity_bytes;
         const generation_hash = pdfPageEmbeddingSourceHash(source_sha, 0, request.producer_json, consumer.config, pixel_cap, page_bytes, consumer.transform.raster, request.expected_dims, consumer.capabilities.image_transform, request.reprocess_generation);
         const stage_id = try std.fmt.allocPrint(runtime.alloc, "replay-{d}:epoch-{d}:sequence-{d}:source-{x}", .{
             replayWriteGeneration(runtime) orelse runtime.replayCut().generation, if (currentGeneratedWriteFence(runtime)) |fence| fence.epoch else 0, request.sequence, generation_hash,
@@ -14801,7 +14892,7 @@ const SharedPdfWindowScheduler = struct {
                 const size = renderedPageSize(rendered, end);
                 if (size.pixels > pixel_cap or (!consumer.transform.raster and size.bytes > consumer.max_bytes)) return error.DocumentExtractionWorkingSetTooLarge;
                 const transport = consumer.plans.items[end - start + 1].attachment_transport;
-                const wire_bytes = if (consumer.transform.raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, "image/png".len, end - start + 1);
+                const wire_bytes = if (consumer.transform.raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, pdfPlanningMime(consumer.transform.codecs).len, end - start + 1);
                 if (pixels +| size.pixels > pixel_cap or wire_bytes > consumer.max_bytes) {
                     if (end == start) return error.DocumentExtractionWorkingSetTooLarge;
                     break;
@@ -14811,7 +14902,7 @@ const SharedPdfWindowScheduler = struct {
             }
             if (end == start) return error.InvalidPdfRenderWindow;
             const memory = consumer.plans.items[end - start];
-            const media_peak = if (consumer.transform.raster) bytes else try memory.attachment_transport.batchPeakResidentSize(bytes, "image/png".len, end - start);
+            const media_peak = if (consumer.transform.raster) bytes else try memory.attachment_transport.batchPeakResidentSize(bytes, pdfPlanningMime(consumer.transform.codecs).len, end - start);
             // The producer owns the page bytes. Charge only this consumer's
             // incremental transport, callback and typed-result staging peak.
             const extra = std.math.add(usize, media_peak -| bytes, memory.allocator_limit_bytes) catch return error.DocumentExtractionWorkingSetTooLarge;
@@ -15222,8 +15313,8 @@ test "shared PDF enrollment skips completed metadata and byte fingerprints befor
 test "shared PDF consumers borrow one window and retain independent typed results" {
     const Page = std.meta.Child(@FieldType(document_extraction_mod.RenderedPdfPageBatch, "results"));
     var pages = [_]Page{
-        .{ .page_number = 1, .rendered = .{ .png = @constCast("page-one"), .requested_dpi = 72, .effective_dpi = 72, .width = 2, .height = 2 } },
-        .{ .page_number = 2, .rendered = .{ .png = @constCast("page-two"), .requested_dpi = 72, .effective_dpi = 72, .width = 2, .height = 2 } },
+        .{ .page_number = 1, .rendered = .{ .encoded = @constCast("page-one"), .requested_dpi = 72, .effective_dpi = 72, .width = 2, .height = 2 } },
+        .{ .page_number = 2, .rendered = .{ .encoded = @constCast("page-two"), .requested_dpi = 72, .effective_dpi = 72, .width = 2, .height = 2 } },
     };
     try verifySharedPdfWindowConsumers(std.testing.allocator, .{
         .results = &pages,
@@ -15276,7 +15367,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
                 self.transcoded_items += 1;
                 return;
             }
-            for (self.pages.results) |page| if (page.rendered.?.png.ptr == bytes.ptr) return;
+            for (self.pages.results) |page| if (page.rendered.?.encoded.ptr == bytes.ptr) return;
             return error.SharedPdfMediaWasCopied;
         }
         fn produce(ptr: *anyopaque, a: Allocator, request: asset_producer_mod.Request) ![]u8 {
@@ -15462,7 +15553,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     scheduler.consumers = try alloc.alloc(SharedPdfWindowScheduler.Consumer, requests.len);
     @memset(scheduler.consumers.?, .{});
     const config = document_extraction_mod.Config{ .ocr_enabled = true, .ocr_mode = .always, .ocr_render_dpi = 72 };
-    const transform = SharedPdfTransform.init(config, std.math.maxInt(u64), null, null, maximum_pdf_page_inline_png_bytes, false);
+    const transform = SharedPdfTransform.init(config, std.math.maxInt(u64), null, null, default_pdf_attachment_bytes, false);
     for (scheduler.consumers.?[1..], 1..) |*consumer, index| {
         consumer.* = .{
             .prepared = true,
@@ -15474,7 +15565,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
             .max_items = 1,
             .max_bytes = 64 * 1024 * 1024,
             .max_pages = 10,
-            .capabilities = .{ .task = .embed, .input_modalities = .{ .image = true }, .input_granularity = .page, .output = .embedding, .batch = .{ .max_items = 2, .max_decoded_pixels = 80_000_000 } },
+            .capabilities = .{ .task = .embed, .input_modalities = .{ .image = true }, .accepted_mime_types = .{ .image_png = true }, .input_granularity = .page, .output = .embedding, .batch = .{ .max_items = 2, .max_decoded_pixels = 80_000_000 } },
         };
         try consumer.plans.resize(alloc, 2);
         consumer.plans.items[1] = try Harness.memory(&harness, alloc, &.{.{ .producer_type = .reader, .source_text = "", .config_json = "", .content_type = runtimeGeneratedTextContentType(.ocr, .reader) }});
@@ -15794,7 +15885,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
             .config_json = "{}",
             .source_text = "",
             .content_type = "image/png",
-            .media = &.{.{ .bytes = batch.results[0].rendered.?.png, .mime_type = "image/png" }},
+            .media = &.{.{ .bytes = batch.results[0].rendered.?.encoded, .mime_type = "image/png" }},
         });
         owner_alloc.free(owner_output);
         try SharedPdfWindowScheduler.WindowWork.finish(&owner_work);
@@ -15932,8 +16023,8 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
                 const encoded = (try jobs.materializePng(&png, raster, limit, &demand)).?;
                 try std.testing.expectEqual(@as(usize, 0), jobs.count);
                 try std.testing.expect(encoded.results[page].rendered != null);
-                if (first_png) |ptr| try std.testing.expect(ptr == encoded.results[0].rendered.?.png.ptr);
-                first_png = encoded.results[0].rendered.?.png.ptr;
+                if (first_png) |ptr| try std.testing.expect(ptr == encoded.results[0].rendered.?.encoded.ptr);
+                first_png = encoded.results[0].rendered.?.encoded.ptr;
             }
             png.deinit();
             try std.testing.expectEqual(@as(u64, 0), tight.sliceStats(.document_extraction_working_set).used_bytes);
@@ -16135,6 +16226,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     scheduler.current = 0;
     const wide = &scheduler.consumers.?[5];
     wide.transform = transform;
+    wide.legacy_embedding_identity_bytes = default_pdf_attachment_bytes;
     wide.max_items = 16;
     wide.max_pages = 32;
     var singleton = batch;
@@ -16175,6 +16267,15 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
     try std.testing.expectEqual(@as(usize, 8), harness.last_embed_items);
     try scheduler.emit(PreparedDocumentSourceCache.sourceIdentity("https://example.test/source.pdf"), &digest, "{}", 16, transform, .{ .encoded = sparse_window }, "", null, window_lease);
     try std.testing.expectEqual(@as(usize, 4), harness.embed_calls);
+    for ([_]usize{ 1, 16 << 20 }) |cap| {
+        var changed = wide.*;
+        changed.transform.output_bytes = cap;
+        var request = requests[5];
+        request.sequence = scheduler.sequence;
+        const pending = try scheduler.pendingEmbeddingPages(&changed, request, &digest, .{ .encoded = sparse_window });
+        defer alloc.free(pending);
+        try std.testing.expect(std.mem.indexOfScalar(bool, pending, true) == null);
+    }
     // If compaction leaves a partial window tail, the independent traversal
     // can fill it with later pages. Do not stage a premature singleton.
     interleaved[15].page_number = 17;
@@ -16327,7 +16428,7 @@ fn verifySharedPdfWindowConsumers(alloc: Allocator, batch: document_extraction_m
                 .batch_items = 1,
                 .render_items = 2,
                 .batch_bytes = 64 * 1024 * 1024,
-                .page_output_bytes_cap = maximum_pdf_page_inline_png_bytes,
+                .page_output_bytes_cap = default_pdf_attachment_bytes,
                 .invocation_memory_by_count = &plans,
                 .pending_pages = &.{ 1, 2 },
                 .use_borrowed_rasters = false,
@@ -16541,7 +16642,7 @@ pub fn runNativeDocumentPreparationIntegration(alloc: Allocator, io: Io, pdf_byt
     var plans: std.ArrayListUnmanaged(RequestPlanCacheEntry) = .empty;
     defer plans.deinit(alloc);
     for (keys, 0..) |key, i| {
-        requests[i] = .{.{ .kind = .asset, .index_name = "", .artifact_name = "units", .source_field = "url", .doc_key = key, .producer_json = producer_json }};
+        requests[i] = .{.{ .kind = .asset, .index_name = "", .artifact_name = "units", .source_field = "url", .doc_key = key, .producer_json = producer_json, .execution_json = "{\"max_encoded_bytes_per_attachment\":16777216}" }};
         try plans.append(alloc, .{ .doc_key = @constCast(key), .requests = &requests[i] });
         const bytes = try std.fmt.allocPrint(description, "{s}\n% prefetch document {d}\n", .{ pdf_bytes, i });
         const base64 = std.base64.standard.Encoder;
@@ -16600,6 +16701,7 @@ const DocumentPreparationPipeline = struct {
     /// A preparation worker receives only immutable lifetime/dispatch inputs,
     /// never a copy of the enrichment worker's mutexes or mutable retry state.
     const RenderContext = struct {
+        shared_pdf_codec_hints: ?*[64]u32 = null,
         config: Config,
         index_manager: @FieldType(EnrichmentRuntime, "index_manager"),
         backend_runtime: @FieldType(EnrichmentRuntime, "backend_runtime"),
@@ -16745,8 +16847,9 @@ const DocumentPreparationPipeline = struct {
             try self.checkDiscovery(producer, &.{prototype});
             self.raster = producer.borrowedRasterBatchAvailable(a, &.{prototype}) catch |err| return assetProviderFailure(&self.context, producer, err);
             if (try assetProviderCapabilities(&self.context, producer, a, &.{prototype})) |cap| {
+                if (!cap.supports(.{ .image = true })) return;
+                if (!self.raster) self.policy.pdf_codecs = pdfReaderCodecs(cap) orelse return;
                 self.capabilities = cap;
-                if (!cap.supports(.{ .image = true }) or (!self.raster and !cap.acceptsMimeType("image/png"))) return;
                 self.policy.max_items = @min(self.policy.max_items, cap.batch.max_items);
                 if (!self.raster) if (cap.batch.max_encoded_media_bytes) |limit| {
                     self.policy.max_bytes = @min(self.policy.max_bytes, limit);
@@ -16801,7 +16904,7 @@ const DocumentPreparationPipeline = struct {
                     const page = batch.results[0].rendered orelse return;
                     unit.ocr_render_policy = document_extraction_mod.renderPolicy(self.config);
                     try recordRuntimePdfOcrPage(self.allocator(), unit, page);
-                    media[0] = .{ .bytes = page.png, .mime_type = "image/png" };
+                    media[0] = .{ .bytes = page.encoded, .mime_type = page.mime() };
                 },
                 .raster => |batch| {
                     if (batch.results.len != 1) return;
@@ -17029,7 +17132,7 @@ const DocumentPreparationPipeline = struct {
             defer job.window_mutex.unlock();
             if (job.window == null or !job.sameSource(source_bytes) or job.fingerprint == null or job.raster != raster or
                 !std.mem.eql(u8, job.fingerprint.?, fingerprint) or !std.mem.eql(u8, document_extraction_mod.effectiveOcrConfigJson(job.config), config_json) or
-                job.policy.max_items != policy.max_items or job.policy.max_bytes != policy.max_bytes or job.policy.max_pixels != policy.max_pixels or
+                job.policy.max_items != policy.max_items or job.policy.max_bytes != policy.max_bytes or job.policy.max_encoded_bytes_per_attachment != policy.max_encoded_bytes_per_attachment or job.policy.max_pixels != policy.max_pixels or job.policy.pdf_codecs != policy.pdf_codecs or
                 job.policy.preferred_image_width != policy.preferred_image_width or job.policy.preferred_image_height != policy.preferred_image_height or
                 !Job.samePolicy(job.config, config)) continue;
             const w = &job.window.?;
@@ -17146,8 +17249,8 @@ const DocumentPreparationPipeline = struct {
             var scheduled = request;
             scheduled.sequence = next.sequence;
             scheduled.reprocess_generation = (try extractionReceiptSequence(self.runtime, next.doc_key, requestArtifactName(request), request.producer_json)) orelse 0;
-            const policy = requestGeneratedTextBatchPolicy(self.runtime.alloc, scheduled);
-            job.* = .{ .context = .{ .config = self.runtime.config, .index_manager = self.runtime.index_manager, .backend_runtime = self.runtime.backend_runtime, .active_provider_guard = self.guard, .timeout_ms = self.runtime.syncWaitTimeoutMs(), .provider_admission = self.runtime }, .cache = cache, .doc_key = try description.dupe(u8, next.doc_key), .source_url = try description.dupe(u8, url), .config_json = try description.dupe(u8, cfg.config_json), .config = try document_extraction_mod.parseConfig(description, cfg.config_json), .description = undefined, .policy = policy, .requested_policy = policy, .producer = producer };
+            const policy = try requestGeneratedTextBatchPolicy(self.runtime.alloc, scheduled);
+            job.* = .{ .context = .{ .config = self.runtime.config, .index_manager = self.runtime.index_manager, .backend_runtime = self.runtime.backend_runtime, .active_provider_guard = self.guard, .timeout_ms = self.runtime.syncWaitTimeoutMs(), .provider_admission = self.runtime, .shared_pdf_codec_hints = self.runtime.shared_pdf_codec_hints orelse &self.runtime.pdf_codec_hints }, .cache = cache, .doc_key = try description.dupe(u8, next.doc_key), .source_url = try description.dupe(u8, url), .config_json = try description.dupe(u8, cfg.config_json), .config = try document_extraction_mod.parseConfig(description, cfg.config_json), .description = undefined, .policy = policy, .requested_policy = policy, .producer = producer };
             try document_extraction_mod.applySourceMetadataFromJson(description, &job.config, raw);
             job.description = arena;
             transferred = true;
@@ -20529,21 +20632,25 @@ const PreparedAssetBatch = struct {
     }
 
     fn append(self: *@This(), runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, item: AssetProducerBatchItem, scope: *FailureScope) !void {
-        const policy = requestGeneratedTextBatchPolicy(runtime.alloc, item.request);
+        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, item.request);
+        if (item.retained_output == null) if (policy.max_encoded_bytes_per_attachment) |limit|
+            try attachment_limit.validateAsset(runtime.alloc, item.asRequest(), limit);
         const item_bytes = assetProducerRetainedBytes(item);
         if (self.items.items.len > 0 and
             (!sameAssetProducerBatchKey(self.items.items[0], item) or
                 self.items.items.len >= policy.max_items or
                 addUsizeSaturating(self.retained_bytes, item_bytes) > policy.max_bytes))
             try self.flush(runtime, window, scope);
-        try self.items.append(runtime.alloc, item);
+        var admitted = item;
+        admitted.max_encoded_bytes_per_attachment = policy.max_encoded_bytes_per_attachment;
+        try self.items.append(runtime.alloc, admitted);
         self.materialized = true;
         self.retained_bytes = addUsizeSaturating(self.retained_bytes, item_bytes);
     }
 
     fn flushIfFull(self: *@This(), runtime: *EnrichmentRuntime, window: *GeneratedReplayWindow, scope: *FailureScope) !void {
         if (self.items.items.len == 0) return;
-        const policy = requestGeneratedTextBatchPolicy(runtime.alloc, self.items.items[0].request);
+        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, self.items.items[0].request);
         if (self.items.items.len >= policy.max_items or self.retained_bytes >= policy.max_bytes)
             try self.flush(runtime, window, scope);
     }
@@ -20704,7 +20811,7 @@ fn flushAssetProducerBatch(
     var deferred_retry_error: ?anyerror = null;
     var start: usize = 0;
     while (start < items.items.len) {
-        const policy = requestGeneratedTextBatchPolicy(runtime.alloc, items.items[start].request);
+        const policy = try requestGeneratedTextBatchPolicy(runtime.alloc, items.items[start].request);
         const seed_budget = if (runtime.retry_scheduler) |scheduler|
             try scheduler.inputBudget(runtime, items.items[start].request, null, if (items.items[start].raw_doc.len != 0) items.items[start].raw_doc else null)
         else
@@ -22706,7 +22813,7 @@ fn processDocumentExtractionAsset(
     var extraction_lease_guard = RuntimeLeaseHeartbeatGuard.init(runtime);
     try extraction_lease_guard.start();
     defer extraction_lease_guard.stop();
-    var batch_policy = requestGeneratedTextBatchPolicy(runtime.alloc, request);
+    var batch_policy = try requestGeneratedTextBatchPolicy(runtime.alloc, request);
     if (source_is_pdf) if (runtime.shared_pdf_windows) |shared| {
         batch_policy.render_items = shared.planWindow(raw_doc, batch_policy.max_items) catch |err| blk: {
             if (isEnrichmentControlError(err) or enrichmentErrorDisposition(err) == .fatal_worker) return err;
@@ -23801,6 +23908,7 @@ pub const PrecommitDocumentExecution = struct {
                 .notify_ctx = self,
                 .notify_fn = ignoreNotification,
                 .config = parent.config,
+                .shared_pdf_codec_hints = parent.shared_pdf_codec_hints orelse &parent.pdf_codec_hints,
                 .shared_vector_label_cache = parent.shared_vector_label_cache orelse &parent.vector_label_cache,
                 .ownership = try ownership_mod.State.init(alloc, parent.store, "precommit-no-lease", .{}),
             },
@@ -23903,7 +24011,7 @@ pub fn completeDocumentExtractionGeneratedTextForRequestWithMemory(
         config.transcription_enabled;
     if (!generated_text_enabled) return;
     const producer = runtime.config.asset_producer orelse return error.MissingAssetProducer;
-    const batch_policy = requestGeneratedTextBatchPolicy(alloc, request);
+    const batch_policy = try requestGeneratedTextBatchPolicy(alloc, request);
     var source_digest: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(source_bytes, &source_digest, .{});
     const source_fingerprint = sourceContentFingerprintFromDigest(source_digest);
@@ -24282,7 +24390,7 @@ pub fn runNativePdfOcrCoordinatorIntegration(
     for (batch.results) |result| {
         if (result.failure != null or result.rendered == null)
             return error.PdfCoordinatorRenderFailed;
-        const png = result.rendered.?.png;
+        const png = result.rendered.?.encoded;
         if (png.len < 8 or !std.mem.eql(u8, png[0..8], &.{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n' }))
             return error.InvalidPdfCoordinatorPng;
     }
@@ -24294,8 +24402,8 @@ pub fn runNativePdfOcrCoordinatorIntegration(
     // A speculative pressure failure must replay only that page after the
     // preceding window has drained, keeping completed attachment ownership.
     {
-        const first_pointer = batch.results[0].rendered.?.png.ptr;
-        const expected_second = try alloc.dupe(u8, batch.results[1].rendered.?.png);
+        const first_pointer = batch.results[0].rendered.?.encoded.ptr;
+        const expected_second = try alloc.dupe(u8, batch.results[1].rendered.?.encoded);
         defer alloc.free(expected_second);
         const plans = [_]document_extraction_mod.PreparedPdfPageRenderPlan{
             try coordinator.session.preparePageRenderPlan(.{ .page_number = 1, .requested_dpi = 72 }),
@@ -24333,7 +24441,7 @@ pub fn runNativePdfOcrCoordinatorIntegration(
         defer if (expired_retry) |*retry| retry.deinit(alloc);
         try std.testing.expectError(error.PdfRenderTimeout, PdfDeferredRenderRetry.retryAfterRelease(&expired_retry, &runtime, &coordinator.session, window_lease, &rendered, expired.probe()));
         try std.testing.expect(expired_retry == null);
-        try std.testing.expectEqual(first_pointer, rendered.encoded.results[0].rendered.?.png.ptr);
+        try std.testing.expectEqual(first_pointer, rendered.encoded.results[0].rendered.?.encoded.ptr);
         for ([_]bool{ false, true }) |raster| {
             var options = deferred.?.options;
             options.cancellation = expired.probe();
@@ -24343,8 +24451,8 @@ pub fn runNativePdfOcrCoordinatorIntegration(
         batch = rendered.encoded;
         try std.testing.expect(deferred == null and window_lease.rendering_finished);
         try std.testing.expectEqual(@as(usize, 0), window_lease.scratchBytesPerWindow());
-        try std.testing.expectEqual(first_pointer, batch.results[0].rendered.?.png.ptr);
-        try std.testing.expectEqualSlices(u8, expected_second, batch.results[1].rendered.?.png);
+        try std.testing.expectEqual(first_pointer, batch.results[0].rendered.?.encoded.ptr);
+        try std.testing.expectEqualSlices(u8, expected_second, batch.results[1].rendered.?.encoded);
         try std.testing.expect(!isPdfScratchPressure(error.DecodedStreamTooLarge));
     }
 
@@ -24378,8 +24486,8 @@ pub fn runNativePdfOcrCoordinatorIntegration(
     }
 
     const media = [_][1]asset_producer_mod.EncodedMedia{
-        .{.{ .bytes = batch.results[0].rendered.?.png, .mime_type = "image/png" }},
-        .{.{ .bytes = batch.results[1].rendered.?.png, .mime_type = "image/png" }},
+        .{.{ .bytes = batch.results[0].rendered.?.encoded, .mime_type = "image/png" }},
+        .{.{ .bytes = batch.results[1].rendered.?.encoded, .mime_type = "image/png" }},
     };
     const reader_config = "{\"provider\":\"antfly\",\"model\":\"multistage-integration\"}";
     const source_parts = "[{\"type\":\"text\",\"text\":\"<OCR>\"}]";
@@ -24652,8 +24760,8 @@ pub fn embedRenderedPdfPageBatch(
     var part_index: usize = 0;
     for (rendered.results) |page| if (page.rendered) |image| {
         parts[part_index] = .{ .binary = .{
-            .mime_type = "image/png",
-            .data = image.png,
+            .mime_type = image.mime(),
+            .data = image.encoded,
         } };
         part_index += 1;
     };
@@ -24773,7 +24881,7 @@ const SharedPdfPngPage = struct {
 
     fn fits(batch: document_extraction_mod.RenderedPdfPageBatch, page_limit: usize) bool {
         for (batch.results) |result| if (result.rendered) |page| {
-            if (page.png.len > page_limit) return false;
+            if (page.encoded.len > page_limit) return false;
         };
         return true;
     }
@@ -24825,7 +24933,7 @@ const SharedPdfPngPage = struct {
         const results = try alloc.alloc(Page, raster.results.len);
         @memset(results, .{ .page_number = 0 });
         errdefer {
-            for (results) |result| if (result.rendered) |page| alloc.free(page.png);
+            for (results) |result| if (result.rendered) |page| alloc.free(page.encoded);
             alloc.free(results);
         }
         const cancellation = Cancellation{
@@ -24844,7 +24952,7 @@ const SharedPdfPngPage = struct {
                     if (self.lease.?.limit.limit_exceeded) return error.DocumentExtractionWorkingSetTooLarge;
                     return self.lease.?.mapError(err);
                 };
-                output.rendered = .{ .png = png, .requested_dpi = page.requested_dpi, .effective_dpi = page.effective_dpi, .width = page.width, .height = page.height, .quality = page.quality, .diagnostics = page.diagnostics };
+                output.rendered = .{ .encoded = png, .requested_dpi = page.requested_dpi, .effective_dpi = page.effective_dpi, .width = page.width, .height = page.height, .quality = page.quality, .diagnostics = page.diagnostics };
             }
         }
         self.batch = .{
@@ -25065,15 +25173,15 @@ test "shared PDF PNG representation is lazy bounded and reused without resizing"
         const encoded = (try cache.get(&runtime, raster, parent, 1024 * 1024)).?;
         const reused = (try cache.get(&runtime, raster, parent, 1)).?;
         try std.testing.expect(encoded.results.ptr == reused.results.ptr);
-        try std.testing.expect(encoded.results[0].rendered.?.png.ptr == reused.results[0].rendered.?.png.ptr);
+        try std.testing.expect(encoded.results[0].rendered.?.encoded.ptr == reused.results[0].rendered.?.encoded.ptr);
         try std.testing.expectEqual(@as(usize, 7), encoded.results[0].page_number);
         try std.testing.expectEqual(error.InvalidPdfPage, encoded.results[1].failure.?);
         const png = encoded.results[0].rendered.?;
         try std.testing.expectEqual(@as(u32, 1), png.diagnostics.?.fallback_text_groups);
         try std.testing.expectEqual(@as(u16, 72), png.effective_dpi);
-        try std.testing.expect(!SharedPdfPngWindow.fits(encoded, png.png.len - 1));
-        try std.testing.expect(SharedPdfPngWindow.fits(encoded, png.png.len));
-        const decoded = try antfly_image.png.decodeRgba(alloc, png.png);
+        try std.testing.expect(!SharedPdfPngWindow.fits(encoded, png.encoded.len - 1));
+        try std.testing.expect(SharedPdfPngWindow.fits(encoded, png.encoded.len));
+        const decoded = try antfly_image.png.decodeRgba(alloc, png.encoded);
         defer alloc.free(decoded.rgba);
         try std.testing.expectEqualSlices(u8, bytes, decoded.rgba);
         try std.testing.expectEqual(cache.residentBytes(), parent.consumer_credit);
@@ -25090,11 +25198,11 @@ test "shared PDF PNG representation is lazy bounded and reused without resizing"
         try std.testing.expect(try cache.getDemand(&runtime, requested, parent, 1024 * 1024, &.{ false, false }) == null);
         try std.testing.expect(cache.batch == null);
         const first = (try cache.getDemand(&runtime, requested, parent, 1024 * 1024, &.{ true, false })).?;
-        const first_png = first.results[0].rendered.?.png.ptr;
+        const first_png = first.results[0].rendered.?.encoded.ptr;
         try std.testing.expect(first.results[1].rendered == null);
         try std.testing.expect(!cache.pages[1].attempted);
         const second = (try cache.getDemand(&runtime, requested, parent, 1024 * 1024, &.{ false, true })).?;
-        try std.testing.expect(second.results[0].rendered.?.png.ptr == first_png);
+        try std.testing.expect(second.results[0].rendered.?.encoded.ptr == first_png);
         try std.testing.expect(second.results[1].rendered != null);
     }
     {
@@ -25145,7 +25253,7 @@ test "shared PDF PNG representation is lazy bounded and reused without resizing"
             defer cache.deinit();
             const result = (try cache.get(&runtime, concurrent_raster, parent, 4 * 1024 * 1024)).?;
             for (result.results) |page| {
-                const decoded = try antfly_image.png.decodeRgba(alloc, page.rendered.?.png);
+                const decoded = try antfly_image.png.decodeRgba(alloc, page.rendered.?.encoded);
                 defer alloc.free(decoded.rgba);
                 try std.testing.expectEqualSlices(u8, bytes, decoded.rgba);
             }
@@ -25167,9 +25275,13 @@ fn pdfEmbeddingWindowBatchEnd(rendered: PdfEmbeddingRenderedWindow, start: usize
     var end = start;
     var bytes: usize = 0;
     var pixels: u64 = 0;
+    var mime_len: usize = 0;
     while (end < total and end - start < model_items) : (end += 1) {
         const size = SharedPdfWindowScheduler.renderedPageSize(rendered, end);
-        const wire = if (rendered == .raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, "image/png".len, end - start + 1);
+        if (rendered == .encoded) if (rendered.encoded.results[end].rendered) |page| {
+            mime_len = @max(mime_len, page.mime().len);
+        };
+        const wire = if (rendered == .raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, mime_len, end - start + 1);
         if (pixels +| size.pixels > max_pixels or wire > max_bytes) break;
         bytes +|= size.bytes;
         pixels +|= size.pixels;
@@ -25915,7 +26027,7 @@ pub fn documentExtractionPdfOutputReservationBytes(
     const producer = runtime.config.asset_producer orelse return error.MissingAssetProducer;
     var invocation_cancellation: AssetInvocationCancellation = undefined;
     const invocation_producer = scopedAssetProducer(runtime, producer, &invocation_cancellation);
-    const policy = requestGeneratedTextBatchPolicy(alloc, request);
+    const policy = try requestGeneratedTextBatchPolicy(alloc, request);
     const producer_type = document_extraction_mod.ocrProducerType(config);
     const config_json = document_extraction_mod.effectiveOcrConfigJson(config);
     const dummy_png = [_]u8{0};
@@ -25965,7 +26077,7 @@ pub fn documentExtractionPdfOutputReservationBytes(
     const invocation = try assetProviderInvocationMemory(runtime, invocation_producer, alloc, requests);
     const maximum_retained_raw_bytes = @min(
         policy.max_bytes,
-        std.math.mul(usize, policy.max_items, maximum_pdf_page_inline_png_bytes) catch std.math.maxInt(usize),
+        std.math.mul(usize, policy.max_items, policy.pdfAttachmentLimit()) catch std.math.maxInt(usize),
     );
     return pdfInvocationOutputReservationBytes(
         policy.max_bytes,
@@ -26718,7 +26830,7 @@ test "PDF render scratch retry admits delta and preserves completed results" {
                         results[1] = .{ .page_number = 8, .rendered = if (tag == .raster)
                             .{ .bytes = try alloc.dupe(u8, "keep"), .pixel_format = .rgba8, .width = 1, .height = 1, .stride = 4, .requested_dpi = 150, .effective_dpi = 150 }
                         else
-                            .{ .png = try alloc.dupe(u8, "keep"), .width = 1, .height = 1, .requested_dpi = 150, .effective_dpi = 150 } };
+                            .{ .encoded = try alloc.dupe(u8, "keep"), .width = 1, .height = 1, .requested_dpi = 150, .effective_dpi = 150 } };
                     }
                     return @unionInit(RuntimePdfRenderBatch, @tagName(tag), .{
                         .results = results,
@@ -26762,7 +26874,7 @@ test "PDF render scratch retry admits delta and preserves completed results" {
                         try std.testing.expectEqual(@as(usize, 2), value.results.len);
                         try std.testing.expectEqual(@as(usize, 8), value.results[1].page_number);
                         const preserved = value.results[1].rendered.?;
-                        try std.testing.expectEqualStrings("keep", if (@hasField(@TypeOf(preserved), "bytes")) preserved.bytes else preserved.png);
+                        try std.testing.expectEqualStrings("keep", if (@hasField(@TypeOf(preserved), "bytes")) preserved.bytes else preserved.encoded);
                         try std.testing.expectEqual(scenario == 1 or scenario == 5, value.results[0].failure != null);
                     },
                 }
@@ -26893,6 +27005,8 @@ fn renderRuntimePdfWindow(
     var unit_indices = std.ArrayListUnmanaged(usize).empty;
     defer unit_indices.deinit(alloc);
 
+    const hints: ?*[64]u32 = if (comptime @hasField(@TypeOf(runtime.*), "pdf_codec_hints")) runtime.shared_pdf_codec_hints orelse &runtime.pdf_codec_hints else runtime.shared_pdf_codec_hints;
+    const hint_base = if (batch_policy.pdf_codecs == .adaptive) std.hash.Wyhash.hash(0, source_fingerprint) else 0;
     var idx = start_index;
     while (idx < units.len and requests.items.len < max_pages) : (idx += 1) {
         const unit = units[idx];
@@ -26904,6 +27018,8 @@ fn renderRuntimePdfWindow(
             max_inflight_u64,
         )) orelse max_inflight_bytes;
         try requests.append(alloc, .{
+            .codecs = batch_policy.pdf_codecs,
+            .codec_hint = if (batch_policy.pdf_codecs == .adaptive and hints != null) &hints.?[(hint_base +% (unit.page_number orelse 1)) % hints.?.len] else null,
             .page_number = unit.page_number orelse 1,
             .requested_dpi = config.ocr_render_dpi,
             .sampling = config.ocr_render_sampling,
@@ -26915,7 +27031,7 @@ fn renderRuntimePdfWindow(
             .max_output_bytes = if (use_borrowed_rasters)
                 raw_page_bytes_cap
             else
-                maximum_pdf_page_inline_png_bytes,
+                batch_policy.pdfAttachmentLimit(),
             .min_output_dimension = minimum_pdf_page_render_dimension,
             .max_output_attempts = if (config.ocr_render_resolution == .requested_dpi) 1 else maximum_pdf_page_render_attempts,
         });
@@ -26973,7 +27089,7 @@ fn renderRuntimePdfWindow(
                 units[unit_index],
             );
             initialized_parts += 1;
-            prototype_media[i] = .{ .bytes = &dummy_png, .mime_type = "image/png" };
+            prototype_media[i] = .{ .bytes = &dummy_png, .mime_type = pdfPlanningMime(batch_policy.pdf_codecs) };
             prototype_requests[i] = .{
                 .producer_type = producer_type,
                 .config_json = producer_config_json,
@@ -27000,9 +27116,9 @@ fn renderRuntimePdfWindow(
                 @max(1, try pdfRgbaBytesForPixels(plan.geometry().pixels))
             else
                 @min(
-                    maximum_pdf_page_inline_png_bytes,
+                    batch_policy.pdfAttachmentLimit(),
                     try full_invocation_memory.attachment_transport.maxRawBytesForLimits(
-                        "image/png".len,
+                        pdfPlanningMime(batch_policy.pdf_codecs).len,
                         1,
                         batch_policy.max_bytes,
                         std.math.maxInt(usize),
@@ -27041,7 +27157,7 @@ fn renderRuntimePdfWindow(
                 try pdfInvocationOutputReservationBytes(
                     render_wire_limit,
                     invocation_memory,
-                    "image/png".len,
+                    pdfPlanningMime(batch_policy.pdf_codecs).len,
                     candidate_count,
                     retained_raw_bytes,
                 );
@@ -27076,7 +27192,7 @@ fn renderRuntimePdfWindow(
                     lease.outputBytesPerWindow(),
                     render_wire_limit,
                     invocation_memory,
-                    "image/png".len,
+                    pdfPlanningMime(batch_policy.pdf_codecs).len,
                     candidate_count,
                 )) catch |err| {
                 if (err == error.DocumentExtractionWorkingSetTooLarge and candidate_count > 1)
@@ -27406,9 +27522,12 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             .inline_media_trusted = true,
         };
         if (try assetProviderCapabilities(runtime, invocation_producer, working_alloc, &.{prototype})) |capabilities| {
-            if (!capabilities.supports(.{ .image = true }) or
-                (!use_pdf_borrowed_rasters and !capabilities.acceptsMimeType(reader_mime)))
-                return error.UnsupportedInferenceModality;
+            if (!capabilities.supports(.{ .image = true })) return error.UnsupportedInferenceModality;
+            if (borrowed_image) {
+                if (!capabilities.acceptsMimeType(reader_mime)) return error.UnsupportedInferenceModality;
+            } else if (!use_pdf_borrowed_rasters) {
+                admitted_batch_policy.pdf_codecs = pdfReaderCodecs(capabilities) orelse return error.UnsupportedInferenceModality;
+            }
             admitted_batch_policy.max_items = @min(admitted_batch_policy.max_items, capabilities.batch.max_items);
             if (!use_pdf_borrowed_rasters) {
                 if (capabilities.batch.max_encoded_media_bytes) |limit|
@@ -27509,6 +27628,7 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
     for (units, 0..) |unit, idx| {
         if (unit.extraction_status == null or !std.mem.eql(u8, unit.extraction_status.?, pending_status)) continue;
         var rendered: ?[]u8 = null;
+        var rendered_mime: []const u8 = "image/png";
         var owns_rendered = true;
         var rendered_raster: ?document_extraction_mod.RenderedPdfPageRaster = null;
         var owns_rendered_raster = true;
@@ -27614,11 +27734,18 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
                             if (!shouldIsolateOcrPageRenderFailure(err)) return err;
                             try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "render");
                             try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
+                            if (err == error.RenderedPageOutputTooLarge) {
+                                const previous = units[idx].extraction_warning.?;
+                                const detail = try std.fmt.allocPrint(alloc, "{s} (producer allowance {d} bytes, effective page cap {?d} bytes, codecs {s})", .{ previous, admitted_batch_policy.pdfAttachmentLimit(), batch_result.max_output_bytes, @tagName(admitted_batch_policy.pdf_codecs) });
+                                alloc.free(previous);
+                                units[idx].extraction_warning = detail;
+                            }
                             continue;
                         }
                         const rendered_page = try takeRuntimePdfOcrPage(alloc, &units[idx], batch_result);
-                        rendered = rendered_page.png;
-                        logRuntimeOcrRenderProfile(runtime, source_fingerprint, unit.page_number, config.ocr_render_dpi, rendered_page.effective_dpi, rendered_page.width, rendered_page.height, rendered_page.png.len, batch_result.render_elapsed_ns, null);
+                        rendered_mime = rendered_page.mime();
+                        rendered = rendered_page.encoded;
+                        logRuntimeOcrRenderProfile(runtime, source_fingerprint, unit.page_number, config.ocr_render_dpi, rendered_page.effective_dpi, rendered_page.width, rendered_page.height, rendered_page.encoded.len, batch_result.render_elapsed_ns, null);
                     },
                     .raster => |*batch| {
                         const batch_result = &batch.results[pdf_render_cursor];
@@ -27656,13 +27783,14 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
             .content_type = runtimeGeneratedTextContentType(kind, producer_type),
             .inline_media_trusted = has_rendered_media or borrowed_audio or borrowed_image,
             .media = if (borrowed_audio or borrowed_image) &source_media else &.{},
+            .max_encoded_bytes_per_attachment = admitted_batch_policy.max_encoded_bytes_per_attachment,
             .source_fingerprint = source_fingerprint,
             .item_id = unit.unit_id,
             .page_number = unit.page_number,
         };
         var current_media: [1]asset_producer_mod.EncodedMedia = undefined;
         if (rendered) |png| {
-            current_media[0] = .{ .bytes = png, .mime_type = "image/png" };
+            current_media[0] = .{ .bytes = png, .mime_type = rendered_mime };
             request.media = &current_media;
         }
         const request_bytes = addUsizeSaturating(
@@ -27674,9 +27802,9 @@ fn completeRuntimeDocumentExtractionGeneratedTextBatchWithAllocator(
         else
             0;
         validateRuntimeGeneratedTextRequest(admitted_batch_policy, request, if (rendered_raster) |raster| raster.bytes.len else 0, request_pixels) catch |err| {
-            if (err != error.GeneratedTextRequestTooLarge) return err;
+            if (err != error.GeneratedTextRequestTooLarge and err != error.EncodedAttachmentTooLarge) return err;
             try setRuntimeGeneratedUnitFailureStage(alloc, &units[idx], kind, "request");
-            try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, error.GeneratedTextRequestTooLarge);
+            try markRuntimeGeneratedUnitTextFailure(alloc, &units[idx], method, kind, err);
             if (owns_parts_json) {
                 item_alloc.free(parts_json);
                 owns_parts_json = false;
@@ -27751,6 +27879,9 @@ fn runtimeGeneratedTextRequestBytes(request: asset_producer_mod.Request) usize {
 /// Keep the window as owner until all fallible metadata updates have finished.
 /// On error its normal cancellation/join/deinit path still owns the page.
 fn validateRuntimeGeneratedTextRequest(policy: GeneratedTextBatchPolicy, request: asset_producer_mod.Request, raster_bytes: usize, pixels: u64) !void {
+    if (policy.max_encoded_bytes_per_attachment) |limit| for (request.media) |media| {
+        try attachment_limit.check(media.bytes.len, limit);
+    };
     if (pixels > policy.max_pixels) return error.InferenceDecodedPixelsExceeded;
     if (addUsizeSaturating(runtimeGeneratedTextRequestBytes(request), raster_bytes) > policy.max_bytes)
         return error.GeneratedTextRequestTooLarge;
@@ -27764,7 +27895,7 @@ fn recordRuntimePdfOcrPage(alloc: Allocator, unit: *document_extraction_mod.Unit
     unit.ocr_effective_render_dpi = page.effective_dpi;
     unit.ocr_rendered_width = page.width;
     unit.ocr_rendered_height = page.height;
-    unit.ocr_rendered_bytes = if (@hasField(@TypeOf(page), "png")) page.png.len else page.bytes.len;
+    unit.ocr_rendered_bytes = if (@hasField(@TypeOf(page), "encoded")) page.encoded.len else page.bytes.len;
     try document_extraction_mod.recordPdfRenderQualityWarningAlloc(alloc, unit, page);
 }
 
@@ -27782,7 +27913,7 @@ test "shared PDF OCR page transfer preserves ownership on warning allocation fai
             defer unit.deinit(alloc);
             const Result = std.meta.Elem(@FieldType(document_extraction_mod.RenderedPdfPageBatch, "results"));
             var result = Result{ .page_number = 1, .rendered = .{
-                .png = try alloc.dupe(u8, "rendered page"),
+                .encoded = try alloc.dupe(u8, "rendered page"),
                 .width = 1,
                 .height = 1,
                 .requested_dpi = 150,
@@ -27790,9 +27921,9 @@ test "shared PDF OCR page transfer preserves ownership on warning allocation fai
                 .quality = .degraded,
                 .diagnostics = .{ .fallback_text_groups = 1 },
             } };
-            defer if (result.rendered) |page| alloc.free(page.png);
+            defer if (result.rendered) |page| alloc.free(page.encoded);
             const owned = try takeRuntimePdfOcrPage(alloc, &unit, &result);
-            defer alloc.free(owned.png);
+            defer alloc.free(owned.encoded);
             try std.testing.expect(result.rendered == null);
             try std.testing.expect(unit.extraction_warning != null);
         }
@@ -28590,7 +28721,9 @@ fn markRuntimeGeneratedUnitTextFailureNamed(
     const hint = if (kind == .ocr and std.mem.eql(u8, error_name, "ReadOutputTruncated"))
         "; OCR reached max_tokens before completing the page; increase artifact execution.max_output_tokens_per_item within reader, model and deployment limits, or inspect the output for repetition if already at the limit"
     else if (kind == .ocr and std.mem.eql(u8, error_name, "RenderedPageOutputTooLarge"))
-        "; rendered page exceeds the OCR output limit; inspect ocr.render sampling and resolution"
+        "; rendered page exceeds the encoded attachment allowance; inspect execution.max_encoded_bytes_per_attachment, reader limits, and ocr.render resolution"
+    else if (std.mem.eql(u8, error_name, "EncodedAttachmentTooLarge"))
+        "; encoded media exceeds execution.max_encoded_bytes_per_attachment"
     else
         "";
     const warning = try std.fmt.allocPrint(alloc, "{s} failed: {s}{s}", .{ method, error_name, hint });
@@ -37295,6 +37428,13 @@ fn updatePdfPageEmbeddingHashInt(hasher: *std.hash.XxHash64, comptime T: type, v
     hasher.update(&encoded);
 }
 
+// Existing page receipts were keyed on min(8 MiB, singleton route capacity).
+// Keep that historical input byte-for-byte on upgrade. Producer overrides
+// govern admission only, including when the route itself is below 8 MiB.
+fn pdfEmbeddingAttachmentLimits(configured: ?usize, route: usize) struct { execution: usize, identity: usize } {
+    return .{ .execution = @min(configured orelse default_pdf_attachment_bytes, route), .identity = @min(pdf_identity_v1_attachment_bytes, route) };
+}
+
 /// Stable identity of a page-level visual embedding input. Hashing the source
 /// document and complete transform contract lets an idempotent replay skip PDF
 /// rendering as well as model inference. The explicit version is bumped when
@@ -37306,7 +37446,7 @@ fn pdfPageEmbeddingSourceHash(
     semantic_producer: []const u8,
     render_config: document_extraction_mod.Config,
     model_pixel_cap: u64,
-    page_output_bytes_cap: usize,
+    legacy_identity_bytes: usize,
     use_borrowed_rasters: bool,
     expected_dims: u32,
     image_transform: ?inference_work.ImageTransform,
@@ -37318,7 +37458,7 @@ fn pdfPageEmbeddingSourceHash(
     hasher.update(content_sha256);
     updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(page_number));
     updatePdfPageEmbeddingHashInt(&hasher, u16, render_config.ocr_render_dpi);
-    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.renderPolicy(render_config).version);
+    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.pngRenderPolicyVersion(render_config));
     updatePdfPageEmbeddingHashInt(&hasher, u16, @backingInt(render_config.ocr_render_sampling));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @backingInt(render_config.ocr_render_resolution));
     updatePdfPageEmbeddingHashInt(&hasher, u64, render_config.ocr_max_rendered_pixels);
@@ -37330,8 +37470,8 @@ fn pdfPageEmbeddingSourceHash(
     updatePdfPageEmbeddingHashInt(&hasher, u32, @intCast(minimum_pdf_page_render_dimension));
     updatePdfPageEmbeddingHashInt(&hasher, u32, @intCast(maximum_pdf_page_render_attempts));
     updatePdfPageEmbeddingHashInt(&hasher, u64, model_pixel_cap);
-    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(page_output_bytes_cap));
-    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(maximum_pdf_page_inline_png_bytes));
+    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(legacy_identity_bytes));
+    updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(pdf_identity_v1_attachment_bytes));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @intFromBool(use_borrowed_rasters));
     updatePdfPageEmbeddingHashInt(&hasher, u32, expected_dims);
     updatePdfPageEmbeddingHashInt(&hasher, u8, @intFromBool(image_transform != null));
@@ -38484,20 +38624,9 @@ fn processPdfPageImageEmbeddingWithAllocator(
             invocation_memory_by_count[item_count] = peak.memory;
         }
     }
-    const page_output_bytes_cap = if (use_borrowed_rasters)
-        1
-    else blk: {
-        const singleton_memory = invocation_memory_by_count[1];
-        break :blk @min(
-            maximum_pdf_page_inline_png_bytes,
-            try singleton_memory.attachment_transport.maxRawBytesForLimits(
-                "image/png".len,
-                1,
-                batch_bytes,
-                std.math.maxInt(usize),
-            ),
-        );
-    };
+    const route_bytes = if (use_borrowed_rasters) 1 else try invocation_memory_by_count[1].attachment_transport.maxRawBytesForLimits("image/png".len, 1, batch_bytes, std.math.maxInt(usize));
+    const attachment_limits = pdfEmbeddingAttachmentLimits(policy.max_encoded_bytes_per_attachment, route_bytes);
+    const page_output_bytes_cap = attachment_limits.execution;
     if (page_output_bytes_cap == 0) return error.DocumentExtractionWorkingSetTooLarge;
     const page_source_hashes = try metadata_alloc.alloc(u64, page_count);
     defer metadata_alloc.free(page_source_hashes);
@@ -38509,7 +38638,7 @@ fn processPdfPageImageEmbeddingWithAllocator(
         request.producer_json,
         render_config,
         model_pixel_cap,
-        page_output_bytes_cap,
+        attachment_limits.identity,
         use_borrowed_rasters,
         request.expected_dims,
         capabilities.image_transform,
@@ -38555,7 +38684,7 @@ fn processPdfPageImageEmbeddingWithAllocator(
                 request.producer_json,
                 render_config,
                 model_pixel_cap,
-                page_output_bytes_cap,
+                attachment_limits.identity,
                 use_borrowed_rasters,
                 request.expected_dims,
                 capabilities.image_transform,
@@ -39314,10 +39443,54 @@ test "durable enrichment PDF page embedding rejects partial and missing results"
     try std.testing.expect(!std.mem.eql(u8, colon_left, colon_right));
 }
 
+test "encoded attachment execution limits apply per media item before framing" {
+    const a = std.testing.allocator;
+    var reader = asset_producer_mod.Request{ .producer_type = .reader, .config_json = "{}", .source_text = "https://example.test/long-image-name.png" };
+    try attachment_limit.validateAsset(a, reader, 3);
+    reader.source_text = "";
+    reader.source_parts_json =
+        \\[{"type":"media","url":"data:image/png;base64,YWJj"},{"type":"media","url":"data:image/webp,%61%62%63"}]
+    ;
+    try attachment_limit.validateAsset(a, reader, 3);
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 2));
+    reader.producer_type = .extractor;
+    reader.source_parts_json =
+        \\{"documents":[{"url":"data:application/pdf;base64,YWJjZA==","media_type":"application/pdf"}]}
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.source_parts_json =
+        \\[{"type":"image_url","image_url":"data:image/png;base64,YWJjZA=="}]
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.producer_type = .generator;
+    reader.source_parts_json =
+        \\[{"type":"media","mime_type":"image/png","data":"YWJjZA=="}]
+    ;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, attachment_limit.validateAsset(a, reader, 3));
+    reader.producer_type = .transcriber;
+    reader.source_parts_json = null;
+    reader.media = &.{.{ .bytes = "audio", .mime_type = "audio/wav" }};
+    var policy = GeneratedTextBatchPolicy{ .max_items = 1, .max_bytes = 2048 };
+    try validateRuntimeGeneratedTextRequest(policy, reader, 0, 0);
+    policy.max_encoded_bytes_per_attachment = 4;
+    try std.testing.expectError(error.EncodedAttachmentTooLarge, validateRuntimeGeneratedTextRequest(policy, reader, 0, 0));
+    reader.media = &.{};
+    try validateRuntimeGeneratedTextRequest(policy, reader, 200, 50);
+}
+
 test "PDF page embedding identity covers source page transform and transport" {
     const digest_a = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x11));
     const digest_b = @as([std.crypto.hash.sha2.Sha256.digest_length]u8, @splat(0x22));
     const config = document_extraction_mod.Config{};
+    for ([_]usize{ 1, 4 << 20, 32 << 20 }) |route_limit| {
+        const old = pdfEmbeddingAttachmentLimits(null, route_limit);
+        for ([_]usize{ 1024, 16 << 20 }) |cap| {
+            const limits = pdfEmbeddingAttachmentLimits(cap, route_limit);
+            try std.testing.expectEqual(@min(cap, route_limit), limits.execution);
+            try std.testing.expectEqual(@min(@as(usize, 8 << 20), route_limit), limits.identity);
+            try std.testing.expectEqual(old.identity, limits.identity);
+        }
+    }
     const baseline = pdfPageEmbeddingSourceHash(&digest_a, 1, "model-a", config, 10_000_000, 4 * 1024 * 1024, true, 768, null, 0);
     try std.testing.expect(baseline != pdfPageEmbeddingSourceHash(&digest_a, 1, "model-a", config, 10_000_000, 4 * 1024 * 1024, true, 768, null, 1));
     for (0..4) |limit| {
@@ -39583,6 +39756,13 @@ fn processDenseTemplateParts(
             return err;
         };
         if (reused) return;
+    }
+    if ((try enrichment_types.parseExecutionPolicyJson(runtime.alloc, request.execution_json)).max_encoded_bytes_per_attachment) |limit| {
+        for (parts) |part| switch (part) {
+            .binary => |binary| try attachment_limit.check(binary.data.len, limit),
+            .media_url => |url| try attachment_limit.locator(url, limit),
+            .text => {},
+        };
     }
     const vector = try embedDensePartsWithRetry(dense_embedder.withTextGeneration(generation), runtime, embedding_artifact_name, parts, request.expected_dims);
     defer runtime.alloc.free(vector);
@@ -45368,7 +45548,13 @@ fn extractModelChunkEnrichmentSource(runtime: *EnrichmentRuntime, a: Allocator, 
     config.cancellation = cancellation.token();
     var context = assetProviderRequestContext(runtime);
     context.cancellation = config.cancellation;
-    return extractModelChunkSourceCached(a, config, raw, request, context, cache) catch |err| return providerInvocationFailure(runtime, err);
+    var source = extractModelChunkSourceCached(a, config, raw, request, context, cache) catch |err| return providerInvocationFailure(runtime, err);
+    errdefer source.deinit(a);
+    if (source.input) |input| if (input == .binary) {
+        if ((try enrichment_types.parseExecutionPolicyJson(a, request.execution_json)).max_encoded_bytes_per_attachment) |limit|
+            try attachment_limit.check(input.binary.data.len, limit);
+    };
+    return source;
 }
 
 fn extractModelChunkSource(a: Allocator, config: Config, raw: []const u8, request: enrichment_types.GeneratedEnrichmentRequest, context: ?inference_request_context.RequestContext) !ModelChunkSource {
@@ -53676,7 +53862,7 @@ test "PDF partial scratch grants yield contention and recover after release" {
                 if (i == 0 and self.lease.scratch_bytes < 300) {
                     result.failure = error.RenderWorkerMemoryLimitExceeded;
                 } else {
-                    result.rendered = .{ .png = try alloc.dupe(u8, "keep"), .width = 1, .height = 1, .requested_dpi = 150, .effective_dpi = 150 };
+                    result.rendered = .{ .encoded = try alloc.dupe(u8, "keep"), .width = 1, .height = 1, .requested_dpi = 150, .effective_dpi = 150 };
                 }
             }
             return .{ .encoded = .{ .results = results, .requested_parallelism = options.max_parallel_pages, .peak_launched_workers = 1, .peak_parallelism = 1, .peak_admitted_pixels = 1, .peak_admitted_bytes = self.lease.scratch_bytes, .thread_spawn_fallbacks = 0 } };
@@ -53708,7 +53894,7 @@ test "PDF partial scratch grants yield contention and recover after release" {
         var alone = try renderPdfWindowWithScratchRetry(&fake, lease, .{ .max_inflight_bytes = 600, .max_parallel_pages = pages }, 600);
         defer alone.deinit(lease.allocator());
         try std.testing.expect(alone.encoded.results[0].failure == null);
-        try std.testing.expectEqualStrings("keep", alone.encoded.results[0].rendered.?.png);
+        try std.testing.expectEqualStrings("keep", alone.encoded.results[0].rendered.?.encoded);
     }
 }
 
