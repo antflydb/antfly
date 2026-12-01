@@ -5510,9 +5510,10 @@ pub const AntflyApiHandler = struct {
             else => textResponse(ctx, 500, "internal server error"),
         };
         defer input.deinit(ctx.allocator);
-        if (batch_api.requiresCompletionProtocol(input.req)) {
-            // Completion v2 has no released unauthenticated transport. The
-            // legacy rolling-upgrade allowance must not grant this authority.
+        const dag_resolution = if (input.req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
+        if (batch_api.requiresCompletionProtocol(input.req) or dag_resolution) {
+            // Completion commands and DAG receipts require service authority
+            // even when legacy Raft forwarding allows unauthenticated peers.
             const credential = ctx.header(internal_service_auth.header_name) orelse return unauthorizedResponse(ctx);
             var identity = self.api_server.authenticateInternalServiceRequest(credential) catch return unauthorizedResponse(ctx);
             defer identity.deinit(self.api_server.alloc);
@@ -5526,9 +5527,11 @@ pub const AntflyApiHandler = struct {
         defer seed_collector.deinit();
         var routed_req = input.req;
         if (routed_req.transaction == null) routed_req.seed_report = seed_collector.sink();
+        var request = operationContext(ctx, null);
+        request.internal_dag_source_resolution = dag_resolution;
         const result = self.internalGroupOperations().routedBatch(
             ctx.allocator,
-            operationContext(ctx, null),
+            request,
             params.group_id,
             params.table_name,
             routed_req,

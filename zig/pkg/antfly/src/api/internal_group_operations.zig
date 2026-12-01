@@ -587,7 +587,11 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
-        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) return error.InvalidArgument;
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) {
+            if (!request.internal_dag_source_resolution or request.catalog_route_fence_json.len == 0 or
+                txn.resolve.external_decision_owner == null or txn.resolve.status != .committed or txn.resolve.commit_version == 0)
+                return error.InvalidArgument;
+        };
         try request.ensureActive();
         const validator = self.batch_validator orelse return error.Unavailable;
         validator.validate(request, table_name, input.writes) catch |err| switch (err) {
@@ -628,6 +632,7 @@ pub const Operations = struct {
             if (parsed_fence.?.value.protocol == metadata_api.CatalogRouteFence.decision_protocol and
                 (input.transaction == null or input.transaction.? != .resolve)) return error.InvalidArgument;
             if (parsed_fence.?.value.route.group_id != group_id) return error.InvalidArgument;
+            if (request.internal_dag_source_resolution and parsed_fence.?.value.route.execution != .raft) return error.InvalidArgument;
             parsed_fence.?.value.admission_deadline_ns = request.deadline_ns;
             parsed_fence.?.value.admission_deadline_io = request.deadline_io;
             parsed_fence.?.value.admission_cancellation = request.cancellation;
@@ -2341,6 +2346,26 @@ fn consumerTests() type {
                 state.visibility_error = failure;
                 try std.testing.expectError(error.GroupLeaderUnavailable, operations.routedBatch(std.testing.allocator, request, 17, "documents", .{}, forwarding));
             }
+
+            state.visibility_error = null;
+            const acceptances: []const db_mod.types.DagSourceAcceptance = &.{undefined};
+            const dag_resolution: db_mod.types.BatchRequest = .{ .transaction = .{ .resolve = .{
+                .txn_id = @splat(1),
+                .status = .committed,
+                .commit_version = 10,
+                .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+                .dag_source_acceptances = acceptances,
+            } } };
+            const prior_calls = state.calls;
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, request, 17, "documents", dag_resolution, forwarding));
+            var authenticated = request;
+            authenticated.internal_dag_source_resolution = true;
+            authenticated.catalog_route_fence_json = "";
+            try std.testing.expectError(error.InvalidArgument, operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding));
+            try std.testing.expectEqual(prior_calls, state.calls);
+            authenticated.catalog_route_fence_json = request.catalog_route_fence_json;
+            _ = try operations.routedBatch(std.testing.allocator, authenticated, 17, "documents", dag_resolution, forwarding);
+            try std.testing.expectEqual(prior_calls + 1, state.calls);
         }
 
         test "typed internal query workers preserve identity generation validation" {

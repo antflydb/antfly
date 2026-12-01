@@ -16322,6 +16322,28 @@ pub const DataServer = struct {
         try route.validate();
         const json = try std.json.Stringify.valueAlloc(allocator, control, .{ .emit_strings_as_arrays = true });
         defer allocator.free(json);
+        if (self.read_source.distributed_router) |router| {
+            const group_id = route.fence.route.group_id;
+            var budget = antfly.public_api.table_router.RouteBudget.fromTimeoutMs(5_000);
+            budget.cancellation = cancellation;
+            var target = (try antfly.public_api.table_router.resolveGroupRoute(allocator, self.read_source.catalog, router.withBudget(budget), group_id, .prefer_leader)) orelse return error.GraphConstraintNotReady;
+            defer target.deinit(allocator);
+            if (target == .remote) {
+                var lane = try self.acquireDataRaftForwardLane();
+                defer lane.release();
+                var executor = antfly.common.http.IoHttpExecutor.init(allocator, lane.io(), .{});
+                defer executor.deinit();
+                var client = antfly.public_api.ApiHttpClient.init(allocator, executor.executor());
+                _ = client.withInternalServiceAuth(self.api_server_cfg.internal_service_secret, self.api_server_cfg.internal_service_issuer);
+                var signal = antfly.raft.transport.http_common.RequestCancellation.fromToken(cancellation);
+                var response = try client.fetchGroupLookupWithOptions(target.remote.base_uri, group_id, table, "", null, "read_index", try budget.remainingTimeoutMs(), &signal, .{
+                    .catalog_route_fence = route.fence,
+                    .relational_topology_json = json,
+                });
+                defer response.deinit(allocator);
+                return std.json.parseFromSliceLeaky(T, allocator, response.body, .{ .allocate = .alloc_always });
+            }
+        }
         var reads = self.read_source.source();
         reads.route_fence = route.fence;
         var response = (try reads.lookupGroupLocal(allocator, route.fence.route.group_id, table, "", .{
@@ -17016,7 +17038,6 @@ pub const DataServer = struct {
     ) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         try fence.validate();
-        const carries_dag_acceptance = if (req.transaction) |txn| txn == .resolve and txn.resolve.dag_source_acceptances.len != 0 else false;
         if (fence.route.execution == .native_local) {
             try cancellation.check();
             _ = (try (try self.ensureKernelOwnerSource()).writeSource().batchGroupLocalRouted(alloc, fence.route.group_id, table_name, req, fence)) orelse return error.SqlRelationOwnerUnavailable;
@@ -17028,8 +17049,6 @@ pub const DataServer = struct {
         try self.proposeRaftBatchGroup(alloc, fence.route.group_id, table_name, req, .{
             .admission_deadline_ns = clock.deadlineFrom(.{ .deadline_ns = fence.admission_deadline_ns, .io = fence.admission_deadline_io }),
             .discovery = .catalog,
-            .allow_remote_forward = !carries_dag_acceptance,
-            .fail_on_remote_leader = carries_dag_acceptance,
             .cancellation = if (fence.admission_cancellation.ptr != null) &signal else null,
             .visibility_cancellation = cancellation,
             .write_route_fence = fence,
