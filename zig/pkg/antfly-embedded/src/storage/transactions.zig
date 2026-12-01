@@ -1734,6 +1734,39 @@ pub const TxnManager = struct {
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
         const source_input_key = makeSidecarKey(dag_source_input_prefix, txn_id);
+        if (record.dag_source_required and !extra_batch.dag_source_provisional) {
+            const vote = extra_batch.dag_prepare orelse return error.GraphConstraintAttemptConflict;
+            if (intents.len != 0 or predicates.len != 0 or extra_batch.graph_sources.len != 0 or
+                extra_batch.index_span_digests.len != 0 or extra_batch.prepared_enrichments_json != null or
+                extra_batch.dag_source != null or extra_batch.dag_source_input_digest != null or
+                extra_batch.replication_prepare != null or extra_batch.publication_capture != null or
+                extra_batch.publication_prepare_sink != null or extra_batch.document_revision_scope != null or
+                record.external_commit_started)
+                return error.GraphConstraintAttemptConflict;
+            if (record.dag_prepared) return self.applyBatchStaged(extra_batch.writes, extra_batch.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .repeat_vote = .{ .id = txn_id, .payload = vote } },
+            }, null);
+
+            // Add the authority reservation to the existing sealed source
+            // vote without changing its intent revision or admission charge.
+            record.dag_prepared = true;
+            const encoded = try self.encodeRecord(record);
+            defer self.alloc.free(encoded);
+            const key = makeRecordKey(txn_id);
+            var writes: std.ArrayList(docstore.KVPair) = .empty;
+            defer writes.deinit(self.alloc);
+            try writes.appendSlice(self.alloc, extra_batch.writes);
+            try writes.append(self.alloc, .{ .key = &key, .value = encoded });
+            const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
+                .previous = 0,
+                .next = 0,
+                .dag_batch = .{ .attach_vote = .{ .id = txn_id, .payload = vote } },
+            }, null);
+            try ticket.wait();
+            return backend_erased.Ticket.alreadyDurable();
+        }
         if (extra_batch.dag_source_provisional) {
             const digest = extra_batch.dag_source_input_digest orelse return error.InvalidTxnRecord;
             const owner = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
@@ -5589,6 +5622,12 @@ pub const TxnManager = struct {
                 if (prepare.source) |source| try source.stage(self.alloc, batch);
                 if (prepare.payload) |payload| try stageDagPrepare(self.alloc, batch, prepare.id, payload);
             },
+            .attach_vote => |vote| {
+                try dag.SourceFence.requireWritable(&raw_batch);
+                if ((try DagPreparedSource.readPacket(&raw_batch, vote.id)) == null)
+                    return error.GraphConstraintNotReady;
+                try stageDagPrepare(self.alloc, batch, vote.id, vote.payload);
+            },
             .repeat_vote => |repeat| try requireSameDagVote(&raw_batch, repeat.id, repeat.payload),
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status, resolve.retain_vote),
         };
@@ -5669,6 +5708,7 @@ pub fn isDagAuthorityKey(key: []const u8) bool {
 const max_dag_domains_per_participant = 64;
 const DagBatch = union(enum) {
     prepare: struct { id: TxnId, payload: ?DagPrepare, source: ?DagPreparedSource, changes_sources: bool, first_prepare: bool, source_provisional: bool },
+    attach_vote: struct { id: TxnId, payload: DagPrepare },
     repeat_vote: struct { id: TxnId, payload: DagPrepare },
     resolve: struct { id: TxnId, status: TxnStatus, retain_vote: bool },
 };
@@ -10682,9 +10722,39 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(1) });
     try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true, .dag_source_input_digest = @splat(2) }));
     try std.testing.expectError(error.GraphConstraintNotReady, manager.activateExternalDecision(provisional_id, owner, .{}));
+    const domain: dag.Digest = @splat(12);
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try dag.Storage.create(&writer, domain, 1);
+        try dag.Storage.activateNewIncarnation(&writer, domain, 1);
+        try writer.commit();
+    }
+    const clock = struct {
+        fn now(_: *anyopaque) u64 {
+            return 0;
+        }
+    };
+    var budget: dag_validation.Budget = .{ .clock = .{ .context = &store, .now = clock.now } };
+    var witness: dag_validation.Witness = .{};
+    const vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, provisional_id, @splat(0), &.{});
+    const authority: MutationExtraBatch = .{
+        .external_decision_owner = owner,
+        .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
+    };
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority));
     const source = try DagPreparedSource.init(provisional_id, namespace, &.{});
     const revision = (try manager.loadTransactionRecord(provisional_id)).intent_revision;
     try manager.sealDagSource(source, revision, null, owner);
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority);
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, authority);
+    const other_vote = DagDomainPrepare.fromSourceEffects(domain, 1, 0, provisional_id, @splat(1), &.{});
+    var changed = authority;
+    changed.dag_prepare.?.domains = &.{other_vote};
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, changed));
+    const combined = try manager.loadTransactionRecord(provisional_id);
+    try std.testing.expect(combined.dag_prepared and combined.dag_source_required);
+    try std.testing.expectEqual(revision, combined.intent_revision);
     try manager.activateExternalDecision(provisional_id, owner, .{});
     _ = try manager.resolveIntentsWithExtraBatch(provisional_id, .committed, 500, .{ .external_decision_owner = owner });
 
