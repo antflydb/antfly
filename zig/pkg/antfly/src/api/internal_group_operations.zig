@@ -509,6 +509,7 @@ pub const Operations = struct {
     }
 
     fn batchWithRoute(self: Operations, alloc: std.mem.Allocator, request: operation.RequestContext, group_id: u64, table_name: []const u8, input: db_mod.types.BatchRequest, fence: ?metadata_api.CatalogRouteFence) Error!batch_api.BatchResult {
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) return error.InvalidArgument;
         try request.ensureActive();
         if (self.reject_unrouted_batch and fence == null) return error.Unsupported;
         var admitted = input;
@@ -586,6 +587,7 @@ pub const Operations = struct {
         input: db_mod.types.BatchRequest,
         forwarding: internal_batch_forwarding.Context,
     ) Error!batch_api.BatchResult {
+        if (input.transaction) |txn| if (txn == .resolve and txn.resolve.dag_source_acceptances.len != 0) return error.InvalidArgument;
         try request.ensureActive();
         const validator = self.batch_validator orelse return error.Unavailable;
         validator.validate(request, table_name, input.writes) catch |err| switch (err) {

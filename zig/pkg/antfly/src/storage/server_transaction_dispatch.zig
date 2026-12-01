@@ -215,6 +215,10 @@ pub fn applyReplicatedTransactionMutationInternal(
                 try db.writeTransaction(prepare.txn_id, intents);
         },
         .resolve => |resolve| {
+            if (resolve.dag_source_acceptances.len != 0 and (raft_entry == null or
+                resolve.external_decision_owner == null or resolve.status != .committed or
+                resolve.completion_owner != null or resolve.replication_source_permit != null or req.restore_staging_scope != null))
+                return error.InvalidBatchRequest;
             const local_participant = try local_transaction_contract.participantIdForGroupScoped(alloc, table_name, group_id, req.restore_staging_scope, req.restore_staging_plan_id);
             defer alloc.free(local_participant);
             if (raft_entry) |entry| {
@@ -252,7 +256,7 @@ pub fn applyReplicatedTransactionMutationInternal(
                     return;
                 }
                 if (resolve.external_decision_owner) |owner| {
-                    try db.resolveExternalTransaction(.{ .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
+                    try db.resolveExternalTransaction(.{ .dag_source_acceptances = resolve.dag_source_acceptances, .replication_source_permit = resolve.replication_source_permit, .txn_id = resolve.txn_id, .owner = owner, .status = resolve.status, .commit_version = resolve.commit_version, .sync_level = req.sync_level, .visibility_cancellation = visibility_cancellation, .ordered_receipt = entry, .resolved_participant = if (defer_coordinator_ack) null else local_participant });
                 } else try db.resolveReplicatedTransactionAtOrderedReceipt(
                     resolve.txn_id,
                     resolve.status,

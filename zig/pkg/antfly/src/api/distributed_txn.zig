@@ -10688,6 +10688,22 @@ test "distributed txn DAG prepare preserves binary contributions on both private
     defer batch_parsed.deinit(alloc);
     try std.testing.expectEqualDeep(domains, batch_parsed.req.transaction.?.prepare.dag_domains);
     try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, batch_wire));
+    const acceptances: []const db_mod.types.DagSourceAcceptance = &.{.{
+        .vote = domains[0],
+        .remote_receipt = .{ .domain = domains[0].domain, .attempt = domains[0].attempt, .revision = 4, .outcome = .accepted },
+    }};
+    const resolve_wire = try batch.encodeBatchRequest(alloc, .{ .transaction = .{ .resolve = .{
+        .txn_id = id,
+        .status = .committed,
+        .commit_version = 20,
+        .external_decision_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 100 },
+        .dag_source_acceptances = acceptances,
+    } } });
+    defer alloc.free(resolve_wire);
+    var resolve_parsed = try batch.parseInternalBatchRequest(alloc, resolve_wire);
+    defer resolve_parsed.deinit(alloc);
+    try std.testing.expectEqualDeep(acceptances, resolve_parsed.req.transaction.?.resolve.dag_source_acceptances);
+    try std.testing.expectError(error.InvalidBatchRequest, batch.parseBatchRequest(alloc, resolve_wire));
 }
 
 test "distributed txn document revision begin preserves routed adoption and refuses downgrade" {

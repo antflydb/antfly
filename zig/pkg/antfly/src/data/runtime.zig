@@ -17253,7 +17253,11 @@ pub const DataServer = struct {
     fn batchRequiresDagConstraintProtocol(req: antfly.db.types.BatchRequest) bool {
         if (req.dag_source_fence != null) return true;
         if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
-        if (req.transaction) |txn| if (txn == .prepare) return txn.prepare.dag_domains.len != 0;
+        if (req.transaction) |txn| switch (txn) {
+            .prepare => |prepare| return prepare.dag_domains.len != 0,
+            .resolve => |resolve| return resolve.dag_source_acceptances.len != 0,
+            else => {},
+        };
         return false;
     }
 

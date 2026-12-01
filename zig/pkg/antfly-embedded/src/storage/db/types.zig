@@ -253,6 +253,7 @@ pub const TransactionMutation = union(enum) {
         source_checkpoint: ?@import("../source_checkpoint.zig").Command = null,
     },
     resolve: struct {
+        dag_source_acceptances: []const DagSourceAcceptance = &.{},
         replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
         completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
         source_purpose: ?[32]u8 = null,
@@ -5012,8 +5013,10 @@ pub const ExternalTransactionBegin = struct {
     admission_timestamp_ns: u64 = 0,
 };
 
+pub const DagSourceAcceptance = @import("dag_graph_effects.zig").PreparedSource.Acceptance;
+
 pub const ExternalTransactionResolution = struct {
-    dag_source_acceptances: []const @import("dag_graph_effects.zig").PreparedSource.Acceptance = &.{},
+    dag_source_acceptances: []const DagSourceAcceptance = &.{},
     completion_owner: ?@import("../transaction_completion.zig").RoutedOwner = null,
     replication_source_permit: ?@import("../../api/replication_source_apply.zig").Permit = null,
     txn_id: TxnId,
