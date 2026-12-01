@@ -10444,10 +10444,14 @@ pub const Node = struct {
             if (model.session.run_admission) |policy| {
                 // Peer PAGEs and transient pools are excluded. Admission checks
                 // their actual occupancy after the physical schedule is chosen.
-                resident = try policy.requiredResidency().total();
+                const model_resident = try policy.requiredResidency().total();
+                const reader_source = @import("../execution/architecture_session.zig").readerPageHostSourceResidency(model.session);
+                resident = try model_resident.merge(.{ .host_weight_bytes = reader_source.required });
                 const occupied = policy.controller.snapshot();
-                other_weights.host_weight_bytes = occupied.host_weight_bytes -| resident.host_weight_bytes;
-                other_weights.backend_weight_bytes = occupied.backend_weight_bytes -| resident.backend_weight_bytes;
+                // The model's yet-to-be-loaded source affects every candidate
+                // width but cannot be subtracted from peers' current leases.
+                other_weights.host_weight_bytes = occupied.host_weight_bytes -| model_resident.host_weight_bytes -| reader_source.published;
+                other_weights.backend_weight_bytes = occupied.backend_weight_bytes -| model_resident.backend_weight_bytes;
                 const shared = policy.controller.sharedLimitsSnapshot();
                 planning_limits = runtime.tier.memory.intersectAdmissionLimits(runtime.tier.memory.intersectAdmissionLimits(limits, policy.limits), .{
                     .host_limit_bytes = shared.host_limit_bytes,

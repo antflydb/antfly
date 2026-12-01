@@ -35023,6 +35023,17 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return tensor;
     }
 
+    fn sharedBf16Projection(buf: *const Buf, bytes: []const u8) !?*anyopaque {
+        const entry = buf.lazy_entry orelse return null;
+        if (!entry.shared_bf16_projection) return null;
+        const loaded = entry.host_loaded orelse return error.DenseWeightPreparationChanged;
+        const owner = loaded.tensor.lifetime orelse return error.DenseWeightPreparationChanged;
+        if (owner.release != &gpu_hosted_store_mod.releaseSharedBf16Projection or loaded.tensor.dtype != .bf16 or
+            loaded.tensor.data.ptr != bytes.ptr or loaded.tensor.data.len != bytes.len or
+            buf.mutable_state or buf.native_dense_bytes_owned) return error.DenseWeightPreparationChanged;
+        return owner.context;
+    }
+
     fn loadWeight(self: *MetalCompute, name: []const u8, full_name: []const u8) !CT {
         if (self.dense_weight_cache.get(full_name)) |*cached| {
             return self.cachedDenseWeightBuf(cached);
@@ -41849,6 +41860,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             .dense_bf16_bytes = dense_bf16_bytes,
             .dense_f16_bytes = dense_f16_bytes,
             .dense_bf16_no_copy_safe = dense_bf16_no_copy_safe,
+            .shared_bf16_projection = if (dense_bf16_bytes) |bytes| try sharedBf16Projection(weight_buf, bytes) else null,
         }, &self.timing_stats);
     }
 
@@ -64554,6 +64566,85 @@ test "Metal refuses malformed causal attention before opaque provider or tensor 
     const functions = MetalCompute.vtable_impl.kernels.?;
     try std.testing.expect(!try functions.runAssignedKernel.?(foreign_context, .{ .descriptor = &descriptor, .inputs = &.{} }));
     try std.testing.expect(!supportsAssignedDescriptor(&descriptor));
+}
+
+test "Metal checkpoint BF16 projection shares one model allocation across CPU handles and device slots" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!gpu_hosted_store_mod.sharedBf16ProjectionAvailable()) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const dim: usize = 256;
+    const bytes = dim * dim * 2;
+    const header = "{\"projection.weight\":{\"dtype\":\"BF16\",\"shape\":[256,256],\"data_offsets\":[0,131072]}}";
+    const padded = comptime std.mem.alignForward(usize, header.len, 8);
+    const encoded = try a.alloc(u8, 8 + padded + bytes);
+    defer a.free(encoded);
+    std.mem.writeInt(u64, encoded[0..8], padded, .little);
+    @memset(encoded[8..][0..padded], ' ');
+    @memcpy(encoded[8..][0..header.len], header);
+    @memset(encoded[8 + padded ..], 0);
+    for (0..dim) |i| std.mem.writeInt(u16, encoded[8 + padded + (i * dim + i) * 2 ..][0..2], 0x3f80, .little);
+    var directory = std.testing.tmpDir(.{});
+    defer directory.cleanup();
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "weights", .data = encoded });
+    const path = try directory.dir.realPathFileAlloc(std.testing.io, "weights", a);
+    defer a.free(path);
+    const source = (try @import("../models/tensor_store.zig").SafetensorsStore.initAbsolute(a, path)).tensorStore();
+    defer source.deinit();
+    // Replacing the name after initialization cannot substitute a checkpoint.
+    try directory.dir.rename("weights", directory.dir, "opened", std.testing.io);
+    try directory.dir.writeFile(std.testing.io, .{ .sub_path = "weights", .data = "replacement" });
+    var store = testMetalWeightStoreInit(a);
+    store.tensor_store = source;
+    defer store.lazy_weights.deinit(a);
+    try store.lazy_weights.put(a, "projection.weight", .{ .tensor_ref = .{ .name = "projection.weight", .byte_len = bytes } });
+    const entry = store.lazy_weights.getPtr("projection.weight").?;
+    try std.testing.expect(try gpu_hosted_store_mod.prepareSharedBf16Projection(source, entry));
+    var value_live = true;
+    defer if (value_live) entry.host_loaded.?.deinit();
+    try std.testing.expect(!try gpu_hosted_store_mod.prepareSharedBf16Projection(source, entry));
+    try std.testing.expectEqual(@as(usize, 0), entry.loaded_bytes);
+    try std.testing.expectEqual(bytes, entry.backend_loaded_bytes);
+    try std.testing.expectEqualSlices(u8, encoded[8 + padded ..], entry.host_loaded.?.tensor.data);
+    const mapping = (try source.nativeTypedMappedSource(&entry.tensor_ref)).?;
+    try std.testing.expect(mapping.data.ptr != entry.host_loaded.?.tensor.data.ptr);
+    initPrefetchQueue(&store, a);
+    defer deinitPrefetchQueue(&store);
+    defer deinitSharedNativeProvider(&store);
+    var compute = try MetalCompute.init(a, &store, null);
+    defer compute.deinit();
+    const cb = compute.computeBackend();
+    const runtime = compute.provider_impl.raw_decode_runtime orelse return error.RuntimeUnavailable;
+    const weight = try cb.getWeight("projection.weight");
+    var weight_live = true;
+    defer if (weight_live) cb.free(weight);
+    const shared = (try MetalCompute.sharedBf16Projection(MetalCompute.toBuf(weight), entry.host_loaded.?.tensor.data)).?;
+    const bias_data: [dim]f32 = @splat(0);
+    const bias = try cb.fromFloat32Shape(&bias_data, &.{dim});
+    defer cb.free(bias);
+    for (0..2) |slot| {
+        try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = slot, .weight = weight, .bias = bias, .in_dim = dim, .out_dim = dim }));
+        try std.testing.expect(metal_runtime_mod.antfly_metal_shared_bf16_linear_matches(runtime, slot, shared));
+    }
+    // Neither a mismatched host view nor an unbudgeted F32 mirror may
+    // silently replace the already prepared BF16 slot.
+    const cpu = entry.host_loaded.?.tensor.data;
+    try std.testing.expect(metal_runtime_mod.antfly_metal_prepare_shared_bf16_linear(runtime, 0, shared, cpu.ptr + 2, bytes - 2, &bias_data, dim, dim) != 0);
+    try std.testing.expect(!try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = weight, .bias = bias, .in_dim = dim, .out_dim = dim, .prefer_f32_mps_fallback = true }));
+    try std.testing.expect(metal_runtime_mod.antfly_metal_shared_bf16_linear_matches(runtime, 0, shared));
+    cb.free(weight);
+    weight_live = false;
+    compute.deinitWeightCaches();
+    try std.testing.expectEqual(@as(usize, 0), entry.pin_count);
+    entry.host_loaded.?.deinit();
+    entry.host_loaded = null;
+    value_live = false;
+    var input: [dim]f32 = undefined;
+    for (&input, 0..) |*v, i| v.* = @floatFromInt(i);
+    var output: [dim]f32 = undefined;
+    for (0..2) |slot| {
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.termite_metal_decode_runtime_apply_linear(runtime, slot, &input, dim, dim, &output));
+        try std.testing.expectEqualSlices(f32, &input, &output);
+    }
 }
 
 fn mappedF32WeightBorrowCase(a: std.mem.Allocator) !void {

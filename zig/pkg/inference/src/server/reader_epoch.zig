@@ -240,7 +240,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         .amounts = amounts,
                         // The physical KV bank and custody metadata own direct
                         // controller leases outside the generation sub-ledger.
-                        .required_residency = .fromAmounts(.gpu, .{ .host_scratch_bytes = custody, .backend_kv_bytes = bank_bytes orelse 0 }),
+                        .required_residency = .fromAmounts(.gpu, .{ .host_weight_bytes = @import("../execution/architecture_session.zig").readerPageHostSourceResidency(self.model.session).required, .host_scratch_bytes = custody, .backend_kv_bytes = bank_bytes orelse 0 }),
                         .failure = failure,
                     },
                 }});
@@ -2286,7 +2286,14 @@ test "reader rejects a composite scratch floor before its first reserve and retr
         fn releasePeer(raw: ?*anyopaque) !void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             if (self.pool.waiters == null) return;
-            if (self.pool.drain != .incompatible or self.parks != 0) return error.UnexpectedReaderRetry;
+            // Control also checks cancellation before taking the lock on
+            // wake. The waiter is still linked until it acquires the new epoch.
+            if (self.old == null) {
+                if (self.pool.context != null or self.pool.drain != .open or
+                    self.pool.poll_waits.load(.monotonic) > 1) return error.UnexpectedReaderRetry;
+                return;
+            }
+            if (self.pool.drain != .incompatible) return error.UnexpectedReaderRetry;
             self.parks += 1;
             self.old.?.release();
             self.old = null;
@@ -2300,6 +2307,7 @@ test "reader rejects a composite scratch floor before its first reserve and retr
     var fresh = try rejoin.pool.joinBoundedMatching(.{ .ptr = &rejoin, .check_fn = Rejoin.releasePeer }, 2, 4, &rejoin.factory, Rejoin.create, Rejoin.destroy, Context.compatible);
     defer fresh.release();
     try std.testing.expectEqual(@as(usize, 1), rejoin.parks);
+    try std.testing.expectEqual(@as(usize, 1), rejoin.pool.poll_waits.load(.monotonic));
     try std.testing.expectEqual(@as(usize, 2), rejoin.creates);
     try std.testing.expect(Context.compatible(&ctx, &rejoin.factory));
 }

@@ -49,6 +49,70 @@ pub fn isHubSource(owner: []const u8, name: []const u8, format: []const u8) bool
         (std.mem.eql(u8, format, "auto") or std.mem.eql(u8, format, "safetensors"));
 }
 
+/// Weights used together by one complete dense image-page forward. Other
+/// checkpoint entries (e.g. draft heads, unused blocks or alternative
+/// attention implementations) do not contribute to the PAGE's minimum.
+pub const PageWeight = enum { host, projection };
+
+fn named(value: []const u8, comptime names: []const []const u8) bool {
+    inline for (names) |name| if (std.mem.eql(u8, value, name)) return true;
+    return false;
+}
+
+const BlockWeight = struct {
+    index: usize,
+    name: []const u8,
+
+    fn parse(value: []const u8, prefix: []const u8, count: usize) ?BlockWeight {
+        if (!std.mem.startsWith(u8, value, prefix)) return null;
+        const suffix = value[prefix.len..];
+        const dot = std.mem.indexOfScalar(u8, suffix, '.') orelse return null;
+        if (dot == 0 or (dot > 1 and suffix[0] == '0')) return null;
+        for (suffix[0..dot]) |c| if (!std.ascii.isDigit(c)) return null;
+        const index = std.fmt.parseInt(usize, suffix[0..dot], 10) catch return null;
+        if (index >= count) return null;
+        return .{ .index = index, .name = suffix[dot + 1 ..] };
+    }
+};
+
+pub fn pageWeight(cfg: @import("../models/gpt.zig").Config, name: []const u8) ?PageWeight {
+    if (named(name, &.{ "model.language_model.embed_tokens.weight", "model.language_model.norm.weight", "model.visual.patch_embed.proj.weight", "model.visual.patch_embed.proj.bias", "model.visual.pos_embed.weight" })) return .host;
+    if (BlockWeight.parse(name, "model.language_model.layers.", cfg.num_hidden_layers)) |layer| {
+        if (named(layer.name, &.{ "input_layernorm.weight", "post_attention_layernorm.weight" })) return .host;
+        if (named(layer.name, &.{ "mlp.up_proj.weight", "mlp.gate_proj.weight", "mlp.down_proj.weight" })) return .projection;
+        if (cfg.layerUsesQwen35LinearAttention(layer.index)) {
+            if (named(layer.name, &.{ "linear_attn.A_log", "linear_attn.dt_bias", "linear_attn.conv1d.weight", "linear_attn.norm.weight" })) return .host;
+            if (named(layer.name, &.{ "linear_attn.in_proj_a.weight", "linear_attn.in_proj_b.weight", "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.out_proj.weight" })) return .projection;
+        } else {
+            if (named(layer.name, &.{ "self_attn.q_norm.weight", "self_attn.k_norm.weight" })) return .host;
+            if (named(layer.name, &.{ "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight" })) return .projection;
+        }
+    }
+    const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
+    if (!named(name[dot + 1 ..], &.{ "weight", "bias" })) return null;
+    const module = name[0..dot];
+    if (named(module, &.{ "model.visual.merger.norm", "model.visual.merger.linear_fc1", "model.visual.merger.linear_fc2" })) return .host;
+    if (BlockWeight.parse(module, "model.visual.blocks.", cfg.vision_num_hidden_layers)) |layer| {
+        if (named(layer.name, &.{ "norm1", "norm2", "attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2" })) return .host;
+    }
+    return null;
+}
+
+test "image-page working set follows active decoder and projector blocks" {
+    const cfg = try @import("../models/gpt.zig").parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
+    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.language_model.embed_tokens.weight").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.0.mlp.gate_proj.weight").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.0.linear_attn.in_proj_b.weight").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.3.self_attn.q_proj.weight").?);
+    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.visual.blocks.23.attn.proj.bias").?);
+    for ([_][]const u8{
+        "model.language_model.layers.00.linear_attn.in_proj_b.weight",  "model.language_model.layers.0.self_attn.q_proj.weight",
+        "model.language_model.layers.3.linear_attn.in_proj_qkv.weight", "model.language_model.layers.32.mlp.gate_proj.weight",
+        "model.visual.blocks.24.attn.proj.weight",                      "model.visual.deepstack.0.mlp.linear_fc1.weight",
+        "draft.lm_head.weight",
+    }) |unused| try std.testing.expect(pageWeight(cfg, unused) == null);
+}
+
 pub fn resolvePrompt(prompt: ?[]const u8) ![]const u8 {
     const value = std.mem.trim(u8, prompt orelse "", " \t\r\n");
     if (value.len == 0) return "";

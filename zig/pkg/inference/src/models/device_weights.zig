@@ -825,6 +825,52 @@ fn metalHostedBudgetPolicy(
     return policy;
 }
 
+/// Classify the already-open reader weights once before publication. This
+/// inventory applies to a full image PAGE only. Text generation and unrelated
+/// routes retain their own admission contracts. A different checkpoint layout
+/// may select alternate fused weights, so keep its existing lazy policy.
+fn prepareMetalReaderPageSources(
+    manifest: *const manifest_mod.ModelManifest,
+    arch: ArchConfig,
+    source: ?tensor_store_mod.TensorStore,
+    weights: *std.StringHashMapUnmanaged(gpu_hosted_store_mod.LazyWeightEntry),
+    cache: *runtime.tier.cache.SharedCache,
+) !usize {
+    if (!manifest.isLightOnOcr3() or arch != .gpt) return 0;
+    const cfg = arch.gpt;
+    const store = source orelse return 0;
+    if (store.kind() != .safetensors or !cfg.hasQwen35VisionArchitectureContract() or !cfg.weight_tying or
+        !std.mem.eql(u8, cfg.weight_prefix, "model.language_model")) return 0;
+    const released_geometry = (cfg.hidden_size == 2560 and cfg.intermediate_size == 9216 and cfg.num_hidden_layers == 32) or
+        (cfg.hidden_size == 1024 and cfg.intermediate_size == 3584 and cfg.num_hidden_layers == 24);
+    if (!released_geometry) return 0;
+    const reader = @import("../readers/lightonocr3.zig");
+    var entries = weights.iterator();
+    while (entries.next()) |row| {
+        const entry = row.value_ptr;
+        if (entry.tensor_ref.quantized or entry.tensor_ref.source_name != null or entry.quantize_q8_0 or
+            reader.pageWeight(cfg, entry.tensor_ref.name) == null) return 0;
+    }
+    const can_share = gpu_hosted_store_mod.sharedBf16ProjectionAvailable();
+    var host_bytes: usize = 0;
+    entries = weights.iterator();
+    while (entries.next()) |row| {
+        const entry = row.value_ptr;
+        if (can_share and reader.pageWeight(cfg, entry.tensor_ref.name) == .projection and
+            entry.host_loaded == null and entry.quantized_storage == null and cache.canFitAdditional(.backend, entry.tensor_ref.byte_len))
+        {
+            if (try gpu_hosted_store_mod.prepareSharedBf16Projection(store, entry)) {
+                // Already covered by the model load lease. Keep every subsequent
+                // prepared cache allocation on the same occupied backend ledger.
+                cache.noteResident(.backend, entry.backend_loaded_bytes);
+                continue;
+            }
+        }
+        host_bytes = std.math.add(usize, host_bytes, entry.tensor_ref.byte_len) catch return error.ResourceLimitExceeded;
+    }
+    return host_bytes;
+}
+
 pub fn lightOnOcr4bBudgetPolicy(
     model_weight_bytes: u64,
     manifest: manifest_mod.ModelManifest,
@@ -1369,7 +1415,7 @@ pub fn prepare(
         )
     else
         null;
-    const tier_cache = if (lazy_weights.count() > 0) blk: {
+    var tier_cache = if (lazy_weights.count() > 0) blk: {
         var budget = runtime.tier.cache.defaultBudgetForBackend(.gpu);
         if (shouldUseLargeGpuHostedLazyQuantBudgets(model_weight_bytes, mf, quant_mode, eager_dense)) {
             const floor = recommendedGpuHostedLazyQuantSharedCacheBudget(model_weight_bytes, quant_mode);
@@ -1404,8 +1450,13 @@ pub fn prepare(
     }
 
     const task = sessionTaskForModelType(mf.model_type, override);
+    const reader_page_source_bytes = if (tier_cache) |*cache| reader: {
+        if (backend_type != .metal or gpu_jina_lora_adapter != null) break :reader 0;
+        break :reader try prepareMetalReaderPageSources(&mf, arch_config, tensor_store, &lazy_weights, cache);
+    } else 0;
     const glide_head = try host_weights.loadGlideHead(allocator, mf, model_path, arch_config, backend_type);
     const weights: GpuHostedData = .{
+        .reader_page_source_bytes = reader_page_source_bytes,
         .allocator = allocator,
         .resident_weight_estimate_bytes = resident_weight_bytes_override,
         .prefix = resident_prefix,

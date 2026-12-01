@@ -7968,6 +7968,26 @@ pub fn installNativeCacheRetirementDomainForSession(session: Session, pin: *cons
     }
 }
 
+/// Model residency covers the immutable load lease. Only the source portion
+/// carried by this Metal reader's own managed cache is disjoint from it.
+pub const ReaderPageHostSource = struct {
+    required: usize = 0,
+    published: usize = 0,
+};
+
+pub fn readerPageHostSourceResidency(session: Session) ReaderPageHostSource {
+    if (comptime !build_options.enable_metal) return .{};
+    if (session.vtable != &arch_vtable) return .{};
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type != .metal) return .{};
+    const data = gpuBackendData(self);
+    const cache = if (data.tier_cache) |*owned| owned else return .{};
+    return .{
+        .required = cache.requiredHostSourceAboveBaseline(data.reader_page_source_bytes),
+        .published = cache.requiredHostSourceAboveBaseline(data.reader_page_published_bytes.load(.acquire)),
+    };
+}
+
 /// Exact admission ownership held by a session's tier cache above the model
 /// load lease baseline. This remains separate from the LoadedModel lease so a
 /// cache can grow and evict entries without rewriting model ownership.

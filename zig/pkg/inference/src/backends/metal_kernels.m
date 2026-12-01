@@ -42645,9 +42645,10 @@ int termite_metal_decode_runtime_prepare_linear_bf16(
     }
 }
 
-int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+static int antfly_metal_prepare_borrowed_bf16_linear(
     termite_metal_decode_runtime *runtime,
     size_t slot,
+    id<MTLBuffer> existing,
     const uint8_t *weight,
     size_t weight_bytes,
     const float *bias,
@@ -42657,11 +42658,13 @@ int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
     if (runtime == NULL || weight == NULL || bias == NULL) return -1;
     if (runtime->device == nil || runtime->queue == nil || runtime->library == nil) return -2;
     if (slot >= TERMITE_METAL_LINEAR_SLOT_CAPACITY || in_dim == 0 || out_dim == 0) return -3;
-    const size_t expected_weight_bytes = in_dim * out_dim * sizeof(uint16_t);
-    if (weight_bytes < expected_weight_bytes) return -4;
+    size_t expected_weight_bytes, bias_bytes;
+    if (!termite_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &expected_weight_bytes) ||
+        !termite_metal_size_mul(out_dim, sizeof(float), &bias_bytes) || weight_bytes < expected_weight_bytes) return -4;
+    if (existing != nil && (existing.device != runtime->device || existing.storageMode != MTLStorageModeShared ||
+        existing.contents != weight || existing.length != expected_weight_bytes || weight_bytes != expected_weight_bytes)) return -4;
     @autoreleasepool {
-        const size_t bias_bytes = out_dim * sizeof(float);
-        id<MTLBuffer> weight_buffer = antfly_observe_metal_buffer([runtime->device
+        id<MTLBuffer> weight_buffer = existing ?: antfly_observe_metal_buffer([runtime->device
             newBufferWithBytesNoCopy:(void *)weight
                               length:expected_weight_bytes
                              options:MTLResourceStorageModeShared
@@ -42700,6 +42703,28 @@ int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
         termite_metal_decode_runtime_clear_quant_linear_descriptor(runtime, slot);
         return 0;
     }
+}
+
+int termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
+    termite_metal_decode_runtime *runtime, size_t slot, const uint8_t *weight,
+    size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
+) {
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, nil, weight, weight_bytes, bias, in_dim, out_dim);
+}
+
+bool antfly_metal_shared_bf16_linear_matches(termite_metal_decode_runtime *runtime, size_t slot, void *handle) {
+    return runtime && slot < TERMITE_METAL_LINEAR_SLOT_CAPACITY && handle &&
+        runtime->linear_slot_prepared[slot] && runtime->linear_weight_dtypes[slot] == TERMITE_METAL_DENSE_LINEAR_DTYPE_BF16 &&
+        runtime->linear_weight_buffers[slot] == (__bridge id<MTLBuffer>)handle;
+}
+
+int antfly_metal_prepare_shared_bf16_linear(
+    termite_metal_decode_runtime *runtime, size_t slot, void *weight_handle, const uint8_t *weight,
+    size_t weight_bytes, const float *bias, size_t in_dim, size_t out_dim
+) {
+    if (weight_handle == NULL) return -1;
+    return antfly_metal_prepare_borrowed_bf16_linear(runtime, slot, (__bridge id<MTLBuffer>)weight_handle,
+        weight, weight_bytes, bias, in_dim, out_dim);
 }
 
 int termite_metal_decode_runtime_prepare_linear_bias(
@@ -76098,6 +76123,19 @@ static size_t antfly_metal_allocation_bytes_for_mode(id<MTLDevice> device, size_
     }
     return bound;
 }
+// Model-load allocation. No live request runtime, frame or execution lock is
+// involved. The encoded-weight lease must cover the actual standalone size.
+void *antfly_metal_create_shared_weight_buffer(size_t bytes) {
+    @autoreleasepool {
+        id<MTLDevice> device = termite_metal_shared_device();
+        if (device == nil || !device.hasUnifiedMemory ||
+            antfly_metal_allocation_bytes_for_mode(device, bytes, MTLResourceStorageModeShared) != bytes) return NULL;
+        id<MTLBuffer> buffer = antfly_observe_metal_buffer([device newBufferWithLength:bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_OWNED);
+        return buffer != nil && buffer.length == bytes && buffer.allocatedSize == bytes && buffer.contents != NULL
+            ? (__bridge_retained void *)buffer : NULL;
+    }
+}
+
 size_t antfly_metal_standalone_allocation_bytes_mode(void *device_handle, size_t bytes, int storage_mode) {
     MTLResourceOptions options = storage_mode == 1 ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared;
     return antfly_metal_allocation_bytes_for_mode((__bridge id<MTLDevice>)device_handle, bytes, options);

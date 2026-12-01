@@ -381,6 +381,26 @@ pub const TensorStore = struct {
     /// retains this canonical Model/store through every byte/shape borrow.
     /// An owned/copy/custom source grants no mapped-parent authority.
     pub fn nativeTypedMappedSource(self: TensorStore, ref: *const LazyTensorRef) !?@import("../backends/tensor.zig").Tensor {
+        return if (try self.nativeTypedFile(ref)) |source| source.tensor else null;
+    }
+
+    pub const NativeTypedFile = struct {
+        tensor: @import("../backends/tensor.zig").Tensor,
+        fd: if (builtin.os.tag == .macos) std.posix.fd_t else void,
+        offset: u64,
+    };
+
+    /// The open checkpoint descriptor and metadata come from the same reader.
+    /// A destination can consume the payload with pread without faulting the
+    /// mapped tensor into a second resident process buffer.
+    pub fn nativeBf16ProjectionFile(self: TensorStore, ref: *const LazyTensorRef) !?NativeTypedFile {
+        if (comptime builtin.os.tag != .macos) return null;
+        const source = (try self.nativeTypedFile(ref)) orelse return null;
+        if (source.tensor.dtype != .bf16 or source.tensor.shape.len != 2 or source.tensor.data.len == 0) return null;
+        return source;
+    }
+
+    fn nativeTypedFile(self: TensorStore, ref: *const LazyTensorRef) !?NativeTypedFile {
         if (ref.quantized or ref.packed_expert_index != null or ref.packed_expert_count != 0 or ref.fused_gate_up or ref.fused_gate_up_index != 0) return null;
         // Both attested safetensor loadTensorRef implementations consume name,
         // not the GGUF/composite source alias. No unsliced alias transform is
@@ -395,7 +415,7 @@ pub const TensorStore = struct {
             break :blk store.source.readers.get(shard) orelse return error.NativeTypedShardNotOpened;
         } else return null;
         const meta = reader.header.tensors.get(ref.name) orelse return error.TensorNotFound;
-        if (meta.dtype != .f32 and meta.dtype != .bf16 and meta.dtype != .f16) return null;
+        if (meta.encoding != .dense or (meta.dtype != .f32 and meta.dtype != .bf16 and meta.dtype != .f16)) return null;
         if (reader.mmap_region == null) return null;
         const start = try std.math.add(u64, reader.data_offset, meta.data_start);
         const end = try std.math.add(u64, reader.data_offset, meta.data_end);
@@ -409,7 +429,11 @@ pub const TensorStore = struct {
         if (end - start != bytes or bytes != ref.byte_len) return error.InvalidTensorSize;
         const raw = reader.file_bytes[@intCast(start)..@intCast(end)];
         if (@intFromPtr(raw.ptr) % meta.dtype.byteSize() != 0) return null;
-        return .{ .data = @constCast(raw), .dtype = meta.dtype, .shape = meta.shape, .name = ref.name, .allocator = reader.allocator, .owns_data = false, .owns_shape = false, .mmap_source_bytes = reader.file_bytes };
+        return .{
+            .tensor = .{ .data = @constCast(raw), .dtype = meta.dtype, .shape = meta.shape, .name = ref.name, .allocator = reader.allocator, .owns_data = false, .owns_shape = false, .mmap_source_bytes = reader.file_bytes },
+            .fd = if (comptime builtin.os.tag == .macos) reader.mmap_region.?.fd else {},
+            .offset = start,
+        };
     }
 
     pub const GlinerGgufSnapshot = struct {

@@ -66,6 +66,9 @@ pub const LazyWeightEntry = struct {
     projection_mask: u8 = 0,
     loaded_bytes: usize = 0,
     backend_loaded_bytes: usize = 0,
+    /// Model loader selected an immutable BF16 matrix with one shared device
+    /// allocation as both its host-readable value and native projection buffer.
+    shared_bf16_projection: bool = false,
     pin_count: usize = 0,
     pending_prefetch: bool = false,
     prefetch_score: u64 = 0,
@@ -239,6 +242,11 @@ pub const WeightStore = struct {
     scalar_bounds: @import("../models/embedding_gemma2_weight_cache.zig").ScalarBoundsCache = .{},
     allocator: std.mem.Allocator,
     resident_weight_estimate_bytes: usize = 0,
+    /// Immutable source payload retained alongside a complete image-page run.
+    reader_page_source_bytes: usize = 0,
+    /// Subset already published by this store. PAGE planning may overlap its
+    /// prefetch worker, while the immutable source manifest stays constant.
+    reader_page_published_bytes: std.atomic.Value(usize) = .init(0),
     prefix: []const u8,
     lazy_weights: std.StringHashMapUnmanaged(LazyWeightEntry),
     prefetch: PrefetchQueue = undefined,
@@ -300,7 +308,54 @@ pub fn touchLazyWeight(data: *WeightStore, entry: *LazyWeightEntry) void {
 pub fn simplePrefetchProcess(ctx: *anyopaque, entry: *LazyWeightEntry) void {
     const data: *WeightStore = @ptrCast(@alignCast(ctx));
     entry.pending_prefetch = false;
-    ensureHostLazyWeightLoadedSimple(data, entry) catch {};
+    // Only the receiving device can materialize its admitted shared matrix.
+    if (!entry.shared_bf16_projection) ensureHostLazyWeightLoadedSimple(data, entry) catch {};
+}
+
+pub fn sharedBf16ProjectionAvailable() bool {
+    if (comptime !supports_native_metal_provider) return false;
+    const env = @import("antfly_platform").env;
+    if (env.getenvBool("TERMITE_METAL_PREFER_HOST_LOADED_WEIGHTS") or env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS")) return false;
+    const metal = @import("../backends/metal_runtime.zig");
+    var device: metal.MetalDeviceInfo = .{};
+    return metal.termite_metal_device_info_get(&device) == 0 and device.has_unified_memory != 0;
+}
+
+pub fn releaseSharedBf16Projection(handle: *anyopaque) void {
+    if (comptime supports_native_metal_provider) @import("../backends/metal_runtime.zig").termite_metal_buffer_release(handle);
+}
+
+/// Load-time only, before provider publication. The model weight lease covers
+/// the encoded bytes. Publish only a whole storage allocation that fits that
+/// exact reservation. All CPU descriptors and BF16 slots share this owner.
+pub fn prepareSharedBf16Projection(store: tensor_store_mod.TensorStore, entry: *LazyWeightEntry) !bool {
+    if (comptime !supports_native_metal_provider or @import("builtin").os.tag != .macos) return false;
+    if (entry.host_loaded != null or entry.quantize_q8_0 or entry.quantized_storage != null or
+        entry.pin_count != 0 or entry.loaded_bytes != 0 or entry.backend_loaded_bytes != 0) return false;
+    const source = (store.nativeBf16ProjectionFile(&entry.tensor_ref) catch |err| switch (err) {
+        error.NativeTypedShardNotOpened => return false,
+        else => return err,
+    }) orelse return false;
+    const metal = @import("../backends/metal_runtime.zig");
+    const bytes = source.tensor.data.len;
+    const handle = metal.antfly_metal_create_shared_weight_buffer(bytes) orelse return false;
+    var committed = false;
+    defer if (!committed) releaseSharedBf16Projection(handle);
+    const ptr = metal.termite_metal_buffer_contents(handle) orelse return false;
+    const dest = @as([*]u8, @ptrCast(ptr))[0..bytes];
+    // Consume the exact open checkpoint FD directly into the final storage.
+    // This does not fault the checkpoint mapping into a second resident buffer.
+    try @import("../util/c_file.zig").readRegionFromFd(source.fd, dest, source.offset);
+    var tensor = source.tensor;
+    tensor.data = dest;
+    tensor.mmap_source_bytes = null;
+    tensor.lifetime = .{ .context = handle, .release = releaseSharedBf16Projection };
+    entry.host_loaded = .{ .tensor = tensor };
+    entry.active_tier = .backend;
+    entry.backend_loaded_bytes = bytes;
+    entry.shared_bf16_projection = true;
+    committed = true;
+    return true;
 }
 
 pub fn simplePrefetchPriority(entry: *LazyWeightEntry) u64 {
@@ -408,6 +463,7 @@ pub fn ensureHostLazyWeightLoadedSimple(data: *WeightStore, entry: *LazyWeightEn
         }
     }
     if (entry.host_loaded != null) return;
+    if (entry.shared_bf16_projection) return error.SharedProjectionRequiresDevice;
     if (entry.quantized_storage != null and !entry.prefer_dense) return;
 
     const tensor_store = data.tensor_store orelse return error.MissingWeight;
@@ -522,6 +578,11 @@ pub fn ensureHostLazyWeightLoadedSimple(data: *WeightStore, entry: *LazyWeightEn
             tier_cache.noteRelease(.host, cache_reserved_bytes - entry.loaded_bytes);
             cache_reserved_bytes = entry.loaded_bytes;
         }
+    }
+    if (data.reader_page_source_bytes != 0) {
+        // Every unpromoted dense entry in this exact inventory belongs to the
+        // image page. These immutable entries live until the store retires.
+        _ = data.reader_page_published_bytes.fetchAdd(entry.loaded_bytes, .release);
     }
 }
 

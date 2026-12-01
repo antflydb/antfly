@@ -11808,11 +11808,19 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
                 prefer_f16_mps_fallback,
                 prefer_f32_mps_fallback,
             ));
+    const shared: ?*anyopaque = if (@hasField(@TypeOf(request), "shared_bf16_projection")) request.shared_bf16_projection else null;
+    if (shared != null) {
+        // A packed or widened secondary would require a distinct persistent
+        // allocation. Only the unchanged BF16 route owns this model lease.
+        const prefer_q8 = if (@hasField(@TypeOf(request), "prefer_q8_over_dense_bf16")) request.prefer_q8_over_dense_bf16 else false;
+        const glide_f16 = if (@hasField(@TypeOf(request), "glide_f16_tensor_ops")) request.glide_f16_tensor_ops else false;
+        if (prefer_f32_mps_fallback or glide_f16 or (prefer_q8 and retain_dense_fallback)) return false;
+    }
     if (slot_prepared and
         self.raw_linear_slot_in_dims[request.slot] == request.in_dim and
         self.raw_linear_slot_out_dims[request.slot] == request.out_dim and
-        legacy_prepared_reusable and
-        required_precision_matches)
+        legacy_prepared_reusable and required_precision_matches and
+        (shared == null or antfly_metal_shared_bf16_linear_matches(runtime, request.slot, shared.?)))
     {
         return true;
     }
@@ -12224,7 +12232,9 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             request.dense_bf16_no_copy_safe
         else
             false;
-        var rc: c_int = if (use_no_copy)
+        var rc: c_int = if (shared) |handle|
+            antfly_metal_prepare_shared_bf16_linear(runtime, request.slot, handle, bytes.ptr, bytes.len, bias_base, request.in_dim, request.out_dim)
+        else if (use_no_copy)
             termite_metal_decode_runtime_prepare_linear_bf16_no_copy(
                 runtime,
                 request.slot,
@@ -12236,7 +12246,7 @@ pub fn decoderRuntimePrepareLinear(self: anytype, request: anytype, stats: anyty
             )
         else
             -1;
-        if (rc != 0) {
+        if (rc != 0 and shared == null) {
             rc = termite_metal_decode_runtime_prepare_linear_bf16(
                 runtime,
                 request.slot,
@@ -21840,6 +21850,18 @@ pub extern fn termite_metal_decode_runtime_prepare_linear_bf16(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,
     weight: [*c]const u8,
+    weight_bytes: usize,
+    bias: [*c]const f32,
+    in_dim: usize,
+    out_dim: usize,
+) c_int;
+pub extern fn antfly_metal_create_shared_weight_buffer(bytes: usize) ?*anyopaque;
+pub extern fn antfly_metal_shared_bf16_linear_matches(runtime: *RawMetalDecodeRuntime, slot: usize, handle: *anyopaque) bool;
+pub extern fn antfly_metal_prepare_shared_bf16_linear(
+    runtime: ?*RawMetalDecodeRuntime,
+    slot: usize,
+    handle: *anyopaque,
+    weight: [*]const u8,
     weight_bytes: usize,
     bias: [*c]const f32,
     in_dim: usize,
