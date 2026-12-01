@@ -181,6 +181,8 @@ pub fn artifactGeneration(value: ?[]const u8) !?u64 {
 pub const BoundReplacement = struct {
     domain: authority.Digest,
     replacement: Replacement,
+    /// Catalog binding observed while collecting the physical effects.
+    authority_namespace: ?[24]u8 = null,
 
     fn before(_: void, left: @This(), right: @This()) bool {
         return switch (std.mem.order(u8, &left.domain, &right.domain)) {
@@ -195,7 +197,8 @@ pub const BoundReplacement = struct {
 /// replacements. The scratch arena owns the result and decoded bindings.
 pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, changes: []const ArtifactChange, budget: *validation.Budget) ![]BoundReplacement {
     const Binding = @import("artifact_publication.zig").LocalDagBinding;
-    const Domains = std.StringHashMapUnmanaged(authority.Digest);
+    const Domain = struct { id: authority.Digest, namespace: [24]u8 };
+    const Domains = std.StringHashMapUnmanaged(Domain);
     const Generations = std.AutoHashMapUnmanaged(u64, Domains);
     var catalog_bindings: std.StringHashMapUnmanaged(Generations) = .empty;
     var entries: std.ArrayList(BoundReplacement) = .empty;
@@ -215,11 +218,11 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
                         try cached.value_ptr.ensureTotalCapacity(alloc, @intCast(binding.value.edge_types.len));
                         for (binding.value.edge_types) |edge_type| {
                             const id = try authority.domain(binding.value.table_identity, generation, parsed.index_name, edge_type);
-                            cached.value_ptr.putAssumeCapacityNoClobber(edge_type, id);
+                            cached.value_ptr.putAssumeCapacityNoClobber(edge_type, .{ .id = id, .namespace = binding.value.authority_namespace orelse namespace });
                         }
                     }
                 }
-                if (cached.value_ptr.get(parsed.edge_type)) |id| {
+                if (cached.value_ptr.get(parsed.edge_type)) |domain| {
                     const replacement = try relationshipReplacement(alloc, .{
                         .index_name = parsed.index_name,
                         .edge_type = parsed.edge_type,
@@ -228,7 +231,7 @@ pub fn collectBoundArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, ch
                         .owner = parsed.doc_key,
                         .edge_id = parsed.edge_id,
                     }, present);
-                    try entries.append(alloc, .{ .domain = id, .replacement = replacement });
+                    try entries.append(alloc, .{ .domain = domain.id, .replacement = replacement, .authority_namespace = domain.namespace });
                 }
             }
         }
@@ -569,6 +572,11 @@ pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, entr
         while (end < entries.len and std.mem.eql(u8, &domain, &entries[end].domain)) : (end += 1) {}
         // An absent contribution is meaningful only at the certified owner.
         // In particular, a removal on a remote source cannot be a local no-op.
+        for (entries[start..end]) |entry| {
+            if (entry.authority_namespace) |owner_namespace| {
+                if (!std.mem.eql(u8, &owner_namespace, &namespace)) return error.GraphConstraintNotReady;
+            }
+        }
         const state = try authority.Storage.requireActive(txn, domain);
         replacements.clearRetainingCapacity();
         for (entries[start..end]) |entry| {

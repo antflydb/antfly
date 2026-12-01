@@ -324,7 +324,20 @@ test "ordered artifact inventory graph publication validates guards generations 
             }, &budget);
             try std.testing.expectEqual(@as(usize, 1), budget.stats.requests);
             try std.testing.expectEqual(@as(usize, 2), normalized.len);
-            for (normalized) |item| try std.testing.expectEqual(request.domain, item.domain);
+            for (normalized) |item| {
+                try std.testing.expectEqual(request.domain, item.domain);
+                try std.testing.expectEqual(command.namespace, item.authority_namespace.?);
+            }
+            var foreign_owner = normalized[0];
+            foreign_owner.authority_namespace.?[23] ^= 1;
+            try std.testing.expectError(error.GraphConstraintNotReady, effects.stageLocalArtifactChanges(
+                arena.allocator(),
+                &read,
+                command.namespace,
+                &.{foreign_owner},
+                command.publication_digest,
+                &absent_authority,
+            ));
             const transaction = request.attempt.transaction;
             var sources = [_]effects.PreparedSource{
                 try effects.PreparedSource.init(transaction, @splat(1), normalized[1..]),
