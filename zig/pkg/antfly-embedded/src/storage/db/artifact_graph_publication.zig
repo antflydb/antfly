@@ -294,6 +294,16 @@ test "ordered artifact inventory graph publication validates guards generations 
             try std.testing.expectEqual(@as(usize, 1), budget.stats.requests);
             try std.testing.expectEqual(@as(usize, 2), normalized.len);
             for (normalized) |item| try std.testing.expectEqual(request.domain, item.domain);
+            var sources = [_]effects.PreparedSource{
+                .{ .namespace = @splat(1), .digest = undefined, .changes = normalized[1..] },
+                .{ .namespace = @splat(2), .digest = undefined, .changes = normalized[0..1] },
+            };
+            for (&sources) |*source| source.digest = try effects.sourceChangesDigest(source.namespace, source.changes);
+            const combined = try effects.mergePreparedSources(arena.allocator(), request.domain, &sources);
+            try std.testing.expectEqualDeep(normalized[0].replacement, combined.replacements[0]);
+            try std.testing.expectEqualDeep(normalized[1].replacement, combined.replacements[1]);
+            sources[0].digest[0] ^= 1;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, effects.mergePreparedSources(arena.allocator(), request.domain, &sources));
             const digest = try effects.sourceChangesDigest(command.namespace, normalized);
             try std.testing.expect(!std.mem.eql(u8, &digest, &try effects.sourceChangesDigest(@splat(9), normalized)));
             try std.testing.expect(!std.mem.eql(u8, &digest, &try effects.sourceChangesDigest(command.namespace, normalized[0..1])));

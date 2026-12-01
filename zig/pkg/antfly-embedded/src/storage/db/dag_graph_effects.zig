@@ -253,6 +253,45 @@ pub fn sourceChangesDigest(namespace: [24]u8, entries: []const BoundReplacement)
     return hash.finalResult();
 }
 
+pub const PreparedSource = struct {
+    namespace: [24]u8,
+    digest: authority.Digest,
+    changes: []const BoundReplacement,
+};
+
+/// Combine complete, authenticated source effects into one authority vote.
+/// The coordinator supplies sources in namespace order and keeps their
+/// replacement payloads alive until the vote is encoded.
+pub fn mergePreparedSources(alloc: A, domain: authority.Digest, sources: []const PreparedSource) !struct {
+    versions: authority.Digest,
+    replacements: []Replacement,
+} {
+    var versions = std.crypto.hash.sha2.Sha256.init(.{});
+    versions.update("antfly/dag-prepared-domain-sources/v1");
+    versions.update(&domain);
+    var replacements: std.ArrayList(Replacement) = .empty;
+    errdefer replacements.deinit(alloc);
+    var previous: ?[24]u8 = null;
+    for (sources) |source| {
+        if (previous) |prior| if (std.mem.order(u8, &prior, &source.namespace) != .lt) return error.InvalidDagMutation;
+        previous = source.namespace;
+        const digest = try sourceChangesDigest(source.namespace, source.changes);
+        if (!std.mem.eql(u8, &digest, &source.digest)) return error.GraphConstraintAttemptConflict;
+        versions.update(&digest);
+        for (source.changes) |change| {
+            if (!std.mem.eql(u8, &change.domain, &domain)) continue;
+            if (replacements.items.len >= (validation.Limits{}).requests) return error.GraphConstraintCapacity;
+            try replacements.append(alloc, change.replacement);
+        }
+    }
+    if (replacements.items.len == 0) return error.InvalidDagMutation;
+    std.mem.sort(Replacement, replacements.items, {}, lessThan);
+    for (replacements.items[1..], replacements.items[0 .. replacements.items.len - 1]) |next, prior| {
+        if (!lessThan({}, prior, next)) return error.InvalidDagMutation;
+    }
+    return .{ .versions = versions.finalResult(), .replacements = try replacements.toOwnedSlice(alloc) };
+}
+
 /// Stage all co-located contributions of a physical writer in their final
 /// state. Already staged producer decisions are recognized by their manifest.
 pub fn stageLocalArtifactChanges(alloc: A, txn: anytype, namespace: [24]u8, changes: []const ArtifactChange, publication: ?authority.Digest, budget: *validation.Budget) !void {

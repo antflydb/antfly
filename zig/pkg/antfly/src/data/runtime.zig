@@ -16339,8 +16339,8 @@ pub const DataServer = struct {
         });
     }
 
-    /// Build the authority vote from source-owned replacements and a pinned
-    /// revision. Source participants retain ownership of the effect bytes.
+    /// Combine the source participants' prepared changes into a single vote
+    /// against the pinned revision. The caller owns the replacement array.
     pub fn planDagAuthorityVote(
         self: *DataServer,
         alloc: std.mem.Allocator,
@@ -16348,12 +16348,12 @@ pub const DataServer = struct {
         route: DagActivationRoute,
         domain: DagAuthority.Digest,
         transaction: antfly.db.types.TxnId,
-        versions: DagAuthority.Digest,
-        replacements: []const DagAuthority.Contributions.Replacement,
+        sources: []const @import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource,
         cancellation: antfly.db.types.CancellationToken,
     ) !antfly.db.types.DagDomainPrepare {
         const revision = try self.readDagAuthorityRevision(alloc, table_name, route, domain, cancellation);
-        return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, versions, replacements);
+        const effects = try @import("antfly_local_sources").storage_db_dag_graph_effects.mergePreparedSources(alloc, domain, sources);
+        return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, effects.versions, effects.replacements);
     }
 
     /// Advance an activation whose source fences have already been installed.
