@@ -3134,18 +3134,25 @@ static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
   id<MTLComputePipelineState> original_stage = r->paged_gqa_register_stage;
   id<MTLBuffer> frozen_partials = nil;
   if (compare_layouts && !original_stage) return 16;
+  // Timings retain the original three-arm schedule. Correctness also submits
+  // both stages through the concurrent encoder used by dense 4B serving.
+  const size_t arms = benchmark ? 3 : compare_layouts ? 5 : 8;
+  enum { per_row, borrowed_shared, borrowed_registers, owned_shared, owned_registers };
   for (size_t trial = 0; trial < trials + (compare_layouts && benchmark); trial++)
-    for (size_t m = 0; m < (compare_layouts ? 3u : benchmark ? 3u : 8u); m++) {
+    for (size_t m = 0; m < arms; m++) {
       // The timing arms use the same weights, inputs, output spans and physical maps.
       // Warm each arm, then balance all ordered pairs and all positions.
       static const size_t order[6][3] = {{0,1,2},{1,2,0},{2,0,1},{2,1,0},{0,2,1},{1,0,2}};
       const size_t arm = compare_layouts ? (trial ? order[(trial-1)%6][m] : m) :
           benchmark && (trial & 1) ? 2 - m : m;
-      const size_t variant = compare_layouts ? (arm != 0) : benchmark && arm == 2 ? 5 : arm;
+      const bool owned = compare_layouts && (arm == owned_shared || arm == owned_registers);
+      const bool register_candidate = compare_layouts && (arm == borrowed_registers || arm == owned_registers);
+      const size_t variant = compare_layouts ? (owned ? 7 : arm != per_row) : benchmark && arm == 2 ? 5 : arm;
       const size_t mode = variant ? 1 : 0;
-      r->paged_gqa_register_stage = compare_layouts && arm == 2 ? original_stage : nil;
+      r->paged_gqa_register_stage = register_candidate ? original_stage : nil;
       const uint64_t register_before = r->paged_gqa_register_stage_calls;
       const bool check_partials = compare_layouts && trial == 0 && mode;
+      static const uint8_t partial_poison[] = {0, 0xa5, 0x5a, 0x39, 0xc6};
       id<MTLBuffer> intermediate = nil;
       size_t intermediate_bytes = 0;
       if (check_partials) {
@@ -3161,7 +3168,7 @@ static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
             if (!b) return 18;
             r->lighton_attention_batch_scratch[bank] = b;
           }
-          [blit fillBuffer:b range:NSMakeRange(0, b.length) value:(arm == 1 ? 0xa5 : 0x5a)];
+          [blit fillBuffer:b range:NSMakeRange(0, b.length) value:partial_poison[arm]];
         }
         [blit endEncoding]; [scrub commit]; [scrub waitUntilCompleted];
         if (scrub.status != MTLCommandBufferStatusCompleted) return 18;
@@ -3229,7 +3236,13 @@ static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
       if (!benchmark) for (size_t j = 0; j < rows * width; j++)
         if (((float *)consumed.contents)[j] != ((float *)out)[4+j]) return 15;
       if (compare_layouts) {
-        if (r->paged_gqa_register_stage_calls - register_before != (arm == 2 && heads == 16)) return 16;
+        const bool expect_registers = register_candidate && rows == 8 && heads == 16 && first_tokens >= 2048;
+        const uint64_t register_calls = r->paged_gqa_register_stage_calls - register_before;
+        if (register_calls != (uint64_t)expect_registers) {
+          fprintf(stderr, "ATTENTION_REGISTER_DISPATCH_FAIL arm=%zu expected=%d actual=%llu\n",
+                  arm, expect_registers, (unsigned long long)register_calls);
+          return 16;
+        }
         if (check_partials) {
           id<MTLBuffer> snapshot = [r->device newBufferWithLength:intermediate_bytes + 256 options:MTLResourceStorageModeShared];
           if (!snapshot) return 18;
@@ -3240,8 +3253,8 @@ static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
           if (copy.status != MTLCommandBufferStatusCompleted) return 18;
           const uint8_t *bytes = (const uint8_t *)snapshot.contents;
           for (size_t j = intermediate_bytes; j < intermediate_bytes + 256; ++j)
-            if (bytes[j] != (arm == 1 ? 0xa5 : 0x5a)) return 18;
-          if (arm == 1) frozen_partials = snapshot;
+            if (bytes[j] != partial_poison[arm]) return 18;
+          if (arm == borrowed_shared) frozen_partials = snapshot;
           else if (!frozen_partials || frozen_partials.length != intermediate_bytes + 256 ||
                    memcmp(snapshot.contents, frozen_partials.contents, intermediate_bytes)) return 18;
         }
@@ -3320,8 +3333,9 @@ static int ocr_attention_batch_check_layout(termite_metal_decode_runtime *r,
               first_tokens + (rows - 1) * 13, (size_t)(k.length + v.length),
               (measurements[i][8] + measurements[i][9]) / 2, measurements[i][17], trials);
     }
-    fprintf(stderr,"attention_registers_exact layout=%s rows=%zu heads=%zu first_kv_tokens=%zu all_outputs=bitwise split_o_m_s=bitwise cpu_max_abs=%g\n",
-            layout == contiguous_pages ? "contiguous" : "shuffled", rows, heads, first_tokens, cpu_worst);
+    fprintf(stderr,"attention_registers_exact layout=%s rows=%zu heads=%zu first_kv_tokens=%zu encoders=%s all_outputs=bitwise split_o_m_s=bitwise cpu_max_abs=%g\n",
+            layout == contiguous_pages ? "contiguous" : "shuffled", rows, heads, first_tokens,
+            benchmark ? "borrowed_serial" : "borrowed_serial,owned_concurrent", cpu_worst);
   } else fprintf(stderr,
           "attention_batch rows=%zu heads=%zu first_kv_tokens=%zu max_abs=%g cpu_max_abs=%g "
           "canonical_gpu_us=%.2f batch_gpu_us=%.2f dedicated_batch_gpu_us=%.2f\n",

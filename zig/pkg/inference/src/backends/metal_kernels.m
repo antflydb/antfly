@@ -30147,14 +30147,14 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
                  kv_heads = batch->rows[0].params.num_kv_heads;
   uint32_t max_splits = 0;
   size_t longest = 0;
-  bool register_shape = runtime->paged_gqa_register_stage && batch->count == 8 && heads == 16 && kv_heads == 4;
+  bool use_registers = runtime->paged_gqa_register_stage && batch->count == 8 && heads == 16 && kv_heads == 4;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
     if (r->params.num_heads != heads || r->params.num_kv_heads != kv_heads ||
         r->q.gpuAddress == 0 || r->k.gpuAddress == 0 || r->v.gpuAddress == 0 ||
         r->output.gpuAddress == 0 || (r->separate_table && !r->separate_table.gpuAddress))
       return 0;
-    register_shape = register_shape && r->params.page_size == 16 && r->params.head_dim == 256 && r->params.kv_tokens >= 2048;
+    use_registers = use_registers && r->params.page_size == 16 && r->params.head_dim == 256 && r->params.kv_tokens >= 2048;
     if (r->params.block_count > batch->rows[longest].params.block_count)
       longest = i;
     if (r->launch.params.split_count > max_splits)
@@ -30231,7 +30231,8 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
                   count:resource_count
                   usage:MTLResourceUsageRead | MTLResourceUsageWrite];
   [encoder setBytes:rows length:batch->count * sizeof(rows[0]) atIndex:0];
-  const bool use_registers = borrowed && register_shape;
+  // Both encoders bind the same split records and order the reduction with
+  // the buffer barrier below. Encoder ownership only controls its lifetime.
   antfly_metal_set_compute_pipeline(encoder, (use_registers ? runtime->paged_gqa_register_stage : runtime->lightonocr3_gqa_batch_stage_pipeline));
   [encoder setThreadgroupMemoryLength:use_registers ? ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES : TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(256)
                               atIndex:0];
@@ -30241,8 +30242,8 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, heads, 1), MTLSizeMake(256, 1, 1));
   if (use_registers && ++runtime->paged_gqa_register_stage_calls == 1 &&
       termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
-    fprintf(stderr, "LIGHTONOCR3 gqa_register_partials=1 rows=%zu kv_tokens=%u stage_shared_bytes=%zu\n",
-            batch->count, rows[longest].params.kv_tokens, (size_t)ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES);
+    fprintf(stderr, "LIGHTONOCR3 gqa_register_partials=1 rows=%zu kv_tokens=%u stage_shared_bytes=%zu serial_encoder=%d\n",
+            batch->count, rows[longest].params.kv_tokens, (size_t)ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES, (int)borrowed);
   if (borrowed) runtime->batched_paged_attention_serial_encoder_calls += 1;
   else [encoder endEncoding];
   const termite_metal_paged_attention_params *p = &batch->rows[longest].params;
