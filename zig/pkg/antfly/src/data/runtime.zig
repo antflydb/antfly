@@ -52842,6 +52842,10 @@ fn consumerTests() type {
             };
             const context: u8 = 0;
             const cancellation: antfly.db.types.CancellationToken = .{ .ptr = &context, .is_cancelled_fn = Cancelled.check };
+            const deadline = DataServer.GraphReadDeadline.init(&server, cancellation, null);
+            try std.testing.expectEqual(error.RaftBatchWriteOutcomeUnknown, DataServer.classifyDagEvidenceError(&deadline, error.RaftBatchWriteOutcomeUnknown));
+            try std.testing.expectEqual(error.GraphCycle, DataServer.classifyDagEvidenceError(&deadline, error.GraphCycle));
+            try std.testing.expectEqual(error.Cancelled, DataServer.classifyDagEvidenceError(&deadline, error.Timeout));
             const owners = try server.discoverDagOwnersForWrite(std.testing.allocator, "docs", undefined, &.{}, @splat(1), cancellation);
             try std.testing.expectEqual(@as(usize, 0), owners.len);
             try std.testing.expectError(error.Cancelled, server.discoverDagOwnersForWrite(
