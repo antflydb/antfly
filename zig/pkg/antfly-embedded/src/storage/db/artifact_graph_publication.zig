@@ -300,6 +300,12 @@ test "ordered artifact inventory graph publication validates guards generations 
                 try effects.PreparedSource.init(transaction, @splat(2), normalized[0..1]),
             };
             try std.testing.expectError(error.GraphConstraintAttemptConflict, effects.mergePreparedSources(arena.allocator(), request.domain, @splat(91), &sources));
+            const packet = try sources[0].encode(arena.allocator());
+            sources[0] = try effects.PreparedSource.decode(arena.allocator(), packet);
+            try std.testing.expectError(error.InvalidDagAuthority, effects.PreparedSource.decode(arena.allocator(), packet[0 .. packet.len - 1]));
+            packet[5] ^= 1;
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, effects.PreparedSource.decode(arena.allocator(), packet));
+            packet[5] ^= 1;
             const combined = try effects.mergePreparedSources(arena.allocator(), request.domain, transaction, &sources);
             try std.testing.expectEqualDeep(normalized[0].replacement, combined.replacements[0]);
             try std.testing.expectEqualDeep(normalized[1].replacement, combined.replacements[1]);

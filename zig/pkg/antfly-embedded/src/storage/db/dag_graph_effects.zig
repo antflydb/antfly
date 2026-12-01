@@ -264,6 +264,98 @@ pub const PreparedSource = struct {
     pub fn init(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !PreparedSource {
         return .{ .transaction = transaction, .namespace = namespace, .changes = changes, .digest = try preparedSourceDigest(transaction, namespace, changes) };
     }
+    const magic = "DAGS\x01";
+    const limits: validation.Limits = .{};
+
+    /// The packet is an immutable prepare image. Its digest binds both the
+    /// transaction and source namespace to the complete replacement sequence.
+    pub fn encode(self: PreparedSource, alloc: A) ![]u8 {
+        var size: usize = magic.len + self.transaction.len + self.namespace.len + self.digest.len + 4;
+        if (self.changes.len > limits.requests) return error.GraphConstraintCapacity;
+        var targets_left = limits.edges;
+        for (self.changes) |change| {
+            const replacement = change.replacement;
+            size +|= 72 +| replacement.source.len;
+            if (replacement.targets.len > targets_left) return error.GraphConstraintCapacity;
+            targets_left -= replacement.targets.len;
+            for (replacement.targets) |target| size +|= 4 +| target.len;
+            if (size > limits.bytes) return error.GraphConstraintCapacity;
+        }
+        const digest = try preparedSourceDigest(self.transaction, self.namespace, self.changes);
+        if (!std.mem.eql(u8, &digest, &self.digest)) return error.GraphConstraintAttemptConflict;
+
+        const bytes = try alloc.alloc(u8, size);
+        var cursor = bytes;
+        write(&cursor, magic);
+        write(&cursor, &self.transaction);
+        write(&cursor, &self.namespace);
+        write(&cursor, &self.digest);
+        writeCount(&cursor, self.changes.len);
+        for (self.changes) |change| {
+            const replacement = change.replacement;
+            write(&cursor, &change.domain);
+            write(&cursor, &replacement.owner);
+            writeCount(&cursor, replacement.source.len);
+            write(&cursor, replacement.source);
+            writeCount(&cursor, replacement.targets.len);
+            for (replacement.targets) |target| {
+                writeCount(&cursor, target.len);
+                write(&cursor, target);
+            }
+        }
+        std.debug.assert(cursor.len == 0);
+        return bytes;
+    }
+
+    fn write(cursor: *[]u8, bytes: []const u8) void {
+        @memcpy(cursor.*[0..bytes.len], bytes);
+        cursor.* = cursor.*[bytes.len..];
+    }
+
+    fn writeCount(cursor: *[]u8, count: usize) void {
+        var raw: [4]u8 = undefined;
+        std.mem.writeInt(u32, &raw, @intCast(count), .big);
+        write(cursor, &raw);
+    }
+
+    /// Arrays belong to the caller's arena. Strings borrow the pinned packet.
+    pub fn decode(scratch: A, bytes: []const u8) !PreparedSource {
+        if (bytes.len > limits.bytes or !std.mem.startsWith(u8, bytes, magic)) return error.InvalidDagAuthority;
+        var cursor = bytes[magic.len..];
+        const transaction = (try take(&cursor, 16))[0..16].*;
+        const namespace = (try take(&cursor, 24))[0..24].*;
+        const digest = (try take(&cursor, 32))[0..32].*;
+        const count = try readCount(&cursor);
+        if (count > limits.requests or count > cursor.len / 72) return error.InvalidDagAuthority;
+        const changes = try scratch.alloc(BoundReplacement, count);
+        var targets_left = limits.edges;
+        for (changes) |*change| {
+            const domain = (try take(&cursor, 32))[0..32].*;
+            const owner_id = (try take(&cursor, 32))[0..32].*;
+            const source = try take(&cursor, try readCount(&cursor));
+            const target_count = try readCount(&cursor);
+            if (target_count > targets_left or target_count > cursor.len / 4) return error.InvalidDagAuthority;
+            targets_left -= target_count;
+            const targets = try scratch.alloc([]const u8, target_count);
+            for (targets) |*target| target.* = try take(&cursor, try readCount(&cursor));
+            change.* = .{ .domain = domain, .replacement = .{ .owner = owner_id, .source = source, .targets = targets } };
+        }
+        if (cursor.len != 0) return error.InvalidDagAuthority;
+        const prepared = try init(transaction, namespace, changes);
+        if (!std.mem.eql(u8, &digest, &prepared.digest)) return error.GraphConstraintAttemptConflict;
+        return prepared;
+    }
+
+    fn take(cursor: *[]const u8, len: usize) ![]const u8 {
+        if (len > cursor.len) return error.InvalidDagAuthority;
+        const bytes = cursor.*[0..len];
+        cursor.* = cursor.*[len..];
+        return bytes;
+    }
+
+    fn readCount(cursor: *[]const u8) !usize {
+        return std.mem.readInt(u32, (try take(cursor, 4))[0..4], .big);
+    }
 };
 
 fn preparedSourceDigest(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !authority.Digest {
