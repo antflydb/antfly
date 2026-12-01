@@ -1597,7 +1597,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     }
     fn modelNative16Embedding(self: *MetalCompute, comptime bf16: bool, weight: *const Buf, bytes: []const u8, mapped: ?[]const u8, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
         const key = embeddingTableIdentity(weight) orelse return null;
-        return metal_runtime.decoderRuntimeModelNative16EmbeddingLookup(bf16, self.provider_impl, bytes, self.modelEmbeddingMap(mapped), key, ids, total, dim, rows);
+        const shared = if (bf16) try sharedBf16Projection(weight, bytes) else null;
+        const source: metal_runtime.Native16EmbeddingSource = if (shared) |handle| blk: {
+            const shape = weight.lazy_entry.?.host_loaded.?.tensor.shape;
+            if (shape.len != 2 or std.math.cast(usize, shape[0]) != rows or std.math.cast(usize, shape[1]) != dim)
+                return error.InvalidTensorShape;
+            break :blk .{ .shared_bf16 = handle };
+        } else .{ .mapped = self.modelEmbeddingMap(mapped) };
+        return metal_runtime.decoderRuntimeModelNative16EmbeddingLookup(bf16, self.provider_impl, bytes, source, key, ids, total, dim, rows);
     }
     fn immutableModelValueIdentity(entry: *gpu_hosted_store_mod.LazyWeightEntry) u64 {
         const existing = entry.prepared_value_identity.load(.acquire);
@@ -64621,13 +64628,32 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     const bias_data: [dim]f32 = @splat(0);
     const bias = try cb.fromFloat32Shape(&bias_data, &.{dim});
     defer cb.free(bias);
+    const visual_bias: [dim]f32 = @splat(1);
+    const biased = try cb.fromFloat32Shape(&visual_bias, &.{dim});
+    defer cb.free(biased);
     for (0..2) |slot| {
-        try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = slot, .weight = weight, .bias = bias, .in_dim = dim, .out_dim = dim }));
+        try std.testing.expect(try cb.decoderRuntimePrepareLinear(&.{ .slot = slot, .weight = weight, .bias = if (slot == 0) bias else biased, .in_dim = dim, .out_dim = dim }));
         try std.testing.expect(metal_runtime_mod.antfly_metal_shared_bf16_linear_matches(runtime, slot, shared));
     }
     // Neither a mismatched host view nor an unbudgeted F32 mirror may
     // silently replace the already prepared BF16 slot.
     const cpu = entry.host_loaded.?.tensor.data;
+    const key = MetalCompute.embeddingTableIdentity(MetalCompute.toBuf(weight)) orelse return error.MissingEmbeddingIdentity;
+    const row: usize = 17;
+    var expected_row: [dim]f32 = @splat(0);
+    expected_row[row] = 1;
+    {
+        const lookup = try cb.embeddingLookup(weight, &.{row}, 1, dim);
+        defer cb.free(lookup);
+        const values = try cb.toFloat32(lookup, a);
+        defer a.free(values);
+        try std.testing.expectEqualSlices(f32, &expected_row, values);
+    }
+    // A value-key hit must select the exact zero-offset MTLBuffer. A copied
+    // table with the same bytes and value identity cannot satisfy this check.
+    try std.testing.expectEqual(@as(c_int, 1), metal_runtime_mod.antfly_metal_bind_shared_bf16_embedding(runtime, shared, cpu.ptr, bytes, dim, dim, key.value, key.revision));
+    try std.testing.expect(metal_runtime_mod.antfly_metal_bind_shared_bf16_embedding(runtime, shared, cpu.ptr + 2, bytes, dim, dim, key.value, key.revision) < 0);
+    try std.testing.expectError(error.InvalidTensorShape, compute.modelNative16Embedding(true, MetalCompute.toBuf(weight), cpu, null, &.{row}, 1, dim * 2, dim / 2));
     try std.testing.expect(metal_runtime_mod.antfly_metal_prepare_shared_bf16_linear(runtime, 0, shared, cpu.ptr + 2, bytes - 2, &bias_data, dim, dim) != 0);
     try std.testing.expect(!try cb.decoderRuntimePrepareLinear(&.{ .slot = 0, .weight = weight, .bias = bias, .in_dim = dim, .out_dim = dim, .prefer_f32_mps_fallback = true }));
     try std.testing.expect(metal_runtime_mod.antfly_metal_shared_bf16_linear_matches(runtime, 0, shared));
@@ -64638,12 +64664,21 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     entry.host_loaded.?.deinit();
     entry.host_loaded = null;
     value_live = false;
+    {
+        var destination = try MetalTensor.deviceAllocateWithAllocator(a, runtime, dim * @sizeOf(f32), .private, &.{ 1, dim });
+        defer destination.deinit();
+        const selected = [_]u32{row};
+        try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device(runtime, &selected, 1, dim, destination.deviceHandle(), destination.deviceByteOffset()));
+        var host = try destination.readView();
+        defer host.deinit();
+        try std.testing.expectEqualSlices(f32, &expected_row, try host.toHostSlice());
+    }
     var input: [dim]f32 = undefined;
     for (&input, 0..) |*v, i| v.* = @floatFromInt(i);
     var output: [dim]f32 = undefined;
     for (0..2) |slot| {
         try std.testing.expectEqual(@as(c_int, 0), metal_runtime_mod.termite_metal_decode_runtime_apply_linear(runtime, slot, &input, dim, dim, &output));
-        try std.testing.expectEqualSlices(f32, &input, &output);
+        for (input, output) |value, result| try std.testing.expectEqual(value + @as(f32, @floatFromInt(slot)), result);
     }
 }
 

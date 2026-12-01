@@ -2849,7 +2849,7 @@ pub fn decoderRuntimeNativeBf16EmbeddingLookup(
     dim: usize,
     rows: usize,
 ) !?MetalTensor {
-    return decoderRuntimeNative16EmbeddingLookupImpl(true, self, bytes, mmap_source_bytes, ids, total, dim, rows, null, null);
+    return decoderRuntimeNative16EmbeddingLookupImpl(true, self, bytes, .{ .mapped = mmap_source_bytes }, ids, total, dim, rows, null, null);
 }
 
 /// F16 and BF16 embedding tables share the provider-owned raw `ushort` table;
@@ -2866,16 +2866,21 @@ pub fn decoderRuntimeNativeF16EmbeddingLookupWithAllocator(
     rows: usize,
 ) !?MetalTensor {
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
-    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, null, ids, total, dim, rows, allocator, null);
+    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, null);
 }
 
 pub fn decoderRuntimeNativeF16EmbeddingValueWithAllocator(self: anytype, allocator: std.mem.Allocator, bytes: []const u8, identity: EmbeddingTableIdentity, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
     try requireGlinerBoundaryReady(self.raw_decode_runtime);
-    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, null, ids, total, dim, rows, allocator, identity);
+    return decoderRuntimeNative16EmbeddingLookupImpl(false, self, bytes, .{ .mapped = null }, ids, total, dim, rows, allocator, identity);
 }
 
-pub fn decoderRuntimeModelNative16EmbeddingLookup(comptime bf16: bool, self: anytype, bytes: []const u8, model_map: ?[]const u8, identity: EmbeddingTableIdentity, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
-    return decoderRuntimeNative16EmbeddingLookupImpl(bf16, self, bytes, model_map, ids, total, dim, rows, null, identity);
+pub const Native16EmbeddingSource = union(enum) {
+    mapped: ?[]const u8,
+    shared_bf16: *anyopaque,
+};
+
+pub fn decoderRuntimeModelNative16EmbeddingLookup(comptime bf16: bool, self: anytype, bytes: []const u8, source: Native16EmbeddingSource, identity: EmbeddingTableIdentity, ids: []const i64, total: usize, dim: usize, rows: usize) !?MetalTensor {
+    return decoderRuntimeNative16EmbeddingLookupImpl(bf16, self, bytes, source, ids, total, dim, rows, null, identity);
 }
 
 /// A copied compact table and a no-copy mapping use the same immutable
@@ -2903,7 +2908,7 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     comptime bf16: bool,
     self: anytype,
     bytes: []const u8,
-    mmap_source_bytes: ?[]const u8,
+    source: Native16EmbeddingSource,
     ids: []const i64,
     total: usize,
     dim: usize,
@@ -2914,8 +2919,14 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     const runtime = self.raw_decode_runtime orelse return null;
     if (termite_metal_decode_runtime_ready(runtime) == 0) return null;
     if (total == 0 or dim == 0 or rows == 0 or ids.len != total) return null;
-    const expected_bytes = std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16)) catch return null;
+    const expected_bytes = try std.math.mul(usize, try std.math.mul(usize, rows, dim), @sizeOf(u16));
     if (bytes.len < expected_bytes) return null;
+    const output_values = try std.math.mul(usize, total, dim);
+    // Both the dispatch index and the shader's last input element use uint.
+    if (output_values > std.math.maxInt(u32)) return null;
+    const max_row = (std.math.maxInt(u32) - (dim - 1)) / dim;
+    const shape = [_]i32{ std.math.cast(i32, total) orelse return error.InvalidTensorShape, std.math.cast(i32, dim) orelse return error.InvalidTensorShape };
+    const output_bytes = try std.math.mul(usize, output_values, @sizeOf(f32));
 
     const metadata_allocator = allocator orelse std.heap.c_allocator;
     const ids_u32 = try metadata_allocator.alloc(u32, total);
@@ -2923,18 +2934,17 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
     for (ids, 0..) |id, i| {
         if (id < 0) return null;
         const idx: usize = @intCast(id);
-        if (idx >= rows or idx > std.math.maxInt(u32)) return null;
+        if (idx >= rows or idx > max_row) return null;
         ids_u32[i] = @intCast(idx);
     }
 
-    const shape = [_]i32{ @intCast(total), @intCast(dim) };
     var output = if (allocator) |owner|
-        try MetalTensor.deviceAllocateWithAllocator(owner, runtime, total * dim * @sizeOf(f32), .private, &shape)
+        try MetalTensor.deviceAllocateWithAllocator(owner, runtime, output_bytes, .private, &shape)
     else
-        try MetalTensor.deviceAllocate(runtime, total * dim * @sizeOf(f32), .private, &shape);
+        try MetalTensor.deviceAllocate(runtime, output_bytes, .private, &shape);
     errdefer output.deinit();
 
-    const row_staging_candidate = bf16 and mmap_source_bytes != null and
+    const row_staging_candidate = bf16 and source == .mapped and source.mapped != null and
         !nativeBf16EmbeddingRowStagingDisabled() and
         expected_bytes >= nativeBf16EmbeddingRowStagingMinBytes();
     if (row_staging_candidate) {
@@ -2952,9 +2962,16 @@ fn decoderRuntimeNative16EmbeddingLookupImpl(
         if (staged_rc == 0) return output;
     }
 
-    if (!prepareNative16Table(bf16, runtime, bytes, mmap_source_bytes, expected_bytes, rows, dim, identity, .supplied_bytes)) {
-        output.deinit();
-        return null;
+    switch (source) {
+        .shared_bf16 => |buffer| {
+            const key = identity orelse return error.DenseWeightPreparationChanged;
+            if (!bf16 or antfly_metal_bind_shared_bf16_embedding(runtime, buffer, bytes.ptr, bytes.len, rows, dim, key.value, key.revision) < 0)
+                return error.DenseWeightPreparationChanged;
+        },
+        .mapped => |mapping| if (!prepareNative16Table(bf16, runtime, bytes, mapping, expected_bytes, rows, dim, identity, .supplied_bytes)) {
+            output.deinit();
+            return null;
+        },
     }
 
     const lookup = if (bf16) termite_metal_decode_runtime_embedding_lookup_bf16_prepared_device else termite_metal_decode_runtime_embedding_lookup_f16_prepared_device;
@@ -21005,6 +21022,7 @@ pub extern fn termite_metal_decode_runtime_prepare_embedding_table(
     rows: usize,
     dim: usize,
 ) c_int;
+pub extern fn antfly_metal_bind_shared_bf16_embedding(runtime: *RawMetalDecodeRuntime, handle: *anyopaque, weight: [*]const u8, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64) c_int;
 extern fn antfly_metal_prepare_embedding_raw16_value(runtime: ?*RawMetalDecodeRuntime, weight: [*]const u8, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 extern fn antfly_metal_prepare_embedding_raw16_mapped_value(runtime: ?*RawMetalDecodeRuntime, mapped: [*]const u8, mapped_bytes: usize, offset: usize, bytes: usize, rows: usize, dim: usize, identity: u64, revision: u64, format: u32) c_int;
 
@@ -52260,7 +52278,7 @@ test "Metal model raw16 embedding cache separates F16 BF16 and revisions" {
     @memset(&words, 0x3c00);
     const Check = struct {
         fn run(comptime bf16: bool, target: anytype, bytes: []const u8, key: EmbeddingTableIdentity, expected: f32) !void {
-            var output = (try decoderRuntimeModelNative16EmbeddingLookup(bf16, target, bytes, null, key, &.{1}, 1, 4, 2)) orelse return error.MissingModelRaw16Embedding;
+            var output = (try decoderRuntimeModelNative16EmbeddingLookup(bf16, target, bytes, .{ .mapped = null }, key, &.{1}, 1, 4, 2)) orelse return error.MissingModelRaw16Embedding;
             defer output.deinit();
             var host = try output.readView();
             defer host.deinit();

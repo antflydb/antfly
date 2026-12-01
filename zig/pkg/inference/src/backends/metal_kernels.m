@@ -35954,6 +35954,17 @@ static const termite_metal_embedding_table_cache_entry *antfly_metal_find_embedd
     return NULL;
 }
 
+static void antfly_metal_activate_embedding_cache_entry(termite_metal_decode_runtime *runtime,
+    const termite_metal_embedding_table_cache_entry *entry) {
+    runtime->generic_embedding_table_buffer = entry->buffer;
+    runtime->generic_embedding_buffer_offset = entry->buffer_offset;
+    runtime->generic_embedding_table_bytes = entry->bytes;
+    runtime->generic_embedding_rows = entry->rows;
+    runtime->generic_embedding_dim = entry->dim;
+    runtime->generic_embedding_source_id = entry->source_id;
+    runtime->generic_embedding_source_offset = entry->source_offset;
+}
+
 static bool antfly_metal_select_embedding_cache_source(
     termite_metal_decode_runtime *runtime,
     uintptr_t source_id,
@@ -35967,13 +35978,7 @@ static bool antfly_metal_select_embedding_cache_source(
         runtime, source_id, source_offset, rows, dim, bytes, value_identity, value_revision, source_format
     );
     if (entry == NULL) return false;
-    runtime->generic_embedding_table_buffer = entry->buffer;
-    runtime->generic_embedding_buffer_offset = entry->buffer_offset;
-    runtime->generic_embedding_table_bytes = entry->bytes;
-    runtime->generic_embedding_rows = entry->rows;
-    runtime->generic_embedding_dim = entry->dim;
-    runtime->generic_embedding_source_id = entry->source_id;
-    runtime->generic_embedding_source_offset = entry->source_offset;
+    antfly_metal_activate_embedding_cache_entry(runtime, entry);
     return true;
 }
 
@@ -36063,13 +36068,7 @@ static void antfly_metal_store_embedding_cache_source(
     entry->value_identity = value_identity;
     entry->value_revision = value_revision;
     entry->source_format = source_format;
-    runtime->generic_embedding_table_buffer = buffer;
-    runtime->generic_embedding_buffer_offset = buffer_offset;
-    runtime->generic_embedding_table_bytes = bytes;
-    runtime->generic_embedding_rows = rows;
-    runtime->generic_embedding_dim = dim;
-    runtime->generic_embedding_source_id = source_id;
-    runtime->generic_embedding_source_offset = source_offset;
+    antfly_metal_activate_embedding_cache_entry(runtime, entry);
     if (runtime->mapped_moe_residency_set != nil &&
         termite_metal_decode_runtime_allocation_overlaps_model_mmap(runtime, buffer))
     {
@@ -36123,6 +36122,33 @@ int termite_metal_decode_runtime_prepare_embedding_table_value(
 ) {
     if (value_identity == 0) return -3;
     return antfly_metal_prepare_embedding_table_source(runtime, weight, rows, dim, value_identity, value_revision, 1);
+}
+
+static bool antfly_metal_shared_weight_matches(termite_metal_decode_runtime *runtime, id<MTLBuffer> buffer,
+    const uint8_t *weight, size_t bytes) {
+    return buffer != nil && buffer.device == runtime->device && buffer.storageMode == MTLStorageModeShared &&
+        buffer.contents == weight && buffer.length == bytes;
+}
+
+// A tied readout and embedding lookup retain the same checkpoint allocation.
+// Return one for a physical cache hit, zero for the initial binding.
+int antfly_metal_bind_shared_bf16_embedding(termite_metal_decode_runtime *runtime, void *handle,
+    const uint8_t *weight, size_t bytes, size_t rows, size_t dim, uint64_t identity, uint64_t revision) {
+    size_t expected;
+    id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handle;
+    if (!runtime || !identity || !weight || !rows || !dim ||
+        !termite_metal_size_mul3(rows, dim, sizeof(uint16_t), &expected) || expected != bytes ||
+        !antfly_metal_shared_weight_matches(runtime, buffer, weight, bytes)) return -1;
+    const uintptr_t source = (uintptr_t)weight;
+    const termite_metal_embedding_table_cache_entry *entry = antfly_metal_find_embedding_cache_source(
+        runtime, source, 0, rows, dim, bytes, identity, revision, 3);
+    if (entry != NULL) {
+        if (entry->buffer != buffer || entry->buffer_offset != 0) return -2;
+        antfly_metal_activate_embedding_cache_entry(runtime, entry);
+        return 1;
+    }
+    antfly_metal_store_embedding_cache_source(runtime, buffer, 0, source, 0, rows, dim, bytes, identity, revision, 3);
+    return 0;
 }
 
 static int antfly_metal_prepare_embedding_raw16_source(
@@ -42661,8 +42687,8 @@ static int antfly_metal_prepare_borrowed_bf16_linear(
     size_t expected_weight_bytes, bias_bytes;
     if (!termite_metal_size_mul3(in_dim, out_dim, sizeof(uint16_t), &expected_weight_bytes) ||
         !termite_metal_size_mul(out_dim, sizeof(float), &bias_bytes) || weight_bytes < expected_weight_bytes) return -4;
-    if (existing != nil && (existing.device != runtime->device || existing.storageMode != MTLStorageModeShared ||
-        existing.contents != weight || existing.length != expected_weight_bytes || weight_bytes != expected_weight_bytes)) return -4;
+    if (existing != nil && (weight_bytes != expected_weight_bytes ||
+        !antfly_metal_shared_weight_matches(runtime, existing, weight, weight_bytes))) return -4;
     @autoreleasepool {
         id<MTLBuffer> weight_buffer = existing ?: antfly_observe_metal_buffer([runtime->device
             newBufferWithBytesNoCopy:(void *)weight

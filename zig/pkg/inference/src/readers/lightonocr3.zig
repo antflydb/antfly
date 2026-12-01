@@ -76,7 +76,9 @@ const BlockWeight = struct {
 };
 
 pub fn pageWeight(cfg: @import("../models/gpt.zig").Config, name: []const u8) ?PageWeight {
-    if (named(name, &.{ "model.language_model.embed_tokens.weight", "model.language_model.norm.weight", "model.visual.patch_embed.proj.weight", "model.visual.patch_embed.proj.bias", "model.visual.pos_embed.weight" })) return .host;
+    // The tied vocabulary projection also supplies CPU and device token gathers.
+    if (std.mem.eql(u8, name, "model.language_model.embed_tokens.weight")) return if (cfg.weight_tying) .projection else .host;
+    if (named(name, &.{ "model.language_model.norm.weight", "model.visual.patch_embed.proj.weight", "model.visual.patch_embed.proj.bias", "model.visual.pos_embed.weight" })) return .host;
     if (BlockWeight.parse(name, "model.language_model.layers.", cfg.num_hidden_layers)) |layer| {
         if (named(layer.name, &.{ "input_layernorm.weight", "post_attention_layernorm.weight" })) return .host;
         if (named(layer.name, &.{ "mlp.up_proj.weight", "mlp.gate_proj.weight", "mlp.down_proj.weight" })) return .projection;
@@ -89,22 +91,33 @@ pub fn pageWeight(cfg: @import("../models/gpt.zig").Config, name: []const u8) ?P
         }
     }
     const dot = std.mem.lastIndexOfScalar(u8, name, '.') orelse return null;
-    if (!named(name[dot + 1 ..], &.{ "weight", "bias" })) return null;
+    const is_weight = std.mem.eql(u8, name[dot + 1 ..], "weight");
+    if (!is_weight and !std.mem.eql(u8, name[dot + 1 ..], "bias")) return null;
     const module = name[0..dot];
-    if (named(module, &.{ "model.visual.merger.norm", "model.visual.merger.linear_fc1", "model.visual.merger.linear_fc2" })) return .host;
+    if (std.mem.eql(u8, module, "model.visual.merger.norm")) return .host;
+    if (named(module, &.{ "model.visual.merger.linear_fc1", "model.visual.merger.linear_fc2" })) return if (is_weight) .projection else .host;
     if (BlockWeight.parse(module, "model.visual.blocks.", cfg.vision_num_hidden_layers)) |layer| {
-        if (named(layer.name, &.{ "norm1", "norm2", "attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2" })) return .host;
+        if (named(layer.name, &.{ "norm1", "norm2" })) return .host;
+        if (named(layer.name, &.{ "attn.qkv", "attn.proj", "mlp.linear_fc1", "mlp.linear_fc2" })) return if (is_weight) .projection else .host;
     }
     return null;
 }
 
 test "image-page working set follows active decoder and projector blocks" {
     const cfg = try @import("../models/gpt.zig").parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
-    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.language_model.embed_tokens.weight").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.embed_tokens.weight").?);
+    var untied = cfg;
+    untied.weight_tying = false;
+    try std.testing.expectEqual(PageWeight.host, pageWeight(untied, "model.language_model.embed_tokens.weight").?);
     try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.0.mlp.gate_proj.weight").?);
     try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.0.linear_attn.in_proj_b.weight").?);
     try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.language_model.layers.3.self_attn.q_proj.weight").?);
     try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.visual.blocks.23.attn.proj.bias").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.visual.blocks.23.attn.proj.weight").?);
+    try std.testing.expectEqual(PageWeight.projection, pageWeight(cfg, "model.visual.merger.linear_fc2.weight").?);
+    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.visual.merger.linear_fc2.bias").?);
+    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.visual.blocks.23.norm2.weight").?);
+    try std.testing.expectEqual(PageWeight.host, pageWeight(cfg, "model.visual.pos_embed.weight").?);
     for ([_][]const u8{
         "model.language_model.layers.00.linear_attn.in_proj_b.weight",  "model.language_model.layers.0.self_attn.q_proj.weight",
         "model.language_model.layers.3.linear_attn.in_proj_qkv.weight", "model.language_model.layers.32.mlp.gate_proj.weight",
