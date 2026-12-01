@@ -332,6 +332,14 @@ test "ordered artifact inventory graph publication validates guards generations 
             const stored = (try publication.LocalDagBinding.readForProducer(alloc, &writer, source_namespace, "g", command.producer_generation)).?;
             defer stored.deinit();
             try std.testing.expectEqualDeep(remote, stored.value);
+            var remote_command = command;
+            remote_command.namespace = source_namespace;
+            try publication.LocalDagBinding.requireDeclared(alloc, &writer, remote_command,
+                \\{"edge_types":[{"name":"links","topology":"dag"}]}
+            );
+            try std.testing.expectError(error.InvalidDagDomain, publication.LocalDagBinding.requireDeclared(alloc, &writer, remote_command,
+                \\{"edge_types":[{"name":"other","topology":"dag"}]}
+            ));
         }
         const reverse = try keys.graphEdgeArtifactKeyWithSourceAlloc(alloc, "owner", "g", "links", "entity", "target");
         defer alloc.free(reverse);

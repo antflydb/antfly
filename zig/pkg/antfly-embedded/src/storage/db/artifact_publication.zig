@@ -1563,6 +1563,12 @@ pub const LocalDagBinding = struct {
         if (constrained != parsed.value.edge_types.len) return error.InvalidDagDomain;
         var config = try @import("catalog/index_manager.zig").parseGraphActivationConfig(alloc, config_json);
         defer config.deinit(alloc);
+        const remote = parsed.value.authority_namespace;
+        if (remote) |namespace| {
+            if (std.mem.eql(u8, &namespace, &command.namespace) or
+                !std.mem.eql(u8, namespace[0..8], command.namespace[0..8]))
+                return error.InvalidDagDomain;
+        }
         const dag = @import("../../graph/dag_authority.zig");
         for (config.edge_type_configs) |edge| {
             if (edge.topology != .dag) continue;
@@ -1571,7 +1577,10 @@ pub const LocalDagBinding = struct {
             } else false;
             if (!found) return error.InvalidDagDomain;
             const id = try dag.domain(parsed.value.table_identity, command.producer_generation, command.producer_name, edge.name);
-            _ = try dag.Storage.requireActive(txn, id);
+            // A remote source binding was installed under the activation
+            // fence. Catalog refresh preserves that binding while mutations
+            // still require read-indexed evidence from its authority root.
+            if (remote == null) _ = try dag.Storage.requireActive(txn, id);
         }
     }
 
