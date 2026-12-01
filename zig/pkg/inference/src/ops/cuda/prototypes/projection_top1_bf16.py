@@ -85,10 +85,21 @@ def lighton_head_top1_finish(
 def generate(output):
     from producer_support import profiles, compile_program, emit, write_manifest
 
-    jobs = [
-        (
-            lighton_head_top1_partial,
-            dict(
+    records = []
+    for spec in profiles("projection_top1"):
+        if spec["family"] == "projection_top1_finish":
+            fn = lighton_head_top1_finish
+            signature = dict(partial="*fp32", indices="*i32", output="*i32")
+            constants = dict(TILES=970, B=1024)
+            aligned = range(2)
+            options = {}
+        else:
+            rows = {
+                "projection_top1_partial": 128,
+                "projection_top1_partial_rows16": 16,
+            }[spec["family"]]
+            fn = lighton_head_top1_partial
+            signature = dict(
                 x="*fp32",
                 w="*bf16",
                 partial="*fp32",
@@ -96,28 +107,11 @@ def generate(output):
                 suppress="*i32",
                 rows="i32",
                 suppress_count="i32",
-            ),
-            dict(K=1024, N=248320, BM=256, BN=128, BK=32),
-            {(i,): [["tt.divisibility", 16]] for i in range(1, 4)},
-            dict(num_warps=8, num_stages=2, ptx_version=90),
-        ),
-        (
-            lighton_head_top1_finish,
-            dict(partial="*fp32", indices="*i32", output="*i32"),
-            dict(TILES=970, B=1024),
-            {(i,): [["tt.divisibility", 16]] for i in range(2)},
-            dict(num_warps=4, ptx_version=90),
-        ),
-    ]
-    records = []
-    for spec, (fn, signature, constants, attrs, options) in zip(
-        profiles("projection_top1"), jobs, strict=True
-    ):
-        # Alignment positions remain ABI policy; resources and image identities
-        # come from the same catalog used by serving launches.
-        data = compile_program(
-            fn, signature, constants, (i[0] for i in attrs), spec, options
-        )
+            )
+            constants = dict(K=spec["hidden"], N=spec["wide"], BM=256, BN=rows, BK=32)
+            aligned = range(1, 4)
+            options = dict(num_stages=2)
+        data = compile_program(fn, signature, constants, aligned, spec, options)
         records.append(emit(output, spec, data))
     write_manifest(output, records)
 

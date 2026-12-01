@@ -3768,3 +3768,18 @@ work. Native rounds on the latter revision ranged from 3.82 to 13.26
 pages/s. Other GPU workloads varied during the run. Neither result
 qualifies a cross-workload CUDA advantage. The separate 17-case CUDA
 HTTP output comparison matched its frozen reference.
+
+On the same GB10, the 0.8B dense-table run alternated the candidate
+(`b27d3ed618`), the frozen native baseline (`94e7700221`), and vLLM in
+N/B/V/V/B/N order. Each request returned byte-identical HTML with all
+128 cells, 4,029 prompt tokens and 2,039 visible output tokens.
+
+| Dense-page workload | Native pages/s | Baseline pages/s | vLLM pages/s | Native p50 / p95 | vLLM p50 / p95 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| One client, 16 timed pages per engine | 0.0415 | 0.0441 | 0.0523 | 22.40 / 42.59 s | 19.12 / 19.15 s |
+| 16 clients, 64 timed pages per engine | 0.2402 | 0.2585 | 0.4620 | 41.66 / 78.59 s | 34.47 / 34.62 s |
+
+The candidate missed both throughput controls. In its first phase the
+reader reported about 512 seconds of decode and 4.6 seconds of vision
+work. These accumulated stage times isolate decoding as the larger cost
+for this page. The GPU was shared during the comparison.

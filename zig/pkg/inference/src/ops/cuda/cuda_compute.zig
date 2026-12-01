@@ -3530,7 +3530,11 @@ pub const CudaCompute = struct {
 
     fn fusedHeadAvailable(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, hidden: usize, vocab: usize) bool {
         const fused = @import("projection_top1_bf16.zig");
+        // K2560 replaces the BF16-activation cuBLASLt route only. With
+        // vendor projections disabled, the ordinary CUDA GEMV reads F32 inputs.
+        if (hidden == 2560 and (!self.lighton_head.k2560_enabled or self.cublaslt == null or !cudaCublasLtEnabled() or weight.gemma4_projector_weight)) return false;
         return !self.lighton_fused_head_disabled and fused.supported(self.ctx.info.compute_major, self.ctx.info.compute_minor, rows, hidden, vocab) and
+            weight.shape.len == 2 and weight.shape[0] == @as(i64, @intCast(vocab)) and weight.shape[1] == @as(i64, @intCast(hidden)) and
             weight.dtype == .bf16 and weight.quant_type == null and !weight.strict_resident_training and
             !self.resident_training_cache and self.lazy_host_store == null;
     }
@@ -3592,7 +3596,7 @@ pub const CudaCompute = struct {
             const scratch = try layout.bind(backing);
             const bytes = burst.rows * @sizeOf(u32);
             const output = try tensorFromCt(burst.bank).buffer.borrowRange(step * bytes, bytes);
-            const request = fused.Request{ .input = input.buffer, .weight = weight.buffer, .partial = scratch.partial, .indices = scratch.indices, .suppress = burst.suppress, .output = output, .rows = burst.rows, .suppress_count = burst.suppress_count };
+            const request = fused.Request{ .input = input.buffer, .weight = weight.buffer, .partial = scratch.partial, .indices = scratch.indices, .suppress = burst.suppress, .output = output, .rows = burst.rows, .hidden = burst.hidden, .suppress_count = burst.suppress_count };
             burst.drained = false;
             try self.lighton_head.run(&self.ctx, request);
             self.stats.launch_argmax += 1;
@@ -4763,7 +4767,7 @@ pub const CudaCompute = struct {
         if (self.captured_cache_roots) |roots| try roots.beginGeneration(self, current);
         try self.lighton_attention.init(&self.ctx);
         if (owner.phase == .warm and owner.storage_layout.?.fused_head_workspace != null)
-            try self.lighton_head.init(&self.ctx);
+            _ = try self.lighton_head.prepare(&self.ctx, owner.rows, owner.hidden);
         if (rebind) try self.rebindBoundedGraphInputs(graph_phase) else if (owner.phase != .replay) try self.resetBoundedGraphInputs(descriptor);
 
         // Ensure the owned cohort can retain its warmed plans. Prefill shape
@@ -9393,6 +9397,10 @@ pub const CudaCompute = struct {
             .lighton_batched_kv_write_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_KV_WRITE", profile == .lightonocr3 and @import("paged_attention_bf16.zig").packetSupported(ctx.info.compute_major, ctx.info.driver_version)),
             .lighton_gemm_bucket_rows = @import("recurrent_device_policy.zig").EagerGemmRows.enabled(),
             .lighton_fused_head_disabled = platform.env.getenvBool("ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD"),
+            .lighton_head = .{
+                .rows16_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_ROWS16"),
+                .k2560_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_K2560"),
+            },
             .lighton_bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .lighton_bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
             .lighton_bf16_prefill_ffn = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PREFILL_FFN"),
@@ -9607,7 +9615,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton_decode_graph_enabled), @intFromBool(self.lighton_state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d}\n", .{self.lighton_head.calls});
+            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_rows16_calls={d} cuda_projection_top1_k2560_calls={d}\n", .{ self.lighton_head.calls, self.lighton_head.rows16_calls, self.lighton_head.k2560_calls });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_vision_down_gemm_calls={d}\n", .{self.lighton_vision_down.calls + self.lighton_vision_bf16.down.calls});
         self.clearCapturedGraphWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -51704,33 +51712,47 @@ test "LightOnOCR3 CUDA vision output residual preserves original F32 biased proj
 test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties and odd token bank offsets" {
     if (comptime !@import("build_options").enable_cuda) return error.SkipZigTest;
     const a = std.testing.allocator;
-    var compute = try CudaCompute.testing.init(a);
-    defer compute.deinit();
-    if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
-    compute.capability_profile = .lightonocr3;
-    const cb = compute.computeBackend();
-    const hidden = 1024;
+    for ([_]usize{ 1024, 2560 }) |hidden| {
+        var compute = try CudaCompute.testing.init(a);
+        defer compute.deinit();
+        if (compute.ctx.info.compute_major != 12 or compute.ctx.info.compute_minor != 1) return error.SkipZigTest;
+        compute.capability_profile = .lightonocr3;
+        if (hidden == 2560 and (compute.cublaslt == null or !cudaCublasLtEnabled())) continue;
+        const cb = compute.computeBackend();
+        try checkFusedHead(&compute, &cb, a, hidden);
+    }
+}
+
+fn checkFusedHead(compute: *CudaCompute, cb: *const ops.ComputeBackend, a: std.mem.Allocator, hidden: usize) !void {
+    compute.lighton_head.k2560_enabled = hidden == 2560;
     const vocab = 248320;
     const matrix = try a.alloc(u16, vocab * hidden);
     defer a.free(matrix);
     @memset(matrix, 0);
     for ([_]usize{ 2, 17, 256, 248319 }) |token| matrix[token * hidden] = 0x3f80;
-    const shape = [_]i64{ vocab, hidden };
-    const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(matrix), .dtype = .bf16, .shape = &shape, .name = "fused-head.embedding", .allocator = a, .owns_data = false, .owns_shape = false };
+    const shape = [_]i64{ vocab, @intCast(hidden) };
+    const tensor = tensor_mod.Tensor{ .data = std.mem.sliceAsBytes(matrix), .dtype = .bf16, .shape = &shape, .name = if (hidden == 1024) "fused-head.k1024" else "fused-head.k2560", .allocator = a, .owns_data = false, .owns_shape = false };
     try compute.insertBf16WeightFromTensor(try a.dupe(u8, tensor.name), &tensor);
     try compute.ctx.synchronize();
     const weight = try cb.getWeight(tensor.name);
     defer cb.free(weight);
-    for ([_]usize{ 7, 65, 128 }) |rows| {
+    const owner_weight = tensorFromCt(weight);
+    var transposed = owner_weight.*;
+    const original_shape = transposed.shape;
+    var swapped_shape = [_]i64{ original_shape[1], original_shape[0] };
+    transposed.shape = &swapped_shape;
+    try std.testing.expect(!compute.fusedHeadAvailable(&transposed, 16, hidden, vocab));
+    compute.lighton_head.rows16_enabled = true;
+    for ([_]usize{ 1, 8, 16, 17, 64, 128 }) |rows| {
         const values = try a.alloc(f32, rows * hidden);
         defer a.free(values);
         @memset(values, 0);
         for (0..rows) |row| values[row * hidden] = 1;
-        const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), hidden });
+        const input = try cb.fromFloat32Shape(values, &.{ @intCast(rows), @intCast(hidden) });
         defer cb.free(input);
         for ([_]bool{ false, true }) |suppressed| {
             const ids: []const i32 = if (suppressed) &.{ 2, 17, -1, 300000 } else &.{};
-            var burst = (try CudaCompute.beginLightOnTokenBurst(&cb, weight, rows, 2, hidden, vocab, ids)) orelse return error.UnsupportedOperation;
+            var burst = (try CudaCompute.beginLightOnTokenBurst(cb, weight, rows, 2, hidden, vocab, ids)) orelse return error.UnsupportedOperation;
             defer burst.deinit();
             if (suppressed) {
                 const tokens_view = tensorFromCt(burst.bank).buffer;
@@ -51755,7 +51777,9 @@ test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties 
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, 12), compute.lighton_head.calls);
+    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.rows16_calls);
+    try std.testing.expectEqual(@as(usize, if (hidden == 2560) 12 else 0), compute.lighton_head.k2560_calls);
 }
 
 test "CUDA encoder precision profile preserves model-facing compatibility labels" {

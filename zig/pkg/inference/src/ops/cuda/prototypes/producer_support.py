@@ -61,7 +61,12 @@ def compile_program(fn, signature, constants, aligned, spec, options=None):
         or meta.shared != spec["shared"]
         or meta.num_warps * 32 != spec["threads"]
     ):
-        raise RuntimeError("Native program resource contract changed: " + spec["file"])
+        raise RuntimeError(
+            f"Native program resource contract changed: {spec['file']} "
+            f"(shared={meta.shared}, threads={meta.num_warps * 32}, "
+            f"global_scratch={meta.global_scratch_size}, profile_scratch={meta.profile_scratch_size}, "
+            f"ctas={meta.num_ctas})"
+        )
     data = compiled.asm["ptx"].encode()
     if not re.search(
         rb"\.visible\s+\.entry\s+" + re.escape(spec["entry"].encode()) + rb"\s*\(", data

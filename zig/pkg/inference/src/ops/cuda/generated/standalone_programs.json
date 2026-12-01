@@ -209,6 +209,57 @@
     "bf16": false
   },
   {
+    "family": "projection_top1_partial_rows16",
+    "file": "projection_top1_bf16_k1024_n248320_rows16.ptx",
+    "entry": "lighton_head_top1_partial",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 18432,
+    "hidden": 1024,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
+    "family": "projection_top1_partial",
+    "file": "projection_top1_bf16_k2560_n248320_partial.ptx",
+    "entry": "lighton_head_top1_partial",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 256,
+    "shared": 32768,
+    "hidden": 2560,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
+    "family": "projection_top1_partial_rows16",
+    "file": "projection_top1_bf16_k2560_n248320_rows16.ptx",
+    "entry": "lighton_head_top1_partial",
+    "producer": "projection_top1_bf16.py",
+    "exports": [],
+    "nvcc_flags": [
+      "--fmad=false",
+      "-std=c++17"
+    ],
+    "target": 121,
+    "threads": 128,
+    "shared": 18432,
+    "hidden": 2560,
+    "wide": 248320,
+    "bf16": false
+  },
+  {
     "family": "activation_bf16",
     "file": "lighton_activation.ptx",
     "entry": "lighton_silu_up_bf16",
