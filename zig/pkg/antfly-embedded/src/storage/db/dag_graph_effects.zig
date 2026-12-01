@@ -292,19 +292,43 @@ pub const PreparedSource = struct {
         } else |err| if (err != error.NotFound) return err;
     }
 
-    /// Retire the packet in the terminal writer. An empty effect set can
-    /// commit without an authority vote if the writer reproduces that image.
-    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool) !?PreparedSource {
+    pub const Image = struct {
+        transaction: authority.TransactionId,
+        namespace: [24]u8,
+        digest: authority.Digest,
+    };
+
+    pub fn image(self: PreparedSource) Image {
+        return .{ .transaction = self.transaction, .namespace = self.namespace, .digest = self.digest };
+    }
+
+    /// Retire a prepared source only after the exact co-located authority
+    /// decisions cover every changed domain. The native writer rechecks the
+    /// final image before making the retirement or physical effects visible.
+    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool, votes: []const @import("../transactions.zig").DagDomainPrepare) !?Image {
         const key = storageKey(transaction);
         const raw = txn.get(&key) catch |err| if (err == error.NotFound) return null else return err;
-        const image: ?PreparedSource = if (committed) blk: {
-            const prepared = try decode(scratch, raw);
-            if (prepared.changes.len != 0) return error.GraphConstraintNotReady;
+        const expected: ?Image = if (committed) blk: {
+            if (raw.len > max_packet_bytes) return error.InvalidDagAuthority;
+            const prepared = try decode(scratch, try scratch.dupe(u8, raw));
             if (!std.mem.eql(u8, &prepared.transaction, &transaction)) return error.GraphConstraintAttemptConflict;
-            break :blk prepared;
+            var start: usize = 0;
+            for (votes) |vote| {
+                if (start == prepared.changes.len or !std.mem.eql(u8, &prepared.changes[start].domain, &vote.domain))
+                    return error.GraphConstraintAttemptConflict;
+                var end = start + 1;
+                while (end < prepared.changes.len and std.mem.eql(u8, &prepared.changes[end].domain, &vote.domain)) : (end += 1) {}
+                const receipt = try authority.Storage.requireAccepted(txn, vote.domain, vote.revision, vote.attempt);
+                var selected = prepared;
+                selected.changes = prepared.changes[start..end];
+                try selected.requireAcceptedVote(vote, receipt);
+                start = end;
+            }
+            if (start != prepared.changes.len) return error.GraphConstraintNotReady;
+            break :blk prepared.image();
         } else null;
         try txn.delete(&key);
-        return image;
+        return expected;
     }
 
     /// Verify that this source's contribution is covered by the exact vote

@@ -626,6 +626,7 @@ const SourceRetirement = struct {
 /// decide pending work: the native writer rechecks the exact original record.
 pub const LegacyTerminalResolution = @import("source_producer_policy.zig").LegacyTerminalResolution;
 pub const ResolutionExtraBatch = struct {
+    dag_source_votes: []const DagDomainPrepare = &.{},
     replication_resolution: ?ReplicationOrderedPhase = null,
     publication_ordered_position: ?@FieldType(@import("db/receipt_position.zig").Position, "raft") = null,
     publication_terminal_sink: ?@import("publication_prepare_sink.zig").TerminalSink = null,
@@ -2687,7 +2688,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .votes = extra_batch.dag_source_votes } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -2906,7 +2907,7 @@ pub const TxnManager = struct {
             .previous = if (admission) |value| value.reservation() else 0,
             .next = 0,
             .dag_batch = dag_batch,
-            .dag_source_resolution = .{ .id = txn_id, .status = status },
+            .dag_source_resolution = .{ .id = txn_id, .status = status, .votes = extra_batch.dag_source_votes },
             .terminal = if (was_terminal) null else publication_terminal_sink,
             .source_resolution = if (was_terminal or extra_batch.replication_resolution == null) null else .{
                 .input = extra_batch.replication_resolution.?,
@@ -5166,7 +5167,7 @@ pub const TxnManager = struct {
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
         dag_batch: ?DagBatch = null,
-        dag_source_resolution: ?struct { id: TxnId, status: TxnStatus } = null,
+        dag_source_resolution: ?struct { id: TxnId, status: TxnStatus, votes: []const DagDomainPrepare } = null,
         previous: u64,
         next: u64,
         capture: ?Capture = null,
@@ -5490,7 +5491,7 @@ pub const TxnManager = struct {
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
-            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed)) |image|
+            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.votes)) |image|
                 try raw_batch.setDagSourceImage(image);
         };
         if (recording) {

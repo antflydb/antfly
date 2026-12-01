@@ -1315,7 +1315,7 @@ pub const Batch = struct {
         try BoundaryAbi.call("set_queued_participant", self.boundary_dispatch, attach, .{ self.ptr, participant });
     }
 
-    pub const DagSourceImage = @import("db/dag_graph_effects.zig").PreparedSource;
+    pub const DagSourceImage = @import("db/dag_graph_effects.zig").PreparedSource.Image;
 
     pub fn setDagSourceImage(self: *Batch, image: DagSourceImage) !void {
         const attach = self.vtable.set_dag_source_image orelse return error.Unsupported;

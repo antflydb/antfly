@@ -1446,7 +1446,7 @@ pub const DocStore = struct {
         source_certificate_released: bool = false,
 
         pub fn setDagSourceImage(self: *Batch, image: backend_erased.Batch.DagSourceImage) !void {
-            if (self.artifact_inputs.dag_expected_source != null or image.changes.len != 0) return error.GraphConstraintNotReady;
+            if (self.artifact_inputs.dag_expected_source != null) return error.GraphConstraintNotReady;
             self.artifact_inputs.dag_expected_source = image;
             self.artifact_inputs.allocator = self.alloc;
         }

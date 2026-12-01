@@ -56,7 +56,7 @@ pub const Capture = struct {
     replay_ambiguous: bool = false,
     dag_bindings: ?bool = null,
     dag_publication: ?publication.Digest = null,
-    dag_expected_source: ?dag_effects.PreparedSource = null,
+    dag_expected_source: ?dag_effects.PreparedSource.Image = null,
     dag_graph_preimages: std.StringHashMapUnmanaged(?u64) = .empty,
     dag_graph_key_bytes: usize = 0,
     dag_source_mutation: bool = false,
@@ -318,7 +318,7 @@ pub const Capture = struct {
 
     /// The committing writer must produce the entire frozen image, including
     /// retirements and effects from other producers in the same transaction.
-    pub fn requirePreparedDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, prepared: dag_effects.PreparedSource, budget: *@import("../graph/dag_validation.zig").Budget) !void {
+    pub fn requirePreparedDagSource(self: *const Capture, scratch: std.mem.Allocator, txn: anytype, prepared: dag_effects.PreparedSource.Image, budget: *@import("../graph/dag_validation.zig").Budget) !void {
         const actual = try self.prepareDagSource(scratch, txn, prepared.transaction, budget);
         if (!std.mem.eql(u8, &actual.namespace, &prepared.namespace) or
             !std.mem.eql(u8, &actual.digest, &prepared.digest))

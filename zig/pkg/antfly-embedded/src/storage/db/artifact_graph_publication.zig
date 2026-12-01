@@ -341,9 +341,9 @@ test "ordered artifact inventory graph publication validates guards generations 
             var budget: validation.Budget = .{ .clock = .{ .context = &writer, .now = Clock.now } };
             const prepared = try writer.artifact_inputs.prepareDagSource(scratch, &writer, request.attempt.transaction, &budget);
             try std.testing.expectEqual(@as(usize, 1), prepared.changes.len);
-            try writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared, &budget);
+            try writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared.image(), &budget);
             try writer.delete(reverse);
-            try std.testing.expectError(error.GraphConstraintAttemptConflict, writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared, &budget));
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, writer.artifact_inputs.requirePreparedDagSource(scratch, &writer, prepared.image(), &budget));
             try writer.put(reverse, edge);
             try std.testing.expectError(error.GraphCycle, writer.commit());
         }
@@ -360,6 +360,50 @@ test "ordered artifact inventory graph publication validates guards generations 
             try std.testing.expectEqual(@as(u64, 2), (try dag.Storage.load(&read, request.domain)).revision);
             try std.testing.expectError(error.NotFound, read.get(edge_key));
             try std.testing.expectEqualSlices(u8, edge, try read.get(reverse));
+        }
+        {
+            const transactions = @import("../transactions.zig");
+            const effects = @import("dag_graph_effects.zig");
+            const validation = @import("../../graph/dag_validation.zig");
+            const Clock = struct {
+                fn now(_: *anyopaque) u64 {
+                    return 0;
+                }
+            };
+            var manager = try transactions.TxnManager.init(alloc, &store);
+            defer manager.deinit();
+            const id: transactions.TxnId = @splat(42);
+            try manager.initTransaction(id, 100);
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const scratch = arena.allocator();
+            var budget: validation.Budget = .{ .clock = .{ .context = &manager, .now = Clock.now } };
+            const prepared = blk: {
+                var writer = try store.beginWriteTxn();
+                defer writer.abort();
+                try writer.delete(reverse);
+                try writer.put(edge_key, edge);
+                break :blk try writer.artifact_inputs.prepareDagSource(scratch, &writer, id, &budget);
+            };
+            const merged = try effects.mergePreparedSources(scratch, request.domain, id, &.{prepared});
+            const vote = transactions.DagDomainPrepare.fromSourceEffects(request.domain, 1, 2, id, merged.versions, merged.replacements);
+            var witness: validation.Witness = .{};
+            try manager.writeIntentsExtraBatch(id, &.{}, &.{}, .{
+                .dag_source = prepared,
+                .dag_prepare = .{ .domains = &.{vote}, .budget = &budget, .witness = &witness },
+            });
+            try std.testing.expectError(error.GraphConstraintAttemptConflict, manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{ .dag_source_votes = &.{vote} }));
+            const outcome = try manager.resolveIntentsWithExtraBatch(id, .committed, 200, .{
+                .dag_source_votes = &.{vote},
+                .writes = &.{.{ .key = edge_key, .value = edge }},
+                .deletes = &.{reverse},
+            });
+            try std.testing.expect(outcome.applied);
+            var read = try store.beginReadTxn();
+            defer read.abort();
+            try std.testing.expectEqual(@as(u64, 3), (try vote.requireAccepted(&read)).revision);
+            try std.testing.expectEqualSlices(u8, edge, try read.get(edge_key));
+            try std.testing.expectError(error.NotFound, read.get(reverse));
         }
     }
     const guards = command.mutation_preconditions;
