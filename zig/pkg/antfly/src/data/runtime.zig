@@ -16352,7 +16352,7 @@ pub const DataServer = struct {
         cancellation: antfly.db.types.CancellationToken,
     ) !antfly.db.types.DagDomainPrepare {
         const revision = try self.readDagAuthorityRevision(alloc, table_name, route, domain, cancellation);
-        const effects = try @import("antfly_local_sources").storage_db_dag_graph_effects.mergePreparedSources(alloc, domain, sources);
+        const effects = try @import("antfly_local_sources").storage_db_dag_graph_effects.mergePreparedSources(alloc, domain, transaction, sources);
         return antfly.db.types.DagDomainPrepare.fromSourceEffects(domain, revision.owner_epoch, revision.revision, transaction, effects.versions, effects.replacements);
     }
 

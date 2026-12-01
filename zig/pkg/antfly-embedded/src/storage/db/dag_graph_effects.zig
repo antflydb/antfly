@@ -254,28 +254,44 @@ pub fn sourceChangesDigest(namespace: [24]u8, entries: []const BoundReplacement)
 }
 
 pub const PreparedSource = struct {
+    transaction: authority.TransactionId,
     namespace: [24]u8,
     digest: authority.Digest,
     changes: []const BoundReplacement,
+
+    pub fn init(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !PreparedSource {
+        return .{ .transaction = transaction, .namespace = namespace, .changes = changes, .digest = try preparedSourceDigest(transaction, namespace, changes) };
+    }
 };
+
+fn preparedSourceDigest(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !authority.Digest {
+    var hash = std.crypto.hash.sha2.Sha256.init(.{});
+    hash.update("antfly/dag-prepared-source/v1");
+    hash.update(&transaction);
+    const effects = try sourceChangesDigest(namespace, changes);
+    hash.update(&effects);
+    return hash.finalResult();
+}
 
 /// Combine complete, authenticated source effects into one authority vote.
 /// The coordinator supplies sources in namespace order and keeps their
 /// replacement payloads alive until the vote is encoded.
-pub fn mergePreparedSources(alloc: A, domain: authority.Digest, sources: []const PreparedSource) !struct {
+pub fn mergePreparedSources(alloc: A, domain: authority.Digest, transaction: authority.TransactionId, sources: []const PreparedSource) !struct {
     versions: authority.Digest,
     replacements: []Replacement,
 } {
     var versions = std.crypto.hash.sha2.Sha256.init(.{});
     versions.update("antfly/dag-prepared-domain-sources/v1");
     versions.update(&domain);
+    versions.update(&transaction);
     var replacements: std.ArrayList(Replacement) = .empty;
     errdefer replacements.deinit(alloc);
     var previous: ?[24]u8 = null;
     for (sources) |source| {
         if (previous) |prior| if (std.mem.order(u8, &prior, &source.namespace) != .lt) return error.InvalidDagMutation;
         previous = source.namespace;
-        const digest = try sourceChangesDigest(source.namespace, source.changes);
+        if (!std.mem.eql(u8, &transaction, &source.transaction)) return error.GraphConstraintAttemptConflict;
+        const digest = try preparedSourceDigest(transaction, source.namespace, source.changes);
         if (!std.mem.eql(u8, &digest, &source.digest)) return error.GraphConstraintAttemptConflict;
         versions.update(&digest);
         for (source.changes) |change| {
