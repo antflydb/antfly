@@ -340,3 +340,11 @@ threadgroup_barrier(mem_flags::mem_threadgroup);}
 simdgroup_store(acc0,c+(uint(sg)/4)*16*32+(uint(sg)%4)*8,32);simdgroup_store(acc1,c+((uint(sg)/4)*16+8)*32+(uint(sg)%4)*8,32);threadgroup_barrier(mem_flags::mem_threadgroup);
 for(uint i=tid;i<1024;i+=256) {uint r=r0+i/32,o=o0+i%32;if(r<p.rows && o<p.out_dim) {float x=c[i];if(p.flags&4) x=max(x,p.output_min);if(p.flags&8) x=min(x,p.output_max);if(p.flags&16) x=x/(1.f+exp(-x));out[r*p.out_dim+o]=x;}}
 }
+// native-program:entry antfly_bf16_gemv_pair_asymmetric_vec4
+// native-program:indent 11
+kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant uint *dims [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {
+    if(group<dims[2])
+        antfly_bf16_gemv_vec4<1,2,true>(x,wa,wb,ba,bb,ya,dims[0],dims[2],group,lane,yb);
+    else
+        antfly_bf16_gemv_vec4<1,1>(x,wa,wa,ba,ba,ya,dims[0],dims[1],group,lane);
+}

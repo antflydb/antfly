@@ -76034,6 +76034,9 @@ static int antfly_metal_try_bf16_gemv_pair(
         if (termite_metal_planned_range_make(buffers[i], offsets[i], bytes[i],
             i >= 5 ? TERMITE_METAL_PLANNED_RANGE_WRITE : TERMITE_METAL_PLANNED_RANGE_READ, &ranges[i], -2)) return -2;
     }
+    if (termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[0]) ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[5]) ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, buffers[6])) return -2;
     if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, ranges, 7, -2)) return -2;
     const uint32_t dims[3] = {(uint32_t)in, (uint32_t)widths[0], (uint32_t)widths[1]};
     antfly_metal_set_compute_pipeline(encoder, (pipeline));

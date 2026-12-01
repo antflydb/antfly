@@ -85,6 +85,48 @@ static void projection_reference(NSArray<id<MTLBuffer>>*buffers,id<MTLBuffer>out
         require_family(fabs(y[r]-expected)<=2e-4*(1+fabs(expected)),"independent BF16 reference");
     }
 }
+// Compare the unequal-width fused projection with two original GEMVs. Extra
+// elements on both destinations catch writes beyond the shorter plane or tail.
+static void qualify_projection_pair(id<MTLDevice> device, id<MTLCommandQueue> queue,
+                                    id<MTLLibrary> original, id<MTLLibrary> candidate, unsigned mode) {
+    id<MTLComputePipelineState> single = [device newComputePipelineStateWithFunction:
+        [original newFunctionWithName:@"termite_lightonocr3_gemv_vec4"] error:nil];
+    id<MTLComputePipelineState> pair = [device newComputePipelineStateWithFunction:
+        [candidate newFunctionWithName:@"antfly_bf16_gemv_pair_asymmetric_vec4"] error:nil];
+    require_family(single != nil && pair != nil, "asymmetric projection pipelines");
+    for (unsigned model = 0; model < 2; ++model) @autoreleasepool {
+        const uint32_t dims[3] = {model ? 2560 : 1024, model ? 8192 : 6144, model ? 4096 : 2048};
+        id<MTLBuffer> weights[2], biases[2], expected[2], actual[2];
+        for (unsigned plane = 0; plane < 2; ++plane) {
+            const size_t cols = dims[1 + plane];
+            weights[plane] = family_buffer(device, dims[0] * cols * sizeof(uint16_t));
+            for (size_t i = 0; i < dims[0] * cols; ++i) {
+                const float v = sample_value(i + plane * 27) * 0.02f;
+                uint32_t bits;
+                memcpy(&bits, &v, sizeof(bits));
+                ((uint16_t *)weights[plane].contents)[i] = bits >> 16;
+            }
+            biases[plane] = floats(device, cols, 0.2f + plane);
+            expected[plane] = floats(device, cols + 8, 13);
+            actual[plane] = floats(device, cols + 8, 13);
+        }
+        for (unsigned step = 0; step < 2; ++step) {
+            id<MTLBuffer> x = floats(device, dims[0], step ? -0.35f : 0.75f);
+            dispatch_family(queue, pair, @[x, weights[0], weights[1], biases[0], biases[1], actual[0], actual[1]],
+                            dims, sizeof(dims), 7, MTLSizeMake(dims[1], 1, 1), 32, 1, 0);
+            for (unsigned plane = 0; plane < 2; ++plane) {
+                const termite_metal_apply_linear_params params = {.in_dim=dims[0], .out_dim=dims[1 + plane]};
+                NSArray *inputs = @[x, weights[plane], biases[plane], expected[plane]];
+                dispatch_family(queue, single, inputs, &params, sizeof(params), 4,
+                                MTLSizeMake(params.out_dim, 1, 1), 32, 1, 0);
+                require_family(!memcmp(expected[plane].contents, actual[plane].contents, actual[plane].length),
+                               "asymmetric projection exact output and canary");
+                projection_reference(inputs, actual[plane], params.in_dim, params.out_dim, false);
+            }
+        }
+        printf("{\"kind\":\"correctness\",\"case\":\"asymmetric_bf16_gemv_pair\",\"mode\":%u,\"input_width\":%u,\"pass\":true}\n", mode, dims[0]);
+    }
+}
 static void qualify_family(id<MTLDevice>d,id<MTLCommandQueue>q,id<MTLLibrary>a,id<MTLLibrary>b,NSString*name,
     NSArray<id<MTLBuffer>>*input,const void*params,size_t size,unsigned pi,MTLSize groups,unsigned threads,
     NSIndexSet*changed,bool bench,unsigned mode,unsigned shape,unsigned scratch,NSDictionary<NSNumber*,NSData*>*references){
@@ -142,6 +184,7 @@ int main(int argc,const char**argv){@autoreleasepool{
         NSError*error=nil;MTLCompileOptions*o=[MTLCompileOptions new];if(mode)o.mathMode=MTLMathModeSafe;
         id<MTLLibrary>a=[d newLibraryWithSource:baseline_termite_metal_shader_source() options:o error:&error];require_family(a!=nil,"baseline library");
         id<MTLLibrary>b=[d newLibraryWithSource:termite_metal_shader_source() options:o error:&error];require_family(b!=nil,"candidate library");
+        qualify_projection_pair(d, q, a, b, mode);
         id<MTLLibrary>ar=[d newLibraryWithSource:baseline_termite_metal_lightonocr3_recurrent_source() options:o error:&error];require_family(ar!=nil,"baseline recurrent library");
         id<MTLLibrary>br=[d newLibraryWithSource:termite_metal_gated_delta_source() options:o error:&error];require_family(br!=nil,"candidate recurrent library");
         for(unsigned shape=0;shape<4;shape++){
