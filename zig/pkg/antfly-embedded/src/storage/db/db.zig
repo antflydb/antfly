@@ -174414,10 +174414,16 @@ test "db DAG authority prepare commits through the native transaction path" {
     try std.testing.expectEqualStrings("{}", value);
     const contract = @import("dag_activation_contract.zig");
     const namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
-    const query = try std.json.Stringify.valueAlloc(a, .{
+    var control = .{
         .mode = @as(enum { dag_authority_revision }, .dag_authority_revision),
         .dag_authority = contract.AuthorityRevisionRequest{ .namespace = namespace, .domain = domain },
-    }, .{ .emit_strings_as_arrays = true });
+    };
+    control.dag_authority.namespace[0] ^= 1;
+    const wrong_root = try std.json.Stringify.valueAlloc(a, control, .{ .emit_strings_as_arrays = true });
+    defer a.free(wrong_root);
+    try std.testing.expectError(error.GraphConstraintRevisionChanged, db.lookup(a, "", .{ .relational_topology_json = wrong_root }));
+    control.dag_authority.namespace = namespace;
+    const query = try std.json.Stringify.valueAlloc(a, control, .{ .emit_strings_as_arrays = true });
     defer a.free(query);
     var response = (try db.lookup(a, "", .{ .relational_topology_json = query })).?;
     defer response.deinit(a);

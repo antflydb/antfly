@@ -16323,6 +16323,22 @@ pub const DataServer = struct {
         return std.json.parseFromSliceLeaky(T, allocator, response.json, .{ .allocate = .alloc_always });
     }
 
+    /// Pin the accepted base revision on the exact root that will vote.
+    /// The ordered authority prepare rechecks both fields before reserving.
+    pub fn readDagAuthorityRevision(
+        self: *DataServer,
+        alloc: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        domain: DagAuthority.Digest,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !DagEffects.AuthorityRevision {
+        return self.readDagActivationControl(alloc, table_name, cancellation, DagEffects.AuthorityRevision, route, .{
+            .mode = @as(enum { dag_authority_revision }, .dag_authority_revision),
+            .dag_authority = DagEffects.AuthorityRevisionRequest{ .namespace = route.namespace, .domain = domain },
+        });
+    }
+
     /// Advance an activation whose source fences have already been installed.
     /// The caller supplies the pinned catalog routes and owns publication of
     /// the terminal catalog decision.
