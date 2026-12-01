@@ -16765,7 +16765,7 @@ test "first Metal vision publication constructs its receiver outside execution u
     const domain = try runtime.tier.admission_domain.Domain.create();
     defer domain.release();
     session.model_lifetime.?.admission_domain = domain.pin();
-    const limits = runtime.tier.memory.Limits{ .host_limit_bytes = 4 * mib, .backend_limit_bytes = 4 * mib, .scratch_limit_bytes = 4 * mib };
+    const limits = runtime.tier.memory.Limits{ .host_limit_bytes = mib(4), .backend_limit_bytes = mib(4), .scratch_limit_bytes = mib(4) };
     session.run_admission = .{ .controller = &domain.controller, .backend_class = .gpu, .limits = limits, .static_workspace_bytes = 0, .check_live_memory = false };
     const control = InferenceExecutionControl{ .native_call_policy = .in_process };
     try std.testing.expect((try session.coldComputeTarget(control)) == null);
