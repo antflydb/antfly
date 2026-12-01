@@ -1,6 +1,21 @@
 # Lossless page transport qualification
 
-Keep PNG as the default for PDF OCR. Encoding exact lossless WebP can preserve a full-resolution scan under an 8 MiB transport limit, but its scratch usage and encode time vary substantially. An optional bounded encoder would need admission for its workspace as well as the retained output, reader capability discovery, and cancellation. This benchmark uses libwebp only in the opt-in executable.
+PDF OCR uses a borrowed RGBA raster when the reader supports it. For encoded transport, a reader can advertise PNG, WebP, or both. With both available, a page whose raw pixels already fit starts with PNG. On larger pages, Antfly samples up to 8,192 pixels across the raster and estimates whether PNG is likely to exceed the byte limit. A positive estimate starts the native lossless WebP encoder first. This choice changes the wire representation while preserving every RGBA byte at that resolution.
+
+Both encoders enforce the actual limit. An overflow tries the other accepted codec before the existing render policy considers resizing. A single-format reader receives only its advertised format. A bounded, process-local hint remembers the successful format on replay using dimensions, raster content, and byte limit. The hint retains no pixels and collisions only affect trial order.
+
+## Native encoder qualification
+
+At an 8 MiB cap, the adaptive path kept full resolution on **15 of 23** Grepstein scans previously too large for PNG. One of these was the development scan and 14 of the other 22 fit. The other eight exceeded the cap in both native formats. All twelve ordinary PDF fixtures and the Grepstein control EFTA00000830 selected PNG. Each measurement used three encodes of one 150 DPI RGBA raster on Apple Silicon with a cold codec hint.
+
+| Sample | Full-resolution result | Median adaptive encode time |
+|---|---|---:|
+| 15 recovered scans | Native lossless WebP | 123 ms |
+| 8 scans over the limit | Both bounded attempts exhausted | 279 ms |
+| EFTA00000830 | PNG, 691,924 bytes | 60 ms |
+
+EFTA00003387 encoded to 8,297,576 bytes. The reference encoder below fit five more scans using a more expensive compression search. The samples were selected for a known size failure. These measurements characterize page encoding and do not establish corpus-wide OCR throughput.
+
 
 ## Same-raster measurements
 
@@ -38,6 +53,9 @@ ffmpeg -v error -i /tmp/table-auto.png -pix_fmt rgba -f rawvideo /tmp/table.rgba
 zig-out/bin/ocr-encode-bench png 134 100 /tmp/table.rgba 5
 zig-out/bin/ocr-encode-bench webp 134 100 /tmp/table.rgba 5
 zig-out/bin/ocr-encode-bench webp 134 100 /tmp/table.rgba 5 0
+zig-out/bin/ocr-encode-bench native_webp 134 100 /tmp/table.rgba 3
+zig-out/bin/ocr-encode-bench adaptive 134 100 /tmp/table.rgba 3 8388608
+zig-out/bin/ocr-encode-bench verify_native 134 100 /tmp/table.rgba 1
 ```
 
-Each line reports codec, encoded bytes, and elapsed nanoseconds. The raw input is loaded once before timing. Use `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux for peak process residency. The optional final WebP argument selects method 0–6 and defaults to 4. All methods preserve transparent RGB exactly. PDF painting, disk reads, and inference are outside the timed loop. [WebP encoder options](https://developers.google.com/speed/webp/docs/cwebp)
+Each timing line reports codec, encoded bytes, and elapsed nanoseconds. Adaptive additionally reports the selected format or an over-limit outcome. The verification mode decodes native output with libwebp and compares every byte against the source. The raw input is loaded once before timing. Use `/usr/bin/time -l` on macOS or `/usr/bin/time -v` on Linux for peak process residency. The optional final WebP argument selects method 0–6 and defaults to 4. All methods preserve transparent RGB exactly. PDF painting, disk reads, and inference are outside the timed loop. [WebP encoder options](https://developers.google.com/speed/webp/docs/cwebp)

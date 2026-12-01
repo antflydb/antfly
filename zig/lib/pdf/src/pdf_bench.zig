@@ -211,7 +211,7 @@ fn benchOcrWindow(alloc: std.mem.Allocator, path: []const u8, policy: pdf.ImageS
     defer batch.deinit(alloc);
     if (batch.results[0].failure) |err| return err;
     const page = batch.results[0].rendered.?;
-    std.debug.print("ocr-window sampling={s} dpi={d} width={d} height={d} bytes={d}\n", .{ @tagName(policy), page.effective_dpi, page.width, page.height, page.png.len });
+    std.debug.print("ocr-window sampling={s} dpi={d} width={d} height={d} bytes={d}\n", .{ @tagName(policy), page.effective_dpi, page.width, page.height, page.encoded.len });
 }
 
 /// Exercise one prepared, directly retained raster using the same estimated

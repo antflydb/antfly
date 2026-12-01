@@ -268,6 +268,7 @@ pub const Request = struct {
     /// cannot consume binary media directly adapt this to their wire format at
     /// the final transport boundary.
     media: []const EncodedMedia = &.{},
+    max_encoded_bytes_per_attachment: ?usize = null,
 };
 
 pub const EncodedMedia = struct {
