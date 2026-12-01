@@ -379,6 +379,7 @@ static void termite_metal_notify_managed_write(id<MTLBuffer> buffer, NSRange ran
 #define TERMITE_METAL_DECODE_GQA_SPLIT_REDUCE_THREADS 256u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(head_dim) \
     (48u * (uint32_t)(head_dim) + 1984u)
+#define ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES (8u * 256u * sizeof(uint16_t) + 1984u)
 #define TERMITE_METAL_DECODE_GQA_SPLIT_SCRATCH_MAX_BYTES 2105344u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_E2B_DEFAULT_MIN_KV_TOKENS 192u
 #define TERMITE_METAL_DECODE_GQA_SPLIT_E4B_A4B_DEFAULT_MIN_KV_TOKENS 32u
@@ -1919,6 +1920,8 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> attention_decode_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> attention_decode_gqa_split_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_stage_pipeline;
+    id<MTLComputePipelineState> paged_gqa_register_stage;
+    uint64_t paged_gqa_register_stage_calls;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_reduce_pipeline;
@@ -8268,20 +8271,37 @@ static NSString *termite_metal_tensor_program_source(void) {
     "    const uint heads_per_group = p.num_heads / p.num_kv_heads; const uint q_stride = p.num_heads * hd; const uint kv_head_base = kv_h * hd; const uint k_row_halfs = p.key_row_bytes / 2u; const uint query_pos = p.query_position_offset + qi; const float scale = rsqrt(float(hd));\n" \
     "    threadgroup half *sq = (threadgroup half *)shmem; threadgroup char *fb = shmem + 8u * hd * 2u;\n" \
     "    threadgroup float *ss = (threadgroup float *)fb; threadgroup half *sp = (threadgroup half *)(fb + 1024u); threadgroup uint *sphys = (threadgroup uint *)(fb + 1536u);\n" \
-    "    threadgroup float *sM = (threadgroup float *)(fb + 1664u); threadgroup float *sS = (threadgroup float *)(fb + 1696u); threadgroup float *sdiag = (threadgroup float *)(fb + 1728u); threadgroup float *so = (threadgroup float *)(fb + 1984u);\n" \
+    "    threadgroup float *sM = (threadgroup float *)(fb + 1664u); threadgroup float *sS = (threadgroup float *)(fb + 1696u); threadgroup float *sdiag = (threadgroup float *)(fb + 1728u); threadgroup float *so = RegisterPartials ? nullptr : (threadgroup float *)(fb + 1984u);\n" \
     "    const device half *k_half = reinterpret_cast<const device half *>(encoded_key); const device half *v_half = reinterpret_cast<const device half *>(v_bytes);\n" \
     "    for (uint i = uint(tid); i < 8u * hd; i += 256u) { uint j = i / hd; uint d = i - j * hd; uint h = kv_h * heads_per_group + j; sq[i] = j < heads_per_group ? half(q[qi * q_stride + h * hd + d] * scale) : half(0.0f); }\n" \
     "    if (tid < 8u) { sM[tid] = -3.402823466e+38f; sS[tid] = 0.0f; } if (tid < 64u) sdiag[tid] = 0.0f;\n" \
     "    const uint dslice = hd / 8u; const uint d_tiles = dslice / 8u; simdgroup_float8x8 mo[8]; for (uint i = 0u; i < 8u; ++i) mo[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);\n" \
+    "    if constexpr (RegisterPartials) threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    for (uint kc = split * schedule.key_chunk; kc < p.kv_tokens; kc += split_count * schedule.key_chunk) {\n" \
-    "        threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? termite_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "        if (sgitg < 4u) { uint ktile = uint(sgitg); uint phys = sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 32u, 0, false); }\n" \
+    "        uint bases[4];\n" \
+    "        if constexpr (RegisterPartials) { for (uint tile = 0u; tile < 4u; ++tile) { uint first = kc + tile * 8u; bases[tile] = first < p.kv_tokens ? termite_attention_page_token(block_table, p, first) : 0xffffffffu; } }\n" \
+    "        else { threadgroup_barrier(mem_flags::mem_threadgroup); if (tid < 32u) { uint ki = kc + uint(tid); sphys[tid] = ki < p.kv_tokens ? termite_attention_page_token(block_table, p, ki) : 0xffffffffu; } threadgroup_barrier(mem_flags::mem_threadgroup); }\n" \
+    "        if (sgitg < 4u) { uint ktile = uint(sgitg); uint phys = RegisterPartials ? bases[ktile] : sphys[ktile * 8u]; const device half *kbase = k_half + (phys != 0xffffffffu ? phys : 0u) * k_row_halfs + kv_head_base; simdgroup_float8x8 ms = make_filled_simdgroup_matrix<float, 8>(0.0f); for (uint d = 0u; d < hd; d += 8u) { simdgroup_half8x8 mq; simdgroup_half8x8 mk; simdgroup_load(mq, sq + d, hd); simdgroup_load(mk, kbase + d, k_row_halfs, 0, true); simdgroup_multiply_accumulate(ms, mq, mk, ms); } simdgroup_store(ms, ss + ktile * 8u, 32u, 0, false); }\n" \
     "        threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
-    "        if (sgitg < 4u) { for (uint jj = 0u; jj < 2u; ++jj) { uint j = uint(sgitg) + jj * 4u; uint kk = uint(lane); uint ki = kc + kk; bool allowed = j < heads_per_group && ki < p.kv_tokens && sphys[kk] != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; float row_max = simd_max(sc); float m_old = sM[j]; float m_new = max(m_old, row_max); float e = 0.0f; float corr = 1.0f; if (m_new > -3.0e+38f) { corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; e = sc > -3.0e+38f ? exp(sc - m_new) : 0.0f; } sp[j * 32u + kk] = half(e); float row_sum = simd_sum(e); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; } } }\n" \
+    "        if (sgitg < 4u) { for (uint jj = 0u; jj < 2u; ++jj) { uint j = uint(sgitg) + jj * 4u; uint kk = uint(lane); uint ki = kc + kk; bool allowed = j < heads_per_group && ki < p.kv_tokens && (RegisterPartials ? bases[kk / 8u] : sphys[kk]) != 0xffffffffu; if (allowed) { uint key_pos = p.kv_position_offset + ki; allowed = key_pos <= query_pos; if (p.sliding_window != 0u && allowed) allowed = (query_pos - key_pos) < p.sliding_window; } float sc = allowed ? ss[j * 32u + kk] : -3.402823466e+38f; if (!isfinite(sc)) sc = -3.402823466e+38f; float row_max = simd_max(sc); float m_old = sM[j]; float m_new = max(m_old, row_max); float e = 0.0f; float corr = 1.0f; if (m_new > -3.0e+38f) { corr = m_old > -3.0e+38f ? exp(m_old - m_new) : 0.0f; e = sc > -3.0e+38f ? exp(sc - m_new) : 0.0f; } sp[j * 32u + kk] = half(e); float row_sum = simd_sum(e); if (lane == 0u) { sS[j] = sS[j] * corr + row_sum; sM[j] = m_new; sdiag[j * 8u + j] = corr; } } }\n" \
     "        threadgroup_barrier(mem_flags::mem_threadgroup); simdgroup_float8x8 mcorr; simdgroup_load(mcorr, sdiag, 8u); for (uint dt = 0u; dt < d_tiles; ++dt) { simdgroup_float8x8 scaled; simdgroup_multiply(scaled, mcorr, mo[dt]); mo[dt] = scaled; }\n" \
-    "        for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = uint(sgitg) * dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); if (kc + kk8 * 8u + 8u <= p.kv_tokens) { uint phys = sphys[kk8 * 8u]; const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; }\n" \
+    "        for (uint dt = 0u; dt < d_tiles; ++dt) { uint d8 = uint(sgitg) * dslice + dt * 8u; simdgroup_float8x8 acc = mo[dt]; for (uint kk8 = 0u; kk8 < 4u; ++kk8) { simdgroup_half8x8 mp; simdgroup_half8x8 mv; simdgroup_load(mp, sp + kk8 * 8u, 32u); if (kc + kk8 * 8u + 8u <= p.kv_tokens) { uint phys = RegisterPartials ? bases[kk8] : sphys[kk8 * 8u]; const device half *vbase = v_half + phys * p.v_row_stride + kv_head_base + d8; simdgroup_load(mv, vbase, p.v_row_stride); } else { threadgroup half *sv = (threadgroup half *)ss + uint(sgitg) * 64u; for (uint vi = uint(lane); vi < 64u; vi += 32u) { uint vr = vi / 8u; uint vc = vi - vr * 8u; uint vphys = RegisterPartials ? ((kc + kk8 * 8u + vr < p.kv_tokens) ? bases[kk8] + vr : 0xffffffffu) : sphys[kk8 * 8u + vr]; sv[vi] = vphys != 0xffffffffu ? v_half[vphys * p.v_row_stride + kv_head_base + d8 + vc] : half(0.0f); } simdgroup_barrier(mem_flags::mem_threadgroup); simdgroup_load(mv, sv, 8u); } simdgroup_multiply_accumulate(acc, mp, mv, acc); } mo[dt] = acc; }\n" \
     "    }\n" \
     "    device float *partial_stats = reinterpret_cast<device float *>(partial_o + p.q_len * p.num_heads * (hd / 4u) * split_count); if (tid < heads_per_group) { uint h = kv_h * heads_per_group + uint(tid); uint qh = qi * p.num_heads + h; partial_stats[qh * (2u * split_count) + split] = sS[tid]; partial_stats[qh * (2u * split_count) + split_count + split] = sM[tid]; }\n" \
+    "    if constexpr (RegisterPartials) {\n" \
+    "        // Apple SIMD matrix fragments own two consecutive columns per lane, as in segmented HD64 attention.\n" \
+    "        const uint qid = uint(lane) / 4u; const uint fm = (qid & 4u) + ((uint(lane) / 2u) % 4u);\n" \
+    "        const uint fn = (qid & 2u) * 2u + (uint(lane) % 2u) * 2u;\n" \
+    "        if (fm < heads_per_group) {\n" \
+    "            const uint qh = qi * p.num_heads + kv_h * heads_per_group + fm;\n" \
+    "            for (uint dt = 0u; dt < d_tiles; ++dt) {\n" \
+    "                const uint d = uint(sgitg) * dslice + dt * 8u + fn;\n" \
+    "                device float *v = reinterpret_cast<device float *>(partial_o + (qh * (hd / 4u) + d / 4u) * split_count + split);\n" \
+    "                *reinterpret_cast<device float2 *>(v + (d & 3u)) = reinterpret_cast<thread float2 &>(mo[dt].thread_elements());\n" \
+    "            }\n" \
+    "        }\n" \
+    "        return;\n" \
+    "    }\n" \
     "    threadgroup float *so_sg = so + uint(sgitg) * 8u * dslice; for (uint dt = 0u; dt < d_tiles; ++dt) simdgroup_store(mo[dt], so_sg + dt * 8u, dslice);\n" \
     "    threadgroup_barrier(mem_flags::mem_threadgroup);\n" \
     "    const uint hd4 = hd / 4u; const uint dslice4 = dslice / 4u; for (uint i = uint(tid); i < heads_per_group * hd4; i += 256u) { uint j = i / hd4; uint d4 = i - j * hd4; uint owner = d4 / dslice4; uint dv = d4 - owner * dslice4; uint h = kv_h * heads_per_group + j; uint qh = qi * p.num_heads + h; uint so_base = owner * 8u * dslice + j * dslice + dv * 4u; partial_o[(qh * hd4 + d4) * split_count + split] = float4(so[so_base], so[so_base + 1u], so[so_base + 2u], so[so_base + 3u]); }\n" \
@@ -19157,7 +19177,7 @@ static NSString *termite_metal_shader_source(void) {
            // quant-kernel-codegen:end compatibility Metal attention
            "// Stage 1 of small-row split-K GQA attention. The z grid partitions\n"
            "// context while each TG reuses one KV head across four or eight query heads.\n"
-           "__attribute__((always_inline)) inline void termite_paged_gqa_split_stage_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float4 *partial_o, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, threadgroup char *shmem, ushort tid, ushort lane, ushort sgitg, uint qi, uint kv_h, uint split, uint hd, uint split_count) {\n"
+           "template<bool RegisterPartials = false> __attribute__((always_inline)) inline void termite_paged_gqa_split_stage_body(device const float *q, device const uchar *encoded_key, device const uchar *v_bytes, device const uint *block_table, device float4 *partial_o, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, threadgroup char *shmem, ushort tid, ushort lane, ushort sgitg, uint qi, uint kv_h, uint split, uint hd, uint split_count) {\n"
            TERMITE_MSL_PAGED_GQA_SPLIT_STAGE_TILE
            "__attribute__((always_inline)) inline void termite_paged_gqa_split_reduce_body(device const float4 *partial_o, device float4 *output, constant termite_metal_paged_attention_params &p, constant termite_metal_decode_gqa_split_params &schedule, ushort lane, ushort sgitg, uint qi, uint h, uint hd, uint split_count) {\n"
            TERMITE_MSL_PAGED_GQA_SPLIT_REDUCE_TILE
@@ -19208,6 +19228,19 @@ static NSString *termite_metal_shader_source(void) {
            "    const bool lightonocr3_geometry = p.q_len == 1u && hd == 256u && p.sliding_window == 0u && ((p.num_heads == 8u && p.num_kv_heads == 2u) || (p.num_heads == 16u && p.num_kv_heads == 4u));\n"
            "    if (p.kv_tokens == 0u || p.kv_tokens > 16384u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len != 1u || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || !lightonocr3_geometry || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
            "    termite_paged_gqa_split_stage_body(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, hd, split_count);\n"
+           "}\n"
+           "kernel void antfly_paged_gqa_f16_hd256_register_partials(constant termite_lighton_batch_row *rows [[buffer(0)]], threadgroup char *shmem [[threadgroup(0)]], ushort tid [[thread_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint3 tg [[threadgroup_position_in_grid]]) {\n"
+           "    constant termite_lighton_batch_row &row=rows[tg.x];\n"
+           "    constant termite_metal_paged_attention_params &p=row.params;\n"
+           "    constant termite_metal_decode_gqa_split_params &schedule=row.schedule;\n"
+           "    device const float *q=row.q; device const uchar *encoded_key=row.k; device const uchar *v_bytes=row.v;\n"
+           "    device const uint *block_table=row.blocks; device float4 *partial_o=row.partial_o;\n"
+           "\n"
+           "    const uint qi = 0u; const uint kv_h = tg.y; const uint split = tg.z; const uint hd = p.head_dim; const uint split_count = schedule.split_count;\n"
+           "    const bool lightonocr3_geometry = p.q_len == 1u && hd == 256u && p.sliding_window == 0u && ((p.num_heads == 8u && p.num_kv_heads == 2u) || (p.num_heads == 16u && p.num_kv_heads == 4u));\n"
+           "    if (p.kv_tokens == 0u || p.kv_tokens > 16384u || schedule.max_splits == 0u || schedule.max_splits > 32u || schedule.key_chunk != 32u || schedule.reduce_simdgroups != 8u || split_count == 0u || split_count != min(schedule.max_splits, 1u + (p.kv_tokens - 1u) / schedule.key_chunk) || qi >= p.q_len || kv_h >= p.num_kv_heads || split >= split_count || p.q_len == 0u || p.q_len != 1u || p.format != 3u || p.v_element_bytes != 2u || p.page_size == 0u || (p.page_size & 7u) != 0u || !lightonocr3_geometry || p.key_row_bytes != 2u * p.num_kv_heads * hd || p.v_row_stride != p.num_kv_heads * hd || p.has_sinks != 0u || p.softcap != 0.0f) return;\n"
+           "    if (p.num_heads != 16u || p.num_kv_heads != 4u || p.page_size != 16u) return;\n"
+           "    termite_paged_gqa_split_stage_body<true>(q, encoded_key, v_bytes, block_table, partial_o, p, schedule, shmem, tid, lane, sgitg, qi, kv_h, split, 256u, split_count);\n"
            "}\n"
            "kernel void termite_lightonocr3_gqa_batch_reduce(constant termite_lighton_batch_row *rows [[buffer(0)]], ushort lane [[thread_index_in_simdgroup]], ushort sgitg [[simdgroup_index_in_threadgroup]], uint2 tg [[threadgroup_position_in_grid]]) {\n"
            "    constant termite_lighton_batch_row &row=rows[tg.x];\n"
@@ -29699,22 +29732,27 @@ static int termite_metal_encode_attention_f32_on_encoder(
     return 0;
 }
 
-static bool termite_metal_block_table_contiguous(
-    const uint32_t *block_table,
-    size_t needed_blocks,
-    size_t page_size,
-    size_t kv_tokens,
-    uint32_t *base_out
-) {
-    if (block_table == NULL || needed_blocks == 0 || page_size == 0 || kv_tokens == 0 || base_out == NULL) return false;
-    const uint32_t base = block_table[0];
-    if ((uint64_t)base + (uint64_t)(kv_tokens - 1u) > UINT32_MAX) return false;
-    for (size_t block = 1; block < needed_blocks; ++block) {
-        const uint64_t expected = (uint64_t)base + (uint64_t)block * (uint64_t)page_size;
-        if (expected > UINT32_MAX || block_table[block] != (uint32_t)expected) return false;
+typedef struct {
+    size_t physical_tokens;
+    bool contiguous;
+} antfly_metal_page_extent;
+
+// A raw ABI caller can change any page between calls. Derive the inclusive
+// physical bound and affine-layout proof together from this invocation's map.
+static antfly_metal_page_extent antfly_metal_page_extent_for_offsets(
+    const uint32_t *offsets, size_t blocks, size_t page, size_t tokens) {
+    if (!offsets || !blocks || !page || !tokens) return (antfly_metal_page_extent){0};
+    uint32_t largest = offsets[0];
+    uint64_t expected = offsets[0];
+    bool contiguous = tokens - 1u <= UINT32_MAX - offsets[0];
+    for (size_t i = 1; i < blocks; ++i) {
+        expected += page;
+        const uint32_t start = offsets[i];
+        contiguous &= start == expected;
+        if (start > largest) largest = start;
     }
-    *base_out = base;
-    return true;
+    if (largest > SIZE_MAX - page) return (antfly_metal_page_extent){0};
+    return (antfly_metal_page_extent){ .physical_tokens = (size_t)largest + page, .contiguous = contiguous };
 }
 
 // Direct contiguous K/V remains a qualification candidate: the long-prompt
@@ -30109,12 +30147,14 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
                  kv_heads = batch->rows[0].params.num_kv_heads;
   uint32_t max_splits = 0;
   size_t longest = 0;
+  bool register_shape = runtime->paged_gqa_register_stage && batch->count == 8 && heads == 16 && kv_heads == 4;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
     if (r->params.num_heads != heads || r->params.num_kv_heads != kv_heads ||
         r->q.gpuAddress == 0 || r->k.gpuAddress == 0 || r->v.gpuAddress == 0 ||
         r->output.gpuAddress == 0 || (r->separate_table && !r->separate_table.gpuAddress))
       return 0;
+    register_shape = register_shape && r->params.page_size == 16 && r->params.head_dim == 256 && r->params.kv_tokens >= 2048;
     if (r->params.block_count > batch->rows[longest].params.block_count)
       longest = i;
     if (r->launch.params.split_count > max_splits)
@@ -30191,14 +30231,18 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
                   count:resource_count
                   usage:MTLResourceUsageRead | MTLResourceUsageWrite];
   [encoder setBytes:rows length:batch->count * sizeof(rows[0]) atIndex:0];
-  antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_stage_pipeline));
-  [encoder setThreadgroupMemoryLength:
-               TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(256)
+  const bool use_registers = borrowed && register_shape;
+  antfly_metal_set_compute_pipeline(encoder, (use_registers ? runtime->paged_gqa_register_stage : runtime->lightonocr3_gqa_batch_stage_pipeline));
+  [encoder setThreadgroupMemoryLength:use_registers ? ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES : TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_MEMORY_BYTES(256)
                               atIndex:0];
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, kv_heads, max_splits), MTLSizeMake(256, 1, 1));
   [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
   antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_reduce_pipeline));
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, heads, 1), MTLSizeMake(256, 1, 1));
+  if (use_registers && ++runtime->paged_gqa_register_stage_calls == 1 &&
+      termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+    fprintf(stderr, "LIGHTONOCR3 gqa_register_partials=1 rows=%zu kv_tokens=%u stage_shared_bytes=%zu\n",
+            batch->count, rows[longest].params.kv_tokens, (size_t)ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES);
   if (borrowed) runtime->batched_paged_attention_serial_encoder_calls += 1;
   else [encoder endEncoding];
   const termite_metal_paged_attention_params *p = &batch->rows[longest].params;
@@ -30884,14 +30928,9 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
     }
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return failure_code;
-    size_t referenced_tokens = 0;
-    for (size_t block = 0; block < needed_blocks; ++block) {
-        const size_t block_start = (size_t)block_table[block];
-        if (block_start > SIZE_MAX - page_size) return failure_code;
-        const size_t block_end = block_start + page_size;
-        if (block_end > referenced_tokens) referenced_tokens = block_end;
-    }
-    if (referenced_tokens == 0 || referenced_tokens > SIZE_MAX / key_row_bytes) return failure_code;
+    const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);
+    const size_t referenced_tokens = extent.physical_tokens;
+    if (!referenced_tokens || !key_row_bytes || referenced_tokens > SIZE_MAX / key_row_bytes) return failure_code;
     const size_t referenced_key_bytes = referenced_tokens * key_row_bytes;
     const size_t v_row_stride = runtime->attention_span_slot_v_row_stride[slot];
     if (v_row_stride == 0 || v_row_stride > SIZE_MAX / v_element_bytes) return failure_code;
@@ -31016,17 +31055,10 @@ static int termite_metal_encode_paged_attention_slot_on_encoder(
         prefill_hd512_pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
-    uint32_t contiguous_base_token = 0;
     const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg) &&
-        runtime->prefill_direct_kv_enabled &&
-        termite_metal_block_table_contiguous(
-            block_table,
-            needed_blocks,
-            page_size,
-            kv_tokens,
-            &contiguous_base_token);
+        runtime->prefill_direct_kv_enabled && extent.contiguous;
     if (use_prefill_direct_kv) {
-        params.contiguous_base_token = contiguous_base_token;
+        params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
     const bool use_decode_1x = !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&
@@ -34453,6 +34485,12 @@ termite_metal_decode_runtime *termite_metal_decode_runtime_create_for_quant_form
             runtime->attention_decode_gqa_split_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_paged_attention_kv_decode_gqa_split_stage");
             runtime->attention_decode_gqa_split_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_paged_attention_kv_decode_gqa_split_reduce");
             runtime->lightonocr3_gqa_batch_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_batch_stage");
+            if (runtime->precise_library_safe && termite_metal_env_flag_enabled(getenv("ANTFLY_INFERENCE_METAL_GQA_REGISTER_PARTIALS"))) {
+                id<MTLComputePipelineState> stage = termite_metal_make_pipeline(device, precise_library, @"antfly_paged_gqa_f16_hd256_register_partials");
+                if (stage.threadExecutionWidth == 32 && stage.maxTotalThreadsPerThreadgroup >= TERMITE_METAL_DECODE_GQA_SPLIT_STAGE_THREADS &&
+                    stage.staticThreadgroupMemoryLength + ANTFLY_METAL_GQA_HD256_REGISTER_STAGE_BYTES <= device.maxThreadgroupMemoryLength)
+                    runtime->paged_gqa_register_stage = stage;
+            }
             runtime->lightonocr3_gqa_batch_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_batch_reduce");
             runtime->lightonocr3_gqa_split_stage_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_split_stage");
             runtime->lightonocr3_gqa_split_reduce_pipeline = termite_metal_make_pipeline(device, precise_library, @"termite_lightonocr3_gqa_split_reduce");
@@ -34916,6 +34954,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     runtime->attention_decode_gqa_split_stage_pipeline = nil;
     runtime->attention_decode_gqa_split_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_batch_stage_pipeline = nil;
+    runtime->paged_gqa_register_stage = nil;
     runtime->lightonocr3_gqa_batch_reduce_pipeline = nil;
     runtime->lightonocr3_gqa_split_stage_pipeline = nil;
     runtime->lightonocr3_gqa_split_reduce_pipeline = nil;
@@ -67523,14 +67562,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     }
     const size_t needed_blocks = 1u + (kv_tokens - 1u) / page_size;
     if (needed_blocks > block_count) return -9;
-    size_t referenced_tokens = 0;
-    for (size_t block = 0; block < needed_blocks; ++block) {
-        const size_t block_start = (size_t)block_table[block];
-        if (block_start > SIZE_MAX - page_size) return -9;
-        const size_t block_end = block_start + page_size;
-        if (block_end > referenced_tokens) referenced_tokens = block_end;
-    }
-    if (referenced_tokens == 0 || referenced_tokens > SIZE_MAX / key_row_bytes) return -9;
+    const antfly_metal_page_extent extent = antfly_metal_page_extent_for_offsets(block_table, needed_blocks, page_size, kv_tokens);
+    const size_t referenced_tokens = extent.physical_tokens;
+    if (!referenced_tokens || !key_row_bytes || referenced_tokens > SIZE_MAX / key_row_bytes) return -9;
     const size_t referenced_key_bytes = referenced_tokens * key_row_bytes;
     const size_t v_row_stride = runtime->attention_span_slot_v_row_stride[slot];
     if (v_row_stride == 0 || v_row_stride > SIZE_MAX / v_element_bytes) return -9;
@@ -67614,8 +67648,10 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     if (decode_gqa_split_strict_failure) return -15;
     termite_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
     const bool collect = batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 && q_len == 1u;
-    if (collect) params.contiguous_blocks = termite_metal_block_table_contiguous(
-        block_table, needed_blocks, page_size, kv_tokens, &params.contiguous_base_token);
+    if (collect && extent.contiguous) {
+        params.contiguous_blocks = 1u;
+        params.contiguous_base_token = block_table[0];
+    }
     id<MTLBuffer> block_table_buffer = nil;
     if (block_table_bytes > 4096u && !params.contiguous_blocks) {
         block_table_buffer = antfly_observe_metal_buffer(
@@ -67723,17 +67759,10 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         prefill_hd512_pipeline.threadExecutionWidth == 32u &&
         runtime->device.maxThreadgroupMemoryLength >= TERMITE_METAL_GENERATED_FLASH_HD512_MEMORY_BYTES;
     const bool use_prefill_sg = generated_prefill_sg || handwritten_prefill_sg;
-    uint32_t contiguous_base_token = 0;
     const bool use_prefill_direct_kv = (use_prefill_hd512 || use_prefill_sg) &&
-        runtime->prefill_direct_kv_enabled &&
-        termite_metal_block_table_contiguous(
-            block_table,
-            needed_blocks,
-            page_size,
-            kv_tokens,
-            &contiguous_base_token);
+        runtime->prefill_direct_kv_enabled && extent.contiguous;
     if (use_prefill_direct_kv) {
-        params.contiguous_base_token = contiguous_base_token;
+        params.contiguous_base_token = block_table[0];
         params.contiguous_blocks = 1u;
     }
     const bool use_decode_1x = !has_explicit_positions && !use_decode_gqa_split && !use_prefill_hd512 && !use_prefill_sg &&

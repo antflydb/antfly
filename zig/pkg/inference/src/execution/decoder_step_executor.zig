@@ -1454,6 +1454,29 @@ pub const Executor = struct {
         owned.context.packed_recurrent_rows = &recurrent_rows;
         owned.context.packed_attention_groups = &attention_groups;
         owned.context.packed_attention_rows = &attention_rows;
+        var last_indices: [gpt_arch.max_packed_qwen_items]i64 = undefined;
+        const head_items = head_rows.items[0..(if (needs_logits) head_rows.count else 0)];
+        for (head_items, 0..) |item, row| last_indices[row] = @intCast(offsets[item] + lengths[item] - 1);
+        var terminal = gpt_arch.PackedTerminalRows{ .indices = last_indices[0..head_items.len], .discard_output = !needs_logits };
+        if (prefill_count != 0 and head_items.len < total and
+            cfg.num_hidden_layers != 0 and !cfg.layerUsesQwen35LinearAttention(cfg.num_hidden_layers - 1) and
+            owned.context.dense_ffn_program == null and owned.context.qwen3vl_deepstack_embeddings == null)
+        {
+            // With no consumer the complete K/V write is unchanged and no
+            // floating-point result is selected. Other query/FFN shapes need
+            // release-model output and timing qualification before selection.
+            if (cuda_packed) {
+                terminal.narrow_attention = platform.env.getenvBoolDefault("ANTFLY_CUDA_PACKED_TERMINAL_QUERIES", !needs_logits);
+                if (terminal.narrow_attention or (needs_logits and platform.env.getenvBool("ANTFLY_CUDA_PACKED_TERMINAL_FFN_ROWS")))
+                    owned.context.packed_terminal_rows = &terminal;
+            } else if (cb.kind() == .metal and (if (needs_logits)
+                platform.env.getenvBool("ANTFLY_METAL_PACKED_TERMINAL_FFN_ROWS")
+            else
+                platform.env.getenvBoolDefault("ANTFLY_METAL_PACKED_TERMINAL_DISCARD", true)))
+            {
+                owned.context.packed_terminal_rows = &terminal;
+            }
+        }
         // Input embeddings and row copies are device operations too. Capture
         // them in one bounded producer frame. The qualified shared-frame path
         // lends that frame to the model and closes it after the F32 head.
@@ -1497,7 +1520,13 @@ pub const Executor = struct {
         consumed = true;
         const hidden = try gpt_arch.forwardFinalHiddenTensorFromEmbeddingsWithLayer0Overrides(cb, a, cfg, combined, .{}, 1, total, &owned.context, null);
         defer cb.free(hidden.hidden);
-        if (hidden.total_rows != total) return error.InvalidTensorShape;
+        if (hidden.total_rows != (if (terminal.applied) terminal.indices.len else total)) return error.InvalidTensorShape;
+        if (trace_frame and terminal.applied and terminal.indices.len != 0)
+            std.debug.print("LIGHTONOCR3 packed_terminal_ffn_input_rows={d} output_rows={d}\n", .{ total, terminal.indices.len });
+        if (trace_frame and terminal.applied and terminal.discard_output)
+            std.debug.print("LIGHTONOCR3 packed_terminal_discarded_rows={d}\n", .{total});
+        if (trace_frame and terminal.attention_applied)
+            std.debug.print("LIGHTONOCR3 packed_terminal_kv_rows={d} evaluated_query_rows={d} output_rows={d}\n", .{ total, terminal.attention_rows, terminal.indices.len });
         forward_completed = true;
         if (!needs_logits) return .{ .logits = null, .max_query_seq_len = total, .last_rows_only = true, .host_permit = host_lease, .host_loan = host_loan };
 
@@ -1505,9 +1534,11 @@ pub const Executor = struct {
         // choice. Exclude them from the head and restore scheduler order
         // after argmax. Metal retains its established complete-row layout.
         if (head_rows.count == 0) return error.InvalidBatchDecodeState;
-        var last_indices: [gpt_arch.max_packed_qwen_items]i64 = undefined;
-        for (head_rows.items[0..head_rows.count], 0..) |item, row| last_indices[row] = @intCast(offsets[item] + lengths[item] - 1);
-        const last = try @import("decoder_forward.zig").SelectedHeadInput.select(cb, a, hidden.hidden, total, cfg.hidden_size, last_indices[0..head_rows.count]);
+        const Selected = @import("decoder_forward.zig").SelectedHeadInput;
+        const last: Selected = if (terminal.applied)
+            .{ .tensor = hidden.hidden, .owned = false }
+        else
+            try Selected.select(cb, a, hidden.hidden, total, cfg.hidden_size, terminal.indices);
         defer if (last.owned) cb.free(last.tensor);
         const head = try gpt_arch.getLmHeadWeight(cb, cfg);
         defer cb.free(head);

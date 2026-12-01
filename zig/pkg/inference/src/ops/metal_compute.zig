@@ -29434,7 +29434,16 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     if (pagedSlotAttentionSupported(paged_layer) and
                         sameMetalRuntime(provider_runtime, paged_layer.runtime))
                     {
-                        const block_offsets_opt = try self.pagedKvBlockTokenOffsetsForLayer(attention, paged_layer);
+                        // The suffix write just materialized these offsets. The encoder
+                        // copies a scattered map before returning and retains no host slice.
+                        const written_offsets = if (attention.kv_storage) |storage|
+                            @import("../backends/metal_kv_storage.zig").MetalKvStorage.borrowAttentionPageOffsets(storage, paged_layer, attention)
+                        else
+                            null;
+                        const block_offsets_opt: ?runtime_root.kv.storage_runtime.PageTokenOffsets = if (written_offsets) |offsets|
+                            .{ .borrowed = offsets }
+                        else
+                            try self.pagedKvBlockTokenOffsetsForLayer(attention, paged_layer);
                         defer if (block_offsets_opt) |block_offsets| block_offsets.deinit(self.allocator);
                         if (block_offsets_opt) |block_offsets_result| {
                             const block_offsets = block_offsets_result.values();

@@ -5055,6 +5055,9 @@ pub const CudaCompute = struct {
     }
 
     pub const DenseSiluFfnBlockRequest = struct {
+        // Compaction changes only the independent GEMM rows. Preserve the
+        // arithmetic originally selected for the complete input shape.
+        policy_rows: ?usize = null,
         input: CT,
         norm: CT,
         weights: [3]CT,
@@ -5371,9 +5374,11 @@ pub const CudaCompute = struct {
         }
         var operation_profile = beginOperationProfile(self, .ffn_block, .ffn_block, rows);
         defer if (operation_profile) |*scope| scope.end();
-        if (self.lighton_bf16_projection_outputs or (self.lighton_bf16_prefill_ffn and rows >= 256)) {
+        const policy_rows = request.policy_rows orelse rows;
+        if (policy_rows < rows or policy_rows > 8192) return error.InvalidShape;
+        if (self.lighton_bf16_projection_outputs or (self.lighton_bf16_prefill_ffn and policy_rows >= 256)) {
             const output = try lightOnCompactBf16FfnBlock(self, request, input, norm, weights);
-            if (self.lighton_bf16_prefill_ffn and rows >= 256) self.lighton_bf16_prefill_ffn_calls += 1;
+            if (self.lighton_bf16_prefill_ffn and policy_rows >= 256) self.lighton_bf16_prefill_ffn_calls += 1;
             return output;
         }
         if (request.program) |program| if (try program.claim(cb, request, request.cleanup)) |slot| {
@@ -17090,7 +17095,8 @@ fn runDenseFfnGateUp(self: *CudaCompute, request: CudaCompute.DenseSiluFfnBlockR
     // Same admitted storage in both schedules. Joined GEMM interleaves gate
     // and up per row; its existing epilogue preserves the F32 SiLU product.
     var joined_plan: ?Bf16Projection = null;
-    if (self.lighton_fused_ffn and rows >= 2 and rows <= 16 and hidden == 1024 and intermediate == 3584) {
+    const policy_rows = request.policy_rows orelse rows;
+    if (self.lighton_fused_ffn and policy_rows >= 2 and policy_rows <= 16 and hidden == 1024 and intermediate == 3584) {
         if (try packedBf16GateUpWeight(self, weights[0], weights[1], hidden, intermediate)) |pair| {
             const joined = try projections.borrowRange(0, try checkedMul(2, half_bytes));
             joined_plan = try prepareBf16Projection(self, joined, normalized, pair, current_workspace, rows, hidden, 2 * intermediate, false);
@@ -34974,6 +34980,86 @@ fn gqaPagedAttentionWithCompressedDeviceKv(
     return output.intoTensor();
 }
 
+// The cache owner receives the complete new suffix even when only the last
+// query will be consumed. The same copy/quantization and COW path serves both.
+fn appendDeviceKvRows(self: *CudaCompute, storage: *kv_storage_runtime.KvStorageRuntime, kv: ops.KvCacheView, layer: usize, kv_rows: usize, offset: usize, suffix_rows: usize, k_ct: CT, v_ct: CT, num_kv_heads: usize, head_dim: usize) !void {
+    const k_tensor = tensorFromCt(k_ct);
+    const v_tensor = tensorFromCt(v_ct);
+    try ensureF32(k_tensor);
+    try ensureF32(v_tensor);
+    const suffix_count = try checkedMul(suffix_rows, try checkedMul(num_kv_heads, head_dim));
+    try ensureCount(k_tensor, suffix_count);
+    try ensureCount(v_tensor, suffix_count);
+    const suffix_bytes = try checkedMul(suffix_count, @sizeOf(f32));
+    storage.writeLayerKvSuffixDevice(
+        .{
+            .sequence_id = kv.sequence_id,
+            .layer_index = layer,
+            .total_token_count = kv_rows,
+            .suffix_token_count = suffix_rows,
+            .position_offset = offset,
+            .num_kv_heads = @intCast(num_kv_heads),
+            .head_dim = @intCast(head_dim),
+        },
+        .{ .handle = @ptrFromInt(k_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
+        .{ .handle = @ptrFromInt(v_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
+    ) catch |err| {
+        self.stats.device_kv_fail_write += 1;
+        return err;
+    };
+}
+
+pub fn validatePackedQueryOperands(q: CT, k: CT, v: CT, total: usize, q_width: usize, kv_width: usize) !void {
+    for ([_]CT{ q, k, v }, [_]usize{ q_width, kv_width, kv_width }) |ct, width| {
+        const tensor = tensorFromCt(ct);
+        const count = try checkedMul(total, width);
+        try ensureF32(tensor);
+        try ensureCount(tensor, count);
+        if (tensor.buffer.ptr == 0 or tensor.buffer.len < try checkedMul(count, @sizeOf(f32))) return error.InvalidShape;
+    }
+}
+
+pub fn supportsTerminalPagedQueries(cb: *const ops.ComputeBackend, views: []const ops.KvBatchView, layer: usize, heads: usize, kv_heads: usize, dim: usize) bool {
+    if (comptime !cuda_enabled) return false;
+    const self = CudaCompute.denseDecoderCompute(cb) orelse return false;
+    if (self.bounded_decode_graph.active or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active or cudaForceHostGqaAttention() or
+        dim != 256 or !((heads == 8 and kv_heads == 2) or (heads == 16 and kv_heads == 4))) return false;
+    for (views) |view| {
+        const storage = view.kv_storage orelse return false;
+        const hook = storage.device_write_hook orelse return false;
+        const suffix = view.per_item_query_len orelse return false;
+        const kv_rows = view.per_item_kv_len orelse return false;
+        const total = view.per_item_total_len orelse return false;
+        const mode = view.per_item_mode orelse return false;
+        const config = storage.storage.config;
+        if (config.num_kv_heads != kv_heads or config.head_dim != dim or layer >= config.num_layers_packed or !config.usesDefaultValueWidths() or
+            view.kv_cache.pool_id != storage.poolId()) return false;
+        if ((mode != .paged_prefill and mode != .paged_decode) or
+            hook.vtable != &CudaKvDeviceStorage.hook_vtable or storage.storage.config.dtype != .f16 or
+            (view.kv_cache.kv_storage != null and view.kv_cache.kv_storage.? != storage) or
+            suffix == 0 or kv_rows < suffix or total < kv_rows or view.per_item_kv_position_offset != total - kv_rows) return false;
+        const seq = storage.sequenceMut(view.kv_cache.sequence_id) catch return false;
+        const capacity = checkedMul(checkedAdd(seq.block_table.len(), seq.reserved_tail_blocks.items.len) catch return false, config.page_size_tokens) catch return false;
+        if (kv_rows > capacity or (seq.device_capacity_limit_tokens != 0 and kv_rows > seq.device_capacity_limit_tokens)) return false;
+        const owner: *CudaKvDeviceStorage = @ptrCast(@alignCast(hook.ctx));
+        if (owner.compute != self or owner.match_binding != null or owner.dtype != .f16) return false;
+    }
+    return true;
+}
+
+pub fn appendTerminalPagedKv(cb: *const ops.ComputeBackend, view: ops.KvBatchView, layer: usize, k: CT, v: CT, heads: usize, dim: usize) !void {
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    try appendDeviceKvRows(self, view.kv_storage.?, view.kv_cache, layer, view.per_item_kv_len.?, view.per_item_kv_position_offset.?, view.per_item_query_len.?, k, v, heads, dim);
+}
+
+pub fn readTerminalPagedQueries(cb: *const ops.ComputeBackend, q: CT, k: CT, v: CT, item: ops.AttentionContext, heads: usize, kv_heads: usize, dim: usize) !CT {
+    // The full append already succeeded. A failed device read must not rerun
+    // attention or append again via a host fallback.
+    if (!item.skip_kv_write or item.kv_batch != null or item.query_sequence_len == 0) return error.InvalidShape;
+    const self: *CudaCompute = @ptrCast(@alignCast(cb.ptr));
+    return gqaPagedAttentionWithDeviceKv(self, q, k, v, null, item, 1, heads, kv_heads, dim);
+}
+
 fn gqaPagedAttentionWithDeviceKv(
     self: *CudaCompute,
     q_ct: CT,
@@ -35040,32 +35126,8 @@ fn gqaPagedAttentionWithDeviceKv(
         return error.CudaPagedKvUnsupported;
     }
 
-    if (!attention.skip_kv_write) {
-        const k_tensor = tensorFromCt(k_ct);
-        const v_tensor = tensorFromCt(v_ct);
-        try ensureF32(k_tensor);
-        try ensureF32(v_tensor);
-        const suffix_count = try checkedMul(attention.query_sequence_len, h_kv);
-        try ensureCount(k_tensor, suffix_count);
-        try ensureCount(v_tensor, suffix_count);
-        const suffix_bytes = try checkedMul(suffix_count, @sizeOf(f32));
-        storage.writeLayerKvSuffixDevice(
-            .{
-                .sequence_id = kv.sequence_id,
-                .layer_index = attention.layer_index,
-                .total_token_count = attention.kv_sequence_len,
-                .suffix_token_count = attention.query_sequence_len,
-                .position_offset = attention.kv_position_offset,
-                .num_kv_heads = @intCast(num_kv_heads),
-                .head_dim = @intCast(head_dim),
-            },
-            .{ .handle = @ptrFromInt(k_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
-            .{ .handle = @ptrFromInt(v_tensor.buffer.ptr), .byte_offset = 0, .byte_len = suffix_bytes },
-        ) catch |err| {
-            self.stats.device_kv_fail_write += 1;
-            return err;
-        };
-    }
+    if (!attention.skip_kv_write)
+        try appendDeviceKvRows(self, storage, kv, attention.layer_index, attention.kv_sequence_len, attention.kv_position_offset, attention.query_sequence_len, k_ct, v_ct, num_kv_heads, head_dim);
 
     if (compressed_format) |expected_format| {
         const paged = hook.pagedLayerKvDevice(.{
@@ -47521,6 +47583,46 @@ test "LightOnOCR3 CUDA fused BF16 FFN preserves separate projections and admits 
         defer a.free(actual);
         try std.testing.expectEqualSlices(f32, expected, actual);
         if (rows == 7) {
+            // Compare a physical gather through the compact FFN to gathering
+            // the corresponding outputs of a complete seven-row FFN.
+            const Selected = @import("../../execution/decoder_forward.zig").SelectedHeadInput;
+            const choice = [_]i64{ 1, 4, 6 };
+            const subset = try Selected.select(&cb, a, input, rows, hidden, &choice);
+            defer if (subset.owned) cb.free(subset.tensor);
+            var picked = request;
+            picked.input = subset.tensor;
+            picked.rows = choice.len;
+            picked.policy_rows = rows;
+            const contracted_output = (try CudaCompute.denseSiluFfnBlock(&cb, picked)) orelse return error.UnsupportedOperation;
+            defer cb.free(contracted_output);
+            const contracted_values = try cb.toFloat32(contracted_output, a);
+            defer a.free(contracted_values);
+            for (choice, 0..) |source_row, j| {
+                const start = @as(usize, @intCast(source_row)) * hidden;
+                for (actual[start..][0..hidden], contracted_values[j * hidden ..][0..hidden]) |want, got|
+                    try std.testing.expectApproxEqAbs(want, got, 0.0001);
+            }
+
+            // A large packed prefill uses compact BF16 intermediate outputs.
+            // A seven-row gather must retain that exact schedule, including when
+            // the ordinary size-based gate would instead select F32 and joined.
+            var contracted = request;
+            contracted.policy_rows = 256;
+            compute.lighton_bf16_prefill_ffn = true;
+            const before_compact = compute.lighton_bf16_prefill_ffn_calls;
+            const compact = (try CudaCompute.denseSiluFfnBlock(&cb, contracted)) orelse return error.UnsupportedOperation;
+            defer cb.free(compact);
+            try std.testing.expectEqual(before_compact + 1, compute.lighton_bf16_prefill_ffn_calls);
+            compute.lighton_bf16_prefill_ffn = false;
+            compute.lighton_bf16_projection_outputs = true;
+            const control = (try CudaCompute.denseSiluFfnBlock(&cb, request)) orelse return error.UnsupportedOperation;
+            defer cb.free(control);
+            compute.lighton_bf16_projection_outputs = false;
+            const got = try cb.toFloat32(compact, a);
+            defer a.free(got);
+            const wanted = try cb.toFloat32(control, a);
+            defer a.free(wanted);
+            try std.testing.expectEqualSlices(f32, wanted, got);
             const before_capture = compute.lighton_fused_ffn_calls;
             try checkAssignedDenseFfnCapture(&compute, &cb, request, false, expected);
             // A warm forward and an independent graph recording both select the pair.

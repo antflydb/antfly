@@ -426,6 +426,14 @@
    }
   },
   {
+   "name": "antfly_add_interpolated_grid_f32",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
    "name": "antfly_audio_attention_parallel",
    "family": "attention",
    "generated": true,
@@ -476,6 +484,30 @@
   {
    "name": "antfly_audio_pad",
    "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_bf16_gemv_pair_asymmetric_vec4",
+   "family": "fusion",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_bf16_projection_pair_split_k16",
+   "family": "fusion",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_bf16_projection_pair_split_k8",
+   "family": "fusion",
    "generated": true,
    "source": {
     "path": "zig/pkg/inference/src/backends/metal_kernels.m"
@@ -579,6 +611,14 @@
   },
   {
    "name": "antfly_erf_gelu_bf16",
+   "family": "other",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_gated_delta_f32_strict_columns4",
    "family": "other",
    "generated": true,
    "source": {
@@ -743,6 +783,14 @@
    "generated": true,
    "source": {
     "path": "zig/pkg/inference/src/ops/metal/generated/attention_prefill_flash_hd512.metal"
+   }
+  },
+  {
+   "name": "antfly_paged_gqa_f16_hd256_register_partials",
+   "family": "attention",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
    }
   },
   {
@@ -1220,6 +1268,14 @@
   {
    "name": "antfly_segment_training_attention_forward",
    "family": "training",
+   "generated": true,
+   "source": {
+    "path": "zig/pkg/inference/src/backends/metal_kernels.m"
+   }
+  },
+  {
+   "name": "antfly_sum_rms_rows_f32",
+   "family": "norm_rope",
    "generated": true,
    "source": {
     "path": "zig/pkg/inference/src/backends/metal_kernels.m"

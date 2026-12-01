@@ -425,13 +425,43 @@ pub const MetalKvStorage = struct {
         self.slot_buffer_capacity_tokens[slot] = target;
     }
 
-    fn requiredTokenCapacity(block_offsets: []const u32, page_size_tokens: usize) !usize {
-        var required: usize = 0;
-        for (block_offsets) |offset| {
-            const end = std.math.add(usize, @as(usize, offset), page_size_tokens) catch return error.KvCapacityTooSmall;
-            required = @max(required, end);
+    const MappedExtent = struct { capacity: usize, contiguous: bool };
+
+    fn mappedExtent(offsets: []const u32, page: u16) !MappedExtent {
+        if (offsets.len == 0 or page == 0) return error.KvCapacityTooSmall;
+        var largest: u32 = offsets[0];
+        var contiguous = true;
+        for (offsets[1..], offsets[0 .. offsets.len - 1]) |current, previous| {
+            largest = @max(largest, current);
+            contiguous = contiguous and current == @as(u64, previous) + page;
         }
-        return required;
+        return .{
+            .capacity = std.math.add(usize, largest, page) catch return error.KvCapacityTooSmall,
+            .contiguous = contiguous,
+        };
+    }
+
+    /// The immediate attention consumer may borrow the suffix writer's map
+    /// until the next storage call. A COW replacement or an interleaved row
+    /// with different physical pages must take the ordinary reconstruction.
+    fn matchingPageOffsets(offsets: []const u32, ids: []const u32, blocks: usize, page: u16) ?[]const u32 {
+        if (page == 0 or blocks == 0 or blocks > ids.len or blocks > offsets.len) return null;
+        for (offsets[0..blocks], ids[0..blocks]) |offset, id| {
+            if (offset != @as(u64, id) * page) return null;
+        }
+        return offsets[0..blocks];
+    }
+
+    pub fn borrowAttentionPageOffsets(storage: *storage_runtime.KvStorageRuntime, layer: storage_runtime.DevicePagedKvLayer, attention: @import("../graph/backend_contracts.zig").AttentionContext) ?[]const u32 {
+        const hook = storage.device_write_hook orelse return null;
+        if (hook.vtable != &hook_vtable or layer.ring_page_count != 0 or layer.key_positions != null) return null;
+        const self: *MetalKvStorage = @ptrCast(@alignCast(hook.ctx));
+        if (layer.runtime != @as(*anyopaque, @ptrCast(self.runtime)) or layer.page_size_tokens != self.page_size_tokens or
+            layer.page_size_tokens == 0 or layer.token_count != attention.kv_sequence_len) return null;
+        const kv = attention.kv_cache orelse return null;
+        const ids = kv.logical_blocks orelse (storage.blockTable(kv.sequence_id) orelse return null).blocks.items;
+        const blocks = std.math.divCeil(usize, layer.token_count, layer.page_size_tokens) catch return null;
+        return matchingPageOffsets(self.cyclic_page_table_cache.offsets.items, ids, blocks, self.page_size_tokens);
     }
 
     /// Remove every binding for `sequence_id`. Full-history page-pool slots
@@ -675,10 +705,11 @@ pub const MetalKvStorage = struct {
                 ) catch break :paged -9999;
             defer block_offsets_result.deinit(self.allocator);
             const block_offsets = block_offsets_result.values();
-            const required_tokens = if (ring_page_count > 0)
-                std.math.mul(usize, ring_page_count, write.page_size_tokens) catch break :paged -9999
+            const extent: MappedExtent = if (ring_page_count > 0)
+                .{ .capacity = std.math.mul(usize, ring_page_count, write.page_size_tokens) catch break :paged -9999, .contiguous = false }
             else
-                requiredTokenCapacity(block_offsets, write.page_size_tokens) catch break :paged -9999;
+                mappedExtent(block_offsets, write.page_size_tokens) catch break :paged -9999;
+            const required_tokens = extent.capacity;
             self.reserveSlotCapacity(
                 slot,
                 required_tokens,
@@ -688,16 +719,7 @@ pub const MetalKvStorage = struct {
                 v_row_stride,
             ) catch break :paged -9999;
             binding.physical_base_tokens = if (ring_page_count > 0) 0 else block_offsets[0];
-            binding.logical_contiguous = ring_page_count == 0;
-            if (ring_page_count == 0) {
-                for (block_offsets, 0..) |offset, block_idx| {
-                    const expected = binding.physical_base_tokens + block_idx * @as(usize, write.page_size_tokens);
-                    if (offset != expected) {
-                        binding.logical_contiguous = false;
-                        break;
-                    }
-                }
-            }
+            binding.logical_contiguous = extent.contiguous;
             // A long cyclic write can cover the same address more than once.
             // Publish only the final turn of the ring so each GPU lane owns a distinct row.
             const suffix_count = if (ring_page_count > 0) @min(write.suffix_token_count, required_tokens) else write.suffix_token_count;
@@ -2347,6 +2369,23 @@ test "Metal compressed cyclic append writes only the newest physical rows" {
         try std.testing.expectApproxEqAbs(expected / 127, scale, 0.000001);
         for (keys[4..]) |key| try std.testing.expectEqual(@as(u8, 127), key);
     }
+}
+
+test "Metal paged KV reuses only the exact physical mapping after a suffix write" {
+    const offsets = [_]u32{ 32, 0, 64, 16 };
+    const ids = [_]u32{ 2, 0, 4 };
+    const selected = MetalKvStorage.matchingPageOffsets(&offsets, &ids, 3, 16).?;
+    try std.testing.expectEqual(offsets[0..].ptr, selected.ptr);
+    try std.testing.expectEqualSlices(u32, offsets[0..3], selected);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&offsets, &.{ 2, 1, 4 }, 3, 16) == null);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&offsets, &ids, 4, 16) == null);
+    try std.testing.expect(MetalKvStorage.matchingPageOffsets(&.{0}, &.{0x80000000}, 1, 2) == null);
+    const scattered = try MetalKvStorage.mappedExtent(&offsets, 16);
+    try std.testing.expectEqual(@as(usize, 80), scattered.capacity);
+    try std.testing.expect(!scattered.contiguous);
+    const affine = try MetalKvStorage.mappedExtent(&.{ 32, 48, 64 }, 16);
+    try std.testing.expectEqual(scattered.capacity, affine.capacity);
+    try std.testing.expect(affine.contiguous);
 }
 
 test "Metal paged KV hooks sharing a runtime lease disjoint slots" {
