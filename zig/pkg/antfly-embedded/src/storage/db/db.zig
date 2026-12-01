@@ -175403,7 +175403,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
         const preview = try effects.PreparedSource.decode(a, (try source.previewStagedDagPublication(a, .{ .namespace = upload.namespace, .publication_digest = upload.digest, .created_index = index, .manifest_root = upload.root, .max_packet_bytes = effects.PreparedSource.max_packet_bytes }, .{})).?);
         try std.testing.expectEqual(transaction, preview.transaction);
         try std.testing.expectEqual(authority_ns, preview.changes[0].authority_namespace.?);
-        const owner: transactions_mod.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = transaction, .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+        const owner: transactions_mod.ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = transaction, .admission_digest = @splat(3), .expires_at_unix_ns = 1000 + attempt };
         for ([_]*DB{ &source, &authority }) |participant| {
             _ = try participant.beginExternalTransaction(.{
                 .txn_id = transaction,
@@ -175456,7 +175456,7 @@ test "db DAG staged publication resolves remote authority votes across reopen" {
             resolution.resolved_participant = "source";
             try source.resolveExternalTransaction(resolution);
             try std.testing.expect(!try source.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
-            try authority.markTransactionParticipantResolved(transaction, "authority");
+            try authority.markReplicatedTransactionParticipantResolvedAtOrderedReceipt(transaction, "authority", .{ .term = 2, .index = index + 8 });
             try std.testing.expect(try authority.cleanupTransactionMetadataIfEligible(transaction, 2000, 2000));
         } else {
             try std.testing.expectError(error.GraphCycle, authority.writeReplicatedTransactionAtOrderedReceipt(transaction, prepare, .{ .term = 1, .index = index + 3 }));
