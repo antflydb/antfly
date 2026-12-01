@@ -564,6 +564,8 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
     var config_path: ?[]const u8 = null;
     var max_concurrent_requests_override: ?u32 = null;
     var max_work_units_override: ?u32 = null;
+    var http_max_connections = (inference.server.NodeConfig{}).http_max_connections;
+    var http_max_request_tasks = (inference.server.NodeConfig{}).http_max_request_tasks;
     var process_memory_budget_mb_override: ?usize = null;
     var budget_overrides_mb = BudgetOverridesMb{};
     var kernel_jit_mode_override: ?inference.graph.kernel_jit.Mode = null;
@@ -603,6 +605,10 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
             );
         } else if (std.mem.eql(u8, arg, "--max-work-units")) {
             max_work_units_override = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
+        } else if (std.mem.eql(u8, arg, "--http-max-connections")) {
+            http_max_connections = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
+        } else if (std.mem.eql(u8, arg, "--http-max-request-tasks")) {
+            http_max_request_tasks = try std.fmt.parseInt(u32, args.next() orelse return error.InvalidArguments, 10);
         } else if (std.mem.eql(u8, arg, "--process-memory-budget-mb") or
             std.mem.eql(u8, arg, "--inference-process-memory-budget-mb"))
         {
@@ -755,6 +761,8 @@ fn runServer(alloc: std.mem.Allocator, io: std.Io, args: *std.process.Args.Itera
         .ml_dir = ml_dir,
         .max_loaded_models = model_settings.max_loaded_models,
         .max_concurrent_requests = max_concurrent_requests,
+        .http_max_connections = http_max_connections,
+        .http_max_request_tasks = http_max_request_tasks,
         .generation_budget_overrides = resource_policy.inference.memory.limits(inference.server.BudgetOverrides),
         .cooperative_execution = inference.server.CooperativeExecutionConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.cooperative_execution else .{}),
         .generation_batching = inference.server.GenerationBatchingConfig.fromSettings(if (loaded_config) |cfg| cfg.inference.generation_batching else .{}),
@@ -1227,6 +1235,8 @@ fn printUsage() void {
         \\  --config <path>     Load resources and inference model settings (CLI flags override config)
         \\  --max-concurrent-requests <n> Override resources.inference.admission.max_concurrent_requests; 0 disables it
         \\  --max-work-units <n> Override weighted inference work/media capacity independently
+        \\  --http-max-connections <n> Concurrent HTTP connections (default: 64)
+        \\  --http-max-request-tasks <n> Concurrent HTTP handlers (default: 64)
         \\  --process-memory-budget-mb <n> Whole-process host-memory envelope; 0 selects cgroup/host detection
         \\  --inference-process-memory-budget-mb <n> Compatibility alias for --process-memory-budget-mb
         \\  --host-budget-mb <n>      Native generation host budget override

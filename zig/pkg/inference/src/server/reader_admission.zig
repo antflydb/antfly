@@ -106,17 +106,19 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 // sets. CUDA epochs use the per-item plan below, growing for
                 // admitted pages while preserving both queued working sets.
                 if (self.packed_mixed and working_rows == 0) return error.ResourceLimitExceeded;
-                const batch_head = try product(&.{ self.decoder_rows, logits });
                 const plan = try @import("reader_workspace.zig").Decoder.forPrefill(
                     working_scratch,
                     working_rows,
-                    if (self.packed_mixed) self.decoder_rows - 1 else 0,
-                    batch_head,
+                    self.decoder_rows,
+                    logits,
                     self.max_prefill_batch_items,
+                    self.packed_mixed,
+                    self.backend == .cuda and @import("../ops/cuda/recurrent_device_policy.zig").EagerGemmRows.enabled(),
                 );
                 self.decoder_workspace.max_items = self.max_prefill_batch_items;
+                self.decoder_workspace.max_decode_rows = self.decoder_rows;
                 self.decoder_workspace = try self.decoder_workspace.merge(plan);
-                const target = try self.decoder_workspace.requiredBytes(self.max_prefill_batch_items);
+                const target = try self.decoder_workspace.requiredBytes(@max(self.max_prefill_batch_items, self.decoder_rows));
                 const envelope = std.math.ceilPowerOfTwo(usize, @max(target, 1)) catch return error.ResourceLimitExceeded;
                 self.decoder_backend_peak = @max(self.decoder_backend_peak, envelope);
             }

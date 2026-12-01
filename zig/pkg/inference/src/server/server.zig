@@ -29729,6 +29729,19 @@ pub const Node = struct {
         var writer: std.Io.Writer.Allocating = .init(ctx.allocator);
         defer writer.deinit();
 
+        if (ctx.serving_listener) |listener| {
+            const http = listener.runtimeStats();
+            try appendPromMetric(&writer.writer, "antfly_http_connection_limit", "gauge", "Maximum concurrent public HTTP connections", http.max_connections);
+            try appendPromMetric(&writer.writer, "antfly_http_request_task_limit", "gauge", "Maximum concurrent public HTTP handlers", listener.config.max_request_tasks);
+            try appendPromMetric(&writer.writer, "antfly_http_peak_active_connections", "gauge", "Peak concurrent HTTP connections since listener startup", http.peak_active_connections);
+            try appendPromMetric(&writer.writer, "antfly_http_peak_active_requests", "gauge", "Peak concurrent HTTP requests since listener startup", http.peak_active_requests);
+            try appendPromMetric(&writer.writer, "antfly_http_accept_errors_total", "counter", "Public HTTP listener accept failures", http.accept_errors_total);
+            try appendPromMetric(&writer.writer, "antfly_http_connection_dispatch_rejections_total", "counter", "Accepted public HTTP connections closed because concurrent execution was unavailable", http.connection_dispatch_rejections_total);
+            try appendPromMetric(&writer.writer, "antfly_http_request_dispatch_rejections_total", "counter", "HTTP requests rejected before application execution because listener or runtime request capacity was unavailable", http.request_dispatch_rejections_total);
+            try appendPromMetric(&writer.writer, "antfly_http_h2_stream_dispatch_rejections_total", "counter", "HTTP/2 streams reset before application execution because bounded handler execution was unavailable", http.h2_stream_dispatch_rejections_total);
+            try appendPromMetric(&writer.writer, "antfly_http_body_buffer_rejected_total", "counter", "HTTP request bodies rejected by aggregate memory admission", http.body_buffer_rejected_total);
+        }
+
         // Pin model lifetimes while load_lock is held, then read lazy-session
         // counters only after releasing it. Optional-session loading takes the
         // inverse embedding-session -> load-lock path under admission pressure.
@@ -52302,8 +52315,12 @@ test "LightOnOCR3 mixed decoder envelope admits the prefill and physical decode 
     var grouped = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64, .packed_mixed = true, .max_prefill_batch_items = 2 };
     try grouped.add(cfg, 432, 256, decoder, .{});
     try std.testing.expectEqualDeep(mixed.amounts, grouped.amounts);
-    const grouped_required = required + 2 * decoder.backend_scratch_bytes + 64 * cfg.vocab_size * @sizeOf(f32);
-    try std.testing.expectEqual(grouped_required, try grouped.decoder_workspace.requiredBytes(2));
+    const grouped_working = 4 * decoder.backend_scratch_bytes;
+    const logits_bytes = @as(usize, cfg.vocab_size) * @sizeOf(f32);
+    try std.testing.expectEqual(grouped_working + 2 * logits_bytes, try grouped.decoder_workspace.requiredBytes(2));
+    const row = try std.math.divCeil(usize, 2 * decoder.backend_scratch_bytes, 432);
+    const grouped_required = grouped_working + 62 * row + 64 * logits_bytes;
+    try std.testing.expectEqual(grouped_required, try grouped.decoder_workspace.requiredBytes(64));
     try std.testing.expect(grouped.decoder_backend_peak >= grouped_required);
     var invalid = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .decoder_rows = 64, .packed_mixed = true, .max_prefill_batch_items = 9 };
     try std.testing.expectError(error.ResourceLimitExceeded, invalid.add(cfg, 432, 256, decoder, .{}));
@@ -52325,7 +52342,7 @@ test "LightOnOCR3 chunk groups retain complete pages and admit both bounded work
             var grouped = Node.LightOnCohortMemory{ .share_decoder_scratch = true, .packed_mixed = true, .decoder_rows = 64, .max_prefill_batch_items = 4, .prefill_query_chunk_rows = chunk };
             try grouped.add(cfg, prompt, 256, decoder, vision);
             try std.testing.expectEqualDeep(whole.amounts, grouped.amounts);
-            const two_sets = bounded.scratch_bytes * 8 + try std.math.divCeil(usize, bounded.scratch_bytes * 2 * 63, rows);
+            const two_sets = bounded.scratch_bytes * 8 + try std.math.divCeil(usize, bounded.scratch_bytes * 2 * 60, rows);
             try std.testing.expect(grouped.decoder_backend_peak >= two_sets + 64 * 248320 * @sizeOf(f32));
             try std.testing.expect(grouped.decoder_backend_peak <= whole.decoder_backend_peak);
             const complete = try grouped.finish();

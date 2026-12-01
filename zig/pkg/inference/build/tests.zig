@@ -49,7 +49,7 @@ pub fn create(ctx: Context) Suite {
     // bytes. 12,032 MiB retains 10% headroom rounded up to 128 MiB.
     // The broad ARM Linux CUDA suite peaked at 26,424,184,832 bytes.
     // 28 GiB covers that measurement with at least 10% headroom. Other CUDA
-    // hosts retain 24 GiB; Metal retains its measured 20 GiB reservation.
+    // hosts retain 24 GiB. The native Metal configurations are refined below.
     // These bounds schedule compiler memory, not model/runtime admission.
     // Incoming native aarch64 Linux document orchestration peaked at14.26 GB;
     // retain its16 GiB reservation alongside the larger measured GPU bounds.
@@ -72,13 +72,16 @@ pub fn create(ctx: Context) Suite {
     const existing_test_compile_max_rss: usize = if (b.graph.host.result.os.tag == .linux and b.graph.host.result.cpu.arch == .aarch64 and ctx.target.result.os.tag == .linux and ctx.target.result.cpu.arch == .aarch64 and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt) @as(usize, if (ctx.optimize == .safe) 24 else 16) * 1024 * 1024 * 1024 else if (native_cpu_macos) @as(usize, if (ctx.optimize == .debug) 12_672 else 12_032) * 1024 * 1024 else @as(usize, if (cuda_arm_linux) 28 else if (ctx.backend.enable_cuda) 24 else if (ctx.target.result.os.tag == .macos and ctx.backend.enable_metal) 20 else 9) * 1024 * 1024 * 1024;
     // Native Apple Silicon Metal ReleaseFast with runtime filtering compiles
     // the full suite. Its unstripped compiler peaked at 30,041,653,248 bytes.
-    const measured_metal_runtime_filter = ctx.runtime_test_filter and !ctx.strip and ctx.optimize == .fast and
+    const native_fast_metal = !ctx.strip and ctx.optimize == .fast and
         b.graph.host.result.os.tag == .macos and b.graph.host.result.cpu.arch == .aarch64 and
         ctx.target.result.os.tag == .macos and ctx.target.result.cpu.arch == .aarch64 and
         ctx.backend.enable_metal and !ctx.backend.enable_cuda and !ctx.backend.enable_pjrt;
     const existing_test_compile_memory_mb = existing_test_compile_max_rss / (1024 * 1024);
-    const default_test_compile_memory_mb: usize = if (measured_metal_runtime_filter)
+    const default_test_compile_memory_mb: usize = if (native_fast_metal and ctx.runtime_test_filter)
         32 * 1024
+    else if (native_fast_metal and main_test_filters.len != 0)
+        // The compiled-filter GPU ownership suite peaked at 22,337,601,536 bytes.
+        24 * 1024
     else if (measured_cuda_pjrt_arm_linux) |profile|
         profile.testMiB(selected_test_filters.len, ctx.runtime_test_filter) orelse existing_test_compile_memory_mb
     else

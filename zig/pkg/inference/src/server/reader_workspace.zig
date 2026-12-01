@@ -14,32 +14,61 @@
 // limitations under the License.
 
 const std = @import("std");
+const EagerGemmRows = @import("../ops/cuda/recurrent_device_policy.zig").EagerGemmRows;
 
 /// Retain two stream-ordered working sets, but only for pages that can actually
 /// join the admitted cohort. The epoch owns the resulting high-water lease;
 /// departing pages never shrink it while queued work or cached buffers exist.
 pub const Decoder = struct {
     per_item: usize = 0,
-    mixed_decode: usize = 0,
+    decode_row_bytes: usize = 0,
+    packed_mixed: bool = false,
+    // Nonzero only for the optional eager CUDA padded BF16 GEMM. A partially
+    // consumed prefix can reach a bucket even if its original prompt was long.
+    bucket_query_rows: usize = 0,
+    // Bytes for one physical vocabulary row.
     head: usize = 0,
     max_items: usize = 1,
+    max_decode_rows: usize = 1,
 
-    pub fn forPrefill(working_bytes: usize, working_rows: usize, decode_peers: usize, head_bytes: usize, max_items: usize) !Decoder {
+    pub fn forPrefill(working_bytes: usize, working_rows: usize, max_decode_rows: usize, logits_bytes: usize, max_items: usize, packed_mixed: bool, bucket_gemm: bool) !Decoder {
         const per_item = try std.math.mul(usize, 2, working_bytes);
-        // All prefills in a mixed submission share the same one-token decode
-        // peers. Charge the full per-row allowance for both working sets once.
-        const mixed_decode = if (decode_peers != 0)
-            try std.math.divCeil(usize, try std.math.mul(usize, per_item, decode_peers), working_rows)
+        const row_bytes = if (max_decode_rows > 1 or bucket_gemm)
+            try std.math.divCeil(usize, per_item, @max(1, working_rows))
         else
             0;
-        return .{ .per_item = per_item, .mixed_decode = mixed_decode, .head = head_bytes, .max_items = max_items };
+        return .{
+            .per_item = per_item,
+            .decode_row_bytes = row_bytes,
+            .packed_mixed = packed_mixed,
+            .bucket_query_rows = if (bucket_gemm) @max(1, working_rows) else 0,
+            .head = logits_bytes,
+            .max_items = max_items,
+            .max_decode_rows = max_decode_rows,
+        };
     }
 
     pub fn requiredBytes(self: Decoder, active_pages: usize) !usize {
-        if (active_pages == 0 or self.max_items == 0) return error.ResourceLimitExceeded;
+        if (active_pages == 0 or self.max_items == 0 or self.max_decode_rows == 0) return error.ResourceLimitExceeded;
         const items = @min(active_pages, self.max_items);
-        const working = try std.math.add(usize, try std.math.mul(usize, self.per_item, items), self.mixed_decode);
-        return std.math.add(usize, working, self.head);
+        const decode_rows = @min(active_pages, self.max_decode_rows);
+        // One claim per page. Replacing a prefix by one decode row never
+        // increases its working bytes, so the peak uses every eligible prefix.
+        const peers = if (self.packed_mixed) decode_rows -| items else 0;
+        const prefix_bytes = try std.math.mul(usize, self.per_item, items);
+        const mixed_bytes = try std.math.add(usize, prefix_bytes, try std.math.mul(usize, self.decode_row_bytes, peers));
+        const decode_bytes = try std.math.mul(usize, self.decode_row_bytes, decode_rows);
+        var working = @max(mixed_bytes, decode_bytes);
+        const head_rows = if (self.bucket_query_rows != 0) blk: {
+            // Dense heads emit one row per selected page, even when projections
+            // use a longer packed prefix. Their backing buffer uses the eager
+            // physical GEMM width. Graph and fused heads may use fewer bytes.
+            const query_limit = @max(decode_rows, items *| self.bucket_query_rows +| peers);
+            const pad = EagerGemmRows.maxPadding(query_limit);
+            working = try std.math.add(usize, working, try std.math.mul(usize, self.decode_row_bytes, pad));
+            break :blk EagerGemmRows.physical(decode_rows);
+        } else decode_rows;
+        return std.math.add(usize, working, try std.math.mul(usize, self.head, head_rows));
     }
 
     pub fn peak(self: Decoder, active_pages: usize) !usize {
@@ -50,8 +79,16 @@ pub const Decoder = struct {
     }
 
     pub fn merge(self: Decoder, next: Decoder) !Decoder {
-        if (self.max_items != next.max_items) return error.InvalidBatchDecodeState;
-        return .{ .per_item = @max(self.per_item, next.per_item), .mixed_decode = @max(self.mixed_decode, next.mixed_decode), .head = @max(self.head, next.head), .max_items = self.max_items };
+        if (self.max_items != next.max_items or self.max_decode_rows != next.max_decode_rows) return error.InvalidBatchDecodeState;
+        return .{
+            .per_item = @max(self.per_item, next.per_item),
+            .decode_row_bytes = @max(self.decode_row_bytes, next.decode_row_bytes),
+            .packed_mixed = self.packed_mixed or next.packed_mixed,
+            .bucket_query_rows = @max(self.bucket_query_rows, next.bucket_query_rows),
+            .head = @max(self.head, next.head),
+            .max_items = self.max_items,
+            .max_decode_rows = self.max_decode_rows,
+        };
     }
 };
 
@@ -70,11 +107,37 @@ test "reader workspace grows with available cohort and preserves both queued set
     try std.testing.expectEqual(@as(usize, 2 * 123), try batchPeak(123, 2, 8));
     try std.testing.expectError(error.Overflow, (Decoder{ .per_item = std.math.maxInt(usize), .max_items = 4 }).peak(4));
 
-    const short = try Decoder.forPrefill(129, 2, 3, 48, 4);
-    const long = try Decoder.forPrefill(240, 8, 3, 64, 4);
+    const short = try Decoder.forPrefill(129, 2, 4, 12, 4, true, false);
+    const long = try Decoder.forPrefill(240, 8, 4, 16, 4, true, false);
     const mixed = try short.merge(long);
-    try std.testing.expectEqual(@as(usize, 387), mixed.mixed_decode);
-    try std.testing.expectEqual(@as(usize, 931), try mixed.requiredBytes(1));
-    try std.testing.expectEqual(@as(usize, 2371), try mixed.requiredBytes(4));
+    try std.testing.expectEqual(@as(usize, 129), mixed.decode_row_bytes);
+    try std.testing.expectEqual(@as(usize, 496), try mixed.requiredBytes(1));
+    try std.testing.expectEqual(@as(usize, 992), try mixed.requiredBytes(2));
+    try std.testing.expectEqual(@as(usize, 1984), try mixed.requiredBytes(4));
     try std.testing.expectEqual(try mixed.requiredBytes(4), try mixed.requiredBytes(128));
+}
+
+test "reader admission funds one vocabulary row per live decoder page" {
+    const logits = 248320 * @sizeOf(f32);
+    const working = 16 * 1024 * 1024;
+    const width = 128;
+    const plan = try Decoder.forPrefill(working, 256, width, logits, 16, true, false);
+    try std.testing.expectEqual(2 * working + logits, try plan.requiredBytes(1));
+    const two = 4 * working + 2 * logits;
+    try std.testing.expectEqual(two, try plan.requiredBytes(2));
+    const full = 16 * 2 * working + width * logits + (width - 16) * 2 * working / 256;
+    try std.testing.expectEqual(full, try plan.requiredBytes(width));
+    try std.testing.expectEqual(full, try plan.requiredBytes(256));
+}
+
+test "eager decoder admission covers bucketed heads and partial packed projections" {
+    const plan = try Decoder.forPrefill(120, 3, 17, 1000, 2, true, true);
+    // One 3-row prefix can execute a 4-row projection. Its head is a singleton.
+    try std.testing.expectEqual(@as(usize, 240 + 80 + 1000), try plan.requiredBytes(1));
+    // Two prefixes and one decode peer can submit 7 query rows.
+    // A 5-row command may pad three rows. The 3-page head pads to four.
+    try std.testing.expectEqual(@as(usize, 480 + 80 + 240 + 4000), try plan.requiredBytes(3));
+    // Neither physical allocation is capped at the 17 logical decode lanes.
+    // Packed commands can have 21 query rows, with up to 15 rows' padding.
+    try std.testing.expectEqual(@as(usize, 480 + 1200 + 1200 + 32000), try plan.requiredBytes(17));
 }

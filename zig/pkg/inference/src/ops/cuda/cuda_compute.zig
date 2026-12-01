@@ -9157,7 +9157,7 @@ pub const CudaCompute = struct {
             .lighton_attention_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_ATTENTION", profile == .lightonocr3 and @import("paged_attention_bf16.zig").packetSupported(ctx.info.compute_major, ctx.info.driver_version)),
             .lighton_attention_chunk128 = if (platform.env.getenv("ANTFLY_CUDA_ENABLE_LIGHTON_ATTENTION_CHUNK128") != null) platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_ATTENTION_CHUNK128") else null,
             .lighton_batched_kv_write_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_KV_WRITE", profile == .lightonocr3 and @import("paged_attention_bf16.zig").packetSupported(ctx.info.compute_major, ctx.info.driver_version)),
-            .lighton_gemm_bucket_rows = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_GEMM_BUCKET_ROWS"),
+            .lighton_gemm_bucket_rows = @import("recurrent_device_policy.zig").EagerGemmRows.enabled(),
             .lighton_fused_head_disabled = platform.env.getenvBool("ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD"),
             .lighton_bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .lighton_bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
@@ -17100,11 +17100,9 @@ fn tryCublasLtBf16InputGradient(
 
 fn lightOnGemmPhysicalRows(self: *const CudaCompute, rows: usize) usize {
     if (!self.lighton_gemm_bucket_rows or self.capability_profile != .lightonocr3 or
-        rows < 2 or rows > 64 or self.bounded_decode_graph.active or
+        self.bounded_decode_graph.active or
         self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return rows;
-    var bucket: usize = 2;
-    while (bucket < rows) bucket *= 2;
-    return bucket;
+    return @import("recurrent_device_policy.zig").EagerGemmRows.physical(rows);
 }
 
 fn lightOnLinearOutputBytes(self: *const CudaCompute, weight: *const CudaTensor, rows: usize, out_dim: usize) !usize {
@@ -51951,9 +51949,8 @@ const PreparedCudaProjection = struct {
         if (p.family == .vendor_bf16 or p.family == .vendor_f16) {
             if (p.family == .vendor_bf16) {
                 p.physical_rows = g.rows;
-                if (descriptor.operation == .linear and !g.bias and isBf16Weight(weight) and g.width % 2 == 0 and self.lighton_gemm_bucket_rows and self.capability_profile == .lightonocr3 and g.rows >= 2 and g.rows <= 64) {
-                    p.physical_rows = 2;
-                    while (p.physical_rows < g.rows) p.physical_rows *= 2;
+                if (descriptor.operation == .linear and !g.bias and isBf16Weight(weight) and g.width % 2 == 0 and self.lighton_gemm_bucket_rows and self.capability_profile == .lightonocr3) {
+                    p.physical_rows = @import("recurrent_device_policy.zig").EagerGemmRows.physical(g.rows);
                 }
                 p.tuning = self.cublaslt_bf16_tuning_profile.tuningForRows(p.physical_rows);
                 p.fused_bias = g.bias and isBf16Weight(weight) and self.capability_profile == .lightonocr3 and self.lighton_fused_vision_qkv_enabled and (g.width == 768 or g.width == 1024) and (g.columns == g.width or g.columns == 3 * g.width) and g.rows >= 256 and g.rows <= 65536 and self.cublaslt_bf16_tuning_profile == .off;
