@@ -184,12 +184,17 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             limits: runtime.tier.memory.Limits,
             physical_rows_limit: usize,
             epoch_page_limit: usize = 64,
+            packed_host_plan: ?@import("../execution/packed_host_loan.zig").PagePlan = null,
             cuda_batch_enabled: bool = false,
             decoder_peak: usize = 0,
             decoder_workspace: ?@import("reader_workspace.zig").Decoder = null,
             cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = null,
             metal_vision_bank_bytes: ?usize = null,
             vision_publication_bytes: usize = 0,
+            // The PAGE keeps its rendered prompt and tokenizer buffers in a
+            // separately charged CPU allocator through generation.
+            prompt_host_bytes: usize = 0,
+            tokenizer_host_bytes: usize = 0,
             denied_refill: reader_execution_pool.Refill = .none,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
@@ -274,15 +279,20 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     try @import("../ops/metal_compute.zig").MetalCompute.ReaderEpochPark.metadataBytes()
                 else
                     0 else 0;
+                // KV, custody and the retained CPU prompt own direct leases
+                // outside the generation sub-ledger. A PAGE needs them all.
+                const direct = runtime.tier.memory.Residency.fromAmounts(.gpu, .{
+                    .host_weight_bytes = @import("../execution/architecture_session.zig").readerPageHostSourceResidency(self.model.session).required,
+                    .host_scratch_bytes = custody,
+                    .backend_kv_bytes = bank_bytes orelse 0,
+                });
                 try self.node.model_manager.validateGenerationResources(&.{.{
                     .session = self.model.session,
                     .resources = .{
                         .backend_class = .gpu,
                         .limits = self.limits,
                         .amounts = amounts,
-                        // The physical KV bank and custody metadata own direct
-                        // controller leases outside the generation sub-ledger.
-                        .required_residency = .fromAmounts(.gpu, .{ .host_weight_bytes = @import("../execution/architecture_session.zig").readerPageHostSourceResidency(self.model.session).required, .host_scratch_bytes = custody, .backend_kv_bytes = bank_bytes orelse 0 }),
+                        .required_residency = try direct.merge(.fromAmounts(.cpu, .{ .host_scratch_bytes = self.prompt_host_bytes, .host_weight_bytes = self.tokenizer_host_bytes })),
                         .failure = failure,
                     },
                 }});
@@ -591,7 +601,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             if (factory.created_context != ctx) return null;
             const page = factory.creator_page orelse return null;
             const lease = ctx.creator_admission orelse return error.CreatorAdmissionAlreadyConsumed;
-            if (ctx.model != factory.model or page.peak != peak or page.host_peak != host_peak or !std.meta.eql(ctx.pageAmounts(factory, page.amounts), amounts)) return error.InvalidCreatorAdmissionHandoff;
+            if (ctx.model != factory.model or page.peak != peak or page.host_peak != host_peak or !std.meta.eql(lease.packed_host_plan, factory.packed_host_plan) or !std.meta.eql(ctx.pageAmounts(factory, page.amounts), amounts)) return error.InvalidCreatorAdmissionHandoff;
             platform.sync.lockYielding(&ctx.controls_mutex);
             defer ctx.controls_mutex.unlock();
             const prepaid = ctx.pending_creator_plan orelse return error.InvalidCreatorAdmissionHandoff;
@@ -1134,6 +1144,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
         /// move through creator adoption and final retirement as one value.
         pub const PageFunding = struct {
             primary: model_manager_mod.GenerationAdmissionLease = .{},
+            packed_host_plan: ?@import("../execution/packed_host_loan.zig").PagePlan = null,
             publication: ?@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
 
             pub fn release(self: *@This()) void {
@@ -1154,6 +1165,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             execution_id: u64,
             funding: PageFunding,
             state: State = .empty,
+            packed_host_bound: bool = false,
             origin: ?@import("../execution/retirement_sink.zig").SealWitness = null,
             dense_ffn: if (build_options.enable_cuda) ?@import("../execution/architecture_session.zig").PreparedComputeAdmission.DenseFfnPreparation else ?void = null,
 
@@ -1218,6 +1230,20 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 return preparation.readerProfileSnapshot(ctx.model.session, &ctx.cohort_waiter, cb, roots, actual);
             }
 
+            pub fn bindPackedHost(self: *PageLease, state: *generation.NativeDecodeState, request: u64) !void {
+                const plan = self.funding.packed_host_plan orelse return;
+                const ctx = self.ctx orelse return error.PageLeaseConsumed;
+                const session = ctx.model.session;
+                const policy = session.run_admission orelse return;
+                const model = session.model_lifetime orelse return;
+                const cb = ctx.cb orelse return;
+                const lease = if (self.funding.primary.resources) |*resource| resource else return;
+                if (self.state != .active or self.packed_host_bound or state.packed_host_credit != null) return error.InvalidPreparedComputePhase;
+                if (request == 0 or cb.kind() != .metal or lease.controller != policy.controller or lease.amounts.host_scratch_bytes < plan.bytes) return;
+                self.packed_host_bound = true;
+                state.packed_host_credit = .{ .state = state, .request = request, .gate = &ctx.step_mutex, .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .model = model, .lease = lease, .plan = plan };
+            }
+
             pub fn beginState(self: *PageLease) void {
                 std.debug.assert(self.ctx != null and self.state == .empty);
                 self.state = .active;
@@ -1237,6 +1263,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     ctx.recurrent_cache_pages += 1;
                     for (cache.layers) |layer| ctx.host_recurrent_bytes_total +|= (layer.conv.len + layer.recurrent.len) * @sizeOf(f32);
                 }
+                state.packed_host_credit = null;
                 try state.deinitWithCleanup(current);
                 try self.noteStateRetired(current);
                 ctx.completed += 1;
@@ -1338,7 +1365,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return ctx.admitPageInternal(factory, index, peak, host_peak, amounts, false);
         }
         fn acquirePageOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
-            var funding = PageFunding{ .primary = try ctx.acquirePrimaryOutside(factory, amounts, unpublished) };
+            var funding = PageFunding{ .primary = try ctx.acquirePrimaryOutside(factory, amounts, unpublished), .packed_host_plan = factory.packed_host_plan };
             errdefer funding.release();
             if (factory.vision_publication_bytes != 0) {
                 const primary = if (funding.primary.resources) |*value| value else return error.MissingPrimaryAdmission;
@@ -2238,6 +2265,16 @@ test "reader rejects a composite scratch floor before its first reserve and retr
     factory.limits = .{ .scratch_limit_bytes = 100 };
     factory.decoder_peak = 0;
     factory.creator_page = .{ .amounts = .{ .host_scratch_bytes = 60 }, .peak = null, .host_peak = 0 };
+    // The tokenizer's retained prompt is independently admitted on the CPU.
+    // It survives the entire model invocation and must appear in the solo
+    // floor without creating a second controller lease.
+    factory.prompt_host_bytes = 41;
+    try std.testing.expectError(error.ResourceLimitExceeded, factory.validateSolo(null));
+    try std.testing.expectEqual(@as(usize, 101), failure.snapshot().?.requested_bytes);
+    factory.prompt_host_bytes = 40;
+    try factory.validateSolo(null);
+    try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, controller.snapshot());
+    factory.prompt_host_bytes = 0;
     var peer = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 41 }, false);
     defer peer.release();
     try factory.validateSolo(null);

@@ -75,6 +75,8 @@ const SelectionQueryEntry = struct {
 };
 
 pub const NativeDecodeState = struct {
+    /// Synchronous borrow from this PAGE's primary host admission.
+    packed_host_credit: ?@import("packed_host_loan.zig").PageCredit = null,
     /// Synchronous borrow; the actual request/PAGE retires banks after state.
     dense_ffn_program: ?*@import("../ops/cuda/cuda_compute.zig").CudaCompute.DenseFfnProgram = null,
     /// Borrowed through claimed-step drain and publication.

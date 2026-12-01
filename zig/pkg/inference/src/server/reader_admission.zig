@@ -50,6 +50,32 @@ test "Metal PAGE temporal projection retains only its own reusable preprocessing
     try std.testing.expect(PatchProjectionAllowance.forPage(.{ .host_scratch_bytes = 64 }, .{}).workingLimit(1, 1) == null);
 }
 
+test "Metal reader packed host floor reuses only the retired input preprocessing allowance" {
+    const Hooks = struct {
+        fn cudaLightOnBatchProfileEnabled() bool {
+            return false;
+        }
+    };
+    const Memory = CohortMemory(Hooks);
+    const cfg = try gpt_model_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config-4b.json"));
+    const decoder = runtime.tier.memory.AdmissionAmounts{ .backend_scratch_bytes = try runtime.tier.memory.gptRecurrentBackendStateBytes(.metal, cfg) };
+    const packet = try @import("../execution/packed_host_loan.zig").PagePlan.init(4029, cfg.vocab_size);
+    for ([_]usize{ 0, packet.bytes / 2, packet.bytes, packet.bytes + 4096 }) |reusable| {
+        const vision = runtime.tier.memory.AdmissionAmounts{ .host_scratch_bytes = reusable + 993_280 };
+        const frame = qwen3vl_projector.FrameWorkspace{ .host_preprocessing_bytes = reusable };
+        var ordinary: Memory = .{};
+        var packet_memory: Memory = .{ .packed_mixed = true };
+        try ordinary.addVisionFrames(cfg, 4029, 2048, decoder, vision, frame, 1);
+        try packet_memory.addVisionFrames(cfg, 4029, 2048, decoder, vision, frame, 1);
+        try std.testing.expectEqual(ordinary.amounts.host_scratch_bytes + (packet.bytes -| reusable), packet_memory.amounts.host_scratch_bytes);
+        try std.testing.expectEqual(packet.bytes, packet_memory.packed_host_plan.?.bytes);
+        // Adding a second PAGE retains both independent working sets.
+        const one = packet_memory.amounts.host_scratch_bytes;
+        try packet_memory.addVisionFrames(cfg, 4029, 2048, decoder, vision, frame, 1);
+        try std.testing.expectEqual(2 * one, packet_memory.amounts.host_scratch_bytes);
+    }
+}
+
 /// Cohort peak and per-page accounting share the same immutable geometry.
 pub fn CohortMemory(comptime Hooks: type) type {
     return struct {
@@ -63,6 +89,7 @@ pub fn CohortMemory(comptime Hooks: type) type {
         packed_mixed: bool = false,
         prefill_query_chunk_rows: usize = 0,
         decoder_backend_peak: usize = 0,
+        packed_host_plan: ?@import("../execution/packed_host_loan.zig").PagePlan = null,
         decoder_workspace: @import("reader_workspace.zig").Decoder = .{},
 
         pub fn product(values: []const usize) !usize {
@@ -83,6 +110,18 @@ pub fn CohortMemory(comptime Hooks: type) type {
                 error.Overflow => error.ResourceLimitExceeded,
                 else => err,
             };
+            if (self.backend == .metal and self.packed_mixed and cfg.hasQwen35VisionArchitectureContract()) {
+                const rows = if (self.prefill_query_chunk_rows == 0) prompt_tokens else @min(prompt_tokens, self.prefill_query_chunk_rows);
+                const plan = @import("../execution/packed_host_loan.zig").PagePlan.init(rows, cfg.vocab_size) catch |err| return switch (err) {
+                    error.Overflow => error.ResourceLimitExceeded,
+                    else => err,
+                };
+                // The input codec, resampler and packed pixels have retired
+                // before this PAGE can dispatch a decoder packet. Projected
+                // outputs, positions, and other pages keep their own funding.
+                next.amounts.host_scratch_bytes = std.math.add(usize, next.amounts.host_scratch_bytes, plan.bytes -| frame.host_preprocessing_bytes) catch return error.ResourceLimitExceeded;
+                next.packed_host_plan = plan;
+            }
             self.* = next;
         }
         fn addPage(self: *@This(), cfg: gpt_model_mod.Config, prompt_tokens: usize, output_tokens: usize, decoder: runtime.tier.memory.AdmissionAmounts, vision: runtime.tier.memory.AdmissionAmounts, repeated_host: usize) !void {

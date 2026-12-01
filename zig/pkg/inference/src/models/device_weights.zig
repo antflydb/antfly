@@ -856,7 +856,7 @@ fn prepareMetalReaderPageSources(
     entries = weights.iterator();
     while (entries.next()) |row| {
         const entry = row.value_ptr;
-        if (can_share and reader.pageWeight(cfg, entry.tensor_ref.name) == .projection and
+        if (can_share and reader.pageWeight(cfg, entry.tensor_ref.name) == .shared_matrix and
             entry.host_loaded == null and entry.quantized_storage == null and cache.canFitAdditional(.backend, entry.tensor_ref.byte_len))
         {
             if (try gpu_hosted_store_mod.prepareSharedBf16Projection(store, entry)) {

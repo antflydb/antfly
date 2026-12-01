@@ -4142,7 +4142,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 table_offset = device.deviceByteOffset();
                 break :table false;
             }
-            key = embeddingTableIdentity(t) orelse {
+            const identity = embeddingTableIdentity(t) orelse {
                 // Borrowed tables have no persistent cache identity. A scoped
                 // device copy is safe even if the next request changes bytes.
                 if (t.integer_storage or (t.native_dense_bytes != null and t.native_dense_dtype != .bf16) or bufElemCount(t) != table_count) return gridUnavailable("table_storage");
@@ -4154,11 +4154,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             };
             if (t.native_dense_bytes) |bytes| {
                 if (t.native_dense_dtype != .bf16 or bytes.len != table_count * @sizeOf(u16)) return gridUnavailable("compact_table_layout");
+                if (try sharedBf16Projection(t, bytes)) |handle| {
+                    // The model owns this immutable BF16 table. The grid
+                    // dispatch retains its buffer through command completion.
+                    table_handle = handle;
+                    break :table true;
+                }
+                key = identity;
                 const map = if (t.native_dense_bytes_owned) null else self.modelEmbeddingMap(t.native_dense_mmap_source_bytes);
                 if (!metal_runtime_mod.prepareNative16Table(true, runtime, bytes, map, bytes.len, table_rows, dim, key, .canonical_file_mapping)) return gridUnavailable("compact_table_preparation");
                 break :table true;
             }
             // Eager checkpoint loaders may expose an immutable F32 host table.
+            key = identity;
             const data = if (t.metal_tensor) |mt| blk: {
                 if (mt.isDevice() or mt.dtype != .f32 or mt.elemCount() != table_count) return gridUnavailable("host_table_layout");
                 break :blk mt.data;
@@ -64672,6 +64680,11 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     store.tensor_store = source;
     defer store.lazy_weights.deinit(a);
     try store.lazy_weights.put(a, "projection.weight", .{ .tensor_ref = .{ .name = "projection.weight", .byte_len = bytes } });
+    // A second lookup follows the unpromoted checkpoint path selected when
+    // bounded shared allocation is unavailable. Both use the same input bytes.
+    try store.lazy_weights.put(a, "ordinary.position", .{ .tensor_ref = .{ .name = "projection.weight", .byte_len = bytes } });
+    const ordinary_entry = store.lazy_weights.getPtr("ordinary.position").?;
+    defer if (ordinary_entry.host_loaded) |*loaded| loaded.deinit();
     const entry = store.lazy_weights.getPtr("projection.weight").?;
     try std.testing.expect(try gpu_hosted_store_mod.prepareSharedBf16Projection(source, entry));
     var value_live = true;
@@ -64693,6 +64706,27 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     var weight_live = true;
     defer if (weight_live) cb.free(weight);
     const shared = (try MetalCompute.sharedBf16Projection(MetalCompute.toBuf(weight), entry.host_loaded.?.tensor.data)).?;
+    const Grid = struct {
+        fn coord(i: usize, size: usize, source_side: usize) f32 {
+            return @as(f32, @floatFromInt(i * (source_side - 1))) / @as(f32, @floatFromInt(size - 1));
+        }
+    };
+    const inputs: [9 * dim]f32 = @splat(-0.25);
+    const x = try cb.ensureDeviceResidentOwned(try cb.fromFloat32Shape(&inputs, &.{ 9, dim }));
+    var x_live = true;
+    defer if (x_live) cb.free(x);
+    const positioned = (try MetalCompute.addInterpolatedGrid(&cb, x, weight, 3, 3, 1, 16, dim, Grid.coord)) orelse return error.MissingGridInterpolation;
+    defer cb.free(positioned);
+    const original = try cb.getWeight("ordinary.position");
+    const fallback = original_grid: {
+        defer cb.free(original);
+        break :original_grid (try MetalCompute.addInterpolatedGrid(&cb, x, original, 3, 3, 1, 16, dim, Grid.coord)) orelse return error.MissingGridInterpolation;
+    };
+    defer cb.free(fallback);
+    cb.free(x);
+    x_live = false;
+    try std.testing.expectEqual(bytes, ordinary_entry.loaded_bytes);
+    try std.testing.expectEqual(@as(usize, 0), entry.loaded_bytes);
     const bias_data: [dim]f32 = @splat(0);
     const bias = try cb.fromFloat32Shape(&bias_data, &.{dim});
     defer cb.free(bias);
@@ -64732,6 +64766,28 @@ test "Metal checkpoint BF16 projection shares one model allocation across CPU ha
     entry.host_loaded.?.deinit();
     entry.host_loaded = null;
     value_live = false;
+    const result = try cb.toFloat32(positioned, a);
+    defer a.free(result);
+    const old = try cb.toFloat32(fallback, a);
+    defer a.free(old);
+    try std.testing.expectEqualSlices(f32, old, result);
+    // The 16x16 position grid stores an identity row for each coordinate.
+    // The centre of a 3x3 output is the mean of four adjacent table rows.
+    for (0..3) |y| for (0..3) |xpos| {
+        const y0: usize = y * 15 / 2;
+        const x0: usize = xpos * 15 / 2;
+        const ny: usize = if (y == 1) 2 else 1;
+        const nx: usize = if (xpos == 1) 2 else 1;
+        for (result[(y * 3 + xpos) * dim ..][0..dim], 0..) |value, col| {
+            const ry = col / 16;
+            const rx = col % 16;
+            const offset: f32 = if (ry >= y0 and ry < y0 + ny and rx >= x0 and rx < x0 + nx)
+                1 / @as(f32, @floatFromInt(nx * ny))
+            else
+                0;
+            try std.testing.expectEqual(-0.25 + offset, value);
+        }
+    };
     {
         var destination = try MetalTensor.deviceAllocateWithAllocator(a, runtime, dim * @sizeOf(f32), .private, &.{ 1, dim });
         defer destination.deinit();

@@ -934,19 +934,40 @@ const AdmissionPlan = struct {
         return plan;
     }
 
-    fn validateDomains(self: *const AdmissionPlan, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
+    fn validateDomains(self: *const AdmissionPlan, controller: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         for (0..backend_class_count) |index| {
             if (!self.active_backends[index]) continue;
             if (self.required.by_backend[index].firstLimitExceeded(self.limits_by_backend[index]) catch return error.ResourceLimitExceeded) |exceeded| {
-                failure.* = exceeded;
+                const detail = try self.domainFailureDetail(controller, exceeded);
+                failure.* = detail;
                 for (requests) |request| {
                     if (backendClassIndex(request.backend_class) == index) {
-                        if (request.limit_exceeded) |out| out.* = exceeded;
+                        if (request.limit_exceeded) |out| out.* = detail;
                     }
                 }
                 return error.ResourceLimitExceeded;
             }
         }
+    }
+
+    // One operator cap can apply both to a backend and to the whole process.
+    // Report all required residency for that cap even when the backend alone
+    // already exceeds it. A separately configured backend cap keeps its scope.
+    fn domainFailureDetail(self: *const AdmissionPlan, controller: *AdmissionController, domain: AdmissionAmounts.LimitExceeded) !AdmissionAmounts.LimitExceeded {
+        if (domain.limit == .backend) return domain;
+        const shared = controller.sharedLimitsSnapshot();
+        const single: Limits = switch (domain.limit) {
+            .host => .{ .host_limit_bytes = shared.host_limit_bytes },
+            .combined => .{ .combined_limit_bytes = shared.unified_limit_bytes },
+            .scratch => .{ .scratch_limit_bytes = shared.scratch_limit_bytes },
+            .kv => .{ .kv_limit_bytes = shared.kv_limit_bytes },
+            .backend => unreachable,
+        };
+        const total = self.required.total() catch return error.ResourceLimitExceeded;
+        if (total.firstLimitExceeded(single) catch return error.ResourceLimitExceeded) |aggregate| {
+            if (aggregate.limit_bytes == domain.limit_bytes) return aggregate;
+        }
+        return domain;
     }
 
     fn validateShared(self: *const AdmissionPlan, requests: []const AdmissionRequest, shared: SharedAdmissionLimits, failure: *?AdmissionAmounts.LimitExceeded) !void {
@@ -1769,7 +1790,7 @@ pub const AdmissionController = struct {
 
     fn validateRequestPlan(self: *AdmissionController, requests: []const AdmissionRequest, failure: *?AdmissionAmounts.LimitExceeded) !void {
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(requests, failure);
+        try plan.validateDomains(self, requests, failure);
         try plan.validateShared(requests, self.sharedLimitsSnapshot(), failure);
     }
 
@@ -1804,7 +1825,7 @@ pub const AdmissionController = struct {
     ) !AdmissionLease {
         pressure.* = null;
         const plan = try AdmissionPlan.init(requests);
-        try plan.validateDomains(requests, failure);
+        try plan.validateDomains(self, requests, failure);
         const amounts_by_backend = plan.amounts_by_backend;
         const limits_by_backend = plan.limits_by_backend;
         const active_backends = plan.active_backends;
@@ -5120,6 +5141,67 @@ test "unified device and CPU bytes share one system-memory domain" {
         AdmissionAmounts{},
         controller.snapshotBackend(.cpu),
     );
+}
+
+test "coincident domain and shared caps report the whole operation even below the domain floor" {
+    if (@bitSizeOf(usize) < 64) return error.SkipZigTest;
+    // Dense 4B PAGE residency is split between its Metal request and CPU
+    // tokenizer. Raising the combined limit to the first reported minimum
+    // must not reveal another part of the same operation.
+    const device: usize = 14_262_240_676;
+    const tokenizer: usize = 216_670_646;
+    const total = device + tokenizer;
+    var controller = AdmissionController{};
+    var failure = AdmissionFailure{};
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    var request = AdmissionRequest{
+        .backend_class = .gpu,
+        .limits = .{},
+        .amounts = .{ .backend_scratch_bytes = device },
+        .required_residency = .fromAmounts(.cpu, .{ .host_weight_bytes = tokenizer }),
+        .failure = &failure,
+        .limit_exceeded = &detail,
+    };
+    for ([_]usize{ device - 1, device, total - 1 }) |cap| {
+        request.limits.combined_limit_bytes = cap;
+        controller.configureSharedLimits(.{ .unified_limit_bytes = cap });
+        const expected = AdmissionAmounts.LimitExceeded{ .limit = .combined, .requested_bytes = total, .limit_bytes = cap };
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(expected, failure.snapshot().?);
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.tryAcquireRequests(&.{request}, false));
+        try std.testing.expectEqual(expected, detail.?);
+        try std.testing.expectEqual(AdmissionAmounts{}, controller.snapshot());
+    }
+    controller.configureSharedLimits(.{ .unified_limit_bytes = total });
+    request.limits.combined_limit_bytes = device - 1;
+    try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{request}));
+    try std.testing.expectEqual(device, detail.?.requested_bytes);
+    request.limits.combined_limit_bytes = total;
+    try controller.validateRequests(&.{request});
+    var exact = try controller.tryAcquireRequests(&.{request}, false);
+    defer exact.release();
+}
+
+test "shared category diagnostics retain separately limited backend bytes" {
+    var controller = AdmissionController{};
+    controller.configureSharedLimits(.{ .host_limit_bytes = 10, .scratch_limit_bytes = 10, .kv_limit_bytes = 10 });
+    var detail: ?AdmissionAmounts.LimitExceeded = null;
+    for ([_]struct { limits: Limits, amounts: AdmissionAmounts, pinned: AdmissionAmounts, expected: usize }{
+        .{ .limits = .{ .host_limit_bytes = 10 }, .amounts = .{ .host_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 3 }, .expected = 14 },
+        .{ .limits = .{ .scratch_limit_bytes = 10 }, .amounts = .{ .backend_scratch_bytes = 11 }, .pinned = .{ .host_scratch_bytes = 4 }, .expected = 15 },
+        .{ .limits = .{ .kv_limit_bytes = 10 }, .amounts = .{ .backend_kv_bytes = 11 }, .pinned = .{ .host_kv_bytes = 5 }, .expected = 16 },
+        .{ .limits = .{ .backend_limit_bytes = 10 }, .amounts = .{ .backend_weight_bytes = 11 }, .pinned = .{ .host_weight_bytes = 10 }, .expected = 11 },
+    }) |case| {
+        try std.testing.expectError(error.ResourceLimitExceeded, controller.validateRequests(&.{.{
+            .backend_class = .gpu,
+            .amounts = case.amounts,
+            .limits = case.limits,
+            .required_residency = .fromAmounts(.cpu, case.pinned),
+            .limit_exceeded = &detail,
+        }}));
+        try std.testing.expectEqual(case.expected, detail.?.requested_bytes);
+    }
 }
 
 test "multi-domain admission is atomic and uses each domain limits" {

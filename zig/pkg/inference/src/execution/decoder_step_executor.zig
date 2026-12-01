@@ -1371,24 +1371,22 @@ pub const Executor = struct {
         }
         // The combined CPU logits and independent result copies coexist during
         // publication. Admit that complete lifetime before allocating metadata.
-        var gpu_choices = false;
-        if (comptime build_options.enable_metal) {
-            if (all_decode_greedy and prefill_count < claimed.len and !cb.decoderRuntimeHasActiveFrame())
-                gpu_choices = @import("../ops/metal_compute.zig").MetalCompute.reserveLightOnFrameArgmax(cb, claimed.len, cfg.vocab_size);
-        }
         var greedy_prefills: usize = 0;
         for (claimed) |item| if (item.phase == .prefill) {
             const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
             if (work.wants_greedy) greedy_prefills += 1;
         };
-        if (cuda_packed) gpu_choices = all_decode_greedy and (prefill_count < claimed.len or greedy_prefills > 0);
-        const prefix_logits_layout: PrefixLogitsLayout = if (cuda_packed and gpu_choices) .final_host_rows else .all_host_rows;
+        const has_device_choices = all_decode_greedy and (prefill_count < claimed.len or greedy_prefills != 0);
+        const gpu_choices = has_device_choices and (cuda_packed or (build_options.enable_metal and
+            !cb.decoderRuntimeHasActiveFrame() and
+            @import("../ops/metal_compute.zig").MetalCompute.reserveLightOnFrameArgmax(cb, claimed.len, cfg.vocab_size)));
+        const prefix_logits_layout: PrefixLogitsLayout = if (gpu_choices) .final_host_rows else .all_host_rows;
         var host_prefills: usize = 0;
         var active_heads: [packed_head_rows.capacity]bool = @splat(true);
         for (claimed, 0..) |item, index| if (item.phase == .prefill) {
             const work: *PendingPrefillBatchWork = @ptrCast(@alignCast(item.work_ptr));
             host_prefills += @intFromBool(prefillHasHostRow(work, prefix_logits_layout));
-            if (cuda_packed and gpu_choices) active_heads[index] = work.wants_last_logits;
+            if (gpu_choices) active_heads[index] = work.wants_last_logits;
         };
         const head_rows = try packed_head_rows.Plan.init(active_heads[0..claimed.len]);
         const needs_logits = scheduledStepNeedsLogits(claimed);
@@ -1425,9 +1423,24 @@ pub const Executor = struct {
             host_loan = try self.preparePackedHostLoan(host_bytes);
             try host_loan.?.validateBound(session, .{ .context = cb.ptr, .table = cb.vtable }, host_bytes, .{ .boundary = self.context.cleanupEpoch(), .operation = cb.operationToken() });
             self.packed_host_preparations +|= 1;
-        } else {
-            // Original unadmitted compatibility has no lease or callback.
-            // Non-CUDA callers keep their existing independently scoped path.
+        } else if (!covered: {
+            // Only the synchronized Reader worker can borrow PAGE credit.
+            // Its claim pins each distinct state through CPU publication and
+            // result teardown before the active execution scope unlocks.
+            if (cb.kind() != .metal or self.claimed_execution_scope == null) break :covered false;
+            const policy = session.run_admission orelse break :covered false;
+            const model = session.model_lifetime orelse break :covered false;
+            var funded: usize = 0;
+            for (mixed[0..claimed.len], claimed) |row, item| {
+                const credit = row.state.packed_host_credit orelse break :covered false;
+                if (!credit.covers(policy.controller, model, .{ .context = cb.ptr, .table = cb.vtable }, row.state, item.request_id, self.access.mutex, item.query_sequence_len, cfg.vocab_size))
+                    break :covered false;
+                funded = try std.math.add(usize, funded, credit.plan.bytes);
+            }
+            if (funded < host_bytes) break :covered false;
+            if (trace_frame) std.debug.print("LIGHTONOCR3 packed_host_page_count={d} packed_host_page_bytes={d}\n", .{ claimed.len, host_bytes });
+            break :covered true;
+        }) {
             host_lease = try session.admitHostPreprocess(host_bytes);
         }
         const positions = try a.alloc(u32, try std.math.mul(usize, total, 3));
@@ -1532,7 +1545,7 @@ pub const Executor = struct {
 
         // Intermediate prefix rows update KV/state but never produce a
         // choice. Exclude them from the head and restore scheduler order
-        // after argmax. Metal retains its established complete-row layout.
+        // after argmax.
         if (head_rows.count == 0) return error.InvalidBatchDecodeState;
         const Selected = @import("decoder_forward.zig").SelectedHeadInput;
         const last: Selected = if (terminal.applied)
@@ -1589,10 +1602,10 @@ pub const Executor = struct {
         if (comptime build_options.enable_metal) {
             if (gpu_choices and !cuda_packed) {
                 try @import("../ops/metal_compute.zig").MetalCompute.ensureFrameArgmaxScope(cb);
-                tokens = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, claimed.len, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
+                const compact = try cb.decoderRuntimeArgmaxRowsSuppress(logits, 0, head_rows.count, cfg.vocab_size, cfg.suppressTokenIds(), a) orelse return error.ResidentImageOperationUnavailable;
+                tokens = try head_rows.restoreOwned(a, compact, cfg.vocab_size);
                 if (cb.decoderRuntimeHasActiveFrame()) return error.ResidentImageOperationUnavailable;
                 head_frame = null;
-                if (tokens.?.len != claimed.len) return error.InvalidBatchDecodeState;
             }
         }
         if (cuda_packed and gpu_choices) {

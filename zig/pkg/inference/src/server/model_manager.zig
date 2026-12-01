@@ -2156,6 +2156,18 @@ pub const ModelManager = struct {
         return total;
     }
 
+    /// Fixed tables stay with this tokenizer while a request holds its model.
+    /// A local observer can fund an exact amount when the rounded quantum
+    /// does not fit. External observers own no local controller credit.
+    pub fn fixedTokenizerCacheHostBytes(self: *const ModelManager, charge: hf_tokenizer.HfTokenizer.FixedCacheCharge) usize {
+        const domain = self.resource_domain orelse return 0;
+        const shard = tokenizerCacheBudgetShard(domain, charge.observer_id);
+        spinLock(&shard.mutex);
+        defer shard.mutex.unlock();
+        const record = shard.records.get(charge.observer_id) orelse return 0;
+        return @min(record.reserved_bytes, tokenizerCacheCreditTarget(charge.bytes));
+    }
+
     fn tokenizerCacheBudgetShard(
         self: *ResourceDomain,
         observer_id: usize,
@@ -8274,6 +8286,8 @@ test "local resource ownership amortizes exact tokenizer cache usage" {
     const budget = manager.tokenizer_cache_config.resource_budget.?;
 
     try std.testing.expect(budget.observe(budget.context, 71, 0, 16));
+    try std.testing.expectEqual(quantum, manager.fixedTokenizerCacheHostBytes(.{ .observer_id = 71, .bytes = 16 }));
+    try std.testing.expectEqual(@as(usize, 0), manager.fixedTokenizerCacheHostBytes(.{ .observer_id = 72, .bytes = 16 }));
     try std.testing.expectEqual(
         quantum,
         manager.admissionController().snapshot().host_weight_bytes,
@@ -8298,6 +8312,8 @@ test "local resource ownership amortizes exact tokenizer cache usage" {
         quantum + 16,
         manager.admissionController().snapshot().host_weight_bytes,
     );
+    try std.testing.expectEqual(quantum, manager.fixedTokenizerCacheHostBytes(.{ .observer_id = 71, .bytes = 16 }));
+    try std.testing.expectEqual(quantum + 16, manager.fixedTokenizerCacheHostBytes(.{ .observer_id = 71, .bytes = quantum + 16 }));
     try std.testing.expect(budget.observe(
         budget.context,
         71,

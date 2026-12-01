@@ -10417,6 +10417,12 @@ pub const Node = struct {
         var estimate = try prepareDirectPrompt(&preparation, model_path, model, cfg, &messages, max_tokens, null, false, control, null);
         defer estimate.deinit();
         try validateMeasuredReadPrompt(try resolvedInferenceExecutorContract(self, "read", &model.manifest), estimate.token_count, @intCast(max_tokens));
+        const prompt_host_bytes = try preparation.ownedHostBytesFor(self.model_manager.resource_domain.?.admission);
+        const tokenizer_host_bytes = blk: {
+            const tokenizer = model.hf_tok orelse break :blk 0;
+            const charge = tokenizer.fixedCacheCharge() orelse break :blk 0;
+            break :blk self.model_manager.fixedTokenizerCacheHostBytes(charge);
+        };
         const limits = try session_factory.resolveBudgetLimitsForSessions(&.{model.session}, self.defaultGenerationLimits(.gpu), self.config.generation_budget_overrides.limits());
         var local_budget = runtime.tier.memory.RunBudget.init(limits);
         const components = [_]runtime.tier.memory.GptGenerationBudgetComponent{.{ .backend = backend, .kv_dtype = kv_dtype, .config = cfg, .workspace_capacity = model.session.generationWorkspaceCapacity() }};
@@ -10458,11 +10464,14 @@ pub const Node = struct {
                 // their actual occupancy after the physical schedule is chosen.
                 const model_resident = try policy.requiredResidency().total();
                 const reader_source = @import("../execution/architecture_session.zig").readerPageHostSourceResidency(model.session);
-                resident = try model_resident.merge(.{ .host_weight_bytes = reader_source.required });
+                resident = try model_resident.merge(.{
+                    .host_weight_bytes = try std.math.add(usize, reader_source.required, tokenizer_host_bytes),
+                    .host_scratch_bytes = prompt_host_bytes,
+                });
                 const occupied = policy.controller.snapshot();
                 // The model's yet-to-be-loaded source affects every candidate
                 // width but cannot be subtracted from peers' current leases.
-                other_weights.host_weight_bytes = occupied.host_weight_bytes -| model_resident.host_weight_bytes -| reader_source.published;
+                other_weights.host_weight_bytes = occupied.host_weight_bytes -| model_resident.host_weight_bytes -| reader_source.published -| tokenizer_host_bytes;
                 other_weights.backend_weight_bytes = occupied.backend_weight_bytes -| model_resident.backend_weight_bytes;
                 const shared = policy.controller.sharedLimitsSnapshot();
                 planning_limits = runtime.tier.memory.intersectAdmissionLimits(runtime.tier.memory.intersectAdmissionLimits(limits, policy.limits), .{
@@ -10513,6 +10522,9 @@ pub const Node = struct {
         if (platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 reader_route=continuous backend={s} vision_publication_request_bytes={d} cpu_preprocess={} vision_frame_blocks={d}\n", .{ @tagName(backend), factory.vision_publication_bytes, features.cpu_preprocess, vision_limits.metal_frame_blocks });
         factory.kv_dtype = kv_dtype;
+        factory.prompt_host_bytes = prompt_host_bytes;
+        factory.packed_host_plan = memory.packed_host_plan;
+        factory.tokenizer_host_bytes = tokenizer_host_bytes;
         factory.exclude_epoch = excluded_epoch.*;
         factory.adaptive_bank = true;
         factory.creator_page = .{ .amounts = amounts, .peak = if (share_vision_peak) shared_vision_bytes else null, .host_peak = if (share_vision_peak) shared_vision_host_bytes else 0 };
@@ -10668,6 +10680,7 @@ pub const Node = struct {
         const page_io = self.inferenceIo(a, control.io, &owned_io);
         state_owns_budget = true;
         defer admission.retireState(&state, reserved) catch platform.inference_process_supervisor.restartWorker();
+        try admission.bindPackedHost(&state, lease.request_id);
         var vision_request = LightOnVisionRequest{
             .ctx = ctx,
             .io = page_io,
@@ -15578,10 +15591,11 @@ pub const Node = struct {
         prompt: []const u8,
         encoded: @import("inference_tokenizer").EncodeResult,
         prompt_token_limit: usize,
+        qwen_markers: ?generation.QwenImageMarkers = null,
         media_admission: generation.NativeGenerationMediaAdmission,
 
         fn encoding(self: *const NativePromptEstimate) generation.PreEncodedPrompt {
-            return .{ .ids = self.encoded.ids, .attention_mask = self.encoded.attention_mask, .prompt_token_limit = self.prompt_token_limit };
+            return .{ .ids = self.encoded.ids, .attention_mask = self.encoded.attention_mask, .prompt_token_limit = self.prompt_token_limit, .qwen_markers = self.qwen_markers };
         }
 
         pub fn deinit(self: *NativePromptEstimate) void {
@@ -15632,13 +15646,18 @@ pub const Node = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
-        var encoded = try generation.encodeNativeGenerationPrompt(
+        const qwen_markers = if (model.manifest.gguf_projector_path == null and generation.messagesHaveImages(messages) and !generation.messagesHaveAudio(messages))
+            generation.QwenImageMarkers.forPrompt(gpt_config, prompt)
+        else
+            null;
+        var encoded = try generation.encodeNativePromptWithMarkers(
             model.getTokenizer(),
             allocator,
             prompt,
             prompt_token_limit,
             model.manifest.add_bos_token,
             model.manifest.bos_token,
+            qwen_markers,
         );
         errdefer encoded.deinit();
         var count: usize = 0;
@@ -15650,6 +15669,7 @@ pub const Node = struct {
             .prompt = prompt,
             .encoded = encoded,
             .prompt_token_limit = prompt_token_limit,
+            .qwen_markers = qwen_markers,
             .media_admission = media_admission,
         };
     }

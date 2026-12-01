@@ -1336,7 +1336,7 @@ pub const Runtime = struct {
             request,
             allow,
             needs_host_logits,
-            firstTokenEnabled() and greedyTokenEnabled(),
+            context.cb.kind() != .cuda or (firstTokenEnabled() and greedyTokenEnabled()),
         );
     }
 

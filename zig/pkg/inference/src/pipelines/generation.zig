@@ -2465,6 +2465,22 @@ fn writeQwen3VlParityEvidence(
 
 const writeF32LeFile = @import("../util/c_file.zig").writeF32LeFile;
 
+/// The literal marker is emitted by the fallback chat template. Released
+/// Qwen templates already emit tokenizer-native vision start/pad/end tokens.
+pub const QwenImageMarkers = struct {
+    image: i32,
+    start: i32,
+    end: i32,
+
+    const literal = "<start_of_image>";
+
+    pub fn forPrompt(config: gpt_mod.Config, prompt: []const u8) ?QwenImageMarkers {
+        if ((config.family != .qwen3_5 and config.family != .qwen3_vl) or
+            std.mem.indexOf(u8, prompt, literal) == null) return null;
+        return .{ .image = config.image_token_index, .start = config.boi_token_index, .end = config.eoi_token_index };
+    }
+};
+
 /// Prompt tokenization computed before the pipeline runs (e.g. by server
 /// admission). All slices are borrowed; the owner must keep them alive for the
 /// whole generate call and frees them afterwards.
@@ -2474,6 +2490,11 @@ pub const PreEncodedPrompt = struct {
     /// Truncation limit the encode was validated against. Reuse requires an
     /// exact match with the limit the pipeline derives for the request.
     prompt_token_limit: usize,
+    qwen_markers: ?QwenImageMarkers = null,
+
+    fn matches(self: PreEncodedPrompt, limit: usize, markers: ?QwenImageMarkers) bool {
+        return self.ids.len == self.attention_mask.len and self.prompt_token_limit == limit and std.meta.eql(self.qwen_markers, markers);
+    }
 };
 
 /// Native generation pipeline using ComputeBackend + GPT arch directly.
@@ -3145,12 +3166,20 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
             preliminary_media_allowance,
         );
+        const projector_kind = if (has_images or has_audio)
+            if (self.gguf_projector_path) |path| try projector_format_mod.detectPath(allocator, path) else null
+        else
+            null;
+        const qwen_markers = if (has_images and !has_audio and (projector_kind == null or projector_kind.? == .clip_qwen3vl_image))
+            QwenImageMarkers.forPrompt(self.gpt_config, prompt)
+        else
+            null;
         // Reuse the caller's pre-encode only when it tokenized these exact
         // prompt bytes under this exact truncation limit; the grammar channel
         // rewrite above changes the prompt and invalidates both.
         const reusable_pre_encoded: ?PreEncodedPrompt = if (use_preformatted_prompt and grammar_suffix.len == 0)
             if (self.pre_encoded_prompt) |pre|
-                (if (pre.prompt_token_limit == text_prompt_token_limit) pre else null)
+                (if (pre.matches(text_prompt_token_limit, qwen_markers)) pre else null)
             else
                 null
         else
@@ -3163,13 +3192,14 @@ pub const NativeGenerationPipeline = struct {
             encoded_ids = pre.ids;
             encoded_attention_mask = pre.attention_mask;
         } else {
-            owned_encoded = try encodeNativeGenerationPrompt(
+            owned_encoded = try encodeNativePromptWithMarkers(
                 self.tokenizer,
                 allocator,
                 prompt,
                 text_prompt_token_limit,
                 self.add_bos_token,
                 self.bos_token,
+                qwen_markers,
             );
             encoded_ids = owned_encoded.?.ids;
             encoded_attention_mask = owned_encoded.?.attention_mask;
@@ -3211,8 +3241,7 @@ pub const NativeGenerationPipeline = struct {
             debugGenerationStage("multimodal collected images={d} audio={d}", .{ images.len, audio_clips.len });
 
             if (self.gguf_projector_path) |projector_path| {
-                const projector_kind = try projector_format_mod.detectPath(allocator, projector_path);
-                if (projector_format_mod.isAntfly(projector_kind)) {
+                if (projector_format_mod.isAntfly(projector_kind.?)) {
                     if (has_audio) return error.NativeAudioGenerationNotImplemented;
                     if (!self.gpt_config.isMultimodal()) return error.InvalidModelForGeneration;
                     const model_dir = self.model_dir orelse return error.MissingModelDirForMultimodal;
@@ -3241,7 +3270,7 @@ pub const NativeGenerationPipeline = struct {
                         images.len,
                         images,
                     );
-                } else if (projector_kind == .clip_qwen3vl_image) {
+                } else if (projector_kind.? == .clip_qwen3vl_image) {
                     if (has_audio or !has_images) return error.NativeAudioGenerationNotImplemented;
                     if (self.gpt_config.family != .qwen3_vl or !decode_state.isPaged()) return error.InvalidModelForGeneration;
                     if (images.len == 0 or images.len > 8) return error.ImageLimitExceeded;
@@ -3268,24 +3297,11 @@ pub const NativeGenerationPipeline = struct {
                             .{ .max_images = 8, .max_merged_tokens = per_image_limit },
                         );
                     defer projected.deinit();
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         allocator,
                         self.gpt_config,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         projected,
                         expanded_prompt_token_limit,
                     );
@@ -3295,7 +3311,7 @@ pub const NativeGenerationPipeline = struct {
                             self.io orelse return error.MissingIo,
                             path,
                             config.qwen3vl_parity_patch_path,
-                            qwen_encoded.ids[0..qwen_prompt_tokens],
+                            encoded_ids[0..actual_prompt_tokens],
                             &prepared_qwen3vl_prompt.?,
                             &projected,
                         );
@@ -3404,24 +3420,11 @@ pub const NativeGenerationPipeline = struct {
                     else
                         try self.encodeResidentProjected(allocator, images, vision_limits);
                     defer projected.deinitWithCleanup(.{ .boundary = if (self.execution_cleanup_owner) |owner| owner.epoch() else null, .operation = self.cb.operationToken() });
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
                     prepared_qwen3vl_prompt = try qwen3vl_projector.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         allocator,
                         self.gpt_config,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         projected,
                         expanded_prompt_token_limit,
                     );
@@ -3431,7 +3434,7 @@ pub const NativeGenerationPipeline = struct {
                             self.io orelse return error.MissingIo,
                             parity_path,
                             config.qwen3vl_parity_patch_path,
-                            qwen_encoded.ids[0..qwen_prompt_tokens],
+                            encoded_ids[0..actual_prompt_tokens],
                             &prepared_qwen3vl_prompt.?,
                             &projected,
                         );
@@ -3441,28 +3444,14 @@ pub const NativeGenerationPipeline = struct {
                 } else if (self.gpt_config.family == .qwen3_5) {
                     debugGenerationStage("qwen3.5 multimodal load preprocessor", .{});
                     const prep_cfg = try qwen2vl_mm.loadPreprocessorConfig(allocator, model_dir);
-                    debugGenerationStage("qwen3.5 multimodal encode prompt max_tokens={d}", .{expanded_prompt_token_limit});
-                    var qwen_encoded = try encodeQwenPromptWithImagePlaceholders(
-                        self.tokenizer,
-                        allocator,
-                        prompt,
-                        expanded_prompt_token_limit,
-                        self.add_bos_token,
-                        self.bos_token,
-                        self.gpt_config,
-                    );
-                    defer qwen_encoded.deinit();
-                    var qwen_prompt_tokens: usize = 0;
-                    while (qwen_prompt_tokens < qwen_encoded.attention_mask.len and qwen_encoded.attention_mask[qwen_prompt_tokens] != 0) : (qwen_prompt_tokens += 1) {}
-                    if (qwen_prompt_tokens == 0) return error.EmptyPrompt;
 
-                    debugGenerationStage("qwen3.5 multimodal prepare embeddings prompt_tokens={d}", .{qwen_prompt_tokens});
+                    debugGenerationStage("qwen3.5 multimodal prepare embeddings prompt_tokens={d}", .{actual_prompt_tokens});
                     const qwen_prepared = qwen2vl_mm.prepareExpandedPromptEmbeddings(
                         &self.cb,
                         try image_memory.allocator(),
                         self.gpt_config,
                         prep_cfg,
-                        qwen_encoded.ids[0..qwen_prompt_tokens],
+                        encoded_ids[0..actual_prompt_tokens],
                         images,
                     ) catch |err| return image_memory.failure(err);
                     debugGenerationStage("qwen3.5 multimodal prepared tokens={d}", .{qwen_prepared.token_ids.len});
@@ -8385,6 +8374,11 @@ pub fn validateNativeGenerationPromptTokenCount(
     if (prompt_tokens > limit) return error.PromptTooLong;
 }
 
+pub fn encodeNativePromptWithMarkers(tokenizer: tokenizer_mod.Tokenizer, allocator: std.mem.Allocator, prompt: []const u8, limit: usize, add_bos: bool, bos: []const u8, markers: ?QwenImageMarkers) !tokenizer_mod.EncodeResult {
+    if (markers) |ids| return encodeQwenPromptWithImagePlaceholders(tokenizer, allocator, prompt, limit, add_bos, bos, ids);
+    return encodeNativeGenerationPrompt(tokenizer, allocator, prompt, limit, add_bos, bos);
+}
+
 /// Encode one native-generation prompt without silently dropping tokens at the
 /// model boundary. The extra slot distinguishes an exact fit from overflow.
 pub fn encodeNativeGenerationPrompt(
@@ -8397,14 +8391,7 @@ pub fn encodeNativeGenerationPrompt(
 ) !tokenizer_mod.EncodeResult {
     if (prompt_token_limit == 0) return error.PromptTooLong;
     const detection_limit = std.math.add(usize, prompt_token_limit, 1) catch prompt_token_limit;
-    var encoded = try encodePromptForGeneration(
-        tokenizer,
-        allocator,
-        prompt,
-        detection_limit,
-        add_bos_token,
-        bos_token,
-    );
+    var encoded = try tokenizer.encodeForGenerationUnpadded(allocator, prompt, detection_limit, shouldAddBosToken(prompt, add_bos_token, bos_token));
     errdefer encoded.deinit();
 
     var token_count: usize = 0;
@@ -8426,9 +8413,9 @@ fn encodeQwenPromptWithImagePlaceholders(
     max_length: usize,
     add_bos_token: bool,
     bos_token: []const u8,
-    config: gpt_mod.Config,
+    markers: QwenImageMarkers,
 ) !tokenizer_mod.EncodeResult {
-    const marker = "<start_of_image>";
+    const marker = QwenImageMarkers.literal;
     var ids = std.ArrayListUnmanaged(i32).empty;
     errdefer ids.deinit(allocator);
 
@@ -8445,7 +8432,7 @@ fn encodeQwenPromptWithImagePlaceholders(
             if (first_text) bos_token else "",
         );
         first_text = false;
-        try appendQwenVisualPlaceholderTokens(allocator, &ids, max_length, config);
+        try appendQwenVisualPlaceholderTokens(allocator, &ids, max_length, markers);
         read_pos = idx + marker.len;
     }
 
@@ -8460,6 +8447,7 @@ fn encodeQwenPromptWithImagePlaceholders(
     );
 
     const mask = try allocator.alloc(i32, ids.items.len);
+    errdefer allocator.free(mask);
     @memset(mask, 1);
     return .{
         .ids = try ids.toOwnedSlice(allocator),
@@ -8491,16 +8479,16 @@ fn appendQwenVisualPlaceholderTokens(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(i32),
     max_length: usize,
-    config: gpt_mod.Config,
+    markers: QwenImageMarkers,
 ) !void {
-    if (config.image_token_index < 0) return error.InvalidMultimodalConfig;
+    if (markers.image < 0) return error.InvalidMultimodalConfig;
     const needed: usize = 1 +
-        (if (config.boi_token_index >= 0) @as(usize, 1) else 0) +
-        (if (config.eoi_token_index >= 0) @as(usize, 1) else 0);
+        (if (markers.start >= 0) @as(usize, 1) else 0) +
+        (if (markers.end >= 0) @as(usize, 1) else 0);
     if (out.items.len + needed > max_length) return error.PromptTooLong;
-    if (config.boi_token_index >= 0) try out.append(allocator, config.boi_token_index);
-    try out.append(allocator, config.image_token_index);
-    if (config.eoi_token_index >= 0) try out.append(allocator, config.eoi_token_index);
+    if (markers.start >= 0) try out.append(allocator, markers.start);
+    try out.append(allocator, markers.image);
+    if (markers.end >= 0) try out.append(allocator, markers.end);
 }
 
 test "completed streaming fallback emits full text exactly once when callback stops" {
@@ -8677,6 +8665,13 @@ test "encodePromptForGeneration does not duplicate literal bos prefix" {
     try std.testing.expectEqual(@as(i32, 2), encoded.ids[0]);
     try std.testing.expectEqual(@as(i32, 3), encoded.ids[1]);
     try std.testing.expectEqual(@as(i32, 0), encoded.attention_mask[2]);
+
+    var storage: [32 * 1024]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&storage);
+    var compact = try encodeNativeGenerationPrompt(tok.tokenizer(), fixed.allocator(), "<bos>Hello", 259072, true, "<bos>");
+    defer compact.deinit();
+    try std.testing.expectEqualSlices(i32, &.{ 2, 3 }, compact.ids);
+    try std.testing.expectEqualSlices(i32, &.{ 1, 1 }, compact.attention_mask);
 
     try std.testing.expectError(
         error.PromptTooLong,
@@ -12732,20 +12727,19 @@ test "qwen image placeholders encode from config token ids" {
     };
 
     var byte_tokenizer = ByteTokenizer{};
-    var encoded = try encodeQwenPromptWithImagePlaceholders(
-        byte_tokenizer.tokenizer(),
-        allocator,
-        "User: <start_of_image>Read",
-        128,
-        true,
-        "",
-        .{
-            .image_token_index = 248056,
-            .boi_token_index = 248053,
-            .eoi_token_index = 248054,
-        },
-    );
+    const cfg = gpt_mod.Config{ .family = .qwen3_5, .image_token_index = 248056, .boi_token_index = 248053, .eoi_token_index = 248054 };
+    const prompt = "User: <start_of_image>Read";
+    const markers = QwenImageMarkers.forPrompt(cfg, prompt) orelse return error.MissingQwenMarkers;
+    try std.testing.expect(QwenImageMarkers.forPrompt(cfg, "<|vision_start|><|image_pad|><|vision_end|>") == null);
+    var encoded = try encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, prompt, 128, true, "", markers);
     defer encoded.deinit();
+    const pre = PreEncodedPrompt{ .ids = encoded.ids, .attention_mask = encoded.attention_mask, .prompt_token_limit = 128, .qwen_markers = markers };
+    try std.testing.expect(pre.matches(128, markers));
+    try std.testing.expect(!pre.matches(127, markers));
+    try std.testing.expect(!pre.matches(128, null));
+    var other = markers;
+    other.image += 1;
+    try std.testing.expect(!pre.matches(128, other));
 
     try std.testing.expectEqual(@as(i32, 101), encoded.ids[0]);
     try std.testing.expectEqual(@as(i32, 'U'), encoded.ids[1]);
@@ -12753,6 +12747,14 @@ test "qwen image placeholders encode from config token ids" {
     try std.testing.expectEqual(@as(i32, 248056), encoded.ids[8]);
     try std.testing.expectEqual(@as(i32, 248054), encoded.ids[9]);
     try std.testing.expectEqual(@as(i32, 'R'), encoded.ids[10]);
+
+    const adjacent = "<start_of_image><start_of_image>";
+    var exact = try encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, adjacent, 7, true, "", markers);
+    defer exact.deinit();
+    try std.testing.expectEqualSlices(i32, &.{ 101, markers.start, markers.image, markers.end, markers.start, markers.image, markers.end }, exact.ids);
+    try std.testing.expectError(error.PromptTooLong, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, adjacent, 6, true, "", markers));
+    try std.testing.expectError(error.PromptTooLong, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, "<start_of_image>X", 3, false, "", markers));
+    try std.testing.expectError(error.InvalidMultimodalConfig, encodeNativePromptWithMarkers(byte_tokenizer.tokenizer(), allocator, "<start_of_image>", 3, false, "", .{ .image = -1, .start = -1, .end = -1 }));
 }
 
 fn collectImagesInPromptOrder(allocator: std.mem.Allocator, messages: []const Message) ![]const []const u8 {
@@ -14096,17 +14098,19 @@ test "LightOnOCR3 CUDA wide graph contexts own explicit unequal page positions t
     }
 }
 
-test "LightOnOCR3 CUDA prepared prefill greedy eligibility preserves sampled constrained and raw output requests" {
+test "LightOnOCR3 prepared prefill greedy eligibility preserves sampled constrained and raw output requests" {
     const model = try gpt_mod.parseConfig(std.testing.allocator, @embedFile("../models/testdata/lightonocr3/config.json"));
-    try std.testing.expect(shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, false, true));
-    for ([_]ops.BackendKind{ .native, .metal }) |backend| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, true));
-    for ([_]GenerationConfig{ .{ .temperature = 0.2 }, .{ .grammar = "json" }, .{ .repetition_penalty = 1.1 }, .{ .presence_penalty = 1 }, .{ .kv_cache_mode = .select_v1 }, .{ .cache_compaction_ratio = 0.5 } }) |config| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, config, true, false, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, false, false, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, true, true));
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, model, .{}, true, false, false));
+    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.native, model, .{}, true, false, true));
     var softcap = model;
     softcap.final_logit_softcapping = 10;
-    try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(.cuda, softcap, .{}, true, false, true));
+    for ([_]ops.BackendKind{ .metal, .cuda }) |backend| {
+        try std.testing.expect(shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, true));
+        for ([_]GenerationConfig{ .{ .temperature = 0.2 }, .{ .grammar = "json" }, .{ .repetition_penalty = 1.1 }, .{ .presence_penalty = 1 }, .{ .kv_cache_mode = .select_v1 }, .{ .cache_compaction_ratio = 0.5 } }) |config| try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, config, true, false, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, false, false, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, true, true));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, model, .{}, true, false, false));
+        try std.testing.expect(!shouldUsePreparedQwenPrefillGreedyToken(backend, softcap, .{}, true, false, true));
+    }
 }
 
 test "LightOnOCR3 packed prefix publication separates device choices host logits and intermediate chunks" {
