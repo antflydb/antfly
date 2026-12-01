@@ -998,8 +998,8 @@ fn qwen3VlAutomaticM32GqaPrefillEligible(
 // The 0.8B decoder's first two logits can be separated by less than 0.1.
 // Preserve the cooperative F32 score and value accumulation for its prefill.
 // Explicit kernel profiles remain available for controlled comparisons.
-fn resolvedPagedPrefillProfile(profile: GqaPrefillProfile, lighton: bool, heads: usize, kv_heads: usize, head_dim: usize) GqaPrefillProfile {
-    if (profile == .automatic and lighton and heads == 8 and kv_heads == 2 and head_dim == 256) return .fast;
+fn resolvedPagedPrefillProfile(profile: GqaPrefillProfile, lighton: bool, batch: usize, query_rows: usize, heads: usize, kv_heads: usize, head_dim: usize) GqaPrefillProfile {
+    if (profile == .automatic and lighton and batch == 1 and query_rows > 1 and heads == 8 and kv_heads == 2 and head_dim == 256) return .fast;
     return profile;
 }
 
@@ -1010,10 +1010,12 @@ fn lightOnAutomaticM32GqaPrefillEligible(compute_major: i32, batch: usize, q_seq
 }
 
 test "LightOnOCR3 automatic page prefill preserves decoder precision by geometry" {
-    try std.testing.expectEqual(.fast, resolvedPagedPrefillProfile(.automatic, true, 8, 2, 256));
-    try std.testing.expectEqual(.mma, resolvedPagedPrefillProfile(.mma, true, 8, 2, 256));
-    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 16, 4, 256));
-    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, false, 8, 2, 256));
+    try std.testing.expectEqual(.fast, resolvedPagedPrefillProfile(.automatic, true, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.mma, resolvedPagedPrefillProfile(.mma, true, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 1, 2254, 16, 4, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, false, 1, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 2, 2254, 8, 2, 256));
+    try std.testing.expectEqual(.automatic, resolvedPagedPrefillProfile(.automatic, true, 1, 1, 8, 2, 256));
     for ([_]i32{ 8, 9, 12 }) |major| {
         try std.testing.expect(!lightOnAutomaticM32GqaPrefillEligible(major, 1, 1914, 8, 2, 256, 0, 0));
         try std.testing.expect(lightOnAutomaticM32GqaPrefillEligible(major, 1, 4096, 16, 4, 256, 0, 0));
@@ -9878,7 +9880,7 @@ pub const KernelModule = struct {
         );
         const f16_prefill_request = r.eligibility(GqaF16PrefillRequest);
         const f16_prefill_eligibility = gqaF16PrefillEligibility(f16_prefill_request);
-        const prefill_profile = resolvedPagedPrefillProfile(self.gqa_prefill_profile, self.lighton_automatic_prefill, r.num_heads, r.num_kv_heads, r.head_dim);
+        const prefill_profile = resolvedPagedPrefillProfile(self.gqa_prefill_profile, self.lighton_automatic_prefill, r.batch, r.q_seq_len, r.num_heads, r.num_kv_heads, r.head_dim);
         const wide_single_kv = self.long_single_kv_flash_prefill and prefill_profile == .mma and
             r.num_kv_heads == 1 and r.kv_seq_len > 8192;
         const wide_flash = r.num_kv_heads == 2 or wide_single_kv;
