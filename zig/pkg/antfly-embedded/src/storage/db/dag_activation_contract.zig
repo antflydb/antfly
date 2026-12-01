@@ -43,6 +43,7 @@ pub const AcceptedVoteRequest = struct {
     namespace: [24]u8,
     domain: authority.Digest,
     transaction: authority.TransactionId,
+    max_packet_bytes: ?usize = null,
 };
 
 pub const AuthorityReceiptRequest = struct {

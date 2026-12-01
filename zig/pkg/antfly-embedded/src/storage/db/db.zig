@@ -35397,8 +35397,11 @@ pub const DB = struct {
                 defer read.abort();
                 var scratch = std.heap.ArenaAllocator.init(alloc);
                 defer scratch.deinit();
-                const vote = (try @import("../../graph/dag_authority.zig").TransactionParticipant.readAcceptedVote(scratch.allocator(), &read, query.transaction, query.domain)) orelse
-                    return error.GraphConstraintNotReady;
+                const participant = @import("../../graph/dag_authority.zig").TransactionParticipant;
+                const vote = (try if (query.max_packet_bytes) |limit|
+                    participant.readAcceptedVoteBounded(scratch.allocator(), &read, query.transaction, query.domain, limit)
+                else
+                    participant.readAcceptedVote(scratch.allocator(), &read, query.transaction, query.domain)) orelse return error.GraphConstraintNotReady;
                 try @import("relational/integrity/json.zig").writeCompact(vote, &stream);
             },
             .dag_authority_receipt => {

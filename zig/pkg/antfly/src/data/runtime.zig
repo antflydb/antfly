@@ -16524,7 +16524,7 @@ pub const DataServer = struct {
     ) !DagAuthority.TransactionParticipant.AcceptedVote {
         const result = try self.readDagActivationControlBounded(scratch, table_name, cancellation, DagAuthority.TransactionParticipant.AcceptedVote, route, .{
             .mode = @as(enum { dag_accepted_vote }, .dag_accepted_vote),
-            .dag_accepted = DagEffects.AcceptedVoteRequest{ .namespace = route.namespace, .domain = domain, .transaction = transaction },
+            .dag_accepted = DagEffects.AcceptedVoteRequest{ .namespace = route.namespace, .domain = domain, .transaction = transaction, .max_packet_bytes = remaining_bytes.* },
         }, remaining_bytes);
         const receipt = result.receipt;
         const revision = std.math.add(u64, result.base_revision, 1) catch return error.GraphConstraintRevisionChanged;

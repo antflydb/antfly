@@ -1734,8 +1734,13 @@ pub const TransactionParticipant = struct {
     /// Recover the original candidate and replacements after authority
     /// resolution has retired the temporary reservation.
     pub fn readAcceptedVote(scratch: A, txn: anytype, transaction: TransactionId, domain_id: Digest) !?AcceptedVote {
+        return readAcceptedVoteBounded(scratch, txn, transaction, domain_id, max_packet_bytes + 80);
+    }
+
+    pub fn readAcceptedVoteBounded(scratch: A, txn: anytype, transaction: TransactionId, domain_id: Digest, limit: usize) !?AcceptedVote {
         const raw = txn.get(&acceptedKey(transaction, domain_id)) catch |err| if (err == error.NotFound) return null else return err;
         if (raw.len > max_packet_bytes + 80) return error.InvalidDagAuthority;
+        if (raw.len > limit) return error.GraphConstraintCapacity;
         var packet: Packet = .{ .remaining = try scratch.dupe(u8, raw) };
         const epoch = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);
         const revision = std.mem.readInt(u64, (try packet.take(8))[0..8], .big);

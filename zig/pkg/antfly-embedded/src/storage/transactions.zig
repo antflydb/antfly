@@ -10772,6 +10772,7 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     {
         var read = try store.beginReadTxn();
         defer read.abort();
+        try std.testing.expectError(error.GraphConstraintCapacity, dag.TransactionParticipant.readAcceptedVoteBounded(arena.allocator(), &read, provisional_id, domain, 1));
         const accepted = (try dag.TransactionParticipant.readAcceptedVote(arena.allocator(), &read, provisional_id, domain)).?;
         try std.testing.expectEqual(vote.attempt, accepted.receipt.attempt);
         try std.testing.expect((try DagPreparedSource.readPacket(&read, provisional_id)) != null);
