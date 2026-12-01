@@ -9683,7 +9683,7 @@ pub const Node = struct {
         const cuda_backend = model.session.backend() == .cuda;
         // Match the fixture's actual preprocessing geometry, including when an
         // operator supplies a larger image than the default processor limit.
-        const estimate = try qwen3vl_projector.estimateAdmissionForBackend(&.{fixture}, cfg, .{}, if (cuda_backend) .cuda else .generic);
+        const estimate = try qwen3vl_projector.estimateAdmissionForBackend(&.{fixture}, cfg, .{}, qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()));
         const one = try model_manager_mod.projectorRunAdmissionAmounts(model.manifest, if (cuda_backend) .cuda else .metal, .{
             .host_scratch_bytes = estimate.host_scratch_bytes,
             .backend_scratch_bytes = estimate.backend_scratch_bytes,
@@ -10325,8 +10325,14 @@ pub const Node = struct {
         cfg.qwen35_device_only_state = cfg.hasQwen35VisionArchitectureContract() and
             ((backend == .cuda and cfg.qwen35_device_only_state) or
                 (metal_runtime.appleSimdgroupDeviceDefault() and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_DEVICE_RECURRENT_STATE")));
-        cfg.qwen35_metal_resident_vision = metal_runtime.appleSimdgroupDeviceDefault() and cfg.hasQwen35VisionArchitectureContract() and
-            qwen3vl_projector.supportsResidentVisionBudget(cfg) and metal_runtime.lightOnThroughputFeatureEnabled("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET");
+        // Resident vision has its own fail-closed execution contract. A single
+        // ordinary Metal page need not enable batched decoder or frame tuning.
+        cfg.qwen35_metal_resident_vision = backend == .metal and metal_runtime.appleSimdgroupDeviceDefault() and
+            qwen3vl_projector.defaultResidentVisionBudget(cfg) and
+            !platform.env.getenvBool("TERMITE_METAL_DISABLE_VISION_SDPA_HD64_FLASH_Q32") and
+            !platform.env.getenvBool("TERMITE_QWEN3VL_PROFILE") and
+            platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") == null and
+            platform.env.getenvBoolDefault("ANTFLY_LIGHTONOCR3_RESIDENT_VISION_BUDGET", true);
         const kv_dtype = control.reader_cache_dtype orelse session_factory.recommendedKvDTypeForSession(model.session, backend);
         const messages = [_]generation.Message{.{ .role = "user", .content = prompt, .image_bytes = &.{image}, .content_parts = &.{ .{ .image = 0 }, .{ .text = prompt } } }};
         var preparation = try self.inferencePreparation();
@@ -15459,7 +15465,7 @@ pub const Node = struct {
             model_dir,
             messages,
             gpt_config,
-            if (model.session.backend() == .cuda) .cuda else .generic,
+            qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
             if (audio_projector) |store| &store.gguf.parsed else null,
             control,
             inspection,
@@ -16766,7 +16772,7 @@ pub const Node = struct {
                 parsed_docs.items,
                 gpt_cfg,
                 @min(model.manifest.maxTextSequenceLength(), qwen3vl_reranker.default_max_length),
-                if (model.session.backend() == .cuda) .cuda else .generic,
+                qwen3vl_projector.AdmissionBackend.forBackend(model.session.backend()),
             ) catch return ctx.status(400).json(.{
                 .@"error" = "INVALID_REQUEST",
                 .message = "Qwen3-VL reranker image geometry exceeds the supported admission envelope",

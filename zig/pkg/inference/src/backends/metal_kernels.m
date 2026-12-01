@@ -1978,8 +1978,8 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_local_gate_tg16, lightonocr3_local_gate_tg32;
     id<MTLComputePipelineState> lightonocr3_prefill_gate8_16,lightonocr3_prefill_gate16_32;
     id<MTLComputePipelineState> lightonocr3_vision_pack_pipeline, lightonocr3_vision_mpp_pipeline;
-    id<MTLBuffer> lightonocr3_vision_pack_buffers[2];
-    __weak id<MTLCommandBuffer> lightonocr3_vision_pack_owners[2];
+    id<MTLBuffer> lightonocr3_vision_pack_buffers[ANTFLY_VISION_QKV_BANKS];
+    __weak id<MTLCommandBuffer> lightonocr3_vision_pack_owners[ANTFLY_VISION_QKV_BANKS];
     uint64_t lightonocr3_vision_mpp_dispatches;
     id<MTLComputePipelineState> lightonocr3_local_down_tg8, lightonocr3_local_down_tg16;
     id<MTLComputePipelineState> lightonocr3_gate_up_small16_pipeline;
@@ -11396,10 +11396,10 @@ static NSString *termite_metal_shader_source(void) {
            "    if (group >= p.out_dim) return; threadgroup float partials[32]; termite_dense_reduce(input, weight, bias, output, partials, p.in_dim, p.out_dim, 0u, group, lane);\n"
            "}\n"
            // tile-codegen:end quant_metal.dense_bf16_1x family
-           "template<uint Columns,uint Planes> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
+           "template<uint Columns,uint Planes,bool Separate=false> __attribute__((always_inline)) inline void antfly_bf16_gemv_vec4(\n"
            "    device const float *x,device const ushort *w0,device const ushort *w1,\n"
            "    device const float *b0,device const float *b1,device float *y,\n"
-           "    uint in_dim,uint out_dim,uint group,uint lane) {\n"
+           "    uint in_dim,uint out_dim,uint group,uint lane,device float *second=nullptr) {\n"
            "    float4 accum[Columns][Planes];\n"
            "    for(uint r=0;r<Columns;r++)for(uint p=0;p<Planes;p++)accum[r][p]=0;\n"
            "    for(uint i=lane*4;i<in_dim;i+=128){\n"
@@ -11417,7 +11417,9 @@ static NSString *termite_metal_shader_source(void) {
            "        if constexpr(Planes==1){if(lane==0 && row<out_dim)y[row]=gs+b0[row];}\n"
            "        else {\n"
            "            float us=simd_sum(dot(accum[r][1],float4(1)));\n"
-           "            if(lane==0){gs+=b0[row];us+=b1[row];y[row]=(gs/(1.0f+exp(-gs)))*us;}\n"
+           "            if(lane==0){gs+=b0[row];us+=b1[row];\n"
+           "                if constexpr(Separate){y[row]=gs;second[row]=us;}\n"
+           "                else y[row]=(gs/(1.0f+exp(-gs)))*us;}\n"
            "        }\n"
            "    }\n"
            "}\n"
@@ -11426,6 +11428,14 @@ static NSString *termite_metal_shader_source(void) {
            " antfly_bf16_gemv_vec4<1,1>(x,w,w,b,b,y,p.in_dim,p.out_dim,group,lane);\n"
            "}\n"
            // tile-codegen:end projection.direct.11 family
+           // tile-codegen:begin projection.direct.26 family (do not edit; run: zig build tile-kernel-codegen -- --write)
+           "kernel void antfly_bf16_gemv_pair_asymmetric_vec4(device const float *x [[buffer(0)]], device const ushort *wa [[buffer(1)]], device const ushort *wb [[buffer(2)]], device const float *ba [[buffer(3)]], device const float *bb [[buffer(4)]], device float *ya [[buffer(5)]], device float *yb [[buffer(6)]], constant uint *dims [[buffer(7)]], uint lane [[thread_index_in_threadgroup]], uint group [[threadgroup_position_in_grid]]) {\n"
+           "    if(group<dims[2])\n"
+           "        antfly_bf16_gemv_vec4<1,2,true>(x,wa,wb,ba,bb,ya,dims[0],dims[2],group,lane,yb);\n"
+           "    else\n"
+           "        antfly_bf16_gemv_vec4<1,1>(x,wa,wa,ba,ba,ya,dims[0],dims[1],group,lane);\n"
+           "}\n"
+           // tile-codegen:end projection.direct.26 family
            "struct termite_lightonocr3_local_params{uint rows,in_dim,out_dim,pad;};\n"
            "template<uint B,uint S,uint SN,uint TM> inline void termite_lightonocr3_recurrent_gate_body(device const float*x,device const ushort*w,device const float*b,device float*y,constant termite_lightonocr3_local_params&p,uint group,uint sg,uint lane,uint tid,threadgroup float*scratch){\n"
            " const uint N=(32/SN)*TM,localcol=(lane/SN)*TM,col=group*N+localcol,chunk=p.in_dim/S;\n"
@@ -34700,7 +34710,7 @@ void termite_metal_decode_runtime_destroy(termite_metal_decode_runtime *runtime)
     for(size_t tile=0;tile<4;tile++)for(size_t row=0;row<4;row++)runtime->lightonocr3_decode_chunks[tile][row]=nil;
     for(size_t tile=0;tile<6;tile++)for(size_t row=0;row<3;row++)runtime->lightonocr3_decode_tails[tile][row]=nil;
     runtime->lightonocr3_vision_pack_pipeline=nil;runtime->lightonocr3_vision_mpp_pipeline=nil;
-    for(size_t i=0;i<2;i++){runtime->lightonocr3_vision_pack_buffers[i]=nil;runtime->lightonocr3_vision_pack_owners[i]=nil;}
+    for(size_t i=0;i<ANTFLY_VISION_QKV_BANKS;i++){runtime->lightonocr3_vision_pack_buffers[i]=nil;runtime->lightonocr3_vision_pack_owners[i]=nil;}
     runtime->lightonocr3_prefill_gate8_16=nil;runtime->lightonocr3_prefill_gate16_32=nil;
     runtime->lightonocr3_local_gate_tg16=nil;runtime->lightonocr3_local_gate_tg32=nil;
     runtime->lightonocr3_local_down_tg8=nil;runtime->lightonocr3_local_down_tg16=nil;
@@ -55963,19 +55973,29 @@ int termite_metal_decode_runtime_cast_typed_device(termite_metal_decode_runtime 
     }
 }
 
+// Cold admission and the actual producer call this same bound before allocation.
+size_t antfly_metal_vision_qkv_bank_bytes(size_t batch, size_t rows, size_t heads, size_t dim, size_t *padded_rows) {
+    if (batch == 0 || batch > ANTFLY_VISION_QKV_MAX_BATCH ||
+        rows < ANTFLY_VISION_QKV_MIN_ROWS || rows > ANTFLY_VISION_QKV_MAX_ROWS ||
+        (heads != 12 && heads != 16) || dim != ANTFLY_VISION_QKV_HEAD_DIM) return 0;
+    const size_t padded = (rows + ANTFLY_VISION_QKV_ROW_TILE - 1) / ANTFLY_VISION_QKV_ROW_TILE * ANTFLY_VISION_QKV_ROW_TILE;
+    if (padded_rows != NULL) *padded_rows = padded;
+    return batch * padded * heads * dim * ANTFLY_VISION_QKV_PLANES * sizeof(uint16_t);
+}
+
 // At most two command buffers may own packed vision storage. Reusing within
 // one buffer is ordered by the compute encoder; a submitted peer gets a
 // separate slot. Growth in an encoded buffer declines to the original SDPA.
 static id<MTLBuffer> termite_metal_lightonocr3_vision_workspace(termite_metal_decode_runtime *r,
                                                                 id<MTLCommandBuffer> cb, size_t bytes) {
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         if (r->lightonocr3_vision_pack_owners[i] == cb) {
             return r->lightonocr3_vision_pack_buffers[i].length >= bytes
                        ? r->lightonocr3_vision_pack_buffers[i]
                        : nil;
         }
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         id<MTLCommandBuffer> owner = r->lightonocr3_vision_pack_owners[i];
         if (owner != nil && (owner == r->active_frame_cb || owner == r->submitted_frame_cb ||
                              owner.status < MTLCommandBufferStatusCompleted))
@@ -56007,7 +56027,7 @@ static void termite_metal_release_lightonocr3_vision_frame(termite_metal_decode_
                                                            id<MTLCommandBuffer> cb) {
     if (r == NULL || cb == nil)
         return;
-    for (size_t i = 0; i < 2; i++)
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; i++)
         if (r->lightonocr3_vision_pack_owners[i] == cb) {
             if (!r->lighton_vision_workspace_keep) r->lightonocr3_vision_pack_buffers[i] = nil;
             r->lightonocr3_vision_pack_owners[i] = nil;
@@ -56016,13 +56036,13 @@ static void termite_metal_release_lightonocr3_vision_frame(termite_metal_decode_
 int termite_metal_decode_runtime_clear_lightonocr3_vision_workspace(termite_metal_decode_runtime *r) {
     if (r == NULL || r->active_frame_cb != nil || r->submitted_frame_cb != nil)
         return -1;
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         id<MTLCommandBuffer> owner = r->lightonocr3_vision_pack_owners[i];
         if (owner != nil && owner.status >= MTLCommandBufferStatusEnqueued &&
             owner.status < MTLCommandBufferStatusCompleted)
             return -2;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         r->lightonocr3_vision_pack_buffers[i] = nil;
         r->lightonocr3_vision_pack_owners[i] = nil;
     }
@@ -56133,8 +56153,8 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             : runtime->sdpa_f32_vision_hd64_flash_q32_pipeline;
         // Qwen full-page vision can exceed 4096 patches before spatial merging.
         const BOOL use_vision_hd64_flash_q32 = bias_mode == 0u && has_mask == 0u && layout == 1u &&
-            head_dim == 64u && seq_len > 256u &&
-            (seq_len <= 4096u || (qwen3vl_vision_flash == 1u && seq_len <= 16384u)) &&
+            head_dim == ANTFLY_VISION_QKV_HEAD_DIM && seq_len >= ANTFLY_VISION_QKV_MIN_ROWS &&
+            (seq_len <= 4096u || (qwen3vl_vision_flash == 1u && seq_len <= ANTFLY_VISION_QKV_MAX_ROWS)) &&
             vision_flash_q32 != nil &&
             vision_flash_q32.threadExecutionWidth == 32u &&
             vision_flash_q32.maxTotalThreadsPerThreadgroup >= 256u &&
@@ -56181,9 +56201,10 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         // Optional packed TensorOps retains the same half Q/K/V/probability
         // tiles and F32 accumulation/output as the original Qwen vision flash.
         id<MTLBuffer> vision_packed = nil;
-        const size_t vision_padded = (seq_len + 127u) / 128u * 128u;
+        size_t vision_padded = 0;
+        const size_t vision_bank_bytes = antfly_metal_vision_qkv_bank_bytes(batch, seq_len, num_heads, head_dim, &vision_padded);
         if (use_vision_hd64_flash_q32 && qwen3vl_vision_flash == 1u &&
-            batch <= 4 && (num_heads == 12 || num_heads == 16) && termite_metal_lightonocr3_fast_projections(runtime) &&
+            vision_bank_bytes != 0 && termite_metal_lightonocr3_fast_projections(runtime) &&
             !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_VISION_MPP")) &&
             !termite_metal_env_flag_enabled(getenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_MPP")) &&
             runtime->lightonocr3_vision_pack_pipeline != nil && runtime->lightonocr3_vision_mpp_pipeline != nil &&
@@ -56196,8 +56217,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
             q_buffer != output_buffer &&
             k_buffer != output_buffer &&
             v_buffer != output_buffer) {
-            vision_packed = termite_metal_lightonocr3_vision_workspace(runtime,command_buffer,
-                3u * batch * num_heads * vision_padded * 64u * sizeof(uint16_t));
+            vision_packed = termite_metal_lightonocr3_vision_workspace(runtime, command_buffer, vision_bank_bytes);
         }
         if (vision_packed != nil) { pipeline=runtime->lightonocr3_vision_mpp_pipeline;params.reserved1=(uint32_t)vision_padded; }
         const size_t bias_bytes = bias_mode != 0u
@@ -56219,7 +56239,7 @@ int termite_metal_decode_runtime_sdpa_f32_device(
         id<MTLComputeCommandEncoder> encoder = termite_metal_scoped_compute_encoder_for(runtime, command_buffer, TERMITE_METAL_COMPUTE_SOURCE_ATTENTION, &encoder_owned);
         if (encoder == nil) return -15;
         if (vision_packed != nil) {
-            const size_t count=batch*num_heads*vision_padded*64u;
+            const size_t count=batch*num_heads*vision_padded*ANTFLY_VISION_QKV_HEAD_DIM;
             [encoder memoryBarrierWithScope:MTLBarrierScopeBuffers];
             antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_vision_pack_pipeline));
             [encoder setBuffer:q_buffer offset:q_offset atIndex:0];[encoder setBuffer:k_buffer offset:k_offset atIndex:1];
@@ -71983,7 +72003,7 @@ int termite_metal_decode_runtime_memory_snapshot(
     }
 
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_decode_gqa_split_scratch_buffer, &snapshot->scratch_bytes);
-    for(size_t i=0;i<2;i++)termite_metal_decode_runtime_memory_add_buffer(snapshot,runtime->lightonocr3_vision_pack_buffers[i],&snapshot->scratch_bytes);
+    for(size_t i=0;i<ANTFLY_VISION_QKV_BANKS;i++)termite_metal_decode_runtime_memory_add_buffer(snapshot,runtime->lightonocr3_vision_pack_buffers[i],&snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->attention_decode_gqa_split_scratch_buffer_alt, &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->lighton_attention_batch_scratch[0], &snapshot->scratch_bytes);
     termite_metal_decode_runtime_memory_add_buffer(snapshot, runtime->lighton_attention_batch_scratch[1], &snapshot->scratch_bytes);
@@ -75982,6 +76002,47 @@ int antfly_metal_add_interpolated_grid(termite_metal_decode_runtime *r, void *in
 // Prepared Qwen3.5 recurrent decoder block. Slot identities and vector weights
 // are retained by the model backend; frame-safe persistent workspace replaces transient
 // tensor wrappers. Dispatches and F32 state math reuse the canonical operators.
+// A sealed, one-row block with two originally qualified one-column BF16
+// GEMVs. Both projections share the activation load where their rows overlap.
+static int antfly_metal_try_bf16_gemv_pair(
+    termite_metal_decode_runtime *runtime, const size_t slots[2], void *input_handle,
+    size_t input_offset, size_t in, const size_t widths[2], void *const outputs[2],
+    const size_t output_offsets[2]
+) {
+    id<MTLComputePipelineState> pipeline = runtime->bf16_gemv_pair_asymmetric_pipeline;
+    id<MTLComputeCommandEncoder> encoder = runtime->active_planned_compute_encoder;
+    if (pipeline == nil || pipeline.threadExecutionWidth != 32 || pipeline.maxTotalThreadsPerThreadgroup < 32 ||
+        encoder == nil || widths[0] < widths[1]) return 0;
+    for (size_t i = 0; i < 2; ++i) {
+        size_t columns = 0;
+        if (termite_metal_lightonocr3_gemv_pipeline(runtime, input_offset, in, widths[i], &columns) == nil ||
+            columns != 1) return 0;
+    }
+    // Slots, BF16 dtype, dimensions and independent carriers were validated
+    // by the block. Register the joint access before encoding either output.
+    __unsafe_unretained id<MTLBuffer> buffers[7] = {
+        (__bridge id<MTLBuffer>)input_handle,
+        runtime->linear_weight_buffers[slots[0]], runtime->linear_weight_buffers[slots[1]],
+        runtime->linear_bias_buffers[slots[0]], runtime->linear_bias_buffers[slots[1]],
+        (__bridge id<MTLBuffer>)outputs[0], (__bridge id<MTLBuffer>)outputs[1],
+    };
+    const NSUInteger offsets[7] = {input_offset, 0, 0, 0, 0, output_offsets[0], output_offsets[1]};
+    const size_t bytes[7] = {in * 4, in * widths[0] * 2, in * widths[1] * 2,
+                             widths[0] * 4, widths[1] * 4, widths[0] * 4, widths[1] * 4};
+    termite_metal_planned_encoder_range ranges[7];
+    for (size_t i = 0; i < 7; ++i) {
+        if (termite_metal_planned_range_make(buffers[i], offsets[i], bytes[i],
+            i >= 5 ? TERMITE_METAL_PLANNED_RANGE_WRITE : TERMITE_METAL_PLANNED_RANGE_READ, &ranges[i], -2)) return -2;
+    }
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, ranges, 7, -2)) return -2;
+    const uint32_t dims[3] = {(uint32_t)in, (uint32_t)widths[0], (uint32_t)widths[1]};
+    antfly_metal_set_compute_pipeline(encoder, (pipeline));
+    [encoder setBuffers:buffers offsets:offsets withRange:NSMakeRange(0, 7)];
+    [encoder setBytes:dims length:sizeof(dims) atIndex:7];
+    antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(widths[0], 1, 1), MTLSizeMake(32, 1, 1));
+    return 1;
+}
+
 int termite_metal_decode_runtime_lighton_prepared_linear_block(
     termite_metal_decode_runtime *runtime, const size_t *slots,
     void *const *norms, const size_t *norm_offsets,
@@ -76029,8 +76090,13 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
     termite_metal_enter_compute_region(runtime, TERMITE_METAL_COMPUTE_REGION_ATTENTION);
     LIGHTON_DO(termite_metal_decode_runtime_apply_rms_norm_weight_device(runtime, input_handle, input_offset,
         norms[0], norm_offsets[0], rows, hidden, 1e-6f, buffers[0], offsets[0]));
-    LIGHTON_LINEAR(0, buffers[0], offsets[0], 1);
-    LIGHTON_LINEAR(1, buffers[0], offsets[0], 2);
+    int paired = rows == 1 ? antfly_metal_try_bf16_gemv_pair(runtime, slots, buffers[0], offsets[0],
+        hidden, &outs[0], &buffers[1], &offsets[1]) : 0;
+    if (paired < 0) { rc = paired; goto done; }
+    if (!paired) {
+        LIGHTON_LINEAR(0, buffers[0], offsets[0], 1);
+        LIGHTON_LINEAR(1, buffers[0], offsets[0], 2);
+    }
     LIGHTON_LINEAR(2, buffers[0], offsets[0], 3);
     LIGHTON_LINEAR(3, buffers[0], offsets[0], 4);
     size_t core_group_rows = termite_metal_decode_runtime_lighton_recurrent_group_rows(runtime);
@@ -76885,8 +76951,8 @@ typedef struct antfly_metal_decoder_cache_custody {
     size_t lighton_activation_charges[128];
     void *lighton_activation_buffers[128];
     void *lighton_activation_fences[128];
-    void *lightonocr3_vision_pack_buffers[2];
-    void *lightonocr3_vision_pack_owners[2];
+    void *lightonocr3_vision_pack_buffers[ANTFLY_VISION_QKV_BANKS];
+    void *lightonocr3_vision_pack_owners[ANTFLY_VISION_QKV_BANKS];
     void *lighton_attention_batch_scratch[2];
     size_t lighton_activation_limit;
     size_t lighton_activation_bytes;
@@ -76976,12 +77042,12 @@ static void antfly_metal_decoder_cache_exchange(termite_metal_decode_runtime *ru
         state->lighton_activation_fences[i] = (__bridge_retained void *)runtime->activation_storage.fences[i];
         runtime->activation_storage.fences[i] = (__bridge_transfer id<MTLCommandBuffer>)old;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         void *old = state->lightonocr3_vision_pack_buffers[i];
         state->lightonocr3_vision_pack_buffers[i] = (__bridge_retained void *)runtime->lightonocr3_vision_pack_buffers[i];
         runtime->lightonocr3_vision_pack_buffers[i] = (__bridge_transfer id<MTLBuffer>)old;
     }
-    for (size_t i = 0; i < 2; ++i) {
+    for (size_t i = 0; i < ANTFLY_VISION_QKV_BANKS; ++i) {
         void *old = state->lightonocr3_vision_pack_owners[i];
         state->lightonocr3_vision_pack_owners[i] = (__bridge_retained void *)runtime->lightonocr3_vision_pack_owners[i];
         id<MTLCommandBuffer> owner = (__bridge_transfer id<MTLCommandBuffer>)old;

@@ -521,7 +521,7 @@ pub fn main(allocator: std.mem.Allocator, io: std.Io, args: []const []const u8) 
         opts.model_dir,
         &messages,
         gpt_config,
-        if (model.session.backend() == .cuda) .cuda else .generic,
+        @import("architectures/qwen3vl_projector.zig").AdmissionBackend.forBackend(model.session.backend()),
         if (prompt_projector) |store| &store.gguf.parsed else null,
         .{},
         &transport_inspection,

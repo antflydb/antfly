@@ -48,6 +48,15 @@ pub const StagingInput = struct {
     standalone: bool,
 };
 
+extern fn antfly_metal_vision_qkv_bank_bytes(batch: usize, sequence: usize, heads: usize, dim: usize, padded_rows: ?*usize) usize;
+
+/// Use the allocation producer's exact logical span whenever Metal is linked.
+/// Other platforms can plan the same layout without a Metal SDK.
+pub fn visionQkvBankBytes(batch: usize, sequence: usize, heads: usize, dim: usize) usize {
+    if (comptime build_options.enable_metal) return antfly_metal_vision_qkv_bank_bytes(batch, sequence, heads, dim, null);
+    return @import("antfly_tile").native_attention.PackedVisionQkv.bankBytes(batch, sequence, heads, dim) orelse 0;
+}
+
 extern fn antfly_metal_greedy_workspace_requirements(hidden: usize, intermediate: usize, layers: usize, heads: usize, kv_heads: usize, head_dim: usize, vocab: usize, kv_tokens: usize, output: *Greedy) c_int;
 extern fn antfly_metal_host_staging_requirements(current_capacity: usize, current_offset: usize, length: usize, buffer_present: u32, standalone: u32, output: *Staging) c_int;
 
