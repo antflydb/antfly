@@ -18,13 +18,14 @@
 from __future__ import annotations
 
 import json
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 import pytest
 import requests
-from conftest import ready_index_status
+from conftest import AUTH_BOOTSTRAP_PASSWORD, ready_index_status
 from helpers import (
     assert_created_index,
     json_doc,
@@ -32,6 +33,14 @@ from helpers import (
     upsert,
     wait_until,
 )
+
+from test_backup_restore import (
+    _create_cluster_table_when_admitted,
+    _seed_cluster_docs_when_writable,
+    three_by_three_backup_cluster as replicated_cluster_fixture,
+)
+
+three_by_three_backup_cluster = replicated_cluster_fixture
 
 pytestmark = pytest.mark.reuse_antfly_process
 
@@ -121,10 +130,33 @@ def _create_stateful_table(api, table_name: str, **kwargs) -> dict:
     return created
 
 
-def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(
-    stateful_api,
-):
-    api = stateful_api
+@pytest.mark.fresh_antfly_process
+def test_raft_free_catalog_rejects_dag_admission(monkeypatch, request):
+    monkeypatch.delenv("ANTFLY_E2E_STATEFUL_RAFT", raising=False)
+    if os.environ.get("ANTFLY_STATEFUL_URL"):
+        pytest.skip("requires a test-owned Raft-free standalone process")
+    api = request.getfixturevalue("stateful_api")
+    name = f"dag_unsupported_{time.time_ns()}"
+    path = f"/tables/{name}"
+    index = {"type": "graph", "edge_types": [{"name": "parent", "topology": "dag"}]}
+    response = api._request("POST", path, {"indexes": {"taxonomy": index}})
+    assert response.status_code == 400, response.text
+    assert api._request("GET", path).status_code == 404
+    _create_stateful_table(api, name, num_shards=1)
+    response = api._request("POST", f"{path}/indexes/taxonomy", index)
+    assert response.status_code == 400, response.text
+    assert api._request("GET", f"{path}/indexes/taxonomy").status_code == 404
+
+
+@pytest.fixture
+def dag_raft_api(monkeypatch, request):
+    monkeypatch.setenv("ANTFLY_E2E_STATEFUL_RAFT", "1")
+    return request.getfixturevalue("stateful_api")
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting(dag_raft_api):
+    api = dag_raft_api
     table = f"dag_taxonomy_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
     # Two initial ranges split at the literal key "80".
@@ -139,9 +171,12 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
             "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
         },
     )
+
     def queryable():
         try:
-            return ready_index_status(api.get_index(table, "taxonomy"), until="queryable")
+            return ready_index_status(
+                api.get_index(table, "taxonomy"), until="queryable"
+            )
         except requests.HTTPError as exc:
             if exc.response is not None and exc.response.status_code == 503:
                 return None
@@ -173,6 +208,18 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     assert rejected.status_code == 409, rejected.text
     assert rejected.json()["code"] == "graph_cycle"
 
+    # An edge-only command changes the artifact and leaves the document's
+    # independently owned field contribution in the same constraint domain.
+    third = "22-third"
+    extra = {"_edges": {"taxonomy": {"broader": [{"target": third}]}}}
+    assert api.batch_write(table, inserts={remote: extra})["status"] == "committed"
+    assert api.lookup_key(table, remote)["parents"] == root
+    for start in (third, root):
+        response = api._request("POST", path, {"inserts": {start: {"parents": remote}}})
+        assert (
+            response.status_code == 409 and response.json()["code"] == "graph_cycle"
+        ), response.text
+
     barrier = Barrier(2)
 
     def contend(source, target):
@@ -201,7 +248,9 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
 
     if api.supports_restart:
         api.restart_server()
-        assert wait_until(queryable, timeout_s=120, interval_s=0.5, retry_not_found=True)
+        assert wait_until(
+            queryable, timeout_s=120, interval_s=0.5, retry_not_found=True
+        )
         rejected = api._request("POST", path, {"inserts": {root: explicit}})
         assert rejected.status_code == 409, rejected.text
         assert rejected.json()["code"] == "graph_cycle"
@@ -220,28 +269,39 @@ def test_stateful_dag_activation_preserves_existing_edges_and_atomic_reparenting
     assert wait_until(retired, timeout_s=120, interval_s=0.5)["inserted"] == 1
 
 
-def test_stateful_dag_generated_candidate_against_existing_field_edge(stateful_api):
-    api = stateful_api
+@pytest.fixture
+def generated_dag(dag_raft_api):
+    api = dag_raft_api
     table = f"dag_publication_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
     root, leaf, fact = "00-root", "f0-leaf", "f1-fact"
-    _batch_write_stateful(api, table, inserts={root: {"parents": leaf, "relations": []}})
-    _create_index(api, table, "taxonomy", {
-        "type": "graph",
-        "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
-        "source": {
-            "artifact": "relations",
-            "path": "$",
-            "nodes": {"source": "{{ _item.source }}", "target": "{{ _item.target }}"},
-            "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+    _batch_write_stateful(
+        api, table, inserts={root: {"parents": leaf, "relations": []}}
+    )
+    _create_index(
+        api,
+        table,
+        "taxonomy",
+        {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+            "source": {
+                "artifact": "relations",
+                "path": "$",
+                "nodes": {
+                    "source": "{{ _item.source }}",
+                    "target": "{{ _item.target }}",
+                },
+                "edge": {"type": "broader", "edge_id": "{{ _doc.key }}"},
+            },
+            "artifact": {
+                "name": "relations",
+                "kind": "asset",
+                "source": {"type": "field", "value": "relations"},
+                "content_type": "application/json",
+            },
         },
-        "artifact": {
-            "name": "relations",
-            "kind": "asset",
-            "source": {"type": "field", "value": "relations"},
-            "content_type": "application/json",
-        },
-    })
+    )
 
     def ready():
         response = api._request("GET", f"/tables/{table}/indexes/taxonomy")
@@ -250,26 +310,255 @@ def test_stateful_dag_generated_candidate_against_existing_field_edge(stateful_a
         response.raise_for_status()
         return ready_index_status(response.json(), until="queryable")
 
-    assert wait_until(ready, timeout_s=120, interval_s=0.5), api.get_index(table, "taxonomy")
-    # The fact's source row can commit. Only its generated publication cycles.
-    fact_value = {"relations": [{"source": leaf, "target": root}]}
-    assert api.batch_write(table, inserts={fact: fact_value})["inserted"] == 1
-    path = f"/tables/{table}/documents/{fact}/artifacts/taxonomy"
+    assert wait_until(ready, timeout_s=120, interval_s=0.5), api.get_index(
+        table, "taxonomy"
+    )
 
-    def rejected():
+    # The fact's source row can commit. Only its generated publication cycles.
+    def relation(source, target):
+        return {"relations": [{"source": source, "target": target}]}
+
+    def inspection(key):
+        path = f"/tables/{table}/documents/{key}/artifacts/taxonomy?detail=raw"
         response = api._request("GET", path)
         if response.status_code in (404, 503):
             return None
         response.raise_for_status()
         manifest = response.json()
-        return manifest if manifest.get("last_error_code") == "graph_cycle" else None
+        if manifest.get("route_type") == "graph_publication_inspection":
+            return json.loads(manifest["manifest_json"])
+        return None
 
-    assert wait_until(rejected, timeout_s=120, interval_s=0.5)
-    assert api.lookup_key(table, fact)["relations"] == fact_value["relations"]
+    return api, table, root, leaf, fact, relation, inspection
 
 
-def test_stateful_dag_activation_reports_preexisting_cycle(stateful_api):
-    api = stateful_api
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_generated_candidate_against_existing_field_edge(generated_dag):
+    api, table, root, leaf, fact, relation, inspection = generated_dag
+
+    def output(state):
+        def poll():
+            report = inspection(fact)
+            return report if report and report["output_status"] == state else None
+
+        return wait_until(poll, timeout_s=120, interval_s=0.5)
+
+    cyclic = relation(leaf, root)
+    assert api.batch_write(table, inserts={fact: cyclic})["inserted"] == 1
+    missing = output("missing")
+    assert missing and missing["latest_rejection"]["code"] == "graph_cycle"
+    assert api.lookup_key(table, fact)["relations"] == cyclic["relations"]
+
+    other = "30-other"
+    assert (
+        api.batch_write(table, inserts={fact: relation(leaf, other)})["inserted"] == 1
+    )
+    assert output("repaired")
+    assert api.batch_write(table, inserts={fact: cyclic})["inserted"] == 1
+    stale = output("stale")
+    assert (
+        stale
+        and stale["latest_rejection"]["candidate"]
+        != missing["latest_rejection"]["candidate"]
+    )
+    # The old valid edge still participates until the replacement is accepted.
+    path = f"/tables/{table}/batch"
+    response = api._request("POST", path, {"inserts": {other: {"parents": leaf}}})
+    assert response.status_code == 409 and response.json()["code"] == "graph_cycle", (
+        response.text
+    )
+    # Reversing the same producer's accepted edge is legal in one replacement.
+    assert (
+        api.batch_write(table, inserts={fact: relation(other, leaf)})["inserted"] == 1
+    )
+    assert output("repaired")
+
+    # Make both candidates eligible at the same committed source revision.
+    # The owners process their uploads independently on different shards.
+    left, right = "10-left-fact", "f2-right-fact"
+    x, y = "31-x", "f3-y"
+    assert (
+        api.batch_write(table, inserts={left: relation(x, y), right: relation(y, x)})[
+            "inserted"
+        ]
+        == 2
+    )
+
+    def losing_candidate():
+        reports = [inspection(left), inspection(right)]
+        rejected = [
+            i
+            for i, report in enumerate(reports)
+            if report and report["output_status"] == "missing"
+        ]
+        assert len(rejected) <= 1, reports
+        return (left, right)[rejected[0]] if rejected else None
+
+    losing = wait_until(losing_candidate, timeout_s=120, interval_s=0.5)
+    assert losing
+    source, target = (x, y) if losing == left else (y, x)
+    response = api._request("POST", path, {"inserts": {source: {"parents": target}}})
+    assert response.status_code == 409 and response.json()["code"] == "graph_cycle", (
+        response.text
+    )
+
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_generated_and_explicit_opponents(generated_dag):
+    api, table, _, _, _, relation, inspection = generated_dag
+    path = f"/tables/{table}/batch"
+    generated, src, dst = "f4-mixed-fact", "32-fwd", "f5-back"
+    barrier = Barrier(2)
+
+    def submit(document, value):
+        barrier.wait(timeout=10)
+        return requests.post(
+            f"{api.url}{path}",
+            headers=api.s.headers,
+            json={"inserts": {document: value}},
+            timeout=30,
+        )
+
+    inverse = {"_edges": {"taxonomy": {"broader": [{"target": src}]}}}
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        generated_write = workers.submit(submit, generated, relation(src, dst))
+        explicit_write = workers.submit(submit, dst, inverse)
+        fact_result, explicit_result = generated_write.result(), explicit_write.result()
+
+    # A transient source reservation can defer the row itself. Retry only
+    # confirmed validation deferrals, preserving the original competing values.
+    def settled(response, key, value):
+        def retry():
+            nonlocal response
+            if (
+                response.status_code == 503
+                and response.json().get("code") == "graph_constraint_not_ready"
+            ):
+                response = api._request("POST", path, {"inserts": {key: value}})
+                return None
+            return (response,)
+
+        result = wait_until(retry, timeout_s=60, interval_s=0.5)
+        assert result, response.text
+        return result[0]
+
+    fact_result = settled(fact_result, generated, relation(src, dst))
+    explicit_result = settled(explicit_result, dst, inverse)
+    assert fact_result.status_code == 201, fact_result.text
+    if explicit_result.status_code == 201:
+
+        def generated_lost():
+            report = inspection(generated)
+            return report if report and report["output_status"] == "missing" else None
+
+        assert wait_until(generated_lost, timeout_s=120, interval_s=0.5)
+    else:
+        assert explicit_result.status_code == 409, explicit_result.text
+        assert explicit_result.json()["code"] == "graph_cycle"
+
+
+@pytest.mark.slow
+def test_dag_survives_authority_leader_loss(three_by_three_backup_cluster):
+    cluster = three_by_three_backup_cluster
+    table = "dag_leader_loss"
+    with requests.Session() as session:
+        session.auth = ("admin", AUTH_BOOTSTRAP_PASSWORD)
+        index = {
+            "type": "graph",
+            "edge_types": [{"name": "broader", "field": "parents", "topology": "dag"}],
+        }
+        _create_cluster_table_when_admitted(
+            cluster, session, table, {"num_shards": 3, "indexes": {"taxonomy": index}}
+        )
+        assert wait_until(
+            lambda: cluster.fully_replicated_topology(table), timeout_s=90
+        )
+        path = f"/tables/{table}"
+
+        def ready():
+            response = session.get(
+                f"{cluster.data_api_urls[0]}{path}/indexes/taxonomy", timeout=5
+            )
+            if response.status_code in (404, 503):
+                return None
+            response.raise_for_status()
+            return ready_index_status(response.json(), until="queryable")
+
+        assert wait_until(ready, timeout_s=120), cluster.debug_logs()
+        first, middle, last = "0:first", "8:middle", "z:last"
+        _seed_cluster_docs_when_writable(
+            cluster,
+            session,
+            table,
+            {first: {"parents": middle}, middle: {"parents": last}},
+        )
+        # Exercise the same remove/add before and after leadership changes.
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {middle: {}, last: {"parents": first}}
+        )
+        _seed_cluster_docs_when_writable(
+            cluster, session, table, {last: {}, middle: {"parents": last}}
+        )
+        metadata_leader = cluster.metadata_stable_leader_id(timeout_s=30)
+        assert metadata_leader
+
+        def snapshot():
+            return cluster.metadata_snapshot(metadata_leader - 1)
+
+        ranges = sorted(
+            (
+                r
+                for r in snapshot()["ranges"]
+                if int(r["table_id"]) == cluster.table_ids[table]
+            ),
+            key=lambda r: r["start_key"],
+        )
+        for key, shard in zip((first, middle, last), ranges, strict=True):
+            assert key >= shard["start_key"] and (
+                shard["end_key"] is None or key < shard["end_key"]
+            )
+        group = int(ranges[0]["group_id"])
+        old = int(cluster.wait_for_group_leader(group)["leader_store_id"])
+        process = cluster.data_procs[old - 4]
+        process.kill()
+        process.wait(timeout=10)
+
+        def successor():
+            return next(
+                (
+                    int(s["leader_store_id"])
+                    for s in snapshot()["merged_group_statuses"]
+                    if int(s["group_id"]) == group
+                    and s["leader_known"]
+                    and int(s["leader_store_id"]) not in (0, old)
+                ),
+                None,
+            )
+
+        new = wait_until(successor, timeout_s=60)
+        assert new, cluster.debug_logs()
+        url = f"{cluster.data_api_urls[new - 4]}{path}/batch"
+
+        def write(documents):
+            response = session.post(url, json={"inserts": documents}, timeout=15)
+            if response.status_code == 503:
+                response.raise_for_status()
+            return (response,)
+
+        (result,) = wait_until(lambda: write({last: {"parents": first}}), timeout_s=60)
+        assert result.status_code == 409 and result.json()["code"] == "graph_cycle", (
+            result.text
+        )
+        (result,) = wait_until(
+            lambda: write({middle: {}, last: {"parents": first}}), timeout_s=60
+        )
+        assert result.status_code == 201 and result.json()["inserted"] == 2, result.text
+
+
+@pytest.mark.fresh_antfly_process
+def test_stateful_dag_activation_reports_preexisting_cycle(dag_raft_api):
+    api = dag_raft_api
     table = f"dag_cycle_{time.time_ns()}"
     _create_stateful_table(api, table, num_shards=2)
     _batch_write_stateful(api, table, inserts={

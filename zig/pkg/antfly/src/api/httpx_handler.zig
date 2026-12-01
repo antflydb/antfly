@@ -5528,7 +5528,8 @@ pub const AntflyApiHandler = struct {
         var seed_collector = public_table_http.SeedCollector{ .alloc = ctx.allocator };
         defer seed_collector.deinit();
         var routed_req = input.req;
-        if (routed_req.transaction == null) routed_req.seed_report = seed_collector.sink();
+        if (routed_req.transaction == null and (routed_req.writes.len != 0 or routed_req.transforms.len != 0))
+            routed_req.seed_report = seed_collector.sink();
         var request = operationContext(ctx, null);
         request.internal_dag_source_resolution = dag_resolution;
         const result = self.internalGroupOperations().routedBatch(

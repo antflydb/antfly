@@ -2434,7 +2434,7 @@ fn freeOwnedOptional(alloc: std.mem.Allocator, value: ?[]const u8) void {
 
 pub const cloneTable = @import("antfly_local_sources").metadata_local_catalog.cloneTable;
 
-fn routingHasDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
+pub fn indexSetDeclaresDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
     // Normalized catalog JSON stores these literals unescaped. Also inspect
     // escaped input so older catalog records can carry equivalent spellings.
     if (std.mem.indexOf(u8, indexes_json, "\"dag\"") == null and
@@ -2452,7 +2452,7 @@ fn routingHasDag(alloc: std.mem.Allocator, indexes_json: []const u8) !bool {
 }
 
 pub fn tableRoutingHasDag(alloc: std.mem.Allocator, record: TableRecord) !bool {
-    return record.routing_has_dag or try routingHasDag(alloc, if (record.query_indexes_json.len != 0) record.query_indexes_json else record.indexes_json);
+    return record.routing_has_dag or try indexSetDeclaresDag(alloc, if (record.query_indexes_json.len != 0) record.query_indexes_json else record.indexes_json);
 }
 
 pub fn cloneRoutingTable(alloc: std.mem.Allocator, record: TableRecord) !TableRecord {
@@ -2620,7 +2620,7 @@ test "compact routing retains only the DAG declaration hint" {
     defer freeTable(a, compact);
     try std.testing.expect(compact.routing_has_dag);
 
-    try std.testing.expect(!try routingHasDag(a, "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"dag\",\"topology\":\"tree\"}]}}"));
+    try std.testing.expect(!try indexSetDeclaresDag(a, "{\"g\":{\"type\":\"graph\",\"edge_types\":[{\"name\":\"dag\",\"topology\":\"tree\"}]}}"));
 }
 
 test "routing clones exclude operational and schema payloads" {

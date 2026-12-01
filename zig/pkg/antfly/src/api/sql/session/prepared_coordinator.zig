@@ -1424,9 +1424,11 @@ pub fn commitGeneratedGraphPublication(
                 const version = try distributed.commitVersion(now);
                 const abort: registry.Action = if (err == error.GraphCycle) .{ .reject_graph_cycle = version } else .{ .abort = version };
                 _ = try Registry.advance(&source, a, pending, abort);
-                _ = distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options) catch |delivery_err| {
-                    std.log.warn("DAG publication abort delivery deferred err={s}", .{@errorName(delivery_err)});
-                };
+                const recovered = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
+                if (recovered.phase != .retired) return error.CommitPropagationIncomplete;
+                // Recovery has installed the rejection at the source and retired
+                // its staged bytes. The background delivery job is complete.
+                if (recovered.decision) |decision| if (decision.graph_cycle) return;
             }
             return err;
         };
@@ -1434,7 +1436,7 @@ pub fn commitGeneratedGraphPublication(
     const record = try distributed.recoverExternalTransaction(a, worker, authority, transaction, now, options);
     if (record.phase != .retired) return error.CommitPropagationIncomplete;
     const decision = record.decision orelse return error.GraphConstraintNotReady;
-    if (decision.graph_cycle) return error.GraphCycle;
+    if (decision.graph_cycle) return;
     if (decision.status != .committed) return error.GraphConstraintNotReady;
 }
 

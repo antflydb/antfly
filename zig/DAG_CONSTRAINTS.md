@@ -7,7 +7,15 @@ Issue: https://github.com/antflydb/antfly/issues/1637
 The OpenAPI graph topology and generated clients expose `dag`. Hosted Raft
 tables certify each declared DAG edge type before opening its graph index.
 The same storage authority validates field, explicit, and generated changes.
-Serverless rejects DAG index admission.
+
+| Runtime or lifecycle operation | Admission |
+| --- | --- |
+| Hosted Raft table | Activates after every source range is covered. Writes and generated publications use the table-wide authority. |
+| Identity-preserving Raft replica snapshot | Restores the source bindings, accepted graph, pending decisions, and apply position together. |
+| Standalone native embedded root without an activation certificate | Rejects DAG index creation and replacement before reserving a generation. |
+| Raft-free standalone HTTP catalog | Rejects DAG table and index definitions before installation. |
+| Serverless | Rejects DAG index admission. |
+| Historical restore, portable shard archive, or independent split/merge of a constrained root | Rejects the operation. These paths lack a coordinated transfer of the table-wide authority. |
 
 Implemented sources:
 
@@ -327,9 +335,11 @@ reopen. The ordered-artifact suite checks downstream freshness after an invalid
 replacement crosses a catalog epoch. Historical restores and range-copy
 protocols that cannot enroll a successor source reject constrained roots.
 
-Remaining qualification includes simultaneous generated publications on a live
-cluster, fault injection across coordinator decisions and participant delivery,
-and coordinated split, merge, and historical restore with changed ownership.
+Live two-shard tests exercise opposing generated candidates, generated versus
+explicit publication, and stale-output repair. The three-replica test elects a
+new authority leader, rejects an inverse edge, and admits an atomic reparent.
+Coordinated split, merge, and historical restore with changed ownership need a
+successor enrollment protocol.
 Standalone native and Lite catalog creation need a local activation driver
 before they can initiate an enforcing generation.
 
