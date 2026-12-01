@@ -16548,7 +16548,9 @@ pub const DataServer = struct {
         try source_route.validate();
         if (source_route.fence.route.execution == .native_local) return error.OrderedApplyRequired;
         try owner.validate();
-        try localRaftBatchGroupRoutedWithCancellation(self, alloc, source_route.fence, table_name, .{
+        var admission = source_route.fence;
+        if (cancellation.ptr != null) admission.admission_cancellation = cancellation;
+        try localRaftBatchGroupRoutedWithCancellation(self, alloc, admission, table_name, .{
             .sync_level = .write,
             .transaction = .{ .prepare = .{
                 .txn_id = transaction,
@@ -16657,7 +16659,9 @@ pub const DataServer = struct {
             try acceptances.append(scratch, .{ .vote = vote, .remote_receipt = saved.receipt });
             change_start = change_end;
         }
-        try localRaftBatchGroupRoutedWithCancellation(self, scratch, fence, table, .{
+        var admission = fence;
+        admission.admission_cancellation = budget.token();
+        try localRaftBatchGroupRoutedWithCancellation(self, scratch, admission, table, .{
             .transaction = .{ .resolve = .{
                 .txn_id = transaction,
                 .status = .committed,
@@ -16665,7 +16669,7 @@ pub const DataServer = struct {
                 .external_decision_owner = owner,
                 .dag_source_acceptances = acceptances.items,
             } },
-        }, budget.token());
+        }, budget.token()) catch |err| return classifyDagEvidenceError(&budget, err);
     }
 
     fn activationRouteForFence(fence: antfly.metadata_api.CatalogRouteFence) DagActivationRoute {
