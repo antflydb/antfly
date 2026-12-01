@@ -37104,6 +37104,11 @@ pub const DB = struct {
             },
             .prune => _ = try transport.pruneOneExpired(&txn, entry.index),
             .abandon => _ = try transport.stageAbandon(&txn, control),
+            .discard => {
+                const upload: transport.DagCustody = .{ .namespace = namespace, .digest = control.publication_digest, .root = control.manifest_root, .created_index = control.created_index };
+                try transactions_mod.requireCollectedExternalParticipant(&txn, upload.transactionId(), control.aborted_owner.?, .aborted, 0);
+                _ = try transport.stageDiscardAborted(&txn, control);
+            },
         }
         var marker_buf: [ordered_apply_receipt_value_len]u8 = undefined;
         const marker = orderedApplyReceiptWrite(entry, &marker_buf);

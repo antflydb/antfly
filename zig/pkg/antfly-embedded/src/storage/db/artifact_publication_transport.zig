@@ -54,7 +54,7 @@ pub const max_manifest_len: usize = manifest_header_len + codec.max_chunks * 32;
 /// The value is still authenticated by the signed internal Raft proposal and
 /// by the durable manifest's per-chunk digest at deterministic apply.
 pub const Request = struct {
-    action: enum { begin, chunk, finalize, prune, abandon },
+    action: enum { begin, chunk, finalize, prune, abandon, discard },
     namespace: Namespace = @splat(0),
     publication_digest: Digest = @splat(0),
     manifest_root: Digest = @splat(0),
@@ -67,12 +67,18 @@ pub const Request = struct {
     /// Incarnation fence; required for abandonment, optional for finalization.
     created_index: u64 = 0,
     observed_progress: Digest = @splat(0),
+    aborted_owner: ?@import("../transaction_decision_owner.zig").External = null,
 
     pub fn validate(self: Request) !void {
         if (self.action != .begin and self.control) return error.InvalidBatchRequest;
-        if (self.action != .finalize and self.action != .abandon and self.created_index != 0) return error.InvalidBatchRequest;
+        if (self.action != .finalize and self.action != .abandon and self.action != .discard and self.created_index != 0) return error.InvalidBatchRequest;
         if (self.action != .abandon and !std.mem.allEqual(u8, &self.observed_progress, 0)) return error.InvalidBatchRequest;
         if (self.action == .abandon and (self.created_index == 0 or std.mem.allEqual(u8, &self.observed_progress, 0))) return error.InvalidBatchRequest;
+        if ((self.action == .discard) != (self.aborted_owner != null)) return error.InvalidBatchRequest;
+        if (self.aborted_owner) |owner| {
+            if (self.created_index == 0) return error.InvalidBatchRequest;
+            try owner.validate();
+        }
         switch (self.action) {
             .begin => {
                 if (self.ordinal != 0 or self.chunk_base64.len != 0 or
@@ -89,7 +95,7 @@ pub const Request = struct {
                     self.chunk_base64.len == 0 or
                     self.chunk_base64.len > std.base64.standard.Encoder.calcSize(codec.chunk_bytes)) return error.InvalidBatchRequest;
             },
-            .finalize, .abandon => {
+            .finalize, .abandon, .discard => {
                 if (std.mem.allEqual(u8, &self.namespace, 0) or
                     std.mem.allEqual(u8, &self.publication_digest, 0) or
                     std.mem.allEqual(u8, &self.manifest_root, 0) or
@@ -399,6 +405,7 @@ const Quota = struct {
         for (self.entries[0..self.count]) |entry| {
             if (!std.mem.eql(u8, &entry.namespace, &manifest.namespace) or
                 !std.mem.eql(u8, &entry.publication_digest, &manifest.publication_digest)) continue;
+            const expected_root = manifest.root();
             if (!std.mem.eql(u8, &entry.root, &expected_root) or
                 entry.encoded_len != manifest.encoded_len or entry.control != manifest.control) return error.ArtifactPublicationUploadChanged;
             return true;
@@ -429,7 +436,6 @@ const Quota = struct {
         for (self.entries[0..self.count], 0..) |entry, i| {
             if (!std.mem.eql(u8, &entry.namespace, &manifest.namespace) or
                 !std.mem.eql(u8, &entry.publication_digest, &manifest.publication_digest)) continue;
-            const expected_root = manifest.root();
             if (!std.mem.eql(u8, &entry.root, &expected_root) or entry.control != manifest.control) return error.ArtifactPublicationUploadChanged;
             self.bytes -= reservedBytes(entry.encoded_len);
             const remaining = self.count - i - 1;
@@ -813,6 +819,21 @@ pub fn stageAbandon(txn: anytype, request: Request) !bool {
     return true;
 }
 
+/// The metadata coordinator has resolved an aborted attempt. Retire only
+/// its complete unclaimed upload so the producer can retry the candidate.
+pub fn stageDiscardAborted(txn: anytype, request: Request) !bool {
+    try request.validate();
+    if (request.action != .discard) return error.InvalidBatchRequest;
+    _ = readyIncarnationBytes(txn, request.namespace, request.publication_digest, request.manifest_root, request.created_index) catch |err| switch (err) {
+        error.ArtifactPublicationUploadMissing, error.ArtifactPublicationUploadIncomplete, error.ArtifactPublicationUploadChanged => return false,
+        else => return err,
+    };
+    if (try DagCustody.holdsUpload(txn, request.namespace, request.publication_digest)) return false;
+    const manifest = try decodeManifest(try txn.get(&manifestKey(request.namespace, request.publication_digest)));
+    try retireUpload(txn, manifest, request.manifest_root);
+    return true;
+}
+
 /// Called inside the ordered stage-entry write transaction. The first stage
 /// reserves quota; an exact replay is inert, and a changed upload for the
 /// same publication is never permitted to replace already replicated bytes.
@@ -1070,6 +1091,23 @@ test "artifact publication upload stages exact retries and atomically retires qu
     try std.testing.expectError(error.ArtifactCatalogCorrupt, stageChunk(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 0, "other"));
     try std.testing.expectEqual(reservedBytes(5), (try decodeQuota(try optionalGet(&txn, quota_key))).bytes);
     try std.testing.expectError(error.ArtifactPublicationUploadChanged, stageCompletion(&txn, proposal.namespace, proposal.publication_digest, proposal.root(), 8, 9));
+    var aborted = proposal;
+    aborted.publication_digest = @splat(27);
+    try stageBegin(alloc, &txn, aborted, 12);
+    try stageChunk(&txn, aborted.namespace, aborted.publication_digest, aborted.root(), 0, "bytes");
+    var discard: Request = .{
+        .action = .discard,
+        .namespace = aborted.namespace,
+        .publication_digest = aborted.publication_digest,
+        .manifest_root = aborted.root(),
+        .created_index = 11,
+        .aborted_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
+    };
+    try std.testing.expect(!try stageDiscardAborted(&txn, discard));
+    discard.created_index = 12;
+    try std.testing.expect(try stageDiscardAborted(&txn, discard));
+    try std.testing.expect(!try stageDiscardAborted(&txn, discard));
+    try std.testing.expect((try terminal(&txn, aborted.namespace, aborted.publication_digest)) == null);
     const custody: DagCustody = .{ .namespace = proposal.namespace, .digest = proposal.publication_digest, .root = proposal.root(), .created_index = 7 };
     const transaction = custody.transactionId();
     try custody.stage(&txn, transaction);

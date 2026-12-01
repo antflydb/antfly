@@ -16750,7 +16750,7 @@ pub const DataServer = struct {
         };
     }
 
-    fn rejectDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64) !void {
+    fn abortDurableDagPublication(ptr: *anyopaque, a: std.mem.Allocator, member: DagParticipant, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), version: u64, graph_cycle: bool) !void {
         const self: *DataServer = @ptrCast(@alignCast(ptr));
         const budget = GraphReadDeadline.init(self, .none, 5_000);
         var route = member.route;
@@ -16762,13 +16762,26 @@ pub const DataServer = struct {
                 .status = .aborted,
                 .commit_version = version,
                 .external_decision_owner = owner,
-                .dag_publication_cycle = true,
+                .dag_publication_cycle = graph_cycle,
             } },
+        }, budget.token());
+        if (graph_cycle) return;
+        const upload = (member.dag orelse return error.InvalidDagDomain).publication_upload orelse return error.InvalidDagDomain;
+        try localRaftBatchGroupRoutedWithCancellation(self, a, route, member.table_name, .{
+            .sync_level = .write,
+            .artifact_publication_transport = .{
+                .action = .discard,
+                .aborted_owner = owner,
+                .namespace = upload.namespace,
+                .publication_digest = upload.digest,
+                .manifest_root = upload.root,
+                .created_index = upload.created_index,
+            },
         }, budget.token());
     }
 
     fn dagSourceResolver(self: *DataServer) @import("../api/distributed_txn.zig").DagSourceResolver {
-        return .{ .ptr = self, .resolve = resolveDurableDagSource, .reject_cycle = rejectDurableDagPublication };
+        return .{ .ptr = self, .resolve = resolveDurableDagSource, .abort_generated = abortDurableDagPublication };
     }
 
     fn resolveDurableDagSource(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64, participants: []const @import("../system_catalog/prepared_transactions.zig").Participant) !void {
