@@ -1954,6 +1954,7 @@ typedef struct termite_metal_decode_runtime {
     BOOL qwen35_ocr_vector_loads_enabled;
     uint64_t gated_delta_strict_columns4_calls;
     bool sum_rms_rows_seen;
+    bool batched_long_paged_attention_seen;
     BOOL lightonocr3_projections_enabled;
     BOOL lightonocr3_local_initialization_attempted;
     bool lighton_vision_mpp_required;
@@ -30005,12 +30006,16 @@ typedef struct termite_metal_lighton_attention_record {
   termite_metal_decode_runtime *owner;
   id<MTLBuffer> q, k, v, output;
   size_t q_offset, output_offset, scratch_offset;
-  uint32_t blocks[256];
+  size_t block_offset;
+  id<MTLBuffer> separate_table;
   termite_metal_paged_attention_params params;
   termite_metal_decode_gqa_split_launch launch;
 } termite_metal_lighton_attention_record;
 typedef struct termite_metal_lighton_attention_batch {
-  size_t count, scratch_bytes;
+  size_t count, scratch_bytes, block_count;
+  // Keep the original packet's total inline-page budget. Long rows can use
+  // space that a short or contiguous peer does not need.
+  uint32_t blocks[TERMITE_METAL_LIGHTON_BATCH_ROWS * 256u];
   id<MTLBuffer> scratch;
   termite_metal_lighton_attention_record rows[TERMITE_METAL_LIGHTON_BATCH_ROWS];
 } termite_metal_lighton_attention_batch;
@@ -30027,6 +30032,7 @@ static void termite_metal_lighton_attention_batch_abort(
     batch->rows[i].k = nil;
     batch->rows[i].v = nil;
     batch->rows[i].output = nil;
+    batch->rows[i].separate_table = nil;
   }
   batch->scratch = nil;
   free(batch);
@@ -30096,29 +30102,32 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   const uint32_t heads = batch->rows[0].params.num_heads,
                  kv_heads = batch->rows[0].params.num_kv_heads;
   uint32_t max_splits = 0;
-  uint32_t blocks[TERMITE_METAL_LIGHTON_BATCH_ROWS][256];
-  memset(blocks, 0, sizeof(blocks));
+  size_t longest = 0;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
     if (r->params.num_heads != heads || r->params.num_kv_heads != kv_heads ||
         r->q.gpuAddress == 0 || r->k.gpuAddress == 0 || r->v.gpuAddress == 0 ||
-        r->output.gpuAddress == 0)
+        r->output.gpuAddress == 0 || (r->separate_table && !r->separate_table.gpuAddress))
       return 0;
-    memcpy(blocks[i], r->blocks, r->params.block_count * sizeof(uint32_t));
+    if (r->params.block_count > batch->rows[longest].params.block_count)
+      longest = i;
     if (r->launch.params.split_count > max_splits)
       max_splits = r->launch.params.split_count;
   }
-  id<MTLBuffer> table = antfly_observe_metal_buffer(
-      [runtime->device newBufferWithBytes:blocks
-                                   length:batch->count * sizeof(blocks[0])
-                                  options:MTLResourceStorageModeShared],
-      ANTFLY_BUFFER_INITIALIZED);
-  if (table == nil || table.gpuAddress == 0 || batch->scratch.gpuAddress == 0)
-    return 0;
+  id<MTLBuffer> table = nil;
+  if (batch->block_count != 0) {
+    table = antfly_observe_metal_buffer(
+        [runtime->device newBufferWithBytes:batch->blocks
+                                     length:batch->block_count * sizeof(batch->blocks[0])
+                                    options:MTLResourceStorageModeShared],
+        ANTFLY_BUFFER_INITIALIZED);
+    if (!table.gpuAddress) return 0;
+  }
+  if (!batch->scratch.gpuAddress) return 0;
   termite_metal_lighton_batch_row rows[TERMITE_METAL_LIGHTON_BATCH_ROWS];
-  id<MTLResource> resources[TERMITE_METAL_LIGHTON_BATCH_ROWS * 4 + 2];
+  id<MTLResource> resources[TERMITE_METAL_LIGHTON_BATCH_ROWS * 5 + 2];
   size_t resource_count = 0;
-  resources[resource_count++] = table;
+  if (table) resources[resource_count++] = table;
   resources[resource_count++] = batch->scratch;
   for (size_t i = 0; i < batch->count; i++) {
     termite_metal_lighton_attention_record *r = &batch->rows[i];
@@ -30126,7 +30135,9 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
         .q = r->q.gpuAddress + r->q_offset,
         .k = r->k.gpuAddress,
         .v = r->v.gpuAddress,
-        .blocks = table.gpuAddress + i * sizeof(blocks[0]),
+        // The generated page mapper never dereferences blocks for a contiguous row.
+        .blocks = r->params.contiguous_blocks ? r->k.gpuAddress : r->separate_table ?
+            r->separate_table.gpuAddress : table.gpuAddress + r->block_offset * sizeof(uint32_t),
         .partial_o = batch->scratch.gpuAddress + r->scratch_offset,
         .output = r->output.gpuAddress + r->output_offset,
         .params = r->params,
@@ -30135,8 +30146,9 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
     resources[resource_count++] = r->k;
     resources[resource_count++] = r->v;
     resources[resource_count++] = r->output;
+    if (r->separate_table) resources[resource_count++] = r->separate_table;
   }
-  if (termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
+  if (table && termite_metal_decode_runtime_retain_frame_resource(runtime, table) != 0)
     return -1;
   // Ending the producer encoder orders all KV seeds and Q writes before the
   // two dispatches. Their indirect buffers are explicitly declared resident.
@@ -30159,6 +30171,13 @@ static int termite_metal_lighton_attention_encode_batch_kernel(
   antfly_metal_set_compute_pipeline(encoder, (runtime->lightonocr3_gqa_batch_reduce_pipeline));
   antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(batch->count, heads, 1), MTLSizeMake(256, 1, 1));
   [encoder endEncoding];
+  const termite_metal_paged_attention_params *p = &batch->rows[longest].params;
+  if (!runtime->batched_long_paged_attention_seen && p->block_count > 256u && batch->count >= 2) {
+    runtime->batched_long_paged_attention_seen = true;
+    if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3")))
+      fprintf(stderr, "LIGHTONOCR3 long_paged_attention_batch=1 rows=%zu kv_tokens=%u pages=%u page_size=%u contiguous=%u\n",
+              batch->count, p->kv_tokens, p->block_count, p->page_size, p->contiguous_blocks);
+  }
   for (size_t i = 0; i < batch->count; i++)
     batch->rows[i].owner->lightonocr3_gqa_split_calls += 1;
   return 1;
@@ -30200,9 +30219,14 @@ int termite_metal_decode_runtime_lighton_attention_batch_end(
     [encoder setBuffer:r->q offset:r->q_offset atIndex:0];
     [encoder setBuffer:r->k offset:0 atIndex:1];
     [encoder setBuffer:r->v offset:0 atIndex:2];
-    [encoder setBytes:r->blocks
-               length:r->params.block_count * sizeof(uint32_t)
-              atIndex:3];
+    if (r->params.contiguous_blocks)
+      [encoder setBytes:&r->params.contiguous_base_token length:sizeof(uint32_t) atIndex:3];
+    else if (r->separate_table)
+      [encoder setBuffer:r->separate_table offset:0 atIndex:3];
+    else
+      [encoder setBytes:batch->blocks + r->block_offset
+                 length:r->params.block_count * sizeof(uint32_t)
+                atIndex:3];
     [encoder setBytes:&zero_sink length:sizeof(zero_sink) atIndex:4];
     [encoder setBuffer:batch->scratch offset:r->scratch_offset atIndex:5];
     [encoder setBytes:&r->params length:sizeof(r->params) atIndex:6];
@@ -67507,9 +67531,6 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     const uint32_t zero_position = 0u;
     const size_t block_table_bytes = needed_blocks * sizeof(uint32_t);
     const size_t sinks_bytes = sinks != NULL ? num_heads * sizeof(float) : sizeof(zero_sink);
-    id<MTLBuffer> block_table_buffer = block_table_bytes > 4096u
-        ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED)
-        : nil;
     id<MTLBuffer> sinks_buffer = sinks != NULL && sinks_bytes > 4096u
         ? antfly_observe_metal_buffer([runtime->device newBufferWithBytes:sinks length:sinks_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED)
         : nil;
@@ -67517,11 +67538,9 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
     id<MTLBuffer> key_positions_buffer = has_explicit_positions
         ? antfly_observe_metal_buffer_purpose([runtime->device newBufferWithBytes:key_positions length:key_positions_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED, ANTFLY_PURPOSE_COMMAND_WORKSPACE)
         : nil;
-    if ((block_table_bytes > 4096u && block_table_buffer == nil) ||
-        (sinks != NULL && sinks_bytes > 4096u && sinks_buffer == nil) ||
+    if ((sinks != NULL && sinks_bytes > 4096u && sinks_buffer == nil) ||
         (has_explicit_positions && key_positions_buffer == nil)) return -14;
     if (frame_runtime->active_frame_cb != nil) {
-        if (block_table_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, block_table_buffer) != 0) return -14;
         if (sinks_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, sinks_buffer) != 0) return -14;
         if (key_positions_buffer != nil && termite_metal_decode_runtime_retain_frame_resource(frame_runtime, key_positions_buffer) != 0) return -14;
     }
@@ -67557,9 +67576,28 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         &split_launch,
         &decode_gqa_split_strict_failure);
     if (decode_gqa_split_strict_failure) return -15;
-    if (frame_runtime->lighton_attention_batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 &&
-        q_len == 1u && needed_blocks <= 256u) {
-        termite_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
+    termite_metal_lighton_attention_batch *batch = frame_runtime->lighton_attention_batch;
+    const bool collect = batch != NULL && use_decode_gqa_split && split_launch.lightonocr3 && q_len == 1u;
+    if (collect) params.contiguous_blocks = termite_metal_block_table_contiguous(
+        block_table, needed_blocks, page_size, kv_tokens, &params.contiguous_base_token);
+    id<MTLBuffer> block_table_buffer = nil;
+    if (block_table_bytes > 4096u && !params.contiguous_blocks) {
+        block_table_buffer = antfly_observe_metal_buffer(
+            [runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared],
+            ANTFLY_BUFFER_INITIALIZED);
+        if (!block_table_buffer || (frame_runtime->active_frame_cb != nil &&
+            termite_metal_decode_runtime_retain_frame_resource(frame_runtime, block_table_buffer) != 0)) return -14;
+    }
+    if (collect) {
+        const size_t table_capacity = sizeof(batch->blocks) / sizeof(batch->blocks[0]);
+        if (!params.contiguous_blocks && !block_table_buffer && needed_blocks > table_capacity - batch->block_count) {
+            // As with the sixteen-row packet boundary, the new encoder reuses
+            // split scratch only after the previous reduction finishes. The
+            // submitted page table is immutable and retained by the frame.
+            if (termite_metal_decode_runtime_lighton_attention_batch_end(frame_runtime) != 0 ||
+                termite_metal_decode_runtime_lighton_attention_batch_begin(frame_runtime) != 0) return -15;
+            batch = frame_runtime->lighton_attention_batch;
+        }
         const size_t scratch_offset = (batch->scratch_bytes + 255u) & ~(size_t)255u;
         if (batch->count >= TERMITE_METAL_LIGHTON_BATCH_ROWS ||
             scratch_offset > batch->scratch.length || split_launch.scratch_bytes > batch->scratch.length - scratch_offset ||
@@ -67576,7 +67614,16 @@ static int termite_metal_decode_runtime_encode_paged_attention_slot_ex(
         r->scratch_offset = scratch_offset;
         r->params = params;
         r->launch = split_launch;
-        memcpy(r->blocks, block_table, needed_blocks * sizeof(uint32_t));
+        if (!params.contiguous_blocks) {
+            if (block_table_buffer != nil) {
+                // The ordinary encoder already retained this table through frame completion.
+                r->separate_table = block_table_buffer;
+            } else {
+                r->block_offset = batch->block_count;
+                memcpy(batch->blocks + r->block_offset, block_table, block_table_bytes);
+                batch->block_count += needed_blocks;
+            }
+        }
         batch->scratch_bytes = scratch_offset + split_launch.scratch_bytes;
         return 0;
     }

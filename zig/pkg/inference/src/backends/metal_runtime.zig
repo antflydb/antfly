@@ -48761,6 +48761,102 @@ test "metal same-runtime paged-slot attention can defer completion to active fra
     try std.testing.expectApproxEqAbs(@as(f32, 7.0), actual[0], 1e-6);
 }
 
+test "LightOnOCR3 Metal batched decode retains 16-token page maps past 4096 tokens" {
+    if (!build_options.enable_metal or !metalDeviceAvailable() or !appleSimdgroupDeviceDefault()) return error.SkipZigTest;
+    const runtime = termite_metal_decode_runtime_create() orelse return error.SkipZigTest;
+    defer termite_metal_decode_runtime_destroy(runtime);
+    termite_metal_decode_runtime_set_qwen35_ocr_vector_loads(runtime, 1);
+
+    const page = 16;
+    const pages = 257;
+    const tokens = pages * page;
+    const heads = 8;
+    const kv_heads = 2;
+    const dim = 256;
+    const kv_width = kv_heads * dim;
+    const width = heads * dim;
+    const key_bytes = kv_width * @sizeOf(f16);
+    var tables: [2][pages]u32 = undefined;
+    for (0..pages) |i| {
+        tables[0][i] = @intCast(i * page);
+        tables[1][i] = @intCast((pages - 1 - i) * page);
+    }
+    // Zero Q makes the expected softmax a uniform mean. Opposite physical
+    // maps leave different numbers of nonzero values in their partial page.
+    const values = try std.testing.allocator.alloc(f32, tokens * kv_width);
+    defer std.testing.allocator.free(values);
+    @memset(values, 0);
+    @memset(values[(pages - 1) * page * kv_width ..], 1);
+    var source = try testDeviceTensorFromSlice(runtime, values, &.{ tokens, kv_width });
+    defer source.deinit();
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+        runtime,
+        0,
+        3,
+        source.deviceHandle(),
+        source.deviceByteOffset(),
+        source.deviceHandle(),
+        source.deviceByteOffset(),
+        tokens,
+        tokens,
+        kv_heads,
+        dim,
+        key_bytes,
+        key_bytes,
+        kv_width,
+        0,
+        &tables[0],
+        pages,
+        page,
+    ));
+    var query = try testDeviceTensorFromSlice(runtime, &@as([width]f32, @splat(0)), &.{ 1, width });
+    defer query.deinit();
+    var output = try MetalTensor.deviceAllocate(runtime, 2 * width * @sizeOf(f32), .private, &.{ 2, width });
+    defer output.deinit();
+    try beginFrame(runtime);
+    errdefer cancelFrame(runtime) catch {};
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_lighton_attention_batch_begin(runtime));
+    for (&tables, 0..) |*table, row| {
+        const visible = tokens - 15 + row;
+        try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_attention_paged_slot_device(
+            runtime,
+            0,
+            3,
+            query.deviceHandle(),
+            query.deviceByteOffset(),
+            table,
+            pages,
+            page,
+            1,
+            visible,
+            heads,
+            kv_heads,
+            dim,
+            key_bytes,
+            key_bytes,
+            visible - 1,
+            0,
+            0,
+            0.0,
+            null,
+            0,
+            output.deviceHandle(),
+            output.deviceByteOffset() + row * width * @sizeOf(f32),
+        ));
+    }
+    try std.testing.expectEqual(@as(c_int, 0), termite_metal_decode_runtime_lighton_attention_batch_end(runtime));
+    try submitFrame(runtime);
+    try waitFrame(runtime);
+    var counts: [3]u64 = undefined;
+    termite_metal_decode_runtime_lighton_attention_batch_stats(runtime, &counts);
+    try std.testing.expectEqual([3]u64{ 1, 2, 1 }, counts);
+    const actual = try tensorHostSlice(&output);
+    for (0..2) |row| {
+        const expected = @as(f32, if (row == 0) 1.0 else 16.0) / @as(f32, @floatFromInt(tokens - 15 + row));
+        for (actual[row * width ..][0..width]) |value| try std.testing.expectApproxEqAbs(expected, value, 1e-6);
+    }
+}
+
 test "metal donated KV on-frame attention fails closed on unsafe runtime state" {
     if (!build_options.enable_metal) return error.SkipZigTest;
     if (!metalDeviceAvailable()) return error.SkipZigTest;

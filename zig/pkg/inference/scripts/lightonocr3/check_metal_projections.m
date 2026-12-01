@@ -3032,7 +3032,7 @@ static int wide_mpp_check(termite_metal_decode_runtime *r,size_t rows,size_t in,
 static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
                                      size_t rows, size_t heads, size_t first_tokens,
                                      bool benchmark) {
-  const size_t dim = 256, kv_heads = heads / 4, page = 128, width = heads * dim;
+  const size_t dim = 256, kv_heads = heads / 4, page = 16, width = heads * dim;
   const size_t block_count = (first_tokens + (rows - 1) * 13 + page - 1) / page;
   const size_t physical = block_count * page;
   id<MTLBuffer> source =
@@ -3069,17 +3069,19 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
   r->attention_span_v_buffers[0] = v;
   r->attention_span_slot_key_row_bytes[0] = kv_heads * dim * 2;
   r->attention_span_slot_v_row_stride[0] = kv_heads * dim;
-  uint32_t blocks[block_count];
-  for (size_t i = 0; i < block_count; i++)
-    blocks[i] = (uint32_t)((block_count - 1 - i) * page);
+  uint32_t blocks[2][block_count];
+  for (size_t i = 0; i < block_count; i++) {
+    blocks[0][i] = (uint32_t)(i * page);
+    blocks[1][i] = (uint32_t)((block_count - 1 - i) * page);
+  }
   double elapsed[2] = {0};
   const size_t trials = benchmark ? 16 : 1;
   for (size_t trial = 0; trial < trials; trial++)
     for (size_t m = 0; m < (benchmark ? 2u : 5u); m++) {
       const size_t variant = (trial & 1) ? 1 - m : m;
       const size_t mode = variant ? 1 : 0;
-      const uint64_t batch_kernel_before =
-          r->lighton_attention_batch_kernel_calls;
+      const uint64_t batch_kernel_before = r->lighton_attention_batch_kernel_calls;
+      const uint64_t collected_rows_before = r->lighton_attention_batch_rows;
       if (variant == 4)
         setenv("TERMITE_METAL_DISABLE_LIGHTONOCR3_BATCHED_GQA_KERNEL", "1", 1);
       id<MTLComputePipelineState> saved_stage =
@@ -3104,26 +3106,31 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
       for (size_t row = 0; row < rows; row++) {
         const size_t tokens = first_tokens + row * 13;
         if (termite_metal_decode_runtime_encode_paged_attention_slot_ex(
-                r, r, r->active_frame_cb, 0, 3, q, row * width * 4, blocks, block_count, NULL, 0,
+                r, r, r->active_frame_cb, 0, 3, q, row * width * 4, blocks[row % 2], block_count, NULL, 0,
                 page, 1, tokens, heads, kv_heads, dim, kv_heads * dim * 2,
                 kv_heads * dim * 2, tokens - 1, 0, 0, 0, NULL, 0, result[mode],
                 16 + row * width * 4))
           return 4;
       }
       if (mode) {
-        if (r->lighton_attention_batch->count !=
-                ((variant == 2 || variant == 3) ? 0 : rows) ||
-            termite_metal_decode_runtime_lighton_attention_batch_end(r))
-          return 5;
+        if (termite_metal_decode_runtime_lighton_attention_batch_end(r) ||
+            r->lighton_attention_batch_rows - collected_rows_before !=
+                ((variant == 2 || variant == 3) ? 0 : rows)) return 5;
       }
       id<MTLCommandBuffer> cb = r->active_frame_cb;
       if (termite_metal_decode_runtime_end_planned_compute_scope(r) ||
           termite_metal_decode_runtime_submit_frame(r) ||
           termite_metal_decode_runtime_wait_frame(r))
         return 6;
-      if (variant == 1 &&
-          r->lighton_attention_batch_kernel_calls != batch_kernel_before + 1)
-        return 10;
+      if (variant == 1) {
+        const size_t packets = r->lighton_attention_batch_kernel_calls - batch_kernel_before;
+        const size_t expected = rows == 16 && first_tokens == 9400 ? 2 : 1;
+        if (packets != expected) return 10;
+        // Later rollback arms reuse result[1]. Check the real grouped kernel
+        // against the canonical split reduction before its output is replaced.
+        if (!benchmark && memcmp(out + 4, (uint32_t *)result[0].contents + 4,
+                                 rows * width * sizeof(float)) != 0) return 12;
+      }
       if (variant != 1 &&
           r->lighton_attention_batch_kernel_calls != batch_kernel_before)
         return 11;
@@ -3152,7 +3159,7 @@ static int ocr_attention_batch_check(termite_metal_decode_runtime *r,
              kh = h / 4;
       double best = -INFINITY, denom = 0, numer = 0;
       for (size_t t = 0; t < tokens; t++) {
-        size_t phys = blocks[t / page] + t % page;
+        size_t phys = blocks[row % 2][t / page] + t % page;
         double dot = 0;
         for (size_t d1 = 0; d1 < dim; d1++)
           dot += (double)qs[row * width + h * dim + d1] *
@@ -4764,10 +4771,12 @@ int main(int argc, const char **argv) {
                 if(rc){fprintf(stderr,"ATTENTION_BATCH_FAIL rc=%d\n",rc);return 125;}
             }
             if (strstr(argv[1], "benchmark") == NULL) {
-                const size_t long_contexts[] = {4090, 16345};
+                // Both sides of the old 256-page limit, the dense C8 serving
+                // window, a full packet slab, and the physical schedule limit.
+                const size_t long_contexts[][2] = {{4, 4090}, {8, 5977}, {16, 9400}, {4, 16345}};
                 for (size_t heads = 8; heads <= 16; heads += 8)
-                    for (size_t i = 0; i < 2; i++) {
-                        int rc = ocr_attention_batch_check(r, 4, heads, long_contexts[i], false);
+                    for (size_t i = 0; i < sizeof(long_contexts) / sizeof(long_contexts[0]); i++) {
+                        int rc = ocr_attention_batch_check(r, long_contexts[i][0], heads, long_contexts[i][1], false);
                         if (rc) { fprintf(stderr, "ATTENTION_BATCH_LONG_FAIL rc=%d\n", rc); return 125; }
                     }
             }
