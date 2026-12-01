@@ -16,7 +16,7 @@
 const std = @import("std");
 const png = @import("antfly_image").png;
 
-extern fn benchEncodeExactWebp(rgba: [*]const u8, width: u32, height: u32) usize;
+extern fn benchEncodeExactWebp(rgba: [*]const u8, width: u32, height: u32, method: c_int) usize;
 
 pub fn main(init: std.process.Init) !void {
     var args = try std.process.Args.Iterator.initAllocator(init.minimal.args, init.gpa);
@@ -28,6 +28,8 @@ pub fn main(init: std.process.Init) !void {
     const height = try std.fmt.parseInt(u32, args.next() orelse return error.ExpectedHeight, 10);
     const path = args.next() orelse return error.ExpectedRawRgbaFile;
     const iterations = try std.fmt.parseInt(u32, args.next() orelse "3", 10);
+    const method = if (codec == .webp) try std.fmt.parseInt(u8, args.next() orelse "4", 10) else 0;
+    if (method > 6) return error.InvalidWebpMethod;
     if (args.next() != null or iterations == 0 or width == 0 or height == 0 or width > 16383 or height > 16383) return error.InvalidArguments;
     const size = @as(usize, width) * height * 4;
     const pixels = try std.Io.Dir.cwd().readFileAlloc(init.io, path, init.gpa, .limited(size + 1));
@@ -41,7 +43,7 @@ pub fn main(init: std.process.Init) !void {
                 defer init.gpa.free(output);
                 break :size output.len;
             },
-            .webp => benchEncodeExactWebp(pixels.ptr, width, height),
+            .webp => benchEncodeExactWebp(pixels.ptr, width, height, method),
         };
         if (bytes == 0) return error.EncodingFailed;
         const elapsed = std.Io.Clock.awake.now(init.io).nanoseconds - start.nanoseconds;

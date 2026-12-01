@@ -16,13 +16,13 @@
 #include <stdint.h>
 #include <webp/encode.h>
 
-size_t benchEncodeExactWebp(const uint8_t *rgba, uint32_t width, uint32_t height) {
+size_t benchEncodeExactWebp(const uint8_t *rgba, uint32_t width, uint32_t height, int method) {
     WebPConfig config;
     WebPPicture picture;
     if (!WebPConfigInit(&config) || !WebPPictureInit(&picture)) return 0;
     config.lossless = 1;
     config.exact = 1;
-    config.method = 4;
+    config.method = method;
     picture.use_argb = 1;
     picture.width = (int)width;
     picture.height = (int)height;
