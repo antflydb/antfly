@@ -26,6 +26,7 @@ wall interval. Select a single fixture to measure its isolated throughput.
 On a shared GPU, run --collect native, unload that server, then run
 --collect vllm with the same workload. --compare native.json vllm.json
 --output pair.json joins those receipts without contacting either server.
+Pass a second native receipt to compare against a frozen native baseline.
 --require-native-win additionally checks strict matched work, faster p50 and
 p95 overall and on each fixture, and higher wall pages/s at every concurrency.
 """
@@ -125,7 +126,23 @@ def token_work(row):
     count = row.get("visible_tokens")
     if type(prompt) is not int or prompt <= 0 or type(count) is not int or count <= 0:
         return None
-    return prompt, count, row["visible_ids_sha256"]
+    tokens = row.get("visible_ids_sha256")
+    transcript = row.get("transcript_sha256")
+    if not tokens or not transcript:
+        return None
+    return prompt, count, tokens, transcript
+
+
+def same_token_work(native, reference, reference_label):
+    work = token_work(native)
+    if work is None or work != token_work(reference):
+        return False
+    # vLLM can include the terminal EOS in its HTTP usage. Retokenizing
+    # identical text alone would also accept unrelated extra decoder work.
+    difference = (
+        reference["usage"]["completion_tokens"] - native["usage"]["completion_tokens"]
+    )
+    return difference == 0 or (reference_label == "vllm" and difference == 1)
 
 
 def summarize(rows, wall):
@@ -144,18 +161,20 @@ def summarize(rows, wall):
     }
 
 
-def paired_summary(native, vllm, strict, require_native_win=False):
+def paired_summary(
+    native, reference, strict, require_native_win=False, reference_label="vllm"
+):
     same_schedule = True
     mismatches = {}
     for phase in ("warmup", "measured"):
-        rows_a, rows_b = native[phase], vllm[phase]
+        rows_a, rows_b = native[phase], reference[phase]
         same_schedule &= bool(rows_a) and [r["case"] for r in rows_a] == [
             r["case"] for r in rows_b
         ]
         mismatches[phase] = [
             i
             for i, (a, b) in enumerate(zip(rows_a, rows_b))
-            if token_work(a) is None or token_work(a) != token_work(b)
+            if not same_token_work(a, b, reference_label)
         ]
     matched = same_schedule and not any(mismatches.values())
     qualified = (
@@ -163,7 +182,7 @@ def paired_summary(native, vllm, strict, require_native_win=False):
         and (matched or not (strict or require_native_win))
         and all(
             row["quality_passed"]
-            for run in (native, vllm)
+            for run in (native, reference)
             for row in run["warmup"] + run["measured"]
         )
     )
@@ -174,19 +193,19 @@ def paired_summary(native, vllm, strict, require_native_win=False):
         "work_mismatches": mismatches if strict else None,
     }
     if qualified:
-        result["native_pages_per_second_over_vllm"] = (
-            vllm["wall_seconds"] / native["wall_seconds"]
+        result[f"native_pages_per_second_over_{reference_label}"] = (
+            reference["wall_seconds"] / native["wall_seconds"]
         )
         result["native_latency_speedup"] = {
-            key: vllm["overall"][key] / native["overall"][key]
+            key: reference["overall"][key] / native["overall"][key]
             for key in ("p50_ms", "p95_ms")
         }
     if require_native_win:
         missed = []
         if qualified:
-            groups = [("overall", native["overall"], vllm["overall"])]
+            groups = [("overall", native["overall"], reference["overall"])]
             groups.extend(
-                (f"by_case.{name}", left, vllm["by_case"][name])
+                (f"by_case.{name}", left, reference["by_case"][name])
                 for name, left in native["by_case"].items()
             )
             for scope, left, right in groups:
@@ -196,16 +215,16 @@ def paired_summary(native, vllm, strict, require_native_win=False):
                             {
                                 "metric": f"{scope}.{metric}",
                                 "native": left[metric],
-                                "vllm": right[metric],
+                                reference_label: right[metric],
                             }
                         )
             rate = "qualified_pages_per_wall_second"
-            if not native["overall"][rate] > vllm["overall"][rate]:
+            if not native["overall"][rate] > reference["overall"][rate]:
                 missed.append(
                     {
                         "metric": f"overall.{rate}",
                         "native": native["overall"][rate],
-                        "vllm": vllm["overall"][rate],
+                        reference_label: reference["overall"][rate],
                     }
                 )
         result["native_win"] = {"met": qualified and not missed, "missed": missed}
@@ -230,13 +249,13 @@ def summarize_cohort(rows, wall, names):
     }
 
 
-def compare_receipts(native, vllm, require_match=False, require_native_win=False):
+def compare_receipts(native, reference, require_match=False, require_native_win=False):
     work = native["workload"]
-    if work != vllm["workload"]:
+    if work != reference["workload"]:
         different = sorted(
             k
-            for k in work.keys() | vllm["workload"].keys()
-            if work.get(k) != vllm["workload"].get(k)
+            for k in work.keys() | reference["workload"].keys()
+            if work.get(k) != reference["workload"].get(k)
         )
         raise ValueError(f"workload mismatch: {', '.join(different)}")
     if (require_match or require_native_win) and not work["match_work"]:
@@ -247,7 +266,11 @@ def compare_receipts(native, vllm, require_match=False, require_native_win=False
         or min(*work["concurrency"], work["warmup_waves"], work["waves"]) < 1
     ):
         raise ValueError("empty workload or nonpositive concurrency/wave count")
-    for endpoint, report in (("native", native), ("vllm", vllm)):
+    provider = reference.get("collection")
+    if provider not in ("native", "vllm"):
+        raise ValueError("expected a single-endpoint native or vllm reference receipt")
+    label = "baseline" if provider == "native" else "vllm"
+    for endpoint, report in (("native", native), (provider, reference)):
         if report.get("collection") != endpoint:
             raise ValueError(f"expected a single-endpoint {endpoint} receipt")
         if [r["concurrency"] for r in report["runs"]] != work["concurrency"]:
@@ -270,19 +293,19 @@ def compare_receipts(native, vllm, require_match=False, require_native_win=False
                 summarize_cohort(samples["measured"], wall, work["fixture_order"])
             )
     groups = []
-    for n, v in zip(native["runs"], vllm["runs"]):
+    for n, v in zip(native["runs"], reference["runs"]):
         group = {
             "concurrency": n["concurrency"],
             "comparison": paired_summary(
-                n["native"], v["vllm"], work["match_work"], require_native_win
+                n["native"], v[provider], work["match_work"], require_native_win, label
             ),
         }
-        for endpoint, samples in (("native", n["native"]), ("vllm", v["vllm"])):
+        for endpoint, samples in (("native", n["native"]), (label, v[provider])):
             group[endpoint] = {
                 k: samples[k] for k in ("wall_seconds", "overall", "by_case")
             }
         groups.append(group)
-    return {"workload": work, "runs": groups}
+    return {"workload": work, "reference": label, "runs": groups}
 
 
 def main():
@@ -292,7 +315,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--collect", choices=["native", "vllm"])
     mode.add_argument(
-        "--compare", nargs=2, type=Path, metavar=("NATIVE_RECEIPT", "VLLM_RECEIPT")
+        "--compare", nargs=2, type=Path, metavar=("NATIVE_RECEIPT", "REFERENCE_RECEIPT")
     )
     parser.add_argument("--native-url")
     parser.add_argument("--vllm-url")
@@ -329,7 +352,7 @@ def main():
     parser.add_argument(
         "--match-work",
         action="store_true",
-        help="require equal measured prompt lengths and retokenized visible ID sequences on every pair",
+        help="require matching transcripts, prompt lengths, measured completion work and visible IDs on every pair",
     )
     parser.add_argument("--tokenizer-json", type=Path)
     parser.add_argument("--output", type=Path, required=True)
@@ -355,7 +378,9 @@ def main():
             parser.error(str(exc))
         combined["sources"] = {
             k: {"path": str(path), "sha256": hashlib.sha256(data).hexdigest()}
-            for k, path, data in zip(("native", "vllm"), args.compare, sources)
+            for k, path, data in zip(
+                ("native", combined["reference"]), args.compare, sources
+            )
         }
         args.output.write_text(json.dumps(combined, indent=2) + "\n")
         for group in combined["runs"]:

@@ -33,6 +33,7 @@ def sample(name, seconds=1):
         "usage": {"prompt_tokens": 32, "completion_tokens": 6},
         "visible_tokens": 6,
         "visible_ids_sha256": "same",
+        "transcript_sha256": "same-text",
     }
 
 
@@ -114,6 +115,16 @@ class HttpCorpusTest(unittest.TestCase):
 
         a, b = receipt("native"), receipt("vllm")
         self.assertTrue(compare_receipts(a, b)["runs"][0]["comparison"]["qualified"])
+        baseline = receipt("native")
+        compared = compare_receipts(a, baseline, require_native_win=True)
+        self.assertEqual(compared["reference"], "baseline")
+        run = compared["runs"][0]
+        self.assertIn("baseline", run)
+        self.assertEqual(run["comparison"]["native_pages_per_second_over_baseline"], 1)
+        baseline["runs"][0]["native"]["measured"][0]["usage"]["completion_tokens"] += 1
+        self.assertFalse(
+            compare_receipts(a, baseline)["runs"][0]["comparison"]["qualified"]
+        )
         for key, value in (
             ("max_output_tokens", {"invoice": 256}),
             ("timeout", 120),
@@ -141,6 +152,9 @@ class HttpCorpusTest(unittest.TestCase):
         for mutate in (
             lambda row: row["usage"].update(prompt_tokens=30),
             lambda row: row.update(visible_ids_sha256="different"),
+            lambda row: row.update(transcript_sha256="different"),
+            lambda row: row["usage"].update(completion_tokens=8),
+            lambda row: row["usage"].update(completion_tokens=5),
             lambda row: row.update(visible_tokens=4),
             lambda row: row.update(usage=None),
             lambda row: row["usage"].update(completion_tokens=False),

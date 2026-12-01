@@ -3707,8 +3707,11 @@ Supply the same corpus, concurrency, token budget and checkpoint tokenizer
 with `--match-work`. The offline `--compare native.json vllm.json
 --require-native-win` command requires complete OCR, equal prompt lengths
 and visible tokens, lower native median and p95 overall and for each
-fixture, and higher pages/s at every measured concurrency. For isolated
-dense throughput, generate the maintained table with `make_corpus.py
+fixture, and higher pages/s at every measured concurrency. To compare two
+Antfly revisions, pass the baseline native receipt as the second argument.
+Both native revisions must report the same completion count. The vLLM
+comparison allows its single terminal EOS. Both comparisons require the
+same transcript bytes. For isolated dense throughput, generate the maintained table with `make_corpus.py
 --dense` and select `--cases dense-table`.
 
 The next 0.8B serving comparisons used the same image bytes, complete
@@ -3783,3 +3786,13 @@ The candidate missed both throughput controls. In its first phase the
 reader reported about 512 seconds of decode and 4.6 seconds of vision
 work. These accumulated stage times isolate decoding as the larger cost
 for this page. The GPU was shared during the comparison.
+
+The native-to-native comparison on the M4 Max matched the full HTTP
+outputs at one client. Relative to `62b5a97945`, `032541cd39` improved
+0.8B ordinary pages/s by 14.1% and 15.4% in the two orders and dense
+pages/s by 12.4% and 13.3%. The 4B ordinary improvements were 4.5%
+and 5.6%. Each of those pairs also improved every measured document's p50
+and p95. The first configuration used 16 GiB of scratch and the default
+work-unit limit. The later one used 20 GiB and 2,048 work units, so the
+comparison includes the resource-policy change. Concurrent groups with
+incomplete baseline requests have no qualified speedup.
