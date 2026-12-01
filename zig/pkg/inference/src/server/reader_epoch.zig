@@ -190,7 +190,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             cuda_vision_group: ?qwen3vl_projector.ResidentBatchGeometry = null,
             metal_vision_bank_bytes: ?usize = null,
             vision_publication_bytes: usize = 0,
-            denied_unified_refill_bytes: usize = 0,
+            denied_refill: reader_execution_pool.Refill = .none,
             features: ExecutionFeatures = .{},
             control: InferenceExecutionControl,
             kv_dtype: runtime.kv.pool.KvDType = .f16,
@@ -209,6 +209,48 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 peak: ?usize,
                 host_peak: usize,
             };
+
+            fn acquirePageResource(self: *Factory, request: runtime.tier.memory.AdmissionRequest, reader: bool) !model_manager_mod.GenerationAdmissionLease {
+                const policy = self.model.session.run_admission;
+                const domain = self.node.model_manager.resource_domain;
+                const observe = policy != null and domain != null and policy.?.controller == domain.?.admission;
+                var capture = runtime.tier.memory.AdmissionFailure.Capture.init(request.failure);
+                var actual = request;
+                if (observe) actual.failure = &capture.failure;
+                const result = if (reader)
+                    self.node.model_manager.acquireReaderResources(self.model, actual, self.control)
+                else
+                    self.node.model_manager.acquireGenerationResources(&.{.{ .session = self.model.session, .resources = actual }});
+                return result catch |err| {
+                    if (observe) {
+                        capture.publish(err);
+                        if (err == error.ResourceTemporarilyUnavailable) if (capture.failure.contentionSnapshot()) |denial| {
+                            // The terminal controller request excludes borrowed workspace.
+                            switch (denial.pressure) {
+                                .live_host => self.denied_refill = .{ .live_host = runtime.tier.memory.liveHostBytes(denial.requested) catch return err },
+                                .shared_unified => if (request.device_start == .refill and self.metal_vision_bank_bytes != null) {
+                                    self.denied_refill = .{ .shared_unified = denial.requested.hostTotalBytes() +| denial.requested.backendTotalBytes() };
+                                },
+                                else => {},
+                            }
+                        };
+                    }
+                    return err;
+                };
+            }
+
+            fn includeRolledBackLive(self: *Factory, lease: *const model_manager_mod.GenerationAdmissionLease) void {
+                if (self.denied_refill != .live_host) return;
+                // The next compound attempt must reacquire these pending
+                // increments. Borrowed/prepaid workspace is already funded.
+                if (lease.resources) |*resource| self.denied_refill.live_host +|= resource.live_reserved_bytes;
+            }
+
+            fn rollbackPeak(self: *Factory, peak: *reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease), before: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease).Mark) void {
+                if (self.denied_refill == .live_host)
+                    for (peak.leases[before.count..peak.count]) |*lease| self.includeRolledBackLive(lease);
+                peak.rollback(before);
+            }
 
             fn pagePlan(self: *const Factory, peak: ?usize, host_peak: usize) PagePlan {
                 return .{ .group = self.cuda_vision_group, .vision = peak orelse 0, .host = host_peak, .decoder = self.decoder_workspace };
@@ -456,7 +498,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                         }
                         const now = platform.time.monotonicNs();
                         if (!admission_wait.canRetry(now, null, factory.control.deadline_ns)) return err;
-                        try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now, 0);
+                        try admission_wait.waitForRetry(factory.control, admission_controller, observed_capacity, now, factory.denied_refill);
                         continue;
                     };
                     break admitted;
@@ -756,8 +798,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     .failure = self.failure,
                     .amounts = if (self.host) .{ .host_scratch_bytes = bytes } else .{ .backend_scratch_bytes = bytes },
                 };
-                if (self.host) return f.node.model_manager.acquireGenerationResources(&.{.{ .session = f.model.session, .resources = request }});
-                return f.node.model_manager.acquireReaderResources(f.model, request, f.control);
+                return f.acquirePageResource(request, !self.host);
             }
         };
 
@@ -1307,37 +1348,21 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return funding;
         }
         fn acquirePrimaryOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
-            const Memory = runtime.tier.memory;
-            var request = Memory.AdmissionRequest{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts };
-            var capture = Memory.AdmissionFailure.Capture.init(request.failure);
-            const track_refill = !unpublished and factory.metal_vision_bank_bytes != null and
-                factory.model.session.run_admission != null and factory.node.model_manager.resource_domain != null and
-                factory.model.session.run_admission.?.controller == factory.node.model_manager.resource_domain.?.admission;
-            if (track_refill) request.failure = &capture.failure;
-            return factory.node.model_manager.acquireReaderResources(factory.model, request, factory.control) catch |err| {
-                if (track_refill) {
-                    capture.publish(err);
-                    if (err == error.ResourceTemporarilyUnavailable) if (capture.failure.contentionSnapshot()) |denial| {
-                        // Only this fixed PAGE's final controller request is
-                        // stable across retries. A shared peak can change when
-                        // other pages join or retire. The controller already
-                        // subtracted any prepaid workspace from requested.
-                        if (denial.pressure == .shared_unified)
-                            factory.denied_unified_refill_bytes = denial.requested.hostTotalBytes() +| denial.requested.backendTotalBytes();
-                    };
-                }
+            const request: runtime.tier.memory.AdmissionRequest = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts };
+            return factory.acquirePageResource(request, true) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
                 if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
                     if (try norms.releaseUnusedOptionalFundingOutside()) {
                         // SAME PAGE amounts, exactly one retry, no math replay.
-                        return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }});
+                        factory.denied_refill = .none;
+                        return factory.acquirePageResource(request, false);
                     }
                 };
                 return err;
             };
         }
         fn admitPageInternal(ctx: *LightOnStreamContext, factory: *Factory, index: ?usize, peak: ?usize, host_peak: usize, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !PageFunding {
-            factory.denied_unified_refill_bytes = 0;
+            factory.denied_refill = .none;
             if (unpublished) std.debug.assert(ctx.cb == null and ctx.worker == null and ctx.registered_pages == 0);
             var parked: ?AdmissionPark = if (!unpublished) try ctx.parkForAdmission(factory.control) else null;
             defer if (parked) |*owner| owner.restore() catch platform.inference_process_supervisor.restartWorker();
@@ -1373,13 +1398,16 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 var new_auxiliary: ?model_manager_mod.GenerationAdmissionLease = null;
                 var committed = false;
                 defer if (!committed) {
-                    if (new_auxiliary) |*lease| lease.release();
+                    if (new_auxiliary) |*fresh| {
+                        factory.includeRolledBackLive(fresh);
+                        fresh.release();
+                    }
                     // No GPU consumer can use these increments before this
                     // gate returns. A denied page must not strand shared leases
                     // that keep all pending pages from ever entering the epoch.
-                    if (vision_mark) |before| ctx.vision_peak.rollback(before);
-                    if (host_mark) |before| ctx.vision_host_peak.rollback(before);
-                    if (decoder_mark) |before| ctx.decoder_peak.rollback(before);
+                    if (vision_mark) |before| factory.rollbackPeak(&ctx.vision_peak, before);
+                    if (host_mark) |before| factory.rollbackPeak(&ctx.vision_host_peak, before);
+                    if (decoder_mark) |before| factory.rollbackPeak(&ctx.decoder_peak, before);
                     ctx.decoder_workspace = old_workspace;
                     ctx.metal_vision_peak = old_metal_vision;
                     if (vision_mark != null) ctx.published_vision_peak.store(ctx.vision_peak.bytes, .release);
@@ -1387,7 +1415,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                     if (decoder_mark != null) ctx.published_decoder_peak.store(ctx.decoder_peak.bytes, .release);
                 };
                 if (needs_auxiliary) {
-                    new_auxiliary = try factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() } }});
+                    new_auxiliary = try factory.acquirePageResource(.{ .backend_class = .gpu, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = ctx.features.auxiliaryAmounts() }, false);
                 }
                 const active = try ctx.activePlan(factory.pagePlan(peak, host_peak));
                 if (peak) |per_item| {
@@ -2332,12 +2360,31 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
     var sink: memory.AdmissionFailure = .{};
     var factory: Context.Factory = .{ .model = &model, .node = &node, .cfg = .{}, .limits = .{}, .physical_rows_limit = 8, .control = .{ .admission_failure = &sink }, .metal_vision_bank_bytes = 0 };
     const amounts: memory.AdmissionAmounts = .{ .host_scratch_bytes = 30, .backend_kv_bytes = 20 };
-    try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, false));
-    try std.testing.expectEqual(@as(usize, 30), factory.denied_unified_refill_bytes);
-    const failure = sink.contentionSnapshot().?;
-    try std.testing.expect(failure.pressure == .shared_unified);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = 30 }, failure.requested);
-    try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
+    inline for (.{ true, false }) |unpublished| {
+        factory.denied_refill = .none;
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, unpublished));
+        try std.testing.expectEqual(@as(usize, 30), factory.denied_refill.shared_unified);
+        const failure = sink.contentionSnapshot().?;
+        try std.testing.expect(failure.pressure == .shared_unified);
+        try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = 30 }, failure.requested);
+        try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
+    }
+
+    resident.release();
+    controller.live_capacity_bytes = 25;
+    controller.live_epoch = 1;
+    controller.live_refresh_after_ns = std.math.maxInt(u64);
+    var prefix = try factory.acquirePageResource(.{ .backend_class = .gpu, .limits = .{}, .amounts = .{ .host_scratch_bytes = 5 } }, false);
+    defer prefix.release();
+    inline for (.{ true, false }) |unpublished| {
+        factory.denied_refill = .none;
+        try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, unpublished));
+        try std.testing.expect(sink.contentionSnapshot().?.pressure == .live_host);
+        try std.testing.expectEqual(@as(usize, 30), factory.denied_refill.live_host);
+        factory.includeRolledBackLive(&prefix);
+        try std.testing.expectEqual(@as(usize, 35), factory.denied_refill.live_host);
+        try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
+    }
 }
 
 test "reader unpublished creator page and SharedPeaks preserve exact quota through adoption all OOM and cancellation" {
