@@ -255,6 +255,7 @@ test "ordered artifact inventory graph publication validates guards generations 
             try binding.stage(alloc, &writer, command);
             var activate = command;
             activate.mode = .activate;
+            activate.authority_epoch = missing.binding.epoch;
             try publication.stageAuthority(&writer, activate);
             try writer.commit();
         }
@@ -271,7 +272,10 @@ test "ordered artifact inventory graph publication validates guards generations 
             var too_small: validation.Budget = .{ .clock = budget.clock, .limits = .{ .bytes = 1 } };
             try std.testing.expectError(error.GraphConstraintCapacity, store.previewDagPublicationImage(arena.allocator(), command, &too_small));
             try std.testing.expectEqual(validation.Dimension.bytes, too_small.exhausted.?);
-            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), command, &budget));
+            var guarded = command;
+            guarded.authority_epoch += 1; // The catalog refresh above advances the authority.
+            guarded.publication_digest = guarded.digest();
+            try std.testing.expectError(error.EnrichmentSourceChanged, store.previewDagPublicationImage(arena.allocator(), guarded, &budget));
             {
                 const document_key = try keys.documentKeyAlloc(arena.allocator(), "owner");
                 const timestamp_key = try keys.ttlKeyAlloc(arena.allocator(), "owner");
@@ -282,7 +286,6 @@ test "ordered artifact inventory graph publication validates guards generations 
                 try writer.put(timestamp_key, timestamp);
                 try writer.commit();
             }
-            var guarded = command;
             {
                 var read = try store.beginReadTxn();
                 defer read.abort();
