@@ -1646,6 +1646,7 @@ const PageRenderWorker = struct {
         const dpi = (@as(u64, raster.effective_dpi) * @max(encoded.width, encoded.height)) / @max(raster.width, raster.height);
         self.rendered_png = .{
             .encoded = encoded.bytes,
+            .resized_for_output = encoded.width != raster.width or encoded.height != raster.height,
             .mime_type = if (encoded.webp) .webp else .png,
             .width = encoded.width,
             .height = encoded.height,
@@ -2014,6 +2015,7 @@ fn renderParsedPageWorkBatchAlloc(
                 results[candidate.request_index].rendered = .{
                     .encoded = owned_png,
                     .mime_type = rendered.mime_type,
+                    .resized_for_output = rendered.resized_for_output,
                     .requested_dpi = rendered.requested_dpi,
                     .effective_dpi = rendered.effective_dpi,
                     .width = rendered.width,
@@ -5349,6 +5351,7 @@ test "bounded render batch downsizes pages before retaining outputs" {
     try std.testing.expect(batch.results[0].failure == null);
     const rendered = batch.results[0].rendered.?;
     try std.testing.expect(rendered.encoded.len <= output_limit);
+    try std.testing.expect(rendered.resized_for_output);
     try std.testing.expect(rendered.width < baseline.width or rendered.height < baseline.height);
 }
 
@@ -5371,6 +5374,7 @@ test "negotiated WebP preserves the original page pixels with and without a wire
         defer batch.deinit(alloc);
         const page = batch.results[0].rendered orelse return batch.results[0].failure.?;
         try std.testing.expectEqualStrings("image/webp", page.mime());
+        try std.testing.expect(!page.resized_for_output);
         try std.testing.expectEqual(baseline.effective_dpi, page.effective_dpi);
         const decoded = try image.webp.decodeRgba(alloc, page.encoded);
         defer alloc.free(decoded.rgba);

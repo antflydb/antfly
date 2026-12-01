@@ -1514,7 +1514,8 @@ test "document extraction parses explicit render resolution policy" {
     var adaptive = try parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"model_input\"}}}");
     defer adaptive.deinit(std.testing.allocator);
     try std.testing.expectEqual(pdf.RenderResolutionPolicy.model_input, adaptive.ocr_render_resolution);
-    try std.testing.expectEqual(@as(u16, 2), renderPolicy(adaptive).version);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(adaptive).version);
+    try std.testing.expectEqual(@as(u16, 3), renderPolicy(default_config).version);
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":\"automatic\"}}}"));
     try std.testing.expectError(error.InvalidDocumentExtractionConfig, parseConfig(std.testing.allocator, "{\"ocr\":{\"reader\":{\"provider\":\"antfly\",\"model\":\"r\"},\"render\":{\"resolution\":123}}}"));
 }
@@ -2931,11 +2932,16 @@ pub fn verifyChecksumDigestHex(config: Config, digest_hex: []const u8) !void {
     }
 }
 
+/// Version of the PNG-only pixel preparation used by page embeddings.
+pub fn pngRenderPolicyVersion(config: Config) u16 {
+    return if (config.ocr_render_resolution == .model_input) 2 else 1;
+}
+
 pub fn renderPolicy(config: Config) pdf.RenderPolicy {
     return .{
-        // Fixed-DPI pages retain the original pixels. Adaptive PNG candidates
-        // now use bounded encoding and may select different output geometry.
-        .version = if (config.ocr_render_resolution == .model_input) 2 else 1,
+        // Either codec can now rescue a previously failed fixed-DPI page or
+        // preserve a larger model-input raster under the same wire cap.
+        .version = 3,
         .sampling = config.ocr_render_sampling,
         .resolved_profile = config.ocr_render_sampling.profile(),
         .resolution = config.ocr_render_resolution,

@@ -1218,10 +1218,6 @@ test "PDF image embedding has a media-sized batch byte default" {
     try std.testing.expect(!requestCanBatchPlainDense(request));
 }
 
-fn sharedPdfPlanningMime(capabilities: anytype) []const u8 {
-    return if (capabilities.acceptsMimeType("image/webp")) "image/webp" else "image/png";
-}
-
 const PdfCodecPolicy = @FieldType(document_extraction_mod.PdfPageRenderRequest, "codecs");
 
 fn pdfReaderCodecs(capabilities: anytype) ?PdfCodecPolicy {
@@ -13098,6 +13094,7 @@ const SharedPdfTransform = struct {
     height: ?u32,
     output_bytes: usize,
     raster: bool,
+    codecs: PdfCodecPolicy = .png,
     decode_stream_bytes: usize,
     decode_working_bytes: usize,
     render_pixels: u64,
@@ -13126,12 +13123,25 @@ const SharedPdfTransform = struct {
     /// Encoded owners cannot promise the original raster geometry: their
     /// output-byte policy may already have resized the page.
     fn canSupply(self: @This(), consumer: @This()) bool {
-        if (std.meta.eql(self, consumer)) return true;
-        if (!self.raster or consumer.raster) return false;
         var physical = consumer;
-        physical.raster = true;
-        physical.output_bytes = 0;
+        if (self.raster and !consumer.raster) {
+            // Shared rasters currently materialize full-resolution PNGs.
+            if (consumer.codecs == .webp) return false;
+            physical.raster = true;
+            physical.output_bytes = 0;
+        } else if (!self.raster and self.codecs != consumer.codecs and
+            self.codecs != .adaptive and consumer.codecs != .adaptive) return false;
+        physical.codecs = self.codecs;
         return std.meta.eql(self, physical);
+    }
+
+    fn canSupplyEncodedPage(self: @This(), consumer: @This(), result: anytype) bool {
+        if (self.codecs == consumer.codecs) return true;
+        // A failed or resized single-codec attempt cannot establish what a
+        // peer with another lossless option could retain at full resolution.
+        const page = result.rendered orelse return false;
+        if (consumer.codecs == .adaptive) return !page.resized_for_output;
+        return if (consumer.codecs == .png) page.mime_type == .png else page.mime_type == .webp;
     }
 };
 
@@ -13184,6 +13194,37 @@ test "shared PDF transform distinguishes geometry from lossless representation" 
     png.width = null;
     png.render_pixels -= 1;
     try std.testing.expect(!raw.canSupply(png));
+}
+
+test "shared PDF consumers keep independent codec and resolution choices" {
+    const png = SharedPdfTransform.init(.{}, 50_000, null, null, 1024, false);
+    var adaptive = png;
+    adaptive.codecs = .adaptive;
+    var webp = png;
+    webp.codecs = .webp;
+    const raster = SharedPdfTransform.init(.{}, 50_000, null, null, 1, true);
+    try std.testing.expect(!raster.canSupply(webp));
+    try std.testing.expect(raster.canSupply(adaptive));
+    try std.testing.expect(!png.canSupply(webp));
+    try std.testing.expect(png.canSupply(adaptive));
+    const Result = std.meta.Elem(@FieldType(document_extraction_mod.RenderedPdfPageBatch, "results"));
+    var result = Result{ .page_number = 1, .failure = error.RenderedPageOutputTooLarge };
+    try std.testing.expect(!png.canSupplyEncodedPage(adaptive, result));
+    result = .{ .page_number = 1, .rendered = .{
+        .encoded = &.{},
+        .width = 512,
+        .height = 512,
+        .requested_dpi = 150,
+        .effective_dpi = 72,
+    } };
+    // The original planned geometry can already have a low effective DPI.
+    try std.testing.expect(png.canSupplyEncodedPage(adaptive, result));
+    result.rendered.?.resized_for_output = true;
+    try std.testing.expect(!png.canSupplyEncodedPage(adaptive, result));
+    try std.testing.expect(adaptive.canSupplyEncodedPage(png, result));
+    result.rendered.?.mime_type = .webp;
+    try std.testing.expect(!adaptive.canSupplyEncodedPage(png, result));
+    try std.testing.expect(adaptive.canSupplyEncodedPage(webp, result));
 }
 
 /// Called only by the single-flight replay owner, after acquiring its lease
@@ -13565,10 +13606,10 @@ const SharedPdfWindowScheduler = struct {
         for (1..consumer.plans.items.len) |count| consumer.plans.items[count] = embedder.withPartLease(execution_lease).partInvocationMemoryForMime(
             requestEmbeddingName(request),
             count,
-            sharedPdfPlanningMime(caps),
+            "image/png",
             request.expected_dims,
         ) catch |err| return embeddingInvocationFailure(self.runtime, self.runtime.active_provider_guard, embedder.part_request_context, err);
-        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try consumer.plans.items[1].attachment_transport.maxRawBytesForLimits(sharedPdfPlanningMime(caps).len, 1, consumer.max_bytes, std.math.maxInt(usize)));
+        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try consumer.plans.items[1].attachment_transport.maxRawBytesForLimits("image/png".len, 1, consumer.max_bytes, std.math.maxInt(usize)));
         consumer.transform = SharedPdfTransform.init(consumer.config, caps.renderPixelLimit(raster), if (caps.image_transform) |t| t.target_width else null, if (caps.image_transform) |t| t.target_height else null, page_bytes, raster);
         consumer.enabled = true;
     }
@@ -13719,11 +13760,12 @@ const SharedPdfWindowScheduler = struct {
                     } else break :blk PdfEmbeddingRenderedWindow{ .encoded = encoded };
                     continue;
                 } else rendered;
-                if (media == .encoded and pdfReaderCodecs(consumer.capabilities) != .adaptive) {
-                    const incompatible = for (media.encoded.results) |page| {
-                        if (page.rendered) |im| if (!consumer.capabilities.acceptsMimeType(im.mime())) break true;
-                    } else false;
-                    if (incompatible) continue;
+                if (media == .encoded and transform.codecs != consumer.transform.codecs) {
+                    const compatible = for (media.encoded.results, 0..) |page, i| {
+                        if (pending_mask) |mask| if (!mask[i]) continue;
+                        if (!transform.canSupplyEncodedPage(consumer.transform, page)) break false;
+                    } else true;
+                    if (!compatible) continue;
                 }
                 const result = if (consumer.text)
                     self.consumeText(consumer, index, text_source.?, media, window_lease, pending_mask, &work.jobs)
@@ -14288,7 +14330,8 @@ const SharedPdfWindowScheduler = struct {
         };
         const caps = try assetProviderCapabilities(self.runtime, scoped, alloc, &.{prototype}) orelse return;
         const raster = try assetProducerBorrowedRasterBatchAvailableGuarded(self.runtime, scoped, alloc, &.{prototype});
-        if (!caps.supports(.{ .image = true }) or (!raster and pdfReaderCodecs(caps) == null)) return;
+        if (!caps.supports(.{ .image = true })) return;
+        const codecs: PdfCodecPolicy = if (raster) .png else pdfReaderCodecs(caps) orelse return;
         const policy = requestGeneratedTextBatchPolicy(alloc, request);
         consumer.max_items = @min(policy.max_items, caps.batch.max_items);
         if (consumer.max_items == 0) return error.InvalidInferenceCapabilities;
@@ -14298,10 +14341,11 @@ const SharedPdfWindowScheduler = struct {
         consumer.capabilities = caps;
         const memory = try assetProviderInvocationMemory(self.runtime, scoped, alloc, &.{prototype});
         consumer.transport = memory.attachment_transport;
-        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try memory.attachment_transport.maxRawBytesForLimits(sharedPdfPlanningMime(caps).len, 1, consumer.max_bytes, std.math.maxInt(usize)));
+        const page_bytes = if (raster) 1 else @min(maximum_pdf_page_inline_png_bytes, try memory.attachment_transport.maxRawBytesForLimits(pdfPlanningMime(codecs).len, 1, consumer.max_bytes, std.math.maxInt(usize)));
         consumer.config.pdf_decode_limits.max_working_set_bytes = @min(consumer.config.pdf_decode_limits.max_working_set_bytes, consumer.config.pdf_render_max_inflight_bytes);
         consumer.config.pdf_decode_limits.max_decoded_stream_bytes = @min(consumer.config.pdf_decode_limits.max_decoded_stream_bytes, consumer.config.pdf_decode_limits.max_working_set_bytes);
         consumer.transform = SharedPdfTransform.init(consumer.config, caps.renderPixelLimit(raster), if (caps.image_transform) |t| t.target_width else null, if (caps.image_transform) |t| t.target_height else null, page_bytes, raster);
+        consumer.transform.codecs = codecs;
         consumer.text = true;
         consumer.enabled = true;
     }
@@ -14475,7 +14519,9 @@ const SharedPdfWindowScheduler = struct {
     }
 
     fn beginOcr(self: *@This(), source_url: []const u8, source: TextSource, page_count: usize, policy: GeneratedTextBatchPolicy, window: *RuntimePdfRenderWindow, prefetch: ?*PdfWindowPrefetchStart) !?*WindowWork {
-        if (self.precommit != null) return self.begin(PreparedDocumentSourceCache.sourceIdentity(source_url), source.fingerprint, self.raw_doc orelse return null, page_count, SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster), switch (window.batch) {
+        var transform = SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster);
+        transform.codecs = policy.pdf_codecs;
+        if (self.precommit != null) return self.begin(PreparedDocumentSourceCache.sourceIdentity(source_url), source.fingerprint, self.raw_doc orelse return null, page_count, transform, switch (window.batch) {
             .encoded => |batch| .{ .encoded = batch },
             .raster => |batch| .{ .raster = batch },
         }, source.config.credentials, source, window.lease, prefetch);
@@ -14484,7 +14530,7 @@ const SharedPdfWindowScheduler = struct {
         var borrowed = try cache.lookup(source_url, if (source.config.credentials.len > 0) source.config.credentials else null) orelse return null;
         defer borrowed.deinit();
         const prepared = borrowed.entry();
-        return try self.begin(prepared.source_identity, &prepared.content_sha256, self.raw_doc orelse return null, page_count, SharedPdfTransform.init(source.config, policy.max_pixels, policy.preferred_image_width, policy.preferred_image_height, window.page_output_bytes_cap, window.batch == .raster), switch (window.batch) {
+        return try self.begin(prepared.source_identity, &prepared.content_sha256, self.raw_doc orelse return null, page_count, transform, switch (window.batch) {
             .encoded => |batch| .{ .encoded = batch },
             .raster => |batch| .{ .raster = batch },
         }, source.config.credentials, source, window.lease, prefetch);
@@ -14573,7 +14619,7 @@ const SharedPdfWindowScheduler = struct {
                 const request_bytes = runtimeGeneratedTextRequestBytes(request) +| (if (consumer.transform.raster) size.bytes else @as(usize, 0));
                 const pixel_cap = consumer.capabilities.renderPixelLimit(consumer.transform.raster);
                 if (request_bytes > consumer.max_bytes or size.pixels > pixel_cap) return error.DocumentExtractionWorkingSetTooLarge;
-                const candidate_bytes = if (consumer.transform.raster) bytes +| request_bytes else (bytes +| request_bytes -| (media_bytes +| size.bytes)) +| try consumer.transport.batchWireSizeUpperBound(media_bytes +| size.bytes, sharedPdfPlanningMime(consumer.capabilities).len, count + 1);
+                const candidate_bytes = if (consumer.transform.raster) bytes +| request_bytes else (bytes +| request_bytes -| (media_bytes +| size.bytes)) +| try consumer.transport.batchWireSizeUpperBound(media_bytes +| size.bytes, pdfPlanningMime(consumer.transform.codecs).len, count + 1);
                 if (candidate_bytes > consumer.max_bytes or pixels +| size.pixels > pixel_cap) {
                     if (count == 0) return error.DocumentExtractionWorkingSetTooLarge;
                     break;
@@ -14608,7 +14654,7 @@ const SharedPdfWindowScheduler = struct {
             }
             if (requests.items.len == 0) continue;
             const memory = try assetProviderInvocationMemory(runtime, scoped, alloc, requests.items);
-            const transport = if (consumer.transform.raster) media_bytes else try memory.attachment_transport.batchPeakResidentSize(media_bytes, sharedPdfPlanningMime(consumer.capabilities).len, requests.items.len);
+            const transport = if (consumer.transform.raster) media_bytes else try memory.attachment_transport.batchPeakResidentSize(media_bytes, pdfPlanningMime(consumer.transform.codecs).len, requests.items.len);
             const required = std.math.add(usize, transport -| media_bytes, memory.allocator_limit_bytes) catch return error.DocumentExtractionWorkingSetTooLarge;
             const manager = runtime.config.resource_manager orelse runtime.index_manager.resource_manager;
             if ((consumer.transform.raster or (scoped.batchMode(alloc, requests.items) catch |err| return assetProviderFailure(runtime, scoped, err)) != .none) and
@@ -14828,7 +14874,7 @@ const SharedPdfWindowScheduler = struct {
                 const size = renderedPageSize(rendered, end);
                 if (size.pixels > pixel_cap or (!consumer.transform.raster and size.bytes > consumer.max_bytes)) return error.DocumentExtractionWorkingSetTooLarge;
                 const transport = consumer.plans.items[end - start + 1].attachment_transport;
-                const wire_bytes = if (consumer.transform.raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, sharedPdfPlanningMime(consumer.capabilities).len, end - start + 1);
+                const wire_bytes = if (consumer.transform.raster) 0 else try transport.batchWireSizeUpperBound(bytes +| size.bytes, pdfPlanningMime(consumer.transform.codecs).len, end - start + 1);
                 if (pixels +| size.pixels > pixel_cap or wire_bytes > consumer.max_bytes) {
                     if (end == start) return error.DocumentExtractionWorkingSetTooLarge;
                     break;
@@ -14838,7 +14884,7 @@ const SharedPdfWindowScheduler = struct {
             }
             if (end == start) return error.InvalidPdfRenderWindow;
             const memory = consumer.plans.items[end - start];
-            const media_peak = if (consumer.transform.raster) bytes else try memory.attachment_transport.batchPeakResidentSize(bytes, sharedPdfPlanningMime(consumer.capabilities).len, end - start);
+            const media_peak = if (consumer.transform.raster) bytes else try memory.attachment_transport.batchPeakResidentSize(bytes, pdfPlanningMime(consumer.transform.codecs).len, end - start);
             // The producer owns the page bytes. Charge only this consumer's
             // incremental transport, callback and typed-result staging peak.
             const extra = std.math.add(usize, media_peak -| bytes, memory.allocator_limit_bytes) catch return error.DocumentExtractionWorkingSetTooLarge;
@@ -37361,7 +37407,7 @@ fn pdfPageEmbeddingSourceHash(
     hasher.update(content_sha256);
     updatePdfPageEmbeddingHashInt(&hasher, u64, @intCast(page_number));
     updatePdfPageEmbeddingHashInt(&hasher, u16, render_config.ocr_render_dpi);
-    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.renderPolicy(render_config).version);
+    updatePdfPageEmbeddingHashInt(&hasher, u16, if (use_borrowed_rasters) (document_extraction_mod.RenderPolicy{}).version else document_extraction_mod.pngRenderPolicyVersion(render_config));
     updatePdfPageEmbeddingHashInt(&hasher, u16, @backingInt(render_config.ocr_render_sampling));
     updatePdfPageEmbeddingHashInt(&hasher, u8, @backingInt(render_config.ocr_render_resolution));
     updatePdfPageEmbeddingHashInt(&hasher, u64, render_config.ocr_max_rendered_pixels);

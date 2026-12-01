@@ -564,6 +564,7 @@ pub const RenderedPagePng = struct {
 pub const RenderedPageImage = struct {
     encoded: []u8,
     mime_type: enum { png, webp } = .png,
+    resized_for_output: bool = false,
 
     requested_dpi: u16,
     effective_dpi: u16,
