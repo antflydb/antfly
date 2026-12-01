@@ -314,9 +314,13 @@ pub const PreparedSource = struct {
     /// Retire a prepared source only after the exact authority
     /// decisions cover every changed domain. The native writer rechecks the
     /// final image before making the retirement or physical effects visible.
-    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool, acceptances: []const Acceptance) !?Image {
+    pub fn resolve(scratch: A, txn: anytype, transaction: authority.TransactionId, committed: bool, required: bool, acceptances: []const Acceptance) !?Image {
         const key = storageKey(transaction);
-        const raw = txn.get(&key) catch |err| if (err == error.NotFound) return null else return err;
+        const raw = txn.get(&key) catch |err| {
+            if (err != error.NotFound) return err;
+            if (committed and required) return error.GraphConstraintNotReady;
+            return null;
+        };
         const expected: ?Image = if (committed) blk: {
             if (raw.len > max_packet_bytes) return error.InvalidDagAuthority;
             const prepared = try decode(scratch, try scratch.dupe(u8, raw));

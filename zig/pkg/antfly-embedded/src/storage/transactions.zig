@@ -758,6 +758,7 @@ pub const MutationExtraBatch = struct {
     /// PREPARE in the same backend batch, before the durability ticket exists.
     publication_prepare_sink: ?@import("publication_prepare_sink.zig").Sink = null,
     dag_source: ?DagPreparedSource = null,
+    dag_source_provisional: bool = false,
     document_revision_scope: ?document_revision_reservation.Scope = null,
     document_revision_references: []const document_revision_reservation.Reference = &.{},
     external_decision_owner: ?ExternalDecisionOwner = null,
@@ -882,6 +883,7 @@ pub const IntentBatch = struct {
 
 const TxnRecord = struct {
     dag_prepared: bool = false,
+    dag_source_required: bool = false,
     publication_capture_required: bool = false,
     replication_source_required: bool = false,
     ordinary_producer: bool = false,
@@ -1730,6 +1732,13 @@ pub const TxnManager = struct {
             try @import("committed_history.zig").requireCompletionReservation(&probe, namespace[0..24].*, frozen.value.admission);
         } else if (extra_batch.completion_owner != null) return error.SourceTransactionIdentityConflict else if (try self.keyExists(@import("committed_history.zig").policy_key)) return error.ChangefeedCapabilityUnsupported;
         const first_prepare = record.prepared_known and !record.prepared and record.intent_revision == 0;
+        if (extra_batch.dag_source_provisional) {
+            if (!first_prepare or record.external_decision_owner == null or record.native_pin != null or
+                extra_batch.dag_source != null or extra_batch.dag_prepare != null or extra_batch.publication_capture != null or
+                extra_batch.replication_prepare != null or extra_batch.completion_owner != null)
+                return error.InvalidTxnRecord;
+            record.dag_source_required = true;
+        } else if (record.dag_source_required) return error.GraphConstraintAttemptConflict;
         if (extra_batch.dag_source) |source| {
             if (!first_prepare or !std.mem.eql(u8, &source.transaction, &txn_id)) return error.GraphConstraintAttemptConflict;
         }
@@ -2090,7 +2099,7 @@ pub const TxnManager = struct {
         const ticket = try self.applyBatchStaged(writes.items, extra_batch.deletes, null, .{
             .previous = if (previous_admission) |old| old.reservation() else 0,
             .next = admission.reservation(),
-            .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare } } else null,
+            .dag_batch = if (changes_sources or extra_batch.dag_prepare != null or extra_batch.dag_source != null or extra_batch.dag_source_provisional) .{ .prepare = .{ .id = txn_id, .payload = extra_batch.dag_prepare, .source = extra_batch.dag_source, .changes_sources = changes_sources, .first_prepare = first_prepare, .source_provisional = extra_batch.dag_source_provisional } } else null,
             .capture = if (extra_batch.publication_prepare_sink) |sink| .{ .id = txn_id, .sink = sink } else null,
             .publication = .{ .source = extra_batch.replication_prepare, .input = extra_batch.publication_capture, .id = txn_id, .revision = record.intent_revision, .intents = intents },
         }, null);
@@ -2131,6 +2140,7 @@ pub const TxnManager = struct {
         if (install_barrier) {
             var read = try self.store.beginProbe();
             defer read.abort();
+            if (record.dag_source_required and (try DagPreparedSource.readPacket(&read, txn_id)) == null) return error.GraphConstraintNotReady;
             const count = std.math.add(u64, try externalReadBarrierCount(&read), 1) catch return error.InvalidTxnRecord;
             std.mem.writeInt(u64, &barrier_value, count, .little);
         }
@@ -2689,7 +2699,7 @@ pub const TxnManager = struct {
             try completion_deletes.append(self.alloc, &prepared_key);
             try completion_deletes.appendSlice(self.alloc, extra_batch.completion_deletes);
             const admission = try self.loadIntentAdmission(self.alloc, txn_id);
-            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
+            const ticket = try self.applyBatchStagedWithHistory(completion_writes.items, completion_deletes.items, null, .{ .previous = if (admission) |value| value.reservation() else 0, .next = 0, .dag_batch = dag_batch, .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances } }, null, extra_batch.source_scope_cut, extra_batch.source_retirement, legacy_terminal);
             return .{ .outcome = .{
                 .applied = false,
                 .replay_sequence = record.replay_sequence,
@@ -2908,7 +2918,7 @@ pub const TxnManager = struct {
             .previous = if (admission) |value| value.reservation() else 0,
             .next = 0,
             .dag_batch = dag_batch,
-            .dag_source_resolution = .{ .id = txn_id, .status = status, .acceptances = extra_batch.dag_source_acceptances },
+            .dag_source_resolution = .{ .id = txn_id, .status = status, .required = record.dag_source_required, .acceptances = extra_batch.dag_source_acceptances },
             .terminal = if (was_terminal) null else publication_terminal_sink,
             .source_resolution = if (was_terminal or extra_batch.replication_resolution == null) null else .{
                 .input = extra_batch.replication_resolution.?,
@@ -3014,7 +3024,7 @@ pub const TxnManager = struct {
             return error.IntentSnapshotChanged;
         if (owner) |expected| {
             const actual = record.external_decision_owner orelse return error.ExternalTransactionDecisionRequired;
-            if (!actual.eql(expected) or record.external_commit_started) return error.ExternalTransactionDecisionChanged;
+            if (!actual.eql(expected) or record.external_commit_started or !record.dag_source_required) return error.ExternalTransactionDecisionChanged;
         }
         const already_sealed = (try DagPreparedSource.readPacket(&writer, source.transaction)) != null;
         try source.stage(self.alloc, &writer);
@@ -4718,6 +4728,9 @@ pub const TxnManager = struct {
             (record.legacy_producer or record.source_purpose != null or record.source_scope != null or
                 (record.ordinary_producer and (record.native_pin != null or record.replication_source_required or !record.retain_terminal))))
             return error.InvalidTxnRecord;
+        if (record.dag_source_required and (record.external_decision_owner == null or record.native_pin != null or
+            record.publication_capture_required or record.replication_source_required or !record.prepared))
+            return error.InvalidTxnRecord;
         if (record.dag_prepared and (record.source_purpose != null or record.source_scope != null or !record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
         const size: usize = if (record.dag_prepared and record.external_decision_owner == null) txn_record_dag_size else if (record.native_pin != null)
             txn_record_external_pinned_size
@@ -4757,7 +4770,8 @@ pub const TxnManager = struct {
                 (@as(u8, @intFromBool(record.publication_capture_required)) << 2) |
                 (@as(u8, @intFromBool(record.replication_source_required)) << 3) |
                 (@as(u8, @intFromBool(record.ordinary_producer)) << 4) |
-                (@as(u8, @intFromBool(record.dag_prepared)) << 5);
+                (@as(u8, @intFromBool(record.dag_prepared)) << 5) |
+                (@as(u8, @intFromBool(record.dag_source_required)) << 6);
             if ((record.external_commit_started and !record.prepared) or !record.coordinator_known or
                 (record.status == .committed and !record.external_commit_started) or
                 (record.status == .aborted and record.external_commit_started)) return error.InvalidTxnRecord;
@@ -5213,7 +5227,7 @@ pub const TxnManager = struct {
     const Capture = struct { id: TxnId, sink: @import("publication_prepare_sink.zig").Sink };
     const ReservationChange = struct {
         dag_batch: ?DagBatch = null,
-        dag_source_resolution: ?struct { id: TxnId, status: TxnStatus, acceptances: []const DagPreparedSource.Acceptance } = null,
+        dag_source_resolution: ?struct { id: TxnId, status: TxnStatus, required: bool, acceptances: []const DagPreparedSource.Acceptance } = null,
         previous: u64,
         next: u64,
         capture: ?Capture = null,
@@ -5528,7 +5542,7 @@ pub const TxnManager = struct {
                 if (!prepare.first_prepare) try DagPreparedSource.requireUnprepared(&raw_batch, prepare.id);
                 // A source participant must prove its final contribution before
                 // voting yes. Authority-only reservations carry no source writes.
-                if (prepare.changes_sources and try @import("db/artifact_publication.zig").LocalDagBinding.hasBindings(&raw_batch))
+                if (prepare.changes_sources and !prepare.source_provisional and try @import("db/artifact_publication.zig").LocalDagBinding.hasBindings(&raw_batch))
                     return error.GraphConstraintNotReady;
                 if (prepare.source) |source| try source.stage(self.alloc, batch);
                 if (prepare.payload) |payload| try stageDagPrepare(self.alloc, batch, prepare.id, payload);
@@ -5537,7 +5551,7 @@ pub const TxnManager = struct {
             .resolve => |resolve| try stageDagResolution(self.alloc, &raw_batch, resolve.id, resolve.status),
         };
         if (reservation) |change| if (change.dag_source_resolution) |resolve| {
-            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.acceptances)) |image|
+            if (try DagPreparedSource.resolve(scope_arena.allocator(), batch, resolve.id, resolve.status == .committed, resolve.required, resolve.acceptances)) |image|
                 try raw_batch.setDagSourceImage(image);
         };
         if (recording) {
@@ -5609,7 +5623,7 @@ pub fn isDagAuthorityKey(key: []const u8) bool {
 
 const max_dag_domains_per_participant = 64;
 const DagBatch = union(enum) {
-    prepare: struct { id: TxnId, payload: ?DagPrepare, source: ?DagPreparedSource, changes_sources: bool, first_prepare: bool },
+    prepare: struct { id: TxnId, payload: ?DagPrepare, source: ?DagPreparedSource, changes_sources: bool, first_prepare: bool, source_provisional: bool },
     repeat_vote: struct { id: TxnId, payload: DagPrepare },
     resolve: struct { id: TxnId, status: TxnStatus },
 };
@@ -6195,19 +6209,21 @@ fn decodeRecord(raw: []const u8) !TxnRecord {
     if (raw.len == 0 or raw[0] > @backingInt(TxnStatus.aborted)) return TxnError.InvalidTxnRecord;
     if (raw.len == txn_record_external_pinned_size) {
         var record = try decodeRecord(raw[0..txn_record_external_size]);
-        if (record.publication_capture_required or record.replication_source_required or record.ordinary_producer) return error.InvalidTxnRecord;
+        if (record.publication_capture_required or record.replication_source_required or record.ordinary_producer or record.dag_source_required) return error.InvalidTxnRecord;
         record.native_pin = NativePhysicalPin.decode(raw[txn_record_external_size..]) catch return error.InvalidTxnRecord;
         return record;
     }
     if (raw.len == txn_record_external_size) {
         var record = try decodeRecord(raw[0..txn_record_v6_size]);
         const flags = raw[txn_record_v6_size];
-        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 61) != 0) return error.InvalidTxnRecord;
+        if (raw[txn_record_external_size - 1] > 1 or flags & ~@as(u8, 125) != 0) return error.InvalidTxnRecord;
         record.document_revisions = flags & 1 != 0;
         record.publication_capture_required = flags & 4 != 0;
         record.replication_source_required = flags & 8 != 0;
         record.ordinary_producer = flags & 16 != 0;
         record.dag_prepared = flags & 32 != 0;
+        record.dag_source_required = flags & 64 != 0;
+        if (record.dag_source_required and (!record.prepared or record.publication_capture_required or record.replication_source_required)) return error.InvalidTxnRecord;
         if (record.dag_prepared and (!record.prepared or record.intents_resolved)) return error.InvalidTxnRecord;
         if (record.ordinary_producer and (record.replication_source_required or !record.retain_terminal))
             return error.InvalidTxnRecord;
@@ -10610,6 +10626,17 @@ test "DAG prepared source packet is pinned to its root and blocks activation" {
     try manager.initTransaction(empty_id, 300);
     try manager.writeIntentsExtraBatch(empty_id, &.{}, &.{}, .{ .dag_source = empty });
     try manager.resolveIntents(empty_id, .committed, 400);
+
+    const provisional_id: TxnId = @splat(10);
+    const owner: ExternalDecisionOwner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 };
+    try manager.initTransactionWithParticipantsCreatedAtRoleAndRetentionExtraBatch(provisional_id, 400, 410, &.{"owner"}, false, true, .{ .external_decision_owner = owner });
+    try manager.writeIntentsExtraBatch(provisional_id, &.{}, &.{}, .{ .external_decision_owner = owner, .dag_source_provisional = true });
+    try std.testing.expectError(error.GraphConstraintNotReady, manager.activateExternalDecision(provisional_id, owner, .{}));
+    const source = try DagPreparedSource.init(provisional_id, namespace, &.{});
+    const revision = (try manager.loadTransactionRecord(provisional_id)).intent_revision;
+    try manager.sealDagSource(source, revision, null, owner);
+    try manager.activateExternalDecision(provisional_id, owner, .{});
+    _ = try manager.resolveIntentsWithExtraBatch(provisional_id, .committed, 500, .{ .external_decision_owner = owner });
 
     var writer = try store.beginWriteTxn();
     defer writer.abort();
