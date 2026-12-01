@@ -16339,6 +16339,32 @@ pub const DataServer = struct {
         });
     }
 
+    /// Fetch the durable packet through a route-fenced read-index lookup.
+    /// The returned replacement slices belong to the caller's arena.
+    pub fn readDagPreparedSource(
+        self: *DataServer,
+        scratch: std.mem.Allocator,
+        table_name: []const u8,
+        route: DagActivationRoute,
+        transaction: antfly.db.types.TxnId,
+        cancellation: antfly.db.types.CancellationToken,
+    ) !@import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource {
+        const encoded = try self.readDagActivationControl(scratch, table_name, cancellation, []const u8, route, .{
+            .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+            .dag_prepared = DagEffects.PreparedSourceRequest{ .namespace = route.namespace, .transaction = transaction },
+        });
+        const decoder = std.base64.standard.Decoder;
+        const size = try decoder.calcSizeForSlice(encoded);
+        const Source = @import("antfly_local_sources").storage_db_dag_graph_effects.PreparedSource;
+        if (size > Source.max_packet_bytes) return error.GraphConstraintCapacity;
+        const packet = try scratch.alloc(u8, size);
+        try decoder.decode(packet, encoded);
+        const source = try Source.decode(scratch, packet);
+        if (!std.mem.eql(u8, &source.transaction, &transaction) or !std.mem.eql(u8, &source.namespace, &route.namespace))
+            return error.GraphConstraintAttemptConflict;
+        return source;
+    }
+
     /// Combine the source participants' prepared changes into a single vote
     /// against the pinned revision. The caller owns the replacement array.
     pub fn planDagAuthorityVote(

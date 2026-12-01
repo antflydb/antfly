@@ -301,11 +301,16 @@ pub const PreparedSource = struct {
         try txn.delete(&key);
     }
 
+    pub fn readPacket(txn: anytype, transaction: authority.TransactionId) !?[]const u8 {
+        const raw = txn.get(&storageKey(transaction)) catch |err| if (err == error.NotFound) return null else return err;
+        if (raw.len > limits.bytes) return error.InvalidDagAuthority;
+        return raw;
+    }
+
     /// Copy the packet into the arena because the next backend lookup can
     /// invalidate a borrowed get result.
     pub fn load(scratch: A, txn: anytype, transaction: authority.TransactionId, namespace: [24]u8) !?PreparedSource {
-        const raw = txn.get(&storageKey(transaction)) catch |err| if (err == error.NotFound) return null else return err;
-        if (raw.len > limits.bytes) return error.InvalidDagAuthority;
+        const raw = (try readPacket(txn, transaction)) orelse return null;
         const prepared = try decode(scratch, try scratch.dupe(u8, raw));
         if (!std.mem.eql(u8, &prepared.transaction, &transaction) or !std.mem.eql(u8, &prepared.namespace, &namespace))
             return error.GraphConstraintAttemptConflict;
@@ -314,6 +319,7 @@ pub const PreparedSource = struct {
 
     const magic = "DAGS\x01";
     const limits: validation.Limits = .{};
+    pub const max_packet_bytes = limits.bytes;
 
     /// The packet is an immutable prepare image. Its digest binds both the
     /// transaction and source namespace to the complete replacement sequence.

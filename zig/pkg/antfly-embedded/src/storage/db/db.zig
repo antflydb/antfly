@@ -35089,9 +35089,10 @@ pub const DB = struct {
 
     fn lookupRelationalTopology(self: *DB, alloc: Allocator, request_json: []const u8, opts: types.LookupOptions) !?types.LookupResult {
         var request = try std.json.parseFromSlice(struct {
-            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
+            mode: enum { identity, native_empty_identity, native_empty_finalization, status, retirement_status, completed, parent_activation, generation_publication, generation_handoff_summary, generation_handoff_seal, generation_handoff_install, generation_handoff_identity, graph_retirement, graph_endpoint_cleanup, leann_plan, initial_child_preflight, initial_child_publication, public_schema, generation_gc, handoff_progress, handoff_manifest, prune_progress, online_source_status, dag_activation_checkpoint, dag_activation_source_page, dag_activation_job_status, dag_activation_job_plan, dag_activation_pending_jobs, dag_authority_revision, dag_prepared_source, context_maintenance, context_read, merge_copy_receipt, schema_owner, sql_relation_binding },
             scope: ?@import("online_source_contract.zig").Scope = null,
             dag_authority: ?@import("dag_activation_contract.zig").AuthorityRevisionRequest = null,
+            dag_prepared: ?@import("dag_activation_contract.zig").PreparedSourceRequest = null,
             dag_source_page: ?@import("dag_activation_contract.zig").ScanRequest = null,
             dag_job: ?struct { namespace: [24]u8, attempt: [32]u8 } = null,
             dag_pending: ?struct { namespace: [24]u8, after: ?[32]u8 = null } = null,
@@ -35106,6 +35107,7 @@ pub const DB = struct {
         }, alloc, request_json, .{});
         defer request.deinit();
         if ((request.value.mode == .online_source_status) != (request.value.scope != null)) return error.InvalidOnlineSourceCommand;
+        if ((request.value.mode == .dag_prepared_source) != (request.value.dag_prepared != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_authority_revision) != (request.value.dag_authority != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_checkpoint) != (request.value.dag_scan != null)) return error.InvalidBatchRequest;
         if ((request.value.mode == .dag_activation_source_page) != (request.value.dag_source_page != null)) return error.InvalidBatchRequest;
@@ -35305,6 +35307,19 @@ pub const DB = struct {
                 } else {
                     try @import("relational/integrity/json.zig").write(try update.read(alloc, &read, job.attempt), &stream);
                 }
+            },
+            .dag_prepared_source => {
+                const prepared = request.value.dag_prepared.?;
+                if (!std.mem.eql(u8, &prepared.namespace, &@import("online_source_contract.zig").namespaceBytes(self.core.identity_namespace)))
+                    return error.GraphConstraintRevisionChanged;
+                var read = try self.core.store.beginReadTxn();
+                defer read.abort();
+                const Source = @import("dag_graph_effects.zig").PreparedSource;
+                const packet = (try Source.readPacket(&read, prepared.transaction)) orelse return error.GraphConstraintNotReady;
+                const encoder = std.base64.standard.Encoder;
+                const encoded = try alloc.alloc(u8, encoder.calcSize(packet.len));
+                defer alloc.free(encoded);
+                try stream.write(encoder.encode(encoded, packet));
             },
             .dag_authority_revision => {
                 const authority = request.value.dag_authority.?;
@@ -174430,6 +174445,33 @@ test "db DAG authority prepare commits through the native transaction path" {
     const revision = try std.json.parseFromSlice(contract.AuthorityRevision, a, response.json, .{});
     defer revision.deinit();
     try std.testing.expectEqualDeep(contract.AuthorityRevision{ .owner_epoch = 1, .revision = 1 }, revision.value);
+
+    const Source = @import("dag_graph_effects.zig").PreparedSource;
+    const source_id = try db.beginTransaction(300);
+    const source = try Source.init(source_id, namespace, &.{.{ .domain = domain, .replacement = replacements[0] }});
+    {
+        var manager = try db.core.initTxnManager();
+        defer manager.deinit();
+        try manager.writeIntentsExtraBatch(source_id, &.{}, &.{}, .{ .dag_source = source });
+    }
+    const source_query = try std.json.Stringify.valueAlloc(a, .{
+        .mode = @as(enum { dag_prepared_source }, .dag_prepared_source),
+        .dag_prepared = contract.PreparedSourceRequest{ .namespace = namespace, .transaction = source_id },
+    }, .{ .emit_strings_as_arrays = true });
+    defer a.free(source_query);
+    var source_response = (try db.lookup(a, "", .{ .relational_topology_json = source_query })).?;
+    defer source_response.deinit(a);
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const scratch = arena.allocator();
+    const encoded = try std.json.parseFromSliceLeaky([]const u8, scratch, source_response.json, .{});
+    const decoder = std.base64.standard.Decoder;
+    const packet = try scratch.alloc(u8, try decoder.calcSizeForSlice(encoded));
+    try decoder.decode(packet, encoded);
+    const recovered = try Source.decode(scratch, packet);
+    try std.testing.expectEqualDeep(source, recovered);
+    try db.abortTransaction(source_id, 400);
+    try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = source_query }));
 }
 
 test "db read-only reopen restores context topology without writing it" {
