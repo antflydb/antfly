@@ -2511,11 +2511,13 @@ pub const ModelManager = struct {
     /// request's optional CUDA retention ticket. Reprobe the identical
     /// request after SDK retirement; never convert cache bytes to PAGE credit.
     pub fn acquireReaderResources(self: *ModelManager, model: *LoadedModel, resources: runtime.tier.memory.AdmissionRequest, control: InferenceExecutionControl) !GenerationAdmissionLease {
-        if (comptime !build_options.enable_cuda) return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
+        var request = resources;
+        request.failure = resources.failure orelse control.admission_failure;
+        if (comptime !build_options.enable_cuda) return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = request }});
         if (model.session.run_admission == null or resources.amounts.backend_scratch_bytes == 0 or model.session.backend() != .cuda)
-            return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
-        var capture = runtime.tier.memory.AdmissionFailure.Capture.init(resources.failure);
-        return self.acquireReaderResourcesWithCapture(model, resources, control, &capture) catch |err| {
+            return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = request }});
+        var capture = runtime.tier.memory.AdmissionFailure.Capture.init(request.failure);
+        return self.acquireReaderResourcesWithCapture(model, request, control, &capture) catch |err| {
             capture.publish(err);
             return err;
         };
@@ -2562,6 +2564,7 @@ pub const ModelManager = struct {
             return err;
         };
         defer scope.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+        if (scope.token() == null) return cuda.surrenderPrivateReaderRetention(session, &waiter, epoch);
         if (!try scope.bindCleanupEpoch(epoch)) return false;
         const surrendered = try cuda.surrenderIdleOcrRetention(policy.controller, .{ .boundary = epoch, .operation = scope.token() });
         try scope.finish();

@@ -7627,6 +7627,27 @@ const archComputeServices = @import("../backends/session.zig").ComputeBackendPro
 fn acceptsArchComputeServices(actual: *const @import("../backends/session.zig").ComputeBackendProvider.VTable) bool {
     return actual == &archComputeServices;
 }
+/// A checkpoint loaded by createCudaSession owns its CUDA provider directly.
+/// Its actual Model FIFO excludes device users even when no Engine lease exists.
+pub fn ownsPrivateCudaReaderMaintenance(session: Session, compute: *const if (build_options.enable_cuda) cuda_compute_mod.CudaCompute else void, waiter: *const @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter, epoch: *const @import("retirement_sink.zig").Epoch) !bool {
+    if (comptime !build_options.enable_cuda) return false;
+    const model = session.model_lifetime orelse return false;
+    const provider = session.compute_backend_provider orelse return false;
+    if (provider.services != &archComputeServices or model.owner != provider.ptr or model.destroy_fn != archClose or session.execution_gate != &model.execution_gate or session.cohort_scheduler != &model.cohort_scheduler) return false;
+    const owner: *const ArchSession = @ptrCast(@alignCast(provider.ptr));
+    if (&owner.model_lifetime != model or owner.backend_type != .cuda or owner.backend_data.cuda.compute != compute or compute.shared_operation_owner != null) return false;
+    if (!model.cohort_scheduler.ownsAcquired(waiter, &model.execution_gate)) return false;
+    const policy = session.run_admission orelse return false;
+    if (policy.backend_class != .gpu) return false;
+    const pin = model.retainAdmissionDomain(policy.controller) orelse return false;
+    defer pin.release();
+    var origin = try epoch.sealWitness();
+    defer origin.release();
+    var expected_sink = try model.retainRetirementSink();
+    defer expected_sink.release();
+    return expected_sink.owner == origin.sink.owner and expected_sink.identity == origin.sink.identity and !try origin.wasSealed();
+}
+
 fn coldArchComputeTarget(raw: *anyopaque, _: Session, control: ?InferenceExecutionControl) !?@import("../backends/cold_compute_target.zig").Target {
     if (control) |active| try active.check();
     const self: *ArchSession = @ptrCast(@alignCast(raw));

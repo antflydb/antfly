@@ -3892,12 +3892,22 @@ pub const CudaCompute = struct {
         const self: *const CudaCompute = @ptrCast(@alignCast(cb.ptr));
         if (self.ctx.info.compute_major != 12 or self.ctx.info.compute_minor != 1 or heads != 8 or kv_heads != 2 or dim != 256 or
             !self.lighton_cached_recurrent_gates or !self.lighton_fused_gdn_decode_enabled or self.gemma4_native_plan != null or
-            self.gemma4_request_replay_capacity != null or (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
+            (cb.call_context != null and cb.call_context.?.recurrent_state != null) or
             self.kernels.gqa_decode_profile != .off or self.kernels.gqa_score_prework_mode == .explicit or self.kernels.gqa_score_prework_consumer_mode != .serial or
             !self.runtime_policy.splitAttentionEnabled(true, self.ctx.info.compute_major) or
             self.kernels.decode_scalars_advance == null or self.kernels.kv_write_suffix_turboquant_f32 == null or
-            self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null or cudaDebugGraphPersistentReplayEnabled(self)) return null;
+            self.kernels.gqa_attention_decode_turboquant_split_stage2_f32 == null) return null;
+        // Persistent replay is a device capability on GB10. The ordinary
+        // Qwen3.5 recurrent forward bypasses the generic final-hidden replay
+        // path. Exclude actual competing owners and explicit replay requests.
+        if (self.debug_cuda_graph_prepared_slot != null or self.debug_cuda_graph_active_slot != null or
+            cudaRequestDecodeGraphReplayMode(self) != .off or cudaDebugGraphForcedKvReplayCapacityTokens(self) != null or
+            (cudaMtpTargetReplayEnabled() and cudaMtpUnsafeTargetReplayEnabled())) return null;
+        for (&self.debug_cuda_graph_slots) |*slot| if (slot.exec != null) return null;
         const warp = self.kernels.f16WarpSplitSelected(heads, kv_heads, dim, cuda_kv_format_f16, cuda_kv_value_format_f16);
+        // In eager attention only the warp route uses the device capability
+        // to partition physical capacity. This recipe partitions logical KV.
+        if (warp and cudaDebugGraphPersistentReplayEnabled(self)) return null;
         if (!warp and self.kernels.gqa_attention_decode_turboquant_split_stage1_f32 == null) return null;
         return @import("runtime_policy.zig").SplitAttention.select(tokens, self.runtime_policy.splitAttentionChunk(true), warp, false);
     }
@@ -7330,13 +7340,27 @@ pub const CudaCompute = struct {
     /// The caller has the actual idle reader/native/cohort/provider gates.
     /// Active, borrowed and replay-owned tensors are outside these idle lists.
     pub fn surrenderIdleOcrRetention(self: *CudaCompute, controller: *@import("../../runtime/tier/memory.zig").AdmissionController, current: CacheCleanup) !bool {
-        if (self.capability_profile != .lightonocr3 or self.ctx.prepared_cache_funding != null or self.execution_scope != null or self.audio_execution_active or
+        const operation = current.operation orelse return false;
+        const epoch = current.boundary orelse return false;
+        const cb = self.computeBackend();
+        try operation.validate(.{ .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .program = null, .mode = .managed });
+        var bound = (try operation.retainCleanupEpoch()) orelse return false;
+        defer bound.release();
+        if (bound.record != epoch.record or bound.nonce != epoch.nonce) return error.BackendOperationCleanupChanged;
+        return self.surrenderIdleOcrBuffers(controller, current);
+    }
+
+    pub fn surrenderPrivateReaderRetention(self: *CudaCompute, session: @import("../../backends/session.zig").Session, waiter: *const @import("../../runtime/embedding_scheduler.zig").Scheduler.Waiter, epoch: *const @import("../../execution/retirement_sink.zig").Epoch) !bool {
+        if (!try @import("../../execution/architecture_session.zig").ownsPrivateCudaReaderMaintenance(session, self, waiter, epoch)) return false;
+        return self.surrenderIdleOcrBuffers(session.run_admission.?.controller, .{ .boundary = epoch });
+    }
+
+    fn surrenderIdleOcrBuffers(self: *CudaCompute, controller: *@import("../../runtime/tier/memory.zig").AdmissionController, current: CacheCleanup) !bool {
+        if (self.capability_profile != .lightonocr3 or self.ctx.prepared_cache_funding != null or self.run_budget != null or self.captured_cache_roots != null or self.execution_scope != null or self.audio_execution_active or
             self.lighton_burst_readback.busy or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
         if (self.ocr_retained_cache_quota != .prepared) return false;
         const lease = self.ocr_retained_cache_quota.peek() orelse return false;
-        if (lease.controller != controller or current.boundary == null or current.operation == null) return false;
-        const cb = self.computeBackend();
-        try current.operation.?.validate(.{ .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .program = null, .mode = .managed });
+        if (lease.controller != controller or self.ctx.driver.fns.cuStreamIsCapturing == null or try self.ctx.streamCaptureActive()) return false;
         try self.ocr_retained_cache_quota.validateCleanup(current);
         try self.retireOcrRetainedBuffers(current);
         return true;

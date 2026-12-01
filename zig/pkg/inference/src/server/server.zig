@@ -9673,6 +9673,41 @@ pub const Node = struct {
         }
     }
 
+    /// Exercise the published checkpoint's real optional cache and scheduler.
+    /// With a larger operator budget the first admission may already fit.
+    fn acquireQualifiedVisionPhase(self: *Node, model: *model_manager_mod.LoadedModel, request: runtime.tier.memory.AdmissionRequest, control: InferenceExecutionControl, width: usize) !model_manager_mod.GenerationAdmissionLease {
+        if (comptime !build_options.enable_cuda) return self.model_manager.acquireReaderResources(model, request, control);
+        if (width != 8 or model.session.backend() != .cuda) return self.model_manager.acquireReaderResources(model, request, control);
+        const actual = model.session.run_admission orelse return error.MissingRunAdmission;
+        var retained = (try @import("../backends/cold_compute_target.zig").Retained.acquire(model.session, control)) orelse return error.MissingReaderTarget;
+        defer retained.deinit();
+        const compute = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnNormCompute(retained.target)) orelse return error.ForeignReaderProfileOwner;
+        try std.testing.expect(compute.shared_operation_owner == null);
+        const before = actual.controller.snapshotBackend(.gpu).backend_scratch_bytes;
+        {
+            const lane = model.native_reader_execution_lane.tryAcquireIdle() orelse return error.ReaderLaneBusy;
+            defer lane.release();
+            var failure = runtime.tier.memory.AdmissionFailure{};
+            var probe = control;
+            probe.admission_failure = &failure;
+            if (self.model_manager.acquireReaderResources(model, request, probe)) |already_fits| return already_fits else |err| {
+                if (err != error.ResourceTemporarilyUnavailable) return err;
+                const denied = failure.contentionSnapshot() orelse return error.MissingReaderContention;
+                switch (denied.pressure) {
+                    .domain_scratch => |domain| if (domain != .gpu) return err,
+                    .shared_scratch => {},
+                    else => return err,
+                }
+                try std.testing.expectEqual(before, actual.controller.snapshotBackend(.gpu).backend_scratch_bytes);
+            }
+        }
+        var admitted = try self.model_manager.acquireReaderResources(model, request, control);
+        errdefer admitted.release();
+        const page = admitted.resources orelse return error.MissingPrimaryAdmission;
+        try std.testing.expect(actual.controller.snapshotBackend(.gpu).backend_scratch_bytes < before + page.amounts.backend_scratch_bytes);
+        return admitted;
+    }
+
     fn checkLightOnVisionPhase(self: *Node, model: *model_manager_mod.LoadedModel, images: [2][]const u8, count: usize, references: *[2][]f32, feature_bytes: usize, limits: runtime.tier.memory.Limits) !void {
         const a = std.heap.smp_allocator;
         const fixture = images[0];
@@ -9698,7 +9733,7 @@ pub const Node = struct {
         const prompt_bytes = try std.math.add(usize, feature_bytes, try std.math.mul(usize, 2 * @sizeOf(f32), cfg.hidden_size));
         const mirrors = try std.math.mul(usize, count + 4, prompt_bytes);
         amounts = try amounts.merge(.{ .host_scratch_bytes = mirrors, .backend_scratch_bytes = mirrors });
-        var admission = self.model_manager.acquireReaderResources(model, .{ .backend_class = .gpu, .limits = limits, .amounts = amounts }, control) catch |err| {
+        var admission = self.acquireQualifiedVisionPhase(model, .{ .backend_class = .gpu, .limits = limits, .amounts = amounts }, control, count) catch |err| {
             const diagnostic = self.model_manager.memoryAdmissionDiagnostic();
             std.debug.print("LIGHTONOCR3 vision_fixture_request pressure={s} host_bytes={d} backend_bytes={d} scratch_bytes={d} scratch_limit={d} held_gpu_scratch={d}\n", .{ diagnostic.pressure, amounts.hostTotalBytes(), amounts.backendTotalBytes(), amounts.scratchTotalBytes(), limits.scratch_limit_bytes, if (diagnostic.scratch_domain) |domain| domain.admitted_bytes else 0 });
             return err;
@@ -58627,6 +58662,14 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             }
             compute.lighton_decode_graph_enabled = graph_enabled;
             if (graph_enabled and !C.lightOnDecodeGraphEnabled(cb)) return error.ActualReaderGraphPolicyUnavailable;
+            if (scalar and graph_enabled) {
+                try actual.lockStep(factory.control, .foreground_step);
+                defer actual.unlockStep();
+                const first = prefix_tokens + 1;
+                const partition = C.lightOnScalarGraphPartition(cb, cfg.num_attention_heads, cfg.effectiveKVHeads(), cfg.headDim(), first) orelse return error.ActualReaderScalarSplitUnavailable;
+                try std.testing.expectEqual(@as(usize, 32), partition.chunk_size);
+                try std.testing.expectEqual(@as(usize, 2), partition.chunk_count);
+            }
             probe.ctx = actual;
             probe.primary = if (page[0].funding.primary.resources) |*lease| lease else return error.MissingActualReaderPageFunding;
             for (0..rows) |row| {
