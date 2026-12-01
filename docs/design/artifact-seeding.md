@@ -652,26 +652,7 @@ JSON `transforms` array (with `expected_version` and seed paths) after the
 binary writes; version 1 bodies are still accepted
 (`go/pkg/embedded`: `EncodeBatchWireWithTransforms`).
 
-## Not yet accepted
-
-These fail with `ArtifactSeedNotAccepted` rather than regenerating:
-
-- Producers whose input is outside the write: neighbor or context sources,
-  committed graph adjacency, grouped sources, prior context, privacy-managed
-  artifacts, PDF page-image embeddings, chunks of transcription
-  (`media_output`) assets.
-- Windowed (media-window) sparse chunk vectors, which have no seed shape.
-- `copy` assets (free to regenerate).
-
-## Remaining work
-
-- A standalone (non-Raft) server accepts seeds at apply and reports no
-  per-item outcomes: the storage owner's batch call has no reply for them.
-- A Raft leader reports no outcomes for a write whose seeds were accepted at
-  apply, as happens for moments after DDL while its catalog settles.
-- Windowed and sparse vector seeds of staged chunk collections are refused.
-
-### Repairing selected PDF pages
+## Repairing selected PDF pages
 
 On local and Lite tables, a page repair uses the artifact seed write path. Read
 the extraction's raw manifest and the source lookup's `X-Antfly-Version`.
@@ -711,3 +692,22 @@ contributes to the failure count. Repairs on the same source accumulate by
 page number. On subsequent full extraction a repair follows the same source
 fingerprint and recipe. Dropping the seed or replacing the extraction's seed
 set clears these overrides.
+
+## Not yet accepted
+
+These fail with `ArtifactSeedNotAccepted` rather than regenerating:
+
+- Producers whose input is outside the write: neighbor or context sources,
+  committed graph adjacency, grouped sources, prior context, privacy-managed
+  artifacts, PDF page-image embeddings, chunks of transcription
+  (`media_output`) assets.
+- Windowed (media-window) sparse chunk vectors, which have no seed shape.
+- `copy` assets (free to regenerate).
+
+## Remaining work
+
+- A standalone (non-Raft) server accepts seeds at apply and reports no
+  per-item outcomes: the storage owner's batch call has no reply for them.
+- A Raft leader reports no outcomes for a write whose seeds were accepted at
+  apply, as happens for moments after DDL while its catalog settles.
+- Windowed and sparse vector seeds of staged chunk collections are refused.

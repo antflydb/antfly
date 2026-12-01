@@ -244,7 +244,9 @@ def test_page_repair_republishes_only_selected_ocr(
                             "url": "data:application/pdf;base64,"
                             + base64.b64encode(blank).decode(),
                             "filename": "scan.pdf",
-                            "permissions": {"public": True},
+                            "permissions": {"public": False, "readers": ["user:test"]},
+                            "indexed_at": 1700000000,
+                            "metadata": {"page_start": 1, "page_end": 2},
                             "version": "1",
                             "original_url": "gs://fixture/scan.pdf",
                         }
@@ -311,6 +313,12 @@ def test_page_repair_republishes_only_selected_ocr(
                 "reader_revision": "revision-a",
             }
 
+            page_box = before[1]["provenance"]["page_bbox"]
+            unit["page_bbox"] = page_box
+            x0, y0, x1, y1 = page_box
+            crop = [x0, y0, (x0 + x1) / 2, (y0 + y1) / 2]
+            unit["text_regions"] = [{"span": [0, len(unit["text"])], "bbox": crop}]
+
             def batch():
                 return {
                     "transforms": [
@@ -338,10 +346,14 @@ def test_page_repair_republishes_only_selected_ocr(
             updated = wait_until(
                 lambda: published(original["generation"]), timeout_s=60, interval_s=0.2
             )
+            assert updated is not None, (
+                "page repair did not publish the next generation"
+            )
             assert updated["source_fingerprint"] == repair["source_fingerprint"]
             found = pages()
             assert found[1]["text"] == unit["text"]
             assert found[1]["provenance"]["reader_revision"] == "revision-a"
+            assert found[1]["provenance"]["text_regions"][0]["bbox"] == crop
             assert (
                 found[2]["provenance"]["extraction_status"]
                 == before[2]["provenance"]["extraction_status"]
@@ -352,12 +364,37 @@ def test_page_repair_republishes_only_selected_ocr(
             assert json.loads(updated["manifest_json"])["incomplete_unit_count"] == 1
             assert not call("POST", "/tables/docs/batch", json=batch()).ok
 
+            def indexed():
+                result = put(
+                    "POST",
+                    "/tables/docs/query",
+                    {
+                        "full_text_index": "document_units_text",
+                        "full_text_search": {"match": "needle", "field": "text"},
+                        "fields": ["text"],
+                        "limit": 4,
+                    },
+                )
+                return any(
+                    hit["_id"] == "scan"
+                    and hit["hierarchy"]["matched_artifact"]["unit_id"] == "page:000001"
+                    for hit in result["responses"][0]["hits"]["hits"]
+                )
+
+            assert wait_until(indexed, timeout_s=30, interval_s=0.25)
+            # Lite serves live reads. The cross-request snapshot used by the
+            # grep CLI is available on the native engine used by Grepstein.
+            if storage_engine == "lite":
+                failed = False
+                return
+
             config = tmp_path / "grep.json"
             config.write_text(
                 json.dumps(
                     {
                         "version": 1,
                         "endpoint": server.api_url,
+                        "principals": ["user:test"],
                         "tables": [
                             {
                                 "name": "docs",
@@ -367,6 +404,8 @@ def test_page_repair_republishes_only_selected_ocr(
                                     "path": "filename",
                                     "revision": "version",
                                     "permissions": "permissions",
+                                    "indexed_at": "indexed_at",
+                                    "metadata": "metadata",
                                 },
                                 "streams": [
                                     {
@@ -398,12 +437,19 @@ def test_page_repair_republishes_only_selected_ocr(
                     capture_output=True,
                     timeout=20,
                 )
-                if result.returncode not in (0, 1):
-                    pytest.fail(result.stderr.decode(errors="replace"))
-                return result if result.returncode == 0 else None
+                if result.returncode == 2:
+                    diagnostics = result.stderr.decode().splitlines()
+                    assert diagnostics and all(
+                        "incomplete extraction coverage (source_incomplete)" in line
+                        for line in diagnostics
+                    ), diagnostics
+                else:
+                    assert result.returncode in (0, 1), result.stderr
+                return result if unit["text"].encode() in result.stdout else None
 
             result = wait_until(grep, timeout_s=30, interval_s=0.25)
             assert result is not None, "indexed grep did not find the repaired PDF page"
+            assert b"incomplete extraction coverage" in result.stderr
             assert unit["text"].encode() in result.stdout
         failed = False
     finally:

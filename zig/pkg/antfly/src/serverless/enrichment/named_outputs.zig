@@ -634,6 +634,10 @@ fn validateAndCompareSeed(alloc: Allocator, cfg: EnrichmentConfig, value: std.js
     try artifact_seeds.validateArtifactEnvelope(value);
     if (value.object.get("source")) |source| if (source.object.contains("source_hash")) return error.ArtifactSeedNotAccepted;
     const inner = value.object.get("value") orelse return error.InvalidArtifactSeed;
+    if (cfg.kind == .asset and cfg.producer_json.len != 0 and inner == .object and inner.object.contains("repair") and inner.object.contains("units")) {
+        const producer = try std.json.parseFromSlice(struct { type: []const u8 = "" }, a, cfg.producer_json, .{ .ignore_unknown_fields = true });
+        if (std.mem.eql(u8, producer.value.type, "document_extraction")) return error.ArtifactSeedNotAccepted;
+    }
     const previous = if (prior) |envelope| if (envelope == .object) envelope.object.get("value") else null else null;
     if (cfg.kind != .embedding)
         return if (previous) |stored| std.mem.eql(u8, try canonical(a, stored), try canonical(a, inner)) else false;
