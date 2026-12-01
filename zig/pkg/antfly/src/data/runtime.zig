@@ -17765,6 +17765,9 @@ pub const DataServer = struct {
     }
 
     fn batchRequiresDagConstraintProtocol(req: antfly.db.types.BatchRequest) bool {
+        if (req.artifact_publication_transport) |upload| {
+            if (upload.action == .discard) return true;
+        }
         if (req.dag_source_fence != null) return true;
         if (req.artifact_catalog) |catalog| if (catalog.dag_activations != null) return true;
         if (req.transaction) |txn| switch (txn) {
@@ -53135,6 +53138,21 @@ fn consumerTests() type {
                 .namespace = @splat(1),
                 .action = .acquire,
                 .fence = .{ .activation = @splat(2), .snapshot = @splat(3) },
+            } };
+            try std.testing.expectEqual(dag, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
+            try std.testing.expectError(error.Unavailable, DataServer.raftBatchRequestForActiveProtocol(request, dag - 1, 999));
+            try std.testing.expectEqualDeep(request, try DataServer.raftBatchRequestForActiveProtocol(request, dag, 999));
+        }
+
+        test "raft DAG upload discard requires the DAG quorum protocol" {
+            const dag = @import("../common/data_raft_protocol.zig").batch_dag_constraint_protocol_version;
+            const request: antfly.db.types.BatchRequest = .{ .artifact_publication_transport = .{
+                .action = .discard,
+                .namespace = @splat(1),
+                .publication_digest = @splat(2),
+                .manifest_root = @splat(3),
+                .created_index = 4,
+                .aborted_owner = .{ .metadata_incarnation = @splat('1'), .operation_id = @splat(2), .admission_digest = @splat(3), .expires_at_unix_ns = 1000 },
             } };
             try std.testing.expectEqual(dag, try DataServer.requiredRaftBatchProtocolVersion(std.testing.allocator, request));
             try std.testing.expectError(error.Unavailable, DataServer.raftBatchRequestForActiveProtocol(request, dag - 1, 999));
