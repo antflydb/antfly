@@ -7665,6 +7665,19 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return device_tensor;
     }
 
+    /// Copy a CPU-projected page into request-owned Metal storage before the
+    /// prepared image and its host memory reservation can be released.
+    pub fn importProjectedPatchRows(cb: *const ops.ComputeBackend, values: []const f32, rows: usize, width: usize) !?CT {
+        if (!acceptsEmbeddingStage(cb)) return null;
+        const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        if (self.provider_impl.raw_decode_runtime == null) return null;
+        if (rows == 0 or width == 0 or @max(rows, width) > std.math.maxInt(i32) or
+            values.len != try std.math.mul(usize, rows, width)) return error.InvalidTensorShape;
+        _ = try std.math.mul(usize, values.len, @sizeOf(f32));
+        try cb.checkExecutionControl();
+        return try self.importResidentF32(values, &.{ @intCast(rows), @intCast(width) });
+    }
+
     pub fn trainingUploadF32(self: *MetalCompute, data: []const f32, shape: []const i32) !CT {
         return self.importResidentF32(data, shape);
     }
@@ -43998,6 +44011,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     pub fn gatherVideoInputs(_: *const ops.ComputeBackend, _: []const VideoGatherInput, _: usize, _: usize) !CT {
         return error.UnsupportedVideoBackend;
     }
+    pub fn importProjectedPatchRows(_: *const ops.ComputeBackend, _: []const f32, _: usize, _: usize) !?CT {
+        return null;
+    }
     pub fn acceptsEmbeddingStage(_: *const ops.ComputeBackend) bool {
         return false;
     }
@@ -53559,6 +53575,35 @@ test "metal_compute: imported weights accept exact integer gather indices" {
     const compared = try cb.toFloat32(comparison, allocator);
     defer allocator.free(compared);
     try std.testing.expectEqualSlices(f32, &.{ 0, 0 }, compared);
+}
+
+test "metal_compute: imported projected patch rows own their device storage" {
+    if (comptime !build_options.enable_metal) return error.SkipZigTest;
+    if (!@import("../backends/metal_runtime.zig").metalDeviceAvailable()) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+    var store = testMetalWeightStoreInit(allocator);
+    defer store.lazy_weights.deinit(allocator);
+    var compute = try MetalCompute.init(allocator, &store, null);
+    defer compute.deinit();
+    var cb = compute.computeBackend();
+    const expected = [_]f32{ 3, -4, 5, 6 };
+    var source = expected;
+    try std.testing.expectError(error.InvalidTensorShape, MetalCompute.importProjectedPatchRows(&cb, &source, 2, 3));
+    const Cancel = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Cancelled;
+        }
+    };
+    cb.execution_control = .{ .check_fn = Cancel.check };
+    try std.testing.expectError(error.Cancelled, MetalCompute.importProjectedPatchRows(&cb, &source, 2, 2));
+    cb.execution_control = null;
+    const value = (try MetalCompute.importProjectedPatchRows(&cb, &source, 2, 2)) orelse return error.TestUnexpectedResult;
+    defer cb.free(value);
+    @memset(&source, 0);
+    try std.testing.expect(MetalCompute.toBuf(value).metal_tensor.?.isDevice());
+    const actual = try cb.toFloat32(value, allocator);
+    defer allocator.free(actual);
+    try std.testing.expectEqualSlices(f32, &expected, actual);
 }
 
 test "metal_compute: resident scans and exact mixed integer comparisons" {

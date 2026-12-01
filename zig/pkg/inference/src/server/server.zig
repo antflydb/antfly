@@ -9961,6 +9961,7 @@ pub const Node = struct {
         control: InferenceExecutionControl,
 
         publication: ?*@import("../execution/architecture_session.zig").VisionPublicationStorage = null,
+        patch_allowance: if (build_options.enable_metal) @import("reader_admission.zig").PatchProjectionAllowance else void,
         page_index: usize,
         cuda_group: ?qwen3vl_projector.ResidentBatchGeometry,
 
@@ -10021,6 +10022,17 @@ pub const Node = struct {
             const started = platform.time.monotonicNs();
             var prepared = try qwen3vl_projector.prepareProjectedImageResident(allocator, ctx.cfg, images[0], limits, request.control.imageWorkControl());
             defer prepared.deinit();
+            if (comptime build_options.enable_metal) if (ctx.model.session.backend() == .metal) {
+                // The model and PAGE leases live through this synchronous request and
+                // its broker submission. Only immutable host weights cross the gate.
+                if (request.patch_allowance.workingLimit(prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size)) |working_bytes| {
+                    if (@import("../execution/architecture_session.zig").readerTemporalPatch(ctx.model.session)) |weights| {
+                        const projected = try prepared.projectTemporalPatch(weights, working_bytes, request.control.imageWorkControl());
+                        if (projected and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
+                            std.debug.print("LIGHTONOCR3 cpu_temporal_patch=1 rows={d} width={d}\n", .{ prepared.geometry.patchCount(), ctx.cfg.vision_hidden_size });
+                    }
+                }
+            };
             const elapsed = platform.time.monotonicNs() -| started;
             const profile = ctx.model.session.backend() == .cuda and platform.env.getenvBool("ANTFLY_INFERENCE_READ_PROFILE");
             const vision_started = if (profile) platform.time.monotonicNs() else 0;
@@ -10656,7 +10668,15 @@ pub const Node = struct {
         const page_io = self.inferenceIo(a, control.io, &owned_io);
         state_owns_budget = true;
         defer admission.retireState(&state, reserved) catch platform.inference_process_supervisor.restartWorker();
-        var vision_request = LightOnVisionRequest{ .ctx = ctx, .io = page_io, .control = control, .page_index = index, .cuda_group = cuda_vision_group, .publication = if (admission.funding.publication) |*publication| publication else null };
+        var vision_request = LightOnVisionRequest{
+            .ctx = ctx,
+            .io = page_io,
+            .control = control,
+            .patch_allowance = if (comptime build_options.enable_metal) .forPage(vision_amounts, frame) else {},
+            .page_index = index,
+            .cuda_group = cuda_vision_group,
+            .publication = if (admission.funding.publication) |*publication| publication else null,
+        };
         var pipeline = generation.NativeGenerationPipeline{
             .qwen_prefill_batch = if (ctx.features.prefill_batch or ctx.features.packed_mixed) .{ .ptr = &vision_request, .run_fn = batchLightOnPreparedPrefill } else null,
             .qwen_vision_batch = .{ .ptr = &vision_request, .encode_fn = LightOnVisionRequest.project },

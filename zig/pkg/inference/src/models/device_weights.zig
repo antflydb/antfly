@@ -871,6 +871,18 @@ fn prepareMetalReaderPageSources(
     return host_bytes;
 }
 
+/// Called with the unpublished model's prefetch worker quiesced and its actual
+/// host admission binding installed. A missing/unsupported source or bounded
+/// quota keeps the ordinary reader.
+pub fn prepareMetalReaderTemporalPatch(data: *gpu_hosted_store_mod.WeightStore, cfg: @import("gpt.zig").Config) !void {
+    if (data.reader_page_source_bytes == 0 or cfg.vision_patch_size != 16 or cfg.vision_temporal_patch_size != 2 or
+        (cfg.vision_hidden_size != 768 and cfg.vision_hidden_size != 1024)) return;
+    const env = @import("antfly_platform").env;
+    if (env.getenvBool("TERMITE_METAL_UPLOAD_FLOAT32_INPUTS") or env.getenvBool("TERMITE_METAL_PREFER_HOST_LOADED_WEIGHTS") or
+        env.getenvBool("ANTFLY_METAL_DISABLE_SHARED_BF16_PROJECTIONS") or env.getenvBool("ANTFLY_METAL_DISABLE_PREPARED_TEMPORAL_PATCH")) return;
+    try gpu_hosted_store_mod.prepareTemporalPatch(data, .{ .kernel = "model.visual.patch_embed.proj.weight", .bias = "model.visual.patch_embed.proj.bias", .patch_size = cfg.vision_patch_size, .output_dim = cfg.vision_hidden_size });
+}
+
 pub fn lightOnOcr4bBudgetPolicy(
     model_weight_bytes: u64,
     manifest: manifest_mod.ModelManifest,

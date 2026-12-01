@@ -20,6 +20,36 @@ const decoder_routes = @import("../execution/decoder_routes.zig");
 const gpt_model_mod = @import("../models/gpt.zig");
 const qwen3vl_projector = @import("../architectures/qwen3vl_projector.zig");
 
+/// Both allowances are owned by one admitted PAGE, including while it waits
+/// for a vision batch. The full vision amount is available after resize and
+/// before the first device block. Only the preprocessing portion is reusable
+/// once that block starts allocating its own outputs.
+pub const PatchProjectionAllowance = struct {
+    working_bytes: usize,
+    retained_bytes: usize,
+
+    pub fn forPage(vision: runtime.tier.memory.AdmissionAmounts, frame: qwen3vl_projector.FrameWorkspace) PatchProjectionAllowance {
+        return .{ .working_bytes = vision.host_scratch_bytes, .retained_bytes = frame.host_preprocessing_bytes };
+    }
+
+    pub fn workingLimit(self: PatchProjectionAllowance, rows: usize, width: usize) ?usize {
+        if (rows == 0 or width == 0 or self.retained_bytes > self.working_bytes) return null;
+        const values = std.math.mul(usize, rows, width) catch return null;
+        const retained = std.math.mul(usize, values, @sizeOf(f32)) catch return null;
+        if (retained > self.retained_bytes) return null;
+        return self.working_bytes;
+    }
+};
+
+test "Metal PAGE temporal projection retains only its own reusable preprocessing bytes" {
+    const funding = PatchProjectionAllowance.forPage(.{ .host_scratch_bytes = 32_768, .backend_scratch_bytes = 65_536 }, .{ .host_preprocessing_bytes = 16_384 });
+    try std.testing.expectEqual(@as(?usize, 32_768), funding.workingLimit(4, 1024));
+    try std.testing.expect(funding.workingLimit(5, 1024) == null);
+    try std.testing.expect(funding.workingLimit(std.math.maxInt(usize), 2) == null);
+    try std.testing.expect(PatchProjectionAllowance.forPage(.{}, .{ .host_preprocessing_bytes = 64 }).workingLimit(1, 1) == null);
+    try std.testing.expect(PatchProjectionAllowance.forPage(.{ .host_scratch_bytes = 64 }, .{}).workingLimit(1, 1) == null);
+}
+
 /// Cohort peak and per-page accounting share the same immutable geometry.
 pub fn CohortMemory(comptime Hooks: type) type {
     return struct {

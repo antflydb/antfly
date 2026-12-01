@@ -630,6 +630,16 @@ pub const SharedCache = struct {
         return source_bytes -| binding.baseline.host_limit_bytes;
     }
 
+    /// A constructor may reuse a portion of the managed model's existing
+    /// device reservation without growing its aggregate backend weight lease.
+    /// Requires the same exclusive store access as reserve().
+    pub fn reserveWithinBackendBaseline(self: *SharedCache, bytes: usize) bool {
+        const binding = self.admission orelse return false;
+        if (bytes > binding.baseline.backend_limit_bytes -| self.backend_bytes) return false;
+        self.reserve(.backend, bytes) catch return false;
+        return true;
+    }
+
     /// Reserve aggregate and live capacity before allocating cache memory.
     /// Callers must release the reservation if the subsequent allocation fails.
     pub fn reserve(self: *SharedCache, tier: ResidencyTier, bytes: usize) ReserveError!void {

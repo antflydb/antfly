@@ -26,6 +26,7 @@ const build_options = @import("build_options");
 const platform = @import("antfly_platform");
 const image = @import("../pipelines/image.zig");
 const image_work_control = @import("antfly_image").work_control;
+const temporal_patch = @import("../ops/temporal_patch_projection.zig");
 const ops = @import("../ops/ops.zig");
 const metal_compute_mod = @import("../ops/metal_compute.zig");
 const gguf_metadata = @import("../gguf/metadata.zig");
@@ -990,8 +991,30 @@ fn encodeProjectedImagesFromStoreQualified(
 /// split GGUF projector path and deliberately shares the exact preprocessing,
 /// M-RoPE, DeepStack, and decoder-injection graph.
 fn embedSpatialPatchRows(cb: *const ComputeBackend, weights: *WeightCache, cfg: Config, prepared: *const PreparedImage) !CT {
-    const patches = prepared.patch_rows;
     const geometry = prepared.geometry;
+    if (comptime build_options.enable_metal) if (weights.source == .resident and metal_compute_mod.MetalCompute.isCanonicalVTable(cb.vtable)) {
+        const metal: *metal_compute_mod.MetalCompute = @ptrCast(@alignCast(cb.ptr));
+        if (metal.data.prepared_temporal_patch) |owner| {
+            const weight = owner.weights;
+            const rows = geometry.patchCount();
+            if (weight.output_dim != cfg.vision_hidden or weight.input_dim != cfg.patch_size * cfg.patch_size * 3) return error.InvalidPreparedImage;
+            var on_gate: ?[]f32 = null;
+            defer if (on_gate) |values| prepared.allocator.free(values);
+            const projected: []const f32 = if (prepared.projected) |result| prepared_rows: {
+                if (result.owner != weight.first.ptr or result.values.len != try admissionMul(rows, weight.output_dim)) return error.InvalidPreparedImage;
+                break :prepared_rows result.values;
+            } else prepared_rows: {
+                // Direct projector and diagnostic callers still retain their spatial
+                // rows. They consume the same weights and unchanged CPU arithmetic.
+                on_gate = try prepared.projectRows(weight, cb);
+                break :prepared_rows on_gate.?;
+            };
+            if (try metal_compute_mod.MetalCompute.importProjectedPatchRows(cb, projected, rows, weight.output_dim)) |imported| return imported;
+            return cb.fromFloat32Shape(projected, &.{ @intCast(rows), @intCast(weight.output_dim) });
+        }
+    };
+    if (prepared.projected != null) return error.InvalidPreparedImage;
+    const patches = prepared.patch_rows;
     const bias = try weights.weight("v.patch_embd.bias");
     const patch_dim = cfg.patch_size * cfg.patch_size * 3;
     const full = if (comptime build_options.enable_cuda)
@@ -1654,19 +1677,63 @@ pub const PreparedImage = struct {
     source_height: usize,
     encoded_bytes: usize,
     patch_rows: []f32,
+    projected: ?struct { values: []f32, owner: [*]const f32 } = null,
     decode_ns: u64,
     preprocess_ns: u64,
     patchify_ns: u64,
 
+    /// Move the existing two F32 SGEMMs outside the shared backend gate. The
+    /// caller reserves overlapping input and products against this page, and
+    /// keeps the model lease alive through consumption of its immutable result.
+    pub fn projectTemporalPatch(self: *PreparedImage, weights: temporal_patch.Weights, allowance: usize, control: image_work_control.Control) !bool {
+        if (qwen3VlProfileEnabled() or platform.env.getenv("ANTFLY_QWEN3VL_QUALIFICATION_TRACE_LAYER") != null) return false;
+        if (self.projected) |ready| {
+            if (ready.owner != weights.first.ptr) return error.InvalidPreparedImage;
+            try control.check();
+            return true;
+        }
+        const elements = try admissionMul(self.geometry.patchCount(), weights.output_dim);
+        if (weights.output_dim != self.cfg.vision_hidden or weights.input_dim != try admissionMul(try admissionMul(self.cfg.patch_size, self.cfg.patch_size), 3)) return error.InvalidPreparedImage;
+        const required = try admissionMul(try admissionAdd(self.patch_rows.len, try admissionMul(elements, 2)), @sizeOf(f32));
+        if (required > allowance) return false;
+        const values = try self.projectRows(weights, control);
+        self.allocator.free(self.patch_rows);
+        self.patch_rows = &.{};
+        self.projected = .{ .values = values, .owner = weights.first.ptr };
+        return true;
+    }
+
+    fn projectRows(self: *const PreparedImage, weights: temporal_patch.Weights, control: anytype) ![]f32 {
+        const rows = self.geometry.patchCount();
+        const count = try admissionMul(rows, weights.output_dim);
+        const values = try self.allocator.alloc(f32, count);
+        errdefer self.allocator.free(values);
+        const second = try self.allocator.alloc(f32, count);
+        defer self.allocator.free(second);
+        const Check = struct {
+            parent: @TypeOf(control),
+            pub fn check(context: @This()) !void {
+                if (comptime @TypeOf(control) == *const ComputeBackend) return context.parent.checkExecutionControl();
+                return context.parent.check();
+            }
+        };
+        const check = Check{ .parent = control };
+        try temporal_patch.project(weights, self.patch_rows, rows, values, second, check);
+        try check.check();
+        return values;
+    }
+
     /// Only spatial rows cross the host boundary. The device expands the
     /// temporal dimension for the original full Conv3D weights.
     pub fn cudaPatchUploadBytes(self: *const PreparedImage, config: gpt_config.Config, limits: Limits) !usize {
+        if (self.projected != null) return error.InvalidPreparedImage;
         const cfg = try configFromResidentModel(config);
         try self.validateFor(cfg, limits);
         return cudaPatchUploadBytesForGeometry(cfg, self.geometry);
     }
 
     pub fn uploadCudaPatchRows(self: *const PreparedImage, cb: *const ComputeBackend) !CT {
+        if (self.projected != null) return error.InvalidPreparedImage;
         const count = self.geometry.patchCount();
         const area = self.cfg.patch_size * self.cfg.patch_size;
         const spatial = try cb.fromFloat32Shape(self.patch_rows, &.{ @intCast(count), 3, 1, @intCast(area) });
@@ -1675,6 +1742,7 @@ pub const PreparedImage = struct {
     }
 
     pub fn deinit(self: *PreparedImage) void {
+        if (self.projected) |result| self.allocator.free(result.values);
         self.allocator.free(self.patch_rows);
     }
 
@@ -1686,9 +1754,38 @@ pub const PreparedImage = struct {
         if (source_pixels == 0 or source_pixels > limits.max_decoded_pixels) return error.VisionAdmissionExceeded;
         const expected = try targetGeometry(cfg, self.source_width, self.source_height, limits);
         const patch_dim = try admissionMul(try admissionMul(cfg.patch_size, cfg.patch_size), 3);
-        if (!std.meta.eql(expected, self.geometry) or self.patch_rows.len != try admissionMul(expected.patchCount(), patch_dim)) return error.InvalidPreparedImage;
+        if (!std.meta.eql(expected, self.geometry)) return error.InvalidPreparedImage;
+        if (self.projected) |result| {
+            if (self.patch_rows.len != 0 or result.values.len != try admissionMul(expected.patchCount(), cfg.vision_hidden)) return error.InvalidPreparedImage;
+        } else if (self.patch_rows.len != try admissionMul(expected.patchCount(), patch_dim)) return error.InvalidPreparedImage;
     }
 };
+
+test "LightOnOCR3 CPU temporal patch releases spatial input only after exact funded projection" {
+    const a = std.testing.allocator;
+    var config = std.mem.zeroes(Config);
+    config.vision_hidden = 1;
+    config.patch_size = 1;
+    var page = PreparedImage{ .allocator = a, .cfg = config, .geometry = .{ .width = 1, .height = 1, .grid_x = 1, .grid_y = 1, .merged_x = 1, .merged_y = 1 }, .source_width = 1, .source_height = 1, .encoded_bytes = 3, .patch_rows = try a.dupe(f32, &.{ 2, 3, 4 }), .decode_ns = 0, .preprocess_ns = 0, .patchify_ns = 0 };
+    defer page.deinit();
+    const weights = temporal_patch.Weights{ .first = &.{ 1, 1, 0 }, .second = &.{ 0, 0, -1 }, .bias = &.{0x4000}, .input_dim = 3, .output_dim = 1 };
+    try std.testing.expect(!try page.projectTemporalPatch(weights, 19, .{}));
+    const Reject = struct {
+        fn check(_: ?*const anyopaque) !void {
+            return error.Cancelled;
+        }
+    };
+    try std.testing.expectError(error.Cancelled, page.projectTemporalPatch(weights, 20, .{ .check_fn = Reject.check }));
+    try std.testing.expectEqualSlices(f32, &.{ 2, 3, 4 }, page.patch_rows);
+    try std.testing.expect(page.projected == null);
+    try std.testing.expect(try page.projectTemporalPatch(weights, 20, .{}));
+    try std.testing.expectEqual(@as(usize, 0), page.patch_rows.len);
+    try std.testing.expectEqualSlices(f32, &.{3}, page.projected.?.values);
+    try std.testing.expect(try page.projectTemporalPatch(weights, 0, .{}));
+    var other = weights;
+    other.first = &.{ 1, 0, 1 };
+    try std.testing.expectError(error.InvalidPreparedImage, page.projectTemporalPatch(other, 0, .{}));
+}
 
 fn cudaPatchUploadBytesForGeometry(cfg: Config, geometry: Geometry) !usize {
     const patch_dim = try admissionMul(try admissionMul(cfg.patch_size, cfg.patch_size), 3);
@@ -2011,6 +2108,7 @@ fn encodePreparedSingleImage(
     const decode_ns = prepared.decode_ns;
     const preprocess_ns = prepared.preprocess_ns;
     const patchify_ns = prepared.patchify_ns;
+    if (collect_preprocess_evidence and prepared.projected != null) return error.InvalidPreparedImage;
     const preprocess_evidence: ?PreprocessEvidence = if (collect_preprocess_evidence) .{
         .source_width = prepared.source_width,
         .source_height = prepared.source_height,

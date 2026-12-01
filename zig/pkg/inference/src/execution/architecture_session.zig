@@ -7929,6 +7929,23 @@ pub fn configureSharedCacheAdmissionForSession(
         .cuda, .wasm => null,
     };
     const cache = tier_cache orelse return;
+    // Model publication has not started, but construction can already have
+    // started its prefetch queue. Drain its current callback before binding
+    // occupancy or replacing immutable source entries; no SDK/I/O or supplier
+    // runs under that queue's mutex. stop keeps the existing future dormant.
+    const resume_reader_prefetch = if (comptime build_options.enable_metal) reader: {
+        if (self.backend_type != .metal or self.arch_config != .gpt) break :reader false;
+        const data = gpuBackendData(self);
+        if (data.reader_page_source_bytes == 0 or !data.prefetch_initialized) break :reader false;
+        data.prefetch.lock();
+        const running = data.prefetch.worker_enabled;
+        data.prefetch.unlock();
+        if (running) data.prefetch.stop();
+        break :reader running;
+    } else false;
+    defer if (comptime build_options.enable_metal) {
+        if (resume_reader_prefetch) gpuBackendData(self).prefetch.start() catch unreachable;
+    };
     cache.configureHardBudget(hard_budget);
     if (self.backend_type == .native or self.backend_type == .metal) {
         try cache.configureManagedAdmissionOutsideExecution(controller, backend_class, limits, sharedCacheBaseline(self, resident));
@@ -7937,6 +7954,9 @@ pub fn configureSharedCacheAdmissionForSession(
             defer pin.release();
             try cache.installRetirementDomainOutsideExecution(&pin);
         }
+        if (comptime build_options.enable_metal) if (self.backend_type == .metal and self.arch_config == .gpt) {
+            try device_weights.prepareMetalReaderTemporalPatch(gpuBackendData(self), self.arch_config.gpt);
+        };
     } else {
         try cache.configureAdmission(
             allocator,
@@ -7975,6 +7995,15 @@ pub const ReaderPageHostSource = struct {
     published: usize = 0,
 };
 
+pub fn readerTemporalPatch(session: Session) ?@import("../ops/temporal_patch_projection.zig").Weights {
+    if (comptime !build_options.enable_metal) return null;
+    if (session.vtable != &arch_vtable) return null;
+    const self: *ArchSession = @ptrCast(@alignCast(session.ptr));
+    if (self.backend_type != .metal) return null;
+    const prepared = gpuBackendData(self).prepared_temporal_patch orelse return null;
+    return prepared.weights;
+}
+
 pub fn readerPageHostSourceResidency(session: Session) ReaderPageHostSource {
     if (comptime !build_options.enable_metal) return .{};
     if (session.vtable != &arch_vtable) return .{};
@@ -7982,9 +8011,12 @@ pub fn readerPageHostSourceResidency(session: Session) ReaderPageHostSource {
     if (self.backend_type != .metal) return .{};
     const data = gpuBackendData(self);
     const cache = if (data.tier_cache) |*owned| owned else return .{};
+    // An independent cold lookup may materialize an original patch after its
+    // prepared replacement. Observe its publication before its required floor.
+    const published = data.reader_page_published_bytes.load(.acquire);
     return .{
-        .required = cache.requiredHostSourceAboveBaseline(data.reader_page_source_bytes),
-        .published = cache.requiredHostSourceAboveBaseline(data.reader_page_published_bytes.load(.acquire)),
+        .required = cache.requiredHostSourceAboveBaseline(data.reader_page_source_bytes +| data.reader_page_extra_source.load(.acquire)),
+        .published = cache.requiredHostSourceAboveBaseline(published),
     };
 }
 

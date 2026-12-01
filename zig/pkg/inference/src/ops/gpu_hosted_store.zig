@@ -69,6 +69,7 @@ pub const LazyWeightEntry = struct {
     /// Model loader selected an immutable BF16 matrix with one shared device
     /// allocation as both its host-readable value and native projection buffer.
     shared_bf16_projection: bool = false,
+    page_patch_source_replaced: bool = false,
     pin_count: usize = 0,
     pending_prefetch: bool = false,
     prefetch_score: u64 = 0,
@@ -244,6 +245,10 @@ pub const WeightStore = struct {
     resident_weight_estimate_bytes: usize = 0,
     /// Immutable source payload retained alongside a complete image-page run.
     reader_page_source_bytes: usize = 0,
+    // Original patch bytes may subsequently be requested by another consumer.
+    // Once resident they too are mandatory until this model is destroyed.
+    reader_page_extra_source: std.atomic.Value(usize) = .init(0),
+    prepared_temporal_patch: ?PreparedTemporalPatch = null,
     /// Subset already published by this store. PAGE planning may overlap its
     /// prefetch worker, while the immutable source manifest stays constant.
     reader_page_published_bytes: std.atomic.Value(usize) = .init(0),
@@ -297,6 +302,188 @@ test "gpu hosted immutable F32 borrowing is disabled for ordinary stores" {
     try std.testing.expect(!store.prefer_immutable_gliner_f32_mps);
 }
 
+pub const PreparedTemporalPatch = struct {
+    shared_storage: *anyopaque,
+    host_storage: []align(@alignOf(f32)) u8,
+    weights: @import("temporal_patch_projection.zig").Weights,
+
+    pub fn deinit(self: PreparedTemporalPatch, allocator: std.mem.Allocator) void {
+        releaseSharedBf16Projection(self.shared_storage);
+        allocator.free(self.host_storage);
+    }
+};
+
+pub const TemporalPatchSpec = struct { kernel: []const u8, bias: []const u8, output_dim: usize, patch_size: usize };
+
+/// Prepare the checkpoint's two temporal planes in the F32 order consumed by
+/// the incumbent CPU projections. A managed model installs this once before
+/// publication, after binding the actual host quota. Unfunded sessions retain
+/// their per-request route.
+pub fn prepareTemporalPatch(data: *WeightStore, spec: TemporalPatchSpec) !void {
+    if (comptime !supports_native_metal_provider or @import("builtin").os.tag != .macos) return;
+    if (data.prepared_temporal_patch != null or spec.patch_size == 0 or spec.patch_size > 16 or spec.output_dim == 0) return;
+    const output_dim = spec.output_dim;
+    const area = spec.patch_size * spec.patch_size;
+    const cache = if (data.tier_cache) |*tier| tier else return;
+    if (cache.admission == null) return;
+    const source = data.tensor_store orelse return;
+    const kernel = data.lazy_weights.getPtr(spec.kernel) orelse return;
+    const bias = data.lazy_weights.getPtr(spec.bias) orelse return;
+    if (kernel.host_loaded != null or bias.host_loaded != null or kernel.quantize_q8_0 or bias.quantize_q8_0) return;
+    const weight = (source.nativeTypedFile(&kernel.tensor_ref) catch |err| switch (err) {
+        error.NativeTypedShardNotOpened => return,
+        else => return err,
+    }) orelse return;
+    const offsets = (source.nativeTypedFile(&bias.tensor_ref) catch |err| switch (err) {
+        error.NativeTypedShardNotOpened => return,
+        else => return err,
+    }) orelse return;
+    if (weight.tensor.dtype != .bf16 or offsets.tensor.dtype != .bf16 or
+        !std.mem.eql(i64, weight.tensor.shape, &.{ @intCast(output_dim), 3, 2, @intCast(spec.patch_size), @intCast(spec.patch_size) }) or
+        !std.mem.eql(i64, offsets.tensor.shape, &.{@intCast(output_dim)})) return;
+    const source_bytes = try std.math.add(usize, weight.tensor.data.len, offsets.tensor.data.len);
+    if (source_bytes > data.reader_page_source_bytes) return error.InvalidTensorSize;
+    // A complete F32 temporal plane has the same size as both BF16 source
+    // planes. One is backed by the prepaid device model lease, the other and
+    // the original BF16 bias use exactly the old host charge. Putting the
+    // short bias on the host avoids allocation granularity on the Metal side.
+    const plane_bytes = weight.tensor.data.len;
+    const plane = plane_bytes / @sizeOf(f32);
+    if (!cache.reserveWithinBackendBaseline(plane_bytes)) return;
+    var installed = false;
+    defer if (!installed) cache.noteRelease(.backend, plane_bytes);
+    cache.reserve(.host, source_bytes) catch return;
+    defer if (!installed) cache.noteRelease(.host, source_bytes);
+    const metal = @import("../backends/metal_runtime.zig");
+    const shared_storage = metal.antfly_metal_create_shared_weight_buffer(plane_bytes) orelse return;
+    defer if (!installed) releaseSharedBf16Projection(shared_storage);
+    const ptr = metal.termite_metal_buffer_contents(shared_storage) orelse return;
+    const first = @as([*]f32, @ptrCast(@alignCast(ptr)))[0..plane];
+    const host_storage = data.allocator.alignedAlloc(u8, .of(f32), source_bytes) catch return;
+    errdefer data.allocator.free(host_storage);
+    const second = std.mem.bytesAsSlice(f32, host_storage[0..plane_bytes]);
+    const prepared_bias = std.mem.bytesAsSlice(u16, @as([]align(@alignOf(u16)) u8, @alignCast(host_storage[plane_bytes..])));
+    // The checkpoint FD stays pinned by the loader. A bounded read, directly
+    // widened into final storage, avoids faulting a second whole source map.
+    const read = @import("../util/c_file.zig").readRegionFromFd;
+    const channels_per_read = 12;
+    var buffer: [channels_per_read * 2 * 16 * 16 * @sizeOf(u16)]u8 = undefined;
+    var channel: usize = 0;
+    while (channel < output_dim * 3) {
+        const count = @min(channels_per_read, output_dim * 3 - channel);
+        const elements = count * area;
+        const src = buffer[0 .. elements * 2 * @sizeOf(u16)];
+        try read(weight.fd, src, try std.math.add(u64, weight.offset, channel * 2 * area * @sizeOf(u16)));
+        fillTemporalPatchPlanes(first[channel * area ..][0..elements], second[channel * area ..][0..elements], src, area);
+        channel += count;
+    }
+    try read(offsets.fd, host_storage[plane_bytes..], offsets.offset);
+    data.prepared_temporal_patch = .{ .shared_storage = shared_storage, .host_storage = host_storage, .weights = .{ .first = first, .second = second, .bias = prepared_bias, .input_dim = 3 * area, .output_dim = output_dim } };
+    kernel.page_patch_source_replaced = true;
+    bias.page_patch_source_replaced = true;
+    _ = data.reader_page_published_bytes.fetchAdd(source_bytes, .release);
+    installed = true;
+}
+
+fn fillTemporalPatchPlanes(first: []f32, second: []f32, source: []const u8, area: usize) void {
+    const widen = @import("../backends/tensor.zig").widenBf16LittleEndian;
+    for (0..first.len / area) |channel| {
+        const pair = source[channel * 2 * area * 2 ..][0 .. 2 * area * 2];
+        widen(pair[0 .. area * 2], first[channel * area ..][0..area]);
+        widen(pair[area * 2 ..], second[channel * area ..][0..area]);
+    }
+}
+
+test "temporal patch planes retain checkpoint bits and channel order" {
+    const weights: [24]u16 = .{ 0x3f80, 0x8000, 0x7fc1, 0x4000, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19 };
+    var raw: [48]u8 = undefined;
+    for (weights, 0..) |bits, i| std.mem.writeInt(u16, raw[2 * i ..][0..2], bits, .little);
+    var dest: [24]f32 = undefined;
+    fillTemporalPatchPlanes(dest[0..12], dest[12..], &raw, 2);
+    for (0..2) |o| for (0..3) |c| for (0..2) |t| for (0..2) |i| {
+        const src = ((o * 3 + c) * 2 + t) * 2 + i;
+        const dst = t * 12 + (o * 3 + c) * 2 + i;
+        try std.testing.expectEqual(@as(u32, weights[src]) << 16, @as(u32, @bitCast(dest[dst])));
+    };
+}
+
+test "LightOnOCR3 managed temporal patch charges its prepared source once and rolls back under a tight limit" {
+    if (comptime !supports_native_metal_provider or @import("builtin").os.tag != .macos) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    if (!sharedBf16ProjectionAvailable()) return error.SkipZigTest;
+    const plane: usize = 16 * 3 * 16 * 16 * @sizeOf(f32);
+    const source_bytes = plane + 16 * @sizeOf(u16);
+    const header = "{\"kernel\":{\"dtype\":\"BF16\",\"shape\":[16,3,2,16,16],\"data_offsets\":[0,49152]},\"bias\":{\"dtype\":\"BF16\",\"shape\":[16],\"data_offsets\":[49152,49184]}}";
+    const padded = comptime std.mem.alignForward(usize, header.len, 8);
+    const payload = try a.alloc(u8, 8 + padded + source_bytes);
+    defer a.free(payload);
+    std.mem.writeInt(u64, payload[0..8], padded, .little);
+    @memset(payload[8..][0..padded], ' ');
+    @memcpy(payload[8..][0..header.len], header);
+    const raw = payload[8 + padded ..];
+    for (0..plane / 2) |i| std.mem.writeInt(u16, raw[2 * i ..][0..2], if ((i / 256) % 2 == 0) 0x3f80 else 0x4000, .little);
+    for (0..16) |i| std.mem.writeInt(u16, raw[plane + 2 * i ..][0..2], 0x4040, .little);
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "weights", .data = payload });
+    const path = try dir.dir.realPathFileAlloc(std.testing.io, "weights", a);
+    defer a.free(path);
+    const source = (try tensor_store_mod.SafetensorsStore.initAbsolute(a, path)).tensorStore();
+    defer source.deinit();
+    try dir.dir.rename("weights", dir.dir, "opened", std.testing.io);
+    try dir.dir.writeFile(std.testing.io, .{ .sub_path = "weights", .data = "another file" });
+    const spec = TemporalPatchSpec{ .kernel = "kernel", .bias = "bias", .patch_size = 16, .output_dim = 16 };
+    for ([_]usize{ source_bytes - 1, source_bytes, source_bytes, source_bytes + plane }, [_]usize{ plane, plane - 1, plane, plane }) |host_limit, baseline| {
+        var controller = runtime.tier.memory.AdmissionController{};
+        defer controller.deinit();
+        var model = try controller.tryAcquire(.gpu, .{}, .{ .backend_weight_bytes = baseline }, false);
+        defer model.release();
+        var store = WeightStore{ .allocator = a, .prefix = "", .lazy_weights = .empty, .reader_page_source_bytes = source_bytes, .tier_cache = .init(.{}), .tensor_store = source };
+        defer store.lazy_weights.deinit(a);
+        try store.lazy_weights.put(a, spec.kernel, .{ .tensor_ref = .{ .name = spec.kernel, .byte_len = plane } });
+        try store.lazy_weights.put(a, spec.bias, .{ .tensor_ref = .{ .name = spec.bias, .byte_len = 32 } });
+        const cache = &store.tier_cache.?;
+        try cache.configureAdmission(a, &controller, .gpu, .{ .host_limit_bytes = host_limit }, .{ .backend_limit_bytes = baseline });
+        defer cache.deinitAdmission();
+        try prepareTemporalPatch(&store, spec);
+        try std.testing.expectEqual(baseline, controller.snapshot().backend_weight_bytes);
+        try std.testing.expectEqual(source_bytes, store.reader_page_source_bytes);
+        if (host_limit < source_bytes or baseline < plane) {
+            try std.testing.expect(store.prepared_temporal_patch == null);
+            try std.testing.expectEqual(@as(usize, 0), controller.snapshot().host_weight_bytes);
+            try std.testing.expectEqual(@as(usize, 0), cache.backend_bytes);
+            try std.testing.expect(!store.lazy_weights.get("kernel").?.page_patch_source_replaced);
+            continue;
+        }
+        const owner = store.prepared_temporal_patch orelse return error.MissingTemporalPatch;
+        defer owner.deinit(a);
+        for (owner.weights.first, owner.weights.second) |first, second| {
+            try std.testing.expectEqual(@as(f32, 1), first);
+            try std.testing.expectEqual(@as(f32, 2), second);
+        }
+        for (owner.weights.bias) |bits| try std.testing.expectEqual(@as(u16, 0x4040), bits);
+        try prepareTemporalPatch(&store, spec);
+        try std.testing.expectEqual(owner.shared_storage, store.prepared_temporal_patch.?.shared_storage);
+        try std.testing.expectEqual(owner.host_storage.ptr, store.prepared_temporal_patch.?.host_storage.ptr);
+        try std.testing.expectEqual(source_bytes, controller.snapshot().host_weight_bytes);
+        try std.testing.expectEqual(source_bytes, store.reader_page_published_bytes.load(.acquire));
+        try std.testing.expectEqual(plane, cache.backend_bytes);
+        const original = store.lazy_weights.getPtr("kernel").?;
+        original.pending_prefetch = true;
+        simplePrefetchProcess(&store, original);
+        try std.testing.expect(!original.pending_prefetch and original.host_loaded == null);
+        try std.testing.expectEqual(@as(usize, 0), store.reader_page_extra_source.load(.acquire));
+        if (host_limit > source_bytes) {
+            try ensureHostLazyWeightLoadedSimple(&store, original);
+            defer original.host_loaded.?.deinit();
+            try ensureHostLazyWeightLoadedSimple(&store, original);
+            try std.testing.expectEqual(plane, store.reader_page_extra_source.load(.acquire));
+            try std.testing.expectEqual(source_bytes + plane, store.reader_page_published_bytes.load(.acquire));
+            try std.testing.expectEqual(source_bytes + plane, controller.snapshot().host_weight_bytes);
+        }
+    }
+}
+
 pub fn touchLazyWeight(data: *WeightStore, entry: *LazyWeightEntry) void {
     entry.last_access_epoch = data.access_epoch;
     data.access_epoch +|= 1;
@@ -308,8 +495,9 @@ pub fn touchLazyWeight(data: *WeightStore, entry: *LazyWeightEntry) void {
 pub fn simplePrefetchProcess(ctx: *anyopaque, entry: *LazyWeightEntry) void {
     const data: *WeightStore = @ptrCast(@alignCast(ctx));
     entry.pending_prefetch = false;
-    // Only the receiving device can materialize its admitted shared matrix.
-    if (!entry.shared_bf16_projection) ensureHostLazyWeightLoadedSimple(data, entry) catch {};
+    // These immutable values already have their prepared backing. An explicit
+    // consumer can still demand an original patch and owns its extra residency.
+    if (!entry.shared_bf16_projection and !entry.page_patch_source_replaced) ensureHostLazyWeightLoadedSimple(data, entry) catch {};
 }
 
 pub fn sharedBf16ProjectionAvailable() bool {
@@ -582,6 +770,7 @@ pub fn ensureHostLazyWeightLoadedSimple(data: *WeightStore, entry: *LazyWeightEn
     if (data.reader_page_source_bytes != 0) {
         // Every unpromoted dense entry in this exact inventory belongs to the
         // image page. These immutable entries live until the store retires.
+        if (entry.page_patch_source_replaced) _ = data.reader_page_extra_source.fetchAdd(entry.loaded_bytes, .release);
         _ = data.reader_page_published_bytes.fetchAdd(entry.loaded_bytes, .release);
     }
 }

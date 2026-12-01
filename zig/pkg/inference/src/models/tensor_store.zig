@@ -400,7 +400,7 @@ pub const TensorStore = struct {
         return source;
     }
 
-    fn nativeTypedFile(self: TensorStore, ref: *const LazyTensorRef) !?NativeTypedFile {
+    pub fn nativeTypedFile(self: TensorStore, ref: *const LazyTensorRef) !?NativeTypedFile {
         if (ref.quantized or ref.packed_expert_index != null or ref.packed_expert_count != 0 or ref.fused_gate_up or ref.fused_gate_up_index != 0) return null;
         // Both attested safetensor loadTensorRef implementations consume name,
         // not the GGUF/composite source alias. No unsliced alias transform is
