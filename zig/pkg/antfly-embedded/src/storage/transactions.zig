@@ -3249,7 +3249,8 @@ pub const TxnManager = struct {
         if (try txn.hasPrefix(intents_prefix) or
             try txn.hasPrefix(intent_locks_prefix) or
             try txn.hasPrefix(prepared_enrichments_prefix) or
-            try txn.hasPrefix(dag_domains_prefix)) return error.GraphConstraintBusy;
+            try txn.hasPrefix(dag_domains_prefix) or
+            try txn.hasPrefix(DagPreparedSource.storage_prefix)) return error.GraphConstraintBusy;
         try fence.acquire(txn);
     }
 
@@ -3376,6 +3377,7 @@ pub const TxnManager = struct {
         if (try readHasPrefix(read, intents_prefix) or
             try readHasPrefix(read, intent_locks_prefix) or
             try readHasPrefix(read, dag_domains_prefix) or
+            try readHasPrefix(read, DagPreparedSource.storage_prefix) or
             try readHasPrefix(read, read_guards_prefix) or
             try readHasPrefix(read, read_members_prefix) or
             try readHasPrefix(read, hot_standby_batch_outbox_prefix) or
@@ -5524,9 +5526,11 @@ pub const TxnManager = struct {
     }
 };
 
+const DagPreparedSource = @import("db/dag_graph_effects.zig").PreparedSource;
 const dag_domains_prefix = "\x00\x00__txn_dag_domains__:";
 pub fn isDagAuthorityKey(key: []const u8) bool {
     return std.mem.startsWith(u8, key, dag_domains_prefix) or
+        std.mem.startsWith(u8, key, DagPreparedSource.storage_prefix) or
         std.mem.startsWith(u8, key, "\x00\x00__metadata__:dag-");
 }
 
@@ -10473,6 +10477,40 @@ test "DAG activation fence drains prepared writers and rejects new votes" {
     try std.testing.expectError(error.GraphConstraintNotReady, manager.writeIntents(third, intents, &.{}));
     try std.testing.expect(!try manager.hasIntents(third));
     try manager.resolveIntents(third, .aborted, 105);
+}
+
+test "DAG prepared source packet is pinned to its root and blocks activation" {
+    const alloc = std.testing.allocator;
+    const path = try tempTestPath(alloc, "txn-dag-source-packet");
+    defer alloc.free(path);
+    defer cleanupTestDir(path);
+    var store = try DocStore.open(alloc, path, .{});
+    defer store.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const namespace: [24]u8 = @splat(3);
+    const transaction: TxnId = @splat(4);
+    const prepared = try DagPreparedSource.init(transaction, namespace, &.{});
+    {
+        var writer = try store.beginWriteTxn();
+        errdefer writer.abort();
+        try writer.put(&internal_keys.identity_namespace_key, &namespace);
+        try prepared.stage(alloc, &writer);
+        try prepared.stage(alloc, &writer);
+        const different = try DagPreparedSource.init(transaction, namespace, &.{.{
+            .domain = @splat(8),
+            .replacement = .{ .owner = @splat(9), .source = "a", .targets = &.{"b"} },
+        }});
+        try std.testing.expectError(error.GraphConstraintAttemptConflict, different.stage(alloc, &writer));
+        const fence: dag.SourceFence = .{ .activation = @splat(5), .snapshot = @splat(6) };
+        try std.testing.expectError(error.GraphConstraintBusy, TxnManager.stageDagSourceFence(&writer, fence));
+        try writer.commit();
+    }
+    var read = try store.beginReadTxn();
+    defer read.abort();
+    const recovered = (try DagPreparedSource.load(arena.allocator(), &read, transaction, namespace)).?;
+    try std.testing.expectEqual(prepared.digest, recovered.digest);
+    try std.testing.expectError(error.GraphConstraintAttemptConflict, DagPreparedSource.load(arena.allocator(), &read, transaction, @splat(7)));
 }
 
 test "DAG co-located publication rolls back authority and output together" {

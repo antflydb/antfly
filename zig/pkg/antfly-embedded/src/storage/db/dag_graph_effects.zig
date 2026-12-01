@@ -264,6 +264,39 @@ pub const PreparedSource = struct {
     pub fn init(transaction: authority.TransactionId, namespace: [24]u8, changes: []const BoundReplacement) !PreparedSource {
         return .{ .transaction = transaction, .namespace = namespace, .changes = changes, .digest = try preparedSourceDigest(transaction, namespace, changes) };
     }
+    pub const storage_prefix = "\x00\x00__txn_dag_source__:";
+
+    fn storageKey(transaction: authority.TransactionId) [storage_prefix.len + 16]u8 {
+        return storage_prefix.* ++ transaction;
+    }
+
+    /// Stage with the source participant's intent locks and prepare record.
+    /// A retry can reuse the original packet, but cannot replace its effects.
+    pub fn stage(self: PreparedSource, alloc: A, txn: anytype) !void {
+        try authority.SourceFence.requireWritable(txn);
+        const namespace = try txn.get(&keys.identity_namespace_key);
+        if (!std.mem.eql(u8, namespace, &self.namespace)) return error.GraphConstraintOwnerChanged;
+        const key = storageKey(self.transaction);
+        const packet = try self.encode(alloc);
+        defer alloc.free(packet);
+        if (txn.get(&key)) |stored| {
+            if (!std.mem.eql(u8, stored, packet)) return error.GraphConstraintAttemptConflict;
+            return;
+        } else |err| if (err != error.NotFound) return err;
+        try txn.put(&key, packet);
+    }
+
+    /// Copy the packet into the arena because the next backend lookup can
+    /// invalidate a borrowed get result.
+    pub fn load(scratch: A, txn: anytype, transaction: authority.TransactionId, namespace: [24]u8) !?PreparedSource {
+        const raw = txn.get(&storageKey(transaction)) catch |err| if (err == error.NotFound) return null else return err;
+        if (raw.len > limits.bytes) return error.InvalidDagAuthority;
+        const prepared = try decode(scratch, try scratch.dupe(u8, raw));
+        if (!std.mem.eql(u8, &prepared.transaction, &transaction) or !std.mem.eql(u8, &prepared.namespace, &namespace))
+            return error.GraphConstraintAttemptConflict;
+        return prepared;
+    }
+
     const magic = "DAGS\x01";
     const limits: validation.Limits = .{};
 
