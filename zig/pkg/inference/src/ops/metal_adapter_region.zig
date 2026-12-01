@@ -202,7 +202,7 @@ pub fn Owner(comptime Backend: type) type {
             const first: usize = @intFromBool(s.masked != null);
             const after_a, const after_b, const out = destinations[first..][0..3].*;
             if (s.masked != null) {
-                if (!try runtime.decoderRuntimeApplyMultiplyInto(self.compute.provider_impl, input, inputs[self.source_indices[4]], destinations[0], input.elemCount())) return error.PreparedRegionDispatchFailed;
+                if (!try runtime.decoderRuntimeApplyBinaryInto(self.compute.provider_impl, .multiply, input, inputs[self.source_indices[4]], destinations[0], input.elemCount())) return error.PreparedRegionDispatchFailed;
                 input = destinations[0];
             }
             if (runtime.termite_metal_decode_runtime_lora_linear_f32_device(runtime_handle, input.deviceHandle(), input.deviceByteOffset(), base.deviceHandle(), base.deviceByteOffset(), a.deviceHandle(), a.deviceByteOffset(), b.deviceHandle(), b.deviceByteOffset(), s.rows, s.width, s.rank, s.columns, s.coefficient, after_a.deviceHandle(), after_a.deviceByteOffset(), after_b.deviceHandle(), after_b.deviceByteOffset(), out.deviceHandle(), out.deviceByteOffset()) != 0) return error.PreparedRegionDispatchFailed;

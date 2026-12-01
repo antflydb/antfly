@@ -5008,6 +5008,13 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         return elementwiseBinaryInto(cb, a, b, out_ct, .add, force_barrier);
     }
 
+    fn writableDeviceOutput(self: *MetalCompute, ct: CT) ?MetalTensor {
+        const tensor = denseDeviceF32(ct) orelse return null;
+        const runtime = self.provider_impl.raw_decode_runtime orelse return null;
+        if (tensor.isReadOnlyPhysical() or tensor.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) return null;
+        return tensor;
+    }
+
     /// 2D matmul `lhs @ rhs` (m×k · k×n → m×n) written into the pooled `out_ct`.
     /// Restricted to k>1 and n>1 (rank-1 cases route through their specialization).
     pub fn dotGeneral2DInto(cb: *const ops.ComputeBackend, lhs: CT, rhs: CT, m: usize, n: usize, k: usize, rhs_contract_axis: u32, out_ct: CT) !?CT {
@@ -5019,8 +5026,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer lhs_mt.deinit();
         var rhs_mt = self.ownedDeviceMetalTensorFromCt(rhs) catch return null;
         defer rhs_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!lhs_mt.isDevice() or !rhs_mt.isDevice() or !out_mt.isDevice()) return null;
         const scope = self.beginActivePlannedComputeScopeIfPossible(.tail, .tail);
         defer self.endActivePlannedComputeScope(scope);
@@ -5129,8 +5135,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const rows = input_metal.elemCount() / dim;
         var input_mt = input_metal.retainedCopy() catch return null;
         defer input_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!out_mt.isDevice() or out_mt.elemCount() != rows) return null;
         const out_shape_i32 = [_]i32{@intCast(rows)};
         const res = metal_runtime.decoderRuntimeReduceLastDimDeviceInto(self.provider_impl, input_mt, rows, dim, kind_id, &out_shape_i32, out_mt) catch return null;
@@ -5145,8 +5150,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (in_shape.len != perm.len or in_shape.len == 0 or in_shape.len > 8) return null;
         var in_mt = self.ownedDeviceMetalTensorFromCt(input) catch return null;
         defer in_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!in_mt.isDevice() or !out_mt.isDevice()) return null;
         var out_shape_buf: [8]i32 = undefined;
         for (perm, 0..) |p, i| {
@@ -5182,8 +5186,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         if (input_metal.elemCount() != rows * in_dim) return null;
         var input_mt = input_metal.retainedCopy() catch return null;
         defer input_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!out_mt.isDevice() or out_mt.elemCount() != rows * out_dim) return null;
         const out_shape_i32 = try self.i32ShapeFromI64(out_shape);
         defer self.allocator.free(out_shape_i32);
@@ -5212,8 +5215,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer lhs_mt.deinit();
         var rhs_mt = self.ownedDeviceMetalTensorFromCt(rhs) catch return null;
         defer rhs_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!lhs_mt.isDevice() or !rhs_mt.isDevice() or !out_mt.isDevice()) return null;
         const res = switch (kind) {
             .subtract => metal_runtime.decoderRuntimeApplySubtractInto(self.provider_impl, lhs_mt, rhs_mt, out_mt) catch return null,
@@ -5234,8 +5236,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         defer in_mt.deinit();
         if (!in_mt.isDevice() or in_mt.elemCount() == 0 or in_mt.elemCount() % dim != 0) return null;
         const rows = in_mt.elemCount() / dim;
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!out_mt.isDevice() or out_mt.elemCount() != rows * dim) return null;
         const res = metal_runtime.decoderRuntimeApplyActivationDeviceInto(self.provider_impl, in_mt, kind, rows, dim, out_mt) catch return null;
         if (res != null) return out_ct;
@@ -5251,31 +5252,26 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         var in_mt = self.ownedDeviceMetalTensorFromCt(input) catch return null;
         defer in_mt.deinit();
         if (!in_mt.isDevice() or in_mt.elemCount() == 0) return null;
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!out_mt.isDevice() or out_mt.elemCount() != in_mt.elemCount()) return null;
         const res = metal_runtime.decoderRuntimeApplyPrimitiveUnaryInto(self.provider_impl, in_mt, activation_kind, out_mt) catch return null;
         if (res != null) return out_ct;
         return null;
     }
 
-    fn elementwiseBinaryInto(cb: *const ops.ComputeBackend, a: CT, b: CT, out_ct: CT, comptime kind: enum { add, multiply }, force_barrier: bool) !?CT {
+    fn elementwiseBinaryInto(cb: *const ops.ComputeBackend, a: CT, b: CT, out_ct: CT, comptime kind: metal_runtime.ElementwiseBinary, force_barrier: bool) !?CT {
         if (cb.kind() != .metal) return null;
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         var a_mt = self.ownedDeviceMetalTensorFromCt(a) catch return null;
         defer a_mt.deinit();
         var b_mt = self.ownedDeviceMetalTensorFromCt(b) catch return null;
         defer b_mt.deinit();
-        var out_mt = self.ownedDeviceMetalTensorFromCt(out_ct) catch return null;
-        defer out_mt.deinit();
+        const out_mt = self.writableDeviceOutput(out_ct) orelse return null;
         if (!a_mt.isDevice() or !b_mt.isDevice() or !out_mt.isDevice()) return null;
         const n = a_mt.elemCount();
         if (n == 0 or b_mt.elemCount() != n or out_mt.elemCount() != n) return null;
         if (force_barrier) metal_runtime.decoderRuntimeForcePlannedComputeBarrier(self.provider_impl);
-        const ok = switch (kind) {
-            .multiply => metal_runtime.decoderRuntimeApplyMultiplyInto(self.provider_impl, a_mt, b_mt, out_mt, n) catch return null,
-            .add => metal_runtime.decoderRuntimeApplyAddInto(self.provider_impl, a_mt, b_mt, out_mt, n) catch return null,
-        };
+        const ok = try metal_runtime.decoderRuntimeApplyBinaryInto(self.provider_impl, kind, a_mt, b_mt, out_mt, n);
         if (ok) return out_ct;
         return null;
     }
@@ -14996,9 +14992,9 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     .add => if (column_bias_matrix) |matrix|
                         try metal_runtime.decoderRuntimeApplyAddRhsRepeatInto(self.provider_impl, if (matrix == 0) input else rhs, if (matrix == 0) rhs else input, out_tensor)
                     else
-                        try metal_runtime.decoderRuntimeApplyAddInto(self.provider_impl, input, rhs, out_tensor, descriptor.elements()),
+                        try metal_runtime.decoderRuntimeApplyBinaryInto(self.provider_impl, .add, input, rhs, out_tensor, descriptor.elements()),
                     .subtract => (try metal_runtime.decoderRuntimeApplySubtractInto(self.provider_impl, input, rhs, out_tensor)) != null,
-                    .multiply => try metal_runtime.decoderRuntimeApplyMultiplyInto(self.provider_impl, input, rhs, out_tensor, descriptor.elements()),
+                    .multiply => try metal_runtime.decoderRuntimeApplyBinaryInto(self.provider_impl, .multiply, input, rhs, out_tensor, descriptor.elements()),
                     .divide => (try metal_runtime.decoderRuntimeApplyDivideInto(self.provider_impl, input, rhs, out_tensor)) != null,
                 };
             },

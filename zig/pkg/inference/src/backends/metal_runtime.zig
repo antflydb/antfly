@@ -10290,54 +10290,28 @@ pub fn decoderRuntimeForcePlannedComputeBarrier(self: anytype) void {
     _ = termite_metal_decode_runtime_force_planned_compute_barrier(runtime);
 }
 
-pub fn decoderRuntimeApplyAddInto(
-    self: anytype,
-    lhs: MetalTensor,
-    rhs: MetalTensor,
-    output: MetalTensor,
-    dim: usize,
-) !bool {
-    const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    if (dim == 0) return false;
-    if (!lhs.isDevice() or !rhs.isDevice() or !output.isDevice()) return false;
-    if (lhs.elemCount() != rhs.elemCount() or lhs.elemCount() != output.elemCount() or lhs.elemCount() == 0) return false;
-    const device_rc = termite_metal_decode_runtime_apply_add_device(
-        runtime,
-        lhs.deviceHandle(),
-        lhs.deviceByteOffset(),
-        rhs.deviceHandle(),
-        rhs.deviceByteOffset(),
-        lhs.elemCount(),
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    );
-    return device_rc == 0;
-}
+pub const ElementwiseBinary = enum { add, multiply };
 
-pub fn decoderRuntimeApplyMultiplyInto(
+pub fn decoderRuntimeApplyBinaryInto(
     self: anytype,
+    comptime kind: ElementwiseBinary,
     lhs: MetalTensor,
     rhs: MetalTensor,
     output: MetalTensor,
-    dim: usize,
+    elements: usize,
 ) !bool {
     const runtime = self.raw_decode_runtime orelse return false;
-    if (termite_metal_decode_runtime_ready(runtime) == 0) return false;
-    if (dim == 0) return false;
-    if (!lhs.isDevice() or !rhs.isDevice() or !output.isDevice()) return false;
-    if (lhs.elemCount() != rhs.elemCount() or lhs.elemCount() != output.elemCount() or lhs.elemCount() == 0) return false;
-    const device_rc = termite_metal_decode_runtime_apply_multiply_device(
-        runtime,
-        lhs.deviceHandle(),
-        lhs.deviceByteOffset(),
-        rhs.deviceHandle(),
-        rhs.deviceByteOffset(),
-        lhs.elemCount(),
-        output.deviceHandle(),
-        output.deviceByteOffset(),
-    );
-    return device_rc == 0;
+    if (termite_metal_decode_runtime_ready(runtime) == 0 or elements == 0) return false;
+    for ([_]MetalTensor{ lhs, rhs }) |input| {
+        const device = input.device orelse return false;
+        if (device.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or input.dtype != .f32 or input.elemCount() != elements) return false;
+    }
+    var destination = (try PrimitiveDeviceOutput.bind(runtime, output, elements, lhs.shape(), .pooled_f32)) orelse return false;
+    const dispatch = switch (kind) {
+        .add => termite_metal_decode_runtime_apply_add_device,
+        .multiply => termite_metal_decode_runtime_apply_multiply_device,
+    };
+    return destination.finish(dispatch(runtime, lhs.deviceHandle(), lhs.deviceByteOffset(), rhs.deviceHandle(), rhs.deviceByteOffset(), elements, output.deviceHandle(), output.deviceByteOffset())) != null;
 }
 
 pub fn decoderRuntimeApplyMultiplyRhsRepeat(self: anytype, lhs: MetalTensor, rhs: MetalTensor) !?MetalTensor {

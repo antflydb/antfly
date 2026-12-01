@@ -18776,6 +18776,8 @@ test "Metal chunk output bank accepts the live operands of deferred and material
     defer lease.release();
     const dest = try viewCtForShape(&cb, lease, shape);
     defer cb.free(dest);
+    const alias = try viewCtForShape(&cb, lease, shape);
+    defer cb.free(alias);
     const cases = [_]struct { node: NodeId, scores: [4]f32, materialized: bool = false }{
         .{ .node = xy_plus_y, .scores = .{ 4, 9, 16, 25 } },
         .{ .node = pair, .scores = .{ 6, 15, 28, 45 } },
@@ -18793,7 +18795,14 @@ test "Metal chunk output bank accepts the live operands of deferred and material
         const scores = try cb.toFloat32(output, a);
         defer a.free(scores);
         try std.testing.expectEqualSlices(f32, &case.scores, scores);
+        const mirrored = try cb.toFloat32(alias, a);
+        defer a.free(mirrored);
+        try std.testing.expectEqualSlices(f32, &case.scores, mirrored);
     }
+    try std.testing.expectEqual(dest, (try metal_compute_mod.MetalCompute.multiplyInto(&cb, lhs, rhs, dest, false)).?);
+    const multiplied = try cb.toFloat32(alias, a);
+    defer a.free(multiplied);
+    try std.testing.expectEqualSlices(f32, &.{ 2, 6, 12, 20 }, multiplied);
 }
 
 test "metal partition executor only treats unmaterialized mul inputs as deferred" {
