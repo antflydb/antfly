@@ -896,6 +896,13 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             return 10;
     }
     for (size_t step = 0; step < 8; step++) {
+        // Exercise the ordinary packet before the prepared eight-row packet.
+        // Both use the same inputs, state, and arithmetic. The last two
+        // steps remove the fast pipeline to exercise the full fallback.
+        const bool prepared = pages == 8 && step >= 2;
+        if (prepared) for (size_t page = 0; page < pages; ++page)
+            for (size_t j = 9; j <= 11; ++j)
+                memset((char *)workspace.contents + offsets[1][page][j], 0xef, counts[j] * sizeof(float));
         // GPU producer writes deliberately poisoned input; the consumer copies
         // the recurrent output before submission through the same planned scope.
         for (size_t page = 0; page < pages; page++)
@@ -941,7 +948,8 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
             if (termite_metal_decode_runtime_qwen35_core_device(r, handles[1][page], offsets[1][page], 1, kh,
                                                                 vh, 128, 4, step != 0 || page % 2))
                 return 4;
-        if (pages > 1 && termite_metal_decode_runtime_qwen35_core_batch_end(r))
+        if (pages > 1 && (prepared ? antfly_metal_finish_recurrent_batch(r, false) :
+                          termite_metal_decode_runtime_qwen35_core_batch_end(r)))
             return 5;
         for (size_t page = 0; page < pages; page++)
             if (termite_metal_buffer_slice_last_dim_2d(r, handles[1][page][14], offsets[1][page][14], 1,
@@ -965,6 +973,11 @@ static int wide_batch_core_check(termite_metal_decode_runtime *r, size_t kh, siz
                 const size_t j = outputs[k];
                 const float *gold = (float *)((char *)buffers[0][page][j].contents + offsets[0][page][j]),
                             *got = (float *)((char *)buffers[1][page][j].contents + offsets[1][page][j]);
+                if (prepared && step < 6 && j >= 9 && j <= 11) {
+                    const uint32_t *poison = (const uint32_t *)((char *)workspace.contents + offsets[1][page][j]);
+                    for (size_t i = 0; i < counts[j]; ++i) if (poison[i] != UINT32_C(0xefefefef)) return 86;
+                    continue;
+                }
                 for (size_t i = 0; i < counts[j]; i++) {
                     if (!isfinite(got[i]) || !isfinite(gold[i]))
                         return 6;
@@ -3031,6 +3044,69 @@ static int wide_mpp_check(termite_metal_decode_runtime *r,size_t rows,size_t in,
 // planned frame. Pages have distinct logical lengths and permuted block tables.
 // The historical export is also an external standalone entrypoint. Construct
 // both PSOs by name, without specialization values or runtime selection.
+// Compare full identity-mapped writes with partial writes into reversed pages.
+// Every encoded byte, padded V lane and untouched row has to survive the split.
+static bool check_paged_kv_suffix_mapping(termite_metal_decode_runtime *r) {
+    enum { pages = 1031, page = 2, capacity = pages * page, tokens = capacity - 1,
+           width = 32, v_stride = 36, slot = 1 };
+    uint32_t blocks[2][pages];
+    for (size_t i = 0; i < pages; ++i) {
+        blocks[0][i] = (uint32_t)(i * page);
+        blocks[1][i] = (uint32_t)((pages - 1 - i) * page);
+    }
+    id<MTLBuffer> keys = [r->device newBufferWithLength:(1 + tokens * width) * sizeof(float) options:MTLResourceStorageModeShared];
+    id<MTLBuffer> values = [r->device newBufferWithLength:(3 + tokens * v_stride) * sizeof(float) options:MTLResourceStorageModeShared];
+    if (!keys || !values) return false;
+    for (size_t i = 0; i < keys.length / sizeof(float); ++i)
+        ((float *)keys.contents)[i] = ((int)(i % 127) - 63) * .015625f;
+    for (size_t i = 0; i < values.length / sizeof(float); ++i)
+        ((float *)values.contents)[i] = ((int)(i % 181) - 90) * .0078125f;
+    const size_t base_bytes[] = {width / 2, width * 3 / 8, width * 4, width * 2, width + 4};
+    for (uint32_t format = 0; format < 5; ++format) {
+        const size_t key_bytes = base_bytes[format] + (format == 1 ? 4 : 0);
+        const size_t v_bytes = v_stride * (format == 3 ? 2 : 4);
+        id<MTLBuffer> k[2], v[2];
+        for (size_t arm = 0; arm < 2; ++arm) {
+            k[arm] = [r->device newBufferWithLength:capacity * key_bytes options:MTLResourceStorageModeShared];
+            v[arm] = [r->device newBufferWithLength:capacity * v_bytes options:MTLResourceStorageModeShared];
+            if (!k[arm] || !v[arm]) return false;
+            memset(k[arm].contents, 0xab, k[arm].length);
+            memset(v[arm].contents, 0xcd, v[arm].length);
+            r->attention_span_encoded_key_buffers[slot] = k[arm];
+            r->attention_span_v_buffers[slot] = v[arm];
+            r->attention_span_encoded_key_capacities[slot] = k[arm].length;
+            r->attention_span_v_capacities[slot] = v[arm].length;
+            const size_t ends[] = {tokens - 4, tokens - 1, tokens};
+            size_t start = 0;
+            for (size_t step = arm ? 0 : 2; step < 3; ++step) {
+                size_t end = ends[step];
+                const int rc = termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot(
+                        r, slot, format, (__bridge void *)keys, (1 + start * width) * sizeof(float),
+                        (__bridge void *)values, (3 + start * v_stride) * sizeof(float), end,
+                        end - start, 1, width, key_bytes, base_bytes[format], v_stride, 0,
+                        blocks[arm], pages, page);
+                if (rc != 0) {
+                    fprintf(stderr, "paged suffix seed failed format=%u start=%zu end=%zu rc=%d\n", format, start, end, rc);
+                    return false;
+                }
+                start = end;
+            }
+        }
+        for (size_t i = 0; i < capacity; ++i) {
+            size_t mapped = blocks[1][i / page] + i % page;
+            if (memcmp((const uint8_t *)k[0].contents + i * key_bytes,
+                       (const uint8_t *)k[1].contents + mapped * key_bytes, key_bytes) ||
+                memcmp((const uint8_t *)v[0].contents + i * v_bytes,
+                       (const uint8_t *)v[1].contents + mapped * v_bytes, v_bytes)) {
+                fprintf(stderr, "paged suffix differs at format=%u logical=%zu physical=%zu\n", format, i, mapped);
+                return false;
+            }
+        }
+    }
+    fprintf(stderr, "paged suffix mapping passed for all five KV formats, including padded values and reversed pages\n");
+    return true;
+}
+
 static bool check_paged_gqa_static_exports(termite_metal_decode_runtime *r, bool registers) {
   NSArray<NSString *> *names = registers ?
       @[@"termite_lightonocr3_gqa_batch_stage", @"antfly_paged_gqa_f16_hd256_register_partials"] :
@@ -4949,7 +5025,8 @@ int main(int argc, const char **argv) {
         }
         if (argc == 2 && (strcmp(argv[1], "--check-batch-attention") == 0 || strcmp(argv[1], "--benchmark-batch-attention") == 0)) {
             const bool registers = termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_GQA_REGISTER_PARTIALS"));
-            if (strcmp(argv[1], "--check-batch-attention") == 0 && !check_paged_gqa_static_exports(r, registers)) return 125;
+            if (strcmp(argv[1], "--check-batch-attention") == 0 &&
+                (!check_paged_gqa_static_exports(r, registers) || !check_paged_kv_suffix_mapping(r))) return 125;
             if (registers) {
                 const size_t contexts[] = {4029, 4992, 5977};
                 const bool timed = strstr(argv[1], "benchmark") != NULL;

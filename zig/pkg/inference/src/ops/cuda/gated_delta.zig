@@ -150,6 +150,8 @@ comptime {
 
 pub const max_packet_rows = @typeInfo(@FieldType(BatchParams, "pages")).array.len;
 
+pub const PrefixSchedule = enum { serial, parallel, parallel_shared_qk };
+
 pub const RaggedParams = extern struct {
     base: BatchParams,
     offsets: [max_packet_rows]u32 = @splat(0),
@@ -370,7 +372,7 @@ pub const Module = struct {
 
     // Pointer order: mixed, conv weight, history, next history, conv, beta, a,
     // a_log, dt_bias, recurrent, core, z, norm weight, output.
-    pub fn run(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize, initialized: bool, eps: f32, cached_gates: bool, parallel_prefix: bool) !void {
+    pub fn run(self: *Module, ctx: *context.CudaContext, pointers: [14]driver.CUdeviceptr, seq: usize, key_heads: usize, value_heads: usize, initialized: bool, eps: f32, cached_gates: bool, prefix: PrefixSchedule) !void {
         var p = pointers;
         var n: i32 = @intCast(seq);
         var kh: i32 = @intCast(key_heads);
@@ -378,18 +380,39 @@ pub const Module = struct {
         var channels: i32 = @intCast((2 * key_heads + value_heads) * 128);
         var valid: i32 = @intFromBool(initialized);
         var epsilon = eps;
+        const parallel_prefix = prefix != .serial and cached_gates and seq > 1;
         var conv = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid };
         if (cached_gates) {
             var cached = [_]?*anyopaque{ &p[0], &p[1], &p[2], &p[3], &p[4], &n, &channels, &valid, &p[5], &p[6], &p[7], &p[8], &p[13], &vh };
-            try self.launch(ctx, if (parallel_prefix and seq > 1) .prefix_conv_normalize_cached_gates else .conv_cached_gates, (@as(usize, @intCast(channels)) + 127) / 128, if (parallel_prefix and seq > 1) seq else 1, &cached);
+            try self.launch(ctx, if (parallel_prefix) .prefix_conv_normalize_cached_gates else .conv_cached_gates, (@as(usize, @intCast(channels)) + 127) / 128, if (parallel_prefix) seq else 1, &cached);
         } else try self.launch(ctx, .causal_conv, (@as(usize, @intCast(channels)) + 127) / 128, 1, &conv);
         var norm = [_]?*anyopaque{ &p[4], &channels, &kh };
-        if (parallel_prefix and cached_gates and seq > 1)
+        if (parallel_prefix)
             self.parallel_prefix_calls += 1
         else
             try self.launch(ctx, .normalize_qk, seq * 2 * key_heads, 1, &norm);
         var recur = [_]?*anyopaque{ &p[4], &p[5], &p[6], &p[7], &p[8], &p[9], &p[10], &n, &kh, &vh, &valid };
-        if (cached_gates) {
+        if (parallel_prefix and prefix == .parallel_shared_qk) {
+            // Only the recurrence changes. Each CTA loads an eight-token Q/K
+            // tile once for its four warps. Both fresh and resumed prefixes
+            // use the same F32 state, column partitions and reduction order.
+            var params = RaggedParams{
+                .base = .{
+                    .conv = p[4],
+                    .core = p[10],
+                    .out = p[13], // cached gates from the preceding convolution
+                    .key_heads = @intCast(key_heads),
+                    .value_heads = @intCast(value_heads),
+                    .items = 1,
+                },
+            };
+            params.base.pages[0].state = p[9];
+            params.lengths[0] = @intCast(seq);
+            params.initialized[0] = @intFromBool(initialized);
+            var packet = [_]?*anyopaque{@ptrCast(&params)};
+            try self.launch(ctx, .ragged_recurrent_shared_qk, 4, value_heads, &packet);
+            self.prefix_shared_qk_calls += 1;
+        } else if (cached_gates) {
             var cached = [_]?*anyopaque{ &p[4], &p[5], &p[6], &p[7], &p[8], &p[9], &p[10], &n, &kh, &vh, &valid, &p[13] };
             try self.launch(ctx, .recurrent_cached_gates, 4, value_heads, &cached);
         } else try self.launch(ctx, .recurrent, 4, value_heads, &recur);

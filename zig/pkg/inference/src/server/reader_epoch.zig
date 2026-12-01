@@ -244,16 +244,20 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 };
             }
 
-            fn includeRolledBackLive(self: *Factory, lease: *const model_manager_mod.GenerationAdmissionLease) void {
-                if (self.denied_refill != .live_host) return;
-                // The next compound attempt must reacquire these pending
-                // increments. Borrowed/prepaid workspace is already funded.
-                if (lease.resources) |*resource| self.denied_refill.live_host +|= resource.live_reserved_bytes;
+            fn includeRolledBackResource(self: *Factory, lease: *const model_manager_mod.GenerationAdmissionLease) void {
+                // The page needs these increments again on its next attempt.
+                // Workspace credits stay on their owning ledger when returned.
+                const resource = lease.resources orelse return;
+                switch (self.denied_refill) {
+                    .none => {},
+                    .live_host => |*bytes| bytes.* +|= resource.live_reserved_bytes,
+                    .shared_unified => |*bytes| bytes.* +|= resource.amounts.hostTotalBytes() +| resource.amounts.backendTotalBytes(),
+                }
             }
 
             fn rollbackPeak(self: *Factory, peak: *reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease), before: reader_execution_pool.SharedPeak(model_manager_mod.GenerationAdmissionLease).Mark) void {
-                if (self.denied_refill == .live_host)
-                    for (peak.leases[before.count..peak.count]) |*lease| self.includeRolledBackLive(lease);
+                if (self.denied_refill != .none)
+                    for (peak.leases[before.count..peak.count]) |*lease| self.includeRolledBackResource(lease);
                 peak.rollback(before);
             }
 
@@ -1426,7 +1430,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
                 var committed = false;
                 defer if (!committed) {
                     if (new_auxiliary) |*fresh| {
-                        factory.includeRolledBackLive(fresh);
+                        factory.includeRolledBackResource(fresh);
                         fresh.release();
                     }
                     // No GPU consumer can use these increments before this
@@ -2386,7 +2390,7 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
     try node.model_manager.ensureResourceOwnerReady();
     const controller = node.model_manager.resource_domain.?.admission;
     controller.configureSharedLimits(.{ .unified_limit_bytes = 100 });
-    var resident = try controller.tryAcquire(.gpu, .{}, .{ .backend_weight_bytes = 60, .backend_kv_bytes = 20 }, false);
+    var resident = try controller.tryAcquire(.gpu, .{}, .{ .backend_weight_bytes = 45, .backend_kv_bytes = 20 }, false);
     defer resident.release();
     var workspace = memory.ReservedGenerationWorkspace{ .floor = .{}, .capacity = .{ .backend_kv_bytes = 20 } };
     defer workspace.borrowed.deinit();
@@ -2398,6 +2402,10 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
     var factory: Context.Factory = .{ .model = &model, .node = &node, .cfg = .{}, .limits = .{}, .physical_rows_limit = 8, .control = .{ .admission_failure = &sink }, .metal_vision_bank_bytes = 0 };
     const amounts: memory.AdmissionAmounts = .{ .host_scratch_bytes = 30, .backend_kv_bytes = 20 };
     inline for (.{ true, false }) |unpublished| {
+        var peer = try controller.tryAcquire(.gpu, .{}, .{ .backend_scratch_bytes = 5 }, false);
+        defer peer.release();
+        var increment = try factory.acquirePageResource(.{ .backend_class = .gpu, .limits = .{}, .amounts = .{ .backend_scratch_bytes = 5 } }, false);
+        defer increment.release();
         factory.denied_refill = .none;
         try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, unpublished));
         try std.testing.expectEqual(@as(usize, 30), factory.denied_refill.shared_unified);
@@ -2405,6 +2413,16 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
         try std.testing.expect(failure.pressure == .shared_unified);
         try std.testing.expectEqualDeep(memory.AdmissionAmounts{ .host_scratch_bytes = 30 }, failure.requested);
         try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
+
+        // Refunding our own peak creates enough room for the final 30 bytes,
+        // but the next compound attempt must also reacquire the 5-byte peak.
+        factory.includeRolledBackResource(&increment);
+        increment.release();
+        try std.testing.expectEqual(@as(usize, 35), factory.denied_refill.shared_unified);
+        try std.testing.expect(controller.blockedUnifiedRefillEpoch(30) == null);
+        try std.testing.expect(controller.blockedUnifiedRefillEpoch(factory.denied_refill.shared_unified) != null);
+        peer.release();
+        try std.testing.expect(controller.blockedUnifiedRefillEpoch(factory.denied_refill.shared_unified) == null);
     }
 
     resident.release();
@@ -2418,7 +2436,7 @@ test "Metal page retry uses its terminal unified residual after prepaid KV borro
         try std.testing.expectError(error.ResourceTemporarilyUnavailable, ctx.acquirePrimaryOutside(&factory, amounts, unpublished));
         try std.testing.expect(sink.contentionSnapshot().?.pressure == .live_host);
         try std.testing.expectEqual(@as(usize, 30), factory.denied_refill.live_host);
-        factory.includeRolledBackLive(&prefix);
+        factory.includeRolledBackResource(&prefix);
         try std.testing.expectEqual(@as(usize, 35), factory.denied_refill.live_host);
         try std.testing.expectEqualDeep(memory.AdmissionAmounts{}, workspace.borrowed.snapshot());
     }

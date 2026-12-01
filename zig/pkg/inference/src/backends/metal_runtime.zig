@@ -4058,6 +4058,11 @@ pub fn decoderRuntimeApplyPagedKvAttentionSlotOnRuntime(runtime: *RawMetalDecode
 /// leave completion to that frame's eventual submit/wait. Callers must keep
 /// every consumer on the same frame; the ordinary wrapper above retains its
 /// synchronous completion contract.
+/// Matches TERMITE_METAL_LIGHTON_BATCH_ROWS for a single grouped attention packet.
+pub const paged_attention_packet_rows = 16;
+
+pub extern fn antfly_metal_append_f16_kv_rows(runtime: *RawMetalDecodeRuntime, slot: usize, keys: *anyopaque, key_offset: usize, values: *anyopaque, value_offset: usize, rows: usize, heads: usize, dim: usize, physical_tokens: [*]const u32, last_total: usize, last_offset: usize) callconv(.c) c_int;
+
 pub extern fn termite_metal_decode_runtime_seed_paged_suffix_on_frame(
     runtime: ?*RawMetalDecodeRuntime,
     slot: usize,

@@ -662,6 +662,12 @@ pub const KvStorageRuntime = struct {
         v: DeviceKvRef,
     ) !void {
         const hook = self.device_write_hook orelse return error.DeviceWriteUnsupported;
+        try hook.writeLayerKvSuffix(try self.prepareDeviceSuffixWrite(write), k, v);
+    }
+
+    /// Resolve ownership and COW before the device writer reads physical pages.
+    /// The returned block list is borrowed until the next storage mutation.
+    pub fn prepareDeviceSuffixWrite(self: *KvStorageRuntime, write: KvSuffixWrite) !KvSuffixWrite {
         const sequence_state = try self.sequenceMut(write.sequence_id);
         if (write.suffix_token_count > write.total_token_count) return error.InvalidKvShape;
         const page_size = self.storage.config.page_size_tokens;
@@ -676,7 +682,7 @@ pub const KvStorageRuntime = struct {
         enriched.allow_swa_ring = enriched.allow_swa_ring and sequence_state.block_table.shared_prefix_blocks == 0;
         enriched.logical_blocks = try self.logicalBlocksWithReservations(write.sequence_id);
         enriched.page_size_tokens = page_size;
-        try hook.writeLayerKvSuffix(enriched, k, v);
+        return enriched;
     }
 
     pub fn reserveLayerKvDeviceCapacity(

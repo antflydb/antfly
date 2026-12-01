@@ -6621,7 +6621,14 @@ pub const CudaCompute = struct {
             // its existing policy in Module.run.
             const measured_prefix = self.ctx.info.compute_major == 12 and self.ctx.info.compute_minor == 1 and kh == 16 and vh == 16;
             const parallel_prefix = self.capability_profile == .lightonocr3 and (self.glide_cuda or (self.lighton_parallel_prefix orelse measured_prefix));
-            try self.lighton_recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton_cached_recurrent_gates, parallel_prefix);
+            const recurrent = @import("gated_delta.zig");
+            const schedule: recurrent.PrefixSchedule = if (!parallel_prefix)
+                .serial
+            else if (!self.glide_cuda and self.lighton_prefix_shared_qk_enabled and recurrent.packetGeometrySupported(kh, vh, request.dim, request.value_dim, request.conv_kernel))
+                .parallel_shared_qk
+            else
+                .parallel;
+            try self.lighton_recurrent.run(&self.ctx, pointers, n, kh, vh, state.initialized, request.eps, self.lighton_cached_recurrent_gates, schedule);
         }
         std.mem.swap(buffer_mod.DeviceBuffer, &state.history[0], &state.history[1]);
         state.initialized = true;
@@ -48510,6 +48517,8 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
     defer compute.deinit();
     compute.capability_profile = .lightonocr3;
     compute.lighton_prefix_batch_enabled = true;
+    compute.lighton_parallel_prefix = true;
+    compute.lighton_cached_recurrent_gates = true;
     const cb = compute.computeBackend();
     const count = 3;
     const seq = 17;
@@ -48584,6 +48593,7 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
         try std.testing.expect((try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)) == null);
         request.seq_len = seq;
         for (states) |state| try std.testing.expect(state.ctx == null);
+        compute.lighton_prefix_shared_qk_enabled = false;
         const output = (try CudaCompute.qwen35LinearCorePrefillBatch(&cb, &pointers, request)).?;
         defer cb.free(output);
         for (0..count) |page| {
@@ -48598,27 +48608,39 @@ test "LightOnOCR3 CUDA prefills independent recurrent pages together without mix
             single.z = zz;
             single.beta = gg;
             single.a = gg;
-            const reference = (try CudaCompute.qwen35LinearCore(&cb, &references[page], single)).?;
-            defer cb.free(reference);
-            const actual_view = try cb.sliceRows2D(a, output, page * seq, seq, width);
-            defer cb.free(actual_view);
-            const actual = try cb.toFloat32(actual_view, a);
-            defer a.free(actual);
-            const expected = try cb.toFloat32(reference, a);
-            defer a.free(expected);
-            try std.testing.expectEqualSlices(f32, expected, actual);
-            const lengths = [_]usize{ channels * 4, vh * 128 * 128 };
-            const actual_buffers = [_]buffer_mod.DeviceBuffer{ states[page].history[0], states[page].recurrent };
-            const expected_buffers = [_]buffer_mod.DeviceBuffer{ references[page].history[0], references[page].recurrent };
-            for (lengths, actual_buffers, expected_buffers) |length, actual_buffer, expected_buffer| {
-                const actual_state = try a.alloc(f32, length);
-                defer a.free(actual_state);
-                const expected_state = try a.alloc(f32, length);
-                defer a.free(expected_state);
-                try actual_buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(actual_state));
-                try expected_buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(expected_state));
-                try compute.ctx.synchronize();
-                try std.testing.expectEqualSlices(f32, expected_state, actual_state);
+            // A fresh tiled prefix uses the batch result as its baseline.
+            // Its continuation uses the scalar scan on the same page state.
+            const segments: usize = if (page == 0) 2 else 1;
+            for (0..segments) |segment| {
+                compute.lighton_prefix_shared_qk_enabled = false;
+                const baseline = if (segment == 0)
+                    try cb.sliceRows2D(a, output, page * seq, seq, width)
+                else
+                    (try CudaCompute.qwen35LinearCore(&cb, &states[page], single)).?;
+                defer cb.free(baseline);
+                compute.lighton_prefix_shared_qk_enabled = page == 0;
+                const calls = compute.lighton_recurrent.prefix_shared_qk_calls;
+                const candidate = (try CudaCompute.qwen35LinearCore(&cb, &references[page], single)).?;
+                defer cb.free(candidate);
+                try std.testing.expectEqual(calls + @intFromBool(page == 0), compute.lighton_recurrent.prefix_shared_qk_calls);
+                const actual = try cb.toFloat32(candidate, a);
+                defer a.free(actual);
+                const expected = try cb.toFloat32(baseline, a);
+                defer a.free(expected);
+                try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected), std.mem.sliceAsBytes(actual));
+                const lengths = [_]usize{ channels * 4, vh * 128 * 128 };
+                const actual_buffers = [_]buffer_mod.DeviceBuffer{ states[page].history[0], states[page].recurrent };
+                const expected_buffers = [_]buffer_mod.DeviceBuffer{ references[page].history[0], references[page].recurrent };
+                for (lengths, actual_buffers, expected_buffers) |length, actual_buffer, expected_buffer| {
+                    const actual_state = try a.alloc(f32, length);
+                    defer a.free(actual_state);
+                    const expected_state = try a.alloc(f32, length);
+                    defer a.free(expected_state);
+                    try actual_buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(actual_state));
+                    try expected_buffer.copyToHost(&compute.ctx, std.mem.sliceAsBytes(expected_state));
+                    try compute.ctx.synchronize();
+                    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(expected_state), std.mem.sliceAsBytes(actual_state));
+                }
             }
         }
         const calls = compute.lighton_recurrent.prefix_batch_calls;

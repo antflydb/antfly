@@ -41,7 +41,7 @@ kernel void termite_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buff
 
     threadgroup float q[128], k[128], values[128], reduction[64], scales[4];
     const uint TM = 8, SG = 128 / TM;
-    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales);
+    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales,core!=nullptr);
     uint col = simd * TM;
     float4 memories[TM / 4], previous[4][TM / 4], outputs[TM / 4];
 #pragma unroll
@@ -84,7 +84,7 @@ kernel void termite_lightonocr3_recurrent_parallel(constant CoreRow *rows [[buff
         for (uint t = 0; t < TM / 4; t++) {
             float4 v = outputs[t];
             sum += dot(v, v);
-            *((device float4 *)(core + h * 128 + col + t * 4)) = v;
+            if (core != nullptr) *((device float4 *)(core + h * 128 + col + t * 4)) = v;
         }
         reduction[simd] = sum;
     }

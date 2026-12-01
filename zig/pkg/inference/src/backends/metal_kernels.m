@@ -1922,6 +1922,7 @@ typedef struct termite_metal_decode_runtime {
     id<MTLComputePipelineState> lightonocr3_gqa_batch_stage_pipeline;
     id<MTLComputePipelineState> paged_gqa_register_stage;
     uint64_t paged_gqa_register_stage_calls;
+    uint32_t grouped_kv_append_traced_rows;
     id<MTLComputePipelineState> lightonocr3_gqa_batch_reduce_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_stage_pipeline;
     id<MTLComputePipelineState> lightonocr3_gqa_split_reduce_pipeline;
@@ -7710,7 +7711,7 @@ static NSString *termite_metal_gated_delta_source(void) {
         "\n"
         "    threadgroup float q[128], k[128], values[128], reduction[64], scales[4];\n"
         "    const uint TM = 8, SG = 128 / TM;\n"
-        "    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales);\n"
+        "    antfly_gdn_fused_prepare<true>(mixed,weight,beta,a,alog,dt,history,next,conv,gates,p,h,d,uint(lane),uint(simd),q,k,values,reduction,scales,core!=nullptr);\n"
         "    uint col = simd * TM;\n"
         "    float4 memories[TM / 4], previous[4][TM / 4], outputs[TM / 4];\n"
         "#pragma unroll\n"
@@ -7753,7 +7754,7 @@ static NSString *termite_metal_gated_delta_source(void) {
         "        for (uint t = 0; t < TM / 4; t++) {\n"
         "            float4 v = outputs[t];\n"
         "            sum += dot(v, v);\n"
-        "            *((device float4 *)(core + h * 128 + col + t * 4)) = v;\n"
+        "            if (core != nullptr) *((device float4 *)(core + h * 128 + col + t * 4)) = v;\n"
         "        }\n"
         "        reduction[simd] = sum;\n"
         "    }\n"
@@ -37680,7 +37681,7 @@ _Static_assert(offsetof(termite_metal_lightonocr3_recurrent_row, params) == 120,
 static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_metal_decode_runtime *runtime,
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
-                                                               const uint32_t *params, size_t rows) {
+                                                               const uint32_t *params, size_t rows, bool store_intermediates) {
     id<MTLComputePipelineState> pipeline = runtime->lightonocr3_recurrent_parallel_pipeline;
     if (!runtime->lightonocr3_projections_enabled || !runtime->qwen35_ocr_vector_loads_enabled ||
         !termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_RECURRENT_PARALLEL) ||
@@ -37694,7 +37695,7 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
     termite_metal_planned_encoder_range accesses[16 * 15];
     __unsafe_unretained id<MTLResource> resources[16 * 15];
     __unsafe_unretained id<MTLResource> writes[16 * 6];
-    size_t write_count = 0;
+    size_t resource_count = 0, write_count = 0;
     const size_t write_indices[6] = {7, 8, 9, 10, 11, 14};
     for (size_t row = 0; row < rows; row++) {
         const uint32_t *p = params + row * 6;
@@ -37703,20 +37704,27 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
             return 0;
         memcpy(table[row].params, p, sizeof(table[row].params));
         for (size_t j = 0; j < 15; j++) {
+            // Prepared decode only consumes next history, recurrent state and
+            // the normalized output. Zeros in these three fields elide their
+            // stores and indirect resource accesses for this packet.
+            if (!store_intermediates && j >= 9 && j <= 11) {
+                table[row].buffers[j] = 0;
+                continue;
+            }
             const size_t index = row * 15 + j;
             id<MTLBuffer> buffer = (__bridge id<MTLBuffer>)handles[index];
             const uint64_t address = buffer.gpuAddress;
             if (address == 0 || offsets[index] % 16 != 0 || offsets[index] > UINT64_MAX - address)
                 return 0;
             table[row].buffers[j] = address + offsets[index];
-            resources[index] = buffer;
+            resources[resource_count] = buffer;
             const bool write = j == 7 || j == 8 || j == 9 || j == 10 || j == 11 || j == 14;
             if (write)
                 writes[write_count++] = buffer;
             if (termite_metal_planned_range_make(buffer, offsets[index], bytes[index],
                                                  write ? TERMITE_METAL_PLANNED_RANGE_WRITE
                                                        : TERMITE_METAL_PLANNED_RANGE_READ,
-                                                 &accesses[index], -12) != 0)
+                                                 &accesses[resource_count++], -12) != 0)
                 return -12;
         }
         // The generic implementation supports more aliasing than this kernel.
@@ -37746,14 +37754,14 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
         termite_metal_scoped_compute_encoder_for(runtime, cb, TERMITE_METAL_COMPUTE_SOURCE_OTHER, &owned);
     if (encoder == nil)
         return -12;
-    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, rows * 15, -12) !=
+    if (termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, resource_count, -12) !=
         0) {
         termite_metal_end_scoped_compute_encoder(encoder, owned);
         return -12;
     }
     antfly_metal_set_compute_pipeline(encoder, (pipeline));
     [encoder setBytes:table length:rows * sizeof(table[0]) atIndex:0];
-    [encoder useResources:resources count:rows * 15 usage:MTLResourceUsageRead];
+    [encoder useResources:resources count:resource_count usage:MTLResourceUsageRead];
     [encoder useResources:writes count:write_count usage:MTLResourceUsageWrite];
     antfly_metal_dispatch_threadgroups(encoder, MTLSizeMake(params[2], rows, 1), MTLSizeMake(512, 1, 1));
     termite_metal_end_scoped_compute_encoder(encoder, owned);
@@ -37768,8 +37776,8 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel_narrow(termite_me
 static int termite_metal_lightonocr3_encode_recurrent_parallel(termite_metal_decode_runtime *runtime,
                                                                id<MTLCommandBuffer> cb, void *const *handles,
                                                                const size_t *offsets, const size_t *bytes,
-                                                               const uint32_t *params, size_t rows) {
-    if (rows <= 16) return termite_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows);
+                                                               const uint32_t *params, size_t rows, bool store_intermediates) {
+    if (rows <= 16) return termite_metal_lightonocr3_encode_recurrent_parallel_narrow(runtime, cb, handles, offsets, bytes, params, rows, store_intermediates);
     if (!termite_metal_frame_env_enabled(runtime, TERMITE_METAL_FRAME_ENABLE_LIGHTONOCR3_WIDE_RECURRENT)) return 0;
     id<MTLComputePipelineState> pipeline = runtime->lightonocr3_recurrent_parallel_pipeline;
     if (!runtime->lightonocr3_projections_enabled || !runtime->qwen35_ocr_vector_loads_enabled ||
@@ -37899,14 +37907,14 @@ static int termite_metal_lightonocr3_encode_recurrent_parallel(termite_metal_dec
     }
     return 1;
 }
-int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runtime *runtime) {
+static int antfly_metal_finish_recurrent_batch(termite_metal_decode_runtime *runtime, bool store_intermediates) {
     if (runtime == NULL || !runtime->qwen35_core_batch_active || runtime->active_frame_cb == nil ||
         runtime->qwen35_core_batch_count != runtime->qwen35_core_batch_expected) return -1;
     @autoreleasepool {
         const int parallel_rc = termite_metal_lightonocr3_encode_recurrent_parallel(runtime,
             runtime->active_frame_cb, &runtime->qwen35_core_batch_handles[0][0],
             &runtime->qwen35_core_batch_offsets[0][0], &runtime->qwen35_core_batch_bytes[0][0],
-            &runtime->qwen35_core_batch_params[0][0], runtime->qwen35_core_batch_count);
+            &runtime->qwen35_core_batch_params[0][0], runtime->qwen35_core_batch_count, store_intermediates);
         if (parallel_rc != 0) {
             termite_metal_decode_runtime_qwen35_core_batch_abort(runtime);
             return parallel_rc < 0 ? parallel_rc : 0;
@@ -37960,6 +37968,10 @@ int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runt
 // An exact interval index avoids the quadratic cross-page alias scan in
 // batches of eight or more. Each row is checked entirely before any of its ranges are
 // inserted, preserving the generic core's supported within-row aliases.
+int termite_metal_decode_runtime_qwen35_core_batch_end(termite_metal_decode_runtime *runtime) {
+    return antfly_metal_finish_recurrent_batch(runtime, true);
+}
+
 static size_t termite_metal_qwen35_core_interval_bucket(void *buffer) {
     const uint64_t key=(uint64_t)(uintptr_t)buffer;
     return (size_t)(((key >> 4) * UINT64_C(11400714819323198485)) >> 53);
@@ -38049,7 +38061,7 @@ static int antfly_metal_encode_recurrent_core(
             size_t bytes[15];
             for (size_t i = 0; i < 15; i++) bytes[i] = counts[i] * sizeof(float);
             const int parallel_rc = termite_metal_lightonocr3_encode_recurrent_parallel(
-                runtime, cb, handles, offsets, bytes, (const uint32_t *)&params, 1);
+                runtime, cb, handles, offsets, bytes, (const uint32_t *)&params, 1, true);
             if (parallel_rc < 0) return parallel_rc;
             if (parallel_rc > 0) return termite_metal_decode_runtime_finish_command_buffer(cb, frame_owned, -9);
         }
@@ -66682,8 +66694,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
     const size_t raw_source_row_bytes = values_per_row * sizeof(float);
     const size_t raw_v_source_row_bytes = v_row_stride * sizeof(float);
     if (k_offset > k_buffer.length || suffix_tokens > (k_buffer.length - k_offset) / raw_source_row_bytes ||
-        v_offset > v_buffer.length || suffix_tokens > (v_buffer.length - v_offset) / raw_v_source_row_bytes ||
-        block_count > SIZE_MAX / sizeof(uint32_t)) return failure_code;
+        v_offset > v_buffer.length || suffix_tokens > (v_buffer.length - v_offset) / raw_v_source_row_bytes) return failure_code;
 
     const size_t value_row_bytes = v_row_stride * value_element_bytes;
     const size_t key_row_elements = key_row_bytes / value_element_bytes;
@@ -66702,10 +66713,22 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
 
     const size_t encoded_bytes = capacity_tokens * key_row_bytes;
     const size_t v_bytes = capacity_tokens * value_row_bytes;
-    const size_t block_table_bytes = block_count * sizeof(uint32_t);
+    // The shader consumes only the suffix. Its local token coordinates index
+    // a slice of the original physical map, including partial boundary pages.
+    const size_t first_logical_block = suffix_start / page_size;
+    const size_t local_start = suffix_start % page_size;
+    const size_t local_total = local_start + suffix_tokens;
+    const uint32_t *suffix_blocks = block_table + first_logical_block;
+    const size_t block_table_bytes = (last_logical_block - first_logical_block + 1u) * sizeof(uint32_t);
+    // Independent pages often append into different rows of the same planes
+    // on one concurrent encoder. A single-block suffix writes one contiguous
+    // physical interval, even if the rest of the map is shuffled.
+    const bool single_block = first_logical_block == last_logical_block;
+    const size_t write_start = single_block ? (size_t)suffix_blocks[0] + local_start : 0u;
+    const size_t write_tokens = single_block ? suffix_tokens : capacity_tokens;
     id<MTLBuffer> block_table_buffer = nil;
     if (block_table_bytes > 4096u) {
-        block_table_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:block_table length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
+        block_table_buffer = antfly_observe_metal_buffer([runtime->device newBufferWithBytes:suffix_blocks length:block_table_bytes options:MTLResourceStorageModeShared], ANTFLY_BUFFER_INITIALIZED);
         if (block_table_buffer == nil) return failure_code;
         if (runtime->active_frame_cb != nil && termite_metal_decode_runtime_retain_frame_resource(runtime, block_table_buffer) != 0) return failure_code;
     }
@@ -66713,8 +66736,8 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
     termite_metal_planned_encoder_range accesses[4];
     if (termite_metal_planned_range_make(k_buffer, k_offset, suffix_tokens * raw_source_row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[0], failure_code) != 0 ||
         termite_metal_planned_range_make(v_buffer, v_offset, suffix_tokens * raw_v_source_row_bytes, TERMITE_METAL_PLANNED_RANGE_READ, &accesses[1], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_encoded_key_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], failure_code) != 0 ||
-        termite_metal_planned_range_make(runtime->attention_span_v_buffers[slot], 0, runtime->attention_span_v_buffers[slot].length, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->attention_span_encoded_key_buffers[slot], write_start * key_row_bytes, write_tokens * key_row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[2], failure_code) != 0 ||
+        termite_metal_planned_range_make(runtime->attention_span_v_buffers[slot], write_start * value_row_bytes, write_tokens * value_row_bytes, TERMITE_METAL_PLANNED_RANGE_WRITE, &accesses[3], failure_code) != 0 ||
         termite_metal_decode_runtime_prepare_planned_compute_accesses(runtime, accesses, 4, failure_code) != 0)
     {
         return failure_code;
@@ -66722,7 +66745,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
 
     if (dense_kv) {
         termite_metal_paged_f32_kv_seed_params params = {
-            .total_tokens = (uint32_t)total_tokens,
+            .total_tokens = (uint32_t)local_total,
             .suffix_tokens = (uint32_t)suffix_tokens,
             .values_per_row = (uint32_t)values_per_row,
             .page_size = (uint32_t)page_size,
@@ -66732,7 +66755,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         antfly_metal_set_compute_pipeline(encoder, key_pipeline);
         termite_metal_bind_four_buffers_only(encoder, k_buffer, k_offset, v_buffer, v_offset, runtime->attention_span_encoded_key_buffers[slot], 0, runtime->attention_span_v_buffers[slot], 0);
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:4];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:4];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:4];
         [encoder setBytes:&params length:sizeof(params) atIndex:5];
         const size_t total = suffix_tokens * (values_per_row > v_row_stride ? values_per_row : v_row_stride);
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(total, 1, 1), MTLSizeMake(termite_metal_thread_width(key_pipeline, total), 1, 1));
@@ -66747,13 +66770,13 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
             .key_row_bytes = (uint32_t)key_row_bytes,
             .base_key_row_bytes = (uint32_t)base_key_row_bytes,
         };
-        const uint32_t mapping[2] = { (uint32_t)suffix_start, (uint32_t)page_size };
+        const uint32_t mapping[2] = { (uint32_t)local_start, (uint32_t)page_size };
 
 
         antfly_metal_set_compute_pipeline(encoder, key_pipeline);
         termite_metal_bind_two_buffers(encoder, k_buffer, k_offset, runtime->attention_span_encoded_key_buffers[slot], 0, &key_params, sizeof(key_params));
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:3];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:3];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:3];
         [encoder setBytes:mapping length:sizeof(mapping) atIndex:4];
         const size_t work = suffix_tokens * work_per_row;
         if (format == 4u) {
@@ -66763,7 +66786,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         }
 
         termite_metal_paged_f32_kv_seed_params v_params = {
-            .total_tokens = (uint32_t)total_tokens,
+            .total_tokens = (uint32_t)local_total,
             .suffix_tokens = (uint32_t)suffix_tokens,
             .values_per_row = (uint32_t)values_per_row,
             .page_size = (uint32_t)page_size,
@@ -66773,7 +66796,7 @@ static int termite_metal_encode_paged_kv_seed_on_encoder(
         antfly_metal_set_compute_pipeline(encoder, (runtime->paged_f32_v_seed_pipeline));
         termite_metal_bind_two_buffers_only(encoder, v_buffer, v_offset, runtime->attention_span_v_buffers[slot], 0);
         if (block_table_buffer != nil) [encoder setBuffer:block_table_buffer offset:0 atIndex:2];
-        else [encoder setBytes:block_table length:block_table_bytes atIndex:2];
+        else [encoder setBytes:suffix_blocks length:block_table_bytes atIndex:2];
         [encoder setBytes:&v_params length:sizeof(v_params) atIndex:3];
         const size_t v_total = suffix_tokens * v_row_stride;
         antfly_metal_dispatch_threads(encoder, MTLSizeMake(v_total, 1, 1), MTLSizeMake(termite_metal_thread_width(runtime->paged_f32_v_seed_pipeline, v_total), 1, 1));
@@ -66842,6 +66865,43 @@ int termite_metal_decode_runtime_update_attention_paged_from_f32_key_device_slot
         }
         return rc;
     }
+}
+
+// Each logical row has its own K/V sequence, but shares the layer planes.
+// Physical token offsets are a page-size-one map for the existing converter.
+int antfly_metal_append_f16_kv_rows(termite_metal_decode_runtime *runtime, size_t slot,
+    void *keys, size_t key_offset, void *values, size_t value_offset, size_t rows,
+    size_t heads, size_t dim, const uint32_t *physical_tokens, size_t last_total, size_t last_offset) {
+    if (!runtime || !runtime->active_frame_cb || !runtime->lighton_attention_batch ||
+        slot >= TERMITE_METAL_ATTENTION_SPAN_SLOT_CAPACITY || !physical_tokens ||
+        rows < 2 || rows > TERMITE_METAL_LIGHTON_BATCH_ROWS || !heads || !dim || heads > SIZE_MAX / dim ||
+        !last_total || last_total > UINT32_MAX || !keys || !values) return 0;
+    const size_t width = heads * dim;
+    if (width > UINT32_MAX / sizeof(float) || rows > UINT32_MAX / width) return 0;
+    id<MTLBuffer> dst_k = runtime->attention_span_encoded_key_buffers[slot], dst_v = runtime->attention_span_v_buffers[slot];
+    if (!dst_k || !dst_v || dst_k == dst_v || (__bridge id)keys == dst_k || (__bridge id)keys == dst_v ||
+        (__bridge id)values == dst_k || (__bridge id)values == dst_v) return 0;
+    const size_t capacity = MIN(dst_k.length, dst_v.length) / (width * sizeof(uint16_t));
+    for (size_t row = 0; row < rows; ++row) {
+        if (physical_tokens[row] >= capacity) return 0;
+        for (size_t peer = 0; peer < row; ++peer) if (physical_tokens[row] == physical_tokens[peer]) return 0;
+    }
+    // Keep both packed producers alive through the frame even when the
+    // subsequent attention consumer chooses another encoder or fallback.
+    if (termite_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)keys) != 0 ||
+        termite_metal_decode_runtime_retain_frame_resource(runtime, (__bridge id<MTLBuffer>)values) != 0) return -1;
+    const int rc = termite_metal_decode_runtime_encode_attention_paged_update_from_f32_key_device_slot(
+        runtime, runtime->active_frame_cb, slot, 3, keys, key_offset, values, value_offset,
+        rows, rows, heads, dim, width * sizeof(uint16_t), width * sizeof(uint16_t), width,
+        last_offset, physical_tokens, rows, 1);
+    if (rc != 0) return -1;
+    runtime->attention_span_slot_tokens[slot] = last_total;
+    const uint32_t bit = 1u << (rows - 1);
+    if (!(runtime->grouped_kv_append_traced_rows & bit)) {
+        runtime->grouped_kv_append_traced_rows |= bit;
+        if (termite_metal_env_flag_enabled(getenv("ANTFLY_BENCH_LIGHTONOCR3"))) fprintf(stderr, "LIGHTONOCR3 grouped_kv_append=1 rows=%zu heads=%zu dim=%zu\n", rows, heads, dim);
+    }
+    return 1;
 }
 
 /// Reset an attention-span slot's metadata so subsequent writes re-encode
@@ -76531,7 +76591,7 @@ int termite_metal_decode_runtime_lighton_prepared_linear_block(
             offsets[7]+row*value_width*4,offsets[2]+row*value_width*4,so[6],offsets[8]+row*value_width*4};
         LIGHTON_DO(antfly_metal_encode_recurrent_core(runtime, handles, off, 1, 16, value_heads, 128, 4, 1, true));
         if (collecting && ((row + 1) % core_group_rows == 0 || row + 1 == rows)) {
-            LIGHTON_DO(termite_metal_decode_runtime_qwen35_core_batch_end(runtime));
+            LIGHTON_DO(antfly_metal_finish_recurrent_batch(runtime, rows != 8));
             collecting = false;
         }
     }

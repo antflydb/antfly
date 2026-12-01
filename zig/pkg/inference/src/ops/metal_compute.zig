@@ -2195,6 +2195,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
     lighton_prefill_stream_ready: bool = false,
     lighton_prefill_stream_splits: usize = 0,
     lighton_batch_attention: bool = false,
+    grouped_kv_append: bool = false,
     lighton_attention_batch_baseline: [3]u64 = @splat(0),
     lighton_prefill_pack_baseline: [2]u64 = @splat(0),
     lighton_decode_pack_baseline: [2]u64 = @splat(0),
@@ -2754,6 +2755,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         const self: *MetalCompute = @ptrCast(@alignCast(cb.ptr));
         if (!self.ownsProviderCleanup()) return error.BackendProviderOwnerRequired;
         self.lighton_batch_attention = enabled and self.lightonocr3_projections and metal_runtime_mod.appleSimdgroupDeviceDefault();
+        self.grouped_kv_append = self.lighton_batch_attention and !getenvBool("ANTFLY_INFERENCE_METAL_DISABLE_GROUPED_KV_APPEND");
         metal_runtime_mod.termite_metal_decode_runtime_lighton_attention_batch_stats(self.provider_impl.raw_decode_runtime, &self.lighton_attention_batch_baseline);
     }
 
@@ -29182,7 +29184,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         num_kv_heads: usize,
         head_dim: usize,
     ) anyerror!CT {
-        return gqaPagedAttentionIntoOp(ctx, Q, K, V, attn_bias, attention, batch, num_heads, num_kv_heads, head_dim, null);
+        return gqaPagedAttentionIntoOp(ctx, Q, K, V, attn_bias, attention, batch, num_heads, num_kv_heads, head_dim, null, false);
     }
 
     /// Installed ordinary decoder consumer of the existing cold layer owner.
@@ -29234,7 +29236,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
             if (attention.kv_manager != null or cache.kv_storage != storage or cache.pool_id != storage.poolId() or !try @import("../backends/metal_kv_storage.zig").MetalKvStorage.allowsAttentionDestination(storage, runtime, cache.sequence_id, attention.layer_index, target.deviceHandle().?)) return null;
         }
         metal_runtime.decoderRuntimeForcePlannedComputeBarrier(self.provider_impl);
-        const result = try gqaPagedAttentionIntoOp(cb.ptr, q, k, v, bias, attention, batch, heads, kv_heads, dim, target);
+        const result = try gqaPagedAttentionIntoOp(cb.ptr, q, k, v, bias, attention, batch, heads, kv_heads, dim, target, false);
         // The original callback can select a host or foreign-queue result.
         // Return that result as-is so stateful dispatch is never retried.
         if (toBuf(result).metal_tensor) |actual| {
@@ -29258,6 +29260,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
         num_kv_heads: usize,
         head_dim: usize,
         destination: ?MetalTensor,
+        suffix_already_written: bool,
     ) anyerror!CT {
         const self: *MetalCompute = @ptrCast(@alignCast(ctx));
         const has_attention_sink = attention.attention_sink.hasMetadata();
@@ -29340,6 +29343,14 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.MetalAttentionBatchFailed;
             defer if (collect_attention) metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_abort(self.provider_impl.raw_decode_runtime);
 
+            const grouped_write = if (collect_attention and self.grouped_kv_append and batch <= metal_runtime.paged_attention_packet_rows and !disableRuntimeAttentionF32()) write: {
+                const k = k_buf.metal_tensor.?;
+                const v = v_buf.metal_tensor.?;
+                const runtime = self.provider_impl.raw_decode_runtime.?;
+                if (k.dtype != .f32 or v.dtype != .f32 or k.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime)) or
+                    v.device.?.ref.runtime != @as(*anyopaque, @ptrCast(runtime))) break :write false;
+                break :write try @import("../backends/metal_kv_storage.zig").MetalKvStorage.tryAppendGroupedF16(runtime, attention, num_kv_heads, head_dim, .{ .handle = k.deviceHandle().?, .byte_offset = k.deviceByteOffset(), .byte_len = k.deviceByteLen() }, .{ .handle = v.deviceHandle().?, .byte_offset = v.deviceByteOffset(), .byte_len = v.deviceByteLen() });
+            } else false;
             for (0..batch) |b| {
                 const view = kv_batch[b];
                 const item_q_len = if (is_mixed) (view.per_item_query_len orelse max_q_rows) else max_q_rows;
@@ -29382,7 +29393,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                     const shape = [_]i32{ @intCast(item_q_len), @intCast(h_q) };
                     target = try parent.retainedView(b * q_span * @sizeOf(f32), item_q_len * h_q * @sizeOf(f32), &shape);
                 }
-                const item_ct = try gqaPagedAttentionIntoOp(ctx, q_slice, k_slice, v_slice, null, item_attention, 1, num_heads, num_kv_heads, head_dim, target);
+                const item_ct = try gqaPagedAttentionIntoOp(ctx, q_slice, k_slice, v_slice, null, item_attention, 1, num_heads, num_kv_heads, head_dim, target, grouped_write);
                 defer freeOp(ctx, item_ct);
                 if (resident_output) |tensor| {
                     const actual = toBuf(item_ct).metal_tensor;
@@ -29394,7 +29405,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                         if (collect_attention) return error.MetalAttentionBatchFailed;
                         if (!try copyRows2DOp(ctx, tensor, b * max_q_rows, item_ct, 0, item_q_len, h_q)) return error.UnsupportedTensorType;
                     }
-                    if (collect_attention and (b + 1) % 16 == 0 and b + 1 < batch) {
+                    if (collect_attention and (b + 1) % metal_runtime.paged_attention_packet_rows == 0 and b + 1 < batch) {
                         if (metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_end(self.provider_impl.raw_decode_runtime) != 0 or
                             metal_runtime.termite_metal_decode_runtime_lighton_attention_batch_begin(self.provider_impl.raw_decode_runtime) != 0)
                             return error.MetalAttentionBatchFailed;
@@ -29454,7 +29465,7 @@ pub const MetalCompute = if (build_options.enable_metal) struct {
                 return error.UnsupportedTensorType;
             }
 
-            const device_written = try tryEnsurePagedKvSuffixDevice(
+            const device_written = suffix_already_written or try tryEnsurePagedKvSuffixDevice(
                 attention,
                 k_buf,
                 v_buf,
