@@ -849,8 +849,8 @@ pub const NativeDecodeState = struct {
         var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
         defer if (attachment) |*pending| pending.abort();
         const sequence = if (attachment) |*pending| blk: {
-            if (!pending.manager.canPreparePrefillAppend(count)) return false;
-            if (pending.storage) |*storage| if (!storage.canPreparePrefillAppend(count)) return false;
+            if (!pending.manager.canPrepareAppend(count)) return false;
+            if (pending.storage) |*storage| if (!storage.canPrepareAppend(count)) return false;
             break :blk pending.manager.sequence_id;
         } else self.sequence_id.?;
         var manager_append = if (attachment) |*pending| try pending.manager.preparePrefillAppend(count, replay) else try manager.preparePrefillAppend(sequence, count, replay);
@@ -975,43 +975,54 @@ pub const NativeDecodeState = struct {
         return self.makeKvMutationResult(before_view, before_sequence_id, null);
     }
 
-    /// Atomic generated append for already-attached canonical host owners.
-    /// Opaque/device providers and fresh attachment retain their existing route;
-    /// eligibility is resolved before any state, page or published-view mutation.
+    /// Keep new sequence identities private until both owners and the block
+    /// view can publish the same windowed suffix without further allocations.
     fn tryAtomicGeneratedAppend(self: *NativeDecodeState, count: usize, current: Cleanup) !bool {
         if (count == 0 or !self.isPaged()) return false;
-        const sequence = self.sequence_id orelse return false;
         const manager = self.kv_manager.?;
-        if (!manager.canPrepareGeneratedAppend(sequence, count)) return false;
-        if (self.kv_storage) |storage| {
-            if (!storage.canPrepareGeneratedAppend(sequence, count)) return false;
-            const manager_sequence = manager.sequenceMut(sequence) catch return false;
-            const manager_pool = manager.getPool(manager_sequence.pool_id) orelse return false;
-            // Two independent prepared plans must not stage against the same
-            // physical pool/refcounts. Such wrappers retain compatibility.
-            if (manager_pool.ptr == storage.storage.ptr) return false;
-            const storage_sequence = storage.sequenceMut(sequence) catch return false;
-            const manager_window: ?u32 = if (manager_sequence.compacted) null else manager_pool.config.sliding_window_size;
-            const storage_window: ?u32 = if (storage_sequence.compacted) null else storage.storage.config.sliding_window_size;
-            if (manager_pool.config.page_size_tokens != storage.storage.config.page_size_tokens or
-                manager.tokenCount(sequence) != storage.tokenCount(sequence) or manager_window != storage_window) return false;
+        if (self.sequence_id) |sequence| {
+            if (!manager.canPrepareGeneratedAppend(sequence, count)) return false;
+            if (self.kv_storage) |storage| {
+                if (!storage.canPrepareGeneratedAppend(sequence, count)) return false;
+                const manager_sequence = try manager.sequenceMut(sequence);
+                const manager_pool = manager.getPool(manager_sequence.pool_id) orelse return false;
+                const storage_sequence = try storage.sequenceMut(sequence);
+                const manager_window: ?u32 = if (manager_sequence.compacted) null else manager_pool.config.sliding_window_size;
+                const storage_window: ?u32 = if (storage_sequence.compacted) null else storage.storage.config.sliding_window_size;
+                if (manager_pool.ptr == storage.storage.ptr or manager_pool.config.page_size_tokens != storage.storage.config.page_size_tokens or
+                    manager.tokenCount(sequence) != storage.tokenCount(sequence) or manager_window != storage_window) return false;
+            }
+        } else {
+            if (self.total_tokens != 0 or self.kv_compacted) return false;
+            const pool = manager.getPool(self.pool_id orelse return false) orelse return false;
+            if (!pool.hasCanonicalHostBlockOwnership()) return false;
+            if (self.kv_storage) |storage| {
+                if (!storage.storage.hasCanonicalHostBlockOwnership() or pool.ptr == storage.storage.ptr or
+                    pool.config.page_size_tokens != storage.storage.config.page_size_tokens or pool.config.sliding_window_size != storage.storage.config.sliding_window_size) return false;
+            }
         }
         const total = try std.math.add(usize, self.total_tokens, count);
         const replay_capacity = self.cudaPagedKvReplayCapacityTokens() orelse 0;
-        var manager_append = try manager.prepareGeneratedAppend(sequence, count, replay_capacity);
+        var attachment = if (self.sequence_id == null) try PairedAttachment.prepare(self) else null;
+        defer if (attachment) |*pending| pending.abort();
+        const sequence = if (attachment) |*pending| blk: {
+            if (!pending.manager.canPrepareAppend(count)) return false;
+            if (pending.storage) |*storage| if (!storage.canPrepareAppend(count)) return false;
+            break :blk pending.manager.sequence_id;
+        } else self.sequence_id.?;
+        var manager_append = if (attachment) |*pending| try pending.manager.prepareGeneratedAppend(count, replay_capacity) else try manager.prepareGeneratedAppend(sequence, count, replay_capacity);
         defer manager_append.abort();
+        const block_count = try std.math.add(usize, manager_append.futureLogicalBlockCount(), manager_append.futureReservedBlockCount());
+        var prepared_view = try self.prepareKvView(block_count);
+        defer prepared_view.deinit();
         var storage_append: ?@import("../runtime/kv/writable_blocks.zig").PreparedAppend = null;
         defer if (storage_append) |*prepared| prepared.abort();
         if (self.kv_storage) |storage| {
-            storage_append = try storage.prepareGeneratedAppendWithCleanup(sequence, count, replay_capacity, current);
+            storage_append = if (attachment) |*pending| try pending.storage.?.prepareGeneratedAppend(count, replay_capacity, current) else try storage.prepareGeneratedAppendWithCleanup(sequence, count, replay_capacity, current);
             if (storage_append.?.futureTokenCount() != manager_append.futureTokenCount()) return error.InvalidPagedKvState;
         }
-        const block_count = try std.math.add(usize, manager_append.futureLogicalBlockCount(), manager_append.futureReservedBlockCount());
         const ids_unchanged = self.kv_block_ids_synchronized and self.kv_block_ids.items.len == block_count and !manager_append.idsChanged() and
             (if (storage_append) |*prepared| !prepared.idsChanged() else true);
-        // Prepare growth without invalidating the still-published table.
-        var prepared_view = try self.prepareKvView(block_count);
-        defer prepared_view.deinit();
         const prefix = manager_append.preservedCombinedPrefix();
         const preserve_prefix = self.kv_block_ids_synchronized and prepared_view.replacement.capacity == 0 and
             prefix != null and prefix.? == self.kv_block_ids.items.len and prefix.? <= block_count and
@@ -1021,6 +1032,7 @@ pub const NativeDecodeState = struct {
         // contracts. The common KV lock/readback boundary remains held by caller.
         manager_append.commit();
         if (storage_append) |*prepared| prepared.commit();
+        if (attachment) |*pending| pending.commit(self);
         if (!ids_unchanged) {
             if (preserve_prefix) prepared_view.copySuffixFrom(sequence, prefix.?) else prepared_view.copyFrom(sequence);
         }
@@ -1939,6 +1951,79 @@ test "fresh canonical paired prefill aborts inactive attachments before publicat
     try std.testing.expectEqual(@as(usize, 5), manager.tokenCount(1).?);
     try std.testing.expectEqual(@as(usize, 5), storage.tokenCount(1).?);
     try std.testing.expectEqual(@as(usize, 5), state.kvView().?.token_count);
+}
+
+test "fresh generated suffix rolls back allocation and cleanup refusal and retries a sliding window" {
+    const a = std.testing.allocator;
+    const kv = runtime.kv.storage_runtime;
+    const Probe = struct {
+        boundary: *const @import("retirement_sink.zig").Epoch,
+        calls: usize = 0,
+        refuse: bool = true,
+
+        fn prepare(raw: *anyopaque, implementation: *const anyopaque, current: Cleanup) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (implementation != @as(*const anyopaque, @ptrCast(&table)) or current.boundary != self.boundary) return error.WrongCleanupOwner;
+            self.calls += 1;
+            if (self.refuse) return error.RetirementRefused;
+        }
+        fn write(_: *anyopaque, _: kv.KvSuffixWrite, _: kv.DeviceKvRef, _: kv.DeviceKvRef) !void {
+            return error.UnexpectedNumericalWrite;
+        }
+        fn close(_: *anyopaque, _: std.mem.Allocator) void {}
+        const table: kv.DeviceWriteHook.VTable = .{ .prepareMutationWithCleanup = prepare, .writeLayerKvSuffix = write, .deinit = close };
+    };
+    var manager = runtime.kv.manager.KvManager.init(a);
+    defer manager.deinit();
+    const config = runtime.kv.pool.KvPoolConfig{ .backend = .native, .dtype = .f32, .page_size_tokens = 2, .num_layers_packed = 1, .num_kv_heads = 1, .head_dim = 1, .sliding_window_size = 4 };
+    const pool = try manager.addPool(config);
+    var storage_alloc = std.testing.FailingAllocator.init(a, .{});
+    var storage = try kv.KvStorageRuntime.init(storage_alloc.allocator(), config);
+    defer storage.deinit();
+    var state_alloc = std.testing.FailingAllocator.init(a, .{});
+    var state = NativeDecodeState.initPaged(state_alloc.allocator(), &manager, pool, null);
+    state.kv_storage = &storage;
+    defer state.deinit();
+    var owner = try @import("cleanup_owner.zig").Owner.beginOutsideCleanup();
+    defer owner.finishAfterUnlock();
+    var probe = Probe{ .boundary = try owner.outsideCleanupEpoch() };
+    storage.setDeviceWriteHook(.{ .ctx = &probe, .vtable = &Probe.table });
+    defer storage.setDeviceWriteHook(null);
+    const current: Cleanup = .{ .boundary = probe.boundary };
+    const count = 9;
+    const Failure = enum { view, storage_pages, provider };
+    for ([_]Failure{ .view, .storage_pages, .provider }) |failure| {
+        switch (failure) {
+            .view => state_alloc.fail_index = state_alloc.alloc_index,
+            .storage_pages => storage_alloc.fail_index = storage_alloc.alloc_index,
+            .provider => {},
+        }
+        const expected: anyerror = if (failure == .provider) error.RetirementRefused else error.OutOfMemory;
+        try std.testing.expectError(expected, state.appendGeneratedTokensWithCleanup(count, current));
+        storage_alloc.fail_index = std.math.maxInt(usize);
+        state_alloc.fail_index = std.math.maxInt(usize);
+        try std.testing.expect(state.sequence_id == null and state.kvView() == null);
+        try std.testing.expectEqual(@as(usize, 0), state.total_tokens);
+        try std.testing.expect(manager.tokenCount(1) == null and storage.tokenCount(1) == null);
+        try std.testing.expectEqual(@as(usize, @intFromBool(failure == .provider)), probe.calls);
+        for ([_]*runtime.kv.storage.KvStorage{ manager.getPoolMut(pool).?, &storage.storage }) |physical| {
+            try std.testing.expectEqual(physical.liveBlocks(), physical.hostPool().?.freeListBlocks());
+        }
+    }
+
+    probe.refuse = false;
+    try state.appendGeneratedTokensWithCleanup(count, current);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqual(@as(runtime.kv.manager.SequenceId, 1), state.sequence_id.?);
+    try std.testing.expectEqual(@as(usize, count), state.total_tokens);
+    try std.testing.expectEqual(@as(?usize, 5), manager.tokenCount(1));
+    try std.testing.expectEqual(@as(?usize, 5), storage.tokenCount(1));
+    const view = state.kvView().?;
+    try std.testing.expectEqual(@as(usize, 5), view.token_count);
+    try std.testing.expectEqual(@as(usize, 4), view.position_offset);
+    try std.testing.expectEqual(@as(usize, 3), view.logical_block_count);
+    try std.testing.expectEqualSlices(runtime.kv.block.KvBlockId, (try manager.sequenceMut(1)).block_table.blocks.items, view.logical_blocks.?);
+    try std.testing.expect(state.kv_block_ids_synchronized);
 }
 
 test "canonical paired suffix truncate stages spill metadata before changing either logical owner or view" {

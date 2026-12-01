@@ -778,8 +778,11 @@ pub const KvStorageRuntime = struct {
             std.debug.assert(!row.active);
             return row;
         }
-        pub fn canPreparePrefillAppend(self: *@This(), count: usize) bool {
-            return self.runtime.canPreparePrefillOnState(self.state(), count);
+        pub fn prepareGeneratedAppend(self: *@This(), count: usize, reserve_to: usize, current: Cleanup) !writable.PreparedAppend {
+            return self.runtime.prepareGeneratedOnState(self.state(), count, reserve_to, current);
+        }
+        pub fn canPrepareAppend(self: *@This(), count: usize) bool {
+            return self.runtime.canPrepareOnState(self.state(), count);
         }
         pub fn preparePrefillAppend(self: *@This(), count: usize, reserve_to: usize, current: Cleanup) !writable.PreparedAppend {
             return self.runtime.preparePrefillOnState(self.state(), count, reserve_to, current);
@@ -1019,16 +1022,16 @@ pub const KvStorageRuntime = struct {
         return self.appendTokensWithCleanup(sequence_id, count, .{});
     }
     pub fn canPrepareGeneratedAppend(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize) bool {
-        if (count == 0) return false;
-        const state = self.sequenceMut(sequence_id) catch return false;
-        const provider: ?block_copy.Provider = if (self.device_write_hook) |hook| if (hook.vtable.copySharedBlockPrefixes) |copy| .{ .context = hook.ctx, .implementation = hook.vtable, .copy_and_wait = copy } else null else null;
-        return writable.canPrepareAppend(&self.storage, &state.block_table, &state.reserved_tail_blocks, self.device_write_hook == null, provider);
+        return self.canPrepareOnState(self.sequenceMut(sequence_id) catch return false, count);
     }
     pub fn prepareGeneratedAppendWithCleanup(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize, reserve_to: usize, current: Cleanup) !writable.PreparedAppend {
-        if (!self.canPrepareGeneratedAppend(sequence_id, count)) return error.SharedKvWriteUnsupported;
-        const state = try self.sequenceMut(sequence_id);
+        const state = self.sequenceMut(sequence_id) catch return error.SharedKvWriteUnsupported;
+        return self.prepareGeneratedOnState(state, count, reserve_to, current);
+    }
+    fn prepareGeneratedOnState(self: *KvStorageRuntime, state: *SequenceState, count: usize, reserve_to: usize, current: Cleanup) !writable.PreparedAppend {
+        if (!self.canPrepareOnState(state, count)) return error.SharedKvWriteUnsupported;
         const provider: ?block_copy.Provider = if (self.device_write_hook) |hook| if (hook.vtable.copySharedBlockPrefixes) |copy| .{ .context = hook.ctx, .implementation = hook.vtable, .copy_and_wait = copy, .cleanup = current } else null else null;
-        var prepared = try writable.prepareAppend(&self.storage, &state.block_table, &state.reserved_tail_blocks, self.allocator, count, reserve_to, if (state.compacted) null else if (self.storage.config.sliding_window_size) |window| @as(usize, window) else null, sequence_id, self.device_write_hook == null, provider);
+        var prepared = try writable.prepareAppend(&self.storage, &state.block_table, &state.reserved_tail_blocks, self.allocator, count, reserve_to, if (state.compacted) null else if (self.storage.config.sliding_window_size) |window| @as(usize, window) else null, state.id, self.device_write_hook == null, provider);
         errdefer prepared.abort();
         // Front retirement/reuse may invalidate a real device capture owner.
         // Authorize and drain that mutation with the actual current B before
@@ -1036,7 +1039,7 @@ pub const KvStorageRuntime = struct {
         if (prepared.drop_pages != 0) if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(current);
         return prepared;
     }
-    fn canPreparePrefillOnState(self: *KvStorageRuntime, state: *SequenceState, count: usize) bool {
+    fn canPrepareOnState(self: *KvStorageRuntime, state: *SequenceState, count: usize) bool {
         if (count == 0) return false;
         const provider: ?block_copy.Provider = if (self.device_write_hook) |hook| if (hook.vtable.copySharedBlockPrefixes) |copy| .{ .context = hook.ctx, .implementation = hook.vtable, .copy_and_wait = copy } else null else null;
         return writable.canPrepareAppend(&self.storage, &state.block_table, &state.reserved_tail_blocks, self.device_write_hook == null, provider);
@@ -1047,7 +1050,7 @@ pub const KvStorageRuntime = struct {
     }
     pub fn canPreparePrefillAppend(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize) bool {
         const state = self.sequenceMut(sequence_id) catch return false;
-        return self.canPreparePrefillOnState(state, count);
+        return self.canPrepareOnState(state, count);
     }
     /// Preserve the original full prompt history. Prefill never runs the
     /// generated-decode sliding-window retirement policy.
