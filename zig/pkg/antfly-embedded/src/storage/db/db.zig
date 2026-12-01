@@ -174440,6 +174440,8 @@ test "db transaction DAG authority prepare commits and exposes durable receipts"
     {
         var writer = try db.core.store.beginWriteTxn();
         errdefer writer.abort();
+        const root_namespace = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
+        try writer.put(&internal_keys.identity_namespace_key, &root_namespace);
         try dag.Storage.create(&writer, domain, 1);
         try dag.Storage.activateNewIncarnation(&writer, domain, 1);
         try writer.commit();

@@ -1298,9 +1298,16 @@ pub const DagSourceSealer = struct {
     seal: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner) anyerror!void,
 };
 
+pub const DagSourceResolver = struct {
+    ptr: *anyopaque,
+    contains: *const fn (*anyopaque, []const u8, metadata_api.CatalogRouteFence) anyerror!bool,
+    resolve: *const fn (*anyopaque, std.mem.Allocator, []const u8, metadata_api.CatalogRouteFence, db_mod.types.TxnId, transactions_mod.ExternalDecisionOwner, u64) anyerror!void,
+};
+
 pub const ExecuteOptions = struct {
     dag_vote_planner: ?DagVotePlanner = null,
     dag_source_sealer: ?DagSourceSealer = null,
+    dag_source_resolver: ?DagSourceResolver = null,
     external_deadline_ns: ?u64 = null,
     completion: ?@import("completion_admission.zig").Coordinator = null,
     completion_context: @import("antfly_local_sources").api_operation.RequestContext = .{},
@@ -1693,10 +1700,10 @@ const ExternalFanoutTask = struct {
         }
     }
 
-    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, slot: *Slot) void {
+    fn run(worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, resolver: ?DagSourceResolver, slot: *Slot) void {
         var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
         defer arena.deinit();
-        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, sealer, planner) catch |err| {
+        execute(arena.allocator(), worker, authority, record, preparation, operation, index, owner, deadline, sealer, planner, resolver) catch |err| {
             if (err == error.ExternalTransactionDecisionChanged) diagnoseDecisionFailure(operation);
             if (operation == .visibility and isTerminalVisibilityRepair(err)) {
                 slot.repair = true;
@@ -1707,7 +1714,7 @@ const ExternalFanoutTask = struct {
         slot.completed = true;
     }
 
-    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner) !void {
+    fn execute(a: std.mem.Allocator, worker: ParticipantWorker, authority: ExternalAuthority, record: ExternalRecord, preparation: ?*const ExternalPreparation, operation: Operation, index: usize, owner: transactions_mod.ExternalDecisionOwner, deadline: ?u64, sealer: ?DagSourceSealer, planner: ?DagVotePlanner, resolver: ?DagSourceResolver) !void {
         if (deadline) |limit| try ensureDecisionRecoveryDeadline(limit);
         // Explicit metadata retirement substitutes no native execution. Its
         // canonical lost-image proof was durably joined to this exact manifest.
@@ -1804,6 +1811,12 @@ const ExternalFanoutTask = struct {
                 .req = .{ .external_decision_owner = owner, .external_activation = true },
             }),
             .resolve, .visibility => {
+                if (operation == .resolve and record.decision.?.status == .committed) {
+                    if (resolver) |port| {
+                        if (try port.contains(port.ptr, p.table_name, p.route))
+                            return port.resolve(port.ptr, a, p.table_name, p.route, record.identity.txn_id, owner, record.decision.?.version);
+                    }
+                }
                 const request: TxnResolveRequest = .{
                     .route_fence = if (p.route.route.execution == .native_local) p.route else null,
                     .txn_id = record.identity.txn_id,
@@ -1841,7 +1854,18 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         .vote_ordinary => record.votes | record.publicationCaptureMask(),
         .vote_capture => record.votes | (record.mask() & ~record.publicationCaptureMask()),
         .activate => record.activations,
-        .resolve => record.resolutions,
+        .resolve => mask: {
+            var mask = record.resolutions;
+            if (record.decision.?.status == .committed) if (options.dag_source_resolver) |port| {
+                var sources: u64 = 0;
+                for (record.participants, 0..) |participant, i| {
+                    if (try port.contains(port.ptr, participant.table_name, participant.route)) sources |= @as(u64, 1) << @intCast(i);
+                }
+                // Finish all authorities before any source consumes a receipt.
+                if ((record.mask() & ~sources & ~record.resolutions) != 0) mask |= sources;
+            };
+            break :mask mask;
+        },
         .visibility => record.visibility,
         else => 0,
     };
@@ -1854,8 +1878,8 @@ fn runExternalFanout(a: std.mem.Allocator, worker: ParticipantWorker, authority:
         for (start..end) |i| {
             if (skip & (@as(u64, 1) << @intCast(i)) != 0) continue;
             if (options.fanout_io) |io| {
-                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i]);
-            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, &slots[i]);
+                group.concurrent(io, ExternalFanoutTask.run, .{ worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i] }) catch ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i]);
+            } else ExternalFanoutTask.run(worker, authority, record, preparation, operation, i, owner, options.external_deadline_ns, options.dag_source_sealer, options.dag_vote_planner, options.dag_source_resolver, &slots[i]);
         }
         if (options.fanout_io) |io| awaitFanout(&group, io);
     }

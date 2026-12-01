@@ -16447,6 +16447,27 @@ pub const DataServer = struct {
         vote: antfly.db.types.DagDomainPrepare,
     };
 
+    pub const DagSourceResolution = struct {
+        routing: *DagSourceSealing,
+        authorities: []const DagAuthorityVoteRoute,
+
+        pub fn resolver(self_resolve: *@This()) @import("../api/distributed_txn.zig").DagSourceResolver {
+            return .{ .ptr = self_resolve, .contains = contains, .resolve = resolve };
+        }
+
+        fn contains(ptr: *anyopaque, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence) !bool {
+            const self_resolve: *@This() = @ptrCast(@alignCast(ptr));
+            return (try self_resolve.routing.find(table, fence)) != null;
+        }
+
+        fn resolve(ptr: *anyopaque, alloc: std.mem.Allocator, table: []const u8, fence: antfly.metadata_api.CatalogRouteFence, transaction: antfly.db.types.TxnId, owner: @FieldType(antfly.db.types.ExternalTransactionResolution, "owner"), commit_version: u64) !void {
+            const self_resolve: *@This() = @ptrCast(@alignCast(ptr));
+            const routing = self_resolve.routing;
+            const route = (try routing.find(table, fence)) orelse return error.TopologyChanged;
+            return routing.server.resolveDagSourceOnRoutes(alloc, table, route, transaction, owner, commit_version, self_resolve.authorities, routing.cancellation);
+        }
+    };
+
     /// Submit the terminal source command after the coordinator decision is
     /// durable and the remote authority participants have resolved it.
     pub fn resolveDagSourceOnRoutes(
