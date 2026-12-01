@@ -4763,7 +4763,7 @@ pub const CudaCompute = struct {
         if (self.captured_cache_roots) |roots| try roots.beginGeneration(self, current);
         try self.lighton_attention.init(&self.ctx);
         if (owner.phase == .warm and owner.storage_layout.?.fused_head_workspace != null)
-            try self.lighton_head.init(&self.ctx, owner.rows);
+            try self.lighton_head.init(&self.ctx);
         if (rebind) try self.rebindBoundedGraphInputs(graph_phase) else if (owner.phase != .replay) try self.resetBoundedGraphInputs(descriptor);
 
         // Ensure the owned cohort can retain its warmed plans. Prefill shape
@@ -9393,7 +9393,6 @@ pub const CudaCompute = struct {
             .lighton_batched_kv_write_enabled = platform.env.getenvBoolDefault("ANTFLY_CUDA_ENABLE_LIGHTON_BATCHED_KV_WRITE", profile == .lightonocr3 and @import("paged_attention_bf16.zig").packetSupported(ctx.info.compute_major, ctx.info.driver_version)),
             .lighton_gemm_bucket_rows = @import("recurrent_device_policy.zig").EagerGemmRows.enabled(),
             .lighton_fused_head_disabled = platform.env.getenvBool("ANTFLY_CUDA_DISABLE_LIGHTON_FUSED_HEAD"),
-            .lighton_head = .{ .rows16_enabled = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_PROJECTION_TOP1_ROWS16") },
             .lighton_bf16_decode_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_DECODE_OUTPUTS"),
             .lighton_bf16_projection_outputs = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PROJECTION_OUTPUTS"),
             .lighton_bf16_prefill_ffn = platform.env.getenvBool("ANTFLY_CUDA_ENABLE_LIGHTON_BF16_PREFILL_FFN"),
@@ -9608,7 +9607,7 @@ pub const CudaCompute = struct {
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_model_graph_enabled={d} state_pool={d} lazy={d} training={d}\n", .{ @intFromBool(self.lighton_decode_graph_enabled), @intFromBool(self.lighton_state_pool_enabled), @intFromBool(self.lazy_host_store != null), @intFromBool(self.resident_training_cache) });
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
-            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d} cuda_projection_top1_rows16_calls={d}\n", .{ self.lighton_head.calls, self.lighton_head.rows16_calls });
+            std.debug.print("LIGHTONOCR3 cuda_fused_head_calls={d}\n", .{self.lighton_head.calls});
         if (self.capability_profile == .lightonocr3 and platform.env.getenvBool("ANTFLY_BENCH_LIGHTONOCR3"))
             std.debug.print("LIGHTONOCR3 cuda_vision_down_gemm_calls={d}\n", .{self.lighton_vision_down.calls + self.lighton_vision_bf16.down.calls});
         self.clearCapturedGraphWithCleanup(current) catch platform.inference_process_supervisor.restartWorker();
@@ -51722,8 +51721,7 @@ test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties 
     try compute.ctx.synchronize();
     const weight = try cb.getWeight(tensor.name);
     defer cb.free(weight);
-    compute.lighton_head.rows16_enabled = true;
-    for ([_]usize{ 1, 8, 16, 17, 64, 128 }) |rows| {
+    for ([_]usize{ 7, 65, 128 }) |rows| {
         const values = try a.alloc(f32, rows * hidden);
         defer a.free(values);
         @memset(values, 0);
@@ -51757,8 +51755,7 @@ test "LightOnOCR3 CUDA fused head matches dense projection with suppressed ties 
         defer a.free(unchanged);
         try std.testing.expectEqualSlices(f32, values, unchanged);
     }
-    try std.testing.expectEqual(@as(usize, 12), compute.lighton_head.calls);
-    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.rows16_calls);
+    try std.testing.expectEqual(@as(usize, 6), compute.lighton_head.calls);
 }
 
 test "CUDA encoder precision profile preserves model-facing compatibility labels" {
