@@ -3772,6 +3772,15 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             if (opts.dag_source_preview) |preview| {
                 const resolution = opts.transaction_resolution orelse return error.InvalidBatchRequest;
                 if (resolution.status != .committed or preview.result.* != null) return error.InvalidBatchRequest;
+                if (preview.ordered_receipt) |identity| {
+                    switch (try orderedApplyDisposition(try readOrderedApplyReceipt(preview.scratch, S.ownerField(self, "core").*.store), identity)) {
+                        .already_applied => {
+                            preview.already_applied.* = true;
+                            return;
+                        },
+                        .apply => {},
+                    }
+                }
                 const source = try S.ownerField(self, "core").*.store.previewDagSourceImage(
                     preview.scratch,
                     resolution.txn_id,
@@ -3781,7 +3790,9 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
                 );
                 var manager = try S.ownerField(self, "core").*.initTxnManager();
                 defer manager.deinit();
-                try manager.sealDagSource(source, resolution.expected_intent_revision);
+                var marker_bytes: [ordered_apply_receipt_value_len]u8 = undefined;
+                const marker = if (preview.ordered_receipt) |identity| orderedApplyReceiptWrite(identity, &marker_bytes) else null;
+                try manager.sealDagSource(source, resolution.expected_intent_revision, marker);
                 preview.result.* = source;
                 return;
             }
@@ -6210,16 +6221,26 @@ pub fn ImplementationFor(comptime S: type, comptime D: type) type {
             resolveTransactionIntentsPreparedScopedWithLegacy(self, proof.transaction_id, decision.status, decision.timestamp, .write, .none, receipt, null, null, owner, &preparation.guard, null, proof, outcome_write, null, null, &.{}, null) catch |err| return preparation.mapError(err);
         }
 
-        pub fn sealPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget) !@import("dag_graph_effects.zig").PreparedSource {
+        pub fn sealPreparedTransactionDagSource(self: anytype, txn_id: transactions_mod.TxnId, commit_version: u64, scratch: Allocator, budget: *@import("../../graph/dag_validation.zig").Budget, ordered_receipt: ?OrderedApplyReceipt) !?@import("dag_graph_effects.zig").PreparedSource {
+            if (ordered_receipt) |identity| {
+                switch (try orderedApplyDisposition(try readOrderedApplyReceipt(scratch, S.ownerField(self, "core").*.store), identity)) {
+                    .already_applied => return null,
+                    .apply => {},
+                }
+            }
             var preparation: RequestPreparationContext = undefined;
             preparation.init(self);
             defer preparation.deinit();
+            var already_applied = false;
             var packet: ?@import("dag_graph_effects.zig").PreparedSource = null;
             try resolveTransactionIntentsPreparedScopedWithLegacy(self, txn_id, .committed, commit_version, .write, .none, null, null, null, null, &preparation.guard, null, null, null, null, null, &.{}, .{
+                .ordered_receipt = ordered_receipt,
+                .already_applied = &already_applied,
                 .scratch = scratch,
                 .budget = budget,
                 .result = &packet,
             });
+            if (already_applied) return null;
             return packet orelse error.GraphConstraintNotReady;
         }
 
