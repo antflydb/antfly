@@ -9457,6 +9457,7 @@ pub const DB = struct {
             .already_applied => return,
             .apply => {},
         };
+        try self.requireDagRangeTransferSupported();
         const current = self.core.byteRange();
         if (transition.transition_id == 0 or transition.attempt_epoch == 0 or
             transition.destination_group_id == 0 or transition.split_key.len == 0 or
@@ -26755,7 +26756,17 @@ pub const DB = struct {
         return shadow.indexes_path;
     }
 
+    // Range copies do not transfer the table-wide authority or enroll the new
+    // source namespace. Check the durable catalog even before projection opens.
+    fn requireDagRangeTransferSupported(self: *DB) !void {
+        var read = try self.core.store.beginProbeTxn();
+        defer read.abort();
+        if (try @import("artifact_inventory.zig").requiresDagCohort(self.alloc, &read))
+            return error.CoordinatedConstraintTopologyUnsupported;
+    }
+
     fn requireSupportedRelationalTopology(self: *DB) !void {
+        try self.requireDagRangeTransferSupported();
         if (self.local_execution.row_policy_gate.currentPhase() != .disabled) return error.RowPolicyTopologyUnsupported;
         var view = self.core.acquireSchemaView();
         defer if (view) |*pinned| pinned.release();
@@ -37897,6 +37908,21 @@ pub const DB = struct {
                 } else if (try doc_identity.initializePristineVisibilitySummaryTxn(&txn, self.core.identity_namespace) == null)
                     return error.GraphConstraintNotReady;
                 try command.requireIncomplete(&txn);
+                if (self.core.splitState() != null) return error.GraphConstraintBusy;
+                if (try @import("../retained_effects.zig").load(&txn)) |retained| {
+                    if (retained.active() and std.mem.eql(u8, &retained.namespace, &command.namespace))
+                        return error.GraphConstraintBusy;
+                }
+                const merge = txn.get(merge_state_mod.key) catch |err| switch (err) {
+                    error.NotFound => txn.get(merge_state_mod.legacy_key) catch |legacy| if (legacy == error.NotFound) null else return legacy,
+                    else => return err,
+                };
+                if (merge) |raw| {
+                    var state = try merge_state_mod.decodeAlloc(self.alloc, raw);
+                    defer state.deinit(self.alloc);
+                    if (state.phase != .none and state.phase != .finalized and state.phase != .rolled_back)
+                        return error.GraphConstraintBusy;
+                }
                 try transactions_mod.TxnManager.stageDagSourceFence(&txn, command.fence);
                 var scratch = std.heap.ArenaAllocator.init(self.alloc);
                 defer scratch.deinit();
@@ -174888,7 +174914,13 @@ test "db ordered DAG source fence persists with the apply receipt" {
     }, .{ .emit_strings_as_arrays = true });
     defer a.free(source_query);
     try std.testing.expectError(error.GraphConstraintNotReady, db.lookup(a, "", .{ .relational_topology_json = source_query }));
+    var boundary = [_]u8{'m'};
+    const split: types.SplitState = .{ .phase = .prepare, .split_key = &boundary, .original_range_end = &.{}, .started_at = 1, .new_shard_id = 2 };
+    try db.setSplitState(split);
+    try std.testing.expectError(error.GraphConstraintBusy, db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true));
+    try db.clearSplitState();
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);
+    try std.testing.expectError(error.CoordinatedConstraintTopologyUnsupported, db.setSplitState(split));
     try db.applyOrderedCommittedMutation(request, .{ .term = 1, .index = 1 }, true);
     {
         var read = try db.core.store.beginReadTxn();
@@ -175053,8 +175085,9 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
     const dag = effects.authority;
     var dir = try TestDirectory.init("dag-declared-field");
     defer dir.cleanup();
+    const source_path = try std.fs.path.join(a, &.{ dir.path(), "source" });
     const options: OpenOptions = .{ .identity_namespace = .{ .table_id = 1, .shard_id = 2, .range_id = 2 }, .online_source_authority = .raft, .start_index_workers = false, .start_optional_runtimes = false, .start_independent_maintenance = false };
-    var db = try DB.open(alloc, dir.path(), options);
+    var db = try DB.open(alloc, source_path, options);
     defer db.close();
     const ns = @import("online_source_contract.zig").namespaceBytes(db.core.identity_namespace);
     const cfg: types.IndexConfig = .{ .kind = .graph, .name = "taxonomy", .coverage_generation = 41, .config_json =
@@ -175119,7 +175152,7 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         try std.testing.expect((try db.admitManagedIndex(cfg)) == null);
     } else try db.addIndex(cfg);
     db.close();
-    db = try DB.open(alloc, dir.path(), options);
+    db = try DB.open(alloc, source_path, options);
     {
         var read = try db.core.store.beginReadTxn();
         defer read.abort();
@@ -175150,6 +175183,26 @@ fn testDagFieldActivation(populated: bool, promote: bool) !void {
         };
         try std.testing.expectError(error.GraphCycle, db.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 102 }, .{ .term = 2, .index = offset + 8 }, false));
         try db.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "m", .value = "{}" } }, .timestamp_ns = 103 }, .{ .term = 2, .index = offset + 9 }, false);
+    }
+    if (promote) {
+        _ = try db.snapshotNative("dag");
+        const snapshot = try std.fmt.allocPrint(a, "{s}.snapshots/dag", .{source_path});
+        const target = try std.fs.path.join(a, &.{ dir.path(), "replica" });
+        {
+            var transition = try generation_lifecycle.beginProcessExclusive(target);
+            defer transition.deinit();
+            var staged = try transition.beginStaging();
+            defer staged.deinit();
+            try DB.restoreIdentityPreservingSnapshotToStagedGeneration(&staged, alloc, snapshot, staged.path(), options, options.identity_namespace.?);
+            _ = try staged.publish();
+        }
+        var replica = try DB.open(alloc, target, options);
+        defer replica.close();
+        try std.testing.expectEqualDeep(try db.orderedApplyReceipt(), try replica.orderedApplyReceipt());
+        try std.testing.expectError(error.CoordinatedConstraintTopologyUnsupported, replica.finalizeSplit(.{ .start = "", .end = "m" }));
+        const opposite: types.BatchWrite = .{ .key = "m", .value = "{\"parents\":\"n\"}" };
+        try std.testing.expectError(error.GraphCycle, replica.applyOrderedCommittedMutation(.{ .writes = &.{opposite}, .timestamp_ns = 104 }, .{ .term = 3, .index = offset + 10 }, false));
+        try replica.applyOrderedCommittedMutation(.{ .writes = &.{ opposite, .{ .key = "n", .value = "{}" } }, .timestamp_ns = 105 }, .{ .term = 3, .index = offset + 11 }, false);
     }
 }
 
