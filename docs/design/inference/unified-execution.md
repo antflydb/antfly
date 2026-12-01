@@ -3731,3 +3731,40 @@ lead in each complete comparison above. The Metal first-request trace also
 reported host publication for the dense table, even though the funded
 physical-storage fixture passed. Later changes need both a normal HTTP
 routing receipt and an end-to-end comparison.
+
+At `032541cd39` both released LightOnOCR towers used GPU position
+interpolation and published the projected image directly to an admitted
+device buffer on M4 Max. The 4B model served the 32-row page under the
+same 16 GiB scratch limit that previously rejected it. The plan accounts
+for both 16,128-row packed QKV banks and requires resident SDPA. The
+ordinary cold request completed in 76.4 seconds with all 128 cells, zero
+character error, 4,029 prompt tokens and 2,039 visible tokens.
+
+The following 0.8B figures are independent native/vLLM HTTP pairs in
+native–vLLM–vLLM–native order. Each pair passed text and token-work checks.
+The concurrency-16 ordinary workload measured 80 pages per phase. The
+concurrency-eight dense workload measured 24. Native used the throughput
+profile, 2,048 work units and a 20 GiB scratch limit for these load tests.
+
+| M4 Max workload | Native pages/s, two phases | vLLM pages/s, two phases | Native p50 / p95, first pair | vLLM p50 / p95, first pair |
+| --- | ---: | ---: | ---: | ---: |
+| Four ordinary documents, one client | 1.386 / 1.389 | 1.334 / 1.342 | 0.583 / 1.435 s | 0.587 / 1.551 s |
+| Four ordinary documents, 16 clients | 4.133 / 4.118 | 4.036 / 4.049 | 2.830 / 8.434 s | 2.754 / 9.027 s |
+| Dense table, one client | 0.0557 / 0.0560 | 0.0598 / 0.0598 | 17.98 / 17.99 s | 16.73 / 16.75 s |
+| Dense table, eight clients | 0.1309 / 0.1307 | 0.1789 / 0.1789 | 60.91 / 67.67 s | 44.67 / 44.86 s |
+
+The ordinary throughput lead held in both orders. Invoice latency and
+dense throughput still missed the per-fixture acceptance gate. The Metal
+single-row paired BF16 projections matched the two individual GEMVs
+bitwise at hidden widths 1,024 and 2,560 in both tested math modes.
+
+On the shared GB10, the optional BF16 vision and prefill profile at
+`3fbe0b1aaf` delivered 14.28 vs 13.97 pages/s at 128 clients. Native
+p50 was 6.611 vs 6.567 seconds and p95 was 16.152 vs 16.215 seconds.
+At `b27d3ed618`, the same workload delivered 7.90 vs 16.01 pages/s,
+p50 9.83 vs 5.58 seconds and p95 45.84 vs 14.31 seconds. Each pair
+included 1,024 measured pages per engine with matching text and token
+work. Native rounds on the latter revision ranged from 3.82 to 13.26
+pages/s. Other GPU workloads varied during the run. Neither result
+qualifies a cross-workload CUDA advantage. The separate 17-case CUDA
+HTTP output comparison matched its frozen reference.
