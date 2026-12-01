@@ -168,17 +168,25 @@ pub fn messagesHaveAudio(messages: []const Message) bool {
 /// Audio expansion is measured after projection because its token count varies
 /// with the clip and projector metadata.
 pub fn nativeGenerationMediaTokenAllowance(messages: []const Message, config: gpt_mod.Config) usize {
-    var allowance: usize = if (config.mm_tokens_per_image == 0) 0 else nativeGenerationImageCount(messages) *| (@as(usize, config.mm_tokens_per_image) + 1);
+    var allowance = nativeGenerationImageTokenAllowance(messages, config);
     for (messages) |message| if (message.video_bytes != null) {
-        allowance +|= 60 * (70 + 10);
+        allowance +|= gemma4_video.token_allowance;
     };
     return allowance;
 }
 
 test "video prompt allowance is independent of the image token setting" {
     const messages = [_]Message{.{ .role = "user", .content = "describe", .video_bytes = "clip" }};
-    try std.testing.expectEqual(@as(usize, 4800), nativeGenerationMediaTokenAllowance(&messages, .{ .family = .gemma }));
-    try std.testing.expectEqual(@as(usize, 4800), nativeGenerationMediaTokenAllowance(&messages, .{ .family = .gemma, .mm_tokens_per_image = 280 }));
+    try std.testing.expectEqual(@as(usize, 2848), nativeGenerationMediaTokenAllowance(&messages, .{ .family = .gemma }));
+    try std.testing.expectEqual(@as(usize, 2848), nativeGenerationMediaTokenAllowance(&messages, .{ .family = .gemma, .mm_tokens_per_image = 280 }));
+    try std.testing.expectEqual(@as(usize, 1120), try nativeGenerationPromptTokenLimit(.{ .family = .gemma, .max_position_embeddings = 4096 }, null, 128, 0, nativeGenerationMediaTokenAllowance(&messages, .{ .family = .gemma })));
+    const short = [_]Message{.{ .role = "user", .content = "describe", .video_bytes = @embedFile("../testdata/video/h264-two-pps.mp4") }};
+    const config = gpt_mod.Config{ .family = .gemma, .max_position_embeddings = 4096 };
+    const actual = try nativeGenerationMediaAdmissionForBackend(std.testing.allocator, "", &short, config, .generic);
+    try std.testing.expectEqual(@as(usize, 79), actual.token_allowance);
+    const limit = try nativeGenerationPromptTokenLimit(config, null, 128, 0, nativeGenerationPreliminaryMediaTokenAllowance(&short, config));
+    try std.testing.expectEqual(@as(usize, 1579), try actual.promptTokens(1500, limit));
+    try std.testing.expectEqual(limit, try actual.promptTokens(limit - 1, limit));
     const rendered = try formatMessages(std.testing.allocator, &messages);
     defer std.testing.allocator.free(rendered);
     try std.testing.expect(std.mem.indexOf(u8, rendered, "<|video|> describe") != null);
@@ -186,8 +194,16 @@ test "video prompt allowance is independent of the image token setting" {
 
 pub const NativeGenerationMediaAdmission = struct {
     token_allowance: usize = 0,
+    deferred_video: bool = false,
     host_scratch_bytes: usize = 0,
     backend_scratch_bytes: usize = 0,
+
+    /// Reserve at most the usable context. Projection validates the exact
+    /// expanded prompt before prefill and cannot consume a longer sequence.
+    pub fn promptTokens(self: NativeGenerationMediaAdmission, text: usize, limit: usize) !usize {
+        const bound = std.math.add(usize, text, self.token_allowance) catch return error.PromptTooLong;
+        return if (self.deferred_video) @min(bound, limit) else bound;
+    }
 };
 
 /// One source of truth for multimodal scheduler and process-wide admission.
@@ -233,6 +249,30 @@ pub fn nativeGenerationMediaAdmissionForBackend(
     config: gpt_mod.Config,
     backend: qwen3vl_projector.AdmissionBackend,
 ) !NativeGenerationMediaAdmission {
+    return nativeGenerationMediaAdmissionControlled(allocator, model_dir, messages, config, backend, .{});
+}
+
+pub fn nativeGenerationMediaAdmissionControlled(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    messages: []const Message,
+    config: gpt_mod.Config,
+    backend: qwen3vl_projector.AdmissionBackend,
+    control: InferenceExecutionControl,
+) !NativeGenerationMediaAdmission {
+    return nativeGenerationMediaAdmissionWithInspection(allocator, model_dir, messages, config, backend, control, null);
+}
+
+pub fn nativeGenerationMediaAdmissionWithInspection(
+    allocator: std.mem.Allocator,
+    model_dir: []const u8,
+    messages: []const Message,
+    config: gpt_mod.Config,
+    backend: qwen3vl_projector.AdmissionBackend,
+    control: InferenceExecutionControl,
+    inspection: ?*@import("embedding_gemma2_video.zig").InspectionScope,
+) !NativeGenerationMediaAdmission {
+    try control.check();
     if (config.family == .qwen3_vl or config.hasQwen35VisionArchitectureContract()) {
         const images = try collectImagesInPromptOrder(allocator, messages);
         defer allocator.free(images);
@@ -258,11 +298,19 @@ pub fn nativeGenerationMediaAdmissionForBackend(
         defer allocator.free(images);
         return .{ .token_allowance = image_count *| (max_image_tokens +| 1), .host_scratch_bytes = try qwen2vl_mm.imageWorkingBytes(images, prep_config) };
     }
-    var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationMediaTokenAllowance(messages, config) };
+    var admission: NativeGenerationMediaAdmission = .{ .token_allowance = nativeGenerationImageTokenAllowance(messages, config) };
     // CUDA decodes on the device. Portable decoding runs in host memory, and
     // CUDA's fallback to it admits that memory only when the fallback happens.
-    if (backend != .cuda) for (messages) |message| if (message.video_bytes) |bytes| {
-        const reserved = gemma4_video.reservation(allocator, bytes);
+    for (messages) |message| if (message.video_bytes) |bytes| {
+        admission.deferred_video = true;
+        // Malformed inputs retain the decoder's detailed diagnostic. The
+        // scheduling estimate is permitted to be conservative in that case.
+        admission.token_allowance +|= gemma4_video.promptAllowance(allocator, bytes, control, inspection) catch |err| switch (err) {
+            error.OutOfMemory, error.VideoInputTooLarge, error.Cancelled, error.Canceled, error.Timeout, error.DeadlineExceeded => return err,
+            else => gemma4_video.token_allowance,
+        };
+        if (backend == .cuda) continue;
+        const reserved = try gemma4_video.reservationControlled(bytes, control);
         admission.host_scratch_bytes = reserved.host_bytes;
         admission.backend_scratch_bytes = reserved.surface_bytes;
     };
@@ -285,7 +333,11 @@ pub fn nativeGenerationAdmissionMediaTokenAllowance(
 /// dynamic image preprocessing determines the exact expanded prompt length.
 pub fn nativeGenerationPreliminaryMediaTokenAllowance(messages: []const Message, config: gpt_mod.Config) usize {
     if (config.family == .qwen3_5 or config.family == .qwen3_vl) return 0;
-    return nativeGenerationMediaTokenAllowance(messages, config);
+    return nativeGenerationImageTokenAllowance(messages, config);
+}
+
+fn nativeGenerationImageTokenAllowance(messages: []const Message, config: gpt_mod.Config) usize {
+    return if (config.mm_tokens_per_image == 0) 0 else nativeGenerationImageCount(messages) *| (@as(usize, config.mm_tokens_per_image) + 1);
 }
 
 fn nativeGenerationImageCount(messages: []const Message) usize {
@@ -4254,6 +4306,8 @@ pub const NativeGenerationPipeline = struct {
     /// Borrowed invocation budget; portable video scratch is additional to the
     /// generation estimate and must also respect offline CLI memory limits.
     media_run_budget: ?*runtime.tier.memory.RunBudget = null,
+    transport_inspection: ?*@import("embedding_gemma2_video.zig").InspectionScope = null,
+    executor_prompt_limit: ?usize = null,
     /// Borrowed process credit for media preparation, held until generate returns.
     media_prepaid: @import("preprocessing_memory.zig").Credit = .{},
     /// An operator's scratch cap. Zero leaves the automatic cap free to grow.
@@ -4287,6 +4341,9 @@ pub const NativeGenerationPipeline = struct {
     /// Local diagnostics may request the complete generated sequence. Serving
     /// callers must keep the default so private Gemma4 channel tokens stay hidden.
     return_raw_token_ids: bool = false,
+    /// Optional caller-owned vocabulary row for offline first-token qualification.
+    /// Receives the final, softcapped prefill logits consumed by the sampler.
+    prefill_logits_out: ?[]f32 = null,
     print_timing: bool = false,
     failure_trace: ?*GenerationFailureTrace = null,
     model_dir: ?[]const u8 = null,
@@ -5993,7 +6050,7 @@ pub const NativeGenerationPipeline = struct {
                         null;
                     defer if (request_projector) |store| store.close();
                     const projector = self.projector_store orelse request_projector.?;
-                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&self.cb, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit }, allocator, projector, bytes) else null;
+                    var projected_video = if (video_bytes) |bytes| try gemma4_video.encode(&self.cb, .{ .session = self.session, .run_budget = self.media_run_budget, .explicit_scratch_limit = self.explicit_scratch_limit, .transport_inspection = self.transport_inspection }, allocator, projector, bytes) else null;
                     defer if (projected_video) |*video| video.deinit();
                     const resident_images_enabled = images.len <= 8 and self.cb.supportsCopyRows2D() and self.cb.vtable.concatRows2D != null and
                         self.cb.vtable.multiplyScalar != null and !platform.env.getenvBoolDefault("ANTFLY_GEMMA4_GENERATION_IMAGE_HOST", false);
@@ -6209,6 +6266,10 @@ pub const NativeGenerationPipeline = struct {
             speculative_bonus_tokens,
         );
 
+        if (self.executor_prompt_limit) |limit| {
+            if (prompt_token_count > limit) return error.InferenceInputTokensExceeded;
+        }
+
         // Build token sequence. Add slack only when speculative decoding is
         // active; the bonus token can write one position past max_tokens.
         const max_tokens = requested_max_tokens;
@@ -6360,7 +6421,7 @@ pub const NativeGenerationPipeline = struct {
 
         // Prefill
         try setWorkloadProfileRegime(&self.cb, .prefill);
-        const allow_prefill_greedy_token = !use_speculative or (use_speculative and draft_is_gemma4_mtp);
+        const allow_prefill_greedy_token = self.allowResidentPrefillGreedy(!use_speculative or draft_is_gemma4_mtp);
         const capture_mtp_prefill_hidden = use_speculative and draft_is_gemma4_mtp and gemma4MtpTargetHiddenSource() == .final;
         const prefill_output = if (self.checkpoint_resume) |request|
             try self.resumeNativeCheckpoint(request, token_ids[0..seq_len], max_tokens, decode_state, config)
@@ -6388,6 +6449,11 @@ pub const NativeGenerationPipeline = struct {
             session_factory.traceCudaMemoryPhase(session, std.hash.Wyhash.hash(0, self.model_dir orelse ""), .decode, plan);
         defer if (prefill_last_logits) |logits| allocator.free(logits);
         defer if (prefill_last_hidden) |hidden| self.cb.free(hidden);
+        if (self.prefill_logits_out) |dest| {
+            const row = prefill_last_logits orelse return error.MissingLogitCapture;
+            if (dest.len != self.gpt_config.vocab_size or dest.len != row.len) return error.InvalidLogitCapture;
+            @memcpy(dest, row);
+        }
         if (config.qwen3vl_parity_logits_path) |path| {
             if (prepared_qwen3vl_prompt == null or prefill_last_logits == null or
                 prefill_last_logits.?.len != self.gpt_config.vocab_size)
@@ -7616,6 +7682,10 @@ pub const NativeGenerationPipeline = struct {
     /// Run the prefill phase: process prompt tokens through the model,
     /// either chunked (for paged KV) or in one pass. Returns the logits
     /// for the last prompt position, or null if handled by the scheduler.
+    fn allowResidentPrefillGreedy(self: *const NativeGenerationPipeline, requested: bool) bool {
+        return requested and self.prefill_logits_out == null;
+    }
+
     fn executePrefill(
         self: *NativeGenerationPipeline,
         prompt_ids: []const i64,
@@ -17963,6 +18033,14 @@ test "cuda prefill greedy token path is pure greedy only" {
     var grammar = greedy;
     grammar.grammar = "json";
     try std.testing.expect(!shouldUseCudaPrefillGreedyToken(.cuda, grammar, true, false, true));
+}
+
+test "prefill logits capture requires host output for text and prepared media" {
+    var row: [4]f32 = undefined;
+    var pipeline = NativeGenerationPipeline{ .allocator = std.testing.allocator, .cb = undefined, .tokenizer = undefined, .gpt_config = .{}, .prefill_logits_out = &row };
+    try std.testing.expect(!pipeline.allowResidentPrefillGreedy(true));
+    pipeline.prefill_logits_out = null;
+    try std.testing.expect(pipeline.allowResidentPrefillGreedy(true));
 }
 
 test "direct prepared prefill serializes multimodal CUDA and Metal execution" {
