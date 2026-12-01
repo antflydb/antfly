@@ -904,7 +904,12 @@ test "ordered artifact inventory generation heads are read guards not generic mu
 }
 
 pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource) !void {
+    return validateArtifactSourcesWithBudget(alloc, txn, namespace, sources, artifact_sources, null);
+}
+
+pub fn validateArtifactSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, artifact_sources: []const ArtifactSource, budget: ?*@import("../../graph/dag_validation.zig").Budget) !void {
     for (artifact_sources) |source| {
+        if (budget) |limit| try limit.checkpoint();
         if (source.source_index >= sources.len or !guardedArtifactKey(source.key)) return error.InvalidBatchRequest;
         const document = try @import("artifact_publication_owner.zig").documentAlloc(alloc, source.key);
         defer alloc.free(document);
@@ -916,6 +921,7 @@ pub fn validateArtifactSources(alloc: std.mem.Allocator, txn: anytype, namespace
         };
         if (raw) |value| {
             const expected = source.content_digest orelse return error.EnrichmentSourceChanged;
+            if (budget) |limit| try limit.consume(.bytes, value.len);
             var actual: Digest = undefined;
             std.crypto.hash.sha2.Sha256.hash(value, &actual, .{});
             if (!std.mem.eql(u8, &expected, &actual)) return error.EnrichmentSourceChanged;
@@ -1250,7 +1256,12 @@ pub fn validateRequest(alloc: std.mem.Allocator, request: anytype) !void {
 /// Must run inside the same writer transaction as final publication. An empty
 /// artifact source guard is never interpreted as a missing document permission.
 pub fn validateSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source) !void {
+    return validateSourcesWithBudget(alloc, txn, namespace, sources, null);
+}
+
+pub fn validateSourcesWithBudget(alloc: std.mem.Allocator, txn: anytype, namespace: Namespace, sources: []const Source, budget: ?*@import("../../graph/dag_validation.zig").Budget) !void {
     for (sources) |source| {
+        if (budget) |limit| try limit.checkpoint();
         if (!std.meta.eql(try inputRevision(txn, namespace, source.document_key), source.input_position)) return error.EnrichmentSourceChanged;
         const primary_key = try keys.documentKeyAlloc(alloc, source.document_key);
         defer alloc.free(primary_key);
@@ -1270,6 +1281,7 @@ pub fn validateSources(alloc: std.mem.Allocator, txn: anytype, namespace: Namesp
         }
         if (primary != null and relational != null) return error.EnrichmentSourceChanged;
         const raw = primary orelse relational orelse return error.EnrichmentSourceChanged;
+        if (budget) |limit| try limit.consume(.bytes, raw.len);
         var digest: Digest = undefined;
         std.crypto.hash.sha2.Sha256.hash(raw, &digest, .{});
         if (!std.mem.eql(u8, &digest, &source.content_digest)) return error.EnrichmentSourceChanged;

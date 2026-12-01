@@ -3370,9 +3370,9 @@ pub const DocStore = struct {
                 if (obligations.sealed_attempt != null) return error.GraphConstraintNotReady;
             }
             try publication.requireUnrejectedGraphCandidate(&txn, command);
-            try publication.validateSources(scratch, &txn, command.namespace, command.sources);
-            try publication.validateArtifactSources(scratch, &txn, command.namespace, command.sources, command.artifact_sources);
-            try publication.validateArtifactSources(scratch, &txn, command.namespace, command.sources, command.mutation_preconditions);
+            try publication.validateSourcesWithBudget(scratch, &txn, command.namespace, command.sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &txn, command.namespace, command.sources, command.artifact_sources, budget);
+            try publication.validateArtifactSourcesWithBudget(scratch, &txn, command.namespace, command.sources, command.mutation_preconditions, budget);
         }
         for (deletes) |key| {
             try budget.checkpoint();
