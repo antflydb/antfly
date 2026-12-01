@@ -9698,8 +9698,9 @@ pub const Node = struct {
         const prompt_bytes = try std.math.add(usize, feature_bytes, try std.math.mul(usize, 2 * @sizeOf(f32), cfg.hidden_size));
         const mirrors = try std.math.mul(usize, count + 4, prompt_bytes);
         amounts = try amounts.merge(.{ .host_scratch_bytes = mirrors, .backend_scratch_bytes = mirrors });
-        var admission = self.model_manager.acquireGenerationResources(&.{.{ .session = model.session, .resources = .{ .backend_class = .gpu, .limits = limits, .amounts = amounts } }}) catch |err| {
-            std.debug.print("LIGHTONOCR3 vision_fixture_request host_bytes={d} backend_bytes={d} scratch_bytes={d}\n", .{ amounts.hostTotalBytes(), amounts.backendTotalBytes(), amounts.scratchTotalBytes() });
+        var admission = self.model_manager.acquireReaderResources(model, .{ .backend_class = .gpu, .limits = limits, .amounts = amounts }, control) catch |err| {
+            const diagnostic = self.model_manager.memoryAdmissionDiagnostic();
+            std.debug.print("LIGHTONOCR3 vision_fixture_request pressure={s} host_bytes={d} backend_bytes={d} scratch_bytes={d} scratch_limit={d} held_gpu_scratch={d}\n", .{ diagnostic.pressure, amounts.hostTotalBytes(), amounts.backendTotalBytes(), amounts.scratchTotalBytes(), limits.scratch_limit_bytes, if (diagnostic.scratch_domain) |domain| domain.admitted_bytes else 0 });
             return err;
         };
         defer admission.release();
@@ -58454,7 +58455,10 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
         }
         fn runScenario(path: []const u8, graph_enabled: bool, comptime resident_text_prefix: bool, comptime require_dso: bool, comptime scalar: bool) !Record(if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page) {
             const rows: usize = if (scalar) 1 else 2;
-            const prefix_tokens = if (scalar) 123 else 4;
+            // The pinned decoder has 128 positions. On GB10, the ordinary
+            // scalar attention splits every 32 keys and KV pages hold 16.
+            // This prefix crosses 64, 80 and 96 inside the actual context.
+            const prefix_tokens = if (scalar) 59 else 4;
             const tokens_per_page = if (scalar) scalar_tokens_per_page else if (resident_text_prefix) mixed_tokens_per_page else original_tokens_per_page;
             const allocator = std.testing.allocator;
             var session = session_factory.createCudaSession(allocator, path) catch |err| switch (@as(anyerror, err)) {
@@ -58490,6 +58494,7 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
             try std.testing.expect(cfg.hasQwen35VisionArchitectureContract());
             try std.testing.expectEqual(@as(usize, 1024), cfg.hidden_size);
             try std.testing.expectEqual(@as(usize, 128), cfg.intermediate_size);
+            try std.testing.expect(prefix_tokens + tokens_per_page <= cfg.max_position_embeddings);
             try std.testing.expectEqual(@as(usize, 8), cfg.num_attention_heads);
             try std.testing.expectEqual(@as(usize, 2), cfg.effectiveKVHeads());
             try std.testing.expectEqual(@as(usize, 256), cfg.headDim());
@@ -58825,6 +58830,8 @@ test "LightOn public CUDA Reader Executor H1024 captures and replays exact two-p
                 const blocks = actual.storage.blockTable(seq).?.blocks.items;
                 const page_size: usize = actual.storage.storage.config.page_size_tokens;
                 const total = state[0].total_tokens;
+                try std.testing.expectEqual(total, actual.storage.tokenCount(seq).?);
+                try std.testing.expectEqual(total, actual.storage.blockTable(seq).?.tokenCount(@intCast(page_size)));
                 const row_bytes: usize = cfg.effectiveKVHeads() * cfg.headDim() * @sizeOf(u16);
                 const host = try allocator.alloc(u8, page_size * row_bytes);
                 defer allocator.free(host);

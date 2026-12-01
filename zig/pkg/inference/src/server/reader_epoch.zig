@@ -648,7 +648,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             ctx.allocator.destroy(ctx);
         }
         pub fn acquireVisionPeak(factory: *Factory, bytes: usize) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = .{ .backend_scratch_bytes = bytes } } }});
+            return factory.node.model_manager.acquireReaderResources(factory.model, .{ .backend_class = .gpu, .limits = factory.limits, .amounts = .{ .backend_scratch_bytes = bytes } }, factory.control);
         }
         pub fn acquireVisionHostPeak(factory: *Factory, bytes: usize) !model_manager_mod.GenerationAdmissionLease {
             return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .limits = factory.limits, .amounts = .{ .host_scratch_bytes = bytes } } }});
@@ -1169,7 +1169,7 @@ pub fn Epoch(comptime Node: type, comptime Hooks: type) type {
             return funding;
         }
         fn acquirePrimaryOutside(ctx: *LightOnStreamContext, factory: *Factory, amounts: runtime.tier.memory.AdmissionAmounts, comptime unpublished: bool) !model_manager_mod.GenerationAdmissionLease {
-            return factory.node.model_manager.acquireGenerationResources(&.{.{ .session = factory.model.session, .resources = .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts } }}) catch |err| {
+            return factory.node.model_manager.acquireReaderResources(factory.model, .{ .backend_class = .gpu, .device_start = .refill, .failure = factory.control.admission_failure, .limits = factory.limits, .amounts = amounts }, factory.control) catch |err| {
                 if (unpublished or (err != error.ResourceLimitExceeded and err != error.ResourceTemporarilyUnavailable)) return err;
                 if (comptime build_options.enable_cuda) if (ctx.norm_preparation) |norms| {
                     if (try norms.releaseUnusedOptionalFundingOutside()) {

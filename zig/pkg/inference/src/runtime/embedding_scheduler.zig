@@ -33,6 +33,18 @@ pub const Scheduler = struct {
     fn lock(self: *Scheduler) void {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
     }
+    /// Only an empty FIFO may lend its exact model gate to idle maintenance.
+    pub fn tryEnterIdle(self: *Scheduler, waiter: *Waiter, gate: *std.atomic.Mutex) bool {
+        std.debug.assert(waiter.owner == null);
+        if (!self.mutex.tryLock()) return false;
+        defer self.mutex.unlock();
+        if (self.head != null or !gate.tryLock()) return false;
+        waiter.* = .{ .owner = self, .gate = gate, .ready = true, .acquired = true };
+        self.head = waiter;
+        self.tail = waiter;
+        return true;
+    }
+
     fn append(self: *Scheduler, waiter: *Waiter, gate: *std.atomic.Mutex) void {
         @import("antfly_platform").sync.lockYielding(&self.mutex);
         defer self.mutex.unlock();
@@ -133,6 +145,29 @@ pub const Scheduler = struct {
         waiter.* = .{};
     }
 };
+
+test "LightOnOCR3 idle cache surrender cannot overtake a selected cohort or a reader lane" {
+    var lane = @import("../execution_control.zig").ExecutionLane{};
+    const idle = lane.tryAcquireIdle() orelse return error.ExpectedIdle;
+    try std.testing.expect(lane.tryAcquireIdle() == null);
+    idle.release();
+
+    var scheduler = Scheduler{};
+    var gate: std.atomic.Mutex = .unlocked;
+    var page = Scheduler.Waiter{};
+    var pressure = Scheduler.Waiter{};
+    try scheduler.selectReady(&page, &gate, .{});
+    try std.testing.expect(!scheduler.tryEnterIdle(&pressure, &gate));
+    Scheduler.leave(&page);
+    try std.testing.expect(gate.tryLock());
+    try std.testing.expect(!scheduler.tryEnterIdle(&pressure, &gate));
+    gate.unlock();
+    try std.testing.expect(scheduler.tryEnterIdle(&pressure, &gate));
+    try std.testing.expect(scheduler.ownsAcquired(&pressure, &gate));
+    Scheduler.leave(&pressure);
+    try std.testing.expect(gate.tryLock());
+    gate.unlock();
+}
 
 test "embeddinggemma2 ready cohort scheduler is FIFO cancels queued work and yields between waves" {
     var scheduler = Scheduler{};

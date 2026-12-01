@@ -1127,7 +1127,7 @@ pub const NativeDecodeState = struct {
         self.kv_block_ids_synchronized = false;
         if (count == 0) return;
         if (count > self.total_tokens) return error.TruncateBeyondStart;
-        if (self.kv_storage) |storage| if (storage.device_write_hook) |hook| try hook.prepareMutationWithCleanup(current);
+        if (self.kv_storage) |storage| if (storage.device_write_hook) |hook| try hook.prepareMutationWithCleanup(self.sequence_id, current);
         const was_paged = self.isPaged();
         self.total_tokens -= count;
         if (was_paged) {
@@ -1961,9 +1961,9 @@ test "fresh generated suffix rolls back allocation and cleanup refusal and retri
         calls: usize = 0,
         refuse: bool = true,
 
-        fn prepare(raw: *anyopaque, implementation: *const anyopaque, current: Cleanup) !void {
+        fn prepare(raw: *anyopaque, implementation: *const anyopaque, sequence: ?kv.SequenceId, current: Cleanup) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
-            if (implementation != @as(*const anyopaque, @ptrCast(&table)) or current.boundary != self.boundary) return error.WrongCleanupOwner;
+            if (implementation != @as(*const anyopaque, @ptrCast(&table)) or current.boundary != self.boundary or sequence != 1) return error.WrongCleanupOwner;
             self.calls += 1;
             if (self.refuse) return error.RetirementRefused;
         }

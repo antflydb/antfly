@@ -7326,6 +7326,51 @@ pub const CudaCompute = struct {
         // Use the immutable inference policy; adoption checks the actual mode.
         return @import("prepared_cache.zig").Request.retentionEnvelope(self.runtime_policy.cacheBytes(false), if (cudaDeferredFreeEnabled()) cudaDeferredFreeConfiguredBytes() else 0, desired.limits, pressure_step);
     }
+    /// Release the optional cache before retrying an already-denied PAGE.
+    /// The caller has the actual idle reader/native/cohort/provider gates.
+    /// Active, borrowed and replay-owned tensors are outside these idle lists.
+    pub fn surrenderIdleOcrRetention(self: *CudaCompute, controller: *@import("../../runtime/tier/memory.zig").AdmissionController, current: CacheCleanup) !bool {
+        if (self.capability_profile != .lightonocr3 or self.ctx.prepared_cache_funding != null or self.execution_scope != null or self.audio_execution_active or
+            self.lighton_burst_readback.busy or self.debug_cuda_graph_capture_active or self.ctx.debug_graph_capture_active) return false;
+        if (self.ocr_retained_cache_quota != .prepared) return false;
+        const lease = self.ocr_retained_cache_quota.peek() orelse return false;
+        if (lease.controller != controller or current.boundary == null or current.operation == null) return false;
+        const cb = self.computeBackend();
+        try current.operation.?.validate(.{ .implementation = .{ .context = cb.ptr, .table = cb.vtable }, .program = null, .mode = .managed });
+        try self.ocr_retained_cache_quota.validateCleanup(current);
+        try self.retireOcrRetainedBuffers(current);
+        return true;
+    }
+
+    fn retireOcrRetainedBuffers(self: *CudaCompute, current: CacheCleanup) !void {
+        // Clear SDK ownership under the original quota. A separately pinned
+        // metadata snapshot may still observe the old charge until publication.
+        {
+            while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
+            defer self.temp_buffer_mutex.unlock();
+            try self.ctx.synchronize();
+            try drainDeferredDeviceFreesAfterSyncUnlockedUsing(self, true);
+            while (self.temp_buffers.buffers.items.len != 0) {
+                const last = &self.temp_buffers.buffers.items[self.temp_buffers.buffers.items.len - 1];
+                const bytes = last.len;
+                _ = try last.freeChecked(&self.ctx);
+                _ = self.temp_buffers.buffers.pop();
+                self.temp_buffers.bytes -= bytes;
+                self.stats.temp_buffer_cached_bytes = self.temp_buffers.bytes;
+            }
+        }
+        self.lockConstantMetadata();
+        var quota = self.ocr_retained_cache_quota;
+        self.ocr_retained_cache_quota = .none;
+        self.ocr_retained_cache_bytes = 0;
+        self.ocr_retention_configured = false;
+        self.ocr_temp_cache_budget_bytes = 0;
+        self.ocr_deferred_free_budget_bytes = 0;
+        self.unlockConstantMetadata();
+        // The prepared charge uses the caller's epoch for the post-unlock refund.
+        try quota.releaseAfterSdkDeath(current);
+    }
+
     fn configureOcrRetainedCache(self: *CudaCompute, policy: @import("video_cache_budget.zig").Admission, current: CacheCleanup) !void {
         if (self.ocr_retained_cache_quota.hasLease()) return;
         // A prior pressure result of ZERO is not a permanent cache-disable
@@ -7428,30 +7473,7 @@ pub const CudaCompute = struct {
             try self.embedding_gemma2_global_scratch.clear(&self.ctx);
             if (self.capability_profile == .gemma4) try self.clearGemma4ProjectorWeightsWithCleanup(false, current);
             if (self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) {
-                // Idle allocations must retire under the policy that admitted
-                // them before their reservation moves to another controller.
-                {
-                    while (!self.temp_buffer_mutex.tryLock()) std.atomic.spinLoopHint();
-                    defer self.temp_buffer_mutex.unlock();
-                    try self.ctx.synchronize();
-                    for (self.deferred_device_frees.items) |*buffer| _ = try buffer.freeChecked(&self.ctx);
-                    self.deferred_device_frees.clearRetainingCapacity();
-                    self.deferred_device_free_bytes = 0;
-                    for (self.temp_buffers.buffers.items) |*buffer| _ = try buffer.freeChecked(&self.ctx);
-                    self.temp_buffers.clearRetainingCapacity();
-                    self.stats.temp_buffer_cached_bytes = 0;
-                }
-                self.lockConstantMetadata();
-                var old_retention = self.ocr_retained_cache_quota;
-                self.ocr_retained_cache_quota = .none;
-                self.ocr_retained_cache_bytes = 0;
-                self.ocr_retention_configured = false;
-                self.unlockConstantMetadata();
-                try old_retention.releaseAfterSdkDeath(current);
-                // A later policy-validation failure leaves retention disabled;
-                // it must not restore the unreserved configured cache size.
-                self.ocr_temp_cache_budget_bytes = 0;
-                self.ocr_deferred_free_budget_bytes = 0;
+                try self.retireOcrRetainedBuffers(current);
             }
         }
         if ((self.capability_profile == .lightonocr3 or self.capability_profile == .florence2) and admission != null) {
@@ -12677,11 +12699,11 @@ const CudaKvDeviceStorage = struct {
         };
     }
 
-    fn prepareMutationWithCleanup(ctx: *anyopaque, implementation: *const anyopaque, current: CacheCleanup) !void {
+    fn prepareMutationWithCleanup(ctx: *anyopaque, implementation: *const anyopaque, sequence: ?kv_storage_runtime.SequenceId, current: CacheCleanup) !void {
         if (implementation != @as(*const anyopaque, @ptrCast(&hook_vtable))) return error.UnsupportedReaderEpochBackend;
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
         const backend = self.compute.computeBackend();
-        try invalidateCapturedGraphForMutation(self.compute, &backend, current);
+        try invalidateCapturedGraphForMutation(self.compute, &backend, sequence, current);
     }
 
     fn releaseSequence(ctx: *anyopaque, sequence_id: kv_storage_runtime.SequenceId) void {
@@ -12741,7 +12763,9 @@ const CudaKvDeviceStorage = struct {
         retained_token_count: usize,
     ) void {
         const self: *CudaKvDeviceStorage = @ptrCast(@alignCast(ctx));
-        if (self.compute.lighton_decode_graph_enabled) self.compute.bounded_decode_graph.invalidate(&self.compute.ctx);
+        // The caller already scoped graph retirement to this sequence before
+        // publishing any metadata. F16 layer buffers are pool-owned; dropping
+        // this reference cannot recycle a block still owned by another lane.
         self.revision = std.math.add(u64, self.revision, 1) catch std.math.maxInt(u64);
         // A completed lookahead forward may be rolled back within its exact
         // tail. Never revive a failed forward or cross evicted/fitted history.
@@ -12814,7 +12838,7 @@ const CudaKvDeviceStorage = struct {
         }
         invalidateDebugFinalHiddenGraphWithCleanup(self.compute, request.cleanup);
         const backend = self.compute.computeBackend();
-        try invalidateCapturedGraphForMutation(self.compute, &backend, request.cleanup);
+        try invalidateCapturedGraphForMutation(self.compute, &backend, null, request.cleanup);
         var attempted = false;
         errdefer if (attempted) self.compute.ctx.synchronize() catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         for (0..request.layers) |index| {
@@ -19214,12 +19238,13 @@ fn allocLightOnStateBuffer(self: *CudaCompute, len: usize) !buffer_mod.DeviceBuf
     return buffer_mod.DeviceBuffer.alloc(&self.ctx, len);
 }
 
-fn invalidateCapturedGraphForMutation(self: *CudaCompute, backend: *const ops.ComputeBackend, current: CacheCleanup) !void {
+fn invalidateCapturedGraphForMutation(self: *CudaCompute, backend: *const ops.ComputeBackend, sequence: ?kv_storage_runtime.SequenceId, current: CacheCleanup) !void {
+    const dependency: ?@import("bounded_decode_graph.zig").Module.Dependency = if (sequence) |id| .{ .sequence = id } else null;
     if (current.boundary != null or current.outside_execution) {
-        try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(backend, current, .state_mutation);
+        try CudaCompute.invalidateLightOnDecodeGraphMatching(backend, current, .state_mutation, dependency);
     } else if (self.lighton_decode_graph_enabled) {
         // Legacy raw/empty custody only. No inferred outside authority.
-        self.bounded_decode_graph.invalidate(&self.ctx);
+        self.bounded_decode_graph.invalidateMatching(&self.ctx, dependency);
     }
 }
 
@@ -61531,20 +61556,47 @@ test "captured graph prefunded nonempty program and learned workspace replay aft
     owner.invalidateMatching(&compute.ctx, .{ .recurrent = 0x7000 });
     try CudaCompute.invalidateLightOnDecodeGraphMatching(&raw, .{ .boundary = &epoch }, .page_state_cleanup, .{ .sequence = 9 });
     try CudaCompute.invalidateLightOnDecodeGraphMatching(&raw, .{ .boundary = &epoch }, .state_mutation, .{ .recurrent = 0x7000 });
+    // Roll back a different live reader's reserved burst using the real KV
+    // hook. Its storage can reuse its tail without touching either graph lane.
+    var kv = try kv_storage_runtime.KvStorageRuntime.init(std.testing.allocator, .{ .backend = .native, .dtype = .f16, .page_size_tokens = 2, .num_kv_heads = 1, .head_dim = 1 });
+    defer kv.deinit();
+    compute.lighton_decode_graph_enabled = true;
+    for (1..9) |id| try std.testing.expectEqual(@as(kv_storage_runtime.SequenceId, @intCast(id)), try kv.attachSequence(kv.poolId()));
+    try kv.appendTokens(8, 10);
+    const shared_blocks = kv.blockTable(8).?.blocks.items;
+    const shared_tail = shared_blocks[4];
+    try std.testing.expectEqual(@as(kv_storage_runtime.SequenceId, 9), try kv.attachSequenceWithRetainedBlocks(kv.poolId(), shared_blocks, 10));
+    try std.testing.expectEqual(@as(u32, 2), kv.storage.blockInfo(shared_tail).?.refcount);
+    kv.setDeviceWriteHook((try CudaKvDeviceStorage.create(std.testing.allocator, &compute, .f16)).hook());
+    var rollback = try kv.prepareTruncateWithCleanup(9, 3, .{ .boundary = &epoch });
+    defer rollback.abort();
+    rollback.commitBackend();
+    rollback.commit();
+    try std.testing.expectEqual(@as(?usize, 7), kv.tokenCount(9));
+    try std.testing.expectEqual(@as(u32, 1), kv.storage.blockInfo(shared_tail).?.refcount);
+    try std.testing.expectEqual(@as(usize, 1), try kv.truncateSequence(9, 1));
     try std.testing.expectEqual(graph_pointer, owner.graph);
     try compute.ctx.launchGraph(owner.graph);
     try compute.ctx.synchronize();
     try owner.arena.copyToHost(&compute.ctx, &actual);
     try std.testing.expectEqualSlices(u8, &sentinel, &actual);
-    try CudaCompute.invalidateLightOnDecodeGraphMatching(&raw, .{ .boundary = &epoch }, .page_state_cleanup, .{ .sequence = 8 });
+    // No-op rollback on a captured lane still permits replay. A real change
+    // must retire the graph before the logical storage gives up its tail.
+    try std.testing.expectEqual(@as(usize, 0), try kv.truncateSequenceWithCleanup(8, 0, .{ .boundary = &epoch }));
+    try std.testing.expectEqual(graph_pointer, owner.graph);
+    var captured_rollback = try kv.prepareTruncateWithCleanup(8, 3, .{ .boundary = &epoch });
+    defer captured_rollback.abort();
     try std.testing.expect(owner.graph == null);
+    try std.testing.expectEqual(@as(?usize, 10), kv.tokenCount(8));
+    captured_rollback.commitBackend();
+    captured_rollback.commit();
     const retired = owner.snapshot();
     try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&raw, .{ .boundary = &epoch }, .eager_decode);
     try CudaCompute.invalidateLightOnDecodeGraphWithCleanup(&raw, .{ .boundary = &epoch }, .foreground_vision);
     try std.testing.expectEqualDeep(retired, owner.snapshot());
     try std.testing.expectEqualDeep(observation.CudaDecoderRetirements{
         .before_replay = 1,
-        .last = .{ .reason = .page_state_cleanup, .stage = .before_replay, .rows = 2 },
+        .last = .{ .reason = .state_mutation, .stage = .before_replay, .rows = 2 },
     }, retirements.cuda_decoder_retirements.?);
 
     try roots.unbind(&scoped, &compute);
@@ -61723,7 +61775,7 @@ test "CUDA KV typed mutation refuses copied hook table before invalid context ca
     var copied = CudaKvDeviceStorage.hook_vtable;
     std.mem.doNotOptimizeAway(&copied);
     try std.testing.expect(@intFromPtr(&copied) != @intFromPtr(&CudaKvDeviceStorage.hook_vtable));
-    try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaKvDeviceStorage.prepareMutationWithCleanup(@ptrFromInt(1), &copied, .{}));
+    try std.testing.expectError(error.UnsupportedReaderEpochBackend, CudaKvDeviceStorage.prepareMutationWithCleanup(@ptrFromInt(1), &copied, 1, .{}));
 }
 
 test "CUDA typed recurrent SDK failure retains original allocating root and PAGE quota until checked retry" {
@@ -61837,6 +61889,87 @@ test "CUDA scalar download event record failure retires direct and staged writes
         try std.testing.expect(retry.handle != initial.handle);
         try std.testing.expectEqual(@as(i32, 73), try cb.finishI32ScalarDownload(retry));
     }
+}
+
+test "LightOnOCR3 CUDA idle retention yields its exact charge after SDK retirement so a wider PAGE fits" {
+    if (comptime !cuda_enabled) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    const Cache = @import("prepared_cache.zig");
+    const Memory = @import("../../runtime/tier/memory.zig");
+    const owner = try @import("../../runtime/tier/admission_domain.zig").Domain.create();
+    defer owner.release();
+    const pin = owner.pin();
+    defer pin.release();
+    const controller = pin.controller();
+    const limits = Memory.Limits{ .scratch_limit_bytes = 32 * 1024 };
+    const retention = Cache.Request.retentionEnvelope(8192, 8192, limits, 0);
+    const charge = Memory.AdmissionAmounts{ .backend_scratch_bytes = 16384 };
+    const page = Memory.AdmissionAmounts{ .backend_scratch_bytes = 24576 };
+    const policy = @import("video_cache_budget.zig").Admission{ .controller = controller, .limits = limits, .check_live_memory = false };
+    const funding = try Cache.Funding.createWithAllocator(a, .{ .requests = &.{retention} });
+    defer funding.finishOutsideExecution();
+    try funding.noteMiss(0, charge, 0);
+    funding.admission = policy;
+    funding.state = .snapped;
+    try funding.fundLightOnOutsideExecution(&pin);
+
+    var compute = try CudaCompute.testing.init(a);
+    defer compute.deinit();
+    compute.capability_profile = .lightonocr3;
+    var operations = @import("../../execution/operation_owner.zig").Owner{};
+    compute.shared_operation_owner = &operations;
+    defer compute.shared_operation_owner = null;
+    const cb = compute.computeBackend();
+    var source = try @import("../../execution/retirement_sink.zig").Ref.create();
+    defer source.release();
+    {
+        var creation = try source.enter();
+        defer creation.finish();
+        var epoch = try creation.retainEpoch();
+        defer epoch.release();
+        try funding.bind(&epoch);
+        compute.ctx.prepared_cache_funding = funding;
+        defer CudaCompute.unbindCacheFunding(&cb, &compute, funding);
+        try compute.configureOcrRetainedCache(policy, .{ .boundary = &epoch });
+    }
+    // Idle buffers and a caller-owned live allocation coexist on the same CUDA context.
+    var live = try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 256);
+    defer _ = live.freeChecked(&compute.ctx) catch platform.inference_process_supervisor.restartWorker();
+    const active = compute.ctx.device_allocations.snapshot().live;
+    try compute.temp_buffers.ensureUnusedCapacity(a, 1);
+    compute.temp_buffers.appendAssumeCapacity(try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 4096));
+    try compute.deferred_device_frees.ensureUnusedCapacity(a, 1);
+    compute.deferred_device_frees.appendAssumeCapacity(try buffer_mod.DeviceBuffer.alloc(&compute.ctx, 4096));
+    compute.deferred_device_free_bytes = 4096;
+    try std.testing.expectError(error.ResourceTemporarilyUnavailable, controller.tryAcquire(.gpu, limits, page, false));
+    {
+        var cleanup = try source.enter();
+        defer cleanup.finish();
+        var epoch = try cleanup.retainEpoch();
+        defer epoch.release();
+        var operation = try @import("../../execution/backend_operation.zig").enter(cb, null, null, .managed);
+        defer operation.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+        try std.testing.expect(try operation.bindCleanupEpoch(&epoch));
+        const current = CacheCleanup{ .boundary = &epoch, .operation = operation.token() };
+        var foreign: Memory.AdmissionController = .{};
+        try std.testing.expect(!try compute.surrenderIdleOcrRetention(&foreign, current));
+        compute.lighton_burst_readback.busy = true;
+        defer compute.lighton_burst_readback.busy = false;
+        try std.testing.expect(!try compute.surrenderIdleOcrRetention(controller, current));
+        compute.lighton_burst_readback.busy = false;
+        try std.testing.expectEqual(active + 8192, compute.ctx.device_allocations.snapshot().live);
+        try std.testing.expect(try compute.surrenderIdleOcrRetention(controller, current));
+        try std.testing.expect(!try compute.surrenderIdleOcrRetention(controller, current));
+        try std.testing.expectEqual(active, compute.ctx.device_allocations.snapshot().live);
+        try std.testing.expectEqual(@as(usize, 0), compute.temp_buffers.bytes);
+        try std.testing.expectEqual(@as(usize, 0), compute.deferred_device_free_bytes);
+        try std.testing.expectEqual(charge.backend_scratch_bytes, controller.snapshot().backend_scratch_bytes);
+        try operation.finish();
+    }
+    try std.testing.expectEqual(@as(usize, 0), controller.snapshot().backend_scratch_bytes);
+    var admitted = try controller.tryAcquire(.gpu, limits, page, false);
+    defer admitted.release();
+    try std.testing.expectEqual(page.backend_scratch_bytes, controller.snapshot().backend_scratch_bytes);
 }
 
 test "CUDA checked deferred drain reports each successful SDK death before a later failure and exact retry" {

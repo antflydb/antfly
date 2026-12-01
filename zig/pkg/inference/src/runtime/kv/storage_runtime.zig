@@ -351,8 +351,10 @@ pub const DeviceWriteHook = struct {
 
     pub const VTable = struct {
         /// Concrete physical mutation owner, called synchronously before any
-        /// logical publication. No current Epoch is stored in this hook.
-        prepareMutationWithCleanup: ?*const fn (*anyopaque, *const anyopaque, Cleanup) anyerror!void = null,
+        /// logical publication. A sequence limits the mutation to dropping its
+        /// own references. Null covers whole-storage mutation. No current
+        /// Epoch is stored in this hook.
+        prepareMutationWithCleanup: ?*const fn (*anyopaque, *const anyopaque, ?SequenceId, Cleanup) anyerror!void = null,
         planCapacity: ?*const fn (*anyopaque, *const anyopaque, usize, u16, []const device_capacity.LayerGeometry, *device_capacity.Plan) anyerror!void = null,
         growCapacity: ?*const fn (*anyopaque, *const anyopaque, *const device_capacity.Plan, *device_capacity.Claim, *const @import("../../execution/retirement_sink.zig").Epoch) anyerror!void = null,
         deinitWithBoundary: ?*const fn (*anyopaque, std.mem.Allocator, ?*const @import("../../execution/retirement_sink.zig").Epoch) void = null,
@@ -425,7 +427,8 @@ pub const DeviceWriteHook = struct {
         /// Optional notification that a sequence tail was truncated. Device
         /// coverage metadata must shrink with the logical block table so a
         /// subsequent correction/retry can rewrite the rolled-back positions.
-        /// This synchronous notification must not mutate the owner's block table.
+        /// Called after mutation preflight. This infallible notification must
+        /// not retire graph ownership or mutate the owner's block table.
         truncateSequence: ?*const fn (
             ctx: *anyopaque,
             sequence_id: SequenceId,
@@ -505,11 +508,11 @@ pub const DeviceWriteHook = struct {
         return score_fn(self.ctx, request);
     }
 
-    pub fn prepareMutationWithCleanup(self: DeviceWriteHook, current: Cleanup) !void {
-        if (self.vtable.prepareMutationWithCleanup) |prepare| try prepare(self.ctx, self.vtable, current);
+    pub fn prepareMutationWithCleanup(self: DeviceWriteHook, sequence: ?SequenceId, current: Cleanup) !void {
+        if (self.vtable.prepareMutationWithCleanup) |prepare| try prepare(self.ctx, self.vtable, sequence, current);
     }
 
-    pub fn truncateSequence(self: DeviceWriteHook, sequence_id: SequenceId, retained_token_count: usize) void {
+    fn truncateSequence(self: DeviceWriteHook, sequence_id: SequenceId, retained_token_count: usize) void {
         const truncate_fn = self.vtable.truncateSequence orelse return;
         truncate_fn(self.ctx, sequence_id, retained_token_count);
     }
@@ -564,7 +567,7 @@ pub const KvStorageRuntime = struct {
         self.deinitWithBoundary(null);
     }
     pub fn deinitWithBoundary(self: *KvStorageRuntime, cleanup: ?*const @import("../../execution/retirement_sink.zig").Epoch) void {
-        if (cleanup != null) if (self.device_write_hook) |hook| hook.prepareMutationWithCleanup(.{ .boundary = cleanup }) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
+        if (cleanup != null) if (self.device_write_hook) |hook| hook.prepareMutationWithCleanup(null, .{ .boundary = cleanup }) catch @import("antfly_platform").inference_process_supervisor.restartWorker();
         for (self.sequences.items, 0..) |_, idx| {
             self.releaseSequenceByIndex(idx, null) catch {};
         }
@@ -1036,7 +1039,7 @@ pub const KvStorageRuntime = struct {
         // Front retirement/reuse may invalidate a real device capture owner.
         // Authorize and drain that mutation with the actual current B before
         // infallible commit. Ordinary tail appends query no hook or SDK state.
-        if (prepared.drop_pages != 0) if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(current);
+        if (prepared.drop_pages != 0) if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(state.id, current);
         return prepared;
     }
     fn canPrepareOnState(self: *KvStorageRuntime, state: *SequenceState, count: usize) bool {
@@ -1252,20 +1255,20 @@ pub const KvStorageRuntime = struct {
         errdefer logical.abort();
         const before = state.block_table.tokenCount(self.storage.config.page_size_tokens); // checked by the shared plan
         const changed = before != logical.futureTokenCount();
-        if (changed) if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(current);
+        if (changed) if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(sequence_id, current);
         return .{ .logical = logical, .hook = self.device_write_hook, .sequence_id = sequence_id, .changed = changed };
     }
 
-    pub fn truncateSequenceWithCleanup(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize, current: Cleanup) !usize {
-        if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(current);
-        return self.truncateSequence(sequence_id, count);
+    pub fn truncateSequence(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize) !usize {
+        return self.truncateSequenceWithCleanup(sequence_id, count, .{});
     }
 
-    pub fn truncateSequence(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize) !usize {
+    pub fn truncateSequenceWithCleanup(self: *KvStorageRuntime, sequence_id: SequenceId, count: usize, current: Cleanup) !usize {
         const sequence_state = try self.sequenceMut(sequence_id);
         const page_size = self.storage.config.page_size_tokens;
         const before = sequence_state.block_table.tokenCount(page_size);
         if (count == 0 or before == 0) return 0;
+        if (self.device_write_hook) |hook| try hook.prepareMutationWithCleanup(sequence_id, current);
 
         const dropped_block_ids = sequence_state.block_table.dropTailTokens(page_size, count);
         const after = sequence_state.block_table.tokenCount(page_size);
@@ -1315,7 +1318,7 @@ pub const KvStorageRuntime = struct {
                     try checked(hook.ctx, seq_state.id, cleanup);
                     break :release;
                 }
-                try hook.prepareMutationWithCleanup(cleanup);
+                try hook.prepareMutationWithCleanup(seq_state.id, cleanup);
             }
             hook.releaseSequence(seq_state.id);
         }
@@ -2136,9 +2139,10 @@ test "page token offsets share bounded scratch across mapped identity and cyclic
 test "prepared generated storage append authorizes front retirement before publication and skips ordinary tail hook" {
     const Probe = struct {
         calls: usize = 0,
-        fn prepare(raw: *anyopaque, implementation: *const anyopaque, _: Cleanup) !void {
+        fn prepare(raw: *anyopaque, implementation: *const anyopaque, sequence: ?SequenceId, _: Cleanup) !void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             if (implementation != @as(*const anyopaque, @ptrCast(&table))) return error.ForeignMutationHook;
+            try std.testing.expectEqual(@as(?SequenceId, 1), sequence);
             self.calls += 1;
             return error.FrontMutationRefused;
         }
@@ -2180,7 +2184,7 @@ test "checked sequence release preserves pages until the device owner accepts cl
         fn write(_: *anyopaque, _: KvSuffixWrite, _: DeviceKvRef, _: DeviceKvRef) !void {
             return error.UnexpectedWrite;
         }
-        fn prepare(_: *anyopaque, _: *const anyopaque, _: Cleanup) !void {
+        fn prepare(_: *anyopaque, _: *const anyopaque, _: ?SequenceId, _: Cleanup) !void {
             return error.UnexpectedLegacyPreparation;
         }
         fn checked(raw: *anyopaque, sequence: SequenceId, current: Cleanup) !void {
@@ -2283,11 +2287,11 @@ test "prepared storage truncate notifies backend while old logical owner is cohe
         truncates: usize = 0,
         refuse: bool = false,
         violation: bool = false,
-        fn prepare(raw: *anyopaque, implementation: *const anyopaque, _: Cleanup) !void {
+        fn prepare(raw: *anyopaque, implementation: *const anyopaque, sequence: ?SequenceId, _: Cleanup) !void {
             if (implementation != @as(*const anyopaque, @ptrCast(&table))) return error.ForeignMutationHook;
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.prepares += 1;
-            if (self.runtime.tokenCount(self.sequence) != 23) self.violation = true;
+            if (sequence != self.sequence or self.runtime.tokenCount(self.sequence) != 23) self.violation = true;
             if (self.refuse) return error.TruncateMutationRefused;
         }
         fn truncate(raw: *anyopaque, sequence: SequenceId, retained: usize) void {

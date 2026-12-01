@@ -2507,6 +2507,67 @@ pub const ModelManager = struct {
         return self.acquireRequestsWithEviction(requests);
     }
 
+    /// A large reader phase can fit alone yet collide with a smaller
+    /// request's optional CUDA retention ticket. Reprobe the identical
+    /// request after SDK retirement; never convert cache bytes to PAGE credit.
+    pub fn acquireReaderResources(self: *ModelManager, model: *LoadedModel, resources: runtime.tier.memory.AdmissionRequest, control: InferenceExecutionControl) !GenerationAdmissionLease {
+        if (comptime !build_options.enable_cuda) return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
+        if (model.session.backend() != .cuda or resources.amounts.backend_scratch_bytes == 0)
+            return self.acquireGenerationResources(&.{.{ .session = model.session, .resources = resources }});
+        var capture = runtime.tier.memory.AdmissionFailure.Capture.init(resources.failure);
+        return self.acquireReaderResourcesWithCapture(model, resources, control, &capture) catch |err| {
+            capture.publish(err);
+            return err;
+        };
+    }
+    fn acquireReaderResourcesWithCapture(self: *ModelManager, model: *LoadedModel, resources: runtime.tier.memory.AdmissionRequest, control: InferenceExecutionControl, capture: *runtime.tier.memory.AdmissionFailure.Capture) !GenerationAdmissionLease {
+        var request = resources;
+        request.failure = &capture.failure;
+        const requests = [_]GenerationAdmissionRequest{.{ .session = model.session, .resources = request }};
+        return self.acquireGenerationResources(&requests) catch |err| {
+            if (err != error.ResourceTemporarilyUnavailable) return err;
+            const denial = capture.failure.contentionSnapshot() orelse return err;
+            switch (denial.pressure) {
+                .domain_scratch => |domain| if (domain != .gpu) return err,
+                .shared_scratch => {},
+                else => return err,
+            }
+            if (!try surrenderReaderRetentionOutside(model, control)) return err;
+            return self.acquireGenerationResources(&requests);
+        };
+    }
+
+    fn surrenderReaderRetentionOutside(model: *LoadedModel, control: InferenceExecutionControl) !bool {
+        try control.check();
+        const session = model.session;
+        const policy = session.run_admission orelse return false;
+        const gate = session.execution_gate orelse return false;
+        const scheduler = session.cohort_scheduler orelse return false;
+        var retained = (try @import("../backends/cold_compute_target.zig").Retained.acquire(session, control)) orelse return false;
+        defer retained.deinit();
+        const cuda = (try @import("../ops/cuda/cuda_compute.zig").CudaCompute.lightOnNormCompute(retained.target)) orelse return false;
+        var cleanup = try @import("../execution/cleanup_owner.zig").Owner.beginAdmitted(session);
+        defer cleanup.finishAfterUnlock();
+        const epoch = cleanup.epoch() orelse return false;
+        const lane = model.native_reader_execution_lane.tryAcquireIdle() orelse return false;
+        defer lane.release();
+        if (!model.nativeGenerationMutex().tryLock()) return false;
+        defer model.unlockNativeGeneration();
+        var waiter: @import("../runtime/embedding_scheduler.zig").Scheduler.Waiter = .{};
+        if (!scheduler.tryEnterIdle(&waiter, gate)) return false;
+        defer session.leaveExecutionCohort(gate, &waiter);
+        const cb = cuda.computeBackend();
+        var scope = @import("../execution/backend_operation.zig").enter(cb, null, null, .managed) catch |err| {
+            if (err == error.QueueFull or err == error.UnknownExternalOperationFrame) return false;
+            return err;
+        };
+        defer scope.deinitChecked() catch platform.inference_process_supervisor.restartWorker();
+        if (!try scope.bindCleanupEpoch(epoch)) return false;
+        const surrendered = try cuda.surrenderIdleOcrRetention(policy.controller, .{ .boundary = epoch, .operation = scope.token() });
+        try scope.finish();
+        return surrendered;
+    }
+
     /// Borrow reserved generation workspace before charging the remaining
     /// request bytes. Every failure unwinds the sub-ledgers, including a failed
     /// draft admission, process cap, live-memory check, or cancellation later.
